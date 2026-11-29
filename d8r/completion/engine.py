@@ -11,15 +11,15 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
-from functools import lru_cache
 from itertools import chain, islice
 import math
 import re
 
-from d8r.sql import FnDef, RoutineDef, SchemaContext, SqlError, format_parameters, lex_sql, parameter_types, relation_parts
+from d8r.sql import FnDef, RoutineDef, SchemaContext, SqlError, lex_sql
 
-from .catalog import continuations_for, dialect_name, expressions_for, functions_for, keywords_for, types_for
+from .catalog import continuations_for, dialect_name, keywords_for, types_for
 from .context import analyze
+from .index import completion_table, parts as _parts, routine_index, table_index
 from .models import Completion, Context, Field, Relation, Signature, Suggestion
 
 _LIMIT = 80
@@ -27,17 +27,6 @@ _RELATION_CLAUSES = frozenset({"from", "join", "into", "update", "table", "relat
 _COLUMN_CLAUSES = frozenset({"insert_columns", "update_set", "set", "using", "identifier"})
 Usage = Mapping[tuple[str, str, str], int]
 Values = Callable[[str, str], tuple[list[object], bool] | None]
-
-
-def _decode_parts(name: str, dialect: str) -> tuple[str, ...]:
-    return relation_parts(name, dialect=dialect) or (name,)
-
-
-_cached_parts = lru_cache(maxsize=8192)(_decode_parts)
-
-
-def _parts(name: str, dialect: str) -> tuple[str, ...]:
-    return (_cached_parts if len(name) <= 512 else _decode_parts)(name, dialect)
 
 
 def _identifier(name: str, dialect: str, quote: str = "") -> str:
@@ -142,28 +131,17 @@ class _Offers:
         return tuple(row[2] for row in self.rows if not strong or row[0][0] < 4)
 
 
-def _routines(schema: SchemaContext, dialect: str) -> Iterable[RoutineDef]:
-    # A populated native catalog is authoritative, including extension absence.
-    # Offline core signatures are a fallback before discovery (and for D1).
-    available = schema.routines or functions_for(dialect)
-    yield from available
-    names = {_parts(routine.name, dialect)[-1].casefold() for routine in available}
-    yield from (routine for routine in expressions_for(dialect) if routine.name not in names)
-    for fn in schema.fns:
-        parameters = tuple(format_parameters(fn).split(", ")) if fn.params else ()
-        yield RoutineDef(fn.name, parameters, "table", fn.doc, "table", parameter_types=parameter_types(fn))
-
-
-def _call_routines(context: Context, schema: SchemaContext, dialect: str) -> list[RoutineDef]:
+def _call_routines(context: Context, schema: SchemaContext, dialect: str) -> tuple[RoutineDef, ...]:
     if context.call is None:
-        return []
+        return ()
     name = _parts(context.call.name, dialect)
-    return [routine for routine in _routines(schema, dialect)
-            if _parts(routine.name, dialect) == name
-            or (len(name) == 1 and _parts(routine.name, dialect)[-1].casefold() == name[0].casefold())]
+    index = routine_index(schema, dialect)
+    if len(name) == 1:
+        return index.by_bare.get(name[0].casefold(), ())
+    return index.by_parts.get(name, ())
 
 
-def _signature(context: Context, routines: list[RoutineDef]) -> tuple[Signature | None, str]:
+def _signature(context: Context, routines: tuple[RoutineDef, ...]) -> tuple[Signature | None, str]:
     if not routines or context.call is None:
         return None, ""
     argument = context.call.argument
@@ -364,10 +342,9 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
             insert += " AS " + _identifier(_alias(name, context), dialect)
         offers.add(Suggestion(relation.name, insert, relation.doc or "common table expression", "cte"),
                    name=name, relevance=0)
-    for table in schema.tables:
-        parts = _parts(table.name, dialect)
-        if following_dot or (qualifier and parts[:-1] != qualifier):
-            continue
+    index = table_index(schema, dialect)
+    tables = index.by_namespace.get(qualifier, ()) if qualifier else index.entries
+    for table, parts in (() if following_dot else tables):
         match_name = parts[-1]
         if fresh and not qualifier and len(parts) > 1:
             qualified_name = ".".join(parts)
@@ -407,14 +384,12 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
                                               "table and foreign-key join", "join", end=join_end, table=table.name),
                                    name=parts[-1], relevance=0)
     if not qualifier:
-        schemas = {_parts(table.name, dialect)[0] for table in schema.tables
-                   if len(_parts(table.name, dialect)) > 1}
         # A literal namespace prefix is more useful than another relation's bare
         # name prefix. Keep exact matches, empty slots, and SQL entry unchanged.
         prefix = context.token.casefold()
         if fresh and any(key[0] <= 1 and item.kind == "keyword" for key, _, item in offers.rows):
             prefix = ""
-        for name in schemas:
+        for name in index.namespaces:
             folded = name.casefold()
             relevance = -1 if prefix and folded != prefix and folded.startswith(prefix) else 3
             offers.add(Suggestion(name + ".", _identifier(name, dialect, context.quote) + ("" if following_dot else "."),
@@ -447,7 +422,7 @@ def _catalog_names(document: str, context: Context, schema: SchemaContext, offer
 
 
 def _conflict_targets(document: str, context: Context, schema: SchemaContext, offers: _Offers) -> None:
-    table = schema.table_by_name(context.conflict_table) if context.conflict_table is not None else None
+    table = completion_table(schema, context.conflict_table, "postgres") if context.conflict_table is not None else None
     suffix = _following(document, context.end)
     after_open = context.clause == "conflict_keys"
     if table is None or suffix.startswith(("(", ",", ".")) or (not after_open and re.match(r"ON\b", suffix, re.I)):
@@ -481,34 +456,25 @@ def _functions(document: str, context: Context, schema: SchemaContext,
         return  # The current token is a qualifier, not a routine name.
     call_end = len(document) - len(following) + 1 if has_paren else None
     call_suffix = document[context.end:call_end] if has_paren else "()"
-    available = _routines(schema, dialect)
-    entries = [(routine, _parts(routine.name, dialect)) for routine in available]
-    namespaces: dict[str, set[tuple[str, ...]]] = {}
-    if not qualifier:
-        for routine, parts in entries:
-            namespaces.setdefault(parts[-1], set()).add(parts)
-    for routine, parts in entries:
-        if routine.kind == "syntax":
-            continue
-        if context.clause == "call" and context.call is None:
-            allowed = "table" if dialect_name(dialect) == "duckdb" else "procedure"
-            if dialect_name(dialect) == "sqlite" or routine.kind != allowed:
-                continue
-        elif relation_only:
-            if routine.kind != "table":
-                continue
-        elif routine.kind in {"table", "procedure"}:
-            continue
-        if qualifier and parts[:-1] != qualifier:
-            continue
+    if context.clause == "call" and context.call is None:
+        native = dialect_name(dialect)
+        if native == "sqlite":
+            return
+        kind = "table" if native == "duckdb" else "procedure"
+    else:
+        kind = "table" if relation_only else ""
+    if not explicit and not relation_only and context.clause in {"where", "on", "set_expression", "values"}:
+        return
+    if not explicit and relation_only and schema.routines and not schema.fns:
+        return
+    index = routine_index(schema, dialect)
+    for routine, parts in index.by_kind.get((qualifier or None, kind), ()):
         if not explicit and relation_only and schema.routines and schema.fn_by_name(routine.name) is None:
             continue  # Native table routines stay discoverable by explicit name or namespace.
-        if not explicit and not relation_only and context.clause in {"where", "on", "set_expression", "values"}:
-            continue
         if _match(context.token, parts[-1]) is None:
             continue
         implicit = (len(parts) > 1 and parts[0] in {"pg_catalog", schema.default_schema}
-                    and len(namespaces.get(parts[-1], ())) <= 1)
+                    and parts[-1] not in index.ambiguous)
         if qualifier or len(parts) == 1 or implicit:
             insert = _identifier(parts[-1], dialect, context.quote)
         else:

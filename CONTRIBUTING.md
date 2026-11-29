@@ -54,16 +54,38 @@ Run the smallest relevant tests while working, then include the commands and res
 in your pull request:
 
 ```sh
-uv run pytest -q
+uv run --locked pytest -q
 uv build
 ```
 
-Tests isolate local state and credentials and generate temporary Parquet files.
-Set `PGTUI_TEST_POSTGRES_DSN` to an **isolated test database** to include live
-PostgreSQL checks; otherwise those checks are skipped. D1 tests use the real HTTP
-adapter against a test-only Cloudflare-protocol harness backed by temporary SQLite,
-not a live Cloudflare account. Live database or AI-provider checks require your own
-explicitly authorized test setup; never use production data or someone else's credentials.
+On pushes and pull requests, CI uses Python 3.13 and `uv sync --locked`.
+It gates the default suite, including Textual Pilot, temporary Parquet, and the
+D1 HTTP adapter against a test-only Cloudflare-protocol harness backed by
+temporary SQLite. The default job requires no real database, Cloudflare, or AI
+credentials.
+
+CI also gates the AI stream contract with the locked Pyright checker:
+
+```sh
+uv run --locked pyright d8r/ai/client.py d8r/ai/dbt_setup.py d8r/ai/page_details.py d8r/ai/sql_completion.py tests/test_ai_client.py
+```
+
+This checks the transport, dbt setup, page details, inline SQL completion, and
+transport tests. The Textual chat uses the same stream and is covered by UI
+tests; the chat module is not part of the CLI type gate. Editor Pyright
+diagnostics remain enabled for the whole workspace.
+
+The separate PostgreSQL job starts the isolated Compose service, which builds
+the checksummed PostgreSQL 18.7 source using `postgres.Dockerfile` rather than
+depending on a published `postgres:18.7` tag. With `PGTUI_TEST_POSTGRES_DSN` set
+to your own **isolated test database**, run the same PostgreSQL-focused selection:
+
+```sh
+uv run --locked pytest -q -k 'postgres or probe_does_not_disturb_uncommitted_or_failed_transaction or known_lost_transaction_cannot_resume_in_autocommit or result_samples_do_not_escape_rollback'
+```
+
+Live PostgreSQL checks skip when the DSN is unset. Never use production data or
+someone else's credentials for live database or AI-provider checks.
 
 UI changes should exercise the actual Textual surface through `App.run_test()`/Pilot.
 Keep regression tests deterministic and focused on behavior, not implementation text.

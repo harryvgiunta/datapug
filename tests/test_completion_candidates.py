@@ -779,6 +779,45 @@ def test_schema_prefix_preserves_existing_dot():
     assert not any(item.kind == "table" for item in result.items)
 
 
+def test_catalog_index_narrows_before_the_cap_and_retains_typo_fallback():
+    schema = SchemaContext(
+        tuple(TableDef(f"archive.orders_{i:03}") for i in range(120))
+        + (TableDef('"Sales Data"."Order Items"'),),
+        routines=tuple(RoutineDef(f"archive.project_{i:03}") for i in range(120))
+        + (RoutineDef('"Sales Data"."Project Amount"'),),
+    )
+    result, _ = complete_marked('SELECT * FROM "Sales Data"."Orde|"', schema)
+    assert [item.table for item in result.items] == ['"Sales Data"."Order Items"']
+    result, _ = complete_marked('SELECT "Sales Data"."Porject|"', schema)
+    assert [item.insert for item in result.items] == ['"Project Amount"()']
+
+
+def test_indexed_scope_lookup_preserves_default_schema_and_cte_shadowing():
+    tables = (TableDef('"archive"."orders"', columns=(ColumnDef("archived", "integer"),)),
+              TableDef('"sales"."orders"', columns=(ColumnDef("current_amount", "integer"),)))
+    schema = SchemaContext(tables)
+    ambiguous, _ = complete_marked("SELECT o.| FROM orders o", schema)
+    assert not ambiguous.items
+    preferred = replace(schema, default_schema="sales")
+    result, _ = complete_marked("SELECT o.| FROM orders o", preferred)
+    assert [item.label for item in result.items] == ["o.current_amount"]
+    result, _ = complete_marked("WITH orders AS (SELECT 1 AS projected) SELECT o.| FROM orders o", preferred)
+    assert [item.label for item in result.items] == ["o.projected"]
+
+
+def test_catalog_replacement_does_not_reuse_stale_entries():
+    first = SchemaContext((TableDef("app.records"),), routines=(RoutineDef("app.latest", ("id integer",)),))
+    second = replace(first, tables=(TableDef("app.new_records"),),
+                     routines=(RoutineDef("app.latest", ("owner text",)),))
+    before, _ = complete_marked("SELECT * FROM app.rec|", first)
+    after, _ = complete_marked("SELECT * FROM app.rec|", second)
+    assert [item.table for item in before.items] == ["app.records"]
+    assert [item.table for item in after.items] == ["app.new_records"]
+    for schema, parameter in ((first, "id integer"), (second, "owner text"), (first, "id integer")):
+        result, _ = complete_marked("SELECT app.latest(|", schema)
+        assert result.signature is not None and result.signature.parameters == (parameter,)
+
+
 def test_incomplete_grouping_keeps_oversized_ordinal_bounded(schema):
     result, _ = complete_marked("SELECT id, count(*) FROM users GROUP BY " + "9" * 5000 + ", |", schema)
     assert result.items[0].insert == "id"

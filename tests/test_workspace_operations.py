@@ -118,6 +118,47 @@ async def test_copy_live_page_to_connected_and_saved_workspaces(parquet_source, 
 
 
 @async_test
+async def test_idle_save_coalesces_drafts_while_disk_is_busy_and_exit_flushes_latest(tmp_path, monkeypatch):
+    session = Session(data_dir=tmp_path)
+    app = D8RApp(session)
+    app._WORKSPACE_SAVE_INTERVAL = 0.01
+    started, release = Event(), Event()
+    writes = []
+    save = session._workspace.save
+
+    def stalled_save(document):
+        text = document["document"]
+        writes.append(text)
+        if text == "SELECT 1":
+            started.set()
+            assert release.wait(5), "test did not release workspace writer"
+        save(document)
+
+    async def stage(text):
+        app.editor.load_text(text)
+        async with asyncio.timeout(2):
+            while session.workspace["document"] != text:
+                await asyncio.sleep(0.005)
+
+    async with app.run_test(size=(120, 40)):
+        monkeypatch.setattr(session._workspace, "save", stalled_save)
+        try:
+            await stage("SELECT 1")
+            assert await asyncio.to_thread(started.wait, 2)
+            await stage("SELECT 2")
+            await stage("SELECT 3")
+            assert writes == ["SELECT 1"] and app.editor.text == "SELECT 3"
+        finally:
+            release.set()
+        await app.workers.wait_for_complete()
+        assert writes == ["SELECT 1", "SELECT 3"]
+        app.editor.load_text("SELECT 4")  # No idle timer or Changed event before exit.
+        app.exit()
+
+    assert Session(data_dir=tmp_path).workspace["document"] == "SELECT 4"
+
+
+@async_test
 async def test_refresh_button_discovers_external_changes_without_running_draft(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     app = D8RApp(session)

@@ -37,6 +37,7 @@ pgtui = "d8r.tui.app:main"
 
 [dependency-groups]
 dev = [
+    "pyright==1.1.414",
     "pytest==9.0.3",
 ]
 

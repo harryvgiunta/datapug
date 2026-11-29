@@ -58,7 +58,7 @@ from d8r.dbt_rename import DbtRenamePlan
 from d8r.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                          discover_dbt_project, prepare_dbt_run)
 from d8r.dbt_vars import PROJECT_YAML
-from d8r.engine import POSTGRES_VERSION, DataSource, EngineError, postgres_definition
+from d8r.engine import POSTGRES_VERSION, DataSource, postgres_definition
 from d8r.sql import ColumnDef, format_parameters
 from d8r.themes import COZY_PASTEL
 from d8r.yaml_form import YamlFormError
@@ -74,6 +74,7 @@ from .dbt_setup import DbtSetupScreen
 from .editor_tools import FindBar, format_editor
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .palette import CommandPalette, EditorPane
+from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .query_editor import QueryTextArea
 from .page_details import CopyPageScreen, PageDetails
 from .results import PlanTree, ResultsTable
@@ -331,12 +332,13 @@ class D8RApp(App):
         self._workspace_editor: TextArea | None = None
         self._workspace_timer = None
         self._workspace_edited = 0.0
+        self._workspace_write_pending = False
+        self._workspace_writer_running = False
         self._workspace_status: Static | None = None
         self._workspace_ready = False
         self._workspace_snapshot: dict = {}
         self._autosave_error = ""
-        self._run_task: asyncio.Task[None] | None = None
-        self._cancel_run: Callable[[], None] | None = None
+        self._query_runner = QueryRunner(self.session)
         self._closing = False
         self.function_mode = False
         self._function_started = bool(self.session.workspace.get("function_draft"))
@@ -612,6 +614,7 @@ class D8RApp(App):
 
     def on_unmount(self) -> None:
         self._closing = True
+        self._query_runner.close()
         for palette in self.query(CommandPalette):
             palette.close()
         self._cancel_connection()
@@ -638,17 +641,19 @@ class D8RApp(App):
         try:
             self.session.save_workspace(**changes)
         except ValueError as exc:
-            message = str(exc)
-            if not self._closing and self._workspace_status is not None and self._workspace_status.is_mounted:
-                self._workspace_status.update(message)
-                if message != self._autosave_error:
-                    self.notify(message, title="Workspace could not be saved", severity="error", timeout=15)
-            self._autosave_error = message
+            self._report_workspace_save(str(exc))
             return False
-        self._autosave_error = ""
+        self._report_workspace_save("")
         if self._workspace_ready and not self._closing:
             self._refresh_pages()
         return True
+
+    def _report_workspace_save(self, message: str) -> None:
+        if message and not self._closing and self._workspace_status is not None and self._workspace_status.is_mounted:
+            self._workspace_status.update(message)
+            if message != self._autosave_error:
+                self.notify(message, title="Workspace could not be saved", severity="error", timeout=15)
+        self._autosave_error = message
 
     def _capture_workspace(self) -> None:
         if self._workspace_editor is not None:
@@ -676,9 +681,9 @@ class D8RApp(App):
         if remaining > 0:
             self._workspace_timer = self.set_timer(max(0.01, remaining), self._save_idle_workspace)
         else:
-            self._flush_workspace()
+            self._flush_workspace(background=True)
 
-    def _flush_workspace(self) -> None:
+    def _flush_workspace(self, *, background: bool = False) -> None:
         if self._workspace_timer is not None:
             self._workspace_timer.stop()
             self._workspace_timer = None
@@ -688,16 +693,34 @@ class D8RApp(App):
             self._save_active_dbt_file(self._workspace_snapshot["document"])
             self._capture_workspace()
         if self._workspace_snapshot:
-            pages = self.session.workspace["pages"]
+            page_details = None
             try:
                 details = self.query_one("#page-details", PageDetails)
                 if details.page_id == self._document_identity:
-                    values = details.values()
-                    pages = [{**page, **values} if page["id"] == details.page_id else page
-                             for page in pages]
+                    page_details = details.values()
             except NoMatches:
                 pass  # Exit already flushed the fields before widgets unmounted.
-            self.save_workspace(pages=pages, **self._workspace_snapshot)
+            if not background:
+                self.save_workspace(page_details=page_details, **self._workspace_snapshot)
+                return
+            self.session.stage_workspace(page_details=page_details, **self._workspace_snapshot)
+            self._refresh_pages()
+            self._workspace_write_pending = True
+            if not self._workspace_writer_running:
+                self._workspace_writer_running = True
+                self.run_worker(self._write_idle_workspace(), group="workspace-autosave", exit_on_error=False)
+
+    async def _write_idle_workspace(self) -> None:
+        try:
+            while self._workspace_write_pending and not self._closing:
+                self._workspace_write_pending = False
+                try:
+                    await asyncio.to_thread(self.session.flush_workspace)
+                except ValueError:
+                    pass  # The session retains both the draft and the save error.
+                self._report_workspace_save(self.session.workspace_error)
+        finally:
+            self._workspace_writer_running = False
 
     def _prepare_workspace_switch(self) -> None:
         """Capture outgoing widgets before their source or stable identities change."""
@@ -1187,7 +1210,7 @@ class D8RApp(App):
         ]
 
     def _refresh_header(self) -> None:
-        running = self._cancel_run is not None
+        running = self._query_runner.running
         self.query_one("#cancel-query", Button).display = running
         self.query_one("#run-query", Button).disabled = running
         self.query_one("#explain-query", Button).disabled = running
@@ -1468,7 +1491,7 @@ class D8RApp(App):
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_file)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
         if action == "cancel_operation":
-            return (self._connection_progress is not None or self._cancel_run is not None) and not self._modal_open()
+            return (self._connection_progress is not None or self._query_runner.running) and not self._modal_open()
         if action in {"find_sql", "format_sql", "query_sections"}:
             if not self._workspace_ready or self._modal_open():
                 return False
@@ -1594,74 +1617,36 @@ class D8RApp(App):
         self._cancel_connection()
         for palette in self.query(CommandPalette):
             palette.cancel_ai()
-        stop = Event()
-        interrupt: asyncio.Task | None = None
 
-        def cancel() -> None:
-            nonlocal interrupt
-            if not stop.is_set():
-                stop.set()
-                # psycopg cancellation can itself block on the network.
-                interrupt = asyncio.create_task(asyncio.to_thread(self.session.cancel, source.id))
-                self.query_one("#cancel-query", Button).disabled = True
-                self._set_status(f"{label} cancellation requested · waiting for the driver")
-
-        def dispatch() -> T:
-            if stop.is_set():
-                raise EngineError(f"{label} cancelled before execution")
-            if self.session.source is not workspace_source or self.session.sources.get(source.id) is not source:
-                raise EngineError(f"{label} target changed; nothing was executed")
-            return work(source, stop)
-
-        async def run() -> None:
-            error = ""
-            dispatched = False
-            try:
-                ready = await asyncio.to_thread(self.session.preflight_run, source)
-                if ready and not stop.is_set() and not self._closing:
-                    dispatched = True
-                    result = await asyncio.to_thread(dispatch)
-            except Exception as exc:
-                error = self.session.execution_error(exc, operation=label)
-            finally:
-                # A late interrupt must not land on the *next* query. Keep the
-                # lane until both the actual work and its interrupt have ended.
-                try:
-                    if interrupt is not None:
-                        await interrupt
-                finally:
-                    self.session.busy = ""
-                    self._run_task = self._cancel_run = None
+        def finished(result: QueryResult[T]) -> None:
             if self._closing or not self.is_running:
                 return
             self._refresh_header()
-            if error:
-                self._set_status(error)
-            elif dispatched:
-                publish(source, result)
-            elif stop.is_set():
+            if isinstance(result, QueryFailed):
+                self._set_status(result.message)
+            elif isinstance(result, QueryCompleted):
+                publish(source, result.value)
+            elif result is QueryNotStarted.CANCELLED:
                 self._set_status(f"{label} cancelled before execution")
             elif reconnect:
                 self.reconnect_source(source.id, connected)
             else:
                 self._set_status(f"{label} not started · connection unavailable")
 
-        self.session.busy = f"{label} running"
-        self._cancel_run = cancel
+        work_finished = self._query_runner.start(source, label, work, finished)
         self.query_one("#cancel-query", Button).disabled = False
         self._refresh_header()
         self._set_status(f"{label} · {source.display} · F8 to cancel")
-        self._run_task = asyncio.create_task(run())
-        # Worker teardown stops waiting, not a native write already dispatched.
-        self.run_worker(asyncio.shield(self._run_task), name=label, group="query", exit_on_error=False)
+        self.run_worker(work_finished, name=label, group="query", exit_on_error=False)
 
     @on(Button.Pressed, "#cancel-query")
     def action_cancel_operation(self) -> None:
         if self._connection_progress is not None:
             self._cancel_connection()
             self._set_status("Connection cancelled · nothing executed")
-        elif self._cancel_run is not None:
-            self._cancel_run()
+        elif label := self._query_runner.cancel():
+            self.query_one("#cancel-query", Button).disabled = True
+            self._set_status(f"{label} cancellation requested · waiting for the driver")
 
     @on(Button.Pressed, "#refresh-schema")
     def action_refresh_schema(self) -> None:

@@ -12,6 +12,7 @@ import re
 from d8r.sql import RoutineDef, SchemaContext, SqlError, Token, lex_sql, parameter_types
 from .models import Call, Context, Field, Relation
 from .catalog import continuations_for, functions_for, keywords_for
+from .index import completion_table
 
 _MAX_CHARS = 200_000
 _MAX_TOKENS = 24_000
@@ -231,7 +232,7 @@ class _Model:
                                for f in fields)
             return replace(relation, reference=name, fields=tuple(f for f in fields if f.name),
                            projection_slots=fields if relation.projection_slots is not None else None)
-        table = self.schema.table_by_name(name, dialect=self.dialect)
+        table = completion_table(self.schema, name, self.dialect)
         if table is not None:
             occurrence = object()
             fields = tuple(Field(c.name, c.type, table.name, c.name, c.doc, c.values, occurrence)

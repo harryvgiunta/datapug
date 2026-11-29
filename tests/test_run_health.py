@@ -1,6 +1,7 @@
 """Run preflight, uncertain outcomes, and cancellation across statement boundaries."""
 from __future__ import annotations
 
+import asyncio
 import select
 import socket
 import threading
@@ -14,6 +15,7 @@ from psycopg.pq import TransactionStatus
 
 from d8r.engine import DataSource, EngineError, close_source, execute_sql
 from d8r.engine import datasources
+from d8r.tui.query_runner import QueryCompleted, QueryRunner
 from d8r.tui.session import Session
 from tests.test_native_engine import postgres_source
 
@@ -167,6 +169,54 @@ def test_cancel_stops_queued_statements_while_preserving_completed_work(parquet_
     assert session.history[0].doc == first.doc and len(session.history) == 1
     assert session.run_all(sql, cancel_event=cancelled)[0].error
     assert session.run("SELECT n FROM effects").rows == [[1]]
+
+
+def test_query_lane_stays_reserved_until_interrupt_finishes_after_observer_cancels(parquet_source, monkeypatch):
+    session = Session({parquet_source.id: parquet_source})
+    runner = QueryRunner(session)
+    work_started, end_work, work_finished, interrupt_started, end_interrupt = (threading.Event() for _ in range(5))
+
+    def work(source, stop):
+        work_started.set()
+        assert end_work.wait(5)
+        result = session.run("SELECT 42", record=False)
+        work_finished.set()
+        return result
+
+    def interrupt(source):
+        assert source is parquet_source
+        interrupt_started.set()
+        assert end_interrupt.wait(5)
+
+    monkeypatch.setattr("d8r.tui.query_runner.cancel_source", interrupt)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        published = loop.create_future()
+
+        def publish(outcome):
+            assert end_interrupt.is_set()
+            published.set_result(outcome)
+
+        observer = runner.start(parquet_source, "Query", work, publish)
+        try:
+            assert await asyncio.to_thread(work_started.wait, 2)
+            assert runner.cancel() == "Query"
+            assert await asyncio.to_thread(interrupt_started.wait, 2)
+            observer.cancel()
+            end_work.set()
+            assert await asyncio.to_thread(work_finished.wait, 2)
+            assert runner.running and session.busy and not published.done()
+            with pytest.raises(RuntimeError, match="connection is already reserved"):
+                runner.start(parquet_source, "Other query", work, published.set_result)
+        finally:
+            end_work.set()
+            end_interrupt.set()
+        result = await asyncio.wait_for(published, 2)
+        assert isinstance(result, QueryCompleted) and result.value.rows == [[42]]
+        assert not session.busy
+
+    asyncio.run(exercise())
 
 
 def test_preflight_never_probes_d1_or_a_replaced_source(d1_source, d1_harness):

@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -495,7 +495,7 @@ async def run_turn(
     *,
     max_output_tokens: int | None = None,
     on_usage: UsageCallback | None = None,
-) -> AsyncIterator[AIEvent]:
+) -> AsyncGenerator[AIEvent, None]:
     """Stream a turn; only normal iterator exhaustion makes the answer complete.
 
     Text may include narration before a tool round. The final assistant message
@@ -518,7 +518,8 @@ async def run_turn(
     them before display or retention.
     Usage callbacks report each dispatched attempt ("request") and the last known
     provider counts once at its close ("usage"). They include failed/cancelled
-    attempts and all tool rounds; the consumer must close an abandoned iterator.
+    attempts and all tool rounds. Use ``contextlib.aclosing()`` to ensure the
+    stream is closed if consumption ends early.
     """
     try:
         config.validate()
@@ -574,7 +575,6 @@ async def run_turn(
                     payload["messages"] = [system, *messages[1:]]
                 else:
                     payload["messages"] = [{"role": "system", "content": guidance}, *messages]
-            failure: _Retryable | None = None
             request_number += 1
             yield AIEvent("diagnostic", f"Request {request_number}: {rounds}/{config.max_tool_rounds} tool rounds used; "
                           f"tools {'disabled' if rounds >= config.max_tool_rounds or not tools else 'available'}. "
@@ -585,6 +585,7 @@ async def run_turn(
             usage = AIUsage()
             if on_usage is not None:
                 on_usage("request", None)
+            outcome: tuple[dict, list[tuple[str, dict]]] | _Retryable
             try:
                 async with asyncio.timeout(config.timeout) as deadline:
                     async with client.stream("POST", url, headers=headers, json=payload) as response:
@@ -619,9 +620,9 @@ async def run_turn(
                                 yield AIEvent("text", text)
                         if not done:
                             raise AIError("The AI stream was interrupted before completion; no proposal is available.")
-                        message, requests = state.complete()
+                        outcome = state.complete()
             except _Retryable as exc:
-                failure = exc
+                outcome = exc
             except AIError as exc:
                 yield AIEvent("diagnostic", f"Request {request_number}: {exc}")
                 if state.started:
@@ -632,20 +633,21 @@ async def run_turn(
                 if state.started:
                     yield AIEvent("diagnostic", state.diagnostic())
                     raise AIError(reason + " The partial answer was discarded; retry manually.") from None
-                failure = _Retryable(reason)
+                outcome = _Retryable(reason)
             except httpx.HTTPError:
                 raise AIError("The AI request failed.") from None
             finally:
                 if on_usage is not None:
                     on_usage("usage", usage)
-            if failure is not None:
+            if isinstance(outcome, _Retryable):
                 if retries >= config.max_attempts - 1:
-                    raise AIError(failure.message + " Automatic attempts exhausted.") from None
-                delay = min(MAX_RETRY_DELAY, max(2.0 ** retries, failure.delay))
+                    raise AIError(outcome.message + " Automatic attempts exhausted.") from None
+                delay = min(MAX_RETRY_DELAY, max(2.0 ** retries, outcome.delay))
                 retries += 1
                 yield AIEvent("status", f"Retrying AI request in {delay:g}s ({retries + 1}/{config.max_attempts}).")
                 await asyncio.sleep(delay)
                 continue
+            message, requests = outcome
             yield AIEvent("diagnostic", "Completed assistant response:\n" + (message.get("content") or "[Tool calls only]"))
             for tool_call, (name, arguments) in zip(message.get("tool_calls", []), requests):
                 yield AIEvent("diagnostic", f"Requested tool {tool_call['id']} ({name}):\n"

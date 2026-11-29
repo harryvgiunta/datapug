@@ -23,7 +23,7 @@ from math import isfinite
 from os.path import normcase
 from pathlib import Path
 from sys import getsizeof
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from typing import TextIO
 from uuid import uuid4
 
@@ -269,7 +269,11 @@ class Session:
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         self._workspace = WorkspaceStore(self._memory.path.parent)
+        # The disk writer may take the state lock, never the other way around.
         self._workspace_lock = RLock()
+        self._workspace_write_lock = Lock()
+        self._workspace_revision = 0
+        self._written_workspace_revision = -1
         self.workspace = deepcopy(self._workspace.document)
         if self.workspace["document"] is None:
             self.workspace["document"] = ""
@@ -653,17 +657,22 @@ class Session:
         if default_rows is not None:
             self.default_rows = default_rows
 
-    def save_workspace(self, *, dbt_views: dict[str, str | bool] | None = None,
-                       dbt_file: dict[str, str] | None = None, **changes) -> None:
-        """Merge owned fields under one lock; failures preserve the live draft."""
+    def save_workspace(self, **changes) -> None:
+        self.stage_workspace(**changes)
+        self.flush_workspace()
+
+    def stage_workspace(self, *, dbt_views: dict[str, str | bool] | None = None,
+                        dbt_file: dict[str, str] | None = None,
+                        page_details: dict[str, str] | None = None, **changes) -> None:
+        """Publish a new in-memory snapshot without waiting for the disk writer."""
         with self._workspace_lock:
             document = {**self.workspace, **deepcopy(changes)}
             if document["document"] is not None:
                 page = next((page for page in document["pages"]
                              if page["id"] == document["document_id"]), None)
-                snapshot = {"title": "", "description": "", **(page or {}), "id": document["document_id"],
-                            **{key: deepcopy(document[key]) for key in
-                               ("document", "cursor", "source", "dialect")}}
+                snapshot = {"title": "", "description": "", **(page or {}), **(page_details or {}),
+                            "id": document["document_id"], **{key: deepcopy(document[key]) for key in
+                            ("document", "cursor", "source", "dialect")}}
                 if dbt_views is not None:
                     snapshot["dbt_views"] = dict(dbt_views)
                 if dbt_file is not None:
@@ -696,13 +705,24 @@ class Session:
                     }
             document["sources"] = sources
             self.workspace = document
-            if document == self._workspace.document and not self.workspace_error:
+            self._workspace_revision += 1
+
+    def flush_workspace(self) -> None:
+        """Serialize writers, then capture the latest snapshot; no state lock during I/O."""
+        with self._workspace_write_lock:
+            with self._workspace_lock:
+                document = self.workspace
+                revision = self._workspace_revision
+            if not self.workspace_error and (revision == self._written_workspace_revision
+                                             or document == self._workspace.document):
+                self._written_workspace_revision = revision
                 return
             try:
                 self._workspace.save(document)
             except ValueError as exc:
                 self.workspace_error = str(exc)
                 raise
+            self._written_workspace_revision = revision
             self.workspace_error = ""
 
     def ai_usage(self, source_key: str | None = None) -> dict:
@@ -719,12 +739,12 @@ class Session:
             counts = usage.setdefault(source_key, empty_ai_usage())[kind]
             for field, amount in increments.items():
                 counts[field] += amount
-            try:
-                self.save_workspace(ai_usage=usage)
-            except ValueError:
-                # Preserve the live counters like history and editor drafts. An
-                # accounting write failure cannot fail or retry a provider call.
-                pass
+            self.stage_workspace(ai_usage=usage)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            # Accounting failure cannot fail or retry a provider call.
+            pass
 
     def ai_usage_recorder(self, source_key: str, kind: str) -> UsageCallback:
         """One recorder per logical submission; count the first chat dispatch as a turn."""
@@ -767,25 +787,27 @@ class Session:
                 chats.pop(key, None)
             else:
                 chats[key] = deepcopy(chat)
-            self.save_workspace(chats=chats)
+            self.stage_workspace(chats=chats)
+        self.flush_workspace()
 
     def delete_chats(self, keys: list[str]) -> None:
         """Keep removals in memory on failure, so later autosaves cannot revive them."""
         with self._workspace_lock:
             removed = set(keys)
-            self.save_workspace(chats={key: chat for key, chat in self.workspace["chats"].items()
-                                       if key not in removed})
+            self.stage_workspace(chats={key: chat for key, chat in self.workspace["chats"].items()
+                                        if key not in removed})
+        self.flush_workspace()
 
     def _record_history(self, entry: HistoryEntry, outcome: RunOutcome) -> None:
         with self._workspace_lock:
             self._history.insert(0, entry)
             self.history_for(entry.target).insert(0, entry)
-            try:
-                self.save_workspace(history=[asdict(item) for item in self._history])
-            except ValueError as exc:
-                # The query already ran. A disk error must not suggest a retry
-                # of potentially stateful work or throw away its result.
-                outcome.status += f" · history not saved: {exc}"
+            self.stage_workspace(history=[asdict(item) for item in self._history])
+        try:
+            self.flush_workspace()
+        except ValueError as exc:
+            # SQL already ran; a disk error must not suggest retrying it.
+            outcome.status += f" · history not saved: {exc}"
 
 
     @staticmethod

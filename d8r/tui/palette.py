@@ -19,10 +19,13 @@ from textual.message import Message
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from d8r.ai.client import AIConfig
 from d8r.completion.engine import complete
 from d8r.completion.context import analyze, command_span
 from d8r.completion.models import Completion, Field, Signature
+from d8r.engine import DataSource
 from d8r.keybindings import DEFAULT_COMPLETION_KEYS, is_typing_key, key_label
+from d8r.sql import SchemaContext
 from .query_editor import QueryTextArea
 from .session import Session
 
@@ -181,6 +184,35 @@ class CompletionDetails(VerticalScroll):
         event.stop()
 
 
+@dataclass(frozen=True, slots=True)
+class _CompletionTarget:
+    # Keep both objects alive, but compare by identity rather than catalog contents.
+    source: DataSource = field(compare=False, repr=False)
+    schema: SchemaContext = field(compare=False, repr=False)
+    source_identity: int
+    schema_identity: int
+    parameters: tuple[str, ...]
+    provider: AIConfig = field(repr=False)
+    page: str | None
+    function_draft: str | None
+    function_mode: bool
+    intellisense: bool
+    ai_completion: bool
+    allow_schema: bool
+    document_load: int
+    dismissal: int
+    provider_revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CompletionSnapshot:
+    target: _CompletionTarget
+    document: str
+    caret: tuple[int, int]
+    user_edit: int
+    selection: int
+
+
 class CommandPalette(OptionList):
     """An unfocusable list with a bounded, plain-text documentation/preview surface."""
     can_focus = False
@@ -191,7 +223,8 @@ class CommandPalette(OptionList):
             super().__init__()
 
     class ValuesRequested(Message):
-        def __init__(self, palette: CommandPalette, source, table: str, column: str, snapshot: tuple) -> None:
+        def __init__(self, palette: CommandPalette, source: DataSource, table: str, column: str,
+                     snapshot: _CompletionSnapshot) -> None:
             super().__init__()
             self.palette = palette
             self.source = source
@@ -234,7 +267,7 @@ class CommandPalette(OptionList):
         self._detail_lines = 0
         self._generation = 0
         self._ai_task: asyncio.Task | None = None
-        self._ai_snapshot: tuple | None = None
+        self._ai_snapshot: _CompletionSnapshot | None = None
         self._ai_status = ""
         self._last_document = ""
         self._edit_serial = 0
@@ -274,20 +307,25 @@ class CommandPalette(OptionList):
     def _parameters(self) -> tuple[str, ...]:
         return tuple(self.parameters()) if self.parameters is not None else ()
 
-    def _snapshot(self) -> tuple:
+    def _snapshot(self) -> _CompletionSnapshot:
         editor = self.editor
         with self.session.target_source(self.source_id):
             source = self.session.source
             schema = self.session.schema
-            schema_identity = id(schema)
-            return (editor.text, editor.cursor_location, source, id(source), schema, schema_identity,
-                    tuple(schema.fns), self._parameters(), self.session.ai_config,
-                    getattr(self.app, "_document_identity", None),
-                    getattr(getattr(self.app, "function_editor", None), "_draft_identity", None),
-                    getattr(self.app, "function_mode", False), self.session.intellisense,
-                    self.session.ai_completion, self.session.ai_allow_schema_refreshes,
-                    getattr(editor, "user_edit_serial", 0), getattr(editor, "document_load_serial", 0),
-                    getattr(editor, "selection_revision", 0), self._close_generation, self.session.ai_provider_revision)
+            target = _CompletionTarget(
+                source=source, schema=schema, source_identity=id(source), schema_identity=id(schema),
+                parameters=self._parameters(), provider=self.session.ai_config,
+                page=getattr(self.app, "_document_identity", None),
+                function_draft=getattr(getattr(self.app, "function_editor", None), "_draft_identity", None),
+                function_mode=getattr(self.app, "function_mode", False),
+                intellisense=self.session.intellisense, ai_completion=self.session.ai_completion,
+                allow_schema=self.session.ai_allow_schema_refreshes,
+                document_load=getattr(editor, "document_load_serial", 0), dismissal=self._close_generation,
+                provider_revision=self.session.ai_provider_revision,
+            )
+        return _CompletionSnapshot(target, editor.text, editor.cursor_location,
+                                   getattr(editor, "user_edit_serial", 0),
+                                   getattr(editor, "selection_revision", 0))
 
     def _eligible(self, *, ai: bool = False, allow_commands: bool = False) -> bool:
         editor = self.editor
@@ -434,25 +472,21 @@ class CommandPalette(OptionList):
         self._show(view)
         return self._accept(choices[0])
 
-    def values_current(self, snapshot: tuple) -> bool:
+    def values_current(self, snapshot: _CompletionSnapshot) -> bool:
         """Guard asynchronous cached-value publication without initiating a read."""
         return self.local_completion is None and self._eligible() and self._snapshot() == snapshot
 
-    def values_ready(self, snapshot: tuple, source, table: str, column: str) -> bool:
+    def values_ready(self, snapshot: _CompletionSnapshot, source: DataSource, table: str, column: str) -> bool:
         """Publish an explicit read even if typing continued, never after retarget/dismissal."""
         if self.local_completion is not None or not self._eligible():
             return False
         current = self._snapshot()
-        # Only document, caret, user-edit serial and selection revision may advance.
-        # Source/schema, page/draft, load revision, settings and close generation stay fixed.
-        if (len(current) != len(snapshot) or current[2] is not source
-                or any(old != new for index, (old, new) in enumerate(zip(snapshot, current))
-                       if index not in (0, 1, 15, 17))
-                or current[0] != snapshot[0] and current[15] <= snapshot[15]):
+        # Explicit reads may follow real typing and caret moves, but not a new target or document load.
+        if (current.target.source is not source or current.target != snapshot.target
+                or current.document != snapshot.document and current.user_edit <= snapshot.user_edit):
             return False
-        with self.session.target_source(self.source_id):
-            context = analyze(self.editor.text, _offset(self.editor.text, self.editor.cursor_location),
-                              self.session.schema, dialect=source.dialect, parameters=self._parameters())
+        context = analyze(current.document, _offset(current.document, current.caret), current.target.schema,
+                          dialect=source.dialect, parameters=current.target.parameters)
         field = context.value_field
         if context.blocked or field is None or (field.table, field.column) != (table, column):
             return False
@@ -536,7 +570,7 @@ class CommandPalette(OptionList):
             if generation == self._generation:
                 self._ai_task = None
 
-    def _ai_current(self, generation: int, snapshot: tuple | None) -> bool:
+    def _ai_current(self, generation: int, snapshot: _CompletionSnapshot | None) -> bool:
         return (generation == self._generation and snapshot is not None
                 and self._eligible(ai=True) and self._snapshot() == snapshot)
 
