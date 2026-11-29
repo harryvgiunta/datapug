@@ -6,17 +6,19 @@ persists credentials and transfers connection ownership to the workspace.
 from __future__ import annotations
 
 import asyncio
+from uuid import uuid4
 
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from d8r.credentials import CredentialError
 from d8r.engine import DataSource, EngineError
-from .connection import CONNECTION_TIMEOUT, ConnectionStatus, build_connection, release_source
+from .connection import CONNECTION_TIMEOUT, ConnectionStatus, build_connection, build_saved_source, release_source
 
 
 class AddSourceModal(ModalScreen):
@@ -25,13 +27,20 @@ class AddSourceModal(ModalScreen):
     BINDINGS = [Binding("escape,f8", "cancel", "Cancel connection")]
     CONNECTION_TIMEOUT = CONNECTION_TIMEOUT
 
-    def __init__(self, session, *, profile: dict | None = None, backend: str | None = None, **kwargs) -> None:
+    def __init__(self, session, *, profile: dict | None = None, backend: str | None = None,
+                 templates: dict[str, dict] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
         self._initial_profile = dict(profile) if profile else None
         self._backend = backend
-        self._postgres_profiles = list(session.postgres_profiles)
-        self._d1_profiles = list(session.d1_profiles)
+        self._templates = templates or {}
+        self._template_key = next(iter(self._templates), "")
+        if self._templates and (active := session.source_key()) in self._templates:
+            self._template_key = active
+        self._clone_id = uuid4().hex if self._templates else ""
+        self._profile_ids: dict[str, str] = {}
+        self._postgres_profiles = [] if self._templates else list(session.postgres_profiles)
+        self._d1_profiles = [] if self._templates else list(session.d1_profiles)
         self._built: tuple[tuple[str, ...], DataSource] | None = None
         self._worker = None
         self._generation = 0
@@ -46,16 +55,24 @@ class AddSourceModal(ModalScreen):
         from .settings import binding_tooltip
 
         with VerticalScroll(id="add-source"):
-            yield Label("Connect saved data source" if self._initial_profile else "Add a data source", id="add-source-title")
-            yield Static("Connect PostgreSQL, Cloudflare D1 or one local Parquet file. Remember stores credentials "
-                         "in your system keyring; uncheck it for this session only. Test and Cancel save nothing. "
-                         "Workspace query text is local plaintext.", id="add-source-note", markup=False)
+            title = "Connect saved data source" if self._initial_profile else "Add a data source"
+            yield Label("Clone connection" if self._templates else title, id="add-source-title")
+            note = ("Copy connection settings into a new workspace. Passwords, tokens and query pages are not copied. "
+                    "Edit the fields, then Add to connect." if self._templates else
+                    "Connect PostgreSQL, Cloudflare D1 or one local Parquet file. Remember stores credentials "
+                    "in your system keyring; uncheck it for this session only. Test and Cancel save nothing. "
+                    "Workspace query text is local plaintext.")
+            yield Static(note, id="add-source-note", markup=False)
+            if self._templates:
+                yield Label("Copy settings from workspace", classes="field-label")
+                yield Select([(Content(self._template_label(p)), key) for key, p in self._templates.items()],
+                             value=self._template_key, allow_blank=False, id="source-template")
             yield Label("Source type", classes="field-label")
-            backend = self._backend or {"parquet": "parquet", "d1-live": "d1"}.get(
-                (self._initial_profile or {}).get("kind"), "postgres")
+            initial = self._templates.get(self._template_key) or self._initial_profile or {}
+            backend = self._backend or self._backend_for(initial)
             yield Select([("PostgreSQL", "postgres"), ("Local Parquet · DuckDB", "parquet"),
                           ("Cloudflare D1", "d1")], value=backend,
-                         allow_blank=False, disabled=self._backend is not None, id="source-backend")
+                         allow_blank=False, disabled=self._backend is not None or bool(self._templates), id="source-backend")
             with Vertical(id="parquet-fields"):
                 yield Static("Open one existing local .parquet or .pq file without copying or changing it. "
                              "Add remembers its path and display name. Query it with SELECT * FROM data LIMIT 50.", markup=False)
@@ -65,10 +82,11 @@ class AddSourceModal(ModalScreen):
                 yield Static("Queries run natively with your role's permissions, including writes and transactions. "
                              "Use a restricted role when appropriate. For remote servers, verify-full checks the "
                              "TLS certificate and hostname.", id="postgres-setup-help", markup=False)
-                yield Label("Saved PostgreSQL connection", classes="field-label")
-                yield Select([(f"{profile['display']} · {profile['database']}", index)
-                              for index, profile in enumerate(self._postgres_profiles)],
-                             prompt="New connection", id="postgres-profile")
+                if not self._templates:
+                    yield Label("Saved PostgreSQL connection", classes="field-label")
+                    yield Select([(f"{profile['display']} · {profile['database']}", index)
+                                  for index, profile in enumerate(self._postgres_profiles)],
+                                 prompt="New connection", id="postgres-profile")
                 for name, label, default in (("host", "Host", "localhost"), ("port", "Port", "5432"),
                                               ("database", "Database", ""), ("user", "User", ""),
                                               ("password", "Password", ""), ("schema", "Schema", "public")):
@@ -82,10 +100,11 @@ class AddSourceModal(ModalScreen):
                 yield Static("Cloudflare D1 runs native SQLite with your token's permissions. "
                              "Session transactions, temporary tables and LATERAL are not supported. "
                              "Cancellation cannot guarantee remote rollback.", markup=False)
-                yield Label("Saved Cloudflare D1 connection", classes="field-label")
-                yield Select([(f"{profile['display']} · {profile['database']}", index)
-                              for index, profile in enumerate(self._d1_profiles)],
-                             prompt="New connection", id="d1-profile")
+                if not self._templates:
+                    yield Label("Saved Cloudflare D1 connection", classes="field-label")
+                    yield Select([(f"{profile['display']} · {profile['database']}", index)
+                                  for index, profile in enumerate(self._d1_profiles)],
+                                 prompt="New connection", id="d1-profile")
                 yield Label("Cloudflare account ID", classes="field-label")
                 yield Input(placeholder="32-character account ID", id="d1-account")
                 yield Label("Database name or UUID", classes="field-label")
@@ -94,7 +113,7 @@ class AddSourceModal(ModalScreen):
                 yield Input(password=True, id="d1-token")
             yield Label("Display name", classes="field-label")
             yield Input(placeholder="optional source label", id="display-name")
-            yield Checkbox("Remember credentials in system keyring", value=True, id="remember-credentials")
+            yield Checkbox("Remember credentials in system keyring", value=not self._templates, id="remember-credentials")
             yield Static(self.session.credential_warning, markup=False)
             yield Static("", id="add-source-message", markup=False)
             with Horizontal(id="add-source-buttons"):
@@ -109,23 +128,68 @@ class AddSourceModal(ModalScreen):
         from .settings import binding_tooltip
 
         self.query_one(ConnectionStatus).query_one(Button).tooltip = binding_tooltip(self.BINDINGS, "cancel")
-        if self._initial_profile:
+        if self._templates:
+            self._load_template(self._template_key)
+        elif self._initial_profile:
             with self.prevent(Input.Changed, Select.Changed):
-                if self._initial_profile.get("kind") == "parquet":
-                    self.query_one("#parquet-path", Input).value = self._initial_profile["path"]
-                    self.query_one("#display-name", Input).value = self._initial_profile.get("display", "")
-                elif self._initial_profile.get("kind") == "d1-live":
-                    self._fill_d1_profile(self._initial_profile)
-                else:
-                    self._fill_postgres_profile(self._initial_profile)
+                self._fill_profile(self._initial_profile)
             self._reconnect_fields = None if self._credentials_missing else self._fields()
-        self._show_backend(focus=True)
+        self._show_backend(focus=not self._templates)
+        if self._templates:
+            self.query_one("#source-template", Select).focus()
         self._observed_fields = self._fields()
         if self._credentials_missing:
             d1 = self.query_one("#source-backend", Select).value == "d1"
             self._message("Saved credentials are unavailable. Re-enter the token to connect." if d1 else
                           "Saved credentials are unavailable. Re-enter the password to connect.", error=True)
             self.query_one("#d1-token" if d1 else "#postgres-password", Input).focus()
+
+    @staticmethod
+    def _backend_for(profile: dict) -> str:
+        return {"parquet": "parquet", "d1-live": "d1"}.get(profile.get("kind"), "postgres")
+
+    @staticmethod
+    def _template_label(profile: dict) -> str:
+        detail = (f"{profile['user']}@{profile['host']}:{profile['port']}/{profile['database']}"
+                  if profile["kind"] == "postgres-live" else profile.get("database") or profile["path"])
+        return f"{profile['display']} · {detail}"
+
+    def _fill_profile(self, profile: dict) -> None:
+        backend = self._backend_for(profile)
+        if backend == "parquet":
+            self._profile_ids[backend] = profile.get("workspace_id", "")
+            self.query_one("#parquet-path", Input).value = profile["path"]
+            self.query_one("#display-name", Input).value = profile.get("display", "")
+        elif backend == "d1":
+            self._fill_d1_profile(profile)
+        else:
+            self._fill_postgres_profile(profile)
+
+    def _load_template(self, key: str) -> None:
+        self._template_key = key
+        profile = self._templates[key]
+        base = name = f"Copy of {profile['display']}"
+        names = {p["display"].casefold() for p in self._templates.values()}
+        suffix = 2
+        while name.casefold() in names:
+            name = f"{base} ({suffix})"
+            suffix += 1
+        with self.prevent(Input.Changed, Select.Changed, Checkbox.Changed):
+            self.query_one("#source-backend", Select).value = self._backend_for(profile)
+            self.query_one("#postgres-password", Input).value = ""
+            self.query_one("#d1-token", Input).value = ""
+            self.query_one("#remember-credentials", Checkbox).value = False
+            self._fill_profile({**profile, "display": name})
+        self._reconnect_fields = None  # Add always owns a new profile, never a reconnect.
+        self._observed_fields = self._fields()
+        self._show_backend()
+        self._message("")
+
+    @on(Select.Changed, "#source-template")
+    def _template_selected(self, event: Select.Changed) -> None:
+        if not self._connection_form_closed and event.value in self._templates and event.value != self._template_key:
+            self._invalidate()
+            self._load_template(event.value)
 
     def _show_backend(self, *, focus: bool = False) -> None:
         backend = self.query_one("#source-backend", Select).value
@@ -158,6 +222,7 @@ class AddSourceModal(ModalScreen):
         return dict(zip(("host", "port", "database", "user", "password", "schema", "sslmode"), fields[3:10]))
 
     def _fill_postgres_profile(self, profile: dict) -> None:
+        self._profile_ids["postgres"] = profile.get("workspace_id", "")
         self._credentials_missing = bool(profile.get("credentials_missing"))
         defaults = {"host": "localhost", "port": "5432", "schema": "public"}
         for name in ("host", "port", "database", "user", "password", "schema"):
@@ -172,6 +237,7 @@ class AddSourceModal(ModalScreen):
         return {"account_id": fields[11].strip(), "database": fields[12].strip(), "api_token": fields[13]}
 
     def _fill_d1_profile(self, profile: dict) -> None:
+        self._profile_ids["d1"] = profile.get("workspace_id", "")
         self._credentials_missing = bool(profile.get("credentials_missing"))
         for field, key in (("account", "account_id"), ("database", "database"), ("token", "api_token")):
             self.query_one(f"#d1-{field}", Input).value = profile.get(key, "")
@@ -276,23 +342,25 @@ class AddSourceModal(ModalScreen):
         self._message("Saved credentials unavailable; re-enter the token." if self._credentials_missing else
                       "Saved connection loaded. Test or Add to connect." if profile else "")
 
-    def _build(self, fields: tuple[str, ...]) -> DataSource:
-        if fields[0] == "parquet":
-            return self.session.build_parquet_source(fields[2], fields[1])
-        if fields[0] == "d1":
-            profile = self._d1_profile(fields)
+    def _connection_profile(self, fields: tuple[str, ...]) -> dict:
+        backend = fields[0]
+        if backend == "parquet":
+            profile = {"kind": "parquet", "path": fields[2]}
+        elif backend == "d1":
+            profile = {"kind": "d1-live", **self._d1_profile(fields)}
             if self._credentials_missing and not profile["api_token"]:
                 raise CredentialError("Re-enter the missing API token before connecting.")
-            return self.session.build_d1_source(**profile, display=fields[1])
-        profile = self._postgres_profile(fields)
-        if self._credentials_missing and not profile["password"]:
-            raise CredentialError("Re-enter the missing password before connecting.")
-        if not all(profile[key] for key in ("host", "port", "database", "user", "schema")):
-            raise ValueError("Host, port, database, user and schema are required.")
-        port = int(profile.pop("port"))
-        if not 1 <= port <= 65535:
-            raise ValueError("Port must be between 1 and 65535.")
-        return self.session.build_postgres_source(**profile, port=port, display=fields[1] or None)
+        else:
+            profile = {"kind": "postgres-live", **self._postgres_profile(fields)}
+            if self._credentials_missing and not profile["password"]:
+                raise CredentialError("Re-enter the missing password before connecting.")
+            if not all(profile[key] for key in ("host", "port", "database", "user", "schema")):
+                raise ValueError("Host, port, database, user and schema are required.")
+            if not 1 <= int(profile["port"]) <= 65535:
+                raise ValueError("Port must be between 1 and 65535.")
+        if workspace_id := self._clone_id or self._profile_ids.get(backend):
+            profile["workspace_id"] = workspace_id
+        return {**profile, "display": fields[1]}
 
     def _begin(self, add: bool) -> None:
         if self._connection_form_closed or self._busy:
@@ -310,21 +378,21 @@ class AddSourceModal(ModalScreen):
         def current() -> bool:
             return not self._connection_form_closed and generation == self._generation and fields == self._fields()
         try:
+            profile = self._connection_profile(fields)
             if self._built is not None and self._built[0] == fields:
                 source = self._built[1]
             else:
-                source = await build_connection(lambda: self._build(fields), timeout=self.CONNECTION_TIMEOUT)
+                source = await build_connection(lambda: build_saved_source(self.session, profile=profile),
+                                                timeout=self.CONNECTION_TIMEOUT)
                 if not current():
                     release_source(source)
                     return
                 self._built = (fields, source)
             if add:
                 if source.kind == "postgres-live" and fields != self._reconnect_fields:
-                    profile = self._postgres_profile(fields)
                     profile["display"] = source.display
                     self.session.remember_postgres(profile, persist=fields[10] == "remember")
                 if source.kind == "d1-live" and fields != self._reconnect_fields:
-                    profile = self._d1_profile(fields)
                     profile.update(source.d1)
                     profile["display"] = source.display
                     self.session.remember_d1(profile, persist=fields[10] == "remember")

@@ -110,13 +110,24 @@ The editor sends PostgreSQL SQL directly through psycopg, D1 SQLite SQL through
 Cloudflare's REST API, or DuckDB SQL to the selected Parquet source. The source
 determines the language; there is no independent dialect selector. PostgreSQL accepts
 native queries, writes, DDL, transactions, temporary tables and server routines.
-Statements execute in document order and stop at the first failure. PostgreSQL and
-DuckDB support explicit transactions; D1 does not keep transactions across HTTP
-requests. A failed statement does not undo earlier committed work.
+Statements run in document order and stop at the first failure. On PostgreSQL and
+DuckDB, standalone table writes autocommit. Use `BEGIN` to group writes, including
+`UPDATE`: `COMMIT` publishes them together and `ROLLBACK` discards them. You can
+finish the transaction in a later Run on the same connection. A rollback cannot
+undo an earlier commit. D1 does not support session transactions across HTTP requests.
 
 Click the database name at the top left of the query workspace to switch sources.
 The list lines up with the database field's left edge, below the query toolbar.
 Clicking **Run SQL** or visible SQL outside the list dismisses it and acts on the same click.
+
+Choose **Clone connection…** from the database menu or **Settings → Data sources**
+to start from an existing workspace. The form defaults to the current connection;
+you can also pick a saved connection without connecting to it. For example, keep
+the PostgreSQL host and database, change the user, and enter that user's password.
+Passwords and D1 tokens start blank; check **Remember** to save the new credential.
+**Test connection** and **Cancel** save nothing. **Add** opens a separate workspace
+with a blank query page, even if you keep the same target. The original connection,
+pages, and history stay intact. Cloning a Parquet connection does not copy the file.
 
 To reuse a query in another environment, click **Copy Page To WS** next to the
 database selector and choose the destination. Its **Pages** list gets a new,
@@ -142,8 +153,10 @@ is the page size: 50 initially, at most 10,000 (zero uses 10,000). The editor
 and history retain your SQL. No `COUNT(*)` is added. PostgreSQL fetches one page
 plus one lookahead row through a forward-only cursor, then closes it.
 Writes (including modifying CTEs and `RETURNING`) and locking statements run
-once, natively. Reads inside your own transaction stay in that transaction and
-do not offer navigation. **Shift+F5** requires one read-only statement. Use
+once, natively. The preview size does not limit how many rows are changed.
+Reads inside your transaction stay on that connection and are not pageable.
+PostgreSQL finishes native reads even if a view updates rows beyond the preview.
+**Shift+F5** requires one read-only statement. Use
 **Ctrl+Shift+F5** for an explicit native run, e.g. for a side-effecting function;
 a rejected paged read is never automatically retried as a native command.
 
@@ -434,9 +447,12 @@ artifacts or switch the active database connection.
   predicate is incomplete, even before an existing `WHERE`. Suggestions use the
   local project index and cached catalog; typing does not run dbt or query the database.
 - Hover over a relation, column, or `SELECT *`, or press **F9** at the caret,
-  to inspect known schema and types. **Shift+F9** expands `*` in the draft only
-  when the complete projection is known. YAML can document a partial schema;
-  unknown columns and types are not invented.
+  to inspect known schema and types. Relation previews color data types using the
+  current theme; move the pointer into the preview and scroll to inspect the other
+  fields. The preview remains bounded and indicates when its 512-field limit is
+  reached. Click its linked heading to open the indexed model SQL or source YAML.
+  **Shift+F9** expands `*` in the draft only when the complete projection is known.
+  YAML can document a partial schema; unknown columns and types are not invented.
 
 ### Rename a model or output column
 
@@ -543,6 +559,10 @@ Switching views is undoable. Compiled SQL is read-only, and switching back
 restores the original Jinja without rewriting the model. Literal conversions
 remain editable: switch back to dbt to normalize mapped relations and autosave
 edits to a templated model.
+The **dbt project file** badge and path stay visible in either view and after
+restoring the page. SQL preview edits remain in Pages until converted back to the
+authored template; they do not overwrite the Jinja file. Disabled dbt workspaces
+retain the linked file badge and show the read-only draft.
 
 ### Assistant skills
 
@@ -623,11 +643,17 @@ older builds did not write a durable snapshot that could be recovered retroactiv
   Table and column slots still prioritize matching names; typo/subsequence matches
   are fallbacks. `WITH` declarations offer `AS (` after the name and `SELECT` at
   the start of the body or main query.
+  Accepting an unfinished keyword such as `SELECT`, `WHERE` or `JOIN` places the
+  caret after its separator and opens suggestions for the next slot. Native table
+  routines remain available by name, rather than leading empty FROM/JOIN slots.
 - In a relation slot or at the start of a PostgreSQL statement, a matching schema
   prefix leads partial table-name matches. Accept the schema to insert `schema.`
   and narrow suggestions to that schema. Accepting a table at the start of a
   statement inserts `SELECT  FROM "schema"."table" AS alias` with the caret
   between SELECT and FROM.
+  Accept a field in that slot to keep a space on each side of the caret before
+  `FROM`. IntelliSense excludes fields already projected in that scope; accepting
+  another inserts its leading comma in the same undoable edit.
 - **Esc** in the query editor pauses SQL suggestions across typing, newlines and
   page changes. Backslash commands still work. Press **Esc** again to resume if
   IntelliSense is enabled in Settings. Neither keypress requests AI completion.
@@ -644,6 +670,11 @@ older builds did not write a durable snapshot that could be recovered retroactiv
   Missing, transformed and ambiguous keys are not guessed. Parquet sources do not
   expose foreign keys. `USING` offers common columns. Projection stars expand
   without confusing `COUNT(*)` or multiplication.
+  After a typed JOIN key, compatible opposite-side columns are proposed, with
+  foreign-key pairs and matching names first. Completing a WHERE/HAVING operand
+  proposes type-appropriate comparison operators rather than repeating the operand.
+  `IN` creates a parenthesized list and cached values or native literal delimiters
+  are offered in the next slot.
 - PostgreSQL index names are suggested in index commands. `INSERT … ON CONFLICT`
   offers column lists from matching valid, non-partial, immediate unique indexes
   with plain column keys, excluding included columns. These are suggestions, not
@@ -666,10 +697,12 @@ older builds did not write a durable snapshot that could be recovered retroactiv
   a single identifier, preserving required quotes; explorer insertion follows the
   same rule. Unknown or ambiguous input relations do not supply guessed columns.
   These suggestions use cached metadata only.
-- PostgreSQL enum/domain labels come from catalog metadata, without reading rows.
-  Other predicate values can come from rows already returned by Run. Only proven
-  source columns contribute samples; aliases keep the source column identity.
-  Samples are bounded, source-scoped observations, not complete column domains.
+- PostgreSQL enum/domain labels, including native enum-array elements, come from
+  catalog metadata without reading rows. Other predicate values can come from rows
+  already returned by Run; small native array cells supply element suggestions
+  inside a PostgreSQL `ARRAY[]` or DuckDB list. Only proven source columns contribute
+  samples; aliases keep the source column identity. Samples are bounded,
+  source-scoped observations, not complete column domains.
   On a cache miss, **Ctrl+Space** can request a bounded, read-only `SELECT DISTINCT`
   in the background. Explorer expansion always uses an explicit distinct read,
   never a filtered result sample. Typing, caret movement, tab switches and restore
@@ -684,6 +717,11 @@ completion remains available during a running query. Typing refreshes are coales
 catalog-name decoding, source snapshots and popup layout are reused. Tab flushes
 pending local work before accepting an edit. These are editor suggestions, not server
 grammar validation or a guarantee that a query will run.
+
+Native SQL drafts also receive debounced local syntax annotations and advisory JOIN
+key type warnings, even with dbt disabled. Hover over an underlined error or warning
+for its message. Analysis uses the active dialect and cached schema, skips uncertain
+or unsupported constructs, and never connects, executes, or blocks native Run.
 
 ### AI completion
 
@@ -875,6 +913,16 @@ Save stores profile names, URLs, selected model IDs, limits and Remember choices
 locally. Remember stores **both API keys and header text only in the OS keyring**;
 unchecked credentials remain session-only, including across provider switches and
 later preference/function saves. JSON contains only credential references.
+**Default thinking level** and **Default reasoning effort** belong to each provider
+profile. Provider default omits the corresponding request field. Select a value
+only if that provider/model supports it. In an individual chat choose **Reasoning**
+to set either option for subsequent turns, or inherit the current provider defaults.
+Those overrides persist with the conversation without changing other chats.
+
+Enable **Request streaming token usage** for compatible providers that require
+`stream_options.include_usage`; OpenAI receives that option automatically. Older
+compatible endpoints can leave it unchecked. Counts the provider supplies are
+recorded regardless of this option.
 Limits can be saved before configuring an endpoint. Locked or unavailable saved
 credentials block requests; metadata-only edits preserve their references rather
 than silently deleting them. Re-enter missing credentials, or unlock the vault and
@@ -954,6 +1002,15 @@ tab to read its full title, target, and status. Ctrl+J focuses the strip; arrows
 navigate, Enter selects, and Delete/Ctrl+W closes a tab. Closing or switching tabs retains its draft, history and background request;
 History reopens closed chats. Only explicit permanent deletion removes history and
 cancels the request. Conversations remain source-scoped.
+
+Choose **Usage** in the assistant, or view **Settings → AI providers**, for the
+current workspace's cumulative chat, inline completion and utility statistics.
+Requests count actual dispatch attempts, including tool rounds, repairs and retries.
+Chat turns count submitted prompts that reached at least one request; accepts count
+applied proposals, accepted inline edits, and applied utility results. Cancelled or
+discarded responses never count as accepts. Prompt, completion and total tokens are
+provider-reported sums, with reporting coverage shown separately for each field;
+missing usage is not estimated. These counters are persisted locally by workspace.
 
 While the assistant is working, a wave of the theme’s accent color moves across its
 status saying. The words follow the actual stage (connection, generation, schema,

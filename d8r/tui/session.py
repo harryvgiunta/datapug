@@ -8,7 +8,6 @@ transport lives in `d8r.ai`, while database networking stays in the engine.
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from collections import OrderedDict
@@ -26,9 +25,9 @@ from pathlib import Path
 from sys import getsizeof
 from threading import Event, RLock
 from typing import TextIO
-from uuid import UUID, uuid4
+from uuid import uuid4
 
-from d8r.ai.client import AIConfig
+from d8r.ai.client import AIConfig, AIUsage, UsageCallback
 from d8r.completion.context import analyze
 from d8r.completion.lineage import projection_origins
 from d8r.credentials import CredentialError
@@ -41,12 +40,13 @@ from d8r.engine import (
     cancel_source, close_source, column_values, execute_sql, explain_sql, export_query_csv, load,
     preflight_source, refresh_source_schema, transaction_open,
 )
+from d8r.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from d8r.sql import (
     FnDef, SQLDocument, SchemaContext, SqlError, TableDef, function_query,
     lex_sql, open_tables, parse_parameters, parse_sql, quote_identifier,
     relation_parts, split_statements, validate_function,
 )
-from d8r.storage import MemoryStore, SettingsStore, WorkspaceStore
+from d8r.storage import AI_TOKEN_FIELDS, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage
 from d8r.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema
 
 PREVIEW_ROW_CAP = 10000
@@ -69,22 +69,38 @@ class _ValueSample:
     size: int
 
 
+def _sample_scalar(value: object) -> bool:
+    kind = type(value)
+    return (kind in _SAMPLE_TYPES and not (
+        (kind is float and not isfinite(value)) or (kind is Decimal and not value.is_finite())
+        or (kind is str and "\x00" in value)))
+
+
 def _sample_values(values: Iterable[object], limit: int, budget: int, capped: bool) -> _ValueSample:
     retained: list[object] = []
     seen: set[tuple[type, object]] = set()
     size = 0
     for value in values:
         kind = type(value)
-        if kind not in _SAMPLE_TYPES:
-            continue  # Unsupported literal types, including mutable row objects.
-        cost = getsizeof(value) + 8  # Scalar and list slot.
+        if kind in (list, tuple):
+            # Native one-dimensional arrays may carry useful predicate values.
+            # Retain only small immutable scalar tuples, never arbitrary row objects.
+            if getsizeof(value) + 8 > _SAMPLE_CELL_BYTES:
+                capped = True
+                continue
+            if not all(_sample_scalar(element) for element in value):
+                continue
+            value = tuple(value)
+            cost = getsizeof(value) + 8 + sum(getsizeof(element) for element in value)
+            key = (tuple, tuple((type(element), element) for element in value))
+        else:
+            if not _sample_scalar(value):
+                continue
+            cost = getsizeof(value) + 8
+            key = (kind, value)
         if cost > _SAMPLE_CELL_BYTES:
             capped = True
             continue
-        if ((kind is float and not isfinite(value)) or (kind is Decimal and not value.is_finite())
-                or (kind is str and "\x00" in value)):
-            continue
-        key = (kind, value)
         if key in seen:
             continue
         if len(retained) == limit or size + cost > budget:
@@ -689,6 +705,52 @@ class Session:
                 raise
             self.workspace_error = ""
 
+    def ai_usage(self, source_key: str | None = None) -> dict:
+        """Read counters using a stable workspace key, not a reusable source slug."""
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            return deepcopy(self.workspace["ai_usage"].get(key, empty_ai_usage()))
+
+    def _record_ai_usage(self, source_key: str, kind: str, increments: dict[str, int]) -> None:
+        if not increments:
+            return
+        with self._workspace_lock:
+            usage = deepcopy(self.workspace["ai_usage"])
+            counts = usage.setdefault(source_key, empty_ai_usage())[kind]
+            for field, amount in increments.items():
+                counts[field] += amount
+            try:
+                self.save_workspace(ai_usage=usage)
+            except ValueError:
+                # Preserve the live counters like history and editor drafts. An
+                # accounting write failure cannot fail or retry a provider call.
+                pass
+
+    def ai_usage_recorder(self, source_key: str, kind: str) -> UsageCallback:
+        """One recorder per logical submission; count the first chat dispatch as a turn."""
+        first = True
+
+        def record(event: str, usage: AIUsage | None) -> None:
+            nonlocal first
+            if event == "request":
+                self._record_ai_usage(source_key, kind, {"requests": 1, **({"turns": 1} if first and kind == "chat" else {})})
+                first = False
+            elif event == "usage" and usage is not None:
+                increments = {}
+                for field in AI_TOKEN_FIELDS:
+                    if (value := getattr(usage, field)) is not None:
+                        increments[field] = value
+                        increments[field + "_requests"] = 1
+                if increments:
+                    increments["usage_requests"] = 1
+                    self._record_ai_usage(source_key, kind, increments)
+
+        return record
+
+    def record_ai_accept(self, source_key: str, kind: str) -> None:
+        """Count one successfully applied proposal, independent of its number of edits."""
+        self._record_ai_usage(source_key, kind, {"accepts": 1})
+
     def load_chats(self) -> dict[str, dict]:
         """Return independent saved conversations, never executable request state."""
         with self._workspace_lock:
@@ -726,15 +788,12 @@ class Session:
                 outcome.status += f" · history not saved: {exc}"
 
 
-    @classmethod
-    def _source_identity(cls, source: DataSource) -> str:
-        if source.connection_key:
-            return source.connection_key
-        if source.kind == "postgres-live":
-            return cls._postgres_profile_id(source.postgres)
-        if source.kind == "d1-live":
-            return cls._d1_profile_id(source.d1)
-        return source.id
+    @staticmethod
+    def _source_identity(source: DataSource) -> str:
+        target = source.connection_key
+        if not target and source.kind in {"postgres-live", "d1-live"}:
+            target = profile_key(source.postgres if source.kind == "postgres-live" else source.d1)
+        return workspace_key(target or source.id, source.workspace_id)
 
     def source_key(self, source_id: str | None = None) -> str:
         source_id = self.active_id if source_id is None else source_id
@@ -766,9 +825,7 @@ class Session:
             profile = self.saved_source_profile(key)
             label = saved.get("display") or (profile.get("display") if profile else None) or key
             is_parquet = saved.get("kind") == "parquet" or (profile and profile.get("kind") == "parquet")
-            is_d1 = saved.get("kind") == "d1-live" or (profile and profile.get("kind") == "d1-live") or bool(
-                re.fullmatch(r"d1:[0-9a-f]{32}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key)
-            )
+            is_d1 = saved.get("kind") == "d1-live" or is_d1_key(key)
             source_id = key
             self.sources[key] = DataSource(
                 id=key, display=f"{label} · disconnected", doc="Reconnect explicitly to use this target.",
@@ -789,14 +846,14 @@ class Session:
                      *, persistent: str | None = None) -> None:
         functions = {**self._source_functions, self.source_key(): fns}
         durable = {}
-        for group, profiles, identify in (
-            ("postgres_profiles", self.postgres_profiles if postgres_profiles is None else postgres_profiles, self._postgres_profile_id),
-            ("d1_profiles", self.d1_profiles if d1_profiles is None else d1_profiles, self._d1_profile_id),
+        for group, profiles in (
+            ("postgres_profiles", self.postgres_profiles if postgres_profiles is None else postgres_profiles),
+            ("d1_profiles", self.d1_profiles if d1_profiles is None else d1_profiles),
         ):
-            saved = {identify(profile): profile for profile in self._memory.document[group]}
+            saved = {profile_key(profile): profile for profile in self._memory.document[group]}
             durable[group] = []
             for profile in profiles:
-                identity = identify(profile)
+                identity = profile_key(profile)
                 if identity in self._session_only and identity != persistent:
                     if identity in saved:
                         durable[group].append(saved[identity])
@@ -815,10 +872,10 @@ class Session:
         profile = {key: value for key, value in profile.items() if key != "kind"}
         profile["port"] = str(int(profile["port"]))
         profile = self._memory.validate_profile(profile)
-        identity = self._postgres_profile_id(profile)
+        identity = profile_key(profile)
         profiles = list(self.postgres_profiles)
         for index, saved in enumerate(profiles):
-            if self._postgres_profile_id(saved) == identity:
+            if profile_key(saved) == identity:
                 profiles[index] = profile
                 break
         else:
@@ -831,25 +888,15 @@ class Session:
         self.postgres_profiles = profiles
 
 
-    @staticmethod
-    def _postgres_profile_id(profile: dict[str, str]) -> str:
-        # JSON preserves boundaries in arbitrary database/user/schema identifiers.
-        identity = [str(profile[key]) for key in ("host", "port", "database", "user", "schema", "sslmode")]
-        return "saved-postgres:" + json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
-
-    @staticmethod
-    def _d1_profile_id(profile: dict[str, str]) -> str:
-        return "d1:" + profile["account_id"].lower() + ":" + str(UUID(profile["database"]))
-
     def remember_d1(self, profile: dict[str, str], *, persist: bool = True) -> None:
         """Remember a resolved D1 target; later saves never promote session secrets."""
         profile = {key: value for key, value in profile.items() if key != "kind"}
         profile = self._memory.validate_d1_profile(profile)
         profile["display"] = profile["display"].replace(profile["api_token"], "[redacted]")
-        identity = self._d1_profile_id(profile)
+        identity = profile_key(profile)
         profiles = list(self.d1_profiles)
         for index, saved in enumerate(profiles):
-            if self._d1_profile_id(saved) == identity:
+            if profile_key(saved) == identity:
                 profiles[index] = profile
                 break
         else:
@@ -872,40 +919,56 @@ class Session:
     def saved_source_profile(self, source_id: str) -> dict | None:
         """Resolve an explicit reconnect request without contacting its target."""
         source_id = self.source_key(source_id)
-        saved = self.workspace["sources"].get(source_id)
-        if saved and saved["kind"] == "parquet" and saved["path"]:
-            return {"kind": "parquet", "path": saved["path"], "display": saved["display"]}
-        d1 = next((profile for profile in self.d1_profiles
-                   if self._d1_profile_id(profile) == source_id), None)
-        if d1 is not None:
-            return {**d1, "kind": "d1-live"}
-        if re.fullmatch(r"d1:[0-9a-f]{32}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", source_id):
-            _, account_id, database = source_id.split(":")
+        for kind, profiles in (("postgres-live", self.postgres_profiles), ("d1-live", self.d1_profiles)):
+            for profile in profiles:
+                if profile_key(profile) == source_id:
+                    return {**profile, "kind": kind}
+        saved = self.workspace["sources"].get(source_id, {})
+        target, workspace_id = split_workspace_key(source_id)
+        scope = {"workspace_id": workspace_id} if workspace_id else {}
+        if saved.get("kind") == "parquet" and saved["path"]:
+            return {"kind": "parquet", "path": saved["path"], "display": saved["display"], **scope}
+        if is_d1_key(source_id):
+            _, account_id, database = target.split(":")
             return {"kind": "d1-live", "account_id": account_id, "database": database,
-                    "api_token": "", "display": saved.get("display", database) if saved else database,
-                    "credentials_missing": True}
-        postgres = next((profile for profile in self.postgres_profiles
-                         if self._postgres_profile_id(profile) == source_id), None)
-        return {**postgres, "kind": "postgres-live"} if postgres is not None else None
+                    "api_token": "", "display": saved.get("display", database), "credentials_missing": True, **scope}
+        if workspace_id and saved.get("kind") == "postgres-live":
+            template = connection_template(source_id, saved["kind"], saved["display"])
+            if template is not None:
+                return {**template, **scope, "password": "", "credentials_missing": True}
+        return None
+
+    def connection_templates(self) -> dict[str, dict]:
+        """Public fields for cloning; include inactive profiles and remember-off targets."""
+        targets = {key: (saved["kind"], saved["display"], saved["path"])
+                   for key, saved in self.workspace["sources"].items()}
+        for kind, profiles in (("postgres-live", self.postgres_profiles), ("d1-live", self.d1_profiles)):
+            for profile in profiles:
+                targets[profile_key(profile)] = (kind, profile["display"], "")
+        for source in self.sources.values():
+            if source.kind != "disconnected":
+                targets[self.source_key(source.id)] = (source.kind, source.display, source.connection_key)
+        return {key: template for key, fields in targets.items()
+                if (template := connection_template(key, *fields)) is not None}
 
     def _source_choices(self) -> list[tuple[str, str, str]]:
         """Display label, selector ID and native dialect; no target needs to be opened."""
-        registered = {self.source_key(name) for name in self.sources}
-        return [(source.display, source.id, source.dialect) for source in self.sources.values()] + [
-            (f"{profile['display']} · disconnected", self._postgres_profile_id(profile), "postgres")
-            for profile in self.postgres_profiles
-            if self._postgres_profile_id(profile) not in registered
-        ] + [
-            (f"{profile['display']} · disconnected", self._d1_profile_id(profile), "sqlite")
-            for profile in self.d1_profiles
-            if self._d1_profile_id(profile) not in registered
-        ] + [
-            (f"{source['display']} · disconnected", key,
-             "duckdb" if source["kind"] == "parquet" else "sqlite" if source["kind"] == "d1-live" else "postgres")
-            for key, source in self.workspace["sources"].items()
-            if (source["kind"] in {"parquet", "d1-live"} or key.startswith("dbt:")) and key not in registered
-            and not any(self._d1_profile_id(profile) == key for profile in self.d1_profiles)
-        ]
+        choices = [(source.display, source.id, source.dialect) for source in self.sources.values()]
+        listed = {self.source_key(name) for name in self.sources}
+        for profiles, dialect in ((self.postgres_profiles, "postgres"), (self.d1_profiles, "sqlite")):
+            for profile in profiles:
+                key = profile_key(profile)
+                if key not in listed:
+                    choices.append((f"{profile['display']} · disconnected", key, dialect))
+                    listed.add(key)
+        for key, saved in self.workspace["sources"].items():
+            if key in listed:
+                continue
+            kind = saved["kind"]
+            if kind in {"parquet", "d1-live"} or key.startswith("dbt:") or split_workspace_key(key)[1]:
+                dialect = "duckdb" if kind == "parquet" else "sqlite" if kind == "d1-live" else "postgres"
+                choices.append((f"{saved['display']} · disconnected", key, dialect))
+        return choices
 
     def source_options(self) -> list[tuple[str, str]]:
         return [(label, source_id) for label, source_id, _ in self._source_choices()]
@@ -1550,11 +1613,16 @@ class Session:
 
     @staticmethod
     def _status_for(outcome: RunOutcome) -> str:
+        metrics = f"{outcome.ms:.1f} ms · {outcome.source} · {outcome.dialect}"
+        if not outcome.columns:
+            # The command tag (e.g. UPDATE 4) describes the write. There is
+            # no result set to count, even when rows were changed.
+            return metrics
         extent = f"{len(outcome.rows)} rows"
         if outcome.page is not None and (outcome.page.offset or outcome.capped):
             start = outcome.page.offset
             extent = f"rows {start + 1:,}–{start + len(outcome.rows):,}" if outcome.rows else f"no rows at offset {start:,}"
-        status = f"{extent} · {outcome.ms:.1f} ms · {outcome.source} · {outcome.dialect}"
+        status = f"{extent} · {metrics}"
         if outcome.capped:
             status += " · more rows available (preview capped; full count not scanned)"
         return status

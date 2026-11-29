@@ -16,7 +16,7 @@ from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
 from d8r.dbt import DbtError
-from d8r.dbt_analysis import DbtAnalysis, Diagnostic, analyze_file
+from d8r.dbt_analysis import DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
 from d8r.dbt_files import DbtFiles, file_revision
 from d8r.dbt_index import DbtIndex
 from d8r.dbt_profiles import DbtTargetSettings
@@ -26,6 +26,7 @@ from .dbt_model_completion import complete_dbt
 
 if TYPE_CHECKING:
     from d8r.sql import SchemaContext
+    from .query_editor import QueryTextArea
     from .app import D8RApp
 
 
@@ -49,6 +50,11 @@ class _Site:
     linked: bool
     trace: bool
     epoch: int
+    native: bool
+    editor_id: int
+    revision: int
+    source_id: str
+    source_identity: int
 
 
 @dataclass
@@ -60,8 +66,11 @@ class _Feedback:
 
 
 def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Feedback:
-    analysis = (analyze_file(index, site.path, site.text, site.dialect, schema)
-                if site.path else DbtAnalysis())
+    if site.native:
+        analysis = analyze_native_sql(site.text, site.dialect, schema, index=index,
+                                      path=site.path if site.linked else '')
+    else:
+        analysis = analyze_file(index, site.path, site.text, site.dialect, schema) if site.path else DbtAnalysis()
     related = {}
     limited = False
     if site.trace and site.linked and index is not None:
@@ -113,22 +122,43 @@ class DbtAuthoring:
         self._feedback = _Feedback(DbtAnalysis(), {})
         self._timer = None
         self._running = False
+        self._editor: QueryTextArea | None = None
 
     def _site(self) -> _Site | None:
         ide = self.ide
-        if not ide._workspace_ready or ide._closing or not ide.session.dbt_enabled:
+        if not ide._workspace_ready or ide._closing:
             return None
-        editor = ide.editor
-        link = ide._dbt_file if not ide.function_mode else None
-        path = (link['path'] if link else 'query.sql'
-                if not ide.function_mode and editor.dbt_template else '')
-        trace = (ide.pane_visible('schema')
+        editor = ide.active_sql_editor()
+        function = ide.function_mode
+        source_id = ide.function_editor.source_id if function else ide.session.active_id
+        source = ide.session.sources.get(source_id)
+        if source is None:
+            return None
+        schema_id = id(self._schema(source_id))
+        enabled = ide.session.dbt_enabled and not function
+        link = ide._dbt_file if enabled else None
+        path = link['path'] if link else 'query.sql' if editor.file_format == 'sql' else ''
+        views = ide._dbt_views if link else {}
+        converted = bool(views and views.get('sql') != views.get('jinja') and not editor.dbt_template)
+        native = editor.file_format == 'sql' and (not enabled or converted or not (link or editor.dbt_template))
+        if not native and not enabled:
+            path = ''
+        trace = (enabled and ide.pane_visible('schema')
                  and ide.query_one('#explorer-tabs', TabbedContent).active == 'tab-dbt'
                  and ide.query_one('#dbt-panels', TabbedContent).active == 'dbt-panel-lineage')
-        home = ide._dbt_home
-        return _Site(ide._workspace_key, ide._document_identity, home, ide.session.dbt_target_settings(home), path,
-                     editor.text if path else '', editor.dialect, id(ide.session.schema),
-                     bool(link), trace, self._epoch)
+        home = ide._dbt_home if enabled else ''
+        page = ide.function_editor._draft_identity if function else ide._document_identity
+        target = ide.session.dbt_target_settings(home, source_id)
+        return _Site(ide._workspace_key, page, home, target, path, editor.text if path else '',
+                     editor.dialect, schema_id, bool(link), trace, self._epoch, native, id(editor),
+                     editor._syntax_revision, source_id, id(source))
+
+    def _schema(self, source_id: str) -> SchemaContext:
+        session = self.ide.session
+        if source_id == session.active_id:
+            return session.schema
+        with session.target_source(source_id):
+            return session.schema
 
     def invalidate(self) -> None:
         self._epoch += 1
@@ -154,12 +184,16 @@ class DbtAuthoring:
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        if site is None or previous is None or (site.workspace, site.home, site.target, site.dialect) != (
-                previous.workspace, previous.home, previous.target, previous.dialect):
+        if site is None or previous is None or (site.workspace, site.home, site.target, site.dialect, site.source_identity) != (
+                previous.workspace, previous.home, previous.target, previous.dialect, previous.source_identity):
             self._index = self._index_key = None
-        self.ide.editor.set_dbt_feedback()
+        if self._editor is not None:
+            self._editor.set_dbt_feedback()
+        self._editor = self.ide.active_sql_editor() if site else None
+        if self._editor is not None:
+            self._editor.set_dbt_feedback()
         problems = self.ide.query_one(DbtProblems)
-        problems.clear("Checking this file…" if site and site.path else "Open a dbt file to check it.")
+        problems.clear("Checking this draft offline…" if site and site.path else "Open a SQL or dbt file to check it.")
         if site is None or previous is None or (site.workspace, site.home, site.path, site.page) != (
                 previous.workspace, previous.home, previous.path, previous.page):
             self.ide.query_one(DbtLineage).clear("Indexing lineage…" if site and site.path else "Open a dbt resource.")
@@ -174,10 +208,14 @@ class DbtAuthoring:
         if self._running or self._requested is None or self.ide._closing:
             return
         site = self._requested
+        if site != self._site():
+            self.request()
+            return
         drafts = self.ide._dbt_project_drafts(site.home) if site.home else {}
-        key = (site.workspace, site.home, site.dialect, site.target, site.epoch, drafts)
+        key = (site.workspace, site.home, site.dialect, site.target, site.epoch, drafts, site.source_identity)
+        schema = self._schema(site.source_id)
         self._running = True
-        self.ide.run_worker(self._work(site, key, drafts, self.ide.session.schema),
+        self.ide.run_worker(self._work(site, key, drafts, schema),
                             group="dbt-authoring", exit_on_error=False)
 
     async def _work(self, site: _Site, key: tuple, drafts: dict[str, str], schema: SchemaContext) -> None:
@@ -198,18 +236,20 @@ class DbtAuthoring:
         try:
             index, feedback = await asyncio.to_thread(build)
             current = self._site()
-            if current is not None and (current.workspace, current.home, current.dialect, current.target) == (
-                    site.workspace, site.home, site.dialect, site.target) and current.epoch == site.epoch:
+            if current is not None and (current.workspace, current.home, current.dialect, current.target, current.source_identity) == (
+                    site.workspace, site.home, site.dialect, site.target, site.source_identity) and current.epoch == site.epoch:
                 self._index_key, self._index = key, index
             if site != current or site != self._requested:
                 return
             self._feedback = feedback
             self._published = site
-            self.ide.editor.set_dbt_feedback(feedback.analysis.diagnostics, feedback.analysis.hovers)
+            editor = self.ide.active_sql_editor()
+            editor.set_dbt_feedback(feedback.analysis.diagnostics, feedback.analysis.hovers,
+                                    navigate=self._navigate_hover if index is not None and site.home else None)
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
-            if self.ide.palette.is_open or self.ide.focused is self.ide.editor and self.ide.editor.dbt_template:
+            if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and editor.dbt_template):
                 self.ide.palette.queue_sync()
         finally:
             self._running = False
@@ -221,11 +261,43 @@ class DbtAuthoring:
     def current(self) -> bool:
         return self._published is not None and self._published == self._site()
 
+    def _navigate_hover(self, insight: Insight) -> None:
+        ide, site, index = self.ide, self._published, self._index
+        if (not self.current or site is None or index is None or not site.home
+                or ide.function_mode or ide._modal_open() or not ide.session.dbt_enabled
+                or not insight.resource_key or insight not in self._feedback.analysis.hovers):
+            return
+        resource = index.resources.get(insight.resource_key)
+        if resource is None or not resource.path:
+            return
+        path, row = resource.path, resource.row
+        try:
+            revision = file_revision(index.read(path))
+            drafts = ide._dbt_project_drafts(site.home)
+            target = drafts.get(path)
+            if target is None:
+                target = DbtFiles(site.home).read(path).text
+            if file_revision(target) != revision:
+                ide._set_status('Definition differs from the indexed draft. Refresh the dbt project and try again.')
+                self.invalidate()
+                return
+        except (DbtError, OSError):
+            ide._set_status('The indexed definition is no longer available.')
+            return
+        ide.open_dbt_file(site.home, path)
+        if (ide._workspace_key == site.workspace and ide._dbt_file
+                and ide._dbt_file['project_dir'] == site.home and ide._dbt_file['path'] == path
+                and file_revision(ide.editor.text) == revision):
+            ide.editor.move_cursor((min(row, ide.editor.document.line_count - 1), 0))
+
     def jump_to_diagnostic(self, problem: Diagnostic) -> None:
         if self.current:
-            editor = self.ide.editor
+            editor = self.ide.active_sql_editor()
             editor.move_cursor(editor.dbt_diagnostic_location(problem.start))
-            self.ide.focus_raw_editor()
+            if self.ide.function_mode:
+                editor.focus()
+            else:
+                self.ide.focus_raw_editor()
 
     def complete(self, document: str, offset: int, manual: bool):
         if not self.ide.session.dbt_enabled or self.ide.function_mode:
@@ -318,7 +390,7 @@ class DbtAuthoring:
 
 
 def _diagnostic_label(ide: D8RApp, problem: Diagnostic) -> Text:
-    row, col = ide.editor.dbt_diagnostic_location(problem.start)
+    row, col = ide.active_sql_editor().dbt_diagnostic_location(problem.start)
     prefix = f"{row + 1}:{col + 1} {problem.source} {problem.severity}"
     return Text.assemble((prefix, 'bold'), f"  {problem.message}")
 
@@ -373,7 +445,7 @@ class DbtProblems(Vertical):
         elif self.diagnostics:
             status = 'Enter jumps to the problem'
         else:
-            status = 'No file diagnostics' if self._has_file else 'Open a dbt file to check it.'
+            status = 'No offline diagnostics' if self._has_file else 'Open a SQL or dbt file to check it.'
         self.query_one(Static).update(status)
 
     @on(OptionList.OptionSelected)

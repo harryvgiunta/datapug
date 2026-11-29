@@ -29,6 +29,8 @@ MAX_HEADERS = 32
 MAX_MODELS = 1000
 MAX_DISCOVERY_TIMEOUT = 30.0
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+THINKING_LEVELS = ("", "minimal", "low", "medium", "high")
+REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh")
 _RESERVED_HEADERS = frozenset({
     "host", "content-length", "transfer-encoding", "connection", "content-type",
     "accept", "accept-encoding", "content-encoding", "keep-alive", "te", "trailer",
@@ -81,6 +83,9 @@ class AIConfig:
     max_tool_calls: int = 16
     sample_rows: int = 5
     headers: str = field(default="", repr=False)
+    thinking_level: str = ""
+    reasoning_effort: str = ""
+    request_usage: bool = False
 
     def validate(self) -> None:
         """Reject invalid settings without including their values in errors."""
@@ -130,6 +135,12 @@ class AIConfig:
 
     def validate_limits(self) -> None:
         """Validate execution limits even before a provider is configured."""
+        if not isinstance(self.thinking_level, str) or self.thinking_level not in THINKING_LEVELS:
+            raise ValueError("Choose a supported AI thinking level or provider default.")
+        if not isinstance(self.reasoning_effort, str) or self.reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError("Choose a supported AI reasoning effort or provider default.")
+        if type(self.request_usage) is not bool:
+            raise ValueError("Request streaming usage must be a boolean.")
         for value, maximum, label in (
             (self.max_tool_rounds, 50, "tool rounds"),
             (self.max_tool_calls, 16, "tool calls per round"),
@@ -155,6 +166,27 @@ class AIError(Exception):
 class AIEvent:
     kind: str
     text: str
+
+
+@dataclass(frozen=True)
+class AIUsage:
+    """Provider-reported counts; an omitted or malformed field is unknown, not zero."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+    def merge(self, payload: object) -> AIUsage:
+        if not isinstance(payload, dict):
+            return self
+        counts = {}
+        for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = payload.get(name)
+            counts[name] = value if type(value) is int and 0 <= value <= 2**63 - 1 else getattr(self, name)
+        return AIUsage(**counts)
+
+
+UsageCallback = Callable[[str, AIUsage | None], None]
 
 
 def create_client(config: AIConfig) -> httpx.AsyncClient:
@@ -379,21 +411,24 @@ class _Response:
         self.started |= bool(self.calls)
         finish = choice.get("finish_reason")
         if finish is not None:
-            if finish == "length":
-                raise AIError("The AI provider reached its output token limit (finish_reason=length); "
-                              "no proposal is available. Ask for a shorter draft or split the request.")
-            if finish == "content_filter":
-                raise AIError("The AI provider blocked the response (finish_reason=content_filter); no proposal is available.")
-            if finish not in ("stop", "tool_calls"):
+            if finish not in ("stop", "tool_calls", "length", "content_filter"):
                 raise AIError("The AI provider returned an unsupported finish reason; no proposal is available.")
-            if (finish == "tool_calls") != bool(self.calls):
+            if finish in ("stop", "tool_calls") and (finish == "tool_calls") != bool(self.calls):
                 raise AIError("The AI provider returned an incomplete tool response.")
+            # Keep consuming the terminal usage envelope even when the answer
+            # cannot be applied, without retrying this completed attempt.
+            self.started |= finish in ("length", "content_filter")
             self.finish = finish
         return content or ""
 
     def complete(self) -> tuple[dict, list[tuple[str, dict]]]:
         if self.finish is None:
             raise AIError("The AI stream ended without a complete response.")
+        if self.finish == "length":
+            raise AIError("The AI provider reached its output token limit (finish_reason=length); "
+                          "no proposal is available. Ask for a shorter draft or split the request.")
+        if self.finish == "content_filter":
+            raise AIError("The AI provider blocked the response (finish_reason=content_filter); no proposal is available.")
         message: dict = {"role": "assistant", "content": "".join(self.content)}
         requests: list[tuple[str, dict]] = []
         if self.calls:
@@ -459,6 +494,7 @@ async def run_turn(
     call_tool: Callable[[str, dict], Awaitable[str]],
     *,
     max_output_tokens: int | None = None,
+    on_usage: UsageCallback | None = None,
 ) -> AsyncIterator[AIEvent]:
     """Stream a turn; only normal iterator exhaustion makes the answer complete.
 
@@ -480,6 +516,9 @@ async def run_turn(
     Diagnostic events expose request stages and model/tool output, not HTTP
     bodies, headers, or hidden model reasoning. Consumers must redact and bound
     them before display or retention.
+    Usage callbacks report each dispatched attempt ("request") and the last known
+    provider counts once at its close ("usage"). They include failed/cancelled
+    attempts and all tool rounds; the consumer must close an abandoned iterator.
     """
     try:
         config.validate()
@@ -497,6 +536,13 @@ async def run_turn(
         while True:
             state = _Response(max_tool_calls=config.max_tool_calls)
             payload = {"model": config.model.strip(), "messages": messages, "stream": True}
+            for option in ("thinking_level", "reasoning_effort"):
+                if value := getattr(config, option):
+                    payload[option] = value
+            # Older OpenAI-compatible endpoints may reject stream_options. They
+            # can leave the opt-in disabled, while OpenAI itself supports usage.
+            if config.request_usage or urlsplit(url).hostname == "api.openai.com":
+                payload["stream_options"] = {"include_usage": True}
             if max_output_tokens is not None:
                 payload["max_tokens"] = max_output_tokens
             if tools:
@@ -536,6 +582,9 @@ async def run_turn(
             if max_output_tokens is not None:
                 yield AIEvent("diagnostic", f"Request {request_number}: provider max_tokens={max_output_tokens:,}; "
                               f"PGTUI decoded stream cap={max_stream_bytes:,} bytes.")
+            usage = AIUsage()
+            if on_usage is not None:
+                on_usage("request", None)
             try:
                 async with asyncio.timeout(config.timeout) as deadline:
                     async with client.stream("POST", url, headers=headers, json=payload) as response:
@@ -560,7 +609,11 @@ async def run_turn(
                             if data.strip() == "[DONE]":
                                 done = True
                                 break
-                            text = state.accept(_object(data))
+                            envelope = _object(data)
+                            usage = usage.merge(envelope.get("usage"))
+                            if "choices" not in envelope and isinstance(envelope.get("usage"), dict) and "error" not in envelope:
+                                envelope["choices"] = []
+                            text = state.accept(envelope)
                             deadline.reschedule(loop.time() + config.timeout)
                             if text:
                                 yield AIEvent("text", text)
@@ -582,6 +635,9 @@ async def run_turn(
                 failure = _Retryable(reason)
             except httpx.HTTPError:
                 raise AIError("The AI request failed.") from None
+            finally:
+                if on_usage is not None:
+                    on_usage("usage", usage)
             if failure is not None:
                 if retries >= config.max_attempts - 1:
                     raise AIError(failure.message + " Automatic attempts exhausted.") from None

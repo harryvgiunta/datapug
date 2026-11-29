@@ -59,6 +59,24 @@ class Row:
     value: str = ""
 
 
+def ai_usage_rows(stats: dict) -> list[Row]:
+    rows = []
+    for kind, label in (("chat", "Chat"), ("inline", "Inline completion"), ("utility", "Utilities")):
+        counts = stats[kind]
+        requests = counts["requests"]
+        turns = f'{counts["turns"]:,} turns · ' if kind == "chat" else ""
+        rows.append(Row(f"Workspace AI usage · {label}",
+                        f'{turns}{requests:,} requests · {counts["accepts"]:,} accepts · '
+                        f'{requests - counts["usage_requests"]:,} requests without reported usage'))
+        totals = []
+        for field, name in (("prompt_tokens", "Prompt"), ("completion_tokens", "Completion"), ("total_tokens", "Total")):
+            reports = counts[field + "_requests"]
+            value = f'{counts[field]:,}' if reports else "not reported"
+            totals.append(f"{name} {value} ({reports:,}/{requests:,} requests)")
+        rows.append(Row(f"{label} · reported tokens", " · ".join(totals)))
+    return rows
+
+
 def binding_tooltip(bindings: list[Binding], action: str, *, context: str = "") -> str:
     """Describe an actual binding, with its focus scope when it is local."""
     matches = [binding for binding in bindings if binding.action == action]
@@ -260,7 +278,10 @@ class SettingsScreen(ModalScreen[None]):
         if self.menu == "keys":
             return binding_rows(self.session.completion_keys)
         if self.menu == "sources":
-            return [Row("Add data source", "PostgreSQL, Cloudflare D1 or Local Parquet", "add-source")] + [
+            actions = [Row("Add data source", "PostgreSQL, Cloudflare D1 or Local Parquet", "add-source")]
+            if self.session.connection_templates():
+                actions.append(Row("Clone connection…", "Use a workspace's connection settings as a template", "clone-source"))
+            return actions + [
                 Row(
                     label,
                     "active" if source_id == self.session.active_id else
@@ -288,6 +309,9 @@ class SettingsScreen(ModalScreen[None]):
                     "ai", "ai-provider"),
                 Row("Endpoint", config.base_url or "not configured", "ai", "ai-base-url"),
                 Row("Model", config.model or "not configured", "ai", "ai-model"),
+                Row("Default thinking level", config.thinking_level or "provider default", "ai", "ai-thinking-level"),
+                Row("Default reasoning effort", config.reasoning_effort or "provider default", "ai", "ai-reasoning-effort"),
+                Row("Request streaming token usage", "on" if config.request_usage else "automatic for OpenAI only", "ai", "ai-request-usage"),
                 Row("API key", "configured" if config.api_key else "not set", "ai", "ai-api-key"),
                 Row("Request headers", "configured" if config.headers else "not set", "ai", "ai-headers"),
                 Row("AI turns/tool rounds", str(config.max_tool_rounds), "ai", "ai-tool-rounds"),
@@ -305,6 +329,9 @@ class SettingsScreen(ModalScreen[None]):
                     "off · review and Apply manually", "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
                     "off · F4 / Ctrl+Shift+Space requests manually", "ai-completion"),
+                *ai_usage_rows(self.session.ai_usage()),
+                *([Row("AI usage storage", "Workspace save failed; recent counters may be session-only.")]
+                  if self.session.workspace_error else []),
             ]
         return [
             Row("Intellisense", "on" if self.session.intellisense else "off", "intellisense"),
@@ -421,14 +448,12 @@ class SettingsScreen(ModalScreen[None]):
                 lambda _: self._draw(event.option_index),
             )
             return
-        elif row.action == "add-source":
-            if self.ide.refuse_busy("Connect data source"):
-                return
+        elif row.action in {"add-source", "clone-source"}:
             def source_added(source) -> None:
                 self.ide._source_added(source)
                 self._draw(event.option_index)
 
-            self.app.push_screen(AddSourceModal(self.session), source_added)
+            self.ide.open_source_form(clone=row.action == "clone-source", connected=source_added)
             return
         elif row.action == "source":
             self.ide.select_source(row.value)
@@ -734,6 +759,16 @@ class AIProviderScreen(ModalScreen[None]):
             yield Select([], prompt="Populate models to choose an ID", id="ai-model-list")
             yield Static("Model ID · choose above or enter manually")
             yield Input(config.model, placeholder="Exact provider model ID", id="ai-model")
+            yield Static("Default thinking level")
+            yield Select([(item or "Provider default", item) for item in ai_client.THINKING_LEVELS],
+                         value=config.thinking_level, allow_blank=False, id="ai-thinking-level")
+            yield Static("Default reasoning effort")
+            yield Select([(item or "Provider default", item) for item in ai_client.REASONING_EFFORTS],
+                         value=config.reasoning_effort, allow_blank=False, id="ai-reasoning-effort")
+            yield Checkbox("Request streaming token usage from compatible providers", value=config.request_usage,
+                           id="ai-request-usage")
+            yield Static("OpenAI usage is requested automatically. Leave unchecked for older compatible endpoints that reject stream_options. "
+                         "Reported counts are otherwise recorded when supplied.", markup=False)
             yield Static("AI turns/tool rounds (1–50)")
             yield Input(str(config.max_tool_rounds), type="integer", id="ai-tool-rounds")
             yield Static("Rounds count model context batches, not chat messages. After the round budget, "
@@ -776,6 +811,9 @@ class AIProviderScreen(ModalScreen[None]):
                 max_tool_rounds=int(self.query_one("#ai-tool-rounds", Input).value),
                 max_tool_calls=int(self.query_one("#ai-tool-calls", Input).value),
                 sample_rows=int(self.query_one("#ai-sample-rows", Input).value),
+                thinking_level=self.query_one("#ai-thinking-level", Select).value,
+                reasoning_effort=self.query_one("#ai-reasoning-effort", Select).value,
+                request_usage=self.query_one("#ai-request-usage", Checkbox).value,
             )
         except ValueError:
             raise ValueError("Enter whole numbers for attempts, tool rounds, tool calls and sample records, "
@@ -820,6 +858,9 @@ class AIProviderScreen(ModalScreen[None]):
                                  ("ai-tool-calls", config.max_tool_calls), ("ai-sample-rows", config.sample_rows),
                                  ("ai-attempts", config.max_attempts), ("ai-timeout", config.timeout)):
                 self.query_one("#" + field, Input).value = str(value)
+            self.query_one("#ai-thinking-level", Select).value = config.thinking_level
+            self.query_one("#ai-reasoning-effort", Select).value = config.reasoning_effort
+            self.query_one("#ai-request-usage", Checkbox).value = config.request_usage
             self.query_one("#ai-headers", TextArea).load_text(config.headers)
             self.query_one("#ai-remember-credentials", Checkbox).value = profile["remember"] if profile else True
         self._delete_pending = False

@@ -103,6 +103,28 @@ def test_filtered_sample_does_not_replace_explicit_inspection(result_table):
     assert set(session.cached_values(source, dataset, "label")[0]) == set(values)
 
 
+def test_native_array_observations_supply_bounded_element_completion(parquet_source, monkeypatch):
+    session = Session({parquet_source.id: parquet_source})
+    assert session.run("CREATE TABLE tags_data AS SELECT ['red', 'blue'] AS tags UNION ALL "
+                       "SELECT [repeat('x', 5000)] UNION ALL SELECT ['green']", record=False).ok
+    table = session.schema.table_by_name("tags_data")
+    assert session.run(f"SELECT tags FROM {table.name}", record=False).ok
+    cache = session.cached_values(parquet_source, table.name, "tags")
+    assert cache == ([("red", "blue"), ("green",)], True)
+    assert session.cached_distinct_values(parquet_source, table.name, "tags") is None
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Array completion must consume cached observations only")
+
+    monkeypatch.setattr(session_module, "column_values", forbidden)
+    prefix = f"SELECT * FROM {table.name} WHERE tags = "
+    values = lambda name, column: session.cached_values(parquet_source, name, column)
+    result = complete(prefix, len(prefix), session.schema, dialect="duckdb", values=values)
+    assert result.items[0].insert == "[]"
+    result = complete(prefix + "[]", len(prefix) + 1, session.schema, dialect="duckdb", values=values)
+    assert {item.insert for item in result.items if item.kind == "value"} == {"'red'", "'blue'", "'green'"}
+
+
 def test_clear_revokes_result_from_in_flight_run(parquet_source, monkeypatch):
     source = parquet_source
     session = Session({source.id: source})

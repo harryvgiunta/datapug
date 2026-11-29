@@ -91,21 +91,28 @@ def build_saved_source(session: Session, *, profile: dict | None = None) -> Data
     if profile.get("credentials_missing"):
         raise CredentialError("Saved credentials are unavailable. Re-enter them before connecting.")
     if profile.get("kind") == "parquet":
-        return session.build_parquet_source(profile["path"], profile.get("display", ""))
-    if profile.get("kind") == "d1-live":
+        source = session.build_parquet_source(profile["path"], profile.get("display", ""))
+        if profile.get("workspace_id"):
+            # The engine's default registry ID is file-derived. Never replace a
+            # different workspace's live DuckDB connection for the same file.
+            source.id = session.next_source_id(source.display)
+    elif profile.get("kind") == "d1-live":
         if not profile.get("api_token"):
             raise CredentialError("Re-enter the missing D1 API token before connecting.")
-        return session.build_d1_source(
+        source = session.build_d1_source(
             account_id=profile["account_id"], database=profile["database"],
             api_token=profile["api_token"], display=profile.get("display", ""),
         )
-    if profile.get("kind") == "postgres-live":
-        return session.build_postgres_source(
+    elif profile.get("kind") == "postgres-live":
+        source = session.build_postgres_source(
             host=profile["host"], port=int(profile["port"]), database=profile["database"],
             user=profile["user"], password=profile["password"], schema=profile["schema"],
-            sslmode=profile["sslmode"], display=profile.get("display"),
+            sslmode=profile["sslmode"], display=profile.get("display") or None,
         )
-    raise ValueError("Only PostgreSQL, Cloudflare D1 and local Parquet sources are supported.")
+    else:
+        raise ValueError("Only PostgreSQL, Cloudflare D1 and local Parquet sources are supported.")
+    source.workspace_id = profile.get("workspace_id", "")
+    return source
 
 
 def saved_source_label(*, profile: dict | None = None) -> str:

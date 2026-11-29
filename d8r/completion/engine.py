@@ -12,7 +12,7 @@ from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, islice
 import math
 import re
 
@@ -179,6 +179,8 @@ def _signature(context: Context, routines: list[RoutineDef]) -> tuple[Signature 
 
 def _type_family(value: str) -> str:
     value = value.casefold()
+    if re.search(r"\[\d*\]$|\b(?:array|list)$", value):
+        return "array"
     if re.search(r"\b(?:u?(?:tiny|small|big|huge)?int(?:eger|[248])?|numeric|decimal|double|float[48]?|real|number)\b", value):
         return "number"
     if any(part in value for part in ("text", "char", "string", "clob")):
@@ -197,7 +199,8 @@ def _field_relevance(field: Field, expected: str, outer: bool = False) -> int:
     return int(outer) * 2 + (int(_type_family(field.type) != target) if target else 0)
 
 
-def _columns(context: Context, offers: _Offers, dialect: str, expected: str, following_dot: bool = False) -> None:
+def _columns(context: Context, offers: _Offers, dialect: str, expected: str, following_dot: bool = False,
+             schema: SchemaContext | None = None) -> None:
     relations = context.relations
     if context.qualifier:
         qualifier = _parts(context.qualifier, dialect)
@@ -208,6 +211,8 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
         for field in relation.fields:
             names[field.name] = names.get(field.name, 0) + 1
     used = set(context.used_columns)
+    projected = {id(field) for field in context.projected_fields}
+    counterparts = {id(other): rank for _, other, rank in _counterparts(context, context.value_field, schema, dialect)}
     intersection: set[str] | None = None
     if context.clause == "using":
         if context.join_target is None or not context.join_left:
@@ -224,6 +229,8 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             offers.add(Suggestion(reference, reference, "relation alias", "alias"),
                        name=_parts(reference, dialect)[-1], relevance=-1)
         for field in relation.fields:
+            if id(field) in projected or following_dot:
+                continue
             if context.clause in _COLUMN_CLAUSES and field.name in used:
                 continue
             if intersection is not None and field.name not in intersection:
@@ -237,7 +244,18 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             detail = " · ".join(part for part in (field.type, relation.reference,
                                                   "outer scope" if relation.outer else "") if part)
             item = Suggestion(label, insert, detail, "column", field.doc)
-            offers.add(item, name=field.name, relevance=_field_relevance(field, expected, relation.outer),
+            relevance = _field_relevance(field, expected, relation.outer)
+            if context.value_field is not None and context.join_target is not None:
+                if field is context.value_field:
+                    continue
+                relevance = counterparts.get(id(field), relevance + 3)
+            elif context.value_field is not None and not (context.token or context.qualifier):
+                if field is context.value_field:
+                    continue
+                # Keep other columns available without ranking self-comparisons
+                # or unrelated fields ahead of cached values and typed literals.
+                relevance += 3
+            offers.add(item, name=field.name, relevance=relevance,
                        category="column", table=field.table or relation.table or "",
                        usage_name=field.column or field.name)
             if alias_match and not following_dot:
@@ -249,7 +267,7 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
                 offers.add(Suggestion(relation.reference + "." + field.name, qualified_insert,
                                       detail, "column", field.doc),
                            name=_parts(relation.reference, dialect)[-1],
-                           relevance=_field_relevance(field, expected, relation.outer),
+                           relevance=relevance,
                            category="column", table=field.table or relation.table or "",
                            usage_name=field.column or field.name)
             if context.clause in {"update_set", "set"}:
@@ -453,9 +471,14 @@ def _conflict_targets(document: str, context: Context, schema: SchemaContext, of
 
 def _functions(document: str, context: Context, schema: SchemaContext,
                offers: _Offers, dialect: str, relation_only: bool) -> None:
+    explicit = bool(context.token or context.qualifier)
+    if not explicit and (context.call or context.value_field or context.projection_append is not None):
+        return  # Empty operand slots should not lead into recursive function chains.
     qualifier = _parts(context.qualifier, dialect) if context.qualifier else ()
     following = _following(document, context.end)
     has_paren = following.startswith("(")
+    if following.startswith("."):
+        return  # The current token is a qualifier, not a routine name.
     call_end = len(document) - len(following) + 1 if has_paren else None
     call_suffix = document[context.end:call_end] if has_paren else "()"
     available = _routines(schema, dialect)
@@ -478,6 +501,10 @@ def _functions(document: str, context: Context, schema: SchemaContext,
             continue
         if qualifier and parts[:-1] != qualifier:
             continue
+        if not explicit and relation_only and schema.routines and schema.fn_by_name(routine.name) is None:
+            continue  # Native table routines stay discoverable by explicit name or namespace.
+        if not explicit and not relation_only and context.clause in {"where", "on", "set_expression", "values"}:
+            continue
         if _match(context.token, parts[-1]) is None:
             continue
         implicit = (len(parts) > 1 and parts[0] in {"pg_catalog", schema.default_schema}
@@ -493,8 +520,8 @@ def _functions(document: str, context: Context, schema: SchemaContext,
         if len(parts) > 1:
             detail += " · " + routine.name
         offers.add(Suggestion(label, insert + call_suffix, detail,
-                              "function", routine.doc, 0 if has_paren else 1, end=call_end),
-                   name=parts[-1], relevance=2, category="function", usage_name=parts[-1])
+                              "function", routine.doc, 0 if has_paren or not routine.parameters else 1, end=call_end),
+                   name=parts[-1], relevance=6 if relation_only else 3, category="function", usage_name=parts[-1])
 
 
 def function_insertion(document: str, offset: int, fn: FnDef, schema: SchemaContext,
@@ -542,7 +569,8 @@ def _fk_fields(relation: Relation, dialect: str) -> dict[tuple[str, object | Non
     return groups
 
 
-def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, dialect: str) -> Iterable[str]:
+def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, dialect: str,
+                   *, individual: bool = False) -> Iterable[str]:
     if not source.reference or not target.reference:
         return
     if source.table:
@@ -567,11 +595,16 @@ def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, di
                     pairs.append(source.reference + "." + _identifier(source_name, dialect) + " = "
                                  + target.reference + "." + _identifier(target_name, dialect))
                 else:
-                    yield " AND ".join(pairs)
+                    if individual:
+                        yield from pairs
+                    else:
+                        yield " AND ".join(pairs)
 
 
 def _joins(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str) -> None:
     if context.join_target is None or context.clause not in {"on", "after_join"}:
+        return
+    if context.value_field is not None or context.predicate_field is not None:
         return
     if context.qualifier and not any(_same_name(relation.reference, context.qualifier, dialect)
                                      for relation in (*context.join_left, context.join_target)):
@@ -679,11 +712,19 @@ def _values(context: Context, offers: _Offers, dialect: str, values: Values | No
     field = context.value_field
     if field is None:
         return
+    array_elements = context.value_operator == "ARRAY_ELEMENT"
+    if _type_family(field.type) == "array" and not array_elements:
+        return  # An element literal alone is not a native array value.
     available: Iterable[object] = field.values or ()
     if values is not None and field.table and field.column:
         cached = values(field.table, field.column)
         if cached is not None:
             available = chain(available, cached[0])
+    if array_elements:
+        # Explicit distinct reads may include large arrays. Keep typing bounded
+        # by the same maximum candidate count as the scalar value cache.
+        available = islice((element for value in available for element in (
+            value if type(value) in (tuple, list) else (value,))), 10_000)
     prefix = context.value_prefix if context.literal else context.token
     for value in available:
         literal = _literal(value, dialect)
@@ -733,13 +774,121 @@ def _group_edit(context: Context, offers: _Offers) -> None:
                               "complete nonaggregate projection; known stars expanded", "snippet"),
                    force=True, relevance=-2)
 
+def _has_operand(phrase: str) -> bool:
+    return phrase not in {"NULL", "TRUE", "FALSE", "DEFAULT", "COMMIT", "ROLLBACK", "BEGIN"}
+
+
+def _keyword_edit(document: str, context: Context, insert: str, *, space: bool = True) -> tuple[str, int | None, int]:
+    """Reuse an existing separator while putting the caret past it."""
+    if not space or insert.endswith("("):
+        return insert, None, 0
+    if document[context.end:context.end + 1] in {" ", "\t"}:
+        return insert + document[context.end:context.end + 1], context.end + 1, 0
+    return insert + " ", None, 0
+
+
+def _projection_edit(document: str, context: Context, item: Suggestion) -> Suggestion:
+    if item.kind != "column" or not context.projection_tail:
+        return item
+    start, insert = item.start, item.insert
+    if context.projection_append is not None:
+        start = context.projection_append
+        gap = document[start:context.start]
+        insert = "," + (gap or " ") + insert
+    end, back = context.end, 0
+    # Preserve existing formatting, placing the caret between two separators.
+    if document[end:end + 1] in {" ", "\t"} and document[end + 1:end + 2].isspace():
+        insert += document[end]
+        end += 1
+    elif document[end:end + 1].isspace():
+        insert += " "
+    else:
+        insert += "  "
+        back = 1
+    return replace(item, insert=insert, start=start, end=end, cursor_back=back)
+
+
+def _compatible(left: Field, right: Field) -> bool:
+    family = _type_family(left.type)
+    return bool(left.type and right.type and (left.type.casefold() == right.type.casefold()
+                or family and family != "array" and family == _type_family(right.type)))
+
+
+def _counterparts(context: Context, field: Field | None, schema: SchemaContext | None,
+                  dialect: str) -> Iterable[tuple[Relation, Field, int]]:
+    if context.join_target is None or field is None:
+        return
+    relations = (*context.join_left, context.join_target)
+    source = next((r for r in relations if any(f is field for f in r.fields)), None)
+    if source is None or not source.reference:
+        return
+    opposites = context.join_left if source is context.join_target else (context.join_target,)
+    lhs = source.reference + "." + _identifier(field.name, dialect)
+    for target in opposites:
+        if not target.reference:
+            continue
+        keys = ({condition for a, b in ((source, target), (target, source))
+                 for condition in _fk_conditions(a, b, schema, dialect, individual=True)}
+                if schema is not None else set())
+        for other in target.fields:
+            rhs = target.reference + "." + _identifier(other.name, dialect)
+            fk = lhs + " = " + rhs in keys or rhs + " = " + lhs in keys
+            if fk or _compatible(field, other):
+                yield target, other, -4 if fk else -3 if field.name == other.name else -1
+
+def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str) -> None:
+    field = context.predicate_field
+    if field is None:
+        return
+    lead = _clause_separator(document, context.start)
+    family = _type_family(field.type)
+    for target, other, rank in _counterparts(context, field, schema, dialect):
+        rhs = target.reference + "." + _identifier(other.name, dialect)
+        offers.add(Suggestion("= " + rhs, lead + "= " + rhs, "foreign key" if rank == -4 else other.type,
+                              "join"), relevance=rank)
+    ops = ["=", "IN", "<>", "IS NULL", "IS NOT NULL"]
+    if family in {"number", "time", "text"}:
+        ops[2:2] = [">", "<", ">=", "<=", "BETWEEN"]
+    if family == "text":
+        ops.extend(["LIKE", "NOT LIKE", *(["ILIKE"] if dialect_name(dialect) != "sqlite" else [])])
+    if family == "boolean" and context.join_target is None:
+        ops[:0] = ["AND", "OR"]  # A boolean field is already a complete predicate.
+    for rank, phrase in enumerate(ops):
+        if phrase == "IN":
+            insert, end, back = "IN ()", None, 1
+        elif phrase.endswith("NULL"):
+            insert, end, back = phrase, None, 0
+        else:
+            insert, end, back = _keyword_edit(document, context, phrase)
+        offers.add(Suggestion(phrase, lead + insert, "comparison operator", "keyword", cursor_back=back, end=end),
+                   relevance=rank)
+
+
+def _operand(context: Context, offers: _Offers, dialect: str, expected: str) -> None:
+    if context.token or context.quote or context.qualifier:
+        return
+    family = _type_family(expected)
+    if context.call is not None and _parts(context.call.name, dialect)[-1].lower() == "count":
+        offers.add(Suggestion("*", "*", "count rows", "snippet"), relevance=-1)
+    if family in {"text", "time"} or family != "array" and context.value_field is not None and context.value_field.values:
+        offers.add(Suggestion("''", "''", "string literal", "snippet", cursor_back=1), relevance=1)
+    elif family == "number":
+        offers.add(Suggestion("0", "0", "numeric literal", "snippet"), relevance=1)
+    elif family == "boolean":
+        for word in ("TRUE", "FALSE"):
+            offers.add(Suggestion(word, word, "boolean literal", "keyword"), relevance=1)
+    elif family == "array" and dialect_name(dialect) != "sqlite":
+        insert = "ARRAY[]" if dialect_name(dialect) == "postgres" else "[]"
+        offers.add(Suggestion(insert, insert, "array literal", "snippet", cursor_back=1), relevance=1)
+    offers.add(Suggestion("NULL", "NULL", "null literal", "keyword"), relevance=5)
+
 
 def _continuations(document: str, context: Context, phrases: tuple[str, ...], offers: _Offers) -> None:
     if context.qualifier or context.quote:
         return
     token = context.token.upper()
     lead = _clause_separator(document, context.start)
-    following = document[context.end:context.end + 1]
+    # Keep the original suffix intact, even when it starts at the caret.
     suffix = _following(document, context.end)
     next_word = re.match(r"[\w$]+", suffix)
     for rank, phrase in enumerate(phrases):
@@ -750,14 +899,21 @@ def _continuations(document: str, context: Context, phrases: tuple[str, ...], of
         if phrase == "AS (" and not token and suffix.startswith("("):
             continue  # The existing parentheses can be the CTE's output column list.
         insert = "USING (" if phrase == "USING" else phrase
-        if insert.endswith("("):
-            if suffix.startswith("("):
-                insert = insert[:-1].rstrip()
-                if not insert:
-                    continue
-        if not insert.endswith("(") and not following.isspace():
-            insert += " "
-        offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword"), relevance=rank)
+        if phrase in {"IN", "NOT IN"} and not suffix.startswith("("):
+            offers.add(Suggestion(phrase, lead + phrase + " ()", "native SQL continuation", "keyword", cursor_back=1),
+                       relevance=rank)
+            continue
+        if insert.endswith("(") and suffix.startswith("("):
+            insert = insert[:-1].rstrip()
+            if not insert:
+                continue
+        if suffix.startswith("(") and phrase in {"USING", "IN", "NOT IN"}:
+            end = len(document) - len(suffix) + 1
+            offers.add(Suggestion(phrase, lead + phrase + document[context.end:end], "native SQL continuation", "keyword", end=end),
+                       relevance=rank)
+            continue
+        insert, end, back = _keyword_edit(document, context, insert)
+        offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end), relevance=rank)
 
 
 def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> None:
@@ -766,8 +922,8 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
     for rank, word in enumerate(words):
         if word in native:
             statement = context.clause == "statement"
-            insert = word + " " if word == "WITH" and not document[context.end:context.end + 1].isspace() else word
-            offers.add(Suggestion(word, insert, "native SQL keyword", "keyword"),
+            insert, end, back = _keyword_edit(document, context, word, space=_has_operand(word))
+            offers.add(Suggestion(word, insert, "native SQL keyword", "keyword", cursor_back=back, end=end),
                        relevance=rank if statement else 4)
     if context.group_slot:
         _group_edit(context, offers)
@@ -817,6 +973,9 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     if context.blocked and not context.literal:
         return Completion(context)
     phrases = continuations_for(context.clause, dialect)
+    if context.predicate_field is not None:
+        _predicate(document, context, offers, schema, dialect)
+        return Completion(context, offers.result())
     if context.clause == "cte_first_name" and not context.token and not manual:
         return Completion(context)  # The user is naming the CTE, not choosing a catalog item.
     if phrases is not None:
@@ -828,8 +987,20 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         return Completion(context, offers.result())
     call_routines = _call_routines(context, schema, dialect)
     signature, expected = _signature(context, call_routines)
+    if context.value_field is not None:
+        expected = context.value_field.type
+        if context.value_operator == "ARRAY_ELEMENT":
+            expected = re.sub(r"\[\d*\]$|\s+(?:array|list)$", "", expected, flags=re.I)
     if context.literal:
         _values(context, offers, dialect, values)
+        return Completion(context, offers.result(), signature)
+    if context.value_operator == "IN" and not context.token:
+        suffix = _following(document, context.end)
+        if suffix.startswith("("):
+            end = len(document) - len(suffix) + 1
+            offers.add(Suggestion("(…)", document[context.start:end], "native membership list", "keyword", end=end))
+        else:
+            offers.add(Suggestion("(…)", "()", "native membership list", "keyword", cursor_back=1))
         return Completion(context, offers.result(), signature)
     if context.token.startswith("@"):
         for parameter in parameters:
@@ -877,7 +1048,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     if relation_only:
         _tables(document, context, schema, offers, dialect)
     elif context.clause != "call" or context.call is not None:
-        _columns(context, offers, dialect, expected, _following(document, context.end).startswith("."))
+        _columns(context, offers, dialect, expected, _following(document, context.end).startswith("."), schema)
         if not context.relations and not context.qualifier and context.clause in {"select", "statement"}:
             # SchemaContext owns this precomputed pool; never build global columns
             # for a query whose visible relations already determine its fields.
@@ -900,9 +1071,18 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
             _functions(document, context, schema, offers, dialect, relation_only)
     _joins(document, context, offers, schema, dialect)
     _values(context, offers, dialect, values)
+    if context.projection_append is not None:
+        return Completion(context, tuple(_projection_edit(document, context, item) for item in offers.result()
+                                         if item.kind == "column"))
+    if (context.call or context.value_field) and not context.token and not context.qualifier:
+        _operand(context, offers, dialect, expected)
+        return Completion(context, offers.result(), signature)
     if not context.qualifier and not context.quote:
         syntax_context = (replace(context, clause="select")
                           if context.call and (context.clause in _RELATION_CLAUSES or context.clause == "call") else context)
         _syntax(document, syntax_context, offers, dialect)
     hint = "Cached metadata only" if manual and not offers.rows else ""
-    return Completion(context, offers.result(), signature, hint)
+    items = offers.result()
+    if relation_only and context.start == context.end and context.start > 0 and document[context.start - 1:context.start].isalnum():
+        items = tuple(replace(item, insert=" " + item.insert) for item in items)
+    return Completion(context, tuple(_projection_edit(document, context, item) for item in items), signature, hint)

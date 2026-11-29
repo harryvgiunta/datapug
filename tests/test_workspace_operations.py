@@ -11,6 +11,7 @@ from textual.widgets import Button, Input, OptionList, Static, TextArea, Tree
 
 from d8r.ai.context import AIProposal, AIQuery
 from d8r.engine import close_source
+from d8r.source_keys import profile_key
 from d8r.tui.app import D8RApp
 from d8r.tui.session import Session
 from tests.test_d1_session import postgres_profile
@@ -62,7 +63,7 @@ async def test_copy_live_page_to_connected_and_saved_workspaces(parquet_source, 
     session = Session(sources, data_dir=tmp_path)
     prod = {**postgres_profile(), "display": "PROD"}
     session.remember_postgres(prod)
-    prod_key = session._postgres_profile_id(prod)
+    prod_key = profile_key(prod)
     stage_key = session.source_key(d1_source.id)
     app = D8RApp(session)
     app._WORKSPACE_SAVE_INTERVAL = 60  # Copy before the idle save of SQL and Page Details.

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from itertools import count
@@ -169,6 +169,15 @@ def model_columns(project: DbtFiles, model: DbtModel, dialect: str,
     return tuple(columns.values())
 
 
+def _unqualify_shadow_column(insert: str, markers: Collection[str]) -> tuple[str, str]:
+    """Remove an unambiguous shadow qualifier, including in a projection append."""
+    start = re.match(r"\s*(?:,\s*)?", insert).end()
+    marker, dot, component = insert[start:].partition(".")
+    if dot and marker in markers:
+        return insert[:start] + component, marker
+    return insert, ""
+
+
 class DbtTestCompletion:
     def __init__(self, model: DbtModel, package: str, dialect: str, columns: tuple[ColumnDef, ...]) -> None:
         self.model, self.package, self.dialect, self.columns = model, package, dialect, columns
@@ -209,11 +218,10 @@ class DbtTestCompletion:
             if any(start < b and end > a for a, b in spans):
                 continue
             insert = item.insert
-            if (scoped and item.kind == "column" and insert.startswith(marker + ".")
-                    and not item.label.startswith(marker + ".")):
-                # An unaliased ref has no known SQL qualifier. The native engine
-                # only gives this entry an unqualified label if it is unambiguous.
-                insert = insert.removeprefix(marker + ".")
+            if scoped and item.kind == "column" and not item.label.startswith(marker + "."):
+                # An unaliased ref has no known SQL qualifier. Unambiguous
+                # native column labels can be inserted without it.
+                insert, _ = _unqualify_shadow_column(insert, (marker,))
             if any(name in value.casefold() for name in markers for value in (item.label, insert)):
                 continue
             detail = item.detail.replace(marker, self.model.name).replace(unknown, "dbt relation")
@@ -350,11 +358,10 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             # a dbt properties column list is not an exhaustive projection.
             continue
         insert, detail = item.insert, item.detail
-        if item.kind == "column" and insert.startswith(prefix) and prefix not in item.label.casefold():
-            marker, dot, component = insert.partition(".")
-            if dot and marker in bindings:
+        if item.kind == "column" and prefix not in item.label.casefold():
+            insert, marker = _unqualify_shadow_column(insert, bindings)
+            if marker:
                 # Native labels are unqualified only for unambiguous columns.
-                insert = component
                 detail = detail.replace(marker, bindings[marker].doc)
         if any(prefix in value.casefold() for value in (item.label, insert, detail, item.documentation)):
             continue

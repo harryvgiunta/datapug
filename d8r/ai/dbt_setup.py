@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 
 from d8r.ai import client
@@ -28,7 +29,8 @@ class SetupAdvice:
     check: str
 
 
-async def recommend_setup(config: client.AIConfig, target: str, workload: str, expects_rows: bool) -> SetupAdvice:
+async def recommend_setup(config: client.AIConfig, target: str, workload: str, expects_rows: bool, *,
+                          on_usage: client.UsageCallback | None = None) -> SetupAdvice:
     """Send only categorical answers, not paths, names, metadata or credentials."""
     config.validate()
     if target not in TARGETS or workload not in WORKLOADS or type(expects_rows) is not bool:
@@ -44,11 +46,12 @@ async def recommend_setup(config: client.AIConfig, target: str, workload: str, e
 
     size = 0
     async with asyncio.timeout(bounded.timeout):
-        async for event in client.run_turn(bounded, messages, [], no_tools):
-            if event.kind == "text":
-                size += len(event.text)
-                if size > 1024:
-                    raise client.AIError("The dbt setup response was too large.")
+        async with aclosing(client.run_turn(bounded, messages, [], no_tools, on_usage=on_usage)) as events:
+            async for event in events:
+                if event.kind == "text":
+                    size += len(event.text)
+                    if size > 1024:
+                        raise client.AIError("The dbt setup response was too large.")
     try:
         text = messages[-1]["content"].strip()
         lines = text.splitlines()

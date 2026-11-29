@@ -8,18 +8,22 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import Counter
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from rich.segment import Segment
+from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
+from textual.containers import VerticalScroll
 from textual.document._document_navigator import DocumentNavigator
 from textual.geometry import Offset, Size
 from textual.message import Message
 from textual.reactive import reactive
 from textual.strip import Strip
+from textual.widgets import Static
 from textual.widgets.text_area import Location, Selection
 
 from d8r.sql import SqlError, Token, _relation_end, _relation_sites, cte_declarations, lex_sql
@@ -128,6 +132,96 @@ def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
     return offsets
 
 
+class RelationHover(VerticalScroll):
+    """A non-focusable overlay, with a clickable indexed definition header."""
+
+    can_focus = False
+    can_focus_children = False
+    DEFAULT_CSS = """
+    RelationHover {
+        position: absolute;
+        layer: overlay;
+        display: none;
+        background: $surface;
+        color: $text;
+        border: round $primary;
+        padding: 0 1;
+        max-height: 18;
+        overflow-y: auto;
+        overflow-x: hidden;
+        scrollbar-size-vertical: 1;
+        text-wrap: wrap;
+    }
+    RelationHover Static { height: auto; }
+    RelationHover .definition-link { color: $text-accent; text-style: bold underline; }
+    """
+
+    def __init__(self, editor: QueryTextArea) -> None:
+        self.editor = editor
+        self.insight: Insight | None = None
+        self._title = Static('', markup=False)
+        self._body = Static('', markup=False)
+        super().__init__(self._title, self._body, classes='relation-hover')
+        self.display = False
+
+    def show(self, insight: Insight, x: int, y: int) -> bool:
+        pane = self.parent
+        if pane is None:
+            return False
+        visible = self.editor.content_region.intersection(pane.content_region).intersection(self.screen.region)
+        if visible.width < 12 or Offset(x, y) not in visible:
+            return False
+        below, above = visible.bottom - y - 1, y - visible.y
+        available = max(below, above)
+        if available < 3:
+            return False
+        link = bool(insight.resource_key and self.editor._feedback_navigate)
+        title = ('↗ ' if link else '') + insight.title
+        body = Text()
+        datatype = self.editor.get_component_rich_style('query--datatype', partial=True)
+        for field in insight.fields:
+            if body:
+                body.append('\n')
+            body.append(field.name, style='bold')
+            if field.type:
+                body.append(': ')
+                body.append(field.type, style=datatype)
+        if insight.note:
+            if body:
+                body.append('\n')
+            body.append(insight.note, style='italic')
+        width = min(78, visible.width, max(24, max(map(cell_len, (title + '\n' + body.plain).splitlines()), default=0) + 5))
+        lines = len(Text(title + '\n' + body.plain).wrap(self.app.console, max(1, width - 5)))
+        height = min(18, available, max(3, lines + 2))
+        left = max(visible.x, min(x, visible.right - width))
+        top = y + 1 if below >= height else y - height
+        self.styles.offset = (left - pane.content_region.x, top - pane.content_region.y)
+        self.styles.width = width
+        self.styles.height = height
+        self._title.update(title)
+        self._title.set_class(link, 'definition-link')
+        self._body.update(body)
+        self.insight = insight
+        self.display = True
+        self.scroll_home(animate=False, immediate=True, force=True)
+        return True
+
+    def on_enter(self, event: events.Enter) -> None:
+        self.editor._cancel_hover_leave()
+
+    def on_leave(self, event: events.Leave) -> None:
+        # Leave bubbles from the body and scrollbar as well as the border.
+        self.editor._schedule_hover_leave()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        event.stop()  # Don't select SQL or focus another widget from the overlay.
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        if event.widget is self._title and self.insight is not None and self.insight.resource_key:
+            self.editor._open_hover_definition(self.insight)
+
+
 class QueryTextArea(DraftTextArea):
     """SQL editor; caret, selection, wrapping and undo remain TextArea's."""
 
@@ -159,8 +253,59 @@ class QueryTextArea(DraftTextArea):
         self._dbt_line_starts = [0]
         self._dbt_diagnostics: tuple[Diagnostic, ...] = ()
         self._dbt_insights: tuple[Insight, ...] = ()
+        self._feedback_hover: RelationHover | None = None
+        self._feedback_navigate: Callable[[Insight], None] | None = None
+        self._hover_leave_timer = None
         super().__init__(*args, **kwargs)
         self.dialect = dialect
+
+    async def on_mount(self) -> None:
+        if self.parent is not None:
+            self._feedback_hover = RelationHover(self)
+            await self.parent.mount(self._feedback_hover)
+
+    def on_blur(self, event: events.Blur) -> None:
+        self.dismiss_feedback_hover()
+
+    def on_leave(self, event: events.Leave) -> None:
+        if event.node is self:
+            self._schedule_hover_leave()
+
+    def _cancel_hover_leave(self) -> None:
+        if self._hover_leave_timer is not None:
+            self._hover_leave_timer.stop()
+            self._hover_leave_timer = None
+
+    def _schedule_hover_leave(self) -> None:
+        if self._feedback_hover is not None and self._feedback_hover.display:
+            self._cancel_hover_leave()
+            self._hover_leave_timer = self.set_timer(0.22, self._hover_left)
+
+    def _hover_left(self) -> None:
+        self._hover_leave_timer = None
+        popup = self._feedback_hover
+        if popup is not None:
+            pointer = self.app.mouse_over
+            if pointer is popup or pointer is not None and popup in pointer.ancestors:
+                return
+        self.dismiss_feedback_hover()
+
+    def dismiss_feedback_hover(self) -> bool:
+        self._cancel_hover_leave()
+        popup = self._feedback_hover
+        if popup is None or not popup.display:
+            return False
+        popup.display = False
+        popup.insight = None
+        return True
+
+    def _open_hover_definition(self, insight: Insight) -> None:
+        popup = self._feedback_hover
+        navigate = self._feedback_navigate
+        if (popup is not None and popup.display and popup.insight is insight and navigate is not None
+                and self._dbt_feedback_revision == self._syntax_revision):
+            self.dismiss_feedback_hover()
+            navigate(insight)
 
     def load_text(self, text: str) -> None:
         self.programmatic_edit_serial = self.user_edit_serial
@@ -205,6 +350,7 @@ class QueryTextArea(DraftTextArea):
     def _set_collapsed(self, rows: set[int]) -> None:
         if rows == self._collapsed:
             return
+        self.dismiss_feedback_hover()
         wrapped = self.wrapped_document
         top = wrapped.offset_to_location(Offset(0, self.scroll_offset.y))
         self._collapsed = rows
@@ -241,12 +387,14 @@ class QueryTextArea(DraftTextArea):
             super()._refresh_size()
 
     def watch_dialect(self) -> None:
+        self.dismiss_feedback_hover()
         self._set_collapsed(set())
         self._fold_regions = None
         self._line_cache.clear()
         self.refresh()
 
     def watch_file_format(self) -> None:
+        self.dismiss_feedback_hover()
         self._set_collapsed(set())
         self._fold_regions = None
         self._line_cache.clear()
@@ -255,7 +403,10 @@ class QueryTextArea(DraftTextArea):
         self.refresh()
 
     def set_dbt_feedback(self, diagnostics: tuple[Diagnostic, ...] = (),
-                         insights: tuple[Insight, ...] = ()) -> None:
+                         insights: tuple[Insight, ...] = (), *,
+                         navigate: Callable[[Insight], None] | None = None) -> None:
+        self.dismiss_feedback_hover()
+        self._feedback_navigate = navigate
         self._dbt_feedback_revision = self._syntax_revision
         self._dbt_diagnostics = diagnostics
         self._dbt_insights = insights
@@ -301,11 +452,24 @@ class QueryTextArea(DraftTextArea):
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if not (self._dbt_diagnostics or self._dbt_insights):
             return
-        detail = ""
-        if event.x - self.gutter.left >= self.gutter_width and not self._selecting:
+        detail = ''
+        if (self.has_focus and self._dbt_feedback_revision == self._syntax_revision
+                and event.x - self.gutter.left >= self.gutter_width and not self._selecting):
             location = self.get_target_document_location(event)
-            detail = self.dbt_detail(self.document.get_index_from_location(location))
-        if detail != (str(self.tooltip) if self.tooltip is not None else ""):
+            offset = self.document.get_index_from_location(location)
+            matches = (item for item in self._dbt_insights if item.start <= offset < item.end)
+            insight = min(matches, key=lambda item: item.end - item.start, default=None)
+            popup = self._feedback_hover
+            if insight is not None and insight.title and popup is not None:
+                self._cancel_hover_leave()
+                if not ((popup.display and popup.insight == insight)
+                        or popup.show(insight, event.screen_x, event.screen_y)):
+                    self.dismiss_feedback_hover()
+                self.tooltip = None  # Never fall back to an unbounded relation tooltip.
+                return
+            detail = self.dbt_detail(offset)
+        self._schedule_hover_leave()
+        if detail != (str(self.tooltip) if self.tooltip is not None else ''):
             self.tooltip = Text(detail) if detail else None
 
     def _watch_selection(self, previous_selection, selection) -> None:
@@ -357,6 +521,7 @@ class QueryTextArea(DraftTextArea):
         return Strip.join((strip.crop(0, column), Strip([Segment(mark, style)], 1), strip.crop(column + 1)))
 
     def _on_mouse_down(self, event: events.MouseDown) -> None:
+        self.dismiss_feedback_hover()
         if self.dbt_navigation and self.file_format == "sql" and event.button == 1 and event.ctrl:
             if event.x - self.gutter.left >= self.gutter_width:
                 location = self.get_target_document_location(event)
@@ -374,11 +539,13 @@ class QueryTextArea(DraftTextArea):
             self._toggle_to(self._collapsed ^ {line[0]})
 
     def on_key(self, event: events.Key) -> None:
+        self.dismiss_feedback_hover()
         # Restoration, caret movement and provider publication never count as typing.
         if event.is_printable or event.key in {"enter", "backspace", "delete", "ctrl+v", "ctrl+x"}:
             self.user_edit_serial += 1
 
     def on_paste(self, event: events.Paste) -> None:
+        self.dismiss_feedback_hover()
         self.user_edit_serial += 1
 
     def action_delete_left(self) -> None:
@@ -408,7 +575,7 @@ class QueryTextArea(DraftTextArea):
     COMPONENT_CLASSES = {
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
-        "query--table", "query--error", "query--warning",
+        "query--table", "query--error", "query--warning", "query--datatype",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -424,6 +591,7 @@ class QueryTextArea(DraftTextArea):
         & .query--parameter { color: $text-secondary; text-style: italic; }
         & .query--operator { color: $text-accent; }
         & .query--punctuation { color: $text-muted; }
+        & .query--datatype { color: $text-accent; text-style: italic; }
         & .query--error { color: $error; text-style: underline; }
         & .query--warning { color: $warning; text-style: underline; }
     }
@@ -442,6 +610,7 @@ class QueryTextArea(DraftTextArea):
         # TextArea invokes this after loads, edits, undo and redo. A revision
         # avoids joining the entire document again for every visible line.
         self._syntax_revision += 1
+        self.dismiss_feedback_hover()
         old, self._fold_regions = self._fold_regions, None
         if self._collapsed and old is not None:
             # Rematch unchanged, unambiguous headers after source rows move.

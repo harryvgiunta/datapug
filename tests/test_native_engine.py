@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import threading
+from uuid import uuid4
 
 import duckdb
 import pytest
@@ -258,6 +259,48 @@ def test_postgres_native_dml_ddl_and_server_function(postgres_source):
     assert execute_sql(source, "SELECT pg_temp.double_it(4)")["rows"] == [[8]]
 
 
+@pytest.mark.parametrize("fixture", ["postgres_source", "parquet_source"])
+def test_session_commit_and_rollback_publish_all_writes(request, fixture):
+    import psycopg
+    from d8r.tui.session import Session
+
+    source = request.getfixturevalue(fixture)
+    session = Session({source.id: source})
+    session.update_settings(default_rows=1)
+    table = f"pgtui_tx_{uuid4().hex}"
+    snapshot = f"SELECT id, n FROM {table} ORDER BY id"
+    original = [(1, 0), (2, 0), (3, 0)]
+    changed = [(1, 11), (3, 11), (4, 40)]
+    # A DuckDB cursor is a second connection to the same in-memory database.
+    reader = (source.con.cursor() if source.kind == "parquet" else
+              psycopg.connect(os.environ["PGTUI_TEST_POSTGRES_DSN"], autocommit=True))
+    with reader:
+        reader.execute(f"CREATE TABLE {table}(id int PRIMARY KEY, n int)")
+        try:
+            reader.execute(f"INSERT INTO {table} VALUES (1, 0), (2, 0), (3, 0)")
+            for boundary, expected in (("ROLLBACK", original), ("COMMIT", changed)):
+                results = session.run_all(
+                    f"BEGIN; UPDATE {table} SET n=n+1; "
+                    f"WITH delta AS (SELECT 10 AS amount) "
+                    f"UPDATE {table} SET n=n+(SELECT amount FROM delta) RETURNING id; "
+                    f"DELETE FROM {table} WHERE id=2; INSERT INTO {table} VALUES (4, 40); "
+                    f"CREATE TEMP TABLE tx_totals AS SELECT sum(n) AS total FROM {table}; "
+                    "SELECT total FROM tx_totals"
+                )
+                assert all(r.ok for r in results), [r.error for r in results]
+                assert results[2].capped and results[2].page is None
+                assert results[-1].rows == [[62]] and session.tx_state().open
+                assert reader.execute(snapshot).fetchall() == original
+                outcome = session.run(boundary)  # A separate Run on the same source.
+                assert outcome.ok, outcome.error
+                assert not session.tx_state().open
+                assert reader.execute(snapshot).fetchall() == expected
+        finally:
+            if transaction_open(source):  # Release writer locks on assertion failure.
+                source.con.execute("ROLLBACK")
+            reader.execute(f"DROP TABLE {table}")
+
+
 def test_postgres_run_does_not_evaluate_the_unfetched_tail(postgres_source):
     from d8r.tui.session import Session
 
@@ -338,6 +381,29 @@ def test_postgres_capped_writes_and_volatile_calls_complete_once(postgres_source
     logged = execute_sql(source, 'SELECT pg_temp."log_row"(i) FROM generate_series(1, 5) s(i)', max_rows=1)
     assert not logged["pageable"] and logged["rows"] == [[1]]
     assert execute_sql(source, "SELECT count(*) FROM changes")["rows"] == [[10]]
+
+
+def test_postgres_transaction_finishes_indirect_updates_beyond_preview(postgres_source):
+    source = postgres_source
+    execute_sql(source, "CREATE TEMP TABLE tally(n int)")
+    execute_sql(source, "INSERT INTO tally VALUES (0)")
+    execute_sql(source, "CREATE FUNCTION pg_temp.bump() RETURNS int LANGUAGE SQL VOLATILE "
+                "AS $$ UPDATE tally SET n=n+1 RETURNING n $$")
+    execute_sql(source, "CREATE TEMP VIEW bumps AS SELECT pg_temp.bump() AS n FROM generate_series(1,5)")
+
+    execute_sql(source, "BEGIN")
+    preview = execute_sql(source, "TABLE bumps", max_rows=1, page_reads=True)
+    assert preview["rows"] == [[1]] and not preview["pageable"]
+    execute_sql(source, "COMMIT")
+    assert execute_sql(source, "TABLE tally")["rows"] == [[5]]
+
+    execute_sql(source, "BEGIN")
+    # Division by zero in the fifth row must fail the statement, not let a
+    # truncated preview turn it into a successful partial update.
+    with pytest.raises(EngineError, match="SQLSTATE 22012"):
+        execute_sql(source, "SELECT 1 / (10 - n) FROM bumps", max_rows=1, page_reads=True)
+    execute_sql(source, "ROLLBACK")
+    assert execute_sql(source, "TABLE tally")["rows"] == [[5]]
 
 
 def test_postgres_result_origins_follow_native_ordinals(postgres_source, monkeypatch):

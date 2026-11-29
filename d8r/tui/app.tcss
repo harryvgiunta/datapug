@@ -448,6 +448,15 @@ DbtExplorer { height: 1fr; }
 .dbt-switch-label { width: auto; margin: 0 1; }
 #dbt-toggle, #yaml-toggle { height: 1; padding: 0; border: none; }
 #dbt-file-bar { height: 1; }
+#dbt-file-badge {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin-right: 1;
+    background: $accent 20%;
+    color: $text-accent;
+    text-style: bold;
+}
 #dbt-file-path { width: 1fr; height: 1; color: $text-accent; text-overflow: ellipsis; text-wrap: nowrap; }
 #dbt-close-file { width: auto; min-width: 0; padding: 0 1; }
 

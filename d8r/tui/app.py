@@ -13,6 +13,7 @@ from time import monotonic
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from enum import Enum, auto
 from threading import Event
 from pathlib import Path
 from typing import TypeVar
@@ -136,6 +137,8 @@ class IdeScreen(Screen):
 
     def action_dismiss_completion_ai(self) -> None:
         editor = self.focused
+        if isinstance(editor, QueryTextArea) and editor.dismiss_feedback_hover():
+            return
         if (editor is None or not isinstance(pane := editor.parent, EditorPane) or editor is not pane.editor
                 or self.app.session.completion_keys["completion_toggle"] == "escape"
                 or not pane.palette.dismiss_ai()):
@@ -205,7 +208,12 @@ class _WorkspaceSourceOverlay(SelectOverlay):
             super().suppress_click()
 
 
-class _WorkspaceSourceSelect(Select[str | None]):
+class _SourceAction(Enum):
+    ADD = auto()
+    CLONE = auto()
+
+
+class _WorkspaceSourceSelect(Select[str | _SourceAction]):
     def compose(self) -> ComposeResult:
         yield SelectCurrent(self.prompt)
         yield _WorkspaceSourceOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
@@ -374,6 +382,8 @@ class D8RApp(App):
                 captured.release_mouse()
             if isinstance(event, events.AppBlur):
                 self.screen.suppress_click()
+                if self._workspace_ready and not self._closing:
+                    self.active_sql_editor().dismiss_feedback_hover()
         await super().on_event(event)
 
     # -- layout -------------------------------------------------------------
@@ -436,6 +446,9 @@ class D8RApp(App):
                             yield Button("Reconnect", id="reconnect-source", compact=True)
                         yield PageDetails(self, id="page-details")
                         with Horizontal(id="dbt-file-bar"):
+                            badge = Static("dbt project file", id="dbt-file-badge", markup=False)
+                            badge.tooltip = "This page is linked to a dbt project file in both editor views."
+                            yield badge
                             yield Static("", id="dbt-file-path", markup=False)
                             yield Button("Close File", id="dbt-close-file", compact=True,
                                          tooltip=binding_tooltip(EditorSlot.BINDINGS, "app.close_yaml_file",
@@ -783,7 +796,8 @@ class D8RApp(App):
             title = link["path"] if link else page["title"] or next(
                 (line.strip() for line in page["document"].splitlines() if line.strip()), "Untitled query")
             marker = "• " if page["id"] == self._document_identity else ""
-            label = (f"dbt · {Path(link['project_dir']).name}" if self.session.dbt_enabled else "saved file draft") if link else page["source"]
+            label = (f"dbt{' draft' if not self.session.dbt_enabled else ''} · {Path(link['project_dir']).name}"
+                     if link else page["source"])
             listing.add_option(Option(self._page_label(title, label, marker, width), id=page["id"]))
         if active_changed and any(page["id"] == self._document_identity for page in pages):
             listing.highlighted = listing.get_option_index(self._document_identity)
@@ -1149,6 +1163,8 @@ class D8RApp(App):
         self.function_editor._draw_list()
         for palette in self.query(CommandPalette):
             palette.close()
+        if self._workspace_ready:
+            self.dbt_authoring.request()
 
     @on(TextArea.Changed, "#editor")
     def _ai_document_changed(self) -> None:
@@ -1161,8 +1177,11 @@ class D8RApp(App):
     def _document_caret_changed(self) -> None:
         self._queue_workspace_save()
 
-    def _source_options(self) -> list[tuple[Content, str | None]]:
-        return [(Content("Add new Data Souce.."), None)] + [
+    def _source_options(self) -> list[tuple[Content, str | _SourceAction]]:
+        actions = [(Content("Add data source…"), _SourceAction.ADD)]
+        if self.session.connection_templates():
+            actions.append((Content("Clone connection…"), _SourceAction.CLONE))
+        return actions + [
             (Content(label), source_id)
             for label, source_id in sorted(self.session.source_options(), key=lambda option: option[0].casefold())
         ]
@@ -1222,7 +1241,8 @@ class D8RApp(App):
             palette.close()
         if self.session.source is source:
             self._refresh_tree()
-        # The next completion event reads the current metadata snapshot.
+        if self._workspace_ready:
+            self.dbt_authoring.request()
 
     def _refresh_history(self) -> None:
         table = self.query_one("#history-table", DataTable)
@@ -1736,14 +1756,23 @@ class D8RApp(App):
         self._set_sql(outcome.sql)
         self._show_tab("tab-sql")
 
-    def action_add_source(self) -> None:
+    def action_add_source(self, *, clone: bool = False) -> None:
         """Open the add-source modal; the built source registers on `Add`."""
-        if self._modal_open():
-            return
+        if not self._modal_open():
+            self.open_source_form(clone=clone)
+
+    def open_source_form(self, *, clone: bool, connected=None) -> None:
+        """Open from the workspace picker or Settings without selecting the template."""
         if self.refuse_busy("Add data source"):
             return
+        templates = self.session.connection_templates() if clone else None
+        if clone and not templates:
+            self._set_status("Add a data source before cloning a connection.")
+            return
+        if clone:
+            self._cancel_connection()
         self.palette.close()
-        self.push_screen(AddSourceModal(self.session), self._source_added)
+        self.push_screen(AddSourceModal(self.session, templates=templates), connected or self._source_added)
 
     @on(Button.Pressed, "#reconnect-source")
     def _reconnect_active_source(self) -> None:
@@ -1919,8 +1948,9 @@ class D8RApp(App):
 
     def _sync_dbt_controls(self) -> None:
         enabled = self.session.dbt_enabled
-        link = self._dbt_file if enabled else None
-        suffix = Path(self._dbt_file["path"]).suffix.lower() if self._dbt_file else ".sql"
+        project_file = self._dbt_file
+        link = project_file if enabled else None
+        suffix = Path(project_file["path"]).suffix.lower() if project_file else ".sql"
         sql = suffix == ".sql"
         editor = self.editor
         views = self._dbt_views
@@ -1936,19 +1966,21 @@ class D8RApp(App):
         editor.dbt_template = dbt_template
         file_path = self.query_one("#dbt-file-path", Static)
         yaml_file = editor.file_format == "yaml"
-        self.query_one("#dbt-file-bar").display = bool(link) or yaml_file
+        self.query_one("#dbt-file-bar").display = project_file is not None
         self.query_one("#dbt-close-file").display = yaml_file
         self.query_one("#results-close", Button).label = "Tab ×" if yaml_file else "Close"
-        if link:
-            modified = file_revision(editor.text) != link["revision"]
-            file_path.update(link["path"] + (" · draft" if modified else " · saved"))
-            file_path.tooltip = str(Path(link["project_dir"]) / link["path"])
+        if project_file:
+            if not enabled:
+                mode = "read-only draft"
+            elif sql and views and views.get("sql") != views.get("jinja") and not dbt_template:
+                mode = "SQL preview (read-only)" if editor.read_only else "SQL preview"
+            else:
+                mode = "draft" if file_revision(editor.text) != project_file["revision"] else "saved"
+            file_path.update(f"{project_file['path']} · {mode}")
+            file_path.tooltip = str(Path(project_file["project_dir"]) / project_file["path"])
             details = self.query_one("#page-details", PageDetails)
             details.display = False
             self.query_one("#page-details-toggle", Button).label = "Show Page Details"
-        elif yaml_file:
-            file_path.update(self._dbt_file["path"] + " · read-only draft")
-            file_path.tooltip = None
         can_query = self._can_query_workspace()
         self.query_one("#run-query", Button).display = can_query
         self.query_one("#copy-page-to-ws", Button).display = sql and not editor.read_only
@@ -3315,9 +3347,9 @@ class D8RApp(App):
     def _source_changed(self, event: Select.Changed) -> None:
         if not self._workspace_ready or event.value != event.select.value:
             return
-        if event.value is None:
+        if isinstance(event.value, _SourceAction):
             self._sync_source_select()
-            self.action_add_source()
+            self.action_add_source(clone=event.value is _SourceAction.CLONE)
         elif isinstance(event.value, str) and event.value != self.session.active_id:
             self.select_source(event.value)
 

@@ -183,9 +183,10 @@ class _Model:
         self.pairs: dict[int, int] = {}
         stack: list[int] = []
         for i, token in enumerate(tokens):
-            if token.text == "(":
+            if token.kind == "symbol" and token.text in {"(", "["}:
                 stack.append(i)
-            elif token.text == ")" and stack:
+            elif token.kind == "symbol" and token.text in {")", "]"} and stack and tokens[stack[-1]].text == (
+                    "(" if token.text == ")" else "["):
                 opening = stack.pop()
                 self.pairs[opening] = i
         for opening in stack:
@@ -931,6 +932,9 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         t.kind in _IDS or t.kind in {"number", "string", "dollar_string", "comment"} or t.text == "*")), None)
     if current is None:
         current = next((t for t in scanned if t.start == offset and (t.kind in _IDS or t.text == "*")), None)
+    if (current is not None and current.start == offset and current.kind == "word"
+            and current.text.upper() in _STOP):
+        current = None  # A following clause belongs to the suffix, not the replacement.
     if current is not None:
         scanned, current = _recover_identifier(document, offset, scanned, current, dialect)
         if len(scanned) > _MAX_TOKENS:
@@ -970,6 +974,19 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     root.start, root.end = statement_start, statement_end
     scope = _active(root, offset)
     clause, anchor = model.clause(scope, start)
+    from_keyword = (current is not None and current.kind == "word" and current.text.upper() == "FROM"
+                    and model.clause(scope, current.end)[0] in {"from", "table"})
+    from_committed = from_keyword and current.end == offset
+    if from_keyword and not from_committed:
+        blocked = True  # The existing complete clause is not a partial keyword.
+    if from_committed:
+        clause, anchor = model.clause(scope, offset)
+        start = end = offset
+        token = quote = ""
+        current = None
+        # An existing relation is not an empty relation-name slot.
+        if anchor + 1 < scope.hi:
+            blocked = True
     if (clause in {"cte_first_name", "cte_name"} and current and current.end == offset
             and current.kind in {"word", "quoted_identifier"} and (not quote or _closed_identifier(current.text))
             and not (clause == "cte_first_name" and "RECURSIVE".startswith(token.upper()))
@@ -1005,9 +1022,11 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         relations = tuple(r for r in relations if not r.outer)[:1]
     join_target, join_left = None, ()
     source_tail = "after_from"
+    on_target = None
     visible_sources = [s for s in scope.sources if tokens[s.start].start < offset]
     if clause in {"on", "using"} and visible_sources:
         join_target = visible_sources[-1].relation
+        on_target = join_target
         join_left = tuple(s.relation for s in visible_sources[:-1])
         relations = _merge(join_left + (join_target,), tuple(r for r in relations if r.outer), dialect)
         if clause == "on" and anchor + 1 < scope.hi and tokens[anchor + 1].start < qualifier_start:
@@ -1078,6 +1097,29 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                     join_target = replace(join_target, reference=join_target.name)
         elif not qualifier and not quote and token != "*":
             clause = model.expression_slot(clause, anchor, last)
+    # A complete field is the left operand of a comparison only when no
+    # comparison or arithmetic has already been written in its predicate.
+    predicate_field = None
+    raw_clause = model.clause(scope, start)[0]
+    if raw_clause in {"on", "where", "having"} and not containing and not blocked:
+        field_stop = next((i for i in range(anchor + 1, scope.hi) if tokens[i].end > offset), scope.hi)
+        begin = anchor + 1
+        for i in model.top(begin, field_stop):
+            if model.upper(i) in {"AND", "OR", "NOT"}:
+                begin = i + 1
+        suffix = tokens[field_stop] if field_stop < scope.hi else None
+        if (begin < field_stop and tokens[field_stop - 1].end <= offset
+                and (current is None or current.end == offset)
+                and (suffix is None or suffix.start >= offset and (
+                    suffix.text in {",", ")", ";"} or model.upper(field_stop) in _STOP))):
+            predicate_field = model.resolve(begin, field_stop, relations)
+            if predicate_field is None and raw_clause == "having":
+                name, opening = model.identifier(begin, field_stop)
+                if name and opening < field_stop and model.pairs.get(opening) == field_stop - 1:
+                    predicate_field = model.expression(begin, field_stop, relations)
+            if predicate_field is not None:
+                clause, start, end, token, qualifier, quote = "predicate_operator", offset, offset, "", "", ""
+                join_target = on_target
     conflict_table = None
     if dialect == "postgres" and not blocked:
         if slot := _catalog_slot(model, scope, previous):
@@ -1088,12 +1130,19 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
             elif previous == scope.conflict + 2 and tokens[previous].text == "(":
                 clause, conflict_table = "conflict_keys", scope.sources[0].relation.table
     value_field = None
+    value_operator = ""
     rhs = before[-1] if before else -1
     # IN lists retain their field across commas; nested calls retain their own context.
     in_open = next((i for i in reversed(containing) if model.upper(i - 1) == "IN"), None)
     if (in_open is not None and containing[-1] == in_open
             and (rhs == in_open or (rhs >= 0 and tokens[rhs].text == ","))):
         rhs = in_open - 1
+    array_open = next((i for i in reversed(range(scope.lo, scope.hi))
+                       if tokens[i].text == "[" and tokens[i].end <= offset
+                       and (model.pairs.get(i, scope.hi) >= len(tokens)
+                            or tokens[model.pairs[i]].start >= offset)), None)
+    if array_open is not None and call is None and rhs >= 0 and (rhs == array_open or tokens[rhs].text == ","):
+        rhs = array_open - (2 if model.upper(array_open - 1) == "ARRAY" else 1)
     if rhs >= scope.lo and model.upper(rhs) == "NOT" and model.upper(rhs - 1) == "IS":
         rhs -= 1
     field_end = None
@@ -1114,6 +1163,11 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     elif rhs >= scope.lo and (tokens[rhs].text in {"=", "<", ">", "<=", ">=", "<>", "!="} or model.upper(rhs) in {"LIKE", "ILIKE", "IN", "IS", "BETWEEN"}):
         field_end = rhs
     if field_end is not None:
+        value_operator = model.upper(rhs) or tokens[rhs].text
+        if in_open is not None and rhs == in_open - 1:
+            value_operator = "IN_LIST"
+        elif array_open is not None and rhs == array_open - (2 if model.upper(array_open - 1) == "ARRAY" else 1):
+            value_operator = "ARRAY_ELEMENT"
         if model.upper(field_end - 1) == "NOT":
             field_end -= 1
         field_start = field_end - 1
@@ -1121,6 +1175,8 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
             field_start -= 2
         if field_start >= scope.lo:
             value_field = model.resolve(field_start, field_end, relations)
+    if value_field is not None and raw_clause == "on":
+        join_target = on_target
     if literal and value_field is not None:
         blocked = False
     used: list[str] = []
@@ -1134,6 +1190,28 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         for a, b in model.split(begin, finish):
             if a < b and tokens[a].kind in _IDS and not (tokens[a].start <= offset <= tokens[a].end):
                 used.append(_name(tokens[a]))
+    projected: list[Field] = []
+    projection_tail, projection_append = False, None
+    if (raw_clause == "select" and not containing and not blocked and scope.projection_span is not None):
+        projection_begin, projection_end = scope.projection_span
+        # The active slot is excluded from the used-field set so mid-token edits
+        # can replace it. Resolve actual source occurrences, not output aliases.
+        for a, b, alias in model.projection_parts(projection_begin, projection_end):
+            if a >= b:
+                continue
+            field = model.resolve(a, b, relations)
+            if field is not None and not (tokens[a].start <= start < tokens[b - 1].end):
+                projected.append(field)
+        if (projection_end < scope.hi and model.upper(projection_end) == "FROM"
+                and end <= tokens[projection_end].start):
+            last_projection = tokens[projection_end - 1] if projection_end > projection_begin else None
+            if (last_projection is not None and start == end and token == ""
+                    and last_projection.end < offset and document[last_projection.end:offset].isspace()
+                    and clause == "after_select"):
+                projection_append = last_projection.end
+                clause = "select"
+            projection_tail = ((last_projection is None or last_projection.end <= end)
+                               and clause == "select" and (start == end or current is not None and current.end == offset))
     identifiers = tuple(dict.fromkeys([r.reference for r in relations] + [r.reference for r in scope.ctes] + list(parameters)))
     group_expressions, group_outputs, group_prefix, group_slot = (), None, "", False
     if (clause in {"group", "by_keyword"} and model.upper(anchor) == "GROUP"
@@ -1148,4 +1226,5 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     return Context(start, end, token, qualifier, quote, clause, blocked, relations, scope.ctes, scope.outputs,
                    join_target, join_left, call, value_field, token if value_field else "", literal,
                    tuple(used), statement_start, statement_end, identifiers,
-                   group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table)
+                   group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table,
+                   tuple(projected), projection_tail, projection_append, predicate_field, value_operator)

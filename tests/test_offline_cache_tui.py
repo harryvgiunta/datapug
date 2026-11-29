@@ -45,7 +45,7 @@ def save_draft(session, document="", cursor=None):
 async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_source, d1_harness, monkeypatch):
     provider_requests = []
 
-    async def provider(*args):
+    async def provider(*args, **kwargs):
         provider_requests.append(args)
         return ()
 
@@ -113,11 +113,11 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
         assert app.palette.details.display
         assert cache_info in app.palette.details.content.plain
         entry = next(i for i, entry in enumerate(app.palette.view.entries)
-                     if entry.kind == "column" and entry.insert == "label")
+                     if entry.kind == "column" and entry.insert == "label ")
         app.palette.highlighted = entry
         await pilot.press("tab")
-        assert app.editor.text == "SELECT r.label FROM records r"
-        assert app.editor.cursor_location == (0, 14)
+        assert app.editor.text == "SELECT r.label  FROM records r"
+        assert app.editor.cursor_location == (0, len("SELECT r.label "))
         assert app._main_outcome is None and not session.history
         assert len(d1_harness.requests) == requests
         assert not provider_requests
@@ -231,7 +231,7 @@ async def test_register_cache_write_warning_does_not_fail_connection(d1_source, 
         assert not session.schema_cache_info()
         await load_editor(app, pilot, "SELECT r.la FROM records r", (0, 11))
         await pilot.press("ctrl+space")
-        assert any(entry.insert == "label" for entry in app.palette.view.entries)
+        assert any(entry.insert.rstrip() == "label" for entry in app.palette.view.entries)
         assert cache_path.read_text(encoding="utf-8") == "{broken concurrent cache"
 
 

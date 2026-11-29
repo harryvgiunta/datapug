@@ -340,7 +340,7 @@ def test_end_to_end_mid_token_and_source_scope(schema):
 def test_end_to_end_cte_output_and_native_function_help(schema):
     document = "WITH q AS (SELECT total AS gross FROM orders) SELECT q.gr FROM q"
     result = engine.complete(document, document.index("q.gr") + 4, schema)
-    assert by_label(result, "q.gross").insert == "gross"
+    assert by_label(result, "q.gross").insert == "gross "
     result = engine.complete("SELECT lower(", len("SELECT lower("), schema)
     assert result.signature and result.signature.active_parameter == 0
 
@@ -411,21 +411,24 @@ def test_extract_uses_native_syntax_not_function_commas(monkeypatch, schema):
 
 
 def test_native_procedures_are_only_offered_after_call(monkeypatch):
-    schema = SchemaContext(routines=(RoutineDef("refresh_data", ("tenant integer",), kind="procedure"),
+    schema = SchemaContext(routines=(RoutineDef("refresh_data", ("tenant integer",), kind="procedure",
+                                                parameter_types=("integer",)),
                                     RoutineDef("lookup", ("key integer",), "text")))
     result = candidates(monkeypatch, Context(5, 5, clause="call"), schema)
     assert [item.label for item in result.items] == ["refresh_data"]
     result = candidates(monkeypatch, Context(7, 7, clause="select"), schema)
     assert not any(item.label == "refresh_data" for item in result.items)
     result = candidates(monkeypatch, Context(18, 18, clause="call", call=Call("refresh_data", 0)), schema)
-    assert by_label(result, "lookup").insert == "lookup()"
+    assert by_label(result, "0").insert == "0"
+    assert not any(item.kind == "function" for item in result.items)
     assert result.signature.parameters == ("tenant integer",)
 
 
 def test_table_function_arguments_offer_expressions_not_relations(monkeypatch, schema):
     context = Context(30, 30, clause="from", call=Call("generate_series", 0))
     result = candidates(monkeypatch, context, schema)
-    assert by_label(result, "lower").kind == "function"
+    assert by_label(result, "0").insert == "0"
+    assert not any(item.kind == "function" for item in result.items)
     assert not any(item.kind == "table" for item in result.items)
     assert not any(item.label == "GROUP BY" for item in result.items)
 
@@ -672,7 +675,7 @@ def test_unaliased_derived_relation_does_not_offer_an_unaddressable_key(schema):
 
 
 @pytest.mark.parametrize("marked,expected", [
-    ("SELECT c| FROM users c", "SELECT c.display_name FROM users c"),
+    ("SELECT c| FROM users c", "SELECT c.display_name  FROM users c"),
     ("SELECT cust|omer FROM users customer", "SELECT customer.display_name FROM users customer"),
     ('SELECT "c|" FROM users c', 'SELECT "c".display_name FROM users c'),
 ])
@@ -846,3 +849,112 @@ def test_with_completion_preserves_declarations(schema, marked, expected):
 def test_naming_slots_leave_input_to_the_user(schema, marked):
     result, _ = complete_marked(marked, schema)
     assert not result.items
+
+
+def apply_marked(result, document, item):
+    text = apply_completion(result, document, item)
+    start = result.context.start if item.start is None else item.start
+    landing = start + len(item.insert) - item.cursor_back
+    return text[:landing] + "|" + text[landing:]
+
+
+def test_keyword_acceptance_advances_into_operand_and_never_repeats_from(schema):
+    result, document = complete_marked("SEL|", schema)
+    assert apply_marked(result, document, by_label(result, "SELECT")) == "SELECT |"
+    result, document = complete_marked("SELECT id FR|", schema)
+    assert apply_marked(result, document, by_label(result, "FROM")) == "SELECT id FROM |"
+    result, document = complete_marked("SELECT id FROM|", schema)
+    assert not any(item.label == "FROM" for item in result.items)
+    assert apply_marked(result, document, by_label(result, "users")) == "SELECT id FROM users AS u|"
+    result, _ = complete_marked("SELECT id |FROM users u", schema)
+    assert not any(item.label == "FROM" for item in result.items)
+    result, _ = complete_marked("SELECT id FR|OM users u", schema)
+    assert not any(item.label == "FROM" for item in result.items)
+
+
+def test_table_shortcut_repeated_fields_are_atomic_and_distinct(schema):
+    result, document = complete_marked("us|", schema)
+    marked = apply_marked(result, document, by_label(result, "users"))
+    assert marked == 'SELECT | FROM "users" AS u'
+    result, document = complete_marked(marked, schema)
+    marked = apply_marked(result, document, by_label(result, "id"))
+    assert marked == 'SELECT u.id | FROM "users" AS u'
+    result, document = complete_marked(marked, schema)
+    assert {item.label for item in result.items} == {"active", "display_name", "email"}
+    marked = apply_marked(result, document, by_label(result, "email"))
+    assert marked == 'SELECT u.id, u.email | FROM "users" AS u'
+    result, _ = complete_marked(marked, schema)
+    assert {item.label for item in result.items} == {"active", "display_name"}
+
+
+def test_projection_append_keeps_aliases_and_does_not_replace_the_next_clause(schema):
+    result, document = complete_marked("SELECT u.id AS picked |FROM users u", schema)
+    assert apply_marked(result, document, by_label(result, "email")) == "SELECT u.id AS picked, u.email | FROM users u"
+    result, document = complete_marked("SELECT u.id, u.em|ail FROM users u", schema)
+    assert apply_marked(result, document, by_label(result, "u.email")) == "SELECT u.id, u.email| FROM users u"
+    result, document = complete_marked("SELECT u.id, | FROM users u", schema)
+    assert apply_marked(result, document, by_label(result, "email")) == "SELECT u.id, u.email | FROM users u"
+    result, _ = complete_marked("SELECT u.id FROM users u UNION ALL SELECT | FROM users u", schema)
+    assert by_label(result, "id")
+
+
+def test_empty_relation_and_call_slots_avoid_catalog_accept_chains(schema):
+    schema = replace(schema, routines=(RoutineDef("pg_catalog.aclexplode", kind="table"),
+                                      RoutineDef("pg_catalog.count", ("value any",), "bigint", kind="aggregate")))
+    result, _ = complete_marked("SELECT * FROM |", schema)
+    assert result.items[0].kind == "table"
+    assert not any(item.label == "aclexplode" for item in result.items)
+    result, _ = complete_marked("SELECT * FROM aclex|", schema)
+    assert by_label(result, "aclexplode").kind == "function"
+    result, _ = complete_marked("SELECT count(|) FROM users", schema)
+    assert result.items[0].label == "*"
+    assert not any(item.kind == "function" for item in result.items)
+
+
+@pytest.mark.parametrize("space", ["", " "])
+def test_completed_on_operand_prefers_fk_then_same_name(schema, space):
+    marked = "SELECT * FROM users u JOIN orders o ON u.id" + space + "|"
+    result, document = complete_marked(marked, schema)
+    assert [item.label for item in result.items[:2]] == ["= o.user_id", "= o.id"]
+    assert apply_marked(result, document, result.items[0]) == "SELECT * FROM users u JOIN orders o ON u.id = o.user_id|"
+    result, _ = complete_marked("SELECT * FROM users u JOIN orders o ON u.id = |", schema)
+    assert result.items[0].insert == "o.user_id"
+    result, document = complete_marked("SELECT u.id FROM users u LEFT JOIN orders o ON u.id WHERE u.id|", schema)
+    assert [item.label for item in result.items[:3]] == ["=", "IN", ">"]
+    assert apply_marked(result, document, result.items[0]).endswith("WHERE u.id = |")
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "d1"])
+def test_numeric_predicate_moves_to_native_rhs_slots(schema, dialect):
+    result, document = complete_marked("SELECT * FROM users u WHERE u.id|", schema, dialect=dialect)
+    assert [item.label for item in result.items[:3]] == ["=", "IN", ">"]
+    assert apply_marked(result, document, by_label(result, "=")) == "SELECT * FROM users u WHERE u.id = |"
+    assert apply_marked(result, document, by_label(result, "IN")) == "SELECT * FROM users u WHERE u.id IN (|)"
+    result, document = complete_marked("SELECT * FROM users u WHERE u.id IN (|)", schema,
+                                       dialect=dialect, values=lambda *_: ([12], False))
+    assert result.items[0].insert == "12"
+    assert apply_marked(result, document, by_label(result, "12")) == "SELECT * FROM users u WHERE u.id IN (12|)"
+
+
+def test_text_predicate_proposes_cached_values_and_quote_pair(schema):
+    result, document = complete_marked("SELECT * FROM users WHERE email = |", schema,
+                                       values=lambda *_: (["O'Reilly"], False))
+    assert result.items[0].insert == "'O''Reilly'"
+    assert apply_marked(result, document, by_label(result, "'O''Reilly'")) == "SELECT * FROM users WHERE email = 'O''Reilly'|"
+    assert apply_marked(result, document, by_label(result, "''")) == "SELECT * FROM users WHERE email = '|'"
+    result, _ = complete_marked("SELECT * FROM users WHERE email = |", schema)
+    assert result.items[0].insert == "''"
+
+
+@pytest.mark.parametrize("dialect,array", [("postgres", "ARRAY[]"), ("duckdb", "[]")])
+def test_array_predicate_offers_native_delimiter_and_cached_elements(dialect, array):
+    schema = SchemaContext((TableDef("items", columns=(ColumnDef("tags", "text[]", values=("amber",)),)),))
+    values = lambda *_: ([['red', 'blue']], False)
+    result, document = complete_marked("SELECT * FROM items WHERE tags = |", schema, dialect=dialect, values=values)
+    assert result.items[0].insert == array
+    marked = apply_marked(result, document, by_label(result, array))
+    assert marked.endswith(array[:-1] + "|]")
+    result, document = complete_marked(marked, schema, dialect=dialect, values=values)
+    assert result.items[0].kind == "value"
+    assert by_label(result, "'amber'").kind == "value"
+    assert apply_marked(result, document, by_label(result, "'red'")) == marked.replace("|", "'red'|")

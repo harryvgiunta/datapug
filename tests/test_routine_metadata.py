@@ -245,14 +245,23 @@ def test_postgres_declared_enums_complete_without_reading_rows(postgres_routine_
         CREATE DOMAIN pg_temp.completion_state_domain AS pg_temp.completion_state;
         CREATE TEMP TABLE completion_enums (
             state pg_temp.completion_state,
-            domain_state pg_temp.completion_state_domain)
+            domain_state pg_temp.completion_state_domain,
+            states pg_temp.completion_state[],
+            domain_states pg_temp.completion_state_domain[])
     """)
     refresh_source_schema(source)
     schema = SchemaContext(tables=tuple(session_module.tables_of(source)), routines=source.routines)
     table = schema.table_by_name("completion_enums")
-    assert [column.values for column in table.columns] == [("ready", "can't"), ("ready", "can't")]
+    assert [column.values for column in table.columns] == [("ready", "can't")] * 4
     for name in ("state", "domain_state"):
         document = f"SELECT * FROM completion_enums WHERE {name} = 'ca"
+        result = complete(document, len(document), schema, dialect="postgres")
+        assert [item.insert for item in result.items] == ["'can''t'"]
+    for name in ("states", "domain_states"):
+        document = f"SELECT * FROM completion_enums WHERE {name} = "
+        result = complete(document, len(document), schema, dialect="postgres")
+        assert result.items[0].insert == "ARRAY[]"
+        document += "ARRAY['ca"
         result = complete(document, len(document), schema, dialect="postgres")
         assert [item.insert for item in result.items] == ["'can''t'"]
     assert source.datasets[table.name]["rows"] is None

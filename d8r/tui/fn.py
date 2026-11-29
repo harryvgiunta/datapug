@@ -441,6 +441,8 @@ class FnEditor(Vertical):
     def _target_changed(self) -> None:
         if self.ide.function_mode:
             self.ai_panel.target_changed()
+            if self.ide._workspace_ready:
+                self.ide.dbt_authoring.request()
 
     @on(TextArea.SelectionChanged, "#fn-body")
     def _body_caret_changed(self) -> None:

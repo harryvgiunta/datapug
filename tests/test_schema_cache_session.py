@@ -49,7 +49,7 @@ def test_source_metadata_and_functions_restore_without_runtime_values(request, f
     monkeypatch.setattr(restored._schema_cache, "save_snapshot", forbidden)
     with restored.target_source():
         offers = complete(f"SELECT d.la FROM {table.name} d", len("SELECT d.la"), restored.schema, dialect=restored.dialect)
-    assert any(item.insert == "label" for item in offers.items)
+    assert any(item.insert == "label " for item in offers.items)
     assert restored.compile("SELECT * FROM known_rows()").ok
     assert cache_path.read_bytes() == saved
 

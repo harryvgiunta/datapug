@@ -11,7 +11,7 @@ import sys
 import httpx
 import pytest
 import yaml
-from textual.widgets import Button, Input, OptionList, Switch, TabbedContent, TextArea, Tree
+from textual.widgets import Button, Input, OptionList, Static, Switch, TabbedContent, TextArea, Tree
 
 from d8r.ai import client
 from d8r.ai.client import AIConfig, AIEvent
@@ -293,13 +293,21 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", "models/current.sql"))
             switch = app.query_one("#dbt-toggle", Switch)
+            badge = app.query_one("#dbt-file-badge", Static)
+            bar = app.query_one("#dbt-file-bar")
+            path = app.query_one("#dbt-file-path", Static)
+            page = app._document_identity
+            assert bar.display and str(badge.content) == "dbt project file"
+            assert str(path.content).endswith("· saved")
             assert switch.value
             await pilot.click(switch)
             assert not switch.value and "{{" not in app.editor.text
+            assert bar.display and badge.is_on_screen and "SQL preview" in str(path.content)
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == sql
             await pilot.click(switch)
             assert switch.value and app.editor.text.count("{{ source('landing', 'orders') }}") == 2
+            assert bar.display and "SQL preview" not in str(path.content)
             assert app.editor.text.startswith("{{ config(materialized='table') }}")
             assert model.read_text() == sql
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
@@ -313,10 +321,29 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             app.editor.insert("-- edited in SQL preview\n", (0, 0))
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_bytes() == saved
+            assert "SQL preview" in str(path.content)
             await pilot.click(switch)
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert "-- edited in SQL preview" in model.read_text()
             assert model.read_text().count("{{ source('landing', 'orders') }}") == 2
+            saved = model.read_bytes()
+            await pilot.click(switch)
+            preview = app.editor.text
+            assert "SQL preview" in str(path.content)
+            app._flush_workspace()
+        restored = D8RApp(workspace(tmp_path))
+        async with restored.run_test(size=(145, 55)) as pilot:
+            await pilot.pause()
+            assert restored._document_identity == page and restored.editor.text == preview
+            assert restored.query_one("#dbt-file-badge", Static).is_on_screen
+            assert "SQL preview" in str(restored.query_one("#dbt-file-path", Static).content)
+            assert model.read_bytes() == saved
+            assert restored.set_dbt_enabled(False)
+            assert restored.query_one("#dbt-file-bar").display and restored.editor.read_only
+            assert "read-only draft" in str(restored.query_one("#dbt-file-path", Static).content)
+            await pilot.press("ctrl+n")
+            assert not restored.query_one("#dbt-file-bar").display
+            assert model.read_bytes() == saved
 
     asyncio.run(scenario())
 
@@ -493,7 +520,7 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
     reply += "\n```json\n" + json.dumps({"kind": "dbt", "tests": names, "edit_model": True,
                                         "description": "Synthetic order fields"}) + "\n```"
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         assert all(tool["function"]["name"] == "ask_user" for tool in tools)
         messages.append({"role": "assistant", "content": reply})
         yield AIEvent("text", reply)

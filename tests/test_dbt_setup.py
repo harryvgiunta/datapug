@@ -96,6 +96,7 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert not setup.query_one("#dbt-setup-use-advice", Button).disabled
+            assert session.ai_usage()["utility"]["requests"] == 0  # PostgreSQL is still active.
             await pilot.click("#dbt-setup-use-advice")
             setup.query_one("#dbt-setup-key", Select).value = "id"
             await pilot.click("#dbt-setup-next")
@@ -108,6 +109,8 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
             assert app.screen is not setup, str(setup.query_one("#dbt-setup-message", Static).content)
             assert session.dbt_enabled and session.dbt_project_dir == str(root)
             assert session.source.kind == "d1-live" and session.dialect == "sqlite"
+            usage = session.ai_usage()["utility"]
+            assert (usage["requests"], usage["accepts"], usage["usage_requests"]) == (1, 1, 0)
             assert len(d1_harness.requests) == connection_requests  # Setup doesn't run dbt or starter SQL.
 
     asyncio.run(interview())
@@ -127,3 +130,4 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
     assert len(d1_harness.connection.execute(stage).fetchall()) == 3
     restored = Session(data_dir=state)
     assert restored.dbt_enabled and restored.dbt_project_dir == str(root) and restored.dialect == "sqlite"
+    assert restored.ai_usage()["utility"]["accepts"] == 1

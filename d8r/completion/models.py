@@ -64,6 +64,12 @@ class Context:
     # First relation token of an otherwise fresh statement (including qualifiers).
     statement_relation_start: int | None = None
     conflict_table: str | None = None
+    projected_fields: tuple[Field, ...] = ()
+    # A final projection before FROM can continue with another comma-separated field.
+    projection_tail: bool = False
+    projection_append: int | None = None
+    predicate_field: Field | None = None
+    value_operator: str = ""
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ import pytest
 from textual.widgets import Input, OptionList, Static, Tree
 
 from d8r.ai import sql_completion
-from d8r.ai.client import AIConfig
+from d8r.ai.client import AIConfig, AIUsage
 from d8r.ai.sql_completion import AICompletion
 from d8r.tui.app import D8RApp
 from d8r.tui.palette import CommandPalette
@@ -88,7 +88,7 @@ async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_sour
 async def test_local_only_signature_and_stable_highlight(parquet_source, monkeypatch):
     requests = []
 
-    async def provider(*args):
+    async def provider(*args, **kwargs):
         requests.append(args)
         return ()
 
@@ -195,14 +195,15 @@ async def test_space_binding_only_handles_visible_suggestions(parquet_source, ac
         palette = app.palette
         assert palette.suggestions_visible and palette.option_count > 1
         if not delta:
-            palette.highlighted = next(i for i, entry in enumerate(palette.view.entries) if entry.insert == "c.label")
+            palette.highlighted = next(i for i, entry in enumerate(palette.view.entries) if entry.insert == "c.label ")
         highlighted = palette.highlighted
         await pilot.press("space")
         if delta:
             assert palette.highlighted == (highlighted + delta) % palette.option_count
             assert app.editor.text == document and app.editor.cursor_location == caret
         else:
-            assert app.editor.text == document.replace(first_line, "SELECT c.label FROM data c", 1)
+            assert app.editor.text == document.replace(first_line, "SELECT c.label  FROM data c", 1)
+            assert app.editor.cursor_location == (0, len("SELECT c.label "))
 
         await load_editor(app, pilot, document, caret)
         await pilot.press("ctrl+space")
@@ -255,7 +256,9 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
     requests = []
     ready = asyncio.Event()
 
-    async def provider(config, request):
+    async def provider(config, request, *, on_usage):
+        on_usage("request", None)
+        on_usage("usage", AIUsage(11, 4, 15))
         requests.append(request)
         ready.set()
         return (AICompletion("label,\n  id", "Two cached columns"),)
@@ -274,14 +277,18 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
         assert (requests[0].start, requests[0].end) == (7, 9)
         assert app.editor.text == original
         assert app.palette.view.phase == "ai"
+        stats = session.ai_usage()["inline"]
+        assert (stats["requests"], stats["total_tokens"], stats["accepts"]) == (1, 15, 0)
         assert "label,\n  id" in app.palette.details.content.plain
         assert app.palette.details.region.bottom <= app.editor.content_region.bottom
         await pilot.press("tab")
         assert app.editor.text == "SELECT label,\n  id FROM data"
         assert app.editor.cursor_location == (1, 4)
+        assert session.ai_usage()["inline"]["accepts"] == 1
         await pilot.press("ctrl+z")
         assert app.editor.text == original
         assert not session.history and not session.fns
+        assert Session({parquet_source.id: parquet_source}).ai_usage()["inline"]["accepts"] == 1
 
 
 @async_test
@@ -289,7 +296,7 @@ async def test_automatic_ai_only_after_real_typing_idle(parquet_source, monkeypa
     requests = []
     ready = asyncio.Event()
 
-    async def provider(config, request):
+    async def provider(config, request, *, on_usage):
         requests.append(request)
         ready.set()
         return (AICompletion("label"),)
@@ -343,7 +350,7 @@ async def test_automatic_ai_only_after_real_typing_idle(parquet_source, monkeypa
 async def test_late_ai_response_is_never_published(parquet_source, monkeypatch, change):
     started, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def provider(config, request):
+    async def provider(config, request, *, on_usage):
         started.set()
         try:
             await release.wait()
@@ -412,13 +419,15 @@ async def test_function_parameters_invalidate_ai_and_keep_query_isolated(parquet
     started, release = asyncio.Event(), asyncio.Event()
     requests = []
 
-    async def provider(config, request):
+    async def provider(config, request, *, on_usage):
+        on_usage("request", None)
         requests.append(request)
         started.set()
         try:
             await release.wait()
         except asyncio.CancelledError:
             await release.wait()
+        on_usage("usage", AIUsage(6, 3, 9))
         return (AICompletion("@minimum"),)
 
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
@@ -448,13 +457,16 @@ async def test_function_parameters_invalidate_ai_and_keep_query_isolated(parquet
         palette = form.query_one(CommandPalette)
         assert palette.view is None or palette.view.phase != "ai"
         assert body.text == "SELECT @mi"
+        inline = session.ai_usage(session.source_key(d1_source.id))["inline"]
+        assert (inline["requests"], inline["total_tokens"], inline["accepts"]) == (1, 9, 0)
+        assert not session.ai_usage(session.source_key(parquet_source.id))["inline"]["requests"]
         assert app.editor.text == "SELECT id FROM data"
         assert not session.functions_for(d1_source.id)
 
 
 @async_test
 async def test_provider_errors_are_sanitized_and_exit_cancels(parquet_source, monkeypatch):
-    async def failing(config, request):
+    async def failing(config, request, *, on_usage):
         raise RuntimeError("secret-api-key https://user:password@provider.invalid/private")
 
     monkeypatch.setattr(sql_completion, "complete_sql", failing)
@@ -468,7 +480,7 @@ async def test_provider_errors_are_sanitized_and_exit_cancels(parquet_source, mo
         assert "secret-api-key" not in text and "password" not in text
         started, cancelled = asyncio.Event(), asyncio.Event()
 
-        async def pending(config, request):
+        async def pending(config, request, *, on_usage):
             started.set()
             try:
                 await asyncio.Event().wait()
@@ -498,7 +510,7 @@ async def test_cached_local_completion_remains_available_while_query_busy(parque
         assert "SELECT" in app.palette.view.labels
         await load_editor(app, pilot, "SELECT d.la FROM data d", (0, 11))
         await pilot.press("ctrl+space")
-        assert any(entry.insert == "label" for entry in app.palette.view.entries)
+        assert any(entry.insert.rstrip() == "label" for entry in app.palette.view.entries)
         assert app.palette.is_open
         assert not session.history
         session.busy = ""
@@ -531,7 +543,7 @@ async def test_accepting_existing_call_enters_arguments_without_duplication(parq
 @async_test
 async def test_long_ai_preview_scrolls_without_focus_or_hidden_acceptance(parquet_source, monkeypatch):
     insertion = "label\n" + "\n".join(f"-- explanatory line {index}" for index in range(18)) + "\nAS final_probe"
-    async def provider(*args):
+    async def provider(*args, **kwargs):
         return (AICompletion(insertion, "Multiline SQL continuation"),)
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
     app = D8RApp(configured(parquet_source))
@@ -660,13 +672,80 @@ async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
         await load_editor(app, pilot, document, (0, len("SELECT c")))
         await pilot.press("ctrl+space")
         entries = app.palette.view.entries
-        assert {"c.id", "c.label"} <= {entry.insert for entry in entries}
-        app.palette.highlighted = next(i for i, entry in enumerate(entries) if entry.insert == "c.label")
+        assert {"c.id", "c.label"} <= {entry.insert.rstrip() for entry in entries}
+        app.palette.highlighted = next(i for i, entry in enumerate(entries) if entry.insert.rstrip() == "c.label")
         await pilot.press("tab")
-        assert app.editor.text == "SELECT c.label FROM data c"
+        assert app.editor.text == "SELECT c.label  FROM data c"
+        assert app.editor.cursor_location == (0, len("SELECT c.label "))
+        assert any(entry.kind == "column" and "c.id" in entry.insert for entry in app.palette.view.entries)
+        assert not any(entry.kind == "column" and "c.label" in entry.insert for entry in app.palette.view.entries)
         assert app.session.run(app.editor.text, record=False).rows == [["alpha"], ["beta"], [None]]
         await pilot.press("ctrl+z")
         assert app.editor.text == document
+
+
+@async_test
+async def test_accept_table_projection_and_join_predicate_chain():
+    from d8r.engine import DataSource
+    from d8r.sql import ColumnDef, ForeignKey, RoutineDef, relation_name
+
+    history = relation_name("comp", "history")
+    calendar = relation_name("core", "emp_calendar_latest")
+    source = DataSource("offline", "PostgreSQL", "", "disconnected", "postgres", datasets={
+        history: {"rows": None, "columns": (ColumnDef("employee_id", "integer"),
+                                               ColumnDef("bonus_percent", "numeric")),
+                  "foreign_keys": (ForeignKey(("employee_id",), calendar, ("employee_id",)),)},
+        calendar: {"rows": None, "columns": (ColumnDef("employee_id", "integer"),
+                                                ColumnDef("position", "text"))},
+    }, routines=(RoutineDef("pg_catalog.aclexplode", ("aclitem[]",), "record", kind="table"),
+                 RoutineDef("pg_catalog.count", ("any",), "bigint", kind="aggregate")))
+    app = D8RApp(Session({source.id: source}))
+
+    async def accept(pilot, predicate):
+        assert app.palette.is_open and app.palette.suggestions_visible
+        app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if predicate(item))
+        await pilot.press("tab")
+
+    async with app.run_test(size=(140, 45)) as pilot:
+        await load_editor(app, pilot, "hist", (0, 4))
+        await pilot.press("ctrl+space")
+        await accept(pilot, lambda item: item.kind == "table" and item.table == history)
+        tail = f" FROM {history} AS h"
+        assert app.editor.text == "SELECT " + tail
+        assert app.editor.cursor_location == (0, len("SELECT "))
+        await accept(pilot, lambda item: item.kind == "column" and "employee_id" in item.insert)
+        first = "SELECT h.employee_id "
+        assert app.editor.text == first + tail and app.editor.cursor_location == (0, len(first))
+        assert not any(item.kind == "column" and "employee_id" in item.insert for item in app.palette.view.entries)
+        await accept(pilot, lambda item: item.kind == "column" and "bonus_percent" in item.insert)
+        second = "SELECT h.employee_id, h.bonus_percent "
+        assert app.editor.text == second + tail and app.editor.cursor_location == (0, len(second))
+        await pilot.press("ctrl+z")
+        assert app.editor.text == first + tail
+
+        # FROM is a relation slot; accepting a default must never begin a
+        # nested catalog-function call chain when actual tables are known.
+        prefix = "SELECT h.employee_id FROM "
+        await load_editor(app, pilot, prefix, (0, len(prefix)))
+        await pilot.press("ctrl+space")
+        assert app.palette.view.entries[0].kind in {"table", "cte", "schema"}
+        assert "FROM" not in app.palette.view.labels
+
+        join = f"SELECT h.employee_id FROM {history} AS h LEFT JOIN {calendar} AS ecl ON h.employee_id"
+        await load_editor(app, pilot, join, (0, len(join)))
+        await pilot.press("ctrl+space")
+        assert "ecl.employee_id" in app.palette.view.entries[0].insert
+        await pilot.press("tab")
+        assert app.editor.text.rstrip() == join + " = ecl.employee_id"
+
+        predicate = app.editor.text.rstrip() + " WHERE h.employee_id"
+        await load_editor(app, pilot, predicate, (0, len(predicate)))
+        await pilot.press("ctrl+space")
+        assert {"=", "IN", ">"} <= set(app.palette.view.labels)
+        await accept(pilot, lambda item: item.label == "=")
+        assert app.editor.text == predicate + " = "
+        assert app.editor.cursor_location == (0, len(app.editor.text))
+        assert app.palette.is_open and not app.session.history
 
 
 @async_test

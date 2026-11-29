@@ -93,6 +93,7 @@ class View:
     signature: Signature | None = None
     hint: str = ""
     value_field: Field | None = None
+    source_key: str | None = None  # Captured source identity for an AI proposal's usage count.
 
     @property
     def labels(self) -> list[str]:
@@ -488,6 +489,7 @@ class CommandPalette(OptionList):
                 return
             with self.session.target_source(self.source_id):
                 source = self.session.source
+                source_key = self.session.source_key()
                 document = self.editor.text
                 cursor = _offset(document, self.editor.cursor_location)
                 context = analyze(document, cursor, self.session.schema, dialect=source.dialect,
@@ -506,7 +508,8 @@ class CommandPalette(OptionList):
             accept = key_label(keys["completion_accept"])
             self._ai_status = f"AI · requesting suggestions… · {toggle} dismisses"
             self._render_details()
-            suggestions = await sql_completion.complete_sql(config, request)
+            suggestions = await sql_completion.complete_sql(
+                config, request, on_usage=self.session.ai_usage_recorder(source_key, "inline"))
             if not self._ai_current(generation, snapshot):
                 return
             self._ai_status = (
@@ -519,7 +522,8 @@ class CommandPalette(OptionList):
                                  documentation=item.insert)
                            for index, item in enumerate(suggestions)]
                 self._show(View(request.start, document[request.start:cursor], entries,
-                                "ai", request.end, hint=self.session.schema_cache_info(self.source_id)))
+                                "ai", request.end, hint=self.session.schema_cache_info(self.source_id),
+                                source_key=source_key))
             self._render_details()
         except asyncio.CancelledError:
             pass
@@ -732,7 +736,7 @@ class CommandPalette(OptionList):
             return False
         if not entry.action and document[start:end] == insert:
             landing = start + len(insert) - entry.cursor_back
-            if entry.kind == "function" and landing != _offset(document, editor.cursor_location):
+            if view.phase == "argument" and landing != _offset(document, editor.cursor_location):
                 self.cancel_ai()
                 editor.cursor_location = _location(document, landing)
                 self.sync()
@@ -756,6 +760,8 @@ class CommandPalette(OptionList):
             self.post_message(self.ActionPerformed(entry.action))
         elif view.phase == "ai":
             self.close()
+            if view.source_key is not None:
+                self.session.record_ai_accept(view.source_key, "inline")
         else:
             self.sync()
         return True
@@ -798,12 +804,16 @@ class EditorPane(Vertical):
         self.watch(self.editor, "scroll_y", self._queue_palette_placement, init=False)
 
     def _queue_palette_placement(self) -> None:
+        if isinstance(self.editor, QueryTextArea):
+            self.editor.dismiss_feedback_hover()
         self.palette.queue_reposition()
 
     def on_resize(self) -> None:
         self.call_after_refresh(self._resize_palette)
 
     def _resize_palette(self) -> None:
+        if isinstance(self.editor, QueryTextArea):
+            self.editor.dismiss_feedback_hover()
         if self.app.focused is self.editor:
             self.editor.scroll_cursor_visible()
         self.palette.reposition()
@@ -855,6 +865,9 @@ class EditorPane(Vertical):
             raise SkipAction()
 
     def action_completion_toggle(self) -> None:
+        if (self.palette.session.completion_keys["completion_toggle"] == "escape"
+                and isinstance(self.editor, QueryTextArea) and self.editor.dismiss_feedback_hover()):
+            return
         if self.palette.local_completion is not None and self.palette.session.completion_keys["completion_toggle"] == "escape":
             if not self.palette.is_open:
                 raise SkipAction()  # Allow the modal to close when no suggestions are open.

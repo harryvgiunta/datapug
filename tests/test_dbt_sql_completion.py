@@ -81,3 +81,16 @@ def test_partial_projection_cannot_rewrite_star_through_a_cte(index):
     # draft, its dependencies, and its effective materialization are complete.
     result = at(index, sql, SchemaContext())
     assert not result.items
+
+
+def test_unaliased_source_projection_append_preserves_template(index):
+    sql = "select id | from {{ source('logical', 'orders') }}"
+    result = at(index, sql, SchemaContext((table('main.physical', 'id', 'label'),)))
+    item = next(item for item in result.items if item.kind == 'column' and item.label == 'label')
+    assert not any(item.kind == 'column' and item.label == 'id' for item in result.items)
+    document = sql.replace('|', '')
+    start = result.context.start if item.start is None else item.start
+    end = result.context.end if item.end is None else item.end
+    edited = document[:start] + item.insert + document[end:]
+    assert edited == "select id, label  from {{ source('logical', 'orders') }}"
+    assert start + len(item.insert) - item.cursor_back == len('select id, label ')

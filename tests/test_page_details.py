@@ -38,6 +38,8 @@ def test_details_generation_saves_metadata_without_changing_or_running_query(tmp
             assert app.query_one("#page-description", TextArea).text == "The first three events."
             assert app.editor.text == "SELECT * FROM events LIMIT 3"
             assert not session.history
+            usage = session.ai_usage()["utility"]
+            assert (usage["requests"], usage["total_tokens"], usage["accepts"]) == (1, 10, 1)
             # A page switch before debounced messages dispatch must keep both fields.
             app.query_one("#page-description", TextArea).load_text("Edited description")
             first_id = app._document_identity
@@ -47,7 +49,9 @@ def test_details_generation_saves_metadata_without_changing_or_running_query(tmp
             app.exit()
 
     asyncio.run(scenario())
-    page = next(page for page in Session(data_dir=tmp_path).workspace["pages"] if page["title"] == "Event preview")
+    restored = Session(data_dir=tmp_path)
+    assert restored.ai_usage()["utility"]["accepts"] == 1
+    page = next(page for page in restored.workspace["pages"] if page["title"] == "Event preview")
     assert page["description"] == "Edited description"
 
 
@@ -94,6 +98,8 @@ def test_inflight_metadata_never_overwrites_changed_or_cancelled_target(tmp_path
             expected = {"edit": "My edit", "switch": "", "cancel": "Keep this", "provider-roundtrip": "Keep this"}[interrupt]
             assert app.query_one("#page-name", Input).value == expected
             assert not session.history
+            assert session.ai_usage()["utility"]["requests"] == 1
+            assert session.ai_usage()["utility"]["accepts"] == 0
 
     asyncio.run(scenario())
 

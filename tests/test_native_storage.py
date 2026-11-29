@@ -375,6 +375,8 @@ def test_legacy_settings_migrate_in_memory_without_rewriting(tmp_path, credentia
     config = asdict(AIConfig(max_attempts=2, sample_rows=7))
     config.pop("headers")
     config.pop("api_key")
+    for field in ("thinking_level", "reasoning_effort", "request_usage"):
+        config.pop(field)
     reference = None
     if configured:
         config.update(base_url="https://legacy.example.test/v1", model="legacy-model")
@@ -393,6 +395,8 @@ def test_legacy_settings_migrate_in_memory_without_rewriting(tmp_path, credentia
     assert profile["config"]["sample_rows"] == 7
     assert profile["config"]["api_key"] == ("legacy-key" if configured else "")
     assert profile["config"]["headers"] == ""
+    assert profile["config"]["thinking_level"] == profile["config"]["reasoning_effort"] == ""
+    assert profile["config"]["request_usage"] is False
     assert loaded.document["ai_active_provider"] == profile["id"]
     assert SettingsStore(tmp_path).document["ai_providers"][0]["id"] == profile["id"]
     loaded.save(loaded.document)
@@ -501,3 +505,72 @@ def test_invalid_headers_are_rejected_before_any_vault_write(tmp_path, credentia
         store.save(ai_settings(store, headers="Host: unsafe.example.test"))
     assert not store.path.exists()
     assert not credential_backend.values
+
+
+def test_workspace_legacy_reasoning_and_usage_restore_without_rewriting(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    legacy = workspace(store)
+    legacy.pop("ai_usage")
+    original = json.dumps(legacy).encode()
+    store.path.write_bytes(original)
+    loaded = WorkspaceStore(tmp_path)
+    assert not loaded.error and loaded.path.read_bytes() == original
+    assert loaded.document["ai_usage"] == {}
+    chat = loaded.document["chats"]["chat1"]
+    assert chat["thinking_level"] is chat["reasoning_effort"] is None
+    chat.update(thinking_level="", reasoning_effort="high")
+    loaded.save(loaded.document)
+    assert WorkspaceStore(tmp_path).document["chats"]["chat1"] == chat
+
+
+@pytest.mark.parametrize("field,value", [("thinking_level", "secret-like-invalid"), ("reasoning_effort", False)])
+def test_workspace_rejects_invalid_chat_overrides(tmp_path, field, value):
+    store = WorkspaceStore(tmp_path)
+    document = workspace(store)
+    document["chats"]["chat1"][field] = value
+    with pytest.raises(ValueError, match="invalid saved chat reasoning option"):
+        store.save(document)
+    assert not store.path.exists()
+
+
+def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeypatch):
+    from d8r.ai.client import AIUsage
+    from d8r.tui.session import Session
+
+    session = Session(data_dir=tmp_path)
+    key = session.source_key()
+    old_key = "previous-workspace"
+    report = session.ai_usage_recorder(old_key, "chat")
+    report("request", None)
+    report("usage", AIUsage())
+    report("request", None)
+    report("usage", AIUsage(prompt_tokens=12, completion_tokens=0))
+    inline = session.ai_usage_recorder(key, "inline")
+    inline("request", None)
+    inline("usage", AIUsage(total_tokens=5))
+    utility = session.ai_usage_recorder(key, "utility")
+    utility("request", None)
+    utility("usage", AIUsage(prompt_tokens=0, completion_tokens=3))
+    with monkeypatch.context() as patch:
+        def broken(document):
+            raise ValueError("Workspace unavailable")
+
+        patch.setattr(session._workspace, "save", broken)
+        session.record_ai_accept(old_key, "chat")
+        assert session.workspace_error == "Workspace unavailable"
+        assert session.ai_usage(old_key)["chat"]["accepts"] == 1
+    session.record_ai_accept(key, "inline")
+    restored = Session(data_dir=tmp_path)
+    assert restored.ai_usage(old_key)["chat"] == {
+        "requests": 2, "turns": 1, "accepts": 1, "usage_requests": 1,
+        "prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_tokens_requests": 1, "completion_tokens_requests": 1, "total_tokens_requests": 0,
+    }
+    assert restored.ai_usage(key)["inline"]["total_tokens"] == 5
+    assert restored.ai_usage(key)["inline"]["accepts"] == 1
+    assert restored.ai_usage(key)["chat"]["requests"] == 0
+    assert restored.ai_usage(key)["utility"]["requests"] == 1
+    assert restored.ai_usage(key)["utility"]["turns"] == 0
+    assert restored.ai_usage(key)["utility"]["prompt_tokens_requests"] == 1
+    assert restored.ai_usage(key)["utility"]["completion_tokens"] == 3
+    assert restored.ai_usage(old_key)["inline"]["requests"] == 0

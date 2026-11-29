@@ -345,7 +345,7 @@ async def test_sample_permission_revoked_during_read_discards_data(session, monk
 async def test_page_details_preserves_sql_and_disables_tools(monkeypatch):
     from d8r.ai import page_details
 
-    async def run_turn(config, messages, tools, callback):
+    async def run_turn(config, messages, tools, callback, *, on_usage=None):
         assert tools == []
         assert json.loads(messages[1]["content"])["document"] == "SELECT id FROM data"
         messages.append({"role": "assistant", "content": json.dumps({"title": "IDs", "description": "Select IDs."})})

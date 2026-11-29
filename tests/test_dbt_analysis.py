@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from rich.text import Text
+from textual import events
 from textual.widgets import OptionList, Tree
 
-from d8r.dbt_analysis import analyze_file
+from d8r.dbt_analysis import analyze_file, analyze_native_sql
 from d8r.dbt_column_rename import plan_column_rename
 from d8r.dbt_files import DbtFiles
 from d8r.dbt_index import DbtIndex
@@ -16,6 +18,7 @@ from d8r.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
 from d8r.tui.app import D8RApp
 from d8r.tui.dbt_authoring import DbtProblems
 from d8r.tui.dbt_model_completion import complete_dbt
+from d8r.tui.query_editor import RelationHover
 from d8r.tui.session import Session
 from tests.test_dbt_exchange import project, put, source
 from tests.test_dbt_workspace import open_home
@@ -374,3 +377,118 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
     apply_rename(files, plan)
     assert base_file.read_text() == base.replace('"KeyID"', '"RenamedKey"')
     assert report_file.read_text() == report.replace('a."KEYID"', 'a."RenamedKey"')
+
+
+@pytest.mark.parametrize('dialect', ['postgres', 'duckdb', 'sqlite'])
+def test_native_advisory_feedback_uses_known_join_types_and_skips_unknowns(dialect):
+    schema = SchemaContext(tables=(TableDef('numbers', columns=(ColumnDef('id', 'integer'),)),
+                                   TableDef('strings', columns=(ColumnDef('id', 'text'),))))
+    sql = 'SELECT a.id FROM numbers a JOIN strings b ON a.id = b.id'
+    problem, = analyze_native_sql(sql, dialect, schema).diagnostics
+    assert problem.severity == 'warning' and 'JOIN keys' in problem.message
+    assert sql[problem.start:problem.end] == 'id'
+    assert not analyze_native_sql(sql.replace('strings', 'unknown'), dialect, schema).diagnostics
+    assert not analyze_native_sql(sql.replace('a.id = b.id', 'CAST(a.id AS TEXT) = b.id'), dialect, schema).diagnostics
+    syntax = analyze_native_sql('SELECT (1', dialect, schema).diagnostics
+    assert syntax and syntax[0].source == 'SQL' and 'Offline syntax check' in syntax[0].message
+    bad = 'SELECT a.id FROM numbers a WHERE a.id = ORDER BY a.id'
+    assert analyze_native_sql(bad, dialect, schema).diagnostics
+    # Native data definitions and routines are outside this conservative SELECT parser.
+    assert not analyze_native_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)', dialect, schema).diagnostics
+    assert not analyze_native_sql("SELECT '{{ not Jinja }}'", dialect, schema).diagnostics
+
+
+def test_native_feedback_publishes_without_dbt_or_network(tmp_path, d1_source, d1_harness):
+    app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            before = list(d1_harness.requests)
+            assert not app.session.dbt_enabled
+            sql = 'SELECT a.id FROM records a JOIN records b ON a.id = b.label'
+            app.editor.load_text(sql)
+            await feedback_ready(app, pilot)
+            assert app.dbt_authoring._index is None
+            assert 'JOIN keys' in app.editor.dbt_detail(sql.rindex('label'))
+            assert app.editor._dbt_marks[0]
+            app.editor.load_text('SELECT (1')
+            await feedback_ready(app, pilot)
+            assert app.editor._dbt_diagnostics[0].source == 'SQL'
+            app.editor.load_text('SELECT 1')
+            await feedback_ready(app, pilot)
+            assert not app.editor._dbt_diagnostics and not app.editor._dbt_marks
+            assert d1_harness.requests == before
+
+    asyncio.run(scenario())
+
+
+def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parquet_source):
+    home = project(tmp_path)
+    fields = ''.join(f'          - name: field_{i:02}\n            data_type: INTEGER\n' for i in range(55))
+    yaml_path = 'models/source.yml'
+    yaml_text = 'sources:\n  - name: raw\n    tables:\n      - name: wide\n        columns:\n' + fields
+    # Indent list items relative to columns (the original index reads actual YAML marks).
+    put(home, yaml_path, yaml_text)
+    model = "SELECT * FROM {{ source('raw', 'wide') }}\n"
+    report = "SELECT * FROM {{ ref('upstream') }}\n"
+    put(home, 'models/upstream.sql', model)
+    put(home, 'models/report.sql', report)
+    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(150, 60)) as pilot:
+            await open_home(app, pilot, home)
+            app.open_dbt_file(str(home), 'models/report.sql')
+            await feedback_ready(app, pilot)
+            editor = app.editor
+            popup = editor.parent.query_one(RelationHover)
+
+            async def reveal(token: str):
+                row, col = editor.document.get_location_from_index(editor.text.index(token))
+                visual = editor.wrapped_document.location_to_offset((row, col))
+                offset = (editor.gutter.left + editor.gutter_width + visual.x - editor.scroll_offset.x,
+                          editor.gutter.top + visual.y - editor.scroll_offset.y)
+                await pilot.hover(editor, offset=offset)
+                await pilot.pause()
+                assert popup.display and editor.has_focus
+                assert popup.insight is not None and len(popup.insight.fields) == 55
+                assert popup.insight.fields[-1].name == 'field_54'
+                body = popup._body.content
+                assert isinstance(body, Text) and 'field_00: INTEGER' in body.plain
+                style = body.get_style_at_offset(app.console, body.plain.index('INTEGER'))
+                assert style.color == editor.get_component_rich_style('query--datatype', partial=True).color
+                assert style.italic
+                assert popup.max_scroll_y > 0 and popup.size.height <= 18
+
+            await reveal('ref(')
+            await pilot.hover(popup, offset=(2, 3))
+            await pilot.pause(0.3)
+            assert popup.display and editor.has_focus
+            popup.post_message(events.MouseScrollDown(popup, 2, 3, 0, 1, 0, False, False, False))
+            await pilot.pause()
+            assert popup.scroll_y > 0 and popup.display and editor.has_focus
+            popup.scroll_home(animate=False, immediate=True)
+            await pilot.pause()
+            assert await pilot.click(popup._title)
+            await feedback_ready(app, pilot)
+            assert app._dbt_file['path'] == 'models/upstream.sql'
+            assert not popup.display
+
+            await reveal('source(')
+            await pilot.hover('#query-new')
+            await pilot.pause(0.3)
+            assert not popup.display
+            await reveal('source(')
+            # A newer disk revision must not be mistaken for the indexed row.
+            put(home, yaml_path, '\n' + yaml_text)
+            await pilot.click(popup._title)
+            await feedback_ready(app, pilot)
+            assert app._dbt_file['path'] == 'models/upstream.sql'
+            await reveal('source(')
+            assert await pilot.click(popup._title)
+            await feedback_ready(app, pilot)
+            assert app._dbt_file['path'] == yaml_path
+            assert editor.cursor_location == (4, 0) and editor.has_focus
+
+    asyncio.run(scenario())

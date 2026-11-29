@@ -112,8 +112,8 @@ def _observable_insert_returning(tokens):
 
 
 def _pg_previewable(con, words, tokens):
-    # DECLARE cannot run DML/SELECT INTO. Don't partially apply row locks or
-    # stop a directly called volatile routine (including user functions) early.
+    # DECLARE cannot run DML/SELECT INTO. Run locking queries and explicit
+    # volatile calls as the original command rather than through a portal.
     if not words or words[0] not in _QUERY_WORDS or "FOR" in words or _WRITE_WORDS.intersection(words):
         return False
     try:
@@ -130,8 +130,8 @@ def _pg_previewable(con, words, tokens):
     return True
 
 
-def _pg_fetch_page(cursor, sql, cap, offset):
-    """Leave only the fetched PGresult on cursor; release the portal before returning."""
+def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust):
+    """Keep only the preview PGresult; native runs must still finish the query."""
     import psycopg
     from psycopg.pq import TransactionStatus
 
@@ -145,22 +145,26 @@ def _pg_fetch_page(cursor, sql, cap, offset):
         if _postgres_disconnected(cursor.connection, exc):
             raise  # Keep native transport diagnostics for the connection owner.
         raise _safe_error(exc, position_offset=len(prefix)) from None
-    try:
-        if offset:
-            cursor.execute(f"MOVE FORWARD {offset} FROM {name}")
-        cursor.execute(f"FETCH FORWARD {cap + 1} FROM {name}")
-    finally:
-        # In a failed transaction PostgreSQL releases the portal on rollback.
-        # Don't mask the error or roll back a transaction owned by the caller.
-        if cursor.connection.info.transaction_status == TransactionStatus.INTRANS:
-            with cursor.connection.cursor() as control:
+    with cursor.connection.cursor() as control:
+        try:
+            if offset:
+                control.execute(f"MOVE FORWARD {offset} FROM {name}")
+            cursor.execute(f"FETCH FORWARD {cap + 1} FROM {name}")
+            if exhaust and cursor.rowcount > cap:
+                # A view or operator can perform writes per row. Evaluate the
+                # tail (including errors) without transferring it to the client.
+                control.execute(f"MOVE FORWARD ALL FROM {name}")
+        finally:
+            # An aborted transaction releases its portals on rollback. Never
+            # mask the error or roll back a transaction owned by the caller.
+            if cursor.connection.info.transaction_status == TransactionStatus.INTRANS:
                 control.execute(f"CLOSE {name}")
 
 
-def _pg_result(con, sql, cap, *, server_cursor, offset, origin_index):
+def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index):
     with con.cursor() as cursor:
         if server_cursor:
-            _pg_fetch_page(cursor, sql, cap, offset)
+            _pg_fetch_page(cursor, sql, cap, offset, exhaust=not readonly)
         else:
             cursor.execute(sql, prepare=False)
         if cursor.description:
@@ -234,8 +238,8 @@ def execute_sql(source: DataSource, sql: str, *, max_rows=10000, readonly=False,
     PostgreSQL statements report the driver's affected-row count. A zero preview
     limit means the default 10,000-row cap, never an unbounded allocation.
     An offset requests a fresh read-only page; totals are relative to that page.
-    Eligible manual PostgreSQL reads use a short-lived server cursor, without
-    retaining an open transaction between pages or rewriting the query.
+    Eligible PostgreSQL reads use a short-lived server cursor. Only guarded
+    reads may skip the unfetched tail; native execution finishes on the server.
     ``page_reads`` selects guarded paging for reads while preserving native
     writes and caller-owned transactions. ``readonly`` always requires a read.
     Results report the applied guard in ``readonly`` and whether the rows are
@@ -422,7 +426,8 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 transaction = source.con.transaction() if server_cursor and not (readonly or user_transaction) else nullcontext()
                 with transaction:
                     columns, dtypes, rows, total, status, origins = _pg_result(
-                        source.con, sql, cap, server_cursor=server_cursor, offset=offset, origin_index=origin_index)
+                        source.con, sql, cap, server_cursor=server_cursor, readonly=readonly,
+                        offset=offset, origin_index=origin_index)
                 pageable = server_cursor and not user_transaction
                 backend_result["origins"] = origins
                 native_result = native_syntax and not transaction_open(source)

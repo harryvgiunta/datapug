@@ -64,6 +64,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         self.written = False
         self.advice: SetupAdvice | None = None
         self._advice_snapshot: tuple | None = None
+        self._advice_source_key: str | None = None
         self._advice_worker = None
         self._advice_generation = 0
 
@@ -246,6 +247,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         self._cancel_advice()
         self.advice = None
         self._advice_snapshot = None
+        self._advice_source_key = None
         self.query_one("#dbt-setup-use-advice", Button).disabled = True
         status = self.query_one("#dbt-setup-ai-status", Static)
         config = self.session.ai_config
@@ -258,10 +260,12 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         generation = self._advice_generation
         snapshot = self._advice_key()
         target, workload, expects_rows = snapshot[:3]
+        source_key = self.session.source_key(self._value("source"))
 
         async def request() -> None:
             try:
-                advice = await recommend_setup(config, target, workload, expects_rows)
+                advice = await recommend_setup(config, target, workload, expects_rows,
+                                               on_usage=self.session.ai_usage_recorder(source_key, "utility"))
             except (AIError, ValueError, TimeoutError):
                 advice = None
             if generation != self._advice_generation or not self.is_mounted or self.stage != 3:
@@ -274,6 +278,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 status.update("AI guidance unavailable for this step. You can choose the models and tests below.")
             else:
                 self._advice_snapshot = snapshot
+                self._advice_source_key = source_key
                 status.update(f"AI recommendation: {MATERIALIZATIONS[advice.materialization]}. {CHECKS[advice.check]}.")
                 self.query_one("#dbt-setup-use-advice", Button).disabled = False
 
@@ -289,6 +294,9 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
             return
         self.query_one("#dbt-setup-materialization", Select).value = self.advice.materialization
         self.query_one("#dbt-setup-check", Select).value = self.advice.check
+        if self._advice_source_key is not None:
+            self.session.record_ai_accept(self._advice_source_key, "utility")
+            self._advice_source_key = None  # Reapplying the same recommendation is not a new acceptance.
 
     @on(Button.Pressed, "#dbt-setup-back")
     def _back(self) -> None:

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+from contextlib import aclosing
 
 from . import client
 
 
-async def generate_details(config: client.AIConfig, document: str) -> tuple[str, str]:
+async def generate_details(config: client.AIConfig, document: str, *,
+                           on_usage: client.UsageCallback | None = None) -> tuple[str, str]:
     """Only a complete, typed response may replace the two metadata fields."""
     if not document.strip():
         raise client.AIError("Write a query before generating its details.")
@@ -28,8 +30,9 @@ async def generate_details(config: client.AIConfig, document: str) -> tuple[str,
     async def no_tools(name: str, arguments: dict) -> str:
         raise client.AIError("Page details generation does not allow tools.")
 
-    async for _ in client.run_turn(config, messages, [], no_tools):
-        pass
+    async with aclosing(client.run_turn(config, messages, [], no_tools, on_usage=on_usage)) as events:
+        async for _ in events:
+            pass
     try:
         result = json.loads(messages[-1]["content"])
         if not isinstance(result, dict) or set(result) != {"title", "description"}:

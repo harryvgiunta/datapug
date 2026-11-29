@@ -11,7 +11,7 @@ import httpx
 import pytest
 from textual import on
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Static, TextArea, Tooltip
+from textual.widgets import Button, Select, Static, TextArea, Tooltip
 from textual.worker import WorkerCancelled
 
 from d8r.ai import client
@@ -153,8 +153,10 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
     second = "SELECT unknown_column FROM data"
     drafts, feedback = [], []
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         assert max_output_tokens == client.CHAT_OUTPUT_TOKENS  # Repairs use the long-form budget too.
+        on_usage("request", None)
+        on_usage("usage", client.AIUsage(total_tokens=10))
         if drafts:
             feedback.append(messages[-1]["content"])
         detail = (second if not drafts else "SELECT id FROM data" if mode == "default" else
@@ -172,8 +174,12 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
         await app.workers.wait_for_complete()
         evidence = chat.context.query_checks
         assert not session.history
+        stats = session.ai_usage()["chat"]
+        assert stats["turns"] == 1 and stats["requests"] == len(drafts)
+        assert stats["total_tokens"] == 10 * len(drafts)
         if mode == "off":
             assert evidence == {} and len(app.applied) == 1
+            assert session.ai_usage()["chat"]["accepts"] == 1
             assert drafts == [second]
             return
         assert evidence[second]["error"] and not evidence[second]["executed"]
@@ -185,6 +191,7 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
             assert drafts == [second, "SELECT id FROM data"]
             assert chat.status == "idle" and evidence[drafts[-1]]["prepared"]
             assert [q.body for q in app.applied[0].queries] == [first, drafts[-1]]
+            assert session.ai_usage()["chat"]["accepts"] == 1
         else:
             assert evidence[first]["executed"] and evidence[first]["row_count"] == 1
             # Two different failed repairs; never automatically accept any of them.
@@ -198,6 +205,7 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
             await pilot.press("enter")
             assert [q.body for q in app.applied[0].queries] == [first, drafts[-1]]
             assert not session.history
+            assert session.ai_usage()["chat"]["accepts"] == 1
 
 
 @async_test
@@ -206,7 +214,7 @@ async def test_unusable_repair_preserves_last_query_for_manual_edit(session, mon
     draft = "SELECT 'unterminated"
     answers = iter([f"```sql\n{draft}\n```", "No replacement."])
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         answer = next(answers, None)
         if answer is None:
             # Even a provider ignoring the empty tool list cannot save a function.
@@ -257,7 +265,7 @@ async def test_hover_conversation_tab_paints_literal_details(session):
 async def test_switch_close_reopen_preserves_running_request_and_drafts(session, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         started.set()
         await release.wait()
         answer = "```sql\nSELECT 2\n```"
@@ -372,7 +380,7 @@ async def test_actual_tool_stages_and_retry_status_without_timers(session, monke
         observed.append((name, chat.stage, chat.status_text))
         return await original_tool(context, name, arguments)
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         yield AIEvent("status", "Retrying AI request in 1s (2/3).")
         retrying.set()
         await release.wait()
@@ -405,7 +413,8 @@ async def test_actual_tool_stages_and_retry_status_without_timers(session, monke
 async def test_cancel_and_provider_error_remain_honest(session, monkeypatch):
     started = asyncio.Event()
 
-    async def pending(config, messages, tools, callback, *, max_output_tokens):
+    async def pending(config, messages, tools, callback, *, max_output_tokens, on_usage):
+        on_usage("request", None)
         started.set()
         await asyncio.Event().wait()
         yield AIEvent("text", "unreachable")
@@ -423,8 +432,10 @@ async def test_cancel_and_provider_error_remain_honest(session, monkeypatch):
         app.ai_chats.set_stage(chat, "schema", generation)
         assert "Cancelled" in chat.status_text
         assert chat.proposal is None and not app.applied
+        assert session.ai_usage()["chat"]["requests"] == 1
+        assert session.ai_usage()["chat"]["usage_requests"] == 0
 
-        async def failing(config, messages, tools, callback, *, max_output_tokens):
+        async def failing(config, messages, tools, callback, *, max_output_tokens, on_usage):
             raise client.AIError("The AI connection failed. Retry manually.")
             yield AIEvent("text", "unreachable")
 
@@ -442,7 +453,7 @@ async def test_provider_roundtrip_revokes_chat_tools_and_redacts_headers(session
     started, release = asyncio.Event(), asyncio.Event()
     session.update_settings(ai=replace(session.ai_config, headers="X-Device: synthetic-header-secret"))
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
         yield AIEvent("diagnostic", "Gateway echoed synthetic-header-secret")
         started.set()
         await release.wait()
@@ -470,6 +481,56 @@ async def test_provider_roundtrip_revokes_chat_tools_and_redacts_headers(session
         assert chat.proposal is None and not app.applied
         assert "SELECT 99" not in chat.transcript
         assert app.query_one("#editor", TextArea).text == "SELECT 1"
+
+
+@async_test
+async def test_chat_reasoning_override_restores_and_does_not_mutate_provider_defaults(session, monkeypatch):
+    session.update_settings(ai=replace(session.ai_config, thinking_level="high", reasoning_effort="medium"),
+                            ai_test_queries=False)
+    observed = []
+
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+        observed.append((config.thinking_level, config.reasoning_effort))
+        on_usage("request", None)
+        on_usage("usage", client.AIUsage(2, 3, 5))
+        answer = "```sql\nSELECT 2\n```"
+        messages.append({"role": "assistant", "content": answer})
+        yield AIEvent("text", answer)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        app.panel.action_clear()
+        chat = app.panel.chat
+        assert chat.thinking_level is chat.reasoning_effort is None
+        app.panel.action_reasoning()
+        await pilot.pause()
+        app.screen.query_one("#chat-thinking-level", Select).value = ""
+        app.screen.query_one("#chat-reasoning-effort", Select).value = "inherit"
+        app.screen.query_one("#chat-reasoning-save", Button).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert chat.thinking_level == "" and chat.reasoning_effort is None
+        assert session.load_chat(chat.id)["thinking_level"] == ""
+        assert Session(data_dir=session.storage_path.parent).load_chat(chat.id)["reasoning_effort"] is None
+        composer = app.panel.query_one("#ai-input", TextArea)
+        composer.load_text("Show one value")
+        composer.focus()
+        await pilot.press("enter")
+        assert app.panel.chat is chat
+        await app.workers.wait_for_complete()
+        assert observed == [("", "medium")]
+        assert session.ai_config.thinking_level == "high"
+        assert app.ai_chats.apply(chat, app.panel)
+        assert not app.ai_chats.apply(chat, app.panel)
+        assert session.ai_usage()["chat"]["accepts"] == 1
+        assert session.ai_usage()["chat"]["total_tokens"] == 5
+        app.panel.action_usage()
+        await pilot.pause()
+        text = str(app.screen.query_one("#ai-usage-counts", Static).content)
+        assert "1 turns · 1 requests · 1 accepts" in text
+        assert "Total 5 (1/1 requests)" in text
+        await pilot.press("escape")
 
 
 @pytest.mark.parametrize("finish", ["stop", "length", "client_limit"])

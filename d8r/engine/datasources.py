@@ -43,6 +43,7 @@ class DataSource:
     _pg_origin_catalog: tuple[object, dict[str, dict], dict[tuple[int, int], tuple[str, str]]] | None = field(
         default=None, init=False, repr=False, compare=False,
     )
+    workspace_id: str = ""  # Independent scope for an explicitly cloned connection.
 
 
 def load() -> dict[str, DataSource]:
@@ -222,12 +223,17 @@ SELECT c.oid, n.nspname, c.relname, pg_catalog.obj_description(c.oid, 'pg_class'
        pg_catalog.col_description(c.oid, a.attnum), c.relpersistence = 't',
        (SELECT pg_catalog.array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
         FROM pg_catalog.pg_enum e
-        WHERE e.enumtypid = CASE WHEN column_type.typtype = 'd'
-                               THEN column_type.typbasetype ELSE a.atttypid END), c.relkind, a.attnum
+        WHERE e.enumtypid = CASE WHEN column_type.typtype = 'd' THEN column_type.typbasetype
+                               WHEN column_type.typcategory = 'A' THEN
+                                   CASE WHEN array_element.typtype = 'd' THEN array_element.typbasetype
+                                        ELSE array_element.oid END
+                               ELSE a.atttypid END), c.relkind, a.attnum
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 LEFT JOIN pg_catalog.pg_type column_type ON column_type.oid = a.atttypid
+LEFT JOIN pg_catalog.pg_type array_element ON array_element.oid = column_type.typelem
+    AND column_type.typcategory = 'A'
 WHERE c.relkind IN ('r','p','v','m','f') AND {_PG_RELATION_ACCESS}
 ORDER BY n.nspname, c.relname, a.attnum
 """

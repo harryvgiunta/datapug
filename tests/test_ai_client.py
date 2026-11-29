@@ -68,10 +68,10 @@ async def no_tools(name, arguments):
     pytest.fail("An answer without tool calls must not invoke a tool")
 
 
-async def collect(messages, *, config=CONFIG, tools=(), callback=no_tools, events=None, max_output_tokens=None):
+async def collect(messages, *, config=CONFIG, tools=(), callback=no_tools, events=None, max_output_tokens=None, on_usage=None):
     if events is None:
         events = []
-    async for item in ai.run_turn(config, messages, list(tools), callback, max_output_tokens=max_output_tokens):
+    async for item in ai.run_turn(config, messages, list(tools), callback, max_output_tokens=max_output_tokens, on_usage=on_usage):
         events.append(item)
     return events
 
@@ -615,14 +615,15 @@ def test_cancellation_closes_stream_without_retries_or_committing(transport):
 
         class Blocking(Parts):
             async def __aiter__(self):
-                yield event(delta("Partial answer"))
+                yield event({**delta("Partial answer"), "usage": {"prompt_tokens": 3}})
                 waiting.set()
                 await asyncio.Event().wait()
 
         stream = Blocking()
         requests = transport(lambda request: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
         messages = []
-        task = asyncio.create_task(collect(messages))
+        observed = []
+        task = asyncio.create_task(collect(messages, on_usage=lambda *args: observed.append(args)))
         await asyncio.wait_for(waiting.wait(), timeout=1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -630,6 +631,7 @@ def test_cancellation_closes_stream_without_retries_or_committing(transport):
         assert stream.closed
         assert messages == []
         assert len(requests) == 1
+        assert observed == [("request", None), ("usage", ai.AIUsage(prompt_tokens=3))]
 
     asyncio.run(scenario())
 
@@ -681,6 +683,11 @@ def test_cancellation_mid_tool_batch_keeps_history_consistent(transport):
     {"timeout": float("inf")},
     {"timeout": 0},
     {"timeout": 301},
+    {"thinking_level": SECRET},
+    {"thinking_level": None},
+    {"reasoning_effort": SECRET},
+    {"reasoning_effort": ["high"]},
+    {"request_usage": "yes"},
 ])
 def test_invalid_settings_fail_without_exposing_values(changes):
     with pytest.raises(ValueError) as error:
@@ -933,3 +940,53 @@ def test_discovery_transport_errors_are_safe_and_never_retry(transport, failure)
     assert len(requests) == 1
     assert stream.closed
     assert SECRET not in "".join(traceback.format_exception(error.value))
+
+
+def test_reasoning_payload_and_reported_usage_per_attempt_and_round(transport, monkeypatch):
+    async def sleep(delay):
+        pass
+
+    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
+    usage = []
+    attempts = iter([
+        httpx.Response(503),
+        stream_response(event(delta(tools=[tool_call()], finish="tool_calls")),
+                        event({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
+                        b"data: [DONE]\n\n"),
+        stream_response(event({**delta("Answer"), "usage": {"prompt_tokens": 11, "completion_tokens": 1}}),
+                        event(delta(finish="stop")),
+                        event({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}}),
+                        event({"usage": {"prompt_tokens": True, "completion_tokens": -1}}), b"data: [DONE]\n\n"),
+    ])
+    requests = transport(lambda request: next(attempts))
+
+    async def call(name, arguments):
+        return "{}"
+
+    config = replace(CONFIG, thinking_level="high", reasoning_effort="minimal", request_usage=True)
+    asyncio.run(collect([], config=config, tools=TOOLS, callback=call, on_usage=lambda *args: usage.append(args)))
+    assert usage == [("request", None), ("usage", ai.AIUsage()),
+                     ("request", None), ("usage", ai.AIUsage(7, 0, None)),
+                     ("request", None), ("usage", ai.AIUsage(11, 2, 13))]
+    for request in requests:
+        data = json.loads(request.content)
+        assert data["thinking_level"] == "high" and data["reasoning_effort"] == "minimal"
+        assert data["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.parametrize("base_url,includes_usage", [(CONFIG.base_url, False), ("https://api.openai.com/v1", True)])
+def test_provider_default_options_are_omitted(transport, base_url, includes_usage):
+    requests = transport(lambda request: stream_response(completed()))
+    asyncio.run(collect([], config=replace(CONFIG, base_url=base_url)))
+    payload = json.loads(requests[0].content)
+    assert "thinking_level" not in payload and "reasoning_effort" not in payload
+    assert ("stream_options" in payload) is includes_usage
+
+
+def test_truncated_response_still_reports_final_usage(transport):
+    transport(lambda request: stream_response(event(delta("partial", finish="length")),
+                                              event({"choices": [], "usage": {"total_tokens": 42}}), b"data: [DONE]\n\n"))
+    observed = []
+    with pytest.raises(ai.AIError, match="finish_reason=length"):
+        asyncio.run(collect([], on_usage=lambda *args: observed.append(args)))
+    assert observed == [("request", None), ("usage", ai.AIUsage(total_tokens=42))]

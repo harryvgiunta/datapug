@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 import json
 import re
 
 from d8r.sql import SchemaContext, format_parameters, relation_parts
 from .catalog import index_metadata
-from .client import AIConfig, AIError, parse_headers, run_turn
+from .client import AIConfig, AIError, UsageCallback, parse_headers, run_turn
 
 MAX_INSERT_CHARS = 2048
 MAX_RESPONSE_CHARS = 8192
@@ -183,7 +184,8 @@ def _decode(answer: str) -> tuple[AICompletion, ...]:
         raise AIError("The provider returned an invalid SQL completion; nothing was inserted.") from None
 
 
-async def complete_sql(config: AIConfig, request: CompletionRequest) -> tuple[AICompletion, ...]:
+async def complete_sql(config: AIConfig, request: CompletionRequest, *,
+                       on_usage: UsageCallback | None = None) -> tuple[AICompletion, ...]:
     """One finite, tool-free request. Partial responses never become suggestions."""
     try:
         config.validate()
@@ -202,12 +204,13 @@ async def complete_sql(config: AIConfig, request: CompletionRequest) -> tuple[AI
     size = 0
     try:
         async with asyncio.timeout(bounded.timeout):
-            async for event in run_turn(bounded, messages, [], no_tools):
-                if event.kind == "text":
-                    size += len(event.text)
-                    if size > MAX_RESPONSE_CHARS:
-                        raise AIError("The SQL completion response was too large; nothing was inserted.")
-                    answer.append(event.text)
+            async with aclosing(run_turn(bounded, messages, [], no_tools, on_usage=on_usage)) as events:
+                async for event in events:
+                    if event.kind == "text":
+                        size += len(event.text)
+                        if size > MAX_RESPONSE_CHARS:
+                            raise AIError("The SQL completion response was too large; nothing was inserted.")
+                        answer.append(event.text)
     except TimeoutError:
         raise AIError("SQL completion timed out; nothing was inserted.") from None
     suggestions = _decode("".join(answer))

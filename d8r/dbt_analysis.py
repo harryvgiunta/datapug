@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import PurePosixPath
 import re
 
@@ -36,6 +37,10 @@ class Insight:
     start: int
     end: int
     text: str
+    title: str = ""
+    fields: tuple[ColumnDef, ...] = ()
+    resource_key: str = ""
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -302,11 +307,17 @@ def _column_text(column: ColumnDef) -> str:
 
 
 def _fields_text(title: str, fields: tuple[ColumnDef, ...]) -> str:
-    labels = map(_column_text, fields[:24])
-    shown = ", ".join(label if len(label) <= 120 else label[:119] + "…" for label in labels)
-    if len(fields) > 24:
-        shown += f", … (+{len(fields) - 24})"
+    shown = "\n".join(map(_column_text, fields))
     return f"{title}\n{shown}" if shown else title
+
+
+def _relation_insight(start: int, end: int, title: str, fields: tuple[ColumnDef, ...],
+                      resource_key: str = "", note: str = "") -> Insight:
+    if len(fields) > _MAX_FIELDS:
+        fields = fields[:_MAX_FIELDS]
+        note = f"Preview limited to {_MAX_FIELDS} fields." + (f"\n{note}" if note else "")
+    text = _fields_text(title, fields)
+    return Insight(start, end, text + (f"\n{note}" if note else ""), title, fields, resource_key, note)
 
 
 def _tag_call(tokens: list[str], name: str) -> bool:
@@ -370,14 +381,14 @@ def _shadow_sql(
         resource = index.resolve(call.kind, call.args, call.kwargs, package=package) if index and not call.dynamic else None
         authored = text[call.start:call.end]
         if resource is not None:
-            detail = _fields_text(resource.label, resource.columns)
+            insight = _relation_insight(call.start, call.end, resource.label, resource.columns, resource.key)
         elif call.dynamic:
-            detail = f"Dynamic dbt {call.kind} — not resolved offline"
+            insight = Insight(call.start, call.end, f"Dynamic dbt {call.kind} — not resolved offline")
         else:
             detail = f"{authored}\nNot resolved in the local dbt project"
             if index is not None and warnings is not None:
                 warnings.add(call.start, call.end, f'Cannot resolve this literal {call.kind}() offline.', 'dbt')
-        insight = Insight(call.start, call.end, detail)
+            insight = Insight(call.start, call.end, detail)
         hovers.append(insight)
         if call.standalone and not call.dynamic:
             calls[call.tag_start] = (resource, insight)
@@ -431,6 +442,8 @@ def _shadow_sql(
 class _Shape:
     fields: tuple[ColumnLineage, ...] = ()
     complete: bool = False
+    resource_key: str = ""
+    limited: bool = False
 
 
 @dataclass(frozen=True)
@@ -478,13 +491,14 @@ class _ColumnRewrite:
 
 def _shape(columns: tuple[ColumnDef, ...], label: str, *, key: str = "",
            complete: bool = False) -> _Shape:
-    if len(columns) > _MAX_FIELDS:
-        return _Shape()
+    limited = len(columns) > _MAX_FIELDS
+    if limited:
+        columns, complete = columns[:_MAX_FIELDS], False
     fields = []
     for column in columns:
         origin = ColumnOrigin(key, label, column.name)
         fields.append(ColumnLineage(column, (origin,), name_from=origin if key else None))
-    return _Shape(tuple(fields), complete)
+    return _Shape(tuple(fields), complete, key, limited)
 
 
 def _deduplicate(origins: Iterable[ColumnOrigin]) -> tuple[ColumnOrigin, ...]:
@@ -497,8 +511,9 @@ def _deduplicate(origins: Iterable[ColumnOrigin]) -> tuple[ColumnOrigin, ...]:
 
 
 class _Analysis:
-    def __init__(self, index: DbtIndex | None, dialect: str, schema: SchemaContext) -> None:
+    def __init__(self, index: DbtIndex | None, dialect: str, schema: SchemaContext, *, native: bool = False) -> None:
         self.index, self.schema = index, schema
+        self.native = native
         dialect = dialect.lower()
         self.dialect = {"d1": "sqlite", "postgresql": "postgres"}.get(dialect, dialect)
         self.parser = Dialect.get_or_raise(self.dialect)
@@ -569,7 +584,7 @@ class _Analysis:
                 if len(text) <= _MAX_CHARS and self.upstream_chars <= _MAX_UPSTREAM_CHARS:
                     self.active.add(resource.key)
                     try:
-                        projected, _ = self.sql(text, package=resource.package)
+                        projected, _ = self.sql(text, package=resource.package, project=True)
                     finally:
                         self.active.remove(resource.key)
         projected = self.enrich(projected, declared)
@@ -583,13 +598,20 @@ class _Analysis:
             columns += tuple(col for col in declared if self.key(col.name) not in names)
         complete = projected.complete or resource.columns_complete
         result = _shape(columns, resource.label, key=resource.key, complete=complete)
+        if projected.limited:
+            result = replace(result, complete=False, limited=True)
         self.resources[resource.key] = result
         return result
 
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
-            rewrite: _ColumnRewrite | None = None) -> tuple[_Shape, DbtAnalysis]:
+            rewrite: _ColumnRewrite | None = None, project: bool = False) -> tuple[_Shape, DbtAnalysis]:
         present = warnings is not None
-        shadow, hovers, error = _shadow_sql(self.index, text, package, warnings)
+        if self.native and not project:
+            shadow = _Shadow(text)
+            shadow.append(0, len(text))
+            hovers, error = [], None
+        else:
+            shadow, hovers, error = _shadow_sql(self.index, text, package, warnings)
         if error or shadow is None:
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in dynamic or invalid Jinja.')
@@ -637,6 +659,9 @@ class _Analysis:
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in invalid SQL.') from None
             problems = _sql_problems(text, shadow, sql, chunk, exc) if present else ()
+            if self.native:
+                problems = tuple(replace(problem, message=f"Offline syntax check: {problem.message}")
+                                 for problem in problems if _native_syntax_problem(problem, chunk))
             return _Shape(), DbtAnalysis(diagnostics=problems, hovers=tuple(hovers) if present else ())
         except RecursionError:
             if rewrite is not None:
@@ -646,8 +671,8 @@ class _Analysis:
         results: list[_Shape] = []
         stars: list[StarExpansion] = []
         uses: list[ColumnUse] = []
-        call_details: dict[Insight, str] = {}
-        if warnings is not None:
+        call_details: dict[Insight, Insight] = {}
+        if warnings is not None and not self.native:
             for warning in call_warnings(statements, tokens, dialect=self.dialect, routines=self.schema.routines):
                 warnings.add(*shadow.span(warning.start, warning.end), warning.message)
         for statement in statements:
@@ -662,7 +687,7 @@ class _Analysis:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
                 results.append(_Shape())
         if call_details:
-            hovers = [replace(hover, text=call_details[hover]) if hover in call_details else hover for hover in hovers]
+            hovers = [call_details.get(hover, hover) for hover in hovers]
         return (results[0] if len(results) == 1 else _Shape(),
                 DbtAnalysis(hovers=tuple(sorted(set(hovers), key=lambda item: (item.start, item.end, item.text)))
                             if present else (), stars=tuple(sorted(stars, key=lambda item: item.start)),
@@ -754,6 +779,28 @@ def _sql_problems(text: str, shadow: _Shadow, sql: str, tokens: list[Token],
     return tuple(dict.fromkeys(problems))
 
 
+def _native_syntax_problem(problem: Diagnostic, tokens: list[Token]) -> bool:
+    """Report only clear structural mistakes, not SQLGlot grammar coverage gaps."""
+    if problem.message.startswith("Expected a column name after "):
+        return True
+    clauses = {TokenType.FROM, TokenType.JOIN, TokenType.WHERE, TokenType.ON, TokenType.AND,
+               TokenType.OR, TokenType.ORDER_BY, TokenType.GROUP_BY, TokenType.HAVING,
+               TokenType.LIMIT, TokenType.OFFSET}
+    operators = {TokenType.EQ, TokenType.NEQ, TokenType.GT, TokenType.GTE, TokenType.LT, TokenType.LTE}
+    last = tokens[-1]
+    if problem.end >= last.start and last.token_type in clauses | operators | {TokenType.DOT}:
+        return True
+    # Missing operands in the middle of a known query, e.g. WHERE id = ORDER BY.
+    for left, right in zip(tokens, tokens[1:]):
+        if (left.token_type in clauses | operators and right.token_type in clauses
+                and problem.start <= right.end and problem.end > left.start):
+            return True
+    balance = sum((t.token_type == TokenType.L_PAREN) - (t.token_type == TokenType.R_PAREN) for t in tokens)
+    if balance < 0 or problem.message == "Expecting )" and balance > 0:
+        return True
+    return False
+
+
 def _span(node: exp.Expr) -> tuple[int, int] | None:
     start, end = node.meta_get("start"), node.meta_get("end")
     return (start, end + 1) if isinstance(start, int) and isinstance(end, int) else None
@@ -774,7 +821,7 @@ def _renamed(shape: _Shape, names: list[str]) -> _Shape:
 class _Projection:
     def __init__(self, analysis: _Analysis, shadow: _Shadow,
                  hovers: list[Insight] | None, stars: list[StarExpansion] | None,
-                 call_details: dict[Insight, str], uses: list[ColumnUse] | None,
+                 call_details: dict[Insight, Insight], uses: list[ColumnUse] | None,
                  rewrite: _ColumnRewrite | None, warnings: _Warnings | None) -> None:
         self.analysis, self.shadow = analysis, shadow
         self.hovers, self.stars = hovers, stars
@@ -841,6 +888,13 @@ class _Projection:
         if span is not None and self.hovers is not None and len(self.hovers) < _MAX_TOKENS:
             self.hovers.append(Insight(*self.shadow.span(*span), label))
 
+    def relation_hover(self, span: tuple[int, int] | None, label: str, shape: _Shape, note: str = "") -> None:
+        if span is not None and self.hovers is not None and len(self.hovers) < _MAX_TOKENS:
+            if shape.limited:
+                note = f"Preview limited to {_MAX_FIELDS} fields." + (f"\n{note}" if note else "")
+            self.hovers.append(_relation_insight(*self.shadow.span(*span), label,
+                                                  tuple(f.column for f in shape.fields), shape.resource_key, note))
+
     def use(self, span: tuple[int, int] | None, field: ColumnLineage, *, implicit: bool = False) -> None:
         if self.uses is not None and len(self.uses) < _MAX_TOKENS and span is not None and field.name_from:
             self.uses.append(ColumnUse(*self.shadow.span(*span), field.name_from, implicit))
@@ -895,7 +949,10 @@ class _Projection:
                                 raise DbtError(f'Column shape of {resource.label} could not be verified.')
                         label = resource.label
                         if self.hovers is not None:
-                            self.call_details[call] = _fields_text(label, tuple(f.column for f in shape.fields))
+                            fields = tuple(f.column for f in shape.fields)
+                            note = f"Preview limited to {_MAX_FIELDS} fields." if shape.limited else ""
+                            self.call_details[call] = _relation_insight(call.start, call.end, label, fields,
+                                                                       resource.key, note)
                         if resource.relation:
                             physical = self.analysis.relation_parts(resource.relation)
                             if physical:
@@ -907,18 +964,17 @@ class _Projection:
                     shape = (_renamed(shape, [self.name(p) for p in alias.columns])
                              if all(isinstance(p, exp.Identifier) for p in alias.columns) else _Shape())
                 if self.hovers is not None:
-                    detail = _fields_text(label, tuple(f.column for f in shape.fields))
+                    note = ""
                     if table is not None and table.indexes:
-                        detail += "\nIndexes: " + "\n".join(f"{idx.name} · {idx.detail}"[:240] for idx in table.indexes[:6])
+                        note = "Indexes: " + "\n".join(f"{idx.name} · {idx.detail}"[:240] for idx in table.indexes[:6])
                         if len(table.indexes) > 6:
-                            detail += f"\n… (+{len(table.indexes) - 6})"
-                    self.hover(table_span, detail)
+                            note += f"\n… (+{len(table.indexes) - 6} indexes)"
+                    self.relation_hover(table_span, label, shape, note)
             elif isinstance(source, Scope) and isinstance(relation, exp.Subquery):
                 shape = self.outputs.get(id(source.expression), _Shape())
             if isinstance(alias_id, exp.Identifier):
                 parts, qualifier = (alias_id.name,), quote_identifier(self.name(alias_id))
-                self.hover(_span(alias_id), _fields_text(f"{self.name(alias_id)} → {label}",
-                                                        tuple(f.column for f in shape.fields)))
+                self.relation_hover(_span(alias_id), f"{self.name(alias_id)} → {label}", shape)
             bindings: dict[str, ColumnLineage | None] = {}
             for field in shape.fields:
                 key = self.analysis.key(field.column.name)
@@ -973,11 +1029,12 @@ class _Projection:
                 first, last = _span(node.parts[0]), _span(node.this)
                 self.hover((first[0], last[1]) if first and last else last, label)
                 self.use(last, field)
-            elif self.warnings is not None:
+            elif self.warnings is not None and not self.analysis.native:
                 self.check_column(node, scope, relations, merged)
 
         if self.warnings is not None:
             self.join_warnings(joins, relations, resolved)
+        if self.warnings is not None and not self.analysis.native:
 
             def column_type(node: exp.Column) -> str:
                 field = resolved.get(id(node))
@@ -989,11 +1046,13 @@ class _Projection:
 
         fields: list[ColumnLineage] = []
         complete = bool(select.expressions)
+        limited = False
         for projection in select.expressions:
             if isinstance(projection, exp.Star) or isinstance(projection, exp.Column) and projection.is_star:
                 expanded = self.star(projection, relations, merged)
                 fields.extend(expanded.fields)
                 complete &= expanded.complete
+                limited |= expanded.limited
             else:
                 position = len(fields)
                 fallback = outer_names[position] if complete and position < len(outer_names) else ""
@@ -1005,10 +1064,12 @@ class _Projection:
                 else:
                     complete = False
             if len(fields) > _MAX_FIELDS:
-                return self.unsupported()
+                if self.rewrite is not None:
+                    return self.unsupported()
+                return _Shape(tuple(fields[:_MAX_FIELDS]), False, limited=True)
         if self.rewrite is not None:
             self.rewrite_select(scope, select, joins, relations, merged, columns, resolved, fields)
-        return _Shape(tuple(fields), complete)
+        return _Shape(tuple(fields), complete, limited=limited)
 
     def warn(self, span: tuple[int, int] | None, message: str) -> None:
         if self.warnings is not None and span is not None:
@@ -1046,9 +1107,17 @@ class _Projection:
 
         def compare(a: str, b: str, left_key: exp.Identifier, right_key: exp.Identifier) -> None:
             if types_incompatible(a, b, dialect=self.analysis.dialect):
+                if self.analysis.native and self.analysis.dialect != 'sqlite':
+                    # Date, time and timestamp operators and implicit casts vary
+                    # by native dialect; do not infer a mismatch from those names.
+                    if any(re.search(r'\b(date|time|timestamp|timestamptz|timetz|interval)\b', typ.lower())
+                           for typ in (a, b)):
+                        return
+                extra = (' SQLite comparison depends on affinity and stored values.'
+                         if self.analysis.native and self.analysis.dialect == 'sqlite' else '')
                 self.warn(_span(right_key), f'JOIN keys have different known type families ({a} and {b}). '
-                          'Verify the comparison or cast the keys explicitly.')
-            elif bool(a) != bool(b):
+                          'Verify the comparison or cast the keys explicitly.' + extra)
+            elif bool(a) != bool(b) and not self.analysis.native:
                 self.warn(_span(left_key if not a else right_key),
                           f'Cannot verify this JOIN key type offline; the other key has known type {a or b}.')
 
@@ -1212,13 +1281,14 @@ class _Projection:
             return _Shape()
         if not relations or any(not relation.shape.fields for relation in relations):
             return _Shape()
-        if sum(len(relation.shape.fields) for relation in relations) > _MAX_FIELDS:
-            return _Shape()
-        fields = tuple(replace(field, definition=None) for relation in relations for field in relation.shape.fields)
+        limited = (sum(len(relation.shape.fields) for relation in relations) > _MAX_FIELDS or
+                   any(relation.shape.limited for relation in relations))
+        fields = tuple(islice((replace(field, definition=None) for relation in relations
+                               for field in relation.shape.fields), _MAX_FIELDS))
         if self.uses is not None and (span := _span(star)) is not None:
             for field in fields:
                 self.use(span, field, implicit=True)
-        complete = all(relation.shape.complete for relation in relations)
+        complete = not limited and all(relation.shape.complete for relation in relations)
         if self.stars is not None and (span := _span(star)) is not None:
             first = _span(projection.parts[0]) if qualified else span
             if first is not None:
@@ -1226,8 +1296,8 @@ class _Projection:
                 replacement = self.star_replacement(relations, projection, start, end) if complete else ""
                 self.stars.append(StarExpansion(start, end, tuple(_column_text(f.column) for f in fields), replacement))
                 title = "Star projection" if complete else "Star projection — known columns only (partial schema)"
-                self.hover((first[0], span[1]), _fields_text(title, tuple(field.column for field in fields)))
-        return _Shape(fields, complete)
+                self.relation_hover((first[0], span[1]), title, _Shape(fields, complete, limited=limited))
+        return _Shape(fields, complete, limited=limited)
 
     def star_replacement(self, relations: tuple[_Relation, ...], projection: exp.Star | exp.Column,
                          start: int, end: int) -> str:
@@ -1366,6 +1436,29 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
     if not result.diagnostics:
         result = replace(result, diagnostics=tuple(sorted(warnings.items, key=lambda d: (d.start, d.end, d.message))))
     return replace(result, columns=shape.fields, complete=shape.complete)
+
+
+def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index: DbtIndex | None = None,
+                       path: str = '') -> DbtAnalysis:
+    """Advisory syntax and known JOIN key types, with no project or server access."""
+    if len(text) > _MAX_CHARS or not text.strip():
+        return DbtAnalysis()
+    analysis = _Analysis(index, dialect, schema, native=True)
+    if index is not None and path:
+        analysis.active.update(resource.key for resource in index.for_path(path))
+    try:
+        lex_sql(text, dialect=analysis.dialect)
+    except SqlError as exc:
+        lines = [0, *(m.end() for m in _NEWLINE.finditer(text))]
+        start = lines[min(exc.line - 1, len(lines) - 1)]
+        end = next((m.start() for m in _NEWLINE.finditer(text, start)), len(text))
+        return DbtAnalysis(diagnostics=(_problem(text, start, end, f"Offline syntax check: {exc}", "SQL"),))
+    warnings = _Warnings(text)
+    shape, result = analysis.sql(text, warnings=warnings)
+    if not result.diagnostics:
+        result = replace(result, diagnostics=tuple(sorted(warnings.items, key=lambda d: (d.start, d.end, d.message))))
+    return replace(result, columns=shape.fields, complete=shape.complete)
+
 
 
 def column_rename_sql(index: DbtIndex, path: str, text: str, changes: Mapping[tuple[str, str], str], *,

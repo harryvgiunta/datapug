@@ -138,7 +138,8 @@ class PageDetails(Vertical):
 
     async def _generate(self, target: tuple) -> None:
         try:
-            title, description = await generate_details(target[4], target[2])
+            title, description = await generate_details(
+                target[4], target[2], on_usage=self.ide.session.ai_usage_recorder(target[1], "utility"))
             if self.ide._closing or not self.is_mounted:
                 return
             if self.worker is not get_current_worker() or self.ide.function_mode or self._target() != target:
@@ -146,6 +147,8 @@ class PageDetails(Vertical):
                 return
             self._fill(title, description)
             self.ide._flush_workspace()
+            if target[3] != self.values():
+                self.ide.session.record_ai_accept(target[1], "utility")
             self._status("Details generated and saved; query unchanged." if not self.ide._autosave_error
                          else "Details generated but not saved; resolve the workspace save error.")
         except asyncio.CancelledError:

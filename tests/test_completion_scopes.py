@@ -369,7 +369,8 @@ def test_unclosed_identifier_recovers_suffix_and_accepts_only_identifier(schema,
     start = context.start if suggestion.start is None else suggestion.start
     end = context.end if suggestion.end is None else suggestion.end
     accepted = document[:start] + suggestion.insert + document[end:]
-    assert accepted == f"SELECT o.{opener}total{closer} FROM orders o"
+    separator = " " if stale_tail else "  "
+    assert accepted == f"SELECT o.{opener}total{closer}{separator}FROM orders o"
 
 
 @pytest.mark.parametrize("dialect,opener,closer", [("postgres", '"', '"'), ("sqlite", "`", "`"), ("sqlite", "[", "]")])

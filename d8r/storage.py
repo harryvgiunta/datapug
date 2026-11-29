@@ -16,9 +16,10 @@ import tempfile
 import time
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from d8r.ai.client import AIConfig
+from d8r.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from d8r.credentials import CredentialError, CredentialVault
 from d8r.keybindings import completion_keymap
+from d8r.source_keys import is_d1_key, profile_key
 from d8r.themes import DEFAULT_THEME, THEMES
 
 # How long a lock or temp file may exist before it is assumed to belong to a
@@ -57,6 +58,15 @@ def _record(value: object, keys: set[str], label: str) -> dict:
 def _text(value: object, label: str, *, nonempty: bool = False) -> None:
     if not isinstance(value, str) or (nonempty and not value.strip()):
         raise ValueError(f"{label} must be {'a nonempty string' if nonempty else 'a string'}")
+
+
+def _profile_record(profile: object, fields: set[str], label: str) -> None:
+    if isinstance(profile, dict) and "workspace_id" in profile:
+        workspace_id = profile["workspace_id"]
+        if not isinstance(workspace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
+            raise ValueError("invalid connection workspace ID")
+        fields.add("workspace_id")
+    _record(profile, fields, label)
 
 
 def _validate(value: object) -> dict:
@@ -102,14 +112,14 @@ def _validate(value: object) -> dict:
         raise ValueError("postgres_profiles must be a list")
     identities = set()
     for profile in postgres_profiles:
-        _record(profile, {"host", "port", "database", "user", "password", "schema", "sslmode", "display"}, "PostgreSQL profile")
+        _profile_record(profile, {"host", "port", "database", "user", "password", "schema", "sslmode", "display"}, "PostgreSQL profile")
         for key, text in profile.items():
             _text(text, f"PostgreSQL profile {key}", nonempty=key != "password")
         if not profile["port"].isascii() or not profile["port"].isdigit() or not 1 <= int(profile["port"]) <= 65535:
             raise ValueError("PostgreSQL port must be between 1 and 65535")
         if profile["sslmode"] not in {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}:
             raise ValueError("invalid PostgreSQL SSL mode")
-        identity = tuple(profile[key] for key in ("host", "port", "database", "user", "schema", "sslmode"))
+        identity = profile_key(profile)
         if identity in identities:
             raise ValueError("duplicate PostgreSQL profile")
         identities.add(identity)
@@ -117,7 +127,7 @@ def _validate(value: object) -> dict:
         raise ValueError("d1_profiles must be a list")
     identities = set()
     for profile in document["d1_profiles"]:
-        _record(profile, {"account_id", "database", "api_token", "display"}, "D1 profile")
+        _profile_record(profile, {"account_id", "database", "api_token", "display"}, "D1 profile")
         for key, text in profile.items():
             _text(text, f"D1 profile {key}", nonempty=key != "api_token")
         if not re.fullmatch(r"[0-9a-fA-F]{32}", profile["account_id"]):
@@ -126,8 +136,7 @@ def _validate(value: object) -> dict:
             database = str(UUID(profile["database"]))
         except ValueError:
             raise ValueError("D1 saved database must be a resolved UUID") from None
-        profile = dict(profile, account_id=profile["account_id"].lower(), database=database)
-        identity = (profile["account_id"], profile["database"])
+        identity = profile_key(dict(profile, database=database))
         if identity in identities:
             raise ValueError("duplicate D1 profile")
         identities.add(identity)
@@ -535,12 +544,6 @@ class MemoryStore(_CredentialStore):
         self.document = runtime
 
     @staticmethod
-    def _identity(profile: dict) -> tuple[str, ...]:
-        keys = (("account_id", "database") if "account_id" in profile else
-                ("host", "port", "database", "user", "schema", "sslmode"))
-        return tuple(profile[key] for key in keys)
-
-    @staticmethod
     def validate_profile(profile: dict) -> dict:
         return _validate({"version": 1, "functions": {}, "postgres_profiles": [profile]})["postgres_profiles"][0]
 
@@ -576,9 +579,9 @@ class MemoryStore(_CredentialStore):
         disk = {**runtime, "version": 2, "postgres_profiles": [], "d1_profiles": []}
         pending = []
         for group, secret in (("postgres_profiles", "password"), ("d1_profiles", "api_token")):
-            old = {self._identity(profile): profile for profile in self._disk[group]}
+            old = {profile_key(profile): profile for profile in self._disk[group]}
             for original, profile in zip(supplied[group], normalized[group]):
-                previous = old.get(self._identity(profile), {})
+                previous = old.get(profile_key(profile), {})
                 if original.get("credentials_missing"):
                     metadata = deepcopy(previous)
                     profile["credentials_missing"] = True
@@ -735,19 +738,44 @@ def _function_draft(draft: object) -> None:
     _cursor(draft["cursor"])
 
 
-def _d1_source_key(key: str) -> bool:
-    return re.fullmatch(r"d1:[0-9a-f]{32}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key) is not None
+AI_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+def empty_ai_usage() -> dict:
+    return {kind: {"requests": 0, "turns": 0, "accepts": 0, "usage_requests": 0,
+                   **{field: 0 for field in AI_TOKEN_FIELDS},
+                   **{field + "_requests": 0 for field in AI_TOKEN_FIELDS}}
+            for kind in ("chat", "inline", "utility")}
+
+
+def _ai_usage(value: object) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("invalid workspace AI usage")
+    for key, stats in value.items():
+        _text(key, "AI usage workspace", nonempty=True)
+        if isinstance(stats, dict):
+            stats.setdefault("utility", empty_ai_usage()["utility"])
+        _record(stats, {"chat", "inline", "utility"}, "AI usage workspace")
+        for counts in stats.values():
+            _record(counts, set(empty_ai_usage()["chat"]), "AI usage counts")
+            if any(type(number) is not int or number < 0 for number in counts.values()):
+                raise ValueError("invalid AI usage count")
+            if (counts["usage_requests"] > counts["requests"] or counts["turns"] > counts["requests"]
+                    or any(counts[field + "_requests"] > counts["usage_requests"]
+                           or (not counts[field + "_requests"] and counts[field]) for field in AI_TOKEN_FIELDS)):
+                raise ValueError("inconsistent AI usage counts")
 
 
 def _workspace_document(value: object) -> dict:
     if isinstance(value, dict):
-        value = {"pages": [], "explorer_tab": "schema", "source_workspaces": {}, **value}
+        value = {"pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {}, **value}
     document = _record(value, {
         "version", "document", "document_id", "cursor", "source", "dialect", "sources",
-        "active_view", "function_draft", "chats", "history", "pages", "explorer_tab", "source_workspaces",
+        "active_view", "function_draft", "chats", "history", "pages", "explorer_tab", "source_workspaces", "ai_usage",
     }, "workspace")
     if type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("unsupported workspace version (expected 1)")
+    _ai_usage(document["ai_usage"])
     if document["document"] is not None:
         _text(document["document"], "workspace document")
     for name in ("document_id", "source", "dialect"):
@@ -803,7 +831,7 @@ def _workspace_document(value: object) -> dict:
             _text(text, f"workspace source {name}")
         if source["kind"] not in {"postgres-live", "parquet", "d1-live", "disconnected"}:
             raise ValueError("unsupported workspace source kind")
-        if source["kind"] == "d1-live" and (not _d1_source_key(key) or source["path"]):
+        if source["kind"] == "d1-live" and (not is_d1_key(key) or source["path"]):
             raise ValueError("invalid D1 workspace source")
     _function_draft(document["function_draft"])
     if not isinstance(document["source_workspaces"], dict):
@@ -849,7 +877,13 @@ def _workspace_document(value: object) -> dict:
             document["chats"][key] = chat
         if isinstance(chat, dict):
             chat.setdefault("closed", False)
-        _record(chat, legacy | {"target_key", "title", "status", "status_text", "unread", "selected", "closed"}, "chat")
+            chat.setdefault("thinking_level", None)
+            chat.setdefault("reasoning_effort", None)
+        _record(chat, legacy | {"target_key", "title", "status", "status_text", "unread", "selected", "closed",
+                                "thinking_level", "reasoning_effort"}, "chat")
+        for field, options in (("thinking_level", THINKING_LEVELS), ("reasoning_effort", REASONING_EFFORTS)):
+            if chat[field] is not None and (not isinstance(chat[field], str) or chat[field] not in options):
+                raise ValueError("invalid saved chat reasoning option")
         _chat_messages(chat["messages"])
         for field in ("transcript", "input", "target_key", "title", "status_text"):
             _text(chat[field], f"chat {field}")
@@ -875,7 +909,7 @@ def _workspace_document(value: object) -> dict:
                             *((page["source"], page["dialect"]) for page in document["pages"]),
                             *((entry["target"], entry["dialect"]) for entry in document["history"])]:
         source = document["sources"].get(target, {})
-        if dialect == "sqlite" and (not _d1_source_key(target)
+        if dialect == "sqlite" and (not is_d1_key(target)
                                     or source.get("kind", "d1-live") not in {"d1-live", "disconnected"}):
             raise ValueError("SQLite workspace metadata requires a D1 target")
     return document
@@ -889,7 +923,7 @@ class WorkspaceStore(_JSONStore):
             "version": 1, "document": None, "document_id": "", "cursor": [0, 0],
             "source": "", "dialect": "", "sources": {}, "active_view": "workspace",
             "function_draft": None, "chats": {}, "history": [],
-            "pages": [], "explorer_tab": "schema", "source_workspaces": {},
+            "pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
         }, _workspace_document)
 
     def save(self, document: dict) -> None:

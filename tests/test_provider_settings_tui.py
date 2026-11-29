@@ -39,7 +39,7 @@ async def save_form(app, pilot):
 async def test_provider_form_saves_every_option_and_remember_choice(remember, credential_backend):
     config = AIConfig("https://provider.invalid/v1", "chosen-model", "synthetic-provider-key",
                       max_attempts=4, timeout=75, max_tool_rounds=12, max_tool_calls=7, sample_rows=9,
-                      headers="X-Device: synthetic-device-token")
+                      headers="X-Device: synthetic-device-token", thinking_level="high", reasoning_effort="minimal", request_usage=True)
     session = Session()
     app = D8RApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
@@ -50,12 +50,18 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
                              "ai-tool-calls": "7", "ai-sample-rows": "9"}.items():
             app.screen.query_one("#" + field, Input).value = value
         app.screen.query_one("#ai-headers", TextArea).load_text(config.headers)
+        app.screen.query_one("#ai-thinking-level", Select).value = config.thinking_level
+        app.screen.query_one("#ai-reasoning-effort", Select).value = config.reasoning_effort
+        app.screen.query_one("#ai-request-usage", Checkbox).value = config.request_usage
         app.screen.query_one("#ai-remember-credentials", Checkbox).value = remember
         await save_form(app, pilot)
         assert session.ai_config == config
         app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
         await pilot.pause()
         assert app.screen.query_one("#ai-remember-credentials", Checkbox).value is remember
+        assert app.screen.query_one("#ai-thinking-level", Select).value == config.thinking_level
+        assert app.screen.query_one("#ai-reasoning-effort", Select).value == config.reasoning_effort
+        assert app.screen.query_one("#ai-request-usage", Checkbox).value is True
         app.screen.query_one("#ai-tool-rounds", Input).value = "13"
         await save_form(app, pilot)
         session.update_settings(ai_completion=True, ai_test_queries=True, default_rows=23)
