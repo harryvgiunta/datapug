@@ -40,6 +40,7 @@ from d8r.engine import (
     cancel_source, close_source, column_values, execute_sql, explain_sql, export_query_csv, load,
     preflight_source, refresh_source_schema, transaction_open,
 )
+from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 from d8r.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from d8r.sql import (
     FnDef, SQLDocument, SchemaContext, SqlError, TableDef, function_query,
@@ -567,9 +568,28 @@ class Session:
             document["ai_active_provider"] = document["ai_providers"][0]["id"] if document["ai_providers"] else ""
         self._save_provider_settings(document)
 
+    def formatting_profile(self, dialect: str) -> FormattingProfile:
+        overrides = self._settings.document["formatting"].get(dialect)
+        return FormattingProfile(**overrides) if overrides else DEFAULT_FORMATTING
+
+    @property
+    def completion_auto_from(self) -> bool:
+        return self._settings.document["completion_auto_from"]
+
+    @property
+    def completion_auto_cte_from(self) -> bool:
+        return self._settings.document["completion_auto_cte_from"]
+
+    @property
+    def completion_qualify_columns(self) -> bool:
+        return self._settings.document["completion_qualify_columns"]
+
     def update_settings(
         self, *, intellisense: bool | None = None,
         completion_keys: dict[str, str] | None = None,
+        completion_auto_from: bool | None = None,
+        completion_auto_cte_from: bool | None = None,
+        completion_qualify_columns: bool | None = None,
         panes: dict[str, bool] | None = None, source: str | None = None,
         dialect: str | None = None, ai: AIConfig | None = None,
         default_rows: int | None = None, ai_auto_accept: bool | None = None,
@@ -583,6 +603,7 @@ class Session:
         value_cache_limit: int | None = None,
         entry_screen: bool | None = None,
         theme: str | None = None,
+        formatting: dict[str, FormattingProfile] | None = None,
         remember_ai_key: bool | None = None,
     ) -> None:
         """Save explicit preference changes before applying them to the session.
@@ -595,10 +616,18 @@ class Session:
             document["intellisense"] = intellisense
         if completion_keys is not None:
             document["completion_keys"] = completion_keys
+        if completion_auto_from is not None:
+            document["completion_auto_from"] = completion_auto_from
+        if completion_auto_cte_from is not None:
+            document["completion_auto_cte_from"] = completion_auto_cte_from
+        if completion_qualify_columns is not None:
+            document["completion_qualify_columns"] = completion_qualify_columns
         if entry_screen is not None:
             document["entry_screen"] = entry_screen
         if theme is not None:
             document["theme"] = theme
+        if formatting is not None:
+            document["formatting"].update({key: asdict(profile) for key, profile in formatting.items()})
         if panes is not None:
             document["panes"] = {**document["panes"], **panes}
         if pane_sizes is not None:

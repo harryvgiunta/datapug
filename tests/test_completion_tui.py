@@ -67,6 +67,118 @@ async def test_absolute_spans_suffixes_and_single_undo(parquet_source, document,
 
 
 @async_test
+async def test_typing_select_star_opens_from_completion(parquet_source):
+    app = D8RApp(configured(parquet_source))
+    async with app.run_test(size=(120, 35)) as pilot:
+        await load_editor(app, pilot, "", (0, 0))
+        await pilot.press(*"SELECT", "space", "*")
+        await pilot.pause(0.05)
+        assert app.editor.text == "SELECT *" and app.editor.cursor_location == (0, 8)
+        assert app.palette.suggestions_visible
+        assert app.palette.view is not None and app.palette.view.labels[0] == "FROM"
+        await pilot.press("tab")
+        assert app.editor.text == "SELECT * FROM "
+        assert app.editor.cursor_location == (0, 14)
+        await pilot.press("ctrl+z")
+        assert app.editor.text == "SELECT *"
+
+
+@async_test
+async def test_column_first_completion_and_auto_complete_preferences(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    app = D8RApp(session)
+    async with app.run_test(size=(120, 35)) as pilot:
+        async def first_column():
+            await load_editor(app, pilot, "SELECT ", (0, 7))
+            await pilot.pause(0.05)
+            assert app.palette.suggestions_visible and app.palette.view is not None
+            assert app.palette.view.entries[0].kind == "column"
+            await pilot.press("tab")
+
+        async def open_preferences():
+            await pilot.press("ctrl+comma")
+            settings = app.screen
+            navigation = settings.query_one("#settings-sidebar", OptionList)
+            navigation.highlighted = navigation.get_option_index("autocomplete")
+            await pilot.pause()
+            await pilot.press("right")
+            return settings, settings.query_one("#settings-menu", OptionList)
+
+        await first_column()
+        assert app.editor.text == "SELECT d.id  FROM data AS d" and app.editor.cursor_location == (0, 12)
+        assert app.palette.suggestions_visible
+        app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if item.label == "label")
+        await pilot.press("tab")
+        assert app.editor.text == "SELECT d.id, d.label  FROM data AS d"
+        assert session.run(app.editor.text, record=False).rows == [[1, "alpha"], [2, "beta"], [3, None]]
+        await pilot.press("ctrl+z", "ctrl+z")
+        assert app.editor.text == "SELECT " and not session.history
+
+        settings, menu = await open_preferences()
+        menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.action == "completion-auto-from")
+        await pilot.press("enter")
+        menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.action == "completion-qualify-columns")
+        await pilot.press("enter", "escape", "escape")
+        assert not session.completion_auto_from and not session.completion_qualify_columns
+        await load_editor(app, pilot, "SELECT i", (0, 8))
+        await pilot.press("ctrl+space")
+        assert app.palette.view is not None
+        assert "id" in app.palette.view.labels, app.palette.view.labels
+        app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if item.kind == "column" and item.label == "id")
+        await pilot.press("tab")
+        assert app.editor.text == "SELECT id"
+
+        settings, menu = await open_preferences()
+        menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.action == "completion-auto-from")
+        await pilot.press("enter", "escape", "escape")
+        await first_column()
+        assert app.editor.text == "SELECT id  FROM data"
+        restored = Session()
+        assert restored.completion_auto_from and not restored.completion_qualify_columns
+
+
+@async_test
+async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    app = D8RApp(session)
+    prefix = ("WITH picked AS (SELECT d.label FROM data d),\n"
+              "other AS (SELECT d.id FROM data d)\nSELECT ")
+    async with app.run_test(size=(140, 45)) as pilot:
+        await load_editor(app, pilot, prefix + "picked", (2, len("SELECT picked")))
+        await pilot.press(".")
+        await pilot.pause(0.05)
+        assert app.palette.suggestions_visible and app.palette.view is not None
+        assert set(app.palette.view.labels) == {"picked.*", "picked.label"}
+        app.palette.highlighted = app.palette.view.labels.index("picked.*")
+        await pilot.press("tab")
+        assert app.editor.text == prefix + "p.*  FROM picked AS p"
+        assert app.editor.cursor_location == (2, len("SELECT p.* "))
+        outcome = session.run(app.editor.text, record=False)
+        assert outcome.ok and outcome.rows == [["alpha"], ["beta"], [None]]
+        app.palette.close()
+        await pilot.press("ctrl+z")
+        assert app.editor.text == prefix + "picked."
+
+        await pilot.press("ctrl+comma")
+        settings = app.screen
+        navigation = settings.query_one("#settings-sidebar", OptionList)
+        navigation.highlighted = navigation.get_option_index("autocomplete")
+        await pilot.pause()
+        await pilot.press("right")
+        menu = settings.query_one("#settings-menu", OptionList)
+        menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.action == "completion-auto-cte-from")
+        await pilot.press("enter", "escape", "escape")
+        assert session.completion_auto_from and not session.completion_auto_cte_from
+        assert not Session().completion_auto_cte_from
+        await load_editor(app, pilot, prefix + "picked.", (2, len("SELECT picked.")))
+        await pilot.press("ctrl+space")
+        assert app.palette.view is not None
+        app.palette.highlighted = app.palette.view.labels.index("picked.*")
+        await pilot.press("tab")
+        assert app.editor.text == prefix + "picked.*"
+
+
+@async_test
 async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_source):
     app = D8RApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
@@ -82,6 +194,33 @@ async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_sour
         await pilot.press("ctrl+enter")
         await app.workers.wait_for_complete()
         assert app._main_outcome.ok and app._main_outcome.rows == [[2]]
+
+
+@pytest.mark.parametrize("body_first", [False, True])
+@async_test
+async def test_nested_with_opens_completion_in_next_cte_body(parquet_source, body_first):
+    app = D8RApp(configured(parquet_source))
+    first = ("with\n(\n    SELECT d.id, d.label FROM data AS d\n) as prior" if body_first else
+             "WITH prior AS (WITH nested AS (SELECT id, label FROM data) SELECT * FROM nested)")
+    document = first + ",\nstuffy as "
+    async with app.run_test(size=(120, 35)) as pilot:
+        await load_editor(app, pilot, document, (document.count("\n"), len("stuffy as ")))
+        await pilot.press("(")
+        await pilot.pause(0.05)
+        assert app.editor.text == document + "("
+        assert app.palette.suggestions_visible and app.palette.view is not None
+        assert app.palette.view.labels[0] == "SELECT"
+        await pilot.press("tab", "*")
+        await pilot.pause(0.05)
+        assert app.palette.suggestions_visible and app.palette.view.labels[0] == "FROM"
+        await pilot.press("tab")
+        assert app.palette.suggestions_visible
+        index = next(i for i, entry in enumerate(app.palette.view.entries)
+                     if entry.kind == "cte" and entry.label == "prior")
+        app.palette.highlighted = index
+        await pilot.press("tab")
+        assert app.editor.text == document + "(SELECT * FROM prior AS p"
+        assert not app.session.history
 
 
 @async_test
@@ -677,7 +816,8 @@ async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
         await pilot.press("tab")
         assert app.editor.text == "SELECT c.label  FROM data c"
         assert app.editor.cursor_location == (0, len("SELECT c.label "))
-        assert any(entry.kind == "column" and "c.id" in entry.insert for entry in app.palette.view.entries)
+        assert any(entry.kind == "column" and entry.label == "id" and entry.insert.startswith(", c.id")
+                   for entry in app.palette.view.entries)
         assert not any(entry.kind == "column" and "c.label" in entry.insert for entry in app.palette.view.entries)
         assert app.session.run(app.editor.text, record=False).rows == [["alpha"], ["beta"], [None]]
         await pilot.press("ctrl+z")

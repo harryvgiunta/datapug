@@ -29,6 +29,7 @@ from d8r.themes import THEMES, theme_label
 from .add_source import AddSourceModal
 from .dbt import DBTScreen
 from .editing import DraftTextArea
+from .formatting_settings import FormattingSettings
 from .palette import EditorPane, prompt
 
 if TYPE_CHECKING:
@@ -42,6 +43,8 @@ MENUS: dict[str, str] = {
     "values": "Value cache",
     "sources": "Data source",
     "workspace": "Workspace Settings",
+    "formatting": "Code Formatting",
+    "autocomplete": "Auto Complete",
     "ai": "AI providers",
     "keys": "Keybindings",
 }
@@ -167,6 +170,7 @@ class SettingsScreen(ModalScreen[None]):
                         yield Switch(self.session.dbt_enabled, animate=False, id="workspace-dbt-enabled",
                                      tooltip="Enable dbt for this source workspace")
                     yield OptionList(id="settings-menu")
+                    yield FormattingSettings(self.session, self.ide.active_sql_editor().dialect)
             yield Static("", id="settings-hint")
 
     def on_mount(self) -> None:
@@ -187,6 +191,10 @@ class SettingsScreen(ModalScreen[None]):
         the visual a widget paints, and a screen has to leave it alone.
         """
         self.rows = self._row_source()
+        formatting = self.query_one(FormattingSettings)
+        formatting.display = self.menu == "formatting"
+        if formatting.display:
+            formatting.follow_active_dialect(self.ide.active_sql_editor().dialect)
         self.query_one("#workspace-dbt-setting").display = self.menu == "workspace"
         switch = self.query_one("#workspace-dbt-enabled", Switch)
         with switch.prevent(Switch.Changed):
@@ -200,8 +208,14 @@ class SettingsScreen(ModalScreen[None]):
         if self.rows:
             menu.highlighted = min(max(highlight, 0), len(self.rows) - 1)
         self.query_one("#settings-heading", Static).update(MENUS[self.menu])
+        description_widget = self.query_one("#settings-description", Static)
+        description_widget.display = self.menu != "formatting"
+        hint = self.query_one("#settings-hint", Static)
+        hint.display = description_widget.display
+        if formatting.display:
+            return
         descriptions = {
-            "general": "Control editor completion, the startup entry screen and default query rows. Row changes require Save in the editor.",
+            "general": "Control the startup entry screen and default query rows. Row changes require Save in the editor.",
             "menus": "Show or hide workspace panes without changing your document.",
             "theme": "Choose a palette with Enter or a click. Colors change immediately and are saved for next time. "
                      "Nord is the default palette.",
@@ -210,6 +224,7 @@ class SettingsScreen(ModalScreen[None]):
                       "Values never go to disk and are cleared at exit. Changing these settings clears cached values.",
             "sources": "Connect PostgreSQL, Cloudflare D1 or a local Parquet file. SQL dialect and engine version follow the selected source.",
             "workspace": "Create a dbt project with the setup assistant, or enable dbt for this data source to open an existing project. Disabling dbt suspends project files and tooling without deleting drafts or settings.",
+            "autocomplete": "SQL completion preferences apply to all source dialects.",
             "ai": "Provider forms require Save & use to activate changes. Permission toggles save immediately. Schema refreshes control AI metadata lookups, not IDE indexing. "
                   "Test AI Queries checks final drafts and tries up to two SQL repairs. By default the database plans without running. Failed drafts require manual Apply anyway. "
                   "Run read-only test queries opts into bounded execution instead; reads can still be expensive. "
@@ -222,7 +237,7 @@ class SettingsScreen(ModalScreen[None]):
             "keys": "Select an IntelliSense shortcut to change it. Other shortcuts are read-only. "
                     "Keys can be reused where the contexts do not overlap.",
         }
-        self.query_one("#settings-description", Static).update(
+        description_widget.update(
             f"{descriptions[self.menu]}\nSettings: {self.session.settings_path}\n"
             "Credentials use the system keyring when remembered. Workspaces and chats remain plaintext."
             + (f"\n{self.session.credential_warning}" if self.session.credential_warning else "")
@@ -234,12 +249,11 @@ class SettingsScreen(ModalScreen[None]):
             "values": "enter / click toggle, edit or clear",
             "sources": "enter / click select or add",
             "workspace": "space toggle dbt · ↓ project actions · enter open or create",
+            "autocomplete": "enter / click toggle",
             "ai": "enter / click toggle or edit",
             "keys": "enter / click edit IntelliSense shortcuts",
         }[self.menu]
-        self.query_one("#settings-hint", Static).update(
-            f"↑↓ navigate · {action} · tab switch panel · esc back / close"
-        )
+        hint.update(f"↑↓ navigate · {action} · tab switch panel · esc back / close")
 
     def _row_prompt(self, row: Row) -> Content:
         if row.action != "theme":
@@ -277,6 +291,17 @@ class SettingsScreen(ModalScreen[None]):
             ]
         if self.menu == "keys":
             return binding_rows(self.session.completion_keys)
+        if self.menu == "formatting":
+            return []
+        if self.menu == "autocomplete":
+            return [
+                Row("IntelliSense", "on" if self.session.intellisense else "off", "intellisense"),
+                Row("Automatically add FROM", "on" if self.session.completion_auto_from else "off", "completion-auto-from"),
+                Row("Automatically add CTE FROM", "on" if self.session.completion_auto_cte_from else "off",
+                    "completion-auto-cte-from"),
+                Row("Qualify columns", "always" if self.session.completion_qualify_columns else "when needed",
+                    "completion-qualify-columns"),
+            ]
         if self.menu == "sources":
             actions = [Row("Add data source", "PostgreSQL, Cloudflare D1 or Local Parquet", "add-source")]
             if self.session.connection_templates():
@@ -334,7 +359,6 @@ class SettingsScreen(ModalScreen[None]):
                   if self.session.workspace_error else []),
             ]
         return [
-            Row("Intellisense", "on" if self.session.intellisense else "off", "intellisense"),
             Row("Default rows returned", str(self.session.default_rows) if self.session.default_rows else
                 "0 · safe 10,000-row preview cap", "default-rows"),
             Row("Entry screen", "on · shown at next startup" if self.session.entry_screen else
@@ -358,6 +382,9 @@ class SettingsScreen(ModalScreen[None]):
         self.query_one("#settings-sidebar", OptionList).focus()
 
     def action_details(self) -> None:
+        if self.menu == "formatting":
+            self.query_one(FormattingSettings).focus_profile()
+            return
         if self.menu == "workspace":
             self.query_one("#workspace-dbt-enabled", Switch).focus()
             return
@@ -388,6 +415,12 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(theme=row.value)
         elif row.action == "intellisense":
             self.ide.update_settings(intellisense=not self.session.intellisense)
+        elif row.action == "completion-auto-from":
+            self.ide.update_settings(completion_auto_from=not self.session.completion_auto_from)
+        elif row.action == "completion-auto-cte-from":
+            self.ide.update_settings(completion_auto_cte_from=not self.session.completion_auto_cte_from)
+        elif row.action == "completion-qualify-columns":
+            self.ide.update_settings(completion_qualify_columns=not self.session.completion_qualify_columns)
         elif row.action == "entry-screen":
             self.ide.update_settings(entry_screen=not self.session.entry_screen)
         elif row.action == "ai-auto-accept":

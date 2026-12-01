@@ -229,6 +229,47 @@ def test_settings_have_no_cross_dialect_preferences(tmp_path):
     assert SettingsStore(tmp_path).document == store.document
 
 
+def test_auto_complete_settings_default_and_round_trip(tmp_path):
+    path = tmp_path / "settings.json"
+    original = b'{"version":3,"ai_providers":[]}'
+    path.write_bytes(original)
+    store = SettingsStore(tmp_path)
+    keys = ("completion_auto_from", "completion_auto_cte_from", "completion_qualify_columns")
+    assert all(store.document[key] is True for key in keys)
+    assert path.read_bytes() == original
+    store.save({**store.document, **dict.fromkeys(keys, False)})
+    loaded = SettingsStore(tmp_path)
+    assert all(loaded.document[key] is False for key in keys)
+    saved = path.read_bytes()
+    for key in keys:
+        with pytest.raises(ValueError, match=key):
+            loaded.save({**loaded.document, key: "yes"})
+        assert path.read_bytes() == saved
+
+
+def test_formatting_profiles_accept_older_settings_and_reject_invalid_or_stale_saves(tmp_path):
+    path = tmp_path / "settings.json"
+    before = b'{"version":3,"ai_providers":[],"default_rows":23}'
+    path.write_bytes(before)
+    store, stale = SettingsStore(tmp_path), SettingsStore(tmp_path)
+    assert store.document["formatting"] == {} and path.read_bytes() == before
+    for invalid in ({"sqlite": {"indent_size": True}}, {"postgres": {"keyword_case": "title"}},
+                    {"duckdb": {"missing": "value"}}, {"mysql": {}}):
+        with pytest.raises(ValueError):
+            store.save({**store.document, "formatting": invalid})
+        assert path.read_bytes() == before
+
+    overrides = {"postgres": {"keyword_case": "upper"}, "duckdb": {"use_tabs": True}}
+    store.save({**store.document, "formatting": overrides})
+    with pytest.raises(ValueError, match="changed outside"):
+        stale.save({**stale.document, "formatting": {"sqlite": {"alias_case": "lower"}}})
+    assert stale.document["formatting"] == {}
+    loaded = SettingsStore(tmp_path)
+    assert loaded.document["formatting"] == overrides and loaded.document["default_rows"] == 23
+    loaded.save({**loaded.document, "formatting": {**overrides, "postgres": {"keyword_case": "preserve"}}})
+    assert SettingsStore(tmp_path).document["formatting"] == {"duckdb": {"use_tabs": True}}
+
+
 def test_ai_secret_roundtrip_locked_preferences_and_forgetting(tmp_path, monkeypatch, credential_backend):
     store = SettingsStore(tmp_path)
     store.save(ai_settings(store))

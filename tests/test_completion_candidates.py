@@ -93,6 +93,8 @@ def test_global_columns_remain_useful_before_a_source(monkeypatch, schema):
     result = candidates(monkeypatch, Context(7, 10, "dis", clause="select"), schema)
     assert "users" in by_label(result, "display_name").detail
     assert by_label(result, "display_name").insert == "users.display_name"
+    bare = candidates(monkeypatch, result.context, schema, qualify_columns=False)
+    assert by_label(bare, "display_name").insert == "display_name"
 
 
 @pytest.mark.parametrize("token,name", [("dspnam", "display_name"), ("dn", "display_name"),
@@ -148,6 +150,7 @@ def test_identifier_quote_style_preserved(monkeypatch, quote, expected):
     scope = Relation("r", "r", (Field("select"),))
     context = Context(7, 10, "sel", quote=quote, clause="select", relations=(scope,))
     assert by_label(candidates(monkeypatch, context, SchemaContext()), "select").insert == "r." + expected
+    assert by_label(candidates(monkeypatch, context, SchemaContext(), qualify_columns=False), "select").insert == expected
 
 
 def test_alias_insertions_avoid_collisions_and_existing_suffix(monkeypatch, schema):
@@ -875,6 +878,12 @@ def test_incomplete_operands_do_not_jump_to_the_next_clause(schema, marked, kind
     ("WITH q AS (|", "WITH q AS (SELECT "),
     ('WITH RECURSIVE "Nodes"(n) a| (VALUES (1))', 'WITH RECURSIVE "Nodes"(n) AS (VALUES (1))'),
     ("WITH q AS (SELECT 1), r AS NOT MATERIALIZED (|)", "WITH q AS (SELECT 1), r AS NOT MATERIALIZED (SELECT )"),
+    ("WITH q AS (WITH inner_cte AS (|", "WITH q AS (WITH inner_cte AS (SELECT "),
+    ("WITH q AS (SELECT 1), r AS (WITH inner_cte AS (|", "WITH q AS (SELECT 1), r AS (WITH inner_cte AS (SELECT "),
+    ("with\n(\n SELECT id FROM users\n) as prior,\nstuffy as (|",
+     "with\n(\n SELECT id FROM users\n) as prior,\nstuffy as (SELECT "),
+    ('WITH (SELECT id FROM users) AS "Prior Rows", q AS (|)',
+     'WITH (SELECT id FROM users) AS "Prior Rows", q AS (SELECT )'),
     ("WITH q AS (SELECT 1)\n|", "WITH q AS (SELECT 1)\nSELECT "),
 ])
 def test_with_completion_preserves_declarations(schema, marked, expected):
@@ -897,6 +906,38 @@ def apply_marked(result, document, item):
     return text[:landing] + "|" + text[landing:]
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite"])
+@pytest.mark.parametrize("marked", [
+    "SELECT *|", "SELECT DISTINCT *|", "SELECT ALL u.*|", "SELECT id, *|",
+    "WITH q AS (SELECT *|) SELECT * FROM q", "SELECT *|; SELECT 2",
+    "SELECT *| WHERE id > 0",
+])
+def test_star_without_source_offers_from_at_the_caret(schema, dialect, marked):
+    result, document = complete_marked(marked, schema, dialect=dialect)
+    item = result.items[0]
+    assert (item.label, item.kind) == ("FROM", "keyword")
+    # A space already following the caret is reused by the normal keyword edit.
+    assert apply_marked(result, document, item) == marked.replace("|", " FROM |", 1).replace("| ", "|", 1)
+
+
+@pytest.mark.parametrize("marked", [
+    "SELECT a *|", "SELECT count(*|)", "SELECT *|, id", "SELECT *| FROM",
+    "SELECT u.*| FROM missing u", "SELECT *| EXCLUDE (id) FROM users",
+    "FROM users SELECT *|",
+])
+def test_star_continuation_does_not_interrupt_expressions_or_existing_sources(schema, marked):
+    result, _ = complete_marked(marked, schema, dialect="duckdb")
+    assert not any(item.label == "FROM" for item in result.items)
+
+
+def test_star_with_known_source_still_expands_columns(schema):
+    result, document = complete_marked("SELECT *| FROM users", schema)
+    assert apply_marked(result, document, by_label(result, "Expand *")) == (
+        "SELECT id, display_name, email, active| FROM users"
+    )
+    assert not any(item.label == "FROM" for item in result.items)
+
+
 def test_keyword_acceptance_advances_into_operand_and_never_repeats_from(schema):
     result, document = complete_marked("SEL|", schema)
     assert apply_marked(result, document, by_label(result, "SELECT")) == "SELECT |"
@@ -909,6 +950,155 @@ def test_keyword_acceptance_advances_into_operand_and_never_repeats_from(schema)
     assert not any(item.label == "FROM" for item in result.items)
     result, _ = complete_marked("SELECT id FR|OM users u", schema)
     assert not any(item.label == "FROM" for item in result.items)
+
+
+@pytest.mark.parametrize("dialect,table,alias", [("postgres", 'hr.employees', "e"), ("duckdb", "data", "d"), ("sqlite", "records", "r")])
+@pytest.mark.parametrize("marked", ["SELECT |", "SELECT DISTINCT |", "SELECT dis|play_name; SELECT 2",
+                                    "SELECT dis| /* keep */ WHERE true", "WITH q AS (SELECT |) SELECT * FROM q"])
+def test_first_projection_column_adds_its_source_and_preserves_suffix(dialect, table, alias, marked):
+    schema = SchemaContext((TableDef(table, columns=(ColumnDef("display_name", "text"), ColumnDef("id", "integer"))),))
+    result, document = complete_marked(marked, schema, dialect=dialect)
+    item = by_label(result, "display_name")
+    before, after = marked.split("|")
+    expected_prefix = before.removesuffix("dis") + alias + ".display_name "
+    expected_suffix = after.removeprefix("play_name")
+    assert item.table == table
+    assert apply_marked(result, document, item) == expected_prefix + "| FROM " + table + " AS " + alias + expected_suffix
+
+
+def test_column_first_options_are_independent_and_keep_additional_projections(schema):
+    result, document = complete_marked("SELECT dis|", schema, auto_from=False, qualify_columns=False)
+    assert apply_marked(result, document, by_label(result, "display_name")) == "SELECT display_name|"
+    result, document = complete_marked("SELECT dis|", schema, auto_from=False, qualify_columns=True)
+    assert apply_marked(result, document, by_label(result, "display_name")) == "SELECT users.display_name|"
+    result, document = complete_marked("SELECT dis|", schema, qualify_columns=False)
+    assert apply_marked(result, document, by_label(result, "display_name")) == "SELECT display_name | FROM users"
+    result, document = complete_marked("SELECT dis|", schema)
+    marked = apply_marked(result, document, by_label(result, "display_name"))
+    result, document = complete_marked(marked, schema)
+    assert "display_name" not in {item.label for item in result.items if item.kind == "column"}
+    assert apply_marked(result, document, by_label(result, "email")) == "SELECT u.display_name, u.email | FROM users AS u"
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "d1"])
+@pytest.mark.parametrize("selector", ["pi|", "pick|ed", "picked.|", "picked.*|"])
+def test_cte_projection_wildcard_adds_its_own_source(schema, dialect, selector):
+    prefix = ("WITH picked AS (SELECT u.display_name AS label FROM users u), "
+              "other AS (SELECT o.total FROM orders o)\nSELECT ")
+    result, document = complete_marked(prefix + selector + "; SELECT 2", schema, dialect=dialect)
+    assert apply_marked(result, document, by_label(result, "picked.*")) == (
+        prefix + "p.* | FROM picked AS p; SELECT 2")
+    if selector == "picked.|":
+        assert {item.label for item in result.items} == {"picked.*", "picked.label"}
+    assert not result.context.relations  # Declarations alone do not bind input rows.
+
+
+def test_cte_projection_columns_use_exported_names_and_qualification_preferences(schema):
+    prefix = "WITH picked AS (SELECT display_name AS label FROM users) SELECT "
+    result, document = complete_marked(prefix + "pi|", schema)
+    assert by_label(result, "picked").kind == "alias"
+    assert apply_marked(result, document, by_label(result, "picked.label")) == prefix + "p.label | FROM picked AS p"
+    result, document = complete_marked(prefix + "picked.la|bel", schema, qualify_columns=False)
+    assert apply_marked(result, document, by_label(result, "picked.label")) == prefix + "p.label | FROM picked AS p"
+    result, document = complete_marked(prefix + "la|", schema, qualify_columns=False)
+    assert apply_marked(result, document, by_label(result, "picked.label")) == prefix + "label | FROM picked"
+
+
+@pytest.mark.parametrize("options", [{"auto_from": False}, {"auto_cte_from": False}])
+def test_cte_projection_remains_available_with_automatic_source_disabled(schema, options):
+    prefix = "WITH picked AS (SELECT id FROM users) SELECT "
+    result, document = complete_marked(prefix + "picked.|", schema, **options)
+    assert apply_marked(result, document, by_label(result, "picked.*")) == prefix + "picked.*|"
+    assert apply_marked(result, document, by_label(result, "picked.id")) == prefix + "picked.id|"
+    result, document = complete_marked(prefix + "picked.*|", schema, **options)
+    assert apply_marked(result, document, by_label(result, "FROM")) == prefix + "picked.* FROM |"
+
+
+def test_cte_projection_never_overrides_an_existing_binding_or_source_slot(schema):
+    prefix = "WITH picked AS (SELECT display_name AS label FROM users) SELECT "
+    result, _ = complete_marked(prefix + "picked.| FROM users picked", schema)
+    assert "picked.display_name" in {item.label for item in result.items}
+    assert not any(item.label == "picked.label" for item in result.items)
+    result, _ = complete_marked(prefix + "picked.| FROM picked p", schema)
+    assert not result.items
+    result, _ = complete_marked(prefix + "picked.| FROM", schema)
+    assert not any("FROM picked" in item.insert for item in result.items)
+    result, document = complete_marked(prefix + "1, picked.la|bel", schema)
+    assert apply_marked(result, document, by_label(result, "picked.label")) == prefix + "1, picked.label|"
+
+
+def test_cte_projection_visibility_is_local_to_the_active_query(schema):
+    prefix = "WITH picked AS (SELECT id FROM users), next_rows AS (SELECT "
+    suffix = ") SELECT * FROM next_rows"
+    result, document = complete_marked(prefix + "picked.|" + suffix, schema)
+    assert apply_marked(result, document, by_label(result, "picked.*")) == prefix + "p.* | FROM picked AS p" + suffix
+    result, _ = complete_marked("WITH first AS (SELECT later.|), later AS (SELECT 1 AS id) SELECT * FROM later", schema)
+    assert not result.items
+    result, _ = complete_marked("WITH first AS (SELECT first.|) SELECT * FROM first", schema)
+    assert not result.items
+    result, _ = complete_marked("WITH q AS (SELECT 1 AS id) SELECT * FROM q; SELECT q.|", schema)
+    assert not result.items
+
+
+def test_quoted_cte_projection_avoids_alias_collisions_and_preserves_suffix(schema):
+    prefix = ('WITH "Picked Rows" AS (SELECT display_name AS "Display Name" FROM users), '
+              'pr AS (SELECT 1 AS id) SELECT ')
+    result, document = complete_marked(prefix + '"Picked Rows"."Di|splay Stale" /* keep */ WHERE true', schema)
+    item = by_label(result, '"Picked Rows".Display Name')
+    assert apply_marked(result, document, item) == (
+        prefix + 'pr2."Display Name" | FROM "Picked Rows" AS pr2 /* keep */ WHERE true')
+    result, document = complete_marked(prefix + '"Pick|ed Rows"."Display Name"', schema)
+    assert apply_completion(result, document, by_label(result, '"Picked Rows"')) == (
+        prefix + '"Picked Rows"."Display Name"')
+    result, document = complete_marked(prefix + '"Picked Rows" /* keep */ ."Di|"', schema)
+    assert apply_marked(result, document, by_label(result, '"Picked Rows".Display Name')) == (
+        prefix + '"Picked Rows" /* keep */ ."Display Name"|')
+
+
+def test_cte_wildcard_does_not_require_or_invent_column_metadata():
+    prefix = "WITH picked AS (SELECT * FROM missing) SELECT "
+    result, document = complete_marked(prefix + "picked.|", SchemaContext())
+    assert [item.label for item in result.items] == ["picked.*"]
+    assert apply_marked(result, document, result.items[0]) == prefix + "p.* | FROM picked AS p"
+
+
+@pytest.mark.parametrize("marked,expected", [
+    ("SELECT dis| FROM users", "SELECT users.display_name | FROM users"),
+    ("SELECT dis| FROM", "SELECT users.display_name | FROM"),
+    ("SELECT id, dis|", "SELECT id, users.display_name|"),
+    ("SELECT lower(dis|)", "SELECT lower(users.display_name|)"),
+    ("SELECT dis|+1", "SELECT users.display_name|+1"),
+    ("SELECT dis|, 1", "SELECT users.display_name|, 1"),
+])
+def test_column_completion_does_not_add_a_source_in_existing_expression_or_from_slot(schema, marked, expected):
+    result, document = complete_marked(marked, schema)
+    item = by_label(result, "display_name")
+    assert apply_marked(result, document, item) == expected
+
+
+def test_column_first_uses_ranked_physical_origin_and_never_a_shadowed_bare_table():
+    schema = SchemaContext((TableDef("records", columns=(ColumnDef("id", "integer", "first origin"),)),
+                            TableDef('"Archive Space"."Order Items"', columns=(ColumnDef("id", "text"),))))
+    usage = {("column", '"Archive Space"."Order Items"', "id"): 0}
+    result, document = complete_marked("SELECT i|", schema, usage=usage)
+    item = by_label(result, "id")
+    assert apply_marked(result, document, item) == 'SELECT oi.id | FROM "Archive Space"."Order Items" AS oi'
+    assert item.table == '"Archive Space"."Order Items"' and item.table in item.detail
+    assert "first origin" not in item.documentation
+    result, document = complete_marked('WITH ReCoRdS AS (SELECT 1 AS other) SELECT i|', schema, dialect="duckdb")
+    item = by_label(result, "id")
+    assert item.table == '"Archive Space"."Order Items"'
+    assert apply_marked(result, document, item).endswith('SELECT oi.id | FROM "Archive Space"."Order Items" AS oi')
+
+
+def test_column_first_generates_short_alias_from_table_and_avoids_cte_collision():
+    schema = SchemaContext((TableDef("hr.employees", columns=(ColumnDef("employee_id", "integer"),)),))
+    result, document = complete_marked("SELECT |", schema)
+    assert apply_marked(result, document, result.items[0]) == "SELECT e.employee_id | FROM hr.employees AS e"
+    result, document = complete_marked("WITH e AS (SELECT 1) SELECT |", schema)
+    assert apply_marked(result, document, result.items[0]) == (
+        "WITH e AS (SELECT 1) SELECT e2.employee_id | FROM hr.employees AS e2"
+    )
 
 
 def test_table_shortcut_repeated_fields_are_atomic_and_distinct(schema):
@@ -935,6 +1125,16 @@ def test_projection_append_keeps_aliases_and_does_not_replace_the_next_clause(sc
     assert apply_marked(result, document, by_label(result, "email")) == "SELECT u.id, u.email | FROM users u"
     result, _ = complete_marked("SELECT u.id FROM users u UNION ALL SELECT | FROM users u", schema)
     assert by_label(result, "id")
+
+
+def test_column_qualification_is_retained_for_joins_and_explicit_alias_prefixes(schema):
+    result, _ = complete_marked("SELECT id| FROM users u JOIN orders o ON true", schema, qualify_columns=False)
+    inserts = {item.insert.rstrip() for item in result.items if item.kind == "column"}
+    assert {"u.id", "o.id"} <= inserts and "id" not in inserts
+    result, _ = complete_marked("SELECT dis| FROM users u JOIN missing o ON true", schema, qualify_columns=False)
+    assert by_label(result, "display_name").insert.startswith("u.display_name")
+    result, _ = complete_marked("SELECT u.dis| FROM users u", schema, qualify_columns=False)
+    assert by_label(result, "u.display_name").insert.startswith("display_name")
 
 
 def test_empty_relation_and_call_slots_avoid_catalog_accept_chains(schema):

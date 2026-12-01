@@ -108,6 +108,31 @@ def test_nested_cte_shadows_only_its_own_scope(schema):
     assert set(fields(refs(outer)["q"])) == {"name"}
 
 
+def test_successive_cte_sees_completed_nested_outputs_not_inner_aliases(schema):
+    context = at("WITH prior AS (WITH nested AS (SELECT id, name FROM users) "
+                 "SELECT * FROM nested), stuffy AS (SELECT p.| FROM prior p", schema)
+    assert [r.name for r in context.ctes] == ["prior"]
+    assert set(refs(context)) == {"p"}
+    outputs = fields(refs(context)["p"])
+    assert set(outputs) == {"id", "name"}
+    assert outputs["name"].table == "users"
+
+
+def test_body_first_cte_recovery_is_local_and_does_not_claim_physical_lineage(schema):
+    prefix = "with\n(\n SELECT u.id, u.name FROM users u\n) as prior,\nstuffy as ("
+    context = at(prefix + "|", schema)
+    assert context.clause == "cte_body" and context.call is None
+    assert [r.name for r in context.ctes] == ["prior"] and not context.relations
+    context = at(prefix + "SELECT p.| FROM prior p", schema)
+    assert set(refs(context)) == {"p"}
+    outputs = fields(refs(context)["p"])
+    assert set(outputs) == {"id", "name"}
+    assert all(f.table is None and f.column is None for f in outputs.values())
+    assert refs(context)["p"].projection_slots is None
+    context = at("WITH (SELECT id FROM users) AS prior + 1, stuffy AS (|", schema)
+    assert not context.ctes  # Do not resynchronize through an arbitrary expression.
+
+
 def test_cte_cannot_see_forward_or_nonrecursive_self(schema):
     context = at("WITH first AS (SELECT |), later AS (SELECT id FROM users) SELECT * FROM later", schema)
     assert context.ctes == ()

@@ -305,7 +305,7 @@ class D8RApp(App):
         Binding("shift+f12", "dbt_references", "Find dbt references", show=False),
         Binding("f2", "dbt_rename", "Rename dbt model", show=False),
         Binding("shift+f2", "dbt_rename_column", "Rename dbt output column", show=False),
-        Binding("f9", "dbt_inspect", "Inspect dbt schema", show=False),
+        Binding("f9", "dbt_inspect", "Inspect schema or CTE", show=False),
         Binding("shift+f9", "dbt_expand_star", "Expand dbt SELECT *", show=False),
         Binding("ctrl+comma", "settings", "Settings", priority=True),
     ]
@@ -487,6 +487,7 @@ class D8RApp(App):
                     with Horizontal(id="dbt-compile-split"):
                         with EditorPane(id="editor-pane"):
                             yield QueryTextArea(self._initial_document, dialect=self.session.source.dialect,
+                                                formatting_profile=self.session.formatting_profile,
                                                 show_line_numbers=True, id="editor")
                             yield CommandPalette(self.session, id="palette", markup=False,
                                                  template_completion=self.dbt_authoring.complete)
@@ -1108,7 +1109,7 @@ class D8RApp(App):
         self.query_one(FindBar).close(restore_focus=False)
         editor.parent.query_one(CommandPalette).close()
         try:
-            changed = format_editor(editor, editor.dialect)
+            changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect))
         except ValueError as exc:
             self._set_status(str(exc))
         else:
@@ -1296,7 +1297,8 @@ class D8RApp(App):
             return False
         if "completion_keys" in changes:
             self.update_keymap(self.session.completion_keys)
-        if {"intellisense", "completion_keys", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
+        if {"intellisense", "completion_keys", "completion_auto_from", "completion_auto_cte_from",
+                "completion_qualify_columns", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
             for palette in self.query(CommandPalette):
                 palette.close()
         if self.session.value_cache_epoch != value_epoch:
@@ -1487,7 +1489,13 @@ class D8RApp(App):
         if action == "dbt_references":
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_home)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
-        if action in {"dbt_rename", "dbt_rename_column", "dbt_inspect", "dbt_expand_star"}:
+        if action == "dbt_inspect":
+            if not self._workspace_ready or self._modal_open():
+                return False
+            editor = self.active_sql_editor()
+            return (self.screen.focused is editor and
+                    (editor.file_format == "sql" or (self.session.dbt_enabled and bool(self._dbt_file))))
+        if action in {"dbt_rename", "dbt_rename_column", "dbt_expand_star"}:
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_file)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
         if action == "cancel_operation":

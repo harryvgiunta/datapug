@@ -178,16 +178,21 @@ def _field_relevance(field: Field, expected: str, outer: bool = False) -> int:
 
 
 def _columns(context: Context, offers: _Offers, dialect: str, expected: str, following_dot: bool = False,
-             schema: SchemaContext | None = None) -> None:
+             schema: SchemaContext | None = None, *, qualify_columns: bool = True) -> None:
     relations = context.relations
     if context.qualifier:
         qualifier = _parts(context.qualifier, dialect)
         relations = tuple(relation for relation in relations
                           if _parts(relation.reference, dialect) == qualifier)
+    case_sensitive = dialect_name(dialect) == "postgres"
+    multiple_sources = len(relations) > 1
+    output_names = ({f.name if case_sensitive else f.name.lower() for f in context.outputs}
+                    if context.clause in {"group", "group_by", "order", "order_by", "qualify"} else set())
     names: dict[str, int] = {}
     for relation in relations:
         for field in relation.fields:
-            names[field.name] = names.get(field.name, 0) + 1
+            key = field.name if case_sensitive else field.name.lower()
+            names[key] = names.get(key, 0) + 1
     used = set(context.used_columns)
     projected = {id(field) for field in context.projected_fields}
     counterparts = {id(other): rank for _, other, rank in _counterparts(context, context.value_field, schema, dialect)}
@@ -214,11 +219,15 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             if intersection is not None and field.name not in intersection:
                 continue
             component = _identifier(field.name, dialect, context.quote)
-            ambiguous = names[field.name] > 1 and context.clause not in _COLUMN_CLAUSES
+            key = field.name if case_sensitive else field.name.lower()
+            ambiguous = names[key] > 1 and context.clause not in _COLUMN_CLAUSES
             qualified = bool(context.qualifier) or ambiguous
-            label = relation.reference + "." + field.name if qualified else field.name
-            insert = (relation.reference + "." + component
-                      if context.clause not in _COLUMN_CLAUSES and not context.qualifier else component)
+            label = relation.reference + "." + field.name if qualified and relation.reference else field.name
+            wants_prefix = qualify_columns or ambiguous or multiple_sources or relation.outer or key in output_names
+            if ambiguous and not relation.reference and not context.qualifier:
+                continue  # An ambiguous anonymous relation cannot be qualified.
+            insert = (relation.reference + "." + component if wants_prefix and relation.reference
+                      and context.clause not in _COLUMN_CLAUSES and not context.qualifier else component)
             detail = " · ".join(part for part in (field.type, relation.reference,
                                                   "outer scope" if relation.outer else "") if part)
             item = Suggestion(label, insert, detail, "column", field.doc)
@@ -753,6 +762,107 @@ def _keyword_edit(document: str, context: Context, insert: str, *, space: bool =
     return insert + " ", None, 0
 
 
+def _binding(name: str, dialect: str) -> tuple[str, ...]:
+    parts = _parts(name, dialect)
+    return parts if dialect_name(dialect) == "postgres" else tuple(part.lower() for part in parts)
+
+
+def _source_projection(document: str, start: int, end: int, projection: str, source: str) -> tuple[str, int]:
+    tail = " FROM " + source
+    following = document[end:end + 1]
+    if following and not following.isspace() and following not in ");,":
+        tail += " "
+    # Land between the projection and FROM, ready for additional columns.
+    return _clause_separator(document, start) + projection + " " + tail, len(tail)
+
+
+def _cte_projections(document: str, context: Context, offers: _Offers, dialect: str,
+                     *, auto_from: bool, qualify_columns: bool) -> bool:
+    """Offer declared CTEs as prospective sources, not already-bound row aliases."""
+    qualifier = _binding(context.qualifier, dialect) if context.qualifier else ()
+    following_dot = _following(document, context.end).startswith(".")
+    edit_start = context.projection_source_start if auto_from else None
+    qualified_cte = False
+    for relation in context.ctes:
+        binding = _binding(relation.reference, dialect)
+        if len(binding) != 1 or (qualifier and binding != qualifier):
+            continue
+        qualified_cte |= bool(qualifier)
+        name = _parts(relation.name, dialect)[-1]
+        alias_match = (not qualifier and bool(context.token)
+                       and name.casefold().startswith(context.token.casefold()))
+        reference = (_identifier(name, dialect, context.quote)
+                     if alias_match and context.quote else relation.reference)
+        if alias_match:
+            offers.add(Suggestion(relation.reference, reference, "common table expression", "alias"),
+                       name=name, relevance=-1)
+        if following_dot:
+            continue
+        alias = _identifier(_alias(name, context), dialect) if edit_start is not None else ""
+        for field in chain((None,), relation.fields):
+            if field is None:
+                if context.projection_source_start is None or (context.quote and not alias_match):
+                    continue
+                match_name = "*" if qualifier else name
+                component, label = "*", "*"
+                kind, relevance, doc = "cte", -1 if qualifier or alias_match else 2, relation.doc
+                detail = "all columns · " + relation.reference
+            else:
+                if context.token == "*":
+                    continue
+                match_name = name if alias_match else field.name
+                component = _identifier(field.name, dialect, "" if alias_match else context.quote)
+                label = field.name
+                kind, relevance, doc = "column", 0, field.doc
+                detail = " · ".join(filter(None, (field.type, relation.reference)))
+            if _match(context.token, match_name) is None:
+                continue
+            qualified = bool(qualifier or alias_match or qualify_columns or field is None)
+            insert = component if qualifier or not qualified else reference + "." + component
+            back = 0
+            if edit_start is not None:
+                source = relation.name + (" AS " + alias if qualified else "")
+                projection = alias + "." + component if qualified else component
+                insert, back = _source_projection(document, edit_start, context.end, projection, source)
+                detail += " · FROM " + source
+            offers.add(Suggestion(relation.reference + "." + label, insert, detail, kind, doc,
+                                  cursor_back=back, start=edit_start), name=match_name, relevance=relevance)
+    return qualified_cte
+
+
+def _pool_columns(document: str, context: Context, schema: SchemaContext, offers: _Offers, dialect: str,
+                  *, auto_from: bool, qualify_columns: bool) -> None:
+    """Keep one ranked physical origin per pool name, with that origin visible in the offer."""
+    add_source = auto_from and context.projection_source_start is not None
+    shadowed = {_binding(relation.name, dialect) for relation in context.ctes} if add_source else set()
+    for field in schema.pool:
+        if _match(context.token, field.name) is None:
+            continue
+        origins = (table for table in field.tables if not shadowed or _binding(table, dialect) not in shadowed)
+        table = min(origins, key=lambda name: offers.usage.get(("column", name, field.name), 1 << 60), default="")
+        if add_source and not table:
+            continue  # A shadowed bare physical name would bind the CTE instead.
+        insert = _identifier(field.name, dialect, context.quote)
+        back = 0
+        if add_source:
+            source = _qualified(table, dialect)
+            if qualify_columns:
+                alias = _identifier(_alias(_parts(table, dialect)[-1], context), dialect)
+                insert = alias + "." + insert
+                source += " AS " + alias
+            insert, back = _source_projection(document, context.start, context.end, insert, source)
+        elif table and qualify_columns:
+            insert = _qualified(table, dialect) + "." + insert
+        # Pool metadata describes the first origin, not another table with the
+        # same column name. Never display its type/doc as another table's facts.
+        actual = field if not table or table == field.tables[0] else None
+        detail = " · ".join(part for part in (actual.type if actual else "", table) if part)
+        offers.add(Suggestion(field.name, insert, detail, "column", actual.doc if actual else "",
+                              cursor_back=back, table=table or None),
+                   name=field.name, relevance=1 if context.projection_source_start is not None else 3,
+                   category="column", table=table)
+
+
 def _projection_edit(document: str, context: Context, item: Suggestion) -> Suggestion:
     if item.kind != "column" or not context.projection_tail:
         return item
@@ -931,10 +1041,17 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
 
 def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str = "postgres",
              parameters: Iterable[str] = (), usage: Usage | None = None, values: Values | None = None,
-             manual: bool = False) -> Completion:
+             manual: bool = False, auto_from: bool = True, qualify_columns: bool = True,
+             auto_cte_from: bool | None = None) -> Completion:
     """Propose native SQL edits from immutable scope and cached metadata only."""
     parameters = tuple(parameters)
     context = analyze(document, offset, schema, dialect=dialect, parameters=parameters)
+    # Template editors disable physical pool source edits but may opt into CTE sources.
+    add_cte_source = auto_from if auto_cte_from is None else auto_cte_from
+    if (not add_cte_source and context.token == "*" and context.qualifier
+            and context.projection_source_start is not None):
+        context = replace(context, start=context.end, token="", qualifier="", clause="after_select",
+                          projection_unbound=False, projection_source_start=None)
     offers = _Offers(context.token, usage or {})
     if context.blocked and not context.literal:
         return Completion(context)
@@ -1007,6 +1124,10 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         for name in fields.split():
             offers.add(Suggestion(name, name, "native date/time field", "keyword"), relevance=0)
         return Completion(context, offers.result(), signature)
+    if context.projection_unbound and context.ctes:
+        if _cte_projections(document, context, offers, dialect, auto_from=add_cte_source,
+                            qualify_columns=qualify_columns):
+            return Completion(context, offers.result(), signature)
     _star(document, context, offers, dialect)
     if context.token == "*":
         return Completion(context, offers.result(), signature)
@@ -1014,20 +1135,11 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     if relation_only:
         _tables(document, context, schema, offers, dialect)
     elif context.clause != "call" or context.call is not None:
-        _columns(context, offers, dialect, expected, _following(document, context.end).startswith("."), schema)
-        if not context.relations and not context.qualifier and context.clause in {"select", "statement"}:
-            # SchemaContext owns this precomputed pool; never build global columns
-            # for a query whose visible relations already determine its fields.
-            for field in schema.pool:
-                table = min(field.tables, key=lambda name: offers.usage.get(
-                    ("column", name, field.name), 1 << 60), default="")
-                insert = _identifier(field.name, dialect, context.quote)
-                if table:
-                    insert = _qualified(table, dialect) + "." + insert
-                offers.add(Suggestion(field.name, insert,
-                                      field.type + " · " + ", ".join(field.tables), "column", field.doc),
-                           name=field.name, relevance=3, category="column",
-                           table=table)
+        following_dot = _following(document, context.end).startswith(".")
+        _columns(context, offers, dialect, expected, following_dot, schema, qualify_columns=qualify_columns)
+        if not context.relations and not context.qualifier and not following_dot and context.clause == "select":
+            _pool_columns(document, context, schema, offers, dialect,
+                          auto_from=auto_from, qualify_columns=qualify_columns)
     if context.clause not in _COLUMN_CLAUSES:
         # A qualifier belonging to a relation resolves columns only, not global
         # functions. Unknown qualifiers can resolve a real native routine schema.

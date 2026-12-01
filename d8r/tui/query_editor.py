@@ -1,7 +1,4 @@
-"""Canonical SQL editor with lexical colors and inline section folding.
-
-Presentation never queries a source, validates SQL, or rewrites the document.
-"""
+"""Native SQL editing, lexical colors and inline section folding."""
 
 from __future__ import annotations
 
@@ -23,12 +20,15 @@ from textual.geometry import Offset, Size
 from textual.message import Message
 from textual.reactive import reactive
 from textual.strip import Strip
+from textual.timer import Timer
 from textual.widgets import Static
-from textual.widgets.text_area import Location, Selection
+from textual.widgets.text_area import EditResult, Location, Selection
 
+from d8r.formatting import FormattingProfile
 from d8r.sql import SqlError, Token, _relation_end, _relation_sites, cte_declarations, lex_sql
 
 from d8r.completion.catalog import KEYWORDS
+from .editor_tools import format_editor
 from .editing import DraftTextArea
 from .query_folds import FoldedDocument, LineFold, hidden_lines, line_folds
 
@@ -58,6 +58,7 @@ _SQLITE_TOKENS = re.compile(
 )
 _KEYWORDS = frozenset(word.lower() for word in KEYWORDS)
 _CALL_TAIL = re.compile(r"\s*\(")
+_MAX_DEFINITION_PREVIEW = 8192
 
 
 def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
@@ -178,6 +179,17 @@ class RelationHover(VerticalScroll):
         link = bool(insight.resource_key and self.editor._feedback_navigate)
         title = ('↗ ' if link else '') + insight.title
         body = Text()
+        if insight.definition is not None:
+            start, end = insight.definition
+            document = self.editor.document
+            sql = document.get_text_range(document.get_location_from_index(start),
+                                          document.get_location_from_index(min(end, start + _MAX_DEFINITION_PREVIEW)))
+            body.append('Definition\n', style='bold')
+            body.append(sql)
+            if end - start > _MAX_DEFINITION_PREVIEW:
+                body.append('\nDefinition preview truncated.', style='italic')
+            if insight.fields:
+                body.append('\n\nInferred output columns', style='bold')
         datatype = self.editor.get_component_rich_style('query--datatype', partial=True)
         for field in insight.fields:
             if body:
@@ -186,6 +198,8 @@ class RelationHover(VerticalScroll):
             if field.type:
                 body.append(': ')
                 body.append(field.type, style=datatype)
+            elif insight.definition is not None:
+                body.append(': unknown type', style='dim')
         if insight.note:
             if body:
                 body.append('\n')
@@ -239,8 +253,14 @@ class QueryTextArea(DraftTextArea):
     dbt_navigation = False
     dbt_template = False
     dialect = reactive("postgres")
+    _FORMAT_DELAY = 0.4
 
-    def __init__(self, *args, dialect: str = "postgres", **kwargs) -> None:
+    def __init__(
+        self, *args, dialect: str = "postgres",
+        formatting_profile: Callable[[str], FormattingProfile] | None = None, **kwargs,
+    ) -> None:
+        self._formatting_profile = formatting_profile
+        self._auto_format_timer: Timer | None = None
         self.user_edit_serial = 0
         self.programmatic_edit_serial = 0
         self.document_load_serial = 0
@@ -255,6 +275,7 @@ class QueryTextArea(DraftTextArea):
         self._dbt_insights: tuple[Insight, ...] = ()
         self._feedback_hover: RelationHover | None = None
         self._feedback_navigate: Callable[[Insight], None] | None = None
+        self._feedback_pinned = False
         self._hover_leave_timer = None
         super().__init__(*args, **kwargs)
         self.dialect = dialect
@@ -265,6 +286,7 @@ class QueryTextArea(DraftTextArea):
             await self.parent.mount(self._feedback_hover)
 
     def on_blur(self, event: events.Blur) -> None:
+        self._cancel_auto_format()
         self.dismiss_feedback_hover()
 
     def on_leave(self, event: events.Leave) -> None:
@@ -277,7 +299,7 @@ class QueryTextArea(DraftTextArea):
             self._hover_leave_timer = None
 
     def _schedule_hover_leave(self) -> None:
-        if self._feedback_hover is not None and self._feedback_hover.display:
+        if not self._feedback_pinned and self._feedback_hover is not None and self._feedback_hover.display:
             self._cancel_hover_leave()
             self._hover_leave_timer = self.set_timer(0.22, self._hover_left)
 
@@ -292,12 +314,20 @@ class QueryTextArea(DraftTextArea):
 
     def dismiss_feedback_hover(self) -> bool:
         self._cancel_hover_leave()
+        self._feedback_pinned = False
         popup = self._feedback_hover
         if popup is None or not popup.display:
             return False
         popup.display = False
         popup.insight = None
         return True
+
+    @property
+    def scrollable_feedback(self) -> RelationHover | None:
+        popup = self._feedback_hover
+        if popup is not None and popup.display and popup.max_scroll_y > 0:
+            return popup
+        return None
 
     def _open_hover_definition(self, insight: Insight) -> None:
         popup = self._feedback_hover
@@ -387,6 +417,7 @@ class QueryTextArea(DraftTextArea):
             super()._refresh_size()
 
     def watch_dialect(self) -> None:
+        self._cancel_auto_format()
         self.dismiss_feedback_hover()
         self._set_collapsed(set())
         self._fold_regions = None
@@ -394,6 +425,7 @@ class QueryTextArea(DraftTextArea):
         self.refresh()
 
     def watch_file_format(self) -> None:
+        self._cancel_auto_format()
         self.dismiss_feedback_hover()
         self._set_collapsed(set())
         self._fold_regions = None
@@ -430,6 +462,8 @@ class QueryTextArea(DraftTextArea):
             self.tooltip = None
         self._line_cache.clear()
         self.refresh()
+        if insights and not self.selection.is_empty:
+            self.call_after_refresh(self._show_selected_cte, self.selection_revision)
 
     def dbt_diagnostic_location(self, offset: int) -> Location:
         row = bisect_right(self._dbt_line_starts, offset) - 1
@@ -449,8 +483,36 @@ class QueryTextArea(DraftTextArea):
                 return detail.text
         return ""
 
+    def _cte_insight(self, start: int, end: int) -> Insight | None:
+        if self._dbt_feedback_revision != self._syntax_revision:
+            return None
+        return next((item for item in self._dbt_insights
+                     if item.definition is not None and item.start <= start < item.end and end <= item.end), None)
+
+    def _pin_cte(self, insight: Insight) -> bool:
+        popup = self._feedback_hover
+        if popup is None or not self.has_focus or not popup.show(insight, *self.cursor_screen_offset):
+            return False
+        self._cancel_hover_leave()
+        self._feedback_pinned = True
+        self.tooltip = None
+        return True
+
+    def show_cte_at_caret(self) -> bool:
+        offset = self.document.get_index_from_location(self.cursor_location)
+        insight = self._cte_insight(offset, offset) or self._cte_insight(offset - 1, offset)
+        return insight is not None and self._pin_cte(insight)
+
+    def _show_selected_cte(self, revision: int) -> None:
+        start, end = sorted(self.selection)
+        if revision != self.selection_revision or self._selecting or start == end or start[0] != end[0]:
+            return
+        offset = self.document.get_index_from_location(start)
+        if (insight := self._cte_insight(offset, offset + end[1] - start[1])) is not None:
+            self._pin_cte(insight)
+
     def on_mouse_move(self, event: events.MouseMove) -> None:
-        if not (self._dbt_diagnostics or self._dbt_insights):
+        if self._feedback_pinned or not (self._dbt_diagnostics or self._dbt_insights):
             return
         detail = ''
         if (self.has_focus and self._dbt_feedback_revision == self._syntax_revision
@@ -481,6 +543,11 @@ class QueryTextArea(DraftTextArea):
                 if not self.soft_wrap:
                     self._line_cache.clear()  # Plain TextArea caches by raw, not folded, row.
         super()._watch_selection(previous_selection, selection)
+        if previous_selection != selection and self.is_mounted:
+            if self._feedback_pinned:
+                self.dismiss_feedback_hover()
+            if not self._selecting and not selection.is_empty and self._dbt_insights:
+                self.call_after_refresh(self._show_selected_cte, self.selection_revision)
 
     def _vertical_target(self, target: Location, delta: int) -> Location:
         wrapped = self.wrapped_document
@@ -538,6 +605,10 @@ class QueryTextArea(DraftTextArea):
             event.stop()
             self._toggle_to(self._collapsed ^ {line[0]})
 
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if event.button == 1 and self._selecting and not self.selection.is_empty and self._dbt_insights:
+            self.call_after_refresh(self._show_selected_cte, self.selection_revision)
+
     def on_key(self, event: events.Key) -> None:
         self.dismiss_feedback_hover()
         # Restoration, caret movement and provider publication never count as typing.
@@ -571,6 +642,39 @@ class QueryTextArea(DraftTextArea):
     def action_redo(self) -> None:
         self.user_edit_serial += 1
         super().action_redo()
+
+    def _replace_via_keyboard(self, insert: str, start: Location, end: Location) -> EditResult | None:
+        result = super()._replace_via_keyboard(insert, start, end)
+        if result is not None and result.replaced_text != insert:
+            self._queue_auto_format()
+        return result
+
+    def _delete_via_keyboard(self, start: Location, end: Location) -> EditResult | None:
+        result = super()._delete_via_keyboard(start, end)
+        if result is not None and result.replaced_text:
+            self._queue_auto_format()
+        return result
+
+    def _typing_profile(self) -> FormattingProfile | None:
+        if (self._formatting_profile is None or self.file_format != "sql" or self.dbt_template
+                or self.read_only or not self.has_focus or self.screen is not self.app.screen):
+            return None
+        profile = self._formatting_profile(self.dialect)
+        return profile if profile.format_as_you_type else None
+
+    def _queue_auto_format(self) -> None:
+        if self._typing_profile() is not None:
+            self._auto_format_timer = self.set_timer(self._FORMAT_DELAY, self._auto_format)
+
+    def _cancel_auto_format(self) -> None:
+        if self._auto_format_timer is not None:
+            self._auto_format_timer.stop()
+            self._auto_format_timer = None
+
+    def _auto_format(self) -> None:
+        self._auto_format_timer = None
+        if self.selection.is_empty and (profile := self._typing_profile()) is not None:
+            format_editor(self, self.dialect, profile)
 
     COMPONENT_CLASSES = {
         "query--keyword", "query--function", "query--string", "query--comment",
@@ -607,6 +711,7 @@ class QueryTextArea(DraftTextArea):
         )
 
     def _build_highlight_map(self) -> None:
+        self._cancel_auto_format()  # Loads, programmatic edits and undo revoke pending formatting.
         # TextArea invokes this after loads, edits, undo and redo. A revision
         # avoids joining the entire document again for every visible line.
         self._syntax_revision += 1

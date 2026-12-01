@@ -540,47 +540,79 @@ class _Model:
                 after(main, "cte_name")
             main += int(recursive)
             while main < hi:
-                name, pos = self.identifier(main, hi)
-                if not name:
-                    break
-                after(pos - 1, "cte_as")
-                explicit = pos if pos < hi and self.tokens[pos].text == "(" else None
-                if explicit is not None:
-                    after(explicit, "cte_name")
-                    if self.pairs[explicit] < hi:
-                        after(self.pairs[explicit], "cte_as")
-                    pos = min(self.pairs.get(pos, hi) + 1, hi)
-                if self.upper(pos) != "AS":
-                    break
-                after(pos, "cte_open")
-                pos += 1
-                if self.upper(pos) == "NOT":
-                    after(pos, "cte_materialized")
+                explicit = None
+                recovered = self.tokens[main].text == "("
+                if recovered:
+                    # Recover an authored body-first CTE only when the closing
+                    # delimiter, AS name and following declaration boundary agree.
+                    # This is advisory completion, not a native SQL production.
+                    pos = main
+                    close = self.pairs.get(pos, hi)
+                    name_at = close + 2
+                    next_main = name_at + 1
+                    if (self.upper(pos + 1) not in {"SELECT", "WITH", "VALUES", "TABLE"}
+                            and not (self.dialect == "duckdb" and self.upper(pos + 1) == "FROM")):
+                        break
+                    if (name_at >= hi or self.upper(close + 1) != "AS"
+                            or self.tokens[name_at].kind not in {"word", "quoted_identifier"}
+                            or self.upper(name_at) in _STOP
+                            or (self.tokens[name_at].kind == "quoted_identifier"
+                                and not _closed_identifier(self.tokens[name_at].text))
+                            or (next_main < hi and self.tokens[next_main].text != ","
+                                and self.upper(next_main) not in {"SELECT", "INSERT", "UPDATE", "DELETE", "VALUES", "TABLE", "FROM"})):
+                        break
+                    name = self.tokens[name_at].text
+                    after(close, "cte_name")
+                else:
+                    name, pos = self.identifier(main, hi)
+                    if not name:
+                        break
+                    after(pos - 1, "cte_as")
+                    explicit = pos if pos < hi and self.tokens[pos].text == "(" else None
+                    if explicit is not None:
+                        after(explicit, "cte_name")
+                        if self.pairs[explicit] < hi:
+                            after(self.pairs[explicit], "cte_as")
+                        pos = min(self.pairs.get(pos, hi) + 1, hi)
+                    if self.upper(pos) != "AS":
+                        break
+                    after(pos, "cte_open")
                     pos += 1
-                if self.upper(pos) == "MATERIALIZED":
-                    after(pos, "cte_paren")
-                    pos += 1
-                if pos >= hi or self.tokens[pos].text != "(":
-                    break
-                close = min(self.pairs.get(pos, hi), hi)
+                    if self.upper(pos) == "NOT":
+                        after(pos, "cte_materialized")
+                        pos += 1
+                    if self.upper(pos) == "MATERIALIZED":
+                        after(pos, "cte_paren")
+                        pos += 1
+                    if pos >= hi or self.tokens[pos].text != "(":
+                        break
+                    close = min(self.pairs.get(pos, hi), hi)
+                    next_main = close + 1
                 relation = Relation(name, name)
                 if explicit is not None:
                     relation, _ = self.renamed(relation, explicit, hi)
                 visible = tuple(r for r in ctes if _key(r.reference, self.dialect) != _key(name, self.dialect))
-                body_ctes = visible + (relation,) if recursive else ctes
+                self_visible = recursive and not recovered
+                body_ctes = visible + (relation,) if self_visible else ctes
                 child = self.query(pos + 1, close, body_ctes, outer, depth + 1,
-                                   recursive_self=relation if recursive and explicit is None else None)
+                                   recursive_self=relation if self_visible and explicit is None else None)
                 child.start = self.tokens[pos].end
                 child.cte_steps.insert(0, (child.start, "cte_body"))
                 scope.children.append(child)
                 consumed.add(pos)
-                relation = replace(relation, fields=child.outputs, projection_slots=child.projection_slots)
-                if explicit is not None:
-                    relation, _ = self.renamed(relation, explicit, hi)
+                if recovered:
+                    # The draft names these outputs, but has no legal binding yet.
+                    # Do not attach physical lineage or claim a complete projection.
+                    relation = replace(relation, fields=tuple(_indirect(f) for f in child.outputs),
+                                       doc="Incomplete CTE declaration; use name AS (...)")
+                else:
+                    relation = replace(relation, fields=child.outputs, projection_slots=child.projection_slots)
+                    if explicit is not None:
+                        relation, _ = self.renamed(relation, explicit, hi)
                 ctes = visible + (relation,)
                 if close < hi:
-                    after(close, "cte_main")
-                main = close + 1
+                    after(next_main - 1, "cte_main")
+                main = next_main
                 if main < hi and self.tokens[main].text == ",":
                     after(main, "cte_name")
                     main += 1
@@ -1084,6 +1116,27 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     if previous >= scope.lo and (tokens[previous].text == "::" or (
         previous > scope.lo and tokens[previous].text == tokens[previous - 1].text == ":")):
         clause = "type"
+    projection_unbound = (
+        clause == "select" and not containing and not blocked and scope.projection_span is not None
+        and not relations and not scope.sources
+        and not any(model.upper(i) in {"FROM", "INTO"} for i in model.top(scope.lo, scope.hi))
+    )
+    projection_source_start = None
+    if projection_unbound and scope.projection_span is not None:
+        begin, finish = scope.projection_span
+        if (not qualifier and ((current is None and begin == finish)
+                or (current is not None and current.kind in {"word", "quoted_identifier"}
+                    and finish == begin + 1 and tokens[begin] == current))):
+            projection_source_start = start
+        elif (qualifier and finish == begin + 2 + int(current is not None)
+                and tokens[begin].start == qualifier_start and tokens[begin + 1].text == "."
+                and (current is None or (tokens[finish - 1] == current
+                    and (current.kind in {"word", "quoted_identifier"} or current.text == "*")))
+                and any(_key(r.reference, dialect) == _key(qualifier, dialect) for r in scope.ctes)
+                and not any(t.kind == "comment" and qualifier_start <= t.start < end for t in scanned)):
+            # Replace the full CTE reference when a generated alias changes it.
+            projection_source_start = qualifier_start
+
     if not containing and not blocked:
         last = before[-1] if before else scope.lo - 1
         if clause in {"from", "join"} and visible_sources and visible_sources[-1].start > anchor:
@@ -1096,6 +1149,16 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                 join_target = source.relation
                 if source.alias is not None and tokens[source.alias].end > start:
                     join_target = replace(join_target, reference=join_target.name)
+        elif clause == "select" and token == "*" and scope.projection_span is not None:
+            begin, finish = scope.projection_span
+            # A final wildcard without a source is a completed projection, not
+            # a column-name prefix. Keep the star span when an existing FROM
+            # makes expansion possible (even if its schema is still unknown).
+            if (begin < finish and tokens[finish - 1] == current and not scope.sources
+                    and projection_source_start is None
+                    and (finish == scope.hi or model.upper(finish) not in {"FROM", "INTO"})
+                    and model.split(begin, finish)[-1][0] == previous + 1):
+                clause, start, end, token, qualifier = "after_select", offset, offset, "", ""
         elif not qualifier and not quote and token != "*":
             clause = model.expression_slot(clause, anchor, last)
     # A complete field is the left operand of a comparison only when no
@@ -1213,6 +1276,8 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                 clause = "select"
             projection_tail = ((last_projection is None or last_projection.end <= end)
                                and clause == "select" and (start == end or current is not None and current.end == offset))
+    if clause != "select":
+        projection_unbound, projection_source_start = False, None
     identifiers = tuple(dict.fromkeys([r.reference for r in relations] + [r.reference for r in scope.ctes] + list(parameters)))
     group_expressions, group_outputs, group_prefix, group_slot = (), None, "", False
     if (clause in {"group", "by_keyword"} and model.upper(anchor) == "GROUP"
@@ -1228,4 +1293,5 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    join_target, join_left, call, value_field, token if value_field else "", literal,
                    tuple(used), statement_start, statement_end, identifiers,
                    group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table,
-                   tuple(projected), projection_tail, projection_append, predicate_field, value_operator)
+                   tuple(projected), projection_tail, projection_append, predicate_field, value_operator,
+                   projection_unbound, projection_source_start)

@@ -308,7 +308,10 @@ class DbtAuthoring:
         if jinja is not None or not self.ide.editor.dbt_template:
             return jinja
         return complete_dbt_sql(self._index, document, offset, self.ide.session.schema,
-                                dialect=self.ide.editor.dialect, manual=manual)
+                                dialect=self.ide.editor.dialect, manual=manual,
+                                auto_cte_from=(self.ide.session.completion_auto_from
+                                               and self.ide.session.completion_auto_cte_from),
+                                qualify_columns=self.ide.session.completion_qualify_columns)
 
     def references(self) -> None:
         ide, site, index = self.ide, self._published, self._index
@@ -352,19 +355,22 @@ class DbtAuthoring:
         ide.run_worker(search(), group='dbt-references', exclusive=True, exit_on_error=False)
 
     def inspect(self) -> None:
-        if not self.ide.session.dbt_enabled or self.ide.function_mode or self.ide._modal_open():
+        ide = self.ide
+        if ide._modal_open():
             return
-        editor = self.ide.editor
+        editor = ide.active_sql_editor()
         editor.focus()
         if not self.current:
-            self.ide._set_status("Wait for dbt analysis to finish")
+            ide._set_status("Wait for offline analysis to finish")
+            return
+        if editor.show_cte_at_caret():
             return
         offset = editor.document.get_index_from_location(editor.cursor_location)
         detail = editor.dbt_detail(offset, at_caret=True)
         if detail:
-            self.ide.notify(detail, title="dbt schema & diagnostics", timeout=12)
+            ide.notify(detail, title="Schema & diagnostics", timeout=12)
         else:
-            self.ide._set_status("No schema information at the caret")
+            ide._set_status("No schema information at the caret")
 
     def expand_star(self) -> None:
         if (not self.ide.session.dbt_enabled or self.ide.function_mode or self.ide._modal_open()

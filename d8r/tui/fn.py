@@ -316,6 +316,7 @@ class FnEditor(Vertical):
                 yield Input(self._initial_fields["arguments"], placeholder="data, id, 1 (SQL values or declared names, in order)", id="fn-args")
             with FnBodyPane(id="fn-body-pane"):
                 yield QueryTextArea(self._initial_fields["body"], id="fn-body", show_line_numbers=True,
+                                    formatting_profile=self.session.formatting_profile,
                                     dialect=self.session.sources[self.source_id].dialect)
                 yield CommandPalette(
                     self.session, source_id=self.source_id, workspace_actions=False,

@@ -688,7 +688,9 @@ class DbtTestScreen(DbtDialog):
                     and file_revision(page["document"]) != link["revision"]):
                 drafts[link["path"]] = page["document"]
         columns = model_columns(project, model, self.dialect, drafts)
-        self.completion = DbtTestCompletion(model, project.name, self.dialect, columns)
+        self.completion = DbtTestCompletion(model, project.name, self.dialect, columns,
+                                            qualify_columns=session.completion_qualify_columns,
+                                            auto_cte_from=session.completion_auto_from and session.completion_auto_cte_from)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):

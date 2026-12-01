@@ -1,15 +1,22 @@
 """SQL layout invariants and find navigation through real Textual editors."""
 import asyncio
+from dataclasses import replace
 
 import pytest
 from textual.app import App, ComposeResult
+from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 from textual.widgets.text_area import Selection
 
+from d8r.engine.datasources import load
+from d8r.formatting import DEFAULT_FORMATTING
 from d8r.sql import lex_sql
+from d8r.tui.app import D8RApp
 from d8r.tui.editor_tools import FindBar, format_editor
 from d8r.tui.query_editor import QueryTextArea
+from d8r.tui.session import Session
+from d8r.tui.settings import SettingsScreen
 from d8r.tui.sql_layout import format_sql
 
 
@@ -72,6 +79,8 @@ def test_long_second_cte_expands_only_its_projection_list():
     ("postgres", "(SELECT a,b,c,d,e) UNION SELECT f,g,h,i,j;",
      "(\n    SELECT\n        a,\n        b,\n        c,\n        d,\n        e\n)\n"
      "UNION\nSELECT\n    f,\n    g,\n    h,\n    i,\n    j;"),
+    ("postgres", "SELECT a, b::timestamp with time zone, c, d, e FROM t;",
+     "SELECT\n    a,\n    b::timestamp with time zone,\n    c,\n    d,\n    e\nFROM t;"),
     ("sqlite", "SELECT:from,$where,@arg,/* keep */[x,y],window FROM data LIMIT 1 OFFSET 0;",
      "SELECT\n    :from,\n    $where,\n    @arg,/* keep */\n    [x,y],\n    window\nFROM data\nLIMIT 1\nOFFSET 0;"),
     ("duckdb", "FROM t SELECT ALL a, {'k': [1, 2]}, coalesce(b, c), d, e, ORDER BY a, b;",
@@ -128,6 +137,267 @@ def test_only_real_clause_boundaries_and_keep_newline_literal_concatenation():
 ])
 def test_uncertain_native_constructs_are_not_rewritten(dialect, sql):
     assert format_sql(sql, dialect) == sql
+    profile = replace(DEFAULT_FORMATTING, keyword_case="lower", identifier_case="upper", always_as=True,
+                      operator_spacing="compact", comma_placement="leading")
+    assert format_sql(sql, dialect, profile) == sql
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite"])
+def test_profile_casing_and_explicit_aliases_are_native_span_edits(dialect):
+    profile = replace(DEFAULT_FORMATTING, keyword_case="upper", alias_case="upper", identifier_case="lower",
+                      type_case="lower", always_as=True)
+    sql = ('SeLeCt src.Foo "Keep", cast(src.Bar as INTEGER) amount, \'Case\' note '
+           'FrOm OrdErs src /* From AS */ wHeRe src.Foo>0 oRdEr By amount')
+    expected = ('SELECT SRC.foo AS "Keep", CAST(SRC.bar AS integer) AS AMOUNT, \'Case\' AS NOTE'
+                '\nFROM orders AS SRC /* From AS */\nWHERE SRC.foo>0\nORDER BY AMOUNT')
+    assert format_sql(sql, dialect, profile) == expected
+    assert format_sql(expected, dialect, profile) == expected
+    assert format_sql("create table T (Value INTEGER, Body TEXT default 'DATA')", dialect, profile) == (
+        "CREATE TABLE t (value integer, body text DEFAULT 'DATA')"
+    )
+
+
+@pytest.mark.parametrize(("dialect", "projection"), [
+    ("postgres", "@Param, $1, $tag$KeEp AS\nFrOm$tag$"),
+    ("duckdb", "@Param, $1, 'KeEp AS\nFrOm'"),
+    ("sqlite", ":Param, $Named, @Other"),
+])
+def test_opt_in_styling_preserves_native_parameters_and_literals(dialect, projection):
+    profile = replace(DEFAULT_FORMATTING, keyword_case="upper", identifier_case="upper", always_as=True)
+    assert format_sql(f"select {projection} from Tbl", dialect, profile) == f"SELECT {projection}\nFROM TBL"
+
+
+def test_profile_aligns_first_words_and_places_commas_per_list():
+    alignment = replace(DEFAULT_FORMATTING, clause_alignment="right")
+    sql = "select a from t where a > 0 order by a"
+    expected = "    select a\n      from t\n     where a > 0\n     order by a"
+    assert format_sql(sql, profile=alignment) == expected
+    assert format_sql(expected, profile=alignment) == expected
+    indented = replace(alignment, clause_alignment="indented", indent_size=2)
+    assert format_sql(sql, profile=indented) == "select a\n  from t\n  where a > 0\n  order by a"
+
+    profile = replace(DEFAULT_FORMATTING, comma_placement="auto", projection_wrap=4)
+    sql = "select a\n , b\n , c, d from t"
+    expected = "select\n    a\n    , b\n    , c\n    , d\nfrom t"
+    assert format_sql(sql, profile=profile) == expected
+    assert format_sql(expected, profile=profile) == expected
+    trailing = replace(profile, comma_placement="trailing")
+    assert format_sql(expected, profile=trailing) == "select\n    a,\n    b,\n    c,\n    d\nfrom t"
+    assert format_sql("select a, -- stays here\n b from t", profile=replace(profile, comma_placement="leading")) == (
+        "select a, -- stays here\n    b\nfrom t"
+    )
+
+
+def test_profile_wraps_expressions_and_applies_spacing_without_merging_tokens():
+    profile = replace(DEFAULT_FORMATTING, wrap_case=True, predicate_break="and_or", operator_spacing="compact",
+                      comma_spacing="space", parenthesis_spacing="compact", use_tabs=True,
+                      wrap_joins=False, wrap_join_conditions=False, continuation_indent=2)
+    sql = ("select case when n = 0 then n + 1 else n - -2 end,coalesce( n,0 ) "
+           "from t join u on t.id = u.id where n between 1 and 2 and n < 9 or n > 3")
+    expected = ("select case\n\twhen n=0 then n+1\n\telse n - -2\n  end, coalesce(n, 0)"
+                "\nfrom t join u on t.id=u.id\nwhere n between 1 and 2\n  and n<9\n  or n>3")
+    assert format_sql(sql, profile=profile) == expected
+    assert format_sql(expected, profile=profile) == expected
+
+    def concrete(text):
+        return [(token.kind, token.text) for token in lex_sql(text) if token.kind != "whitespace"]
+    assert concrete(expected) == concrete(sql)
+
+
+def test_profile_controls_subquery_and_projection_wrapping_independently():
+    sql = "with a as (select a,b from t), b as (select a,b from a) select * from (select a,b from b) q"
+    profile = replace(DEFAULT_FORMATTING, wrap_ctes=False, wrap_subqueries=False, projection_wrap=0, indent_size=2)
+    assert format_sql(sql, profile=profile) == (
+        "with a as (select a,b\n  from t), b as (select a,b\n  from a)\nselect *\nfrom (select a,b\n  from b) q"
+    )
+    profile = replace(profile, wrap_ctes=True, projection_wrap=2, continuation_indent=6, use_tabs=True)
+    assert format_sql("with a as (select x,y from t) select * from a", profile=profile) == (
+        "with a as (\n  select\n\t\tx,\n\t\ty\n  from t\n)\nselect *\nfrom a"
+    )
+
+
+def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source, d1_source):
+    async def exercise():
+        session = Session({**load(), parquet_source.id: parquet_source, d1_source.id: d1_source})
+        app = D8RApp(session)
+        async with app.run_test(size=(80, 24)) as pilot:
+            original = "select 1 n from T"
+            app.editor.load_text(original)
+            await pilot.press("ctrl+comma")
+            settings = app.screen
+            assert isinstance(settings, SettingsScreen)
+            sidebar = settings.query_one("#settings-sidebar", OptionList)
+            dialect = settings.query_one("#formatting-dialect", Select)
+            keyword = settings.query_one("#formatting-keyword-case", Select)
+            indent = settings.query_one("#formatting-indent-size", Input)
+            explicit_as = settings.query_one("#formatting-always-as", Checkbox)
+            auto_format = settings.query_one("#formatting-format-as-you-type", Checkbox)
+            options = settings.query_one("#formatting-options", VerticalScroll)
+            preview = settings.query_one("#formatting-preview", QueryTextArea)
+            status = settings.query_one("#formatting-status", Static)
+            settings.query_one("#formatting-save", Button).active_effect_duration = 0
+
+            def assert_aligned(*fields: Select | Input | Checkbox):
+                assert dialect.parent is not None
+                for field in fields:
+                    assert field.parent is not None
+                    label = field.parent.query_one(".format-label", Static)
+                    assert label.region.x == dialect.parent.region.x
+                    assert field.region.x == dialect.region.x == label.region.right + 1
+                    value = field.query_one("SelectCurrent") if isinstance(field, Select) else field
+                    assert value.content_region.y == label.region.y
+
+            async def open_category(name):
+                sidebar.focus()
+                sidebar.highlighted = sidebar.get_option_index(name)
+                await pilot.pause()
+                await pilot.press("right")
+
+            await open_category("formatting")
+            assert dialect.has_focus and dialect.value == "postgres"
+            assert preview.read_only and preview.region.y >= options.region.bottom
+            assert preview.region.height >= 5
+            assert_aligned(dialect, auto_format, keyword)
+            initial_preview = preview.text
+            assert initial_preview.startswith("with Recent as (")
+            await pilot.resize_terminal(120, 28)
+            assert preview.region.x >= options.region.right
+            assert_aligned(dialect, auto_format, keyword, settings.query_one("#formatting-alias-case", Select))
+            await pilot.press("tab", "space")
+            assert auto_format.value and not session.formatting_profile("postgres").format_as_you_type
+            await pilot.press("tab", "enter", "end", "enter")
+            assert keyword.value == "upper"
+            assert preview.text.startswith("WITH Recent AS (") and keyword.has_focus
+            assert session.formatting_profile("postgres").keyword_case == "preserve"
+            preview.scroll_to(y=4, animate=False, immediate=True)
+            assert preview.scroll_y == 4
+            assert explicit_as.parent is not None
+            explicit_as.scroll_visible(animate=False)
+            await pilot.pause()
+            assert await pilot.click(explicit_as.parent.query_one(".format-label", Static))
+            assert explicit_as.has_focus
+            assert "a.Id AS OrderId" in preview.text
+            assert preview.scroll_y == 4
+            await pilot.resize_terminal(80, 24)
+            assert await pilot.click("#formatting-save")
+            assert status.content == "PostgreSQL profile saved" and session.formatting_profile("postgres").always_as
+            assert app.editor.text == original and not session.history
+
+            dialect.value = "duckdb"
+            await pilot.pause()
+            assert keyword.value == "preserve" and not explicit_as.value
+            assert not auto_format.value and preview.dialect == "duckdb"
+            assert preview.text == initial_preview
+            indent.focus()
+            await pilot.press("ctrl+shift+a", "0")
+            assert_aligned(indent)
+            assert options.scroll_y > 0 and preview.text == initial_preview
+            assert await pilot.click("#formatting-save")
+            assert indent.has_focus and "whole number" in str(status.content)
+            assert session.formatting_profile("duckdb") == DEFAULT_FORMATTING
+            await pilot.press("ctrl+shift+a", "2")
+            assert "\n  select Id, Total" in preview.text
+            assert await pilot.click("#formatting-save")
+            assert session.formatting_profile("duckdb").indent_size == 2
+
+            dialect.value = "sqlite"
+            await pilot.pause()
+            keyword.value = "lower"
+            assert await pilot.click("#formatting-save")
+            assert preview.dialect == "sqlite" and preview.text.endswith("\norder by OrderId;")
+            assert await pilot.click("#formatting-reset")
+            assert keyword.value == "preserve" and session.formatting_profile("sqlite").keyword_case == "lower"
+            assert preview.text == initial_preview
+            dialect.value = "postgres"
+            await pilot.pause()
+            assert keyword.value == "upper" and explicit_as.value
+            assert auto_format.value and preview.text.startswith("WITH Recent AS (")
+            assert session.source.dialect == "postgres"
+            await pilot.press("escape", "escape")
+            app.editor.focus()
+            await pilot.press("ctrl+shift+f")
+            assert app.editor.text == "SELECT 1 AS n\nFROM T"
+            await pilot.press("ctrl+z")
+            assert app.editor.text == original
+
+            await pilot.press("ctrl+comma")
+            settings = app.screen
+            sidebar = settings.query_one("#settings-sidebar", OptionList)
+            dialect = settings.query_one("#formatting-dialect", Select)
+            menu = settings.query_one("#settings-menu", OptionList)
+            await open_category("sources")
+            menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.value == d1_source.id)
+            await pilot.press("enter")
+            await open_category("formatting")
+            assert dialect.value == "sqlite" and session.source is d1_source
+            await pilot.press("escape", "escape")
+            app._open_fn(new_body="SELECT 1 AS X FROM records")
+            body = app.active_sql_editor()
+            body.focus()
+            await pilot.press("ctrl+shift+f")
+            assert body.text == "select 1 as X\nfrom records"
+            assert not session.functions_for() and not session.history
+
+        restored = Session()
+        assert restored.formatting_profile("postgres").always_as
+        assert restored.formatting_profile("postgres").format_as_you_type
+        assert restored.formatting_profile("duckdb").indent_size == 2
+        assert restored.formatting_profile("sqlite").keyword_case == "lower"
+
+    asyncio.run(exercise())
+
+
+def test_format_as_you_type_debounces_real_edits_and_respects_undo():
+    async def exercise():
+        session = Session()
+        session.update_settings(intellisense=False)
+        app = D8RApp(session)
+        async with app.run_test(size=(100, 30)) as pilot:
+            editor = app.editor
+            sql = "select 1 from records where id="
+            editor.load_text(sql)
+            editor.move_cursor(editor.document.end)
+            editor.focus()
+            await pilot.press("1")
+            await pilot.pause(0.5)
+            assert editor.text == sql + "1"
+
+            session.update_settings(formatting={"postgres": replace(
+                DEFAULT_FORMATTING, format_as_you_type=True, keyword_case="upper",
+            )})
+            await pilot.press("left", "right")
+            await pilot.pause(0.5)
+            assert editor.text == sql + "1"
+            await pilot.press("backspace", "2")
+            assert editor.text == sql + "2"
+            await pilot.pause(0.5)
+            assert editor.text == "SELECT 1\nFROM records\nWHERE id=2"
+            assert editor.cursor_location == editor.document.end
+            await pilot.press("ctrl+z")
+            await pilot.pause(0.5)
+            assert editor.text == sql + "2"
+
+            await pilot.press("backspace", "3")
+            replacement = "select 2 from another_table"
+            editor.load_text(replacement)
+            await pilot.pause(0.5)
+            assert editor.text == replacement
+            editor.move_cursor(editor.document.end)
+            await pilot.press("s", "ctrl+comma")
+            await pilot.pause(0.5)
+            assert editor.text == replacement + "s"
+            await pilot.press("escape")
+
+            app._open_fn(new_body=sql)
+            body = app.active_sql_editor()
+            body.move_cursor(body.document.end)
+            body.focus()
+            await pilot.press("4")
+            await pilot.pause(0.5)
+            assert body.text == "SELECT 1\nFROM records\nWHERE id=4"
+            assert not session.functions_for() and not session.history
+
+    asyncio.run(exercise())
 
 
 class Workspace(App):
@@ -192,6 +462,18 @@ def test_format_selected_span_is_one_undoable_edit_on_both_editors():
                 assert editor.text == "select * from tbl"
                 editor.action_undo()
                 assert editor.text == "select * from "
+                original = "select (1)Named from t"
+                profile = replace(DEFAULT_FORMATTING, always_as=True, alias_case="upper")
+                editor.load_text(original)
+                alias = original.index("Named")
+                editor.selection = Selection((0, alias + 1), (0, alias + 4))
+                assert not format_editor(editor, "postgres", profile)
+                editor.move_cursor((0, alias + 2))
+                assert format_editor(editor, "postgres", profile)
+                assert editor.text == "select (1) AS NAMED\nfrom t"
+                assert editor.cursor_location == (0, alias + len(" AS ") + 2)
+                editor.action_undo()
+                assert editor.text == original
                 editor.read_only = True
                 assert not format_editor(editor, "postgres")
             await pilot.pause()

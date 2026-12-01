@@ -27,9 +27,9 @@ def index(tmp_path):
     return snapshot
 
 
-def at(index, sql, schema, dialect='postgres'):
+def at(index, sql, schema, dialect='postgres', **options):
     before, after = sql.split('|')
-    return complete_dbt_sql(index, before + after, len(before), schema, dialect=dialect, manual=True)
+    return complete_dbt_sql(index, before + after, len(before), schema, dialect=dialect, manual=True, **options)
 
 
 def table(name, *columns):
@@ -81,6 +81,18 @@ def test_partial_projection_cannot_rewrite_star_through_a_cte(index):
     # draft, its dependencies, and its effective materialization are complete.
     result = at(index, sql, SchemaContext())
     assert not result.items
+
+
+def test_cte_wildcard_adds_only_the_authored_source(index):
+    sql = "with picked as (select * from {{ ref('model') }}) select picked.*|"
+    result = at(index, sql, SchemaContext(), auto_cte_from=True)
+    item, = result.items
+    assert item.label == 'picked.*'
+    document = sql.replace('|', '')
+    assert document[:item.start] + item.insert + document[result.context.end:] == (
+        "with picked as (select * from {{ ref('model') }}) select p.*  FROM picked AS p")
+    result = at(index, sql, SchemaContext(), auto_cte_from=False)
+    assert result.items[0].label == 'FROM'
 
 
 def test_unaliased_source_projection_append_preserves_template(index):

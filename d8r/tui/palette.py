@@ -142,7 +142,9 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
     result = complete(doc, offset, session.schema, dialect=source.dialect,
                       parameters=tuple(parameters), usage=session.completion_usage(),
                       values=lambda table, column: session.cached_values(source, table, column),
-                      manual=manual)
+                      manual=manual, auto_from=session.completion_auto_from,
+                      auto_cte_from=session.completion_auto_from and session.completion_auto_cte_from,
+                      qualify_columns=session.completion_qualify_columns)
     context = result.context
     value_field = context.value_field if not context.blocked else None
     entries = _completion_entries(result)
@@ -930,9 +932,16 @@ class EditorPane(Vertical):
         if action == "complete_ai" and self.palette.local_completion is not None:
             return False
         if action == "scroll_details":
-            details = self.palette.details
-            return bool(details and details.display and details.max_scroll_y > 0)
+            return self._scrollable_details() is not None
         return super().check_action(action, parameters)
 
+    def _scrollable_details(self) -> VerticalScroll | None:
+        details = self.palette.details
+        if details is not None and details.display and details.max_scroll_y > 0:
+            return details
+        editor = self.editor
+        return editor.scrollable_feedback if isinstance(editor, QueryTextArea) else None
+
     def action_scroll_details(self, lines: int) -> None:
-        self.palette.details.scroll_relative(y=lines, animate=False)
+        if (details := self._scrollable_details()) is not None:
+            details.scroll_relative(y=lines, animate=False)

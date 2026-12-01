@@ -819,6 +819,8 @@ SettingsScreen {
 #workspace-dbt-setting { height: 3; align: left middle; }
 #workspace-dbt-label { width: auto; height: 1; margin-right: 2; }
 
+#formatting-settings Select.-textual-compact > SelectCurrent { border: none; }
+
 #settings-menu {
     height: 1fr;
     background: $surface;

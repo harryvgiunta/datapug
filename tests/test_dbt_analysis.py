@@ -398,6 +398,51 @@ def test_native_advisory_feedback_uses_known_join_types_and_skips_unknowns(diale
     assert not analyze_native_sql("SELECT '{{ not Jinja }}'", dialect, schema).diagnostics
 
 
+@pytest.mark.parametrize('dialect', ['postgres', 'duckdb', 'sqlite'])
+def test_cte_inspection_uses_the_bound_definition_and_output_names(dialect):
+    outer = '"same name" ("Key", details) AS NOT MATERIALIZED (\r\n SELECT 1, custom() /* ) , */\r\n)'
+    inner = '"same name" AS (SELECT 2 AS other)'
+    sql = (f'WITH {outer}\r\nSELECT * FROM "same name" AS outer_ref JOIN '
+           f'(WITH {inner} SELECT * FROM "same name") AS nested ON true;\r\n'
+           'SELECT * FROM main."same name";')
+    result = analyze_native_sql(sql, dialect, SchemaContext())
+    previews = [item for item in result.hovers if item.definition is not None]
+    assert [(sql[item.start:item.end], sql[slice(*item.definition)],
+             [(field.name, field.type) for field in item.fields]) for item in previews] == [
+        ('"same name"', outer, [('Key', 'integer'), ('details', '')]),
+        ('"same name"', outer, [('Key', 'integer'), ('details', '')]),
+        ('outer_ref', outer, [('Key', 'integer'), ('details', '')]),
+        ('"same name"', inner, [('other', 'integer')]),
+        ('"same name"', inner, [('other', 'integer')]),
+    ]
+
+
+def test_cte_inspection_keeps_authored_jinja_and_recursive_unknowns():
+    definition = "staged AS (SELECT 1 AS id FROM {{ ref('upstream') }})"
+    sql = f"{{{{ config(materialized='view') }}}}\r\nWITH {definition} SELECT * FROM staged"
+    previews = [item for item in lint(sql, 'postgres').hovers if item.definition is not None]
+    assert [sql[slice(*item.definition)] for item in previews] == [definition, definition]
+    assert [(field.name, field.type) for field in previews[-1].fields] == [('id', 'integer')]
+
+    definition = 'seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 3)'
+    sql = f'WITH RECURSIVE {definition} SELECT * FROM seq'
+    result = analyze_native_sql(sql, 'postgres', SchemaContext())
+    previews = [item for item in result.hovers if item.definition is not None]
+    assert [sql[slice(*item.definition)] for item in previews] == [definition] * 3
+    assert [(field.name, field.type) for field in previews[-1].fields] == [('n', '')]
+    assert not result.stars
+
+
+def test_with_prefixed_write_inspects_cte_without_replacing_query_output():
+    definition = 'pending AS (SELECT 1 AS id)'
+    sql = f'SELECT 2 AS existing; WITH {definition} DELETE FROM records USING pending WHERE records.id = pending.id'
+    result = analyze_native_sql(sql, 'postgres', SchemaContext())
+    previews = [item for item in result.hovers if item.definition is not None]
+    assert [sql[slice(*item.definition)] for item in previews] == [definition, definition]
+    assert [(field.name, field.type) for field in previews[-1].fields] == [('id', 'integer')]
+    assert [field.column.name for field in result.columns] == ['existing']
+
+
 def test_native_feedback_publishes_without_dbt_or_network(tmp_path, d1_source, d1_harness):
     app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
 
@@ -490,5 +535,65 @@ def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parq
             await feedback_ready(app, pilot)
             assert app._dbt_file['path'] == yaml_path
             assert editor.cursor_location == (4, 0) and editor.has_focus
+
+    asyncio.run(scenario())
+
+
+def test_native_cte_hover_and_selection_show_definition_without_querying_d1(tmp_path, d1_source, d1_harness):
+    app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            before = list(d1_harness.requests)
+            assert not app.session.dbt_enabled
+            definition = 'recent(record_id) AS (\n' + '-- keep this comment\n' * 20 + 'SELECT id FROM records\n)'
+            sql = f'WITH {definition}\nSELECT * FROM recent'
+            editor = app.editor
+            editor.load_text(sql)
+            await feedback_ready(app, pilot)
+            popup = editor.parent.query_one(RelationHover)
+
+            def cell(location):
+                visual = editor.wrapped_document.location_to_offset(location)
+                return (editor.gutter.left + editor.gutter_width + visual.x - editor.scroll_offset.x,
+                        editor.gutter.top + visual.y - editor.scroll_offset.y)
+
+            def assert_preview():
+                assert popup.display and editor.has_focus
+                body = popup._body.content
+                assert isinstance(body, Text)
+                assert definition in body.plain
+                assert 'record_id: integer' in body.plain.lower()
+                assert popup.max_scroll_y > 0
+
+            await pilot.hover(editor, offset=cell((0, len('WITH '))))
+            await pilot.pause()
+            assert_preview()
+            await pilot.press('escape')
+            assert not popup.display
+
+            row = editor.document.line_count - 1
+            start = (row, len('SELECT * FROM '))
+            end = (row, len(editor.document[row]))
+            editor.move_cursor(start)  # Scroll the relation reference into the fixed-height editor pane.
+            await pilot.pause()
+            assert await pilot.mouse_down(editor, offset=cell(start))
+            await pilot.hover(editor, offset=cell(end))
+            await pilot.mouse_up(editor, offset=cell(end))
+            await pilot.pause()
+            assert editor.selected_text == 'recent'
+            assert_preview()
+            await pilot.press('alt+down')
+            await pilot.pause()
+            assert popup.scroll_y > 0 and editor.selected_text == 'recent'
+
+            await pilot.press('right', 'f9')  # Caret immediately after the CTE name.
+            await pilot.pause()
+            assert_preview()
+            editor.load_text('SELECT 1')
+            await feedback_ready(app, pilot)
+            assert not popup.display
+            assert d1_harness.requests == before
 
     asyncio.run(scenario())

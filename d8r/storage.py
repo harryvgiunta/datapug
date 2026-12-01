@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from d8r.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from d8r.credentials import CredentialError, CredentialVault
+from d8r.formatting import normalize_formatting_profiles
 from d8r.keybindings import completion_keymap
 from d8r.source_keys import is_d1_key, profile_key
 from d8r.themes import DEFAULT_THEME, THEMES
@@ -154,6 +155,9 @@ def _settings(value: object) -> dict:
     defaults = {
         "version": 3, "intellisense": True,
         "completion_keys": {},
+        "completion_auto_from": True,
+        "completion_auto_cte_from": True,
+        "completion_qualify_columns": True,
         "entry_screen": False,
         "theme": DEFAULT_THEME,
         "panes": {"results": True, "sql": True, "history": True, "schema": True, "ai": False},
@@ -162,6 +166,7 @@ def _settings(value: object) -> dict:
         "default_rows": 50,
         "value_cache_enabled": True,
         "value_cache_limit": 1000,
+        "formatting": {},
         "ai_auto_accept": False,
         "ai_allow_sample_data": False,
         "ai_allow_schema_refreshes": True,
@@ -176,9 +181,11 @@ def _settings(value: object) -> dict:
     document = defaults | value
     if type(document["version"]) is not int or document["version"] != 3:
         raise ValueError("unsupported settings version (expected 3)")
-    if type(document["intellisense"]) is not bool:
-        raise ValueError("intellisense must be a boolean")
+    for key in ("intellisense", "completion_auto_from", "completion_auto_cte_from", "completion_qualify_columns"):
+        if type(document[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
     document["completion_keys"] = completion_keymap(document["completion_keys"])
+    document["formatting"] = normalize_formatting_profiles(document["formatting"])
     if type(document["entry_screen"]) is not bool:
         raise ValueError("entry_screen must be a boolean")
     if not isinstance(document["theme"], str) or document["theme"] not in THEMES:

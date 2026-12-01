@@ -657,10 +657,21 @@ older builds did not write a durable snapshot that could be recovered retroactiv
 - **Esc** in the query editor pauses SQL suggestions across typing, newlines and
   page changes. Backslash commands still work. Press **Esc** again to resume if
   IntelliSense is enabled in Settings. Neither keypress requests AI completion.
-- Column suggestions use their visible relation alias/qualifier, not just ambiguous
-  columns. SQL-required bare target/USING columns and projection aliases remain bare.
-  FROM/JOIN table acceptance inserts a short collision-free alias, preserving an
-  existing alias and avoiding illegal aliases on DML/DDL targets. Mid-token edits undo once.
+  **Settings → Auto Complete** controls how columns are inserted. By default,
+  accepting the first column in an unbound SELECT generates a short alias and
+  adds its source, for example `SELECT e.employee_id FROM hr.employees AS e`.
+  The caret stays in the projection list. Turn off **Automatically add FROM**
+  to choose the source yourself.
+  Visible CTEs and their projected columns are also available before writing
+  `FROM`. Accepting `picked.*` in a first projection inserts
+  `SELECT p.* FROM picked AS p`. Turn off **Automatically add CTE FROM** to
+  keep CTE suggestions without adding their source; turning off
+  **Automatically add FROM** disables both kinds of automatic source insertion.
+- **Qualify columns** defaults to **always**, using the visible relation alias.
+  Choose **when needed** for bare columns with a single local source. Multiple
+  sources, ambiguous names, and explicitly typed qualifiers keep their prefixes.
+  FROM/JOIN table acceptance still inserts a short collision-free alias, preserving
+  an existing alias and avoiding illegal aliases on DML/DDL targets. Mid-token edits undo once.
   Explorer insertions use the same caret scope and preserve schema-qualified names.
   Typing an alias prefix offers the relation and its qualified fields; a dot narrows
   completion to that relation without duplicating the dot or surrounding quotes.
@@ -722,6 +733,10 @@ Native SQL drafts also receive debounced local syntax annotations and advisory J
 key type warnings, even with dbt disabled. Hover over an underlined error or warning
 for its message. Analysis uses the active dialect and cached schema, skips uncertain
 or unsupported constructs, and never connects, executes, or blocks native Run.
+
+In native SQL and dbt drafts, hover over or select a CTE name at its declaration
+or a relation reference, or press **F9** there. The popup shows the authored SQL
+and inferred output columns and types. Scroll with the mouse or **Alt+Up/Down**.
 
 ### AI completion
 
@@ -786,11 +801,28 @@ to select the word between whitespace boundaries (`orders.order_id` stays togeth
 **Triple-click** to select the whole logical line, including indentation but not its
 newline, even if the line wraps on screen. Click and drag to select a custom range.
 
-In query and function SQL, **Format SQL** indents CTE bodies, lays out clauses and
-join conditions, and puts long SELECT lists on separate lines, including inside
-CTEs and subqueries. It formats the selection, or the whole draft if nothing is
-selected, in one undo step. Table names have a separate syntax color. **Find**
-selects literal matches; Enter / Shift+Enter moves forward / back and wraps.
+**Format SQL** (**Ctrl+Shift+F**) formats the selection or whole SQL draft in one
+undo step, in both the query and function editors. Open **Settings → Code
+Formatting** to edit **Casing**, **Queries**, **Expressions**, **Spacing**, and
+**Indentation**. The form opens on the current dialect; **Dialect profile** lets
+you edit PostgreSQL, DuckDB, or Cloudflare D1 (SQLite) without switching sources.
+The SQL preview updates as you edit the settings, using sample SQL rather than
+your draft.
+**Save profile** applies the selected profile to future Format SQL actions.
+**Reset to defaults** stages the original style for that profile; save to keep it.
+**Format as you type** is off by default. Enable it and save to format query and
+function SQL after a brief typing pause with that dialect's profile. Each format
+is undoable; opening or restoring a draft does not format it.
+
+The default keeps existing case, uses four spaces, and wraps SELECT lists at
+five items, including inside CTEs and subqueries. Formatting does not execute or
+translate SQL. Casing leaves quoted names, literals, comments, and parameters
+alone. **Always use AS for aliases** makes existing aliases explicit; it does
+not invent new names. Unrecognized syntax is left alone when a change cannot be
+made safely.
+
+Table names have a separate syntax color. **Find** selects literal matches;
+Enter / Shift+Enter moves forward / back and wraps.
 Fold arrows appear alongside line numbers for multiline sections. Click an arrow
 or press **Shift+F7** on its line to collapse or expand that section. **Fold/Expand
 All** (**F7**) expands any folds, or collapses the sections when all are expanded.

@@ -70,6 +70,10 @@ class Context:
     projection_append: int | None = None
     predicate_field: Field | None = None
     value_operator: str = ""
+    # CTE declarations are potential sources in a SELECT whose FROM is unwritten.
+    projection_unbound: bool = False
+    # A lone projection can add its source in the same edit, including its qualifier.
+    projection_source_start: int | None = None
 
 
 @dataclass(frozen=True)

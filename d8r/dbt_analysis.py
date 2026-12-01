@@ -20,7 +20,7 @@ import yaml
 from d8r.dbt import DbtError, _UniqueLoader
 from d8r.dbt_index import DbtIndex, DbtResource, template_calls
 from d8r.dbt_lint import call_warnings, select_warnings, types_incompatible
-from d8r.sql import ColumnDef, SchemaContext, SqlError, TableDef, lex_sql, quote_identifier, relation_parts
+from d8r.sql import ColumnDef, SchemaContext, SqlError, TableDef, cte_declarations, lex_sql, quote_identifier, relation_parts
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,7 @@ class Insight:
     fields: tuple[ColumnDef, ...] = ()
     resource_key: str = ""
     note: str = ""
+    definition: tuple[int, int] | None = None  # Half-open span in the authored draft.
 
 
 @dataclass(frozen=True)
@@ -318,6 +319,26 @@ def _relation_insight(start: int, end: int, title: str, fields: tuple[ColumnDef,
         note = f"Preview limited to {_MAX_FIELDS} fields." + (f"\n{note}" if note else "")
     text = _fields_text(title, fields)
     return Insight(start, end, text + (f"\n{note}" if note else ""), title, fields, resource_key, note)
+
+
+def _cte_ends(sql: str, dialect: str) -> dict[int, int]:
+    """Match declared CTE names to their body's closing parenthesis, without rendering SQL."""
+    try:
+        tokens = tuple(t for t in lex_sql(sql, dialect=dialect) if t.kind not in {'whitespace', 'comment'})
+    except SqlError:
+        return {}
+    openings = {opening: tokens[name].start for name, opening in cte_declarations(tokens)}
+    ends: dict[int, int] = {}
+    stack: list[int] = []
+    for i, token in enumerate(tokens):
+        if token.kind != 'symbol':
+            continue
+        if token.text == '(':
+            stack.append(i)
+        elif token.text == ')' and stack:
+            if (start := openings.get(stack.pop())) is not None:
+                ends[start] = token.end
+    return ends
 
 
 def _tag_call(tokens: list[str], name: str) -> bool:
@@ -672,20 +693,26 @@ class _Analysis:
         stars: list[StarExpansion] = []
         uses: list[ColumnUse] = []
         call_details: dict[Insight, Insight] = {}
+        cte_ends = (_cte_ends(sql, self.dialect)
+                    if present and any(token.token_type == TokenType.WITH for token in tokens) else {})
         if warnings is not None and not self.native:
             for warning in call_warnings(statements, tokens, dialect=self.dialect, routines=self.schema.routines):
                 warnings.add(*shadow.span(warning.start, warning.end), warning.message)
         for statement in statements:
-            if not isinstance(statement, exp.Query):
+            dml = isinstance(statement, exp.DML) and bool(cte_ends)
+            if not isinstance(statement, exp.Query) and not dml:
                 continue
-            query = _Projection(self, shadow, hovers if present else None, stars if present else None,
-                                call_details, uses if present else None, rewrite, warnings)
+            query = _Projection(self, shadow, hovers if present else None, stars if present and not dml else None,
+                                call_details, uses if present and not dml else None, rewrite,
+                                None if dml else warnings, cte_ends)
             try:
-                results.append(query.analyze(statement))
+                result = query.analyze(statement)
             except (OptimizeError, RecursionError):
                 if rewrite is not None:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
-                results.append(_Shape())
+                result = _Shape()
+            if not dml:
+                results.append(result)
         if call_details:
             hovers = [call_details.get(hover, hover) for hover in hovers]
         return (results[0] if len(results) == 1 else _Shape(),
@@ -822,10 +849,11 @@ class _Projection:
     def __init__(self, analysis: _Analysis, shadow: _Shadow,
                  hovers: list[Insight] | None, stars: list[StarExpansion] | None,
                  call_details: dict[Insight, Insight], uses: list[ColumnUse] | None,
-                 rewrite: _ColumnRewrite | None, warnings: _Warnings | None) -> None:
+                 rewrite: _ColumnRewrite | None, warnings: _Warnings | None, cte_ends: dict[int, int]) -> None:
         self.analysis, self.shadow = analysis, shadow
         self.hovers, self.stars = hovers, stars
         self.call_details = call_details
+        self.cte_ends = cte_ends
         self.uses, self.rewrite = uses, rewrite
         self.warnings = warnings
         self.outputs: dict[int, _Shape] = {}
@@ -836,10 +864,18 @@ class _Projection:
             raise DbtError('Unsupported or incomplete SQL scope; column bindings cannot be verified.')
         return _Shape()
 
-    def analyze(self, statement: exp.Query) -> _Shape:
+    def analyze(self, statement: exp.Expr) -> _Shape:
+        ctes: list[exp.CTE] = []
+        recursive = False
         for i, node in enumerate(statement.walk()):
-            if i >= _MAX_TOKENS * 2 or isinstance(node, exp.With) and node.recursive:
+            if i >= _MAX_TOKENS * 2:
                 return self.unsupported()
+            if isinstance(node, exp.With) and node.recursive:
+                if self.hovers is None or self.rewrite is not None:
+                    return self.unsupported()
+                recursive = True
+            elif self.cte_ends and isinstance(node, exp.CTE):
+                ctes.append(node)
             if self.rewrite is not None and isinstance(node, exp.Column) and any(
                 not isinstance(part, (exp.Identifier, exp.Star)) for part in node.parts
             ):
@@ -855,7 +891,11 @@ class _Projection:
         statement = statement.unnest() if isinstance(statement, exp.Subquery) else statement
         scopes = traverse_scope(statement)
         if len(scopes) > _MAX_SCOPES:
+            self.cte_hovers(ctes, [])
             return self.unsupported()
+        if recursive:
+            self.cte_hovers(ctes, scopes)
+            return _Shape()  # Do not use recursive output guesses for lineage, lint or star edits.
         for scope in scopes:
             expr = scope.expression
             outer_names = scope.outer_columns
@@ -877,7 +917,59 @@ class _Projection:
             self.outputs[id(expr)] = _renamed(result, outer_names)
             if self.rewrite is not None:
                 self.rewrite.check_output(self.outputs[id(expr)], self.analysis.dialect)
+        self.cte_hovers(ctes, scopes)
         return self.outputs.get(id(statement), _Shape())
+
+    def cte_hovers(self, ctes: list[exp.CTE], scopes: list[Scope]) -> None:
+        if not ctes or self.hovers is None:
+            return
+        by_body: dict[int, Insight] = {}
+        sites: dict[tuple[int, int], Insight] = {}
+        for cte in ctes:
+            alias = cte.args.get('alias')
+            if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
+                continue
+            span = _span(alias.this)
+            if span is None or (end := self.cte_ends.get(span[0])) is None:
+                continue
+            start, stop = self.shadow.span(*span)
+            definition = self.shadow.span(span[0], end)
+            shape = self.outputs.get(id(cte.this), _Shape())
+            fields = tuple(field.column for field in shape.fields)
+            if not fields:
+                fields = tuple(ColumnDef(self.name(col), '') for col in alias.columns if isinstance(col, exp.Identifier))
+            note = ''
+            if shape.limited:
+                note = f'Preview limited to {_MAX_FIELDS} fields.'
+            elif not shape.complete:
+                note = 'Only known output columns are shown.' if fields else 'Output columns could not be inferred.'
+            title = f'CTE {self.shadow.original[start:stop]}'
+            insight = replace(_relation_insight(start, stop, title, fields, note=note), definition=definition)
+            by_body[id(cte.this)] = sites[start, stop] = insight
+            if isinstance(cte.this, exp.SetOperation) and isinstance(cte.parent, exp.With) and cte.parent.recursive:
+                # SQLGlot binds a recursive self-reference to the seed arm.
+                by_body[id(cte.this.this)] = insight
+
+        for scope in scopes:
+            if not scope.cte_sources:
+                continue
+            tables = scope.tables
+            if isinstance(scope.expression, exp.Table):  # FROM/USING of a WITH-prefixed write.
+                tables = [scope.expression, *tables]
+            for table in tables:
+                if not isinstance(table.this, exp.Identifier) or table.db or table.catalog:
+                    continue  # Qualified relation names and function calls cannot refer to a CTE.
+                source = scope.cte_sources.get(table.name)
+                if not isinstance(source, Scope) or (insight := by_body.get(id(source.expression))) is None:
+                    continue
+                alias = table.args.get('alias')
+                for identifier in (table.this, alias.this if isinstance(alias, exp.TableAlias) else None):
+                    if isinstance(identifier, exp.Identifier) and (span := _span(identifier)) is not None:
+                        start, end = self.shadow.span(*span)
+                        sites[start, end] = replace(insight, start=start, end=end)
+        if sites:
+            self.hovers[:] = [hover for hover in self.hovers if (hover.start, hover.end) not in sites]
+            self.hovers.extend(islice(sites.values(), _MAX_TOKENS - len(self.hovers)))
 
     def name(self, node: exp.Identifier) -> str:
         if self.analysis.dialect == "postgres":

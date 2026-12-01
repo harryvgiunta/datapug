@@ -123,17 +123,17 @@ def test_alias_collisions_include_future_visible_sources(schema):
     assert table_item(result).insert == "public.dataset_symbol AS ds3"
 
 
-@pytest.mark.parametrize("marked,expected", [
-    ("SELECT dis|play_name FROM public.dataset_symbol ds", "SELECT ds.display_name FROM public.dataset_symbol ds"),
-    ('SELECT "sel|ect" FROM public.dataset_symbol ds', 'SELECT ds."select" FROM public.dataset_symbol ds'),
-    ("SELECT * FROM public.dataset_symbol ds WHERE dis|play_name = 'x'", "SELECT * FROM public.dataset_symbol ds WHERE ds.display_name = 'x'"),
-    ("UPDATE public.dataset_symbol ds SET display_name = dis|play_name WHERE id = 1", "UPDATE public.dataset_symbol ds SET display_name = ds.display_name WHERE id = 1"),
+@pytest.mark.parametrize("marked,bare,qualified", [
+    ("SELECT dis|play_name FROM public.dataset_symbol ds", "SELECT display_name FROM public.dataset_symbol ds", "SELECT ds.display_name FROM public.dataset_symbol ds"),
+    ('SELECT "sel|ect" FROM public.dataset_symbol ds', 'SELECT "select" FROM public.dataset_symbol ds', 'SELECT ds."select" FROM public.dataset_symbol ds'),
+    ("SELECT * FROM public.dataset_symbol ds WHERE dis|play_name = 'x'", "SELECT * FROM public.dataset_symbol ds WHERE display_name = 'x'", "SELECT * FROM public.dataset_symbol ds WHERE ds.display_name = 'x'"),
+    ("UPDATE public.dataset_symbol ds SET display_name = dis|play_name WHERE id = 1", "UPDATE public.dataset_symbol ds SET display_name = display_name WHERE id = 1", "UPDATE public.dataset_symbol ds SET display_name = ds.display_name WHERE id = 1"),
 ])
-def test_unique_columns_are_qualified_without_losing_suffix(schema, marked, expected):
-    document, result = completion(marked, schema)
-    item = next(item for item in result.items if item.kind == "column")
-    assert accepted(document, result, item)[0] == expected
-
+def test_unique_column_qualification_preference_preserves_suffix(schema, marked, bare, qualified):
+    for qualify, expected in ((False, bare), (True, qualified)):
+        document, result = completion(marked, schema, qualify_columns=qualify)
+        item = next(item for item in result.items if item.kind == "column")
+        assert accepted(document, result, item)[0] == expected
 
 @pytest.mark.parametrize("marked", [
     "INSERT INTO public.dataset_symbol (dis|) VALUES ('x')",
@@ -222,6 +222,7 @@ def test_commands_never_hijack_opaque_sql(marked):
 
 def test_empty_uncached_predicate_retains_request_metadata(schema):
     session = SimpleNamespace(source=SimpleNamespace(dialect="postgres"), schema=schema, history=(),
+                              completion_auto_from=True, completion_auto_cte_from=True, completion_qualify_columns=False,
                               completion_usage=lambda: {}, cached_values=lambda *args: None,
                               schema_cache_info=lambda: "")
     document = "SELECT * FROM public.dataset_symbol WHERE display_name = 'zz"
@@ -233,6 +234,7 @@ def test_empty_uncached_predicate_retains_request_metadata(schema):
 
 def test_opaque_predicate_does_not_expose_value_request(schema):
     session = SimpleNamespace(source=SimpleNamespace(dialect="postgres"), schema=schema, history=(),
+                              completion_auto_from=True, completion_auto_cte_from=True, completion_qualify_columns=False,
                               completion_usage=lambda: {}, cached_values=lambda *args: None,
                               schema_cache_info=lambda: "")
     document = "SELECT * FROM public.dataset_symbol WHERE display_name = /* private"

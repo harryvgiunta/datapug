@@ -179,8 +179,11 @@ def _unqualify_shadow_column(insert: str, markers: Collection[str]) -> tuple[str
 
 
 class DbtTestCompletion:
-    def __init__(self, model: DbtModel, package: str, dialect: str, columns: tuple[ColumnDef, ...]) -> None:
+    def __init__(self, model: DbtModel, package: str, dialect: str, columns: tuple[ColumnDef, ...],
+                 *, qualify_columns: bool = True, auto_cte_from: bool = False) -> None:
         self.model, self.package, self.dialect, self.columns = model, package, dialect, columns
+        self.qualify_columns = qualify_columns
+        self.auto_cte_from = auto_cte_from
         self._column_names = "\n".join(column.name.casefold() for column in columns)
         self._schema_marker = ""
         self._schema = SchemaContext()
@@ -209,10 +212,13 @@ class DbtTestCompletion:
             self._schema_marker = marker
             self._schema = SchemaContext((TableDef(marker, columns=self.columns),))
         schema = self._schema if marker in text else SchemaContext()
-        result = complete(text, offset, schema, dialect=self.dialect, manual=manual)
+        result = complete(text, offset, schema, dialect=self.dialect, manual=manual,
+                          auto_from=False, auto_cte_from=self.auto_cte_from, qualify_columns=self.qualify_columns)
         scoped = any(relation.table == marker and relation.reference == marker for relation in result.context.relations)
         proposals = []
         for item in result.items:
+            if item.kind == "column" and item.table in markers:
+                continue  # An unbound shadow pool column has no authored source.
             start = result.context.start if item.start is None else item.start
             end = result.context.end if item.end is None else item.end
             if any(start < b and end > a for a, b in spans):
@@ -299,7 +305,8 @@ def _resource_table(index: DbtIndex, resource: DbtResource, schema: SchemaContex
 
 
 def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext,
-                     *, dialect: str, manual: bool) -> Completion | None:
+                     *, dialect: str, manual: bool, qualify_columns: bool = True,
+                     auto_cte_from: bool = False) -> Completion | None:
     """Complete the SQL outside template tags using only the two supplied snapshots."""
     if not 0 <= offset <= len(document) or len(document) > _MAX_CHARS or not _JINJA_OPEN.search(document):
         return None
@@ -341,7 +348,8 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     blocked = Completion(Context(offset, offset, blocked=True))
     if any(a <= offset < b for a, b in spans):
         return blocked
-    result = complete(text, offset, _BoundSchema(native=schema, bindings=bindings), dialect=dialect, manual=manual)
+    result = complete(text, offset, _BoundSchema(native=schema, bindings=bindings), dialect=dialect,
+                      manual=manual, auto_from=False, auto_cte_from=auto_cte_from, qualify_columns=qualify_columns)
     context = result.context
     if (context.blocked or context.literal or prefix in context.qualifier.casefold()
             or any(context.start < b and a < context.end for a, b in spans)):
@@ -359,10 +367,10 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             continue
         insert, detail = item.insert, item.detail
         if item.kind == "column" and prefix not in item.label.casefold():
-            insert, marker = _unqualify_shadow_column(insert, bindings)
-            if marker:
-                # Native labels are unqualified only for unambiguous columns.
-                detail = detail.replace(marker, bindings[marker].doc)
+            insert, _ = _unqualify_shadow_column(insert, bindings)
+            if prefix in detail.casefold():
+                for marker, table in bindings.items():
+                    detail = detail.replace(marker, table.doc)
         if any(prefix in value.casefold() for value in (item.label, insert, detail, item.documentation)):
             continue
         if (insert, detail) != (item.insert, item.detail):

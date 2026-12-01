@@ -11,6 +11,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static, TextArea
 from textual.widgets.text_area import Location, Selection
 
+from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
+
 from .sql_layout import LayoutEdit, layout_edits
 
 
@@ -20,12 +22,12 @@ def _mapped(index: int, edits: list[LayoutEdit]) -> int:
         if index < edit.start:
             break
         if index < edit.end:
-            return edit.start + delta + min(index - edit.start, len(edit.whitespace))
-        delta += len(edit.whitespace) - (edit.end - edit.start)
+            return edit.start + delta + min(index - edit.start, len(edit.replacement))
+        delta += len(edit.replacement) - (edit.end - edit.start)
     return index + delta
 
 
-def format_editor(editor: TextArea, dialect: str) -> bool:
+def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = DEFAULT_FORMATTING) -> bool:
     """Format the selection (or document) in one undo step, retaining caret/selection."""
     if editor.read_only:
         return False
@@ -33,13 +35,13 @@ def format_editor(editor: TextArea, dialect: str) -> bool:
     anchor, caret = (doc.get_index_from_location(loc) for loc in editor.selection)
     text = editor.text
     start, end = sorted((anchor, caret)) if anchor != caret else (0, len(text))
-    edits = list(layout_edits(text, dialect, start, end))
+    edits = list(layout_edits(text, dialect, start, end, profile))
     if not edits:
         return False
     pos = edits[0].start
     chunks: list[str] = []
     for edit in edits:
-        chunks.extend((text[pos:edit.start], edit.whitespace))
+        chunks.extend((text[pos:edit.start], edit.replacement))
         pos = edit.end
     first = doc.get_location_from_index(edits[0].start)
     last = doc.get_location_from_index(pos)
