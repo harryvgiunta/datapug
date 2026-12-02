@@ -128,6 +128,28 @@ def test_compile_only_returns_current_artifacts(project, monkeypatch, case):
         assert runtime.dbt_artifact_revision(run) == ()
 
 
+@pytest.mark.parametrize("case", ["unchanged", "wrong-target", "failed"])
+def test_project_compile_never_reports_unverified_artifacts(project, monkeypatch, case):
+    run = _plan(project, "compile-project", model=False)
+    _artifacts(run, invocation=_OLD)
+
+    async def execute(plan, args, events):
+        assert "--select" not in args and "--selector" not in args and "--write-json" in args
+        _event(events, "MainReportVersion", "A001")
+        if case != "unchanged":
+            _artifacts(plan)
+        if case == "wrong-target":
+            file = plan.artifact_dir / "run_results.json"
+            results = json.loads(file.read_bytes())
+            results["args"]["target"] = "elsewhere"
+            file.write_text(json.dumps(results), encoding="utf-8")
+        return int(case == "failed")
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    result = asyncio.run(run.execute())
+    assert not result.artifact_revision and not result.nodes and not result.compiled_sql
+
+
 def test_build_failure_links_to_the_yaml_test_without_echoing_error(project, monkeypatch):
     properties = "models/schema.yml"
     (project / properties).write_text("models:\n- name: report\n  columns:\n  - name: id\n    data_tests:\n    - not_null\n",

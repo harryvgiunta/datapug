@@ -7,7 +7,7 @@ immediately; connection and provider forms retain their explicit Add/Save steps.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from textual import events, on
@@ -43,11 +43,21 @@ MENUS: dict[str, str] = {
     "values": "Value cache",
     "sources": "Data source",
     "workspace": "Workspace Settings",
+    "dbt-preferences": "DBT preferences",
     "formatting": "Code Formatting",
     "autocomplete": "Auto Complete",
     "ai": "AI providers",
     "keys": "Keybindings",
 }
+
+# Model section, stored preference, default choice, opted-in choice.
+_MODEL_SECTIONS = (
+    ("Model config", "config_header", "Inherit project configuration", "Allow inline config()"),
+    ("Inputs", "source_ctes", "Use source() and ref() directly", "Use named input CTEs"),
+    ("Transformations", "transform_ctes", "Keep the query structure", "Prefer named transformation CTEs"),
+    ("Output", "final_cte", "Keep the output query", "Select from a named final CTE"),
+    ("Comments", "section_comments", "Keep existing comments only", "Add short section labels"),
+)
 
 @dataclass(frozen=True)
 class Row:
@@ -224,6 +234,7 @@ class SettingsScreen(ModalScreen[None]):
                       "Values never go to disk and are cleared at exit. Changing these settings clears cached values.",
             "sources": "Connect PostgreSQL, Cloudflare D1 or a local Parquet file. SQL dialect and engine version follow the selected source.",
             "workspace": "Create a dbt project with the setup assistant, or enable dbt for this data source to open an existing project. Disabling dbt suspends project files and tooling without deleting drafts or settings.",
+            "dbt-preferences": f"Model sections for dbt chat in {self.session.source.display}. Changes apply to new drafts only.",
             "autocomplete": "SQL completion preferences apply to all source dialects.",
             "ai": "Provider forms require Save & use to activate changes. Permission toggles save immediately. Schema refreshes control AI metadata lookups, not IDE indexing. "
                   "Test AI Queries checks final drafts and tries up to two SQL repairs. By default the database plans without running. Failed drafts require manual Apply anyway. "
@@ -238,6 +249,7 @@ class SettingsScreen(ModalScreen[None]):
                     "Keys can be reused where the contexts do not overlap.",
         }
         description_widget.update(
+            descriptions[self.menu] if self.menu == "dbt-preferences" else
             f"{descriptions[self.menu]}\nSettings: {self.session.settings_path}\n"
             "Credentials use the system keyring when remembered. Workspaces and chats remain plaintext."
             + (f"\n{self.session.credential_warning}" if self.session.credential_warning else "")
@@ -249,6 +261,7 @@ class SettingsScreen(ModalScreen[None]):
             "values": "enter / click toggle, edit or clear",
             "sources": "enter / click select or add",
             "workspace": "space toggle dbt · ↓ project actions · enter open or create",
+            "dbt-preferences": "enter / click change choice",
             "autocomplete": "enter / click toggle",
             "ai": "enter / click toggle or edit",
             "keys": "enter / click edit IntelliSense shortcuts",
@@ -317,6 +330,10 @@ class SettingsScreen(ModalScreen[None]):
                 )
                 for label, source_id in self.session.source_options()
             ]
+        if self.menu == "dbt-preferences":
+            prefs = self.session.dbt_preferences
+            return [Row(label, enabled if getattr(prefs, key) else default, "dbt-preference", key)
+                    for label, key, default, enabled in _MODEL_SECTIONS]
         if self.menu == "workspace":
             options = self.session.dbt_target_settings(self.session.dbt_project_dir)
             existing = [
@@ -462,6 +479,11 @@ class SettingsScreen(ModalScreen[None]):
 
             self.app.push_screen(CompletionKeyScreen(self.ide, binding), key_saved)
             return
+        elif row.action == "dbt-preference":
+            prefs = asdict(self.session.dbt_preferences)
+            prefs[row.value] = not prefs[row.value]
+            self.ide._capture_workspace()
+            self.ide._dbt_workspace_settings(dbt_preferences=prefs)
         elif row.action == "dbt-setup":
             self.dismiss(None)
             # Run on the app's message pump, not the closing Settings screen's.

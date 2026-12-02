@@ -253,7 +253,7 @@ class YamlForm(Vertical):
     @on(YamlFields.Submitted)
     @on(Button.Pressed, "#yaml-confirm")
     def _submit(self) -> None:
-        if self.finish_edit(explicit=True):
+        if self.finish_edit(explicit=True) and self._pending is None:
             self.query_one(YamlFieldTree).focus()
 
     def on_descendant_blur(self, event: events.DescendantBlur) -> None:
@@ -261,11 +261,13 @@ class YamlForm(Vertical):
             self.call_after_refresh(self._finish_if_left, self._pending)
 
     def _finish_if_left(self, pending: _FieldEdit) -> None:
-        if self._pending is pending and not self.has_focus_within:
+        # A transient loss of focus is never a decision about a table draft.
+        # Page, mode and field navigation settle it explicitly via finish_edit.
+        if self._pending is pending and pending.resource != "Table" and not self.has_focus_within:
             self.finish_edit()
 
     def finish_edit(self, *, explicit: bool = False, next_selection: YamlPath | None = None) -> bool:
-        """Commit valid live fields on navigation. Only a confirmation can delete."""
+        """Settle navigation; a table draft or a deletion requires explicit approval."""
         pending = self._pending
         if pending is None:
             return True
@@ -274,6 +276,12 @@ class YamlForm(Vertical):
         if not explicit and (op == "remove" or not fields.dirty):
             self._close_fields()
             return True
+        table_entry = pending.resource == "Table"
+        if table_entry and not explicit:
+            fields.show_error("Add this table or cancel it before leaving.")
+            if not fields.has_focus_within:
+                fields.query_one("#yaml-table-details" if fields.table_details else "#yaml-value").focus()
+            return False
         try:
             if self._document is not basis:
                 raise YamlFormError("The draft changed. Cancel and select the field again.")
@@ -284,7 +292,10 @@ class YamlForm(Vertical):
                 # Promotion and append run on private snapshots. Only their combined
                 # result goes through the workspace identity guard and undo stack.
                 working = basis.as_named_mapping(pending.promote) if pending.promote is not None else basis
-                if op == "append_named":
+                if table_entry:
+                    after, _ = working.append_table(path, value, fields.table_details)
+                    selected = path
+                elif op == "append_named":
                     after, selected = working.append_named_item(path, value)
                 else:
                     after = working.change(op, path, key=key, kind=kind, value=value)
@@ -301,10 +312,13 @@ class YamlForm(Vertical):
             else:
                 fields.show_error(str(exc))
             return False
-        self._close_fields()
+        if not table_entry or self._document is not basis:
+            self._close_fields()
         if self._document is basis and candidate is not basis:
             self._document = candidate
             target = selected if next_selection is None else next_selection
             self.query_one(YamlFieldTree).show_document(candidate, self._filename, target, keep_folds=True)
             self._sync_tools()
+            if table_entry:
+                self._start(_FieldEdit(candidate, path, "append_named"), "value")
         return True

@@ -137,7 +137,7 @@ def test_target_artifacts_cannot_cross_workspaces_on_the_same_database(tmp_path)
         'select * from "warehouse"."stage"."upstream"')
 
     artifacts("stage", "dev")  # The database guard alone cannot detect this swap.
-    with pytest.raises(DbtError, match=r"not compiled for profile .* --target stage"):
+    with pytest.raises(DbtError, match="not compiled for profile"):
         DbtProject(root, target=stage).render_query(raw, database="warehouse")
 
 

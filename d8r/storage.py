@@ -10,7 +10,7 @@ import json
 import os
 import re
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 import tempfile
 import time
@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from d8r.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from d8r.credentials import CredentialError, CredentialVault
+from d8r.dbt_preferences import DbtPreferences
 from d8r.formatting import normalize_formatting_profiles
 from d8r.keybindings import completion_keymap
 from d8r.source_keys import is_d1_key, profile_key
@@ -27,6 +28,8 @@ from d8r.themes import DEFAULT_THEME, THEMES
 # crashed save. A save is two writes plus one fsync (sub-second), so anything
 # older than a minute is debris, not an in-flight save.
 _STALE_SECONDS = 60.0
+
+_DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 
 
 def data_directory() -> Path:
@@ -845,6 +848,8 @@ def _workspace_document(value: object) -> dict:
         raise ValueError("invalid source workspaces")
     for key, workspace in document["source_workspaces"].items():
         _text(key, "workspace source key", nonempty=True)
+        workspace_fields = {"document_id", "function_draft", "active_view", "dbt_project_dir", "dbt_enabled",
+                            "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path"}
         if isinstance(workspace, dict):
             workspace.setdefault("dbt_project_dir", "")
             # Keep existing configured projects enabled on upgrade; new workspaces opt in.
@@ -852,9 +857,13 @@ def _workspace_document(value: object) -> dict:
             workspace.setdefault("dbt_profiles_path", "")
             workspace.setdefault("dbt_target_override", "")
             workspace.setdefault("dbt_runtime_path", "")
-        _record(workspace, {"document_id", "function_draft", "active_view", "dbt_project_dir", "dbt_enabled",
-                            "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path"},
-                "source workspace")
+            if "dbt_preferences" in workspace:
+                workspace_fields.add("dbt_preferences")
+                prefs = workspace["dbt_preferences"]
+                if (not isinstance(prefs, dict) or prefs.keys() - _DBT_PREFERENCE_FIELDS
+                        or any(type(choice) is not bool for choice in prefs.values())):
+                    raise ValueError("invalid workspace dbt preferences")
+        _record(workspace, workspace_fields, "source workspace")
         _text(workspace["dbt_project_dir"], "dbt project directory")
         _text(workspace["dbt_profiles_path"], "dbt profiles path")
         _text(workspace["dbt_target_override"], "dbt target override")

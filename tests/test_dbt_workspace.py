@@ -19,6 +19,7 @@ from d8r.dbt import DbtError
 from d8r.dbt_analysis import analyze_file
 from d8r.dbt_files import DbtFiles
 from d8r.dbt_index import DbtIndex
+from d8r.dbt_profiles import DbtTargetSettings
 from d8r.dbt_rename import apply_rename, plan_rename
 from d8r.engine import DataSource
 from d8r.sql import SchemaContext
@@ -166,22 +167,21 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             tree.move_cursor(tree_node(tree.root, tables))
             await pilot.pause()
             await pilot.click("#yaml-add")
-            assert app.query_one("#yaml-value", TextArea).has_focus
-            await pilot.press(*"returns: US", "enter")
-            table = (*tables, 1)
-            assert tree.has_focus and tree.cursor_node.data == table
-
-            # No type selector, empty mapping, or trip back up the tree.
-            await pilot.press("a", *"description")
-            await pilot.click("#yaml-value")
-            await pilot.press(*"Refunds", "enter")
-            assert await pilot.click("#yaml-add-child")
-            await pilot.press(*"id", "enter")
-            assert tree.has_focus and tree.cursor_node.data == (*table, "columns", 0)
-            await pilot.press("a", *"data_type")
-            await pilot.click("#yaml-value")
-            await pilot.press(*"bigint")
-            assert await pilot.click("#dbt-close-file")  # Finish the live field, without an Apply click.
+            name = app.query_one("#yaml-value", TextArea)
+            details = app.query_one("#yaml-table-details", TextArea)
+            assert name.has_focus
+            await pilot.press(*"customers", "enter")
+            assert name.has_focus and not name.text and tree.cursor_node.data == tables
+            await pilot.press(*"returns: US", "tab")
+            assert details.has_focus
+            details.load_text("description: Refunds\nidentifier: raw_returns\n"
+                              "columns: [{name: id, data_type: bigint, data_tests: [unique]}]\n"
+                              "config: {tags: [daily]}\ndata_tests: [non_empty]")
+            await pilot.press("ctrl+s")
+            assert name.has_focus and not name.text and not details.text and tree.cursor_node.data == tables
+            await pilot.press(*"discard_me", "escape")
+            assert tree.has_focus and tree.cursor_node.data == tables
+            assert await pilot.click("#dbt-close-file")
             assert app.editor.has_focus and app.editor.file_format == "sql" and app.editor.text == ""
             assert app._document_identity not in {query_page, page}
             edited = next(p["document"] for p in app.session.workspace["pages"] if p["id"] == page)
@@ -189,7 +189,10 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             assert source_entry["name"] == "pending"
             assert source_entry["tables"] == [
                 {"name": "orders"},
-                {"name": "returns: US", "description": "Refunds", "columns": [{"name": "id", "data_type": "bigint"}]},
+                {"name": "customers"},
+                {"name": "returns: US", "description": "Refunds", "identifier": "raw_returns",
+                 "columns": [{"name": "id", "data_type": "bigint", "data_tests": ["unique"]}],
+                 "config": {"tags": ["daily"]}, "data_tests": ["non_empty"]},
             ]
             assert "# Catalog" in edited and "# keep this" in edited
 
@@ -199,6 +202,46 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             assert not toggle.value and app.editor.has_focus and app.editor.text == "checks: [\n"
             app.open_page(page)
             assert app.editor.text == edited and file.read_bytes() == external.encode()
+
+    asyncio.run(scenario())
+
+
+def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_path):
+    root = project(tmp_path)
+    original = "sources:\n- name: elsewhere\n  tables: [{name: events}]\n- name: landing  # keep\n"
+    file = put(root, "models/sources.yml", original)
+
+    async def scenario():
+        app = D8RApp(workspace(tmp_path))
+        async with app.run_test(size=(120, 40)) as pilot:
+            files = await open_home(app, pilot, root)
+            await select(files, pilot, ("file", "models/sources.yml"))
+            await pilot.press("alt+y")
+            tree = app.query_one("#yaml-tree", Tree)
+            source = ("sources", 1)
+            tree.move_cursor(tree_node(tree.root, source))
+            await pilot.press("c", *"events", "tab")
+            name = app.query_one("#yaml-value", TextArea)
+            details = app.query_one("#yaml-table-details", TextArea)
+            assert details.has_focus
+            await pilot.press(*"config: [", "ctrl+s")
+            assert app.query_one("#yaml-error").display and details.text == "config: ["
+            await pilot.click("#yaml-toggle")  # Leaving the field and switching mode must not discard it.
+            assert app.query_one("#yaml-toggle", Switch).value and name.text == "events"
+            assert details.has_focus and details.text == "config: ["
+            details.load_text("identifier: incoming_events")
+            await pilot.click("#dbt-close-file")  # A valid draft isn't a confirmation, either.
+            assert details.text == "identifier: incoming_events" and app.editor.text == original
+            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            assert file.read_bytes() == original.encode()
+
+            await pilot.click("#yaml-apply")
+            assert tree.cursor_node.data == (*source, "tables") and name.has_focus
+            assert yaml.safe_load(app.editor.text)["sources"] == [
+                {"name": "elsewhere", "tables": [{"name": "events"}]},
+                {"name": "landing", "tables": [{"name": "events", "identifier": "incoming_events"}]}]
+            await pilot.press("alt+y", "ctrl+z")  # A blank next entry doesn't block RAW or add a row.
+            assert app.editor.has_focus and app.editor.text == original
 
     asyncio.run(scenario())
 
@@ -348,6 +391,72 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
     asyncio.run(scenario())
 
 
+def test_project_action_recovers_missing_manifest_without_an_open_model(tmp_path, monkeypatch):
+    root = project(tmp_path, extra={"profile": "demo", "config-version": 2, "target-path": "build artifacts"})
+    profiles = put(tmp_path, "private profiles/profiles.yml", """demo:
+  target: dev
+  outputs:
+    dev: &pg {type: postgres, host: 127.0.0.1, port: 1, user: nobody, password: unused,
+              dbname: warehouse, schema: working, threads: 1}
+    stage: {<<: *pg, schema: staging}
+""")
+    monkeypatch.setenv("DBT_POPULATE_CACHE", "false")  # Compile these literal models without a live warehouse.
+    put(root, "models/one.sql", "select 1 as id\n")
+    put(root, "models/two.sql", "select 2 as id\n")
+    output = root / "build artifacts" / "stage"
+
+    async def scenario():
+        app = D8RApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
+        async with app.run_test(size=(145, 55)) as pilot:
+            assert app.set_dbt_project_dir(str(root), target_settings=DbtTargetSettings(str(profiles), "stage"),
+                                           runtime_path=sys.prefix)
+            tree = app.query_one("#dbt-tree", Tree)
+            query = "select 7 as scratch"
+            app.editor.load_text(query)
+            page = app._document_identity
+            problems = app.query_one("#dbt-problems-list", OptionList)
+
+            def notes():
+                return "\n".join(str(problems.get_option_at_index(i).prompt) for i in range(problems.option_count))
+
+            async def review():
+                await select(tree, pilot, ("action", "compile-project"))
+                async with asyncio.timeout(5):
+                    while not app.screen.query_one("#dbt-approve-compile", Button).display:
+                        await pilot.pause(0.05)
+                assert str(output) in str(app.screen.query_one("#dbt-run-target", Static).content)
+
+            async with asyncio.timeout(5):
+                while not app.dbt_authoring.current:
+                    await pilot.pause(0.05)
+            assert "manifest.json" in notes() and "Compile Project" in notes()
+            await review()
+            await pilot.press("escape")
+            assert not (output / "manifest.json").exists()
+            await review()
+            assert await pilot.click("#dbt-approve-compile")
+            async with asyncio.timeout(25):
+                while str(app.screen.query_one("#dbt-run-dismiss", Button).label) != "Close":
+                    await pilot.pause(0.1)
+            report = app.screen.query_one("#dbt-run-nodes", OptionList)
+            assert report.option_count == 2, app.screen.query_one("#dbt-message", Static).content
+            assert await pilot.click("#dbt-run-dismiss")
+            async with asyncio.timeout(5):
+                while not app.dbt_authoring.current:
+                    await pilot.pause(0.05)
+            assert "manifest.json" not in notes()
+            assert app._document_identity == page and app.editor.text == query and not app.session.history
+            manifest_json = json.loads((output / "manifest.json").read_bytes())
+            results = json.loads((output / "run_results.json").read_bytes())
+            assert results["metadata"]["invocation_id"] == manifest_json["metadata"]["invocation_id"]
+            assert {item["unique_id"] for item in results["results"]} == {"model.demo.one", "model.demo.two"}
+            assert results["args"]["target"] == "stage" and not (output.parent / "dev" / "manifest.json").exists()
+            assert app.session.dbt_project(str(root)).render_query("select * from {{ ref('two') }}", database="warehouse") == (
+                'select * from "warehouse"."staging"."two"')
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("legacy", [False, True], ids=["fresh-checkout", "legacy-artifacts"])
 def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkeypatch, legacy):
     root = project(tmp_path, extra={"profile": "demo", "config-version": 2})
@@ -382,7 +491,7 @@ def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkey
             assert await pilot.click(switch)
             async with asyncio.timeout(15):
                 while (not isinstance(app.screen, DbtRunScreen)
-                       or not app.screen.query_one("#dbt-switch-compile", Button).display):
+                       or not app.screen.query_one("#dbt-approve-compile", Button).display):
                     await pilot.pause(0.05)
             assert not artifact.exists() and app.editor.text == raw
             await pilot.press("escape")
@@ -391,9 +500,9 @@ def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkey
             await pilot.pause(0.25)
             assert await pilot.click(switch)
             async with asyncio.timeout(15):
-                while not app.screen.query_one("#dbt-switch-compile", Button).display:
+                while not app.screen.query_one("#dbt-approve-compile", Button).display:
                     await pilot.pause(0.05)
-            assert await pilot.click("#dbt-switch-compile")
+            assert await pilot.click("#dbt-approve-compile")
             async with asyncio.timeout(20):
                 while isinstance(app.screen, DbtRunScreen):
                     await pilot.pause(0.1)
@@ -521,7 +630,6 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
                                         "description": "Synthetic order fields"}) + "\n```"
 
     async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
-        assert all(tool["function"]["name"] == "ask_user" for tool in tools)
         messages.append({"role": "assistant", "content": reply})
         yield AIEvent("text", reply)
 

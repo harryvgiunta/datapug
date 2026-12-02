@@ -1,0 +1,273 @@
+"""Real chat tool exchanges and reviewed project writes; no live AI or warehouse."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import httpx
+import pytest
+from textual.widgets import Button, TextArea
+
+from d8r.ai import client
+from d8r.ai.dbt import DbtAIContext
+from d8r.dbt import DbtError
+from d8r.dbt_files import DbtFile
+from d8r.tui.app import D8RApp
+from d8r.tui.session import Session
+from tests.test_ai_client import completed, delta, event, stream_response, tool_call
+from tests.test_dbt_exchange import project, put
+
+
+def calls(*requests):
+    batch = [tool_call(name, json.dumps(args), index=i, id=f"call_{i}") for i, (name, args) in enumerate(requests)]
+    return stream_response(event(delta(tools=batch)), event(delta(finish="tool_calls")), b"data: [DONE]\n\n")
+
+
+def provider(monkeypatch, respond):
+    def handler(request):
+        body = json.loads(request.content)
+        return respond(body["messages"], {tool["function"]["name"] for tool in body["tools"]})
+    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+def project_app(tmp_path, home):
+    session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
+    session.update_settings(ai=client.AIConfig(base_url="http://localhost:9999/v1", model="test"),
+                            remember_ai_key=False, ai_auto_accept=True)
+    return D8RApp(session)
+
+
+async def send(app, pilot, prompt):
+    await pilot.click("#open-ai")
+    await pilot.pause()
+    app.query_one("#ai-input", TextArea).load_text(prompt)
+    await pilot.click("#ai-send")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@pytest.mark.parametrize("model", [False, True], ids=["pasted-in-chat", "open-model"])
+def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch, model):
+    home = project(tmp_path, model_path="transform")
+    original = "version: 2\nsources:\n  - name: people\n    tables:\n      - name: teams  # keep this\n"
+    declarations = put(home, "transform/sources.yml", original)
+    query = "select * from people.staff as s where s.team = 'people.staff'\n"
+    file = put(home, "transform/active_staff.sql", query) if model else None
+    expected = query.replace("from people.staff", "from {{ source('people', 'staff') }}")
+
+    def respond(messages, tools):
+        if messages[-1]["role"] == "user":
+            assert "stage_dbt_source" in tools
+            if model:
+                assert "test_query" not in tools and "save_function" not in tools
+            return calls(("stage_dbt_source", {"schema": "people", "table": "staff"}))
+        receipt = json.loads(messages[-1]["content"])
+        assert receipt["pending_apply"] and not receipt["saved"]
+        assert receipt["path"] == "transform/sources.yml"
+        sql = query.replace("from people.staff", "from " + receipt["source_expression"])
+        return stream_response(completed(f"```sql\n{{{{ config(materialized='view') }}}}\n\n{sql}```"))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        async with app.run_test(size=(155, 60)) as pilot:
+            if model:
+                app.open_dbt_file(str(home), "transform/active_staff.sql")
+            await pilot.pause()
+            page, before = app._document_identity, app.editor.text
+            await send(app, pilot, ("" if model else query) + "Convert this to dbt and add sources based on schema")
+            button = app.query_one("#ai-apply", Button)
+            assert app.ai_panel.chat is not None
+            assert not button.disabled, app.ai_panel.chat.status_text
+            diff = app.query_one("#ai-proposal", TextArea).text
+            assert "transform/sources.yml" in diff and "{{ source('people', 'staff') }}" in diff
+            assert declarations.read_text() == original and app.editor.text == before
+            assert file is None or file.read_text() == query
+            await pilot.click(button)
+            await pilot.pause()
+            assert app.editor.text == expected and app._document_identity == page
+            assert declarations.read_text() == original + "      - name: staff\n"
+            if model:
+                assert file is not None and file.read_text() == expected
+            else:
+                assert not list(home.rglob("*.sql"))
+                assert next(p for p in app.session.workspace["pages"] if p["id"] == page)["document"] == expected
+            assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_yaml_file_tool_applies_without_model_or_sql_fence(tmp_path, monkeypatch):
+    home = project(tmp_path)
+    path = "selectors.yaml"
+    original = "# keep comment\nselectors:\n  - name: staffing\n    description: Old\n"
+    file = put(home, path, original)
+
+    def respond(messages, tools):
+        if messages[-1]["role"] == "user":
+            return calls(("read_dbt_yaml", {"path": path}))
+        result = json.loads(messages[-1]["content"])
+        if "text" in result:
+            assert result["text"] == original
+            return calls(("edit_dbt_yaml", {"path": path, "old_text": "description: Old", "new_text": "description: Reviewed"}))
+        assert result["pending_apply"] and not result["saved"]
+        return stream_response(completed("The selector description is ready for review."))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        async with app.run_test(size=(155, 60)) as pilot:
+            app.open_dbt_file(str(home), path)
+            await pilot.pause()
+            await send(app, pilot, "Change the staffing selector description to Reviewed")
+            assert file.read_text() == original
+            button = app.query_one("#ai-apply", Button)
+            assert app.ai_panel.chat is not None
+            assert not button.disabled, app.ai_panel.chat.status_text
+            await pilot.click(button)
+            assert file.read_text() == app.editor.text == original.replace("Old", "Reviewed")
+            assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("origin", ["editor", "pasted"])
+def test_project_defaults_preserve_authored_config_and_ignore_sql_literals(tmp_path, origin):
+    home = project(tmp_path)
+    header = "{{- config(\r\n    meta={'marker': '}}'}, materialized='table'\r\n) -}}\r\n"
+    comment = "-- Example: {{ config(materialized='view') }}\r\n{# model description #}\r\n"
+    query = "select '{{ config() }}' as example, 1 as id\r\n"
+    authored = comment + header + query
+    ctx = scratch(tmp_path, home, document=authored if origin == "editor" else "",
+                  user_request="Convert this model:\n```sql\n" + authored + "```" if origin == "pasted" else "")
+    extra = "  {{ config(materialized='view') }}\r\n\r\n"
+    edited = query.replace("1 as id", "2 as id")
+    proposal = ctx.read_proposal("```sql\r\n" + comment + extra + header + edited + "```")
+    assert proposal is not None and proposal.dbt_document == comment + header + edited
+    if origin == "editor":
+        with pytest.raises(DbtError, match="authored config"):
+            ctx.read_proposal("```sql\n" + extra + edited + "```")
+    else:
+        native = ctx.read_proposal("```sql\n" + query + "```")
+        assert native is not None and native.kind == "document" and native.body == query.rstrip("\r\n")
+
+
+def test_explicit_model_config_uses_pinned_workspace_preference(tmp_path):
+    home = project(tmp_path)
+    session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
+    state = session.workspace["source_workspaces"][session.source_key()]
+    state["dbt_preferences"] = {"config_header": True, "source_ctes": True, "final_cte": True}
+    ctx = DbtAIContext(session, session.active_id, None, str(home), DbtFile("", ""), None, None,
+                       ask_user=None, save_guard=lambda: None, read_file=lambda project, path: project.read(path))
+    model = "{{ config(materialized='table') }}\nwith final as (select 1) select * from final\n"
+    proposal = ctx.read_proposal("```sql\n" + model + "```")
+    assert proposal is not None and proposal.dbt_document == model
+    assert ctx.validate_replacement(proposal) is None
+    state["dbt_preferences"]["config_header"] = False
+    assert ctx.validate_replacement(proposal) is not None
+
+
+def scratch(tmp_path, home, *, reader=None, document="select 1", user_request=""):
+    session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
+    return DbtAIContext(session, session.active_id, None, str(home), DbtFile(document, ""), None, None,
+                        ask_user=None, save_guard=lambda: None,
+                        read_file=reader or (lambda project, path: project.read(path, missing=True)), user_request=user_request)
+
+
+async def invoke(ctx, name, **kwargs):
+    return json.loads(await ctx.call_tool(name, kwargs))
+
+
+def test_yaml_tool_rejects_unsafe_paths_invalid_edits_and_stale_files(tmp_path):
+    home = project(tmp_path)
+    path = "models/custom.yaml"
+    original = "version: 2\r\nnotes: [keep, keep]\r\n"
+    file = put(home, path, original)
+    put(home, ".dbtignore", "secrets/**\n")
+    forbidden = ["secrets/private.yml", "models/profiles.yaml", "target/generated.yml"]
+    for name in forbidden:
+        put(home, name, "key: do-not-share\n")
+    ctx = scratch(tmp_path, home)
+
+    async def scenario():
+        listed = (await invoke(ctx, "list_dbt_yaml"))["paths"]
+        assert path in listed and not set(forbidden).intersection(listed)
+        for name in [*forbidden, "../elsewhere.yml", "models/report.sql"]:
+            result = await invoke(ctx, "read_dbt_yaml", path=name)
+            assert "error" in result and "do-not-share" not in str(result)
+        async def edit(old, new):
+            return await invoke(ctx, "edit_dbt_yaml", path=path, old_text=old, new_text=new)
+        assert "error" in await edit("version: 2", "version: 3")  # No baseline read.
+        assert (await invoke(ctx, "read_dbt_yaml", path=path))["text"] == original
+        assert "error" in await edit("keep", "revise")  # Multiple identical occurrences.
+        assert "error" in await edit("version: 2", "version: [")
+        assert "error" in await edit("version: 2", "version: 2\nversion: 3")
+        assert (await edit("version: 2\n", "version: 2\n# requested\n"))["pending_apply"]
+        assert (await edit("[keep, keep]", "[first, second]"))["pending_apply"]
+        proposal = ctx.read_proposal("Staged both edits.")
+        assert proposal is not None
+        assert len(proposal.dbt_drafts) == 1
+        draft = proposal.dbt_drafts[0]
+        assert draft.before.text == original
+        assert draft.text == "version: 2\r\n# requested\r\nnotes: [first, second]\r\n"
+        assert ctx.validate_replacement(proposal) is None
+        file.write_bytes(b"version: 2\n# concurrent edit\n")
+        assert ctx.validate_replacement(proposal) is not None
+        assert file.read_bytes() == b"version: 2\n# concurrent edit\n"
+
+    asyncio.run(scenario())
+
+
+def test_already_declared_source_pins_yaml_for_sql_only_review(tmp_path):
+    home = project(tmp_path)
+    file = put(home, "models/properties.yaml", "sources: [{name: hr, schema: people, tables: [{name: employee, identifier: staff}]}]\n")
+    ctx = scratch(tmp_path, home)
+
+    async def scenario():
+        receipt = await invoke(ctx, "stage_dbt_source", schema="people", table="staff")
+        assert not receipt["changed"] and not receipt["pending_apply"]
+        assert receipt["source_expression"] == "{{ source('hr', 'employee') }}"
+        sql = "select * from " + receipt["source_expression"] + "\n"
+        proposal = ctx.read_proposal("```sql\n" + sql + "```")
+        assert proposal is not None
+        assert proposal.kind == "dbt" and not proposal.dbt_drafts and proposal.dbt_document == sql
+        assert ctx.validate_replacement(proposal) is None
+        file.write_text("sources: []\n", encoding="utf-8")
+        assert ctx.validate_replacement(proposal) is not None
+
+    asyncio.run(scenario())
+
+
+def test_project_disable_during_read_withholds_yaml_and_revokes_turn(tmp_path):
+    home = project(tmp_path)
+    file = put(home, "models/notes.yaml", "notes: private-content\n")
+    entered, resume = threading.Event(), threading.Event()
+
+    def reader(project, path):
+        contents = project.read(path)
+        entered.set()
+        assert resume.wait(5)
+        return contents
+
+    ctx = scratch(tmp_path, home, reader=reader)
+
+    async def scenario():
+        state = ctx.session.workspace["source_workspaces"][ctx.session.source_key()]
+        task = asyncio.create_task(invoke(ctx, "read_dbt_yaml", path="models/notes.yaml"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            state["dbt_enabled"] = False
+        finally:
+            resume.set()
+        result = await task
+        assert "error" in result and "private-content" not in str(result)
+        state["dbt_enabled"] = True
+        assert "error" in await invoke(ctx, "read_dbt_yaml", path="models/notes.yaml")
+        with pytest.raises(DbtError):
+            ctx.read_proposal("```sql\nselect 2\n```")
+        assert file.read_text() == "notes: private-content\n"
+
+    asyncio.run(scenario())

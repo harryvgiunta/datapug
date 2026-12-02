@@ -153,10 +153,11 @@ class AIProposal:
     original_name: str | None = None
     queries: tuple[AIQuery, ...] = ()
     dbt_drafts: tuple[DbtDraft, ...] = ()
+    dbt_document: str | None = None  # An unlinked query page, never a project filename.
 
     @property
     def kind(self) -> str:
-        if self.dbt_drafts:
+        if self.dbt_drafts or self.dbt_document is not None:
             return "dbt"
         if self.queries:
             return "queries"
@@ -218,6 +219,7 @@ class AIContext:
         self._save_guard = save_guard if parameters is None else None
         self._ask_user = ask_user
         self.saved_functions: dict[str, FnDef] = {}
+        self.created_model = ""  # Committed path for this turn, never restored as authorization.
         # FnDef is frozen (including its tuple parameters); freeze the registry
         # too so tools and Apply compare against the request-start definitions.
         self._functions = MappingProxyType(dict(session.functions_for(source_id)))
@@ -525,7 +527,7 @@ class AIContext:
         return {"answer": answer.strip()}
 
     async def call_tool(self, name: str, args: dict) -> str:
-        failure = ({"saved": False} if name == "save_function" else
+        failure = ({"saved": False} if name in {"save_function", "create_dbt_model"} else
                    {"executed": False} if name == "test_query" else
                    {"explained": False, "analyze": False} if name == "explain_query" else {})
         permission_error = self._read_permission_error(name)
@@ -598,15 +600,7 @@ class AIContext:
                     if query in (fn.name + " " + fn.doc).casefold()
                 ][:15]}
             else:
-                if "parameters" in args:
-                    names, kinds = _function_parameters(args["parameters"])
-                    error = self._validate_function(FnDef(
-                        name=self.function_name or "proposal", params=names, param_types=kinds, body=args["text"],
-                    ))
-                else:
-                    error = self.validate_proposal(args["text"])
-                result = {"valid": error is None, "error": error, "scope": "lexical/template-only",
-                          "note": "Offline only; server syntax, schema, types and execution have not been validated."}
+                result = await self._editor_tool(name, args)
             return json.dumps(result, ensure_ascii=False, default=str)
         except ValueError as exc:
             if name == "validate_sql":
@@ -615,6 +609,19 @@ class AIContext:
         except Exception:
             # Engine/HTTP errors can carry connection details. Never forward them.
             return json.dumps({**failure, "error": "Context lookup failed; check the source in the IDE."})
+
+    async def _editor_tool(self, name: str, args: dict) -> dict:
+        if name != "validate_sql":
+            return {"error": "Unknown or unavailable AI tool."}
+        if "parameters" in args:
+            names, kinds = _function_parameters(args["parameters"])
+            error = self._validate_function(FnDef(
+                name=self.function_name or "proposal", params=names, param_types=kinds, body=args["text"],
+            ))
+        else:
+            error = self.validate_proposal(args["text"])
+        return {"valid": error is None, "error": error, "scope": "lexical/template-only",
+                "note": "Offline only; server syntax, schema, types and execution have not been validated."}
 
     def _schema(self, args: dict) -> dict:
         table_name = args.get("table")

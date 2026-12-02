@@ -141,7 +141,7 @@ class DbtRunScreen(DbtDialog):
                     yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True)
                 yield Button("Cancel", id="dbt-run-dismiss", variant="primary", compact=True)
                 if self._approval is not None:
-                    approve = Button("Compile & Switch", id="dbt-switch-compile", variant="primary", compact=True)
+                    approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True)
                     approve.display = False
                     yield approve
                 rerun = Button("Rerun (Ctrl+R)", id="dbt-run-rerun", compact=True,
@@ -190,10 +190,11 @@ class DbtRunScreen(DbtDialog):
                   else "Not resolved from project profiles")
         selection = f"\nSelection: {run.selector}" if run.selector else ""
         variables = "\nPer-run variable overrides applied" if run.vars_override else ""
+        artifacts = f"\nArtifacts: {run.artifact_dir}" if run.verb == "compile" else ""
         logs = "Temporary for this preview" if run.verb == "show" else str(run.log_dir / "dbt.log")
         self.query_one("#dbt-run-target", Static).update(
             f"Command: dbt {run.verb}{selection}\nRuntime: {run.runtime.label}\n"
-            f"dbt profile / target: {target}{variables}\nProject: {run.root}\nLog: {logs}")
+            f"dbt profile / target: {target}{variables}\nProject: {run.root}{artifacts}\nLog: {logs}")
 
     def _progress(self, text: str) -> None:
         task = self._execution
@@ -209,8 +210,9 @@ class DbtRunScreen(DbtDialog):
             if self._approval is not None:
                 self._message(f"{self._compile_reason}\n"
                               "Compile can connect to the dbt target and evaluate project macros. "
-                              "It will not run or build the model.")
-                approve = self.query_one("#dbt-switch-compile", Button)
+                              "It will not run or build models.")
+                approve = self.query_one("#dbt-approve-compile", Button)
+                approve.label = "Compile Project" if run.project_compile else "Compile & Switch"
                 approve.display = True
                 await self._approval.wait()
                 approve.display = False
@@ -316,7 +318,7 @@ class DbtRunScreen(DbtDialog):
             self.dismiss(replace(self._selection, rerun=True,
                                  vars_override=run.vars_override if run else self._vars_override))
 
-    @on(Button.Pressed, "#dbt-switch-compile")
+    @on(Button.Pressed, "#dbt-approve-compile")
     def _approve_compile(self) -> None:
         if self._approval is not None:
             self._approval.set()
@@ -464,6 +466,64 @@ class DBTScreen(DbtDialog):
             self._message(str(exc))
         else:
             self.dismiss(str(project.root))
+
+
+class DbtCreateScreen(DbtDialog):
+    """Create one file in the project selected when the dialog opened."""
+
+    BINDINGS = [Binding("ctrl+s", "create", "Create", show=False)]
+
+    def __init__(self, ide: D8RApp, home: str, *, model: bool) -> None:
+        super().__init__()
+        self.ide = ide
+        self.home = home
+        self.model = model
+        self._source = ide.session.source
+        self._workspace = ide.session.source_key()
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            title = "New Model" if self.model else "New File"
+            yield Static(f"{title} · {self.home}", markup=False)
+            placeholder = "Model name or project-relative SQL path" if self.model else "Project-relative file path"
+            yield Input(placeholder=placeholder, id="dbt-create-path")
+            if self.model:
+                yield Static("", id="dbt-create-model-dir", markup=False)
+            yield Static("Contents (optional)")
+            yield DraftTextArea(show_line_numbers=True, id="dbt-create-body")
+            yield Static("", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Create (Ctrl+S)", id="dbt-create-submit", variant="primary", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#dbt-create-path", Input).focus()
+        if self.model:
+            try:
+                project = DbtFiles(self.home)
+                directory = project.directories("model-paths", "models")[0].relative_to(project.root)
+            except (DbtError, OSError) as exc:
+                self._message(str(exc))
+            else:
+                self.query_one("#dbt-create-model-dir", Static).update(f"Default model directory: {directory.as_posix()}/")
+
+    @on(Input.Submitted, "#dbt-create-path")
+    @on(Button.Pressed, "#dbt-create-submit")
+    def action_create(self) -> None:
+        session = self.ide.session
+        if (not session.dbt_enabled or session.source is not self._source
+                or not (self.ide._workspace_key == self._workspace == session.source_key())
+                or session.dbt_project_dir != self.home):
+            self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
+            return
+        destination = self.query_one("#dbt-create-path", Input).value
+        body = self.query_one("#dbt-create-body", DraftTextArea).text
+        try:
+            path, _ = self.ide.create_dbt_file(self.home, destination, body, model=self.model)
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+        else:
+            self.dismiss(path)
 
 
 class DbtVarsScreen(DbtDialog):
@@ -912,8 +972,10 @@ class DbtExplorer(Vertical):
         tree.root.set_label(Text(Path(home).name if home else "No dbt project open"))
         actions = tree.root.add("Actions", data="actions", expand="actions" in folders)
         for key, label in (
+            ("new-file", "New File"), ("new-model", "New Model"),
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
             ("rename", "Rename Open Model"),
+            ("compile-project", "Compile Project"),
             ("debug", "Debug dbt Connection"), ("selection", "Run Named dbt Selection"),
             ("results", "Show Last dbt Results"),
             ("vars", "Edit Project Variables"),
@@ -1023,12 +1085,16 @@ class DbtExplorer(Vertical):
             self.run_worker(self._stop_docs(), group="dbt-docs-stop", exit_on_error=False)
         elif value == "docs":
             self._docs()
+        elif value in {"new-file", "new-model"}:
+            self.ide.action_new_dbt_file(model=value == "new-model")
         elif value == "test":
             self.ide.action_create_dbt_test()
         elif value == "reload":
             self.ide.reload_dbt_file()
         elif value == "rename":
             self.ide.action_dbt_rename()
+        elif value == "compile-project":
+            self.ide.action_dbt_compile_project()
         elif value == "debug":
             self.ide.action_dbt_debug()
         elif value == "selection":

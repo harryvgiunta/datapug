@@ -397,6 +397,49 @@ class YamlFormDocument:
 
         return self._checked(expected, [patch]).text, collection + (index,)
 
+    def append_table(self, collection: YamlPath, name: str, details: str) -> tuple[str, YamlPath]:
+        """Build the complete table privately; only the returned text is publishable."""
+        text, path = self.append_named_item(collection, name)
+        if not details.strip():
+            return text, path
+        fragment = YamlFormDocument(details)
+        if fragment.kind(()) != "mapping":
+            raise YamlFormError("Table details must be a YAML mapping of field names to values.")
+        if ("name",) in fragment._nodes:
+            raise YamlFormError("Enter the table name only in the name field.")
+        if not fragment.children(()):
+            if fragment._comments:
+                raise YamlFormError("Include at least one table field with the comments.")
+            return text, path
+
+        doc = YamlFormDocument(text)
+        row = doc._node(path)
+        expected, table = doc._edit_model(path)
+        table.update(fragment._model())
+        notes = tuple(note for _, note in fragment._comments)
+
+        def attach(body: str) -> str:
+            if len(doc.text) + len(body) + body.count("\n") * row.column > _MAX_TEXT:
+                raise _raw("The table would exceed the form's text limit.")
+            patch = doc._append(row, body.replace("\n", "\n" + " " * row.column))
+            before = tuple(note for pos, note in doc._comments if pos < patch[0])
+            after = tuple(note for pos, note in doc._comments if pos >= patch[0])
+            return doc._checked(expected, [patch], comments=before + notes + after).text
+
+        if row.block and fragment._node(()).block:
+            try:
+                return attach(fragment._source.removesuffix("\n")), path
+            except YamlFormError:
+                # Standalone markers or block-scalar chomping may not survive reindentation.
+                pass
+
+        # When styles differ, emit only the validated new fields, never their neighbors.
+        body = yaml.safe_dump(yaml.safe_load(fragment._source), sort_keys=False,
+                              default_flow_style=not row.block, allow_unicode=True).removesuffix("\n")
+        if not row.block:
+            body = body[1:-1]  # Merge the contents of this flow mapping into the new row.
+        return attach("\n".join((*notes, body))), path
+
     def as_named_mapping(self, path: YamlPath) -> YamlFormDocument:
         """Promote one text list item, preserving its literal value; mappings are already usable."""
         node = self._node(path)
@@ -475,8 +518,8 @@ class YamlFormDocument:
                     patches.append((node.entry, node.key_end, _string(key)))
         return self._checked(expected, patches).text
 
-    def _checked(self, expected, patches):
-        """Publish only a snapshot with exactly the requested semantics and original comments."""
+    def _checked(self, expected, patches, *, comments=None):
+        """Publish only a snapshot with exactly the requested semantics and comments."""
         if not patches:
             return self
         source = self._source
@@ -485,7 +528,8 @@ class YamlFormDocument:
         # Deleting the final row exposes the previous line's terminator. Drop
         # it only if that does not also chomp a surviving literal scalar.
         candidates = (source[:-1], source) if not self._source.endswith("\n") and source.endswith("\n") else (source,)
-        comments = tuple(c for _, c in self._comments)
+        if comments is None:
+            comments = tuple(c for _, c in self._comments)
         for candidate_source in candidates:
             candidate = YamlFormDocument(candidate_source.replace("\n", self._eol))
             if candidate._model() == expected and tuple(c for _, c in candidate._comments) == comments:

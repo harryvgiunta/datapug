@@ -18,12 +18,13 @@ from typing import Any, Literal
 
 import yaml
 
-from d8r.dbt import DbtError, DbtProject, _MAX_ARTIFACT, _artifact_directory, _linked, _read_artifact, _safe_root, _yaml
+from d8r.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, _artifact_directory, _linked,
+                     _read_artifact, _safe_root, _yaml)
 from d8r.dbt_files import DbtFile, DbtFiles
 from d8r.dbt_profiles import DbtTarget, DbtTargetSettings
 from d8r.dbt_vars import validate_run_vars
 
-DbtModelCommand = Literal["run", "run-with-deps", "build", "test", "compile", "debug", "show"]
+DbtModelCommand = Literal["run", "run-with-deps", "build", "test", "compile", "compile-project", "debug", "show"]
 _CLI = (sys.executable, "-I", "-c", "from dbt.cli.main import cli; cli()")
 _SELECTOR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,511}")
@@ -193,6 +194,10 @@ class DbtRun:
     vars_override: str = field(default="", repr=False)
 
     @property
+    def project_compile(self) -> bool:
+        return self.verb == "compile" and not self.model_path and not self.selector
+
+    @property
     def args(self) -> tuple[str, ...]:
         return self._args(self.artifact_dir, self.log_dir)
 
@@ -219,14 +224,14 @@ class DbtRun:
             args.extend(("--state", str(self.state_path)))
         if self.verb == "show":
             args.extend(("--inline", _literal_sql(self.preview_sql), "--output", "json", "--limit", str(self.limit)))
-        else:
+        elif not self.project_compile:
             args.extend(("--selector" if self.named_selector else "--select", self.selector))
         return tuple(args)
 
     def _env(self) -> dict[str, str]:
         env = dict(os.environ)
         for name in ("DBT_STATE", "DBT_ARTIFACT_STATE_PATH", "DBT_DEFER_STATE", "DBT_DEFER_TO_STATE",
-                     "DBT_FAVOR_STATE", "DBT_PARTIAL_PARSE_FILE_PATH", "DBT_EXCLUDE", "DBT_SELECT",
+                     "DBT_FAVOR_STATE", "DBT_PARTIAL_PARSE_FILE_PATH", "DBT_EXCLUDE", "DBT_SELECT", "DBT_SELECTOR",
                      "DBT_MODELS", "DBT_QUIET", "DBT_INLINE", "DBT_INLINE_DIRECT", "DBT_ENABLE_LEGACY_LOGGER"):
             env.pop(name, None)
         env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "false"
@@ -312,6 +317,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
                     vars_override: str = "") -> DbtRun:
     vars_override = validate_run_vars(vars_override)
+    if command == "compile-project" and (path or revision or named_selector or state_path or defer or vars_override):
+        raise DbtError("Compile Project uses all saved project files and the workspace target's default variables.")
     project = DbtFiles(discover_dbt_project(home))
     if project.config_error:
         raise DbtError("Invalid dbt_project.yml. Fix its YAML before running dbt.")
@@ -348,7 +355,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         if named_selector not in dbt_named_selectors(str(project.root)):
             raise DbtError("Choose a named selector from selectors.yml.")
         selector = named_selector
-    elif command != "debug" and (command != "show" or path or revision):
+    elif command not in {"debug", "compile-project"} and (command != "show" or path or revision):
         model = project.model(path)
         if model is None:
             raise DbtError("Open a dbt model under the project's configured model-paths.")
@@ -367,7 +374,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     if target is None:
         # Mirror settings discovery: avoid running debug against a stray global profile.
         debug_profiles = project.root if (project.root / "profiles.yml").is_file() else Path.home() / ".dbt"
-    return DbtRun(project.root, "run" if command == "run-with-deps" else command, selector, target, output,
+    verb = "compile" if command == "compile-project" else "run" if command == "run-with-deps" else command
+    return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
                   vars_override=vars_override)
 
@@ -719,14 +727,14 @@ def _artifact_pair(directory: Path, *, parse: bool = False) -> tuple[_Artifact, 
 
 def _compile_inputs(run: DbtRun) -> tuple[_StatKey, ...]:
     # Profile paths may be intentionally external or linked; only stat them, never read credentials here.
-    if not run.model_path or run.target is None:
+    if run.target is None or not (run.model_path or run.project_compile):
         return ()
     try:
-        source = run.root / run.model_path
         config = run.root / "dbt_project.yml"
-        if any(_linked(part) for part in (source, *source.parents, config)):
+        paths = (run.root / run.model_path, config) if run.model_path else (config,)
+        if any(_linked(part) for part in (*paths, *paths[0].parents)):
             return ()
-        inputs = [item.stat() for item in (source, config, run.target.profiles_dir / "profiles.yml")]
+        inputs = [item.stat() for item in (*paths, run.target.profiles_dir / "profiles.yml")]
         return tuple(_stat_key(info) for info in inputs) if all(stat.S_ISREG(info.st_mode) for info in inputs) else ()
     except (OSError, ValueError):
         return ()
@@ -769,7 +777,7 @@ def _before_run(run: DbtRun) -> _Before:
     project = DbtFiles(run.root)
     inputs = _compile_inputs(run) if run.verb == "compile" else ()
     if run.verb == "compile" and not inputs:
-        raise DbtError("Cannot verify the model, project and profile files. Check their paths and permissions.")
+        raise DbtError("Cannot verify the dbt compile inputs. Check the project and profile paths and permissions.")
     if run.model_path:
         _check_source(project, run.model_path, run.source_revision)
     _check_state(run.root, run.artifact_dir, str(run.state_path) if run.state_path else "", run.defer)
@@ -803,7 +811,7 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                 or before.artifacts[0] and manifest_stamp[-1] == before.artifacts[0][0][-1]
                 or before.artifacts[1] and results_stamp[-1] == before.artifacts[1][0][-1]):
             raise ValueError
-        header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
+        header = _metadata(manifest, _ARTIFACT_SCHEMA if run.project_compile else _MANIFEST_SCHEMA, events.invocation)
         _metadata(results, _RESULT_SCHEMA, events.invocation)
         target, args = run.target, _object(results.get("args"))
         profiles_dir = args.get("profiles_dir")
@@ -818,12 +826,16 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
             raise ValueError
         rows = _result_rows(results, manifest)
         if run.verb == "compile":
-            sql = _compiled_sql(run, project, nodes, rows)
+            sql = "" if run.project_compile else _compiled_sql(run, project, nodes, rows)
             revision = (manifest_stamp, results_stamp, before.inputs)
             if not dbt_artifact_current(run, revision):
                 raise ValueError
-            result = replace(result, compiled_sql=sql, artifact_revision=revision,
-                             message="Compiled the saved model.")
+            if run.project_compile:
+                directory = run.artifact_dir.relative_to(run.root).as_posix()
+                result = replace(result, nodes=_report(project, manifest, rows), artifact_revision=revision,
+                                 message=f"Compiled project for target {target.name!r}. Refreshed {directory}/manifest.json and run_results.json.")
+            else:
+                result = replace(result, compiled_sql=sql, artifact_revision=revision, message="Compiled the saved model.")
         else:
             report = _report(project, manifest, rows)
             summary = (f"dbt {run.verb} {'failed' if code else 'completed'} · {len(report):,} node results."
@@ -837,7 +849,9 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
     except DbtError as exc:
         return DbtRunResult(code, message=str(exc))
     except (ValueError, OSError, RecursionError):
-        message = ("No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
+        message = ("No fresh, matching artifacts for this project and target. Check the dbt log and compile again."
+                   if run.project_compile else
+                   "No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
                    if run.verb == "compile" else "No verified node results for this invocation. Check the dbt target and selection.")
         return DbtRunResult(code, message=f"{failure} {message}" if failure else message)
 

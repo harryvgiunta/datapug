@@ -363,18 +363,13 @@ bundled dbt Core environment. An invalid override does not fall back to another
 runtime. Commands inherit your shell environment; PGTUI does not source
 activation scripts.
 
-Use **dbt Compile** in PGTUI, or generate equivalent target-specific artifacts
-from the project home. For example:
-
-```sh
-dbt compile --profiles-dir "<profiles-directory>" --profile analytics --target stage --target-path target/stage --write-json
-```
-
-Replace `analytics` with the project’s profile name and `stage` with the
-workspace’s effective target. Use `<target-path>/<target>` if the project
-configures an artifact root other than `target`. Keep the manifest and run
-results from the same dbt invocation. PGTUI does not fall back to shared
-artifacts or switch the active database connection.
+If PGTUI reports a missing or mismatched `manifest.json`, open **dbt → Files →
+Actions → Compile Project** (`\dbt-compile-project`). No model needs to be open.
+Review the profile, target, and artifact directory, then confirm **Compile Project**.
+dbt compiles the saved project and writes `manifest.json` and `run_results.json`
+to `<target-path>/<target>` (for example, `target/dev`). Close the result dialog
+to refresh dbt metadata. Compilation can connect to the target and evaluate
+project macros; it does not run or build the models or change the native connection.
 
 - Edits to project files, including SQL models, data tests, and YAML, autosave to
   disk after a short pause or when you switch pages. **Pages** remembers opened files
@@ -392,11 +387,13 @@ artifacts or switch the active database connection.
   tags) stay in RAW. Private `profiles.yml` files and generated directories remain
   outside the explorer.
 - To add a dbt source table, select the source and choose **Add Table** (**C**),
-  or select its `tables` list and press **A**. Type the table name and press **Enter**.
-  The new table stays selected: **A** adds a field such as `description`, and **C**
-  adds a named column, creating `columns` if needed. On a column, **A** adds a field
-  such as `data_type`; **C** adds the next column. If a table was previously stored
-  as plain text, adding a field or column keeps that text as its `name`.
+  or select its `tables` list and press **A**. Enter a name and press **Enter** for
+  a name-only table. To include fields such as `identifier`, `description`, `columns`,
+  or `config`, tab to **Optional table details** and enter a YAML mapping. **Ctrl+S**
+  or **Add Table** accepts the whole entry as one undoable change. The name field
+  clears and stays focused on the same source for the next table. **Esc** exits
+  without adding the pending row. You can still select an existing table and use
+  **A** to add a field or **C** to add a named column.
 - **Close File**, beside the YAML filename, returns to the query or SQL model you
   were editing. **Alt+W** does the same with the file editor focused. If no query
   remains in the workspace, a blank one opens. The YAML draft stays in **Pages**.
@@ -573,7 +570,39 @@ uses three bundled skills: [Edit Model](d8r/ai/skills/dbt-edit-model/SKILL.md),
 “Make me 10 tests for this model.” Review the diff and **Apply dbt drafts** to save
 the changes to the project. The assistant does not run models, tests, or dbt.
 
+With dbt enabled and a **Project Home** selected, you can also paste a query into
+chat or the editor and ask **“Convert this to dbt and add sources based on schema.”**
+For a table such as `people.staff`, the assistant can add `staff` under the existing
+`people` source and use `{{ source('people', 'staff') }}` in the query. It reuses
+declared source and table aliases rather than adding a duplicate. If no source file
+exists, it can create `sources.yml` under the configured model path.
+
+You can also ask for edits to other project `.yml` and `.yaml` files by name.
+Review the SQL and YAML together, then choose **Apply dbt drafts**. On an ordinary
+query page, Apply updates the page without creating an unrequested model file.
+Private profiles and ignored or generated files are not available to the YAML tools.
+
+To create a model file immediately, ask **“Create a new dbt model named
+`daily_orders` from this query.”** Chat reports the saved path, adds the model
+to **Pages** and the file explorer, and leaves the original page open. It does
+not require Apply or auto-accept. Existing files are never overwritten, and
+separately requested YAML edits still wait for **Apply dbt drafts**.
+
+**Settings → DBT preferences** controls the sections the assistant uses for new
+model drafts in this workspace. **Model config** defaults to inheriting project
+settings: generated models don't acquire a `{{ config(...) }}` header. Turn it
+on to allow inline config. **Inputs**, **Transformations**, and **Output** control
+whether to request named input, transformation, or final CTEs. **Comments**
+controls generated section headings. Changing preferences doesn't edit existing
+models or change the SQL ↔ dbt switch.
+
 ### Explorer actions
+
+Under **dbt → Files → Actions**, choose **New File** or **New Model**. Enter a
+project-relative filename and optional contents. A bare model name such as
+`daily_orders` creates `daily_orders.sql` in the first configured model directory
+(`models/` by default). **Create** opens the new file for editing without running
+SQL or dbt. Both actions are also available as `\dbt-new-file` and `\dbt-new-model`.
 
 **Create Data Test** opens a manual editor with local SQL and model-column
 IntelliSense (**Ctrl+Space**), without a database connection. Manual and AI-created

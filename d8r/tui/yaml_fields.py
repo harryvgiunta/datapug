@@ -29,8 +29,8 @@ class YamlFields(Vertical):
         Binding("enter", "submit_text", "Apply", show=False, priority=True),
         Binding("shift+enter", "line_break", "Insert newline", show=False, priority=True),
         Binding("escape", "cancel", "Cancel", show=False, priority=True),
-        Binding("tab", "screen.focus_next", "Next field", show=False),
-        Binding("shift+tab", "screen.focus_previous", "Previous field", show=False),
+        Binding("tab", "move_field(1)", "Next field", show=False, priority=True),
+        Binding("shift+tab", "move_field(-1)", "Previous field", show=False, priority=True),
     ]
     DEFAULT_CSS = """
     YamlFields {
@@ -39,6 +39,7 @@ class YamlFields(Vertical):
         #yaml-key { width: 2fr; margin-right: 1; }
         #yaml-kind { width: 11; margin-right: 1; }
         #yaml-value { width: 3fr; height: 1; }
+        #yaml-table-details { height: 3; }
         .field-actions { height: 1; }
         Button { width: auto; min-width: 6; margin-right: 1; }
         #yaml-error { display: none; height: auto; max-height: 3; overflow-y: auto; color: $text-warning; }
@@ -59,6 +60,12 @@ class YamlFields(Vertical):
             yield self._name_input
             yield self._kind_input
             yield self._scalar
+        self._details_label = Static("Optional table details (YAML mapping)", markup=False)
+        self._details = DraftTextArea(placeholder="identifier: raw_orders\ncolumns: [{name: id, data_type: bigint}]",
+                                      tab_behavior="focus", compact=True, id="yaml-table-details",
+                                      tooltip="Enter inserts a line break; Ctrl+S adds the table; Escape cancels")
+        yield self._details_label
+        yield self._details
         with Horizontal(classes="field-actions"):
             yield Button("Apply", id="yaml-apply", variant="primary", compact=True)
             yield Button("Cancel", id="yaml-cancel", compact=True)
@@ -75,6 +82,8 @@ class YamlFields(Vertical):
         self._kind_input.display = resource is None
         self._kind_input.disabled = has_children or resource is not None
         self._scalar.placeholder = f"{resource} name" if resource else "Value"
+        self._details.display = self._details_label.display = resource == "Table"
+        self._details.load_text("")
         self._scalar.load_text(self._initial[2])
         self._scalar.display = kind not in _NO_VALUE
         self._resize_scalar()
@@ -111,8 +120,12 @@ class YamlFields(Vertical):
         return key, kind, "" if kind in _NO_VALUE else self._scalar.text
 
     @property
+    def table_details(self) -> str:
+        return self._details.text if self._details.display else ""
+
+    @property
     def dirty(self) -> bool:
-        return self._initial is not None and self.values() != self._initial
+        return self._initial is not None and (self.values() != self._initial or bool(self.table_details))
 
     def close(self) -> None:
         self.display = False
@@ -123,6 +136,7 @@ class YamlFields(Vertical):
             self._kind_input.disabled = False
             self._name_input.value = ""
             self._scalar.load_text("")
+            self._details.load_text("")
             self.show_error("")
 
     def show_error(self, message: str) -> None:
@@ -153,6 +167,20 @@ class YamlFields(Vertical):
         if action == "cancel" and self._kind_input.expanded:
             return False  # Escape dismisses the type menu first.
         return super().check_action(action, parameters)
+
+    def action_move_field(self, step: int) -> None:
+        if self._details.display:
+            # The workspace suppresses pane traversal. Keep Tab inside this pending table.
+            fields = (self._scalar, self._details, self.query_one("#yaml-apply", Button),
+                      self.query_one("#yaml-cancel", Button))
+            for index, field in enumerate(fields):
+                if field.has_focus:
+                    fields[(index + step) % len(fields)].focus()
+                    return
+        if step > 0:
+            self.screen.focus_next()
+        else:
+            self.screen.focus_previous()
 
     def action_submit_text(self) -> None:
         self.action_apply()

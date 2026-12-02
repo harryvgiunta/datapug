@@ -33,6 +33,7 @@ from d8r.completion.lineage import projection_origins
 from d8r.credentials import CredentialError
 from d8r.dbt import DbtError, DbtProject, has_query_jinja
 from d8r.dbt_files import DbtFiles
+from d8r.dbt_preferences import DbtPreferences
 from d8r.dbt_profiles import DbtTargetSettings
 
 from d8r.engine import (
@@ -380,6 +381,12 @@ class Session:
         """Whether this source workspace may use the dbt integration."""
         state = self.workspace["source_workspaces"].get(self.source_key(), {})
         return state.get("dbt_enabled", bool(state.get("dbt_project_dir")))
+
+    @property
+    def dbt_preferences(self) -> DbtPreferences:
+        """Capture the active source workspace's model-generation preferences."""
+        state = self.workspace["source_workspaces"].get(self.source_key(), {})
+        return DbtPreferences(**state.get("dbt_preferences", {}))
 
     def dbt_target_settings(self, home: str, source_id: str | None = None) -> DbtTargetSettings:
         state = self.workspace["source_workspaces"].get(self.source_key(source_id), {})

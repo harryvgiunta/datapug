@@ -1,0 +1,96 @@
+"""Create new editable dbt project files without replacing files or open drafts."""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from pathlib import Path
+
+from d8r.dbt import DbtError, _relative, _safe_root
+from d8r.dbt_files import DbtFile, DbtFiles, _TREE_LIMIT
+from d8r.dbt_ignore import DbtIgnore
+from d8r.dbt_index import _yaml_document
+
+_MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,127}")
+_MODEL_SUFFIXES = {".sql", ".py"}
+_PROPERTIES_LIMIT = 16 * 1024 * 1024
+
+
+def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored: DbtIgnore) -> None:
+    properties = []
+    for relative in project.paths(ignore_directory=ignored.git_ignored):
+        path = project.root / relative
+        if not any(root in path.parents for root in roots) or ignored.match_file(relative):
+            continue
+        suffix = path.suffix.lower()
+        if suffix in _MODEL_SUFFIXES and path.stem.casefold() == name.casefold():
+            raise DbtError(f"Model {name!r} already exists: {relative}.")
+        if suffix in {".yml", ".yaml"}:
+            properties.append(relative)
+
+    # A versioned model's logical ref() name can differ from every file stem.
+    size = 0
+    for relative in properties:
+        text = project.read(relative).text
+        size += len(text.encode("utf-8"))
+        if size > _PROPERTIES_LIMIT:
+            raise DbtError("Model properties exceed the 16 MiB limit for checking model names.")
+        if not text.strip():
+            continue
+        try:
+            data, _ = _yaml_document(text, relative)
+        except DbtError:
+            # A YAML parser error can echo unrelated project contents into the chat.
+            raise DbtError(f"Cannot check model names in {relative}. Fix its YAML before creating the model.") from None
+        models = data.get("models")
+        for item in models if isinstance(models, list) else ():
+            if (isinstance(item, dict) and item.get("versions") and isinstance(item.get("name"), str)
+                    and item["name"].casefold() == name.casefold()):
+                raise DbtError(f"Versioned model {name!r} already exists: {relative}.")
+
+
+def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,
+                        occupied: Iterable[str] = ()) -> tuple[str, DbtFile]:
+    """Publish a new file and return its canonical editor path and saved revision."""
+    _safe_root(project.root)
+    path = _relative(destination)
+    if path.as_posix() != destination or not path.name or any(part.startswith(".") for part in path.parts):
+        raise DbtError("Choose a project-relative file without dot, hidden, or empty path components.")
+
+    if project.config_error and (model or path.suffix.lower() in _MODEL_SUFFIXES):
+        raise DbtError("Fix dbt_project.yml before creating a model or SQL file.")
+    roots = project.directories("model-paths", "models") if model or path.suffix.lower() in _MODEL_SUFFIXES else ()
+    if model:
+        if len(path.parts) == 1:
+            path = roots[0].relative_to(project.root) / path
+        if not path.suffix:
+            path = path.with_suffix(".sql")
+        if path.suffix.lower() != ".sql":
+            raise DbtError("Choose a .sql filename for the new model.")
+    relative = path.as_posix()
+    absolute = project.editable_path(relative)
+    under_models = any(root in absolute.parents for root in roots)
+    if model and not under_models:
+        raise DbtError("Create the model under a configured model-path.")
+    is_model = under_models and path.suffix.lower() in _MODEL_SUFFIXES
+    if is_model and not _MODEL_NAME.fullmatch(path.stem):
+        raise DbtError("Use letters, digits and underscores for a model name, starting with a letter or underscore.")
+    ignored = DbtIgnore(project)
+    if ignored.match_file(relative):
+        raise DbtError(f"Project ignore rules exclude {relative}.")
+    if absolute.exists():
+        raise DbtError(f"{relative} already exists; nothing was overwritten.")
+
+    folded = Path(relative.casefold())
+    for count, value in enumerate(occupied, start=1):
+        if count > _TREE_LIMIT:
+            raise DbtError("Too many open project files to check for conflicts.")
+        other = _relative(value)
+        other_folded = Path(other.as_posix().casefold())
+        if folded.is_relative_to(other_folded) or other_folded.is_relative_to(folded):
+            raise DbtError(f"{relative} conflicts with an open project page: {value}.")
+        if (is_model and other.suffix.lower() in _MODEL_SUFFIXES and other.stem.casefold() == path.stem.casefold()
+                and any(root in (project.root / other).parents for root in roots)):
+            raise DbtError(f"A model named {path.stem!r} already has an open page: {value}.")
+    if is_model:
+        _check_models(project, roots, path.stem, ignored)
+    return relative, project.save(relative, text, expected="")

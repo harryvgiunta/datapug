@@ -4,8 +4,6 @@ from __future__ import annotations
 import ntpath
 import os
 import re
-import shlex
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -25,10 +23,8 @@ class DbtTarget:
     database: str
 
     def compile_hint(self, directory: Path) -> str:
-        args = ["dbt", "compile", "--profiles-dir", str(self.profiles_dir), "--profile", self.profile,
-                "--target", self.name, "--target-path", directory.as_posix(), "--write-json"]
-        command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-        return f"From the project home, run {command}, then refresh dbt."
+        return (f"Choose dbt → Actions → Compile Project to refresh {directory.as_posix()} "
+                f"for target {self.name!r}.")
 
 
 @dataclass(frozen=True)

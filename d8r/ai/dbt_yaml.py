@@ -1,0 +1,153 @@
+"""Request-local dbt YAML tools. Only the IDE's reviewed Apply writes files."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
+from d8r.ai.context import _tool
+from d8r.dbt import DbtError
+from d8r.dbt_edits import DbtDraft
+from d8r.dbt_files import DbtFile, DbtFiles
+from d8r.dbt_source_edits import plan_source_table
+from d8r.dbt_ignore import DbtIgnore
+
+_SUFFIXES = {".yml", ".yaml"}
+_WINDOW = 12_000
+_MAX_FILE = 512 * 1024
+_MAX_CAPTURE = 2 * 1024 * 1024
+_TEXT = {"type": "string"}
+_OFFSET = {"type": "integer", "minimum": 0, "maximum": 2**31 - 1}
+
+YAML_TOOLS = (
+    _tool("stage_dbt_source", "Register a physical schema and table for review; reuse existing source names, "
+          "table identifiers and declarations. Returns the exact source() expression for the model. Call once "
+          "per requested physical relation; omit path unless the user specified a properties file or the "
+          "destination is ambiguous. Does not save or execute anything.",
+          {"schema": _TEXT, "table": _TEXT, "path": _TEXT}, ("schema", "table")),
+    _tool("list_dbt_yaml", "List editable YAML paths in this project, optionally filtered by path substring. "
+          "Continue with next_offset.", {"query": _TEXT, "offset": _OFFSET}),
+    _tool("read_dbt_yaml", "Read a project-relative YAML file, including earlier staged edits in this turn. "
+          "Continue with next_offset. A missing file returns exists=false and empty text.",
+          {"path": _TEXT, "offset": _OFFSET}, ("path",)),
+    _tool("edit_dbt_yaml", "After read_dbt_yaml, stage an exact text replacement for manual Apply. Supply a "
+          "unique old_text including its indentation. For a missing or empty file use old_text=''. The result "
+          "must be valid YAML. Do not use this tool to register a source; use stage_dbt_source for that.",
+          {"path": _TEXT, "old_text": _TEXT, "new_text": _TEXT}, ("path", "old_text", "new_text")),
+)
+YAML_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in YAML_TOOLS)
+
+
+class DbtYamlTools:
+    def __init__(self, home: str, read_file: Callable[[DbtFiles, str], DbtFile], draft_paths: Iterable[str]) -> None:
+        self.home = home
+        self._read_file = read_file
+        self._draft_paths = tuple(draft_paths)
+        self._before: dict[str, DbtFile] = {}
+        self.drafts: dict[str, DbtDraft] = {}
+        self.used_edit = False  # Even an already-declared source can accompany a dbt SQL conversion.
+
+    @staticmethod
+    def _path(project: DbtFiles, path: str) -> str:
+        if len(path) > 1024 or Path(path).suffix.lower() not in _SUFFIXES:
+            raise DbtError("Choose a project-relative .yml or .yaml file.")
+        return project.editable_path(path).resolve().relative_to(project.root).as_posix()
+
+    def _view(self, project: DbtFiles, path: str) -> DbtFile:
+        if draft := self.drafts.get(path):
+            return DbtFile(draft.text, draft.before.revision, draft.before.bom)
+        if path in self._before:
+            return self._before[path]
+        return self._read_file(project, path)
+
+    def _pin(self, path: str, before: DbtFile) -> DbtFile:
+        if path not in self._before:
+            if (len(before.text) > _MAX_FILE or len(self._before) >= 32
+                    or sum(len(file.text) for file in self._before.values()) + len(before.text) > _MAX_CAPTURE):
+                raise DbtError("The YAML request exceeds its file or text budget. Request a smaller edit.")
+            self._before[path] = before
+        return self._before[path]
+
+    def _stage(self, path: str, before: DbtFile, text: str) -> dict:
+        original = self._pin(path, before)
+        if len(text) > _MAX_FILE:
+            raise DbtError("The edited YAML exceeds the 512 Ki-character limit.")
+        if text == original.text:
+            self.drafts.pop(path, None)
+        else:
+            self.drafts[path] = DbtDraft(path, original, text)
+        self.used_edit = True
+        return {"path": path, "changed": text != before.text, "pending_apply": path in self.drafts, "saved": False}
+
+    def reviewed_revisions(self, project: DbtFiles) -> dict[str, str]:
+        # An unchanged declaration can still be the basis of a new source() call.
+        ignored = DbtIgnore(project)
+        for path in self._before:
+            if ignored.match_file(path):
+                raise DbtError(f"{path} is now ignored by the project.")
+        return {path: before.revision for path, before in self._before.items()}
+
+    def call(self, name: str, args: dict) -> dict:
+        try:
+            project = DbtFiles(self.home)
+        except (DbtError, OSError):
+            raise DbtError("Cannot open the configured dbt project. Check its Project Home in Settings.") from None
+        if name in {"stage_dbt_source", "list_dbt_yaml"}:
+            extra_paths = set(self.drafts)
+            for path in self._draft_paths:
+                try:
+                    extra_paths.add(self._path(project, path))
+                except DbtError:
+                    continue  # A restored page does not grant project file access.
+            if name == "stage_dbt_source":
+                path = self._path(project, args["path"]) if "path" in args else None
+                draft, source_name, table_name = plan_source_table(
+                    project, lambda key: self._view(project, key), args["schema"], args["table"],
+                    path=path, draft_paths=extra_paths,
+                )
+                receipt = self._stage(draft.path, draft.before, draft.text)
+                return {**receipt, "source_expression": "{{ source(" + repr(source_name) + ", " + repr(table_name) + ") }}"}
+            query = args.get("query", "").casefold()
+            ignored = DbtIgnore(project)
+            visible = set(project.paths(ignore_directory=ignored.git_ignored)) | extra_paths
+            paths = sorted((path for path in visible if Path(path).suffix.lower() in _SUFFIXES
+                            and len(path) <= 1024 and query in path.casefold() and not ignored.match_file(path)),
+                           key=str.casefold)
+            offset = args.get("offset", 0)
+            end = offset + 40
+            return {"paths": paths[offset:end], "next_offset": end if end < len(paths) else None}
+
+        path = self._path(project, args["path"])
+        if DbtIgnore(project).match_file(path):
+            raise DbtError("This YAML path is ignored by the dbt project.")
+        if name == "edit_dbt_yaml" and path not in self._before:
+            raise DbtError("Read this YAML path with read_dbt_yaml before editing it.")
+        before = self._view(project, path)
+        if name == "read_dbt_yaml":
+            self._pin(path, before)
+            offset = args.get("offset", 0)
+            end = offset + _WINDOW
+            return {"path": path, "exists": bool(before.revision or before.text), "offset": offset,
+                    "text": before.text[offset:end], "next_offset": end if end < len(before.text) else None}
+
+        old, new = args["old_text"], args["new_text"]
+        if len(old) + len(new) > 64_000 or any(ord(c) < 32 and c not in "\r\n\t" for c in new):
+            raise DbtError("Use at most 64,000 characters of text without control characters.")
+        eol = "\r\n" if "\r\n" in before.text else "\r" if "\r" in before.text else "\n"
+        old, new = (part.replace("\r\n", "\n").replace("\r", "\n").replace("\n", eol) for part in (old, new))
+        start = before.text.find(old)
+        if start < 0 or (not old and before.text) or (old and before.text.find(old, start + 1) != -1):
+            raise DbtError("old_text must match exactly once in the current draft. Read it and include more context.")
+        text = before.text[:start] + new + before.text[start + len(old):]
+        if len(text) > _MAX_FILE:
+            raise DbtError("The edited YAML exceeds the 512 Ki-character limit.")
+        try:
+            # BaseLoader checks syntax and duplicate keys without executing tags or expanding merge keys.
+            document = YAML(typ="base").load(text)
+        except (YAMLError, RecursionError, TypeError, ValueError) as exc:
+            raise DbtError("The edit must leave one valid YAML document without duplicate keys.") from exc
+        if document is None:
+            raise DbtError("The replacement would leave an empty YAML document.")
+        return self._stage(path, before, text)

@@ -190,6 +190,38 @@ def test_first_named_row_in_virtual_root():
     assert item == ("true", 0)
 
 
+@pytest.mark.parametrize("landing", ["- name: landing", "- {name: landing, tables: []}",
+                                     "- name: landing\r\n  tables: # first table", "- name: landing\r\n  tables:\r\n  - old"])
+def test_detailed_table_preserves_source_text_bom_and_newlines(landing):
+    before = "\ufeff# Catalog\r\nsources:\r\n- {name: other, tables: [orders]} # keep\r\n"
+    after = "\r\n# unrelated\r\nversion: 02"
+    doc = YamlFormDocument(before + landing + after)
+    fields = ("identifier: RawOrders\ndescription: |-\n  One\n  Two\ncolumns:\n"
+              "  - name: id\n    data_type: integer\n    tests: [unique]\n"
+              "# owner note\nconfig: {tags: [nightly], meta: {sensitive: false}}\n"
+              "loaded_at_field: updated_at\ndata_tests: [non_empty]\n")
+    text, item = doc.append_table(("sources", 1, "tables"), "orders", fields)
+    assert text.startswith(before) and text.endswith(after) and "\n" not in text.replace("\r\n", "")
+    assert text.count("# owner note") == 1 and text.count("# first table") == landing.count("# first table")
+    if "{" not in landing:
+        assert "description: |-" in text and text.index("# owner note") > text.index("columns:")
+    tables = yaml.safe_load(text)["sources"][1]["tables"]
+    assert tables[item[-1]] == {"name": "orders", **yaml.safe_load(fields)}
+    assert doc.text == before + landing + after
+
+
+@pytest.mark.parametrize(("name", "details"), [("taken", "config: {}"), ("", "identifier: alias"),
+                                                ("new", "- not_a_mapping"), ("new", "columns: ["),
+                                                ("new", "name: other"), ("new", "x: 1\nx: 2"),
+                                                ("new", "config: {meta: 1, meta: 2}")])
+def test_invalid_table_draft_is_atomic(name, details):
+    source = "tables: [taken] # keep\n"
+    doc = YamlFormDocument(source)
+    with pytest.raises(YamlFormError):
+        doc.append_table(("tables",), name, details)
+    assert doc.text == source and doc.children(("tables",)) == (("tables", 0),)
+
+
 def test_only_literal_names_in_target_list_collide():
     doc = YamlFormDocument("a: [legacy, {name: 'NULL'}, {name: true}]\nb: [{name: elsewhere}]\n")
     for duplicate in ("legacy", "NULL"):

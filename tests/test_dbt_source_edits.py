@@ -1,0 +1,131 @@
+"""Source registration is idempotent, project-confined, and produces only drafts."""
+from __future__ import annotations
+
+import pytest
+import yaml
+
+from d8r.dbt import DbtError
+from d8r.dbt_files import DbtFile, DbtFiles
+from d8r.dbt_source_edits import plan_source_table
+from tests.test_dbt_exchange import project, put
+
+
+def test_aliases_comments_and_repeated_requests_use_open_text(tmp_path):
+    root = project(tmp_path, model_path='transform')
+    relative = 'transform/people/properties.yaml'
+    file = put(root, relative, 'version: 2\n')
+    text = ('# keep notes\nversion: 2\nsources:\n  - name: hr\n    schema: people\n'
+            '    description: Caf\u00e9\n    tables:\n      - name: employees  # logical name\n'
+            '        identifier: staff\n        columns: [{name: id}]\n'
+            'models: [{name: existing}]  # mixed properties\n').replace('\n', '\r\n')
+    files = DbtFiles(root)
+    open_file = DbtFile(text, files.read(relative).revision, bom=True)
+
+    def read(path):
+        return open_file if path == relative else files.read(path, missing=True)
+
+    unchanged, source, table = plan_source_table(files, read, 'people', 'staff')
+    assert (source, table) == ('hr', 'employees')
+    assert unchanged.before is open_file and unchanged.text == text
+
+    draft, source, table = plan_source_table(files, read, 'people', 'managers')
+    assert draft.path == relative and draft.before is open_file
+    assert (source, table) == ('hr', 'managers')
+    assert draft.text == text.replace('models:', '      - name: managers\r\nmodels:')
+    open_file = DbtFile(draft.text, open_file.revision, bom=True)
+    repeated, *_ = plan_source_table(files, read, 'people', 'managers')
+    assert repeated.text == repeated.before.text == draft.text
+    assert file.read_bytes() == b'version: 2\n'
+
+
+def test_new_file_in_model_path_and_group_in_staged_file(tmp_path):
+    root = project(tmp_path, model_path='transform/core')
+    put(root, 'models/sources.yml', 'broken: [')  # Outside configured model-paths.
+    files = DbtFiles(root)
+    pending = {}
+
+    def read(path):
+        return pending[path] if path in pending else files.read(path, missing=True)
+
+    draft, source, table = plan_source_table(files, read, 'people', 'staff')
+    assert draft.path == 'transform/core/sources.yml' and draft.before == DbtFile('', '')
+    assert (source, table) == ('people', 'staff')
+    pending[draft.path] = DbtFile(draft.text, '')
+    next_draft, *_ = plan_source_table(files, read, 'sales', 'orders')
+    assert yaml.safe_load(next_draft.text) == {'version': 2, 'sources': [
+        {'name': 'people', 'tables': [{'name': 'staff'}]}, {'name': 'sales', 'tables': [{'name': 'orders'}]}]}
+    assert not (root / draft.path).exists()
+
+
+def test_split_source_requires_unique_destination_and_never_duplicates(tmp_path):
+    root = project(tmp_path)
+    first, second = 'models/a.yml', 'models/b.yaml'
+    put(root, first, 'sources: [{name: people, tables: [{name: staff}]}]\n')
+    staged = DbtFile('sources: [{name: people, tables: [{name: offices}, ]}]\n', '')
+    files = DbtFiles(root)
+
+    def plan(table, path=None):
+        return plan_source_table(files, lambda p: staged if p == second else files.read(p, missing=True),
+                                 'people', table, path=path, draft_paths=[second])
+
+    assert plan('offices')[0].text == staged.text
+    with pytest.raises(DbtError, match='exact YAML'):
+        plan('managers')
+    with pytest.raises(DbtError, match='Conflicting'):
+        plan('staff', second)
+    draft, *_ = plan('managers', second)
+    assert yaml.safe_load(draft.text)['sources'][0]['tables'] == [{'name': 'offices'}, {'name': 'managers'}]
+    assert draft.before is staged
+
+
+@pytest.mark.parametrize(('text', 'message'), [
+    ('sources: [{name: people, schema: other}]', 'different physical schema'),
+    ('sources: [{name: people, tables: [{name: staff, identifier: another}]}]', 'Conflicting'),
+    ('sources: [{name: people, tables: [{name: old, identifier: staff}, {name: staff}]}]', 'Multiple'),
+    ('sources: [{name: people, tables: [{name: boss, identifier: staff}, {name: boss}]}]', 'Conflicting'),
+    ('sources: [{name: people, schema: "{{ var(\'landing\') }}"}]', 'literal'),
+    ('sources: [{name: people, config: {enabled: false}}]', 'disabled'),
+    ('sources: [', 'Invalid YAML'),
+    ('sources: []\nsources: []', 'duplicate keys'),
+    ('defaults: &tables [{name: offices}]\nsources: [{name: people, tables: *tables}]', 'alias'),
+])
+def test_unsafe_bindings_and_edits_fail_closed(tmp_path, text, message):
+    root = project(tmp_path)
+    yaml_file = put(root, 'models/properties.yaml', text)
+    files = DbtFiles(root)
+    with pytest.raises(DbtError, match=message):
+        plan_source_table(files, lambda p: files.read(p, missing=True), 'people', 'staff')
+    assert yaml_file.read_text() == text
+
+
+def test_exact_yaml_target_respects_model_paths_and_ignore_rules(tmp_path):
+    root = project(tmp_path, extra={'target-path': 'models/build'})
+    put(root, '.dbtignore', 'models/private/**\n')
+    for p in ('models/profiles.yml', 'models/private/sources.yaml', 'models/build/sources.yml'):
+        put(root, p, 'invalid: [')
+    files = DbtFiles(root)
+    seen = []
+
+    def read(path):
+        seen.append(path)
+        return files.read(path, missing=True)
+
+    path = 'models/hr/properties.yaml'
+    draft, *_ = plan_source_table(files, read, 'people', 'staff', path=path)
+    assert draft.path == path and seen == [path]
+    for bad in ('../outside.yaml', 'dbt_project.yml', 'models/profiles.yml', 'models/private/sources.yaml',
+                'models/build/sources.yml', 'tests/new.yml', 'models/jobs.sql'):
+        with pytest.raises(DbtError):
+            plan_source_table(files, read, 'people', 'staff', path=bad)
+    assert seen == [path]
+
+
+def test_comment_only_conventional_yaml_is_preserved(tmp_path):
+    root = project(tmp_path)
+    path = 'models/sources.yaml'
+    text = '# reserved for the People team'
+    put(root, path, text)
+    files = DbtFiles(root)
+    draft, *_ = plan_source_table(files, lambda p: files.read(p, missing=True), 'people', 'staff')
+    assert draft.path == path and draft.text.startswith(text + '\n')
+    assert yaml.safe_load(draft.text)['sources'][0]['tables'] == [{'name': 'staff'}]
