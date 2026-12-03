@@ -1,6 +1,7 @@
 """Request-local dbt YAML tools. Only the IDE's reviewed Apply writes files."""
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -8,7 +9,9 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from d8r.ai.context import _tool
+from d8r.ai.dbt_create import fence_echo
 from d8r.dbt import DbtError
+from d8r.dbt_create import project_file_destination
 from d8r.dbt_edits import DbtDraft
 from d8r.dbt_files import DbtFile, DbtFiles
 from d8r.dbt_source_edits import plan_source_table
@@ -38,6 +41,38 @@ YAML_TOOLS = (
           {"path": _TEXT, "old_text": _TEXT, "new_text": _TEXT}, ("path", "old_text", "new_text")),
 )
 YAML_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in YAML_TOOLS)
+
+
+def _validated_yaml(text: str):
+    try:
+        # BaseLoader checks syntax and duplicate keys without executing tags or expanding merge keys.
+        document = YAML(typ="base").load(text)
+    except (YAMLError, RecursionError, TypeError, ValueError) as exc:
+        raise DbtError("The edit must leave one valid YAML document without duplicate keys.") from exc
+    if document is None:
+        raise DbtError("The replacement would leave an empty YAML document.")
+    return document
+
+
+def _property_names(models) -> set[str]:
+    if not isinstance(models, list):
+        raise DbtError("Model companion YAML needs a models list containing literal model names.")
+    names = set()
+    for item in models:
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", name) or name in names:
+            raise DbtError("Model companion YAML needs distinct literal model names.")
+        names.add(name)
+    return names
+
+
+def companion_model_names(text: str) -> set[str]:
+    if len(text) > 64_000 or any(ord(c) < 32 and c not in "\r\n\t" for c in text):
+        raise DbtError("Use at most 64,000 characters of YAML without control characters.")
+    data = _validated_yaml(text)
+    if not isinstance(data, dict):
+        raise DbtError("Model companion YAML must be a properties mapping.")
+    return _property_names(data["models"]) if "models" in data else set()
 
 
 class DbtYamlTools:
@@ -80,6 +115,49 @@ class DbtYamlTools:
             self.drafts[path] = DbtDraft(path, original, text)
         self.used_edit = True
         return {"path": path, "changed": text != before.text, "pending_apply": path in self.drafts, "saved": False}
+
+    def added_model_names(self) -> set[str]:
+        """When naming is delegated, only new declarations count, not unrelated existing models."""
+        names = set()
+        for draft in self.drafts.values():
+            if draft.path == "dbt_project.yml":
+                continue  # Project configuration, not a properties file.
+            after = _validated_yaml(draft.text)
+            if not isinstance(after, dict) or "models" not in after:
+                continue
+            before = _validated_yaml(draft.before.text) if draft.before.text.strip() else None
+            existing = _property_names(before["models"]) if isinstance(before, dict) and "models" in before else set()
+            names.update(_property_names(after["models"]) - existing)
+        return names
+
+    def echo(self, text: str) -> DbtDraft | None:
+        matches = [d for d in self.drafts.values() if fence_echo(d.text, text)]
+        if len(matches) > 1:
+            raise DbtError("Multiple staged YAML files match this fence; specify its path or omit the echo.")
+        return matches[0] if matches else None
+
+    def companion(self, project: DbtFiles, model: str, path: str | None, text: str,
+                  occupied: tuple[str, ...]) -> DbtDraft:
+        """Accept an exact tool echo or create a new companion. Never replace pre-existing YAML from a fence."""
+        if path is None:
+            if match := self.echo(text):
+                return match
+            if self.drafts:
+                # A non-identical fence covering a staged YAML section could be an attempted revision
+                # of that file, not an additional companion. Require an explicit destination.
+                sections = _validated_yaml(text).keys() - {"version"}
+                for draft in self.drafts.values():
+                    staged = _validated_yaml(draft.text)
+                    if isinstance(staged, dict) and sections.intersection(staged):
+                        raise DbtError("The YAML fence overlaps a staged file. Supply yaml_path or use the YAML edit tool.")
+            path = Path(model).with_suffix(".yml").as_posix()
+        key = self._path(project, path)
+        if staged := self.drafts.get(key):
+            if fence_echo(staged.text, text):
+                return staged
+            raise DbtError("The YAML fence conflicts with the tool-staged edit.")
+        key = project_file_destination(project, path, model=False, occupied=occupied)
+        return DbtDraft(key, DbtFile("", ""), text)
 
     def reviewed_revisions(self, project: DbtFiles) -> dict[str, str]:
         # An unchanged declaration can still be the basis of a new source() call.
@@ -143,11 +221,5 @@ class DbtYamlTools:
         text = before.text[:start] + new + before.text[start + len(old):]
         if len(text) > _MAX_FILE:
             raise DbtError("The edited YAML exceeds the 512 Ki-character limit.")
-        try:
-            # BaseLoader checks syntax and duplicate keys without executing tags or expanding merge keys.
-            document = YAML(typ="base").load(text)
-        except (YAMLError, RecursionError, TypeError, ValueError) as exc:
-            raise DbtError("The edit must leave one valid YAML document without duplicate keys.") from exc
-        if document is None:
-            raise DbtError("The replacement would leave an empty YAML document.")
+        _validated_yaml(text)
         return self._stage(path, before, text)

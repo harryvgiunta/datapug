@@ -219,7 +219,6 @@ class AIContext:
         self._save_guard = save_guard if parameters is None else None
         self._ask_user = ask_user
         self.saved_functions: dict[str, FnDef] = {}
-        self.created_model = ""  # Committed path for this turn, never restored as authorization.
         # FnDef is frozen (including its tuple parameters); freeze the registry
         # too so tools and Apply compare against the request-start definitions.
         self._functions = MappingProxyType(dict(session.functions_for(source_id)))

@@ -416,6 +416,30 @@ class Workspace(App):
         self.query_one(FindBar).open(self.query_one("#query", TextArea))
 
 
+def test_enter_carries_only_indent_to_the_left_of_the_replaced_range():
+    async def exercise():
+        app = Workspace()
+        async with app.run_test() as pilot:
+            editor = app.query_one("#body", QueryTextArea)
+            editor.focus()
+            sql = "select\r\n\t  first, second\r\nfrom data"
+            editor.load_text(sql)
+            editor.move_cursor((1, 10))
+            await pilot.press("enter")
+            assert editor.text == "select\r\n\t  first, \r\n\t  second\r\nfrom data"
+            assert editor.cursor_location == (2, 3)
+            await pilot.press("ctrl+z")
+            assert editor.text == sql
+
+            editor.selection = Selection((2, 4), (1, 2))
+            await pilot.press("enter")
+            assert editor.text == "select\r\n\t \r\n\t  data" and editor.cursor_location == (2, 2)
+            await pilot.press("ctrl+z")
+            assert editor.text == sql
+
+    asyncio.run(exercise())
+
+
 def test_format_selected_span_is_one_undoable_edit_on_both_editors():
     async def exercise():
         app = Workspace()

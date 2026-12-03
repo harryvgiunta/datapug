@@ -299,6 +299,7 @@ class Session:
         if self.workspace["document"] is None:
             self.workspace["document"] = ""
         self.workspace_error = self._workspace.error
+        self._workspace_notice = ""
         self.workspace["document_id"] = self.workspace["document_id"] or uuid4().hex
         self._history = [HistoryEntry(**entry) for entry in self.workspace["history"]]
         self._source_history: dict[str, list[HistoryEntry]] = {}
@@ -766,19 +767,32 @@ class Session:
         """Serialize writers, then capture the latest snapshot; no state lock during I/O."""
         with self._workspace_write_lock:
             with self._workspace_lock:
-                document = self.workspace
                 revision = self._workspace_revision
-            if not self.workspace_error and (revision == self._written_workspace_revision
-                                             or document == self._workspace.document):
-                self._written_workspace_revision = revision
-                return
+                if not self.workspace_error and (revision == self._written_workspace_revision
+                                                 or self.workspace == self._workspace.document):
+                    self._written_workspace_revision = revision
+                    return
+                document = deepcopy(self.workspace)
             try:
                 self._workspace.save(document)
             except ValueError as exc:
                 self.workspace_error = str(exc)
                 raise
+            with self._workspace_lock:
+                self.workspace = self._include_workspace_recoveries(self.workspace)
             self._written_workspace_revision = revision
             self.workspace_error = ""
+
+    def _include_workspace_recoveries(self, workspace: dict) -> dict:
+        published = self._workspace.include_recovered_pages(workspace)
+        if published is not workspace:
+            self._workspace_notice = "Another session edited the same page. Open Pages to compare the Recovered copy."
+        return published
+
+    def take_workspace_notice(self) -> str:
+        with self._workspace_lock:
+            notice, self._workspace_notice = self._workspace_notice, ""
+            return notice
 
     def ai_usage(self, source_key: str | None = None) -> dict:
         """Read counters using a stable workspace key, not a reusable source slug."""
@@ -1090,6 +1104,7 @@ class Session:
                     document = {**self.workspace, "sources": {**self.workspace["sources"], key: record}}
                     if source.kind == "parquet":
                         self._workspace.save(document)
+                        document = self._include_workspace_recoveries(document)
                     self.workspace = document
                     self._workspace_revision += 1
                     if source.kind == "parquet":

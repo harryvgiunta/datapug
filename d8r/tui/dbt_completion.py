@@ -11,8 +11,10 @@ from pathlib import Path
 from d8r.completion.catalog import dialect_name, keywords_for
 from d8r.completion.context import _MAX_CHARS, _MAX_TOKENS, _Model, _scan, command_span
 from d8r.completion.engine import complete
+from d8r.completion.index import _Identity
 from d8r.completion.models import Completion, Context
 from d8r.dbt import DbtError, _call, _JINJA_OPEN, _yaml
+from d8r.dbt_analysis import _Analysis
 from d8r.dbt_files import DbtFiles, DbtModel
 from d8r.dbt_index import DbtIndex, DbtResource, _Tag, _calls, _tags
 from d8r.sql import ColumnDef, SchemaContext, TableDef, relation_parts
@@ -240,7 +242,7 @@ class _BoundSchema(SchemaContext):
     """Lookup-only dbt relations on top of an existing immutable native catalog."""
 
     native: SchemaContext
-    bindings: dict[str, TableDef]
+    bindings: dict[str, TableDef] | None = None
 
     def __post_init__(self) -> None:
         # Share the catalog, indexes and routines; never rebuild the column pool
@@ -250,6 +252,8 @@ class _BoundSchema(SchemaContext):
             object.__setattr__(self, field.name, value)
 
     def table_by_name(self, name: str, *, dialect: str = "postgres") -> TableDef | None:
+        if self.bindings is None:
+            return _physical_table(self.native, name, dialect)
         return self.bindings.get(name) or self.native.table_by_name(name, dialect=dialect)
 
 
@@ -281,6 +285,20 @@ def _physical_table(schema: SchemaContext, relation: str, dialect: str) -> Table
     return cache[2].get(identity(relation))
 
 
+@lru_cache(maxsize=1)
+def _projected_columns(index: DbtIndex, native: _Identity[SchemaContext], dialect: str):
+    # Analyze immutable upstream text once per resource/snapshot, including
+    # renamed columns and static ref chains. Never infer a physical name from a ref.
+    schema = _BoundSchema(native=native.value)
+
+    @lru_cache(maxsize=32)
+    def columns(key: str) -> tuple[ColumnDef, ...]:
+        shape = _Analysis(index, dialect, schema).resource(index.resources[key])
+        return tuple(field.column for field in shape.fields)
+
+    return columns
+
+
 def _resource_table(index: DbtIndex, resource: DbtResource, schema: SchemaContext, dialect: str) -> TableDef:
     physical = _physical_table(schema, resource.relation, dialect)
     key = (lambda name: name) if dialect == "postgres" else str.lower
@@ -297,6 +315,13 @@ def _resource_table(index: DbtIndex, resource: DbtResource, schema: SchemaContex
             pass
         else:
             if len(sql) <= _MAX_CHARS:
+                for column in _projected_columns(index, _Identity(schema), dialect)(resource.key):
+                    name = key(column.name)
+                    existing = columns.get(name)
+                    if existing is None or not existing.type and column.type:
+                        columns[name] = replace(existing, type=column.type) if existing else column
+                # Keep explicit names even in an incomplete draft that the full
+                # offline parser cannot resolve; these carry no guessed type.
                 for name in _projection(sql, dialect):
                     columns.setdefault(key(name), ColumnDef(name, ""))
     # Use the real table identity for FK/lineage metadata, never the shadow
@@ -321,6 +346,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     prefix = f"_d{family}_"
     bindings: dict[str, TableDef] = {}
     markers: dict[str | None, str] = {}
+    qualifiers: dict[str, str] = {}
 
     def bind(tag: _Tag) -> str:
         if tag.tokens and tag.tokens[0].text == "config":
@@ -339,6 +365,8 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             marker = markers[key] = prefix + f"{len(markers):x}"
             bindings[marker] = (_resource_table(index, resource, schema, dialect)
                                 if resource and index is not None else TableDef(""))
+            if resource:
+                qualifiers[marker] = document[tag.start:tag.end]
         return markers[key]
 
     projected = _shadow(document, dialect, bind=bind)
@@ -349,9 +377,11 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     if any(a <= offset < b for a, b in spans):
         return blocked
     result = complete(text, offset, _BoundSchema(native=schema, bindings=bindings), dialect=dialect,
-                      manual=manual, auto_from=False, auto_cte_from=auto_cte_from, qualify_columns=qualify_columns)
+                      manual=manual, auto_from=False, auto_cte_from=auto_cte_from, qualify_columns=qualify_columns,
+                      infer_join_keys=True)
     context = result.context
-    if (context.blocked or context.literal or prefix in context.qualifier.casefold()
+    private_qualifier = prefix in context.qualifier.casefold()
+    if (context.blocked or context.literal or private_qualifier and context.join_equality is None
             or any(context.start < b and a < context.end for a, b in spans)):
         return blocked
     items = []
@@ -366,18 +396,30 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             # a dbt properties column list is not an exhaustive projection.
             continue
         insert, detail = item.insert, item.detail
+        label = item.label
+        if item.kind == "join" and qualifiers:
+            # A literal ref is a legal relation qualifier even when its eventual
+            # physical alias is not known. Authored SQL aliases pass through.
+            if prefix in insert or prefix in label:
+                def authored(match: re.Match) -> str:
+                    return qualifiers.get(match[0], match[0])
+                pattern = rf"(?<![\w$]){prefix}[0-9a-f]+(?=\.)"
+                insert, label = re.sub(pattern, authored, insert), re.sub(pattern, authored, label)
+        if start == offset and offset and document[offset - 1] == "}" and insert.startswith("ON"):
+            insert = " " + insert
         if item.kind == "column" and prefix not in item.label.casefold():
             insert, _ = _unqualify_shadow_column(insert, bindings)
             if prefix in detail.casefold():
                 for marker, table in bindings.items():
                     detail = detail.replace(marker, table.doc)
-        if any(prefix in value.casefold() for value in (item.label, insert, detail, item.documentation)):
+        if any(prefix in value.casefold() for value in (label, insert, detail, item.documentation)):
             continue
-        if (insert, detail) != (item.insert, item.detail):
-            item = replace(item, insert=insert, detail=detail)
+        if (label, insert, detail) != (item.label, item.insert, item.detail):
+            item = replace(item, label=label, insert=insert, detail=detail)
         items.append(item)
     # Parser relation/lineage objects may contain private marker names. Only
     # publish facts about the authored caret and its edit, not the shadow scope.
-    editor = Context(context.start, context.end, context.token, context.qualifier, context.quote, context.clause,
+    editor = Context(context.start, context.end, context.token, "" if private_qualifier else context.qualifier,
+                     context.quote, context.clause,
                      statement_start=context.statement_start, statement_end=context.statement_end)
     return Completion(editor, tuple(items), result.signature, result.hint)

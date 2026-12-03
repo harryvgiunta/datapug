@@ -241,7 +241,7 @@ class SettingsScreen(ModalScreen[None]):
                   "Run read-only test queries opts into bounded execution instead; reads can still be expensive. "
                   "PostgreSQL plans may expose schema details and literals. Result samples require Allow Sample Data. "
                   "Sample records per read limits fetched rows. Request timeout caps checks and plans at 30 seconds. "
-                  "Automatically applied edits update validated, unchanged drafts only; they never run queries or save functions. "
+                  "Automatically applied edits can create and update dbt project files as one change. They never run SQL or dbt or save functions. "
                   "AI completion while typing sends the current SQL window and permitted cached schema after an idle pause; "
                   "it never samples rows or auto-applies; SQL literals may contain sensitive data. F4 or Ctrl+Shift+Space requests it manually. "
                   "Disabling reads does not remove data already shared in chat.",
@@ -368,7 +368,7 @@ class SettingsScreen(ModalScreen[None]):
                     "off · offline validation only", "ai-test-queries"),
                 Row("Run read-only test queries", "on · execute when testing" if self.session.ai_allow_query_execution else
                     "off · plan only", "ai-query-execution"),
-                Row("Automatically Apply AI Edits", "on · validated drafts only" if self.session.ai_auto_accept else
+                Row("Automatically Apply AI Edits", "on · includes dbt project files" if self.session.ai_auto_accept else
                     "off · review and Apply manually", "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
                     "off · F4 / Ctrl+Shift+Space requests manually", "ai-completion"),

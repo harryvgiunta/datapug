@@ -947,7 +947,7 @@ def _recover_identifier(document: str, offset: int, scanned: tuple[Token, ...],
 
 
 def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str = "postgres",
-            parameters: tuple[str, ...] = ()) -> Context:
+            parameters: tuple[str, ...] = (), infer_join_keys: bool = False) -> Context:
     """Return completion facts from the caret's statement and legal query scope.
 
     All offsets refer to the original document. Identifier and literal replacement
@@ -1142,6 +1142,12 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         if clause in {"from", "join"} and visible_sources and visible_sources[-1].start > anchor:
             source = visible_sources[-1]
             clause, append = model.source_slot(scope, clause, source_tail, source, last, current, offset)
+            if (infer_join_keys and source_tail == "after_join" and current is not None
+                    and current.end == offset and source.alias is not None and current == tokens[source.alias]
+                    and (current.kind == "word" or _closed_identifier(current.text))):
+                # A bare dbt alias such as `o` can also prefix ON. Keep the
+                # authored identifier when offering a predicate immediately after it.
+                clause, append = source_tail, True
             if append:
                 start = end = offset
                 token = qualifier = quote = ""
@@ -1164,6 +1170,7 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     # A complete field is the left operand of a comparison only when no
     # comparison or arithmetic has already been written in its predicate.
     predicate_field = None
+    join_equality = None
     raw_clause = model.clause(scope, start)[0]
     if raw_clause in {"on", "where", "having"} and not containing and not blocked:
         field_stop = next((i for i in range(anchor + 1, scope.hi) if tokens[i].end > offset), scope.hi)
@@ -1177,6 +1184,15 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                 and (suffix is None or suffix.start >= offset and (
                     suffix.text in {",", ")", ";"} or model.upper(field_stop) in _STOP))):
             predicate_field = model.resolve(begin, field_stop, relations)
+            if infer_join_keys and on_target is not None and predicate_field is None:
+                _, equal = model.identifier(begin, field_stop)
+                if equal > begin and equal < field_stop and tokens[equal].text == "=":
+                    left = model.resolve(begin, equal, relations)
+                    right = model.resolve(equal + 1, field_stop, relations)
+                    # Never offer a cast for part of an arithmetic expression.
+                    if left and (right or equal + 1 == field_stop or previous == equal):
+                        join_equality = (left, right, tokens[field_stop - 1].end)
+                        join_target = on_target
             if predicate_field is None and raw_clause == "having":
                 name, opening = model.identifier(begin, field_stop)
                 if name and opening < field_stop and model.pairs.get(opening) == field_stop - 1:
@@ -1294,4 +1310,4 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    tuple(used), statement_start, statement_end, identifiers,
                    group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table,
                    tuple(projected), projection_tail, projection_append, predicate_field, value_operator,
-                   projection_unbound, projection_source_start)
+                   projection_unbound, projection_source_start, join_equality)

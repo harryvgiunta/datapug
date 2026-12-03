@@ -27,7 +27,6 @@ from textual.timer import Timer
 
 from d8r.ai import client
 from d8r.ai.context import AIContext, AIProposal, AIQuestion
-from d8r.ai.dbt import DbtAIContext
 from d8r.ai.diagnostics import AIDiagnostics
 from d8r.credentials import CredentialError
 from d8r.dbt import DbtError
@@ -659,8 +658,6 @@ class AIChats:
 
 
     def _mutation_status(self, chat: AIChat) -> str:
-        if chat.context is not None and chat.context.created_model:
-            return f"Created dbt model: {chat.context.created_model}. Original page unchanged; nothing executed."
         if chat.context is None or not chat.context.saved_functions:
             return ""
         return ("Saved functions: " + ", ".join(chat.context.saved_functions)
@@ -677,11 +674,11 @@ class AIChats:
             if name in {"save_function", "create_dbt_model"}:
                 error["saved"] = False
             return json.dumps(error)
-        if name in {"save_function", "create_dbt_model"}:
+        if name == "save_function":
             # Mutations never queue behind a shield after cancellation. Guard,
             # commit and receipt run in one event-loop step, without an await
             # inside the synchronous mutation implementation.
-            self.session.busy = "AI model creation running" if name == "create_dbt_model" else "AI function save running"
+            self.session.busy = "AI function save running"
             had_changes = bool(self._mutation_status(chat))
             try:
                 result = await context.call_tool(name, args)
@@ -689,25 +686,17 @@ class AIChats:
                 self.session.busy = ""
             result_fields = json.loads(result)
             if result_fields.get("saved"):
-                if name == "create_dbt_model":
-                    receipt = self._mutation_status(chat)
-                    if not result_fields["workspace_saved"]:
-                        receipt += " The file is on disk, but workspace metadata could not be saved."
-                else:
-                    receipt = f'Saved function "{result_fields["name"]}". Query unchanged; saving does not execute it.'
+                receipt = f'Saved function "{result_fields["name"]}". Query unchanged; saving does not execute it.'
                 chat.transcript += f"PGTUI: {receipt}\n\n"
                 chat.status_text = receipt
-                chat.diagnostics.record("Created model" if name == "create_dbt_model" else "Saved function", receipt)
+                chat.diagnostics.record("Saved function", receipt)
                 confirmation = {"role": "assistant", "content": "PGTUI confirmed: " + self._mutation_status(chat)}
-                if not chat.pending_prompt and chat.messages and chat.messages[-1]["role"] == "assistant":
-                    # A complete fenced answer to an explicitly named creation request.
-                    chat.messages[-1] = {**chat.messages[-1], "content": chat.messages[-1]["content"] + "\n\n" + receipt}
-                elif had_changes:
+                if had_changes:
                     chat.messages[-1] = confirmation
                 else:
                     chat.messages.extend([{"role": "user", "content": chat.pending_prompt}, confirmation])
                 self.persist(chat)
-                if name == "save_function" and hasattr(self.app, "refresh_functions"):
+                if hasattr(self.app, "refresh_functions"):
                     self.app.refresh_functions()
                 self.changed(chat)
             return result
@@ -811,7 +800,7 @@ class AIChats:
         if proposal.kind == "dbt":
             error = self._mutation_guard(chat, generation) or context.validate_replacement(proposal)
             chat.proposal, chat.validation_error = proposal, error
-            chat.status_text = error or "Review the dbt diff, then choose Apply dbt drafts. Nothing will run."
+            chat.status_text = error or "dbt changes ready. Apply all changes saves the entire diff."
             return False
         error = context.validate_replacement(proposal)
         chat.diagnostics.record("Proposal validation (offline lexical/template-only)",
@@ -845,7 +834,7 @@ class AIChats:
 
     @staticmethod
     def _repair_draft_error(previous: AIProposal, candidate: AIProposal | None, context: AIContext) -> str | None:
-        if (candidate is None or candidate.function is not None
+        if (candidate is None or candidate.kind != previous.kind
                 or [q.title for q in candidate.queries] != [q.title for q in previous.queries]):
             return "Repair must return a complete query draft with the same pages, titles and order."
         for old, new in zip(previous.queries, candidate.queries):
@@ -880,15 +869,11 @@ class AIChats:
                 if attempt and not self._repair_current(chat, context, generation):
                     chat.status_text = "Repair stopped: settings or target changed."
                     break
-                # Decoding a linked model proposal can inspect test paths on disk.
-                if chat.target.dbt_file and (error := self._mutation_guard(chat, generation)):
+                # Decoding dbt file proposals can read project files, even from an unlinked page.
+                if chat.target.dbt_home and (error := self._mutation_guard(chat, generation)):
                     chat.status, chat.status_text = "error", error
                     return
                 try:
-                    if not attempt and isinstance(context, DbtAIContext) and (args := context.model_from_final_answer(answer)):
-                        receipt = json.loads(await self._call_tool(chat, context, "create_dbt_model", args, generation))
-                        if not receipt.get("saved"):
-                            raise ValueError(receipt.get("error", "The model file could not be created."))
                     proposal = None if context.saved_functions else context.read_proposal(answer)
                     if attempt and (problem := self._repair_draft_error(chat.proposal, proposal, context)):
                         raise ValueError(problem)
@@ -944,8 +929,7 @@ class AIChats:
                 self._clear_question(chat)
                 chat.request_messages = []
                 self._recover_prompt(chat)
-                if (chat.status == "idle" and chat.proposal is not None
-                        and self.session.ai_auto_accept and not chat.saves_function and chat.proposal.kind != "dbt"):
+                if chat.status == "idle" and chat.proposal is not None and self.session.ai_auto_accept:
                     for panel in self.panels():
                         if panel.snapshot() == chat.target:
                             self.apply(chat, panel, automatic=True)
@@ -969,7 +953,7 @@ class AIChats:
         chat.partial = ""
 
     def apply(self, chat: AIChat, panel: AIPanel, *, automatic: bool = False) -> bool:
-        if (self.chats.get(chat.id) is not chat or chat.worker is not None
+        if (self.closing or self.chats.get(chat.id) is not chat or chat.worker is not None
                 or chat.validation_error is not None or chat.proposal is None or chat.target is None or chat.context is None):
             return False
         if not self._provider_current(chat):
@@ -977,7 +961,7 @@ class AIChats:
             chat.status_text = "AI provider changed. Send a fresh request before applying a proposal."
             self.changed(chat)
             return False
-        if automatic and (chat.saves_function or chat.query_warning or chat.proposal.kind == "dbt"):
+        if automatic and (chat.saves_function or chat.query_warning):
             return False
         if panel.snapshot() != chat.target:
             chat.status_text = "Target changed. History is preserved, but this proposal cannot be applied."
@@ -1027,11 +1011,15 @@ class AIChats:
                                 result if dbt and result else
                                 "Drafts updated; applying does not execute queries or save functions.")
         chat.status_text = ("Function saved. Saving does not execute it." if saves_function else
-                            (result or "dbt changes applied; nothing executed.") if dbt else
+                            ("Auto-applied. " if automatic else "Applied. ") + (result or "dbt changes saved.") if dbt else
                             "Applied despite the failed check. Query not executed." if chat.query_warning else
                             "Query drafts applied. Applying does not execute them.")
         chat.query_warning = None
         chat.transcript += f"PGTUI: {chat.status_text}\n\n"
+        if dbt and chat.messages and chat.messages[-1]["role"] == "assistant":
+            # Give the next turn the IDE's actual receipt, not just the provider's staging instructions.
+            answer = chat.messages[-1]
+            chat.messages[-1] = {**answer, "content": answer["content"] + "\n\nPGTUI: " + chat.status_text}
         self.persist(chat)
         self.changed(chat)
         return True
@@ -1441,7 +1429,7 @@ class AIPanel(Vertical):
 
         yield Static("AI assistant", classes="pane-title", id="ai-title", markup=False)
         yield Static("Document, schema, samples, functions and history may be sent to your configured provider. "
-                     "Query proposals require Apply unless Auto accept is enabled. Explicitly requested function saves may persist directly. "
+                     "Automatically Apply AI Edits also writes proposed dbt project files. Explicitly requested function saves may persist directly. "
                      "Apply and Save never execute SQL; AI read-only checks require opt-in. Clarifications offer options + Other. "
                      "Send during a response interrupts it; completed changes remain.",
                      classes="ai-notice", markup=False)
@@ -1679,7 +1667,7 @@ class AIPanel(Vertical):
         apply = self.query_one("#ai-apply", Button)
         apply.label = ("Apply anyway" if chat.proposal is not None and chat.query_warning else
                        "Save function" if chat.saves_function else
-                       "Apply dbt drafts" if chat.proposal is not None and chat.proposal.kind == "dbt" else
+                       "Apply all changes" if chat.proposal is not None and chat.proposal.kind == "dbt" else
                        "Apply queries" if chat.proposal is not None and chat.proposal.queries else "Apply")
         apply.disabled = (self.busy or chat.proposal is None or stale or not matching
                           or chat.validation_error is not None or guard_error is not None)

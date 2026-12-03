@@ -102,15 +102,20 @@ class YamlForm(Vertical):
         self._filename = filename
         self._show_document(doc)
 
+    def refresh_document(self, text: str) -> None:
+        self._show_document(YamlFormDocument(text), keep_location=True)
+
     def clear_document(self) -> None:
         self._filename = ""
         self._show_document(None)
 
-    def _show_document(self, doc: YamlFormDocument | None) -> None:
+    def _show_document(self, doc: YamlFormDocument | None, *, keep_location: bool = False) -> None:
         self._document = doc
         if self.is_mounted:
             self._close_fields()
-            self.query_one(YamlFieldTree).show_document(doc, self._filename)
+            tree = self.query_one(YamlFieldTree)
+            selection = tree.current_path if keep_location else None
+            tree.show_document(doc, self._filename, selection or (), keep_folds=keep_location)
             self._sync_tools()
 
     def _close_fields(self) -> None:

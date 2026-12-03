@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
+from textual.content import Content
+from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
@@ -20,6 +23,44 @@ from .editing import DraftTextArea
 
 if TYPE_CHECKING:
     from .app import D8RApp
+
+
+def page_title(page: dict) -> str:
+    if link := page.get("dbt_file"):
+        return link["path"]
+    return page["title"] or next((line.strip() for line in page["document"].splitlines() if line.strip()),
+                                 "Untitled query")
+
+
+class PinnedPageTabs(HorizontalScroll):
+    """Page buttons navigate only on activation, never when the saved pins refresh."""
+
+    entries = reactive[tuple[tuple[str, str, str], ...]]((), recompose=True)
+    active_page = reactive("")
+
+    def sync(self, pages: list[dict], active: str) -> None:
+        entries = []
+        for page in pages:
+            if page.get("pinned"):
+                title = " ".join(page_title(page).split())
+                label = Path(title).name if "dbt_file" in page else title
+                entries.append((page["id"], label, title))
+        self.entries = tuple(entries)
+        self.active_page = active
+
+    def compose(self) -> ComposeResult:
+        for page_id, label, title in self.entries:
+            button = Button(Content(label), name=page_id, classes="pinned-page", compact=True, tooltip=Content(title))
+            if page_id == self.active_page:
+                button.add_class("selected")
+                self.call_after_refresh(button.scroll_visible, animate=False)
+            yield button
+
+    def watch_active_page(self, active: str) -> None:
+        for button in self.query(Button):
+            button.set_class(button.name == active, "selected")
+            if button.name == active:
+                button.scroll_visible(animate=False)
 
 
 class CopyPageScreen(ModalScreen[str | None]):

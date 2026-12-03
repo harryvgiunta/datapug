@@ -485,7 +485,7 @@ class DbtCreateScreen(DbtDialog):
         with VerticalScroll(classes="dbt-dialog"):
             title = "New Model" if self.model else "New File"
             yield Static(f"{title} · {self.home}", markup=False)
-            placeholder = "Model name or project-relative SQL path" if self.model else "Project-relative file path"
+            placeholder = "Model name or subfolder/name.sql" if self.model else "Project-relative file path"
             yield Input(placeholder=placeholder, id="dbt-create-path")
             if self.model:
                 yield Static("", id="dbt-create-model-dir", markup=False)
@@ -519,7 +519,7 @@ class DbtCreateScreen(DbtDialog):
         destination = self.query_one("#dbt-create-path", Input).value
         body = self.query_one("#dbt-create-body", DraftTextArea).text
         try:
-            path, _ = self.ide.create_dbt_file(self.home, destination, body, model=self.model)
+            path = self.ide.create_dbt_file(self.home, destination, body, model=self.model)
         except (DbtError, OSError) as exc:
             self._message(str(exc))
         else:
@@ -958,19 +958,28 @@ class DbtExplorer(Vertical):
     def refresh_project(self, *, force: bool = False) -> None:
         home = self.ide.session.dbt_project_dir if self.ide.session.dbt_enabled else ""
         workspace = self.ide.session.source_key()
+        if force:
+            self.ide.git_badge.request_status()
         same = (home, workspace) == (self.home, self.workspace)
         if same and not force:
             return
         if not same and self.home:
             self.run_worker(self.docs.stop(), group="dbt-docs-stop", exit_on_error=False)
         tree = self.query_one("#dbt-tree", Tree)
-        folders = {node.data for node in self._expanded(tree.root) if isinstance(node.data, str)} if same else set()
-        tests_expanded = next((node.is_expanded or not node.children for node in tree.root.children
-                               if same and node.data == self._TESTS_NODE), True)
         self.home, self.workspace = home, workspace
+        if not same:
+            self._reset_tree(tree, home)
+        self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
+        if home:
+            self.run_worker(self._populate(home, workspace, refresh=same), group="dbt-files",
+                            exclusive=True, exit_on_error=False)
+
+    @staticmethod
+    def _reset_tree(tree: Tree, home: str, *, actions_open: bool = False) -> None:
+        tree.move_cursor(None)
         tree.clear()
         tree.root.set_label(Text(Path(home).name if home else "No dbt project open"))
-        actions = tree.root.add("Actions", data="actions", expand="actions" in folders)
+        actions = tree.root.add("Actions", data="actions", expand=actions_open)
         for key, label in (
             ("new-file", "New File"), ("new-model", "New Model"),
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
@@ -983,10 +992,6 @@ class DbtExplorer(Vertical):
         ):
             actions.add_leaf(label, data=("action", key))
         tree.root.expand()
-        self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
-        if home:
-            self.run_worker(self._populate(home, workspace, folders, tests_expanded), group="dbt-files",
-                            exclusive=True, exit_on_error=False)
 
     @staticmethod
     def _expanded(node):
@@ -995,7 +1000,7 @@ class DbtExplorer(Vertical):
                 yield child
                 yield from DbtExplorer._expanded(child)
 
-    async def _populate(self, home: str, workspace: str, expanded: set[str], tests_expanded: bool) -> None:
+    async def _populate(self, home: str, workspace: str, *, refresh: bool) -> None:
         def read_project():
             project = DbtFiles(home)
             roots = {}
@@ -1018,6 +1023,18 @@ class DbtExplorer(Vertical):
         if (home, workspace) != (self.home, self.workspace):
             return
         tree = self.query_one("#dbt-tree", Tree)
+        expanded: set[str] = set()
+        tests_expanded = True
+        cursor = tree.cursor_node if refresh else None
+        if refresh:
+            # Keep the old tree usable during the read. Capture navigation at publication, not request time.
+            expanded = {node.data for node in self._expanded(tree.root) if isinstance(node.data, str)}
+            tests_expanded = next((node.is_expanded or not node.children for node in tree.root.children
+                                   if node.data == self._TESTS_NODE), True)
+            root_open = tree.root.is_expanded
+            self._reset_tree(tree, home, actions_open="actions" in expanded)
+            if not root_open:
+                tree.root.collapse()
 
         def add_files(root, paths: list[str], prefix: Path = Path()) -> None:
             folders = {prefix: root}
@@ -1051,6 +1068,12 @@ class DbtExplorer(Vertical):
             # With one test root, show its contents directly. With multiple
             # roots, keep project-relative folders to distinguish same-name tests.
             add_files(node, tests, test_roots[0] if len(test_roots) == 1 else Path())
+        if cursor is not None:
+            for line in range(tree.last_line + 1):
+                node = tree.get_node_at_line(line)
+                if node is not None and node.data == cursor.data:
+                    tree.move_cursor(node)  # Selecting the node would reopen its file or run its action.
+                    break
         status.update(warning or "Enter open · Ctrl+click / F12 follow dbt references")
 
     @on(Button.Pressed, "#dbt-home")

@@ -7,7 +7,7 @@ from threading import Event
 
 import psycopg
 import pytest
-from textual.widgets import Button, Input, OptionList, Static, TextArea, Tree
+from textual.widgets import Button, Input, OptionList, Static, TabbedContent, TextArea, Tree
 
 from d8r.ai.context import AIProposal, AIQuery
 from d8r.engine import close_source
@@ -15,6 +15,8 @@ from d8r.source_keys import profile_key
 from d8r.tui.app import D8RApp
 from d8r.tui.session import Session
 from tests.test_d1_session import postgres_profile
+from tests.test_dbt_exchange import project, put
+from tests.test_dbt_workspace import open_home
 from tests.test_native_engine import postgres_source
 from tests.test_native_tui import async_test
 
@@ -55,6 +57,77 @@ async def test_pages_keep_creation_order_across_open_search_proposal_and_restore
         app.open_page(first)
         assert visible() == ids
     assert [page["id"] for page in Session(data_dir=tmp_path).workspace["pages"]] == ids
+
+
+@async_test
+async def test_pinned_model_and_query_switch_without_explorer_and_restore(parquet_source, d1_source, tmp_path):
+    root = project(tmp_path)
+    model_path = "models/check.sql"
+    model = put(root, model_path, "select 1 as id\n")
+    sources = {src.id: src for src in (parquet_source, d1_source)}
+    home = tmp_path / "workspace"
+    app = D8RApp(Session(sources, data_dir=home))
+    async with app.run_test(size=(145, 50)) as pilot:
+        await open_home(app, pilot, root)
+        raw_id = app._document_identity
+        sql = "SELECT id FROM data"
+        app.editor.load_text(sql)
+        app.editor.move_cursor((0, 7))
+        assert await pilot.click("#page-pin")
+        app.open_dbt_file(str(root), model_path)
+        model_id = app._document_identity
+        app.editor.move_cursor((0, 9))
+        await pilot.press("alt+p")
+        await pilot.pause()
+        tabs = list(app.query(".pinned-page"))
+        assert [(tab.name, str(tab.label)) for tab in tabs] == [(raw_id, sql), (model_id, "check.sql")]
+        assert app.query_one("#page-pin-bar").region.y == app.query_one("#dbt-editor-tools").region.bottom
+        assert tabs[1].has_class("selected") and str(app.query_one("#page-pin", Button).label) == "Unpin Page"
+        assert await pilot.click(tabs[0])
+        assert app.editor.text == sql and app.editor.cursor_location == (0, 7)
+        assert app.query_one("#explorer-tabs", TabbedContent).active == "tab-dbt"
+        assert await pilot.click("#explorer-close")
+        await pilot.press("ctrl+pagedown")
+        assert app._document_identity == model_id and app.editor.cursor_location == (0, 9)
+        assert app.editor.text == model.read_text() and not app.pane_visible("schema")
+        assert app.select_source(d1_source.id)
+        await pilot.pause()
+        assert not list(app.query(".pinned-page"))
+        assert app.select_source(parquet_source.id)
+        assert not app.session.history
+
+    restored = D8RApp(Session(sources, data_dir=home))
+    async with restored.run_test(size=(145, 50)) as pilot:
+        await pilot.pause()
+        assert [tab.name for tab in restored.query(".pinned-page")] == [raw_id, model_id]
+        await pilot.press("ctrl+pageup")
+        assert restored._document_identity == raw_id and restored.editor.cursor_location == (0, 7)
+        assert await pilot.click("#page-pin")
+        await pilot.pause()
+        assert [tab.name for tab in restored.query(".pinned-page")] == [model_id]
+        assert restored._document_identity == raw_id and restored.editor.text == sql
+        assert restored.query_one("#pages-list", OptionList).get_option(raw_id) is not None
+        assert not restored.session.history
+
+
+@async_test
+async def test_competing_autosave_exposes_both_drafts_in_pages(tmp_path):
+    app = D8RApp(Session(data_dir=tmp_path))
+    async with app.run_test(size=(110, 40)) as pilot:
+        app.editor.load_text("SELECT 'original'")
+        app._flush_workspace()
+        other = Session(data_dir=tmp_path)
+        other.save_workspace(document="SELECT 'other edit'")
+        app.editor.load_text("SELECT 'editor edit'")
+        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+        await app.workers.wait_for_complete()
+
+        assert not app.session.workspace_error and app.editor.text == "SELECT 'editor edit'"
+        recovered, = [page for page in app.session.workspace["pages"] if page["document"] == "SELECT 'other edit'"]
+        listing = app.query_one("#pages-list", OptionList)
+        assert listing.get_option_index(recovered["id"]) >= 0
+        app.open_page(recovered["id"])
+        assert app.editor.text == "SELECT 'other edit'" and not app.session.history
 
 
 @async_test

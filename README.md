@@ -383,6 +383,7 @@ project macros; it does not run or build the models or change the native connect
 - Edits to project files, including SQL models, data tests, and YAML, autosave to
   disk after a short pause or when you switch pages. **Pages** remembers opened files
   and any unsaved drafts. Removing a page never deletes its project file.
+- Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
 - Open `sources.yml` or another project `.yml` or `.yaml` file under **dbt → Files**.
   Use **RAW / UI** (**Alt+Y**) to switch views of the same draft. UI opens with all
   groups expanded. List items show their contents: for example, `- name: orders`
@@ -414,6 +415,15 @@ project macros; it does not run or build the models or change the native connect
 - **Shift+F12** (`\dbt-references`) lists statically resolved usages of the
   `ref()`, `source()`, or column at the caret. On a model output name it follows
   that column downstream. **Enter** opens the selected usage at its location.
+- When the active project is inside a Git worktree, the footer shows its branch
+  and whether the repository is **clean** or **dirty**. Click the indicator or
+  press **Alt+G** to see staged, working-tree, and untracked paths, including
+  changes outside a nested project. Select a changed project file to see its
+  saved diff. The indicator updates after saves and checks for external changes
+  every 15 seconds; **Refresh** in the dialog checks immediately.
+- In that dialog, enter a new branch name and choose **Create and switch**.
+  The new branch starts at the current HEAD and keeps staged changes, edits,
+  and untracked files. PGTUI does not stage, commit, or contact a remote.
 - The file editor's **Git Diff** shows staged, working-tree, and unsaved changes.
   If a file changed externally, autosave keeps your draft without overwriting
   the file. **Actions → Reload File from Disk** loads the new baseline and leaves
@@ -448,10 +458,16 @@ project macros; it does not run or build the models or change the native connect
   in the project; typing the second suggests only that source’s tables. Neither
   requires accepting the `source()` suggestion first. **Ctrl+Space** requests
   suggestions; **Tab** accepts the selection.
+  Completing a model name in a `FROM` or `JOIN` ref closes the Jinja expression and
+  supplies a SQL alias unless you already wrote one.
 - In SQL around literal `source()` or `ref()` calls, type a relation alias and a
   dot (for example, `ON x.`) to see its known columns. This works while the join
   predicate is incomplete, even before an existing `WHERE`. Suggestions use the
   local project index and cached catalog; typing does not run dbt or query the database.
+  After a joined relation, `ON` suggestions prefer declared foreign keys, then matching
+  column names. Without either, known matching types can suggest a candidate; a type match
+  alone does not establish a relationship. On PostgreSQL and DuckDB, text/integer key
+  comparisons can include an explicit cast.
 - Hover over a relation, column, or `SELECT *`, or press **F9** at the caret,
   to inspect known schema and types. Relation previews color data types using the
   current theme; move the pointer into the preview and scroll to inspect the other
@@ -576,8 +592,10 @@ With your AI provider configured, open a model and choose **Ask AI**. The assist
 uses three bundled skills: [Edit Model](d8r/ai/skills/dbt-edit-model/SKILL.md),
 [Create Data Test](d8r/ai/skills/dbt-create-data-test/SKILL.md), and
 [Add Documentation](d8r/ai/skills/dbt-add-documentation/SKILL.md). For example, ask
-“Make me 10 tests for this model.” Review the diff and **Apply dbt drafts** to save
-the changes to the project. The assistant does not run models, tests, or dbt.
+“Make me 10 tests for this model.” The assistant groups the requested changes into
+one diff. With **Automatically Apply AI Edits** off, nothing is written until you
+choose **Apply all changes**. With it on, PGTUI saves the whole proposal without
+a click. Neither mode runs models, tests, or dbt.
 
 With dbt enabled and a **Project Home** selected, you can also paste a query into
 chat or the editor and ask **“Convert this to dbt and add sources based on schema.”**
@@ -587,15 +605,17 @@ declared source and table aliases rather than adding a duplicate. If no source f
 exists, it can create `sources.yml` under the configured model path.
 
 You can also ask for edits to other project `.yml` and `.yaml` files by name.
-Review the SQL and YAML together, then choose **Apply dbt drafts**. On an ordinary
-query page, Apply updates the page without creating an unrequested model file.
+SQL and YAML are applied together. On an ordinary query page, converting SQL
+updates the page without creating an unrequested model file.
 Private profiles and ignored or generated files are not available to the YAML tools.
 
-To create a model file immediately, ask **“Create a new dbt model named
-`daily_orders` from this query.”** Chat reports the saved path, adds the model
-to **Pages** and the file explorer, and leaves the original page open. It does
-not require Apply or auto-accept. Existing files are never overwritten, and
-separately requested YAML edits still wait for **Apply dbt drafts**.
+To create a model file, ask **“Create a new dbt model named `daily_orders` from
+this query and add its sources.”** The model SQL and requested YAML use the same
+Apply setting. Chat reports the paths it created or updated; the new model appears
+in **Pages** and the file explorer without replacing the original page. If neither
+you nor the reply supplies a name, a standalone SQL draft uses `new_model.sql` in
+the configured model directory. An occupied model name or a file changed since
+review blocks the proposal.
 
 **Settings → DBT preferences** controls the sections the assistant uses for new
 model drafts in this workspace. **Model config** defaults to inheriting project
@@ -607,11 +627,12 @@ models or change the SQL ↔ dbt switch.
 
 ### Explorer actions
 
-Under **dbt → Files → Actions**, choose **New File** or **New Model**. Enter a
-project-relative filename and optional contents. A bare model name such as
-`daily_orders` creates `daily_orders.sql` in the first configured model directory
-(`models/` by default). **Create** opens the new file for editing without running
-SQL or dbt. Both actions are also available as `\dbt-new-file` and `\dbt-new-model`.
+Under **dbt → Files → Actions**, **New File** takes a project-relative filename.
+In **New Model**, `survey/model_name` and `survey/model_name.sql` both create
+`models/survey/model_name.sql` by default, including the `survey` folder if needed.
+Bare names and subfolders use the first configured model directory. To use another,
+include its full project-relative path. **Create** opens the file for editing without
+running SQL or dbt. The actions are also available as `\dbt-new-file` and `\dbt-new-model`.
 
 **Create Data Test** opens a manual editor with local SQL and model-column
 IntelliSense (**Ctrl+Space**), without a database connection. Manual and AI-created
@@ -807,6 +828,10 @@ functions, history and chats are isolated by connection identity. Pane resizing,
 result selection, clipboard copying and CSV export remain available.
 Pages stay in creation order (oldest first), including when opened, edited or
 filtered. Up from the first row or an empty list focuses search; Down returns to the list.
+Use **Pin Page** (**Alt+P**) below the editor tools to keep a dbt file or query one click away.
+**Ctrl+PageUp / Ctrl+PageDown** switches between this workspace's pinned pages. Each keeps its
+draft and cursor across switches and restarts. **Unpin Page** removes the tab, not the draft.
+Enter in an indented draft carries its leading spaces or tabs to the new line.
 Query batches open **Results 1**, **Results 2**, and so on, one tab per statement.
 The next run replaces unpinned results. Pin on Results 1 keeps a separate snapshot;
 Pin on another result keeps that tab. Pinned tabs are marked ◆.
@@ -1001,7 +1026,7 @@ rewriting the file until an explicit settings save; secrets never fall back to p
 
 The assistant receives native PostgreSQL/D1 SQLite/DuckDB guidance, the actual engine version, the current
 draft, and permitted schema/history/function context. Complete proposals use SQL
-fences. Manual Apply is required unless Auto accept AI updates is enabled; neither
+fences. Manual Apply is required unless **Automatically Apply AI Edits** is enabled; neither
 path executes SQL. Explicitly requested workspace function saves can persist through
 the guarded save tool without opening the function form.
 
@@ -1104,8 +1129,11 @@ State is independent of the original application: `~/.pgtui`, overridden by
 JSON stores credential references only. Preferences, source metadata (including cached
 catalog names, types, documentation and enum labels), SQL drafts, functions, history
 and chats remain sensitive plaintext. Protect the data directory and
-backups. Old anyql configuration is not imported or rewritten. Invalid files and
-stale concurrent writers block unsafe saves rather than overwriting data.
+backups. Old anyql configuration is not imported or rewritten. Separate PGTUI sessions can
+save different pages in the same workspace. If both change the same query draft, look in
+**Pages** for the recovered version. It is a separate page, not a second link that can
+overwrite a dbt file. Invalid files and conflicting credential or settings saves still block
+unsafe writes.
 
 ## Development
 

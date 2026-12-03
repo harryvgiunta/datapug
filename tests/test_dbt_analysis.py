@@ -20,7 +20,7 @@ from d8r.tui.dbt_authoring import DbtProblems
 from d8r.tui.dbt_model_completion import complete_dbt
 from d8r.tui.query_editor import RelationHover
 from d8r.tui.session import Session
-from tests.test_dbt_exchange import project, put, source
+from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.test_dbt_workspace import open_home
 
 
@@ -262,6 +262,90 @@ def test_source_completion_edits_only_the_authored_slot(tmp_path, marked, label,
     item, = result.items
     assert item.label == label
     assert text[:result.context.start] + item.insert + text[result.context.end:] == expected
+
+
+@pytest.mark.parametrize(('marked', 'label', 'expected'), [
+    ("SELECT * FROM {{ ref('sa^", 'sales_orders', "SELECT * FROM {{ ref('sales_orders') }} AS so^"),
+    ("SELECT * FROM {{ ref(\"sa^\"  )\t-}} -- keep", 'sales_orders',
+     'SELECT * FROM {{ ref("sales_orders"  )\t-}} AS so^ -- keep'),
+    ("SELECT * FROM native SO JOIN {{ ref(sa^)} ON true", 'sales_orders',
+     "SELECT * FROM native SO JOIN {{ ref('sales_orders') }} AS so2^ ON true"),
+    ("FROM {{ builtins.ref('sa^') } /* comment */ as \"My Alias\"\nWHERE true", 'sales_orders',
+     "FROM {{ builtins.ref('sales_orders') }} /* comment */ as \"My Alias\"^\nWHERE true"),
+    ("SELECT * FROM {{ ref('sa^') }} AS  ", 'sales_orders', "SELECT * FROM {{ ref('sales_orders') }} AS  so^"),
+    ("SELECT * FROM {{ ref('sa^') }} short -- keep", 'sales_orders',
+     "SELECT * FROM {{ ref('sales_orders') }} short^ -- keep"),
+    ("SELECT * FROM {{ ref('sa^\nWHERE status = 'ok'", 'sales_orders',
+     "SELECT * FROM {{ ref('sales_orders') }} AS so^\nWHERE status = 'ok'"),
+    ("SELECT * FROM {{ ref('sa^') }} JOIN {{ ref('other') }} so ON true", 'sales_orders',
+     "SELECT * FROM {{ ref('sales_orders') }} AS so2^ JOIN {{ ref('other') }} so ON true"),
+    ("SELECT * FROM native so; SELECT * FROM {{ ref('sa^", 'sales_orders',
+     "SELECT * FROM native so; SELECT * FROM {{ ref('sales_orders') }} AS so^"),
+    ("SELECT * FROM {{ ref('sa^') }} {% if flag %} WHERE true {% endif %}", 'sales_orders',
+     "SELECT * FROM {{ ref('sales_orders') }} AS so^ {% if flag %} WHERE true {% endif %}"),
+    ("SELECT {{ ref('sa^", 'sales_orders', "SELECT {{ ref('sales_orders') }}^"),
+    ("SELECT * FROM fn({{ ref('sa^') }})", 'sales_orders', "SELECT * FROM fn({{ ref('sales_orders') }}^)"),
+    ("SELECT * FROM {{ ref('sa^') | trim }}", 'sales_orders', "SELECT * FROM {{ ref('sales_orders'^) | trim }}"),
+    ("SELECT * FROM {{ ref('pk^", 'pkg', "SELECT * FROM {{ ref('pkg', ^)"),
+    ("SELECT * FROM {{ ref(pkg, \"sa^\", version=2) }}", 'sales_orders',
+     'SELECT * FROM {{ ref(\'pkg\', "sales_orders", version=2) }} AS so^'),
+    ("SELECT * FROM {{ ref('pkg', 'sales_orders', v=\"2^", '2',
+     'SELECT * FROM {{ ref(\'pkg\', \'sales_orders\', v="2") }} AS so^'),
+    ("SELECT * FROM {{ ref('pk^', 'sales_orders', v=2) }}", 'pkg',
+     "SELECT * FROM {{ ref('pkg', 'sales_orders', v=2) }} AS so^"),
+    ("SELECT * FROM {{ ref('sa^', v=) }}", 'sales_orders', "SELECT * FROM {{ ref('sales_orders'^, v=) }}"),
+    ("SELECT * FROM {{ ref('sa^') }}WHERE true", 'sales_orders',
+     "SELECT * FROM {{ ref('sales_orders') }} AS so^ WHERE true"),
+])
+def test_ref_completion_replacement_and_caret(tmp_path, marked, label, expected):
+    home = project(tmp_path)
+    put(home, 'models/anchor.sql', 'select 1 as id')
+    manifest(home, {'model.demo.anchor': node('anchor'),
+                    'model.pkg.sales_orders.v2': node('sales_orders', package_name='pkg', version=2, latest_version=2)})
+    index = DbtIndex(DbtFiles(home), {})
+    prefix, tail = marked.split('^')
+    text = prefix + tail
+    result = complete_dbt(index, text, len(prefix), manual=False)
+    item, = (item for item in result.items if item.label == label)
+    start = result.context.start if item.start is None else item.start
+    end = result.context.end if item.end is None else item.end
+    output = text[:start] + item.insert + text[end:]
+    caret = start + len(item.insert) - item.cursor_back
+    assert output[:caret] + '^' + output[caret:] == expected
+
+
+def test_ref_popup_accept_is_one_edit_and_leaves_caret_ready_to_join(tmp_path, parquet_source):
+    home = project(tmp_path)
+    put(home, 'models/sales_orders.sql', 'select 1 as id')
+    path = 'models/report.sql'
+    head, tail = "select * from {{ ref('sa", ') }\nwhere true'
+    put(home, path, head + tail)
+    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(140, 50)) as pilot:
+            await open_home(app, pilot, home)
+            app.open_dbt_file(str(home), path)
+            await feedback_ready(app, pilot)
+            editor = app.editor
+            editor.move_cursor((0, len(head)))
+            editor.focus()
+            await pilot.press('ctrl+space')
+            await pilot.pause()
+            assert app.palette.suggestions_visible
+            app.palette.highlighted = app.palette.view.labels.index('sales_orders')
+            await pilot.press('tab')
+            accepted = "select * from {{ ref('sales_orders') }} AS so"
+            assert editor.text == accepted + '\nwhere true'
+            assert editor.cursor_location == (0, len(accepted))
+            editor.action_undo()
+            assert editor.text == head + tail
+            editor.action_redo()
+            await pilot.press('space', *'join')
+            assert editor.text == accepted + ' join\nwhere true'
+            assert not app.session.history
+
+    asyncio.run(scenario())
 
 
 def test_later_diagnostics_are_reachable_in_lineage_and_problems(tmp_path, d1_source):

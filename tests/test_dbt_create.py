@@ -7,8 +7,9 @@ import subprocess
 import pytest
 
 from d8r.dbt import DbtError
-from d8r.dbt_create import create_project_file
-from d8r.dbt_files import DbtFiles, file_revision
+from d8r.dbt_create import create_project_file, project_file_destination
+from d8r.dbt_edits import DbtDraft, save_dbt_drafts
+from d8r.dbt_files import DbtFile, DbtFiles, file_revision
 from tests.test_dbt_exchange import project, put
 
 
@@ -29,12 +30,13 @@ def test_custom_roots_and_nested_model_path(tmp_path):
     files = DbtFiles(root)
     body = "select * from {{ ref('staged') }}\n"
     for destination, expected in [("sample.sql", "transform/core/sample.sql"),
+                                  ("survey/weekly", "transform/core/survey/weekly.sql"),
                                   ("warehouse/marts/daily/totals", "warehouse/marts/daily/totals.sql")]:
         relative, saved = create_project_file(files, destination, body, model=True)
         assert relative == expected and saved == files.read(expected)
         assert (root / relative).read_bytes() == body.encode()
     with pytest.raises(DbtError, match="model-path"):
-        create_project_file(files, "models/wrong.sql", body, model=True)
+        project_file_destination(files, "models/wrong.sql", model=True)  # Reviewed project paths are not rebased.
     assert not (root / "models/wrong.sql").exists()
 
 
@@ -145,3 +147,88 @@ def test_exclusive_publication_loses_race_without_clobbering(tmp_path, monkeypat
         create_project_file(files, "report", "select 1\n", model=True)
     assert competitor.read_bytes() == b"concurrent creation\r\n"
     assert list(competitor.parent.iterdir()) == [competitor]
+
+
+def test_staged_model_and_properties_apply_together(tmp_path):
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    path = project_file_destination(files, "report", model=True)
+    model = DbtDraft(path, DbtFile("", ""), "select 1\n", new_model=True)
+    props = DbtDraft("models/report.yml", DbtFile("", ""), "models: [{name: report}]\n")
+    assert not list((root / "models").iterdir())
+    assert save_dbt_drafts(files, (model, props)) == {d.path: files.read(d.path) for d in (model, props)}
+
+
+@pytest.mark.parametrize("conflict", ["revision", "ignore", "model-path", "occupied", "duplicate", "invalid text"])
+def test_bundle_preflights_every_destination(tmp_path, monkeypatch, conflict):
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    path = project_file_destination(files, "report", model=True)
+    new = DbtDraft(path, DbtFile("", ""), "select 1", new_model=True)
+    yaml = put(root, "models/schema.yml", "version: 2\n")
+    props = DbtDraft("models/schema.yml", files.read("models/schema.yml"), "version: 2\nmodels: []\n")
+    drafts, occupied = (new, props), ()
+    if conflict == "revision":
+        yaml.write_bytes(b"# concurrent edit\n")
+    elif conflict == "ignore":
+        put(root, ".gitignore", "models/schema.yml\n")
+    elif conflict == "model-path":
+        put(root, "dbt_project.yml", "name: demo\nmodel-paths: [warehouse]\n")
+    elif conflict == "occupied":
+        occupied = ("models/other/REPORT.py",)
+    elif conflict == "duplicate":
+        drafts += (DbtDraft("models/SCHEMA.yml", props.before, ""),)
+    else:
+        drafts = (new, DbtDraft(props.path, props.before, "\0"))
+    original = yaml.read_bytes()
+    monkeypatch.setattr(DbtFiles, "_publish", lambda *a, **kw: pytest.fail("published before checking all drafts"))
+    with pytest.raises(DbtError):
+        save_dbt_drafts(files, drafts, occupied=occupied)
+    assert not (root / path).exists() and yaml.read_bytes() == original
+
+
+def test_bundle_collision_restores_disk_bytes_not_dirty_editor(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    schema = root / "models/schema.yml"
+    original = b"\xef\xbb\xbfversion: 2\r\n"
+    schema.write_bytes(original)
+    disk = files.read("models/schema.yml")
+    dirty = DbtFile(disk.text + "# unsaved\r\n", disk.revision, disk.bom)
+    props = DbtDraft("models/schema.yml", dirty, dirty.text + "models: []\r\n")
+    companion = DbtDraft("tests/custom/report_test.sql", DbtFile("", ""), "select 0\n")
+    model = DbtDraft("models/report.sql", DbtFile("", ""), "select 1\n", new_model=True)
+    link = os.link
+
+    def race(source, dest):
+        if dest == root / model.path:
+            assert files.read(props.path).text == props.text and files.read(companion.path).text == companion.text
+            dest.write_bytes(b"concurrent creation\n")
+        link(source, dest)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(DbtError, match="No reviewed changes were left"):
+        save_dbt_drafts(files, (props, companion, model))
+    assert schema.read_bytes() == original and props.before == dirty
+    assert not (root / "tests").exists()
+    assert (root / model.path).read_bytes() == b"concurrent creation\n"
+
+
+def test_rollback_preserves_concurrent_replacement_even_with_identical_text(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    first = DbtDraft("models/first.yml", DbtFile("", ""), "models: []\n")
+    last = DbtDraft("models/last.yml", DbtFile("", ""), "models: []\n")
+    link = os.link
+
+    def race(source, dest):
+        if dest == root / last.path:
+            other = put(root, "concurrent.yml", first.text)
+            other.replace(root / first.path)
+            raise PermissionError("publication refused")
+        link(source, dest)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(DbtError, match=r"Rollback incomplete; inspect: models/first.yml"):
+        save_dbt_drafts(files, (first, last))
+    assert files.read(first.path).text == first.text and not (root / last.path).exists()

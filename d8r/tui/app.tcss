@@ -444,6 +444,13 @@ DbtExplorer { height: 1fr; }
     padding: 0 1;
 }
 
+#page-pin-bar { height: 1; background: $panel; }
+#page-pin-bar Button { min-width: 0; height: 1; padding: 0 1; margin-right: 1; }
+#page-pin { width: 12; }
+#pinned-pages { width: 1fr; height: 1; scrollbar-size-horizontal: 0; }
+#pinned-pages Button { width: auto; max-width: 26; text-wrap: nowrap; text-overflow: ellipsis; }
+#pinned-pages Button.selected { background: $primary 20%; color: $text-accent; text-style: bold underline; }
+
 #dbt-view-controls, #yaml-view-controls { width: auto; height: 1; }
 .dbt-switch-label { width: auto; margin: 0 1; }
 #dbt-toggle, #yaml-toggle { height: 1; padding: 0; border: none; }
@@ -690,7 +697,12 @@ CommandPalette.open {
     color: $text-muted;
 }
 
+#status-row { height: 1; }
+#git-status { width: auto; max-width: 50%; min-width: 0; padding: 0 1; }
+#git-status.git-warning { color: $text-warning; }
+
 #status {
+    width: 1fr;
     height: 1;
     padding: 0 1;
     color: $text;

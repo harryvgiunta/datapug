@@ -11,13 +11,15 @@ from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
 
 
-@pytest.mark.parametrize(("action", "label", "destination", "relative", "body"), [
-    ("new-model", "New Model", "payments", "transform/core/payments.sql", "select 1 as payment_id\n"),
-    ("new-file", "New File", "checks/positive.sql", "checks/positive.sql", ""),
+@pytest.mark.parametrize(("action", "label", "model_dir", "destination", "relative", "body"), [
+    ("new-model", "New Model", "transform/core", "payments", "transform/core/payments.sql", "select 1 as payment_id\n"),
+    ("new-model", "New Model", "models", "survey/model_name", "models/survey/model_name.sql", "select 1\n"),
+    ("new-model", "New Model", "models", "survey/model_name.sql", "models/survey/model_name.sql", ""),
+    ("new-file", "New File", "transform/core", "checks/positive.sql", "checks/positive.sql", ""),
 ])
 @async_test
-async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, destination, relative, body):
-    root = project(tmp_path, model_path="transform/core")
+async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, model_dir, destination, relative, body):
+    root = project(tmp_path, model_path=model_dir)
     session = workspace(tmp_path)
     app = D8RApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
@@ -28,7 +30,7 @@ async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, d
         form = app.screen
         assert isinstance(form, DbtCreateScreen)
         if action == "new-model":
-            assert "transform/core/" in str(form.query_one("#dbt-create-model-dir", Static).content)
+            assert f"{model_dir}/" in str(form.query_one("#dbt-create-model-dir", Static).content)
         path = form.query_one("#dbt-create-path", Input)
         editor = form.query_one("#dbt-create-body", TextArea)
         assert not path.value and not editor.text

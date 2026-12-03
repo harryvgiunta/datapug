@@ -7,7 +7,7 @@ import threading
 
 import httpx
 import pytest
-from textual.widgets import Button, TextArea
+from textual.widgets import Button, TabbedContent, TextArea, Tree
 
 from d8r.ai import client
 from d8r.ai.dbt import DbtAIContext
@@ -39,16 +39,17 @@ def project_app(tmp_path, home):
 
 
 async def send(app, pilot, prompt):
-    await pilot.click("#open-ai")
+    await pilot.pause()  # Let the project toolbar finish its initial layout before clicking.
+    assert await pilot.click("#open-ai")
     await pilot.pause()
     app.query_one("#ai-input", TextArea).load_text(prompt)
-    await pilot.click("#ai-send")
+    assert await pilot.click("#ai-send")
     await app.workers.wait_for_complete()
     await pilot.pause()
 
 
-@pytest.mark.parametrize("model", [False, True], ids=["pasted-in-chat", "open-model"])
-def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize(("model", "automatic"), [(False, False), (True, True)], ids=["pasted-one-click", "open-model-auto"])
+def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch, model, automatic):
     home = project(tmp_path, model_path="transform")
     original = "version: 2\nsources:\n  - name: people\n    tables:\n      - name: teams  # keep this\n"
     declarations = put(home, "transform/sources.yml", original)
@@ -72,22 +73,30 @@ def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch
 
     async def scenario():
         app = project_app(tmp_path, home)
+        app.session.update_settings(ai_auto_accept=automatic, panes={"schema": not automatic})
         async with app.run_test(size=(155, 60)) as pilot:
             if model:
                 app.open_dbt_file(str(home), "transform/active_staff.sql")
+                app.editor.move_cursor((0, 9))
             await pilot.pause()
             page, before = app._document_identity, app.editor.text
+            cursor = app.editor.cursor_location
+            explorer = app.query_one("#explorer-tabs", TabbedContent)
+            assert explorer.active == "tab-dbt"
             await send(app, pilot, ("" if model else query) + "Convert this to dbt and add sources based on schema")
             button = app.query_one("#ai-apply", Button)
             assert app.ai_panel.chat is not None
-            assert not button.disabled, app.ai_panel.chat.status_text
-            diff = app.query_one("#ai-proposal", TextArea).text
-            assert "transform/sources.yml" in diff and "{{ source('people', 'staff') }}" in diff
-            assert declarations.read_text() == original and app.editor.text == before
-            assert file is None or file.read_text() == query
-            await pilot.click(button)
-            await pilot.pause()
+            if not automatic:
+                assert not button.disabled, app.ai_panel.chat.status_text
+                diff = app.query_one("#ai-proposal", TextArea).text
+                assert "transform/sources.yml" in diff and "{{ source('people', 'staff') }}" in diff
+                assert declarations.read_text() == original and app.editor.text == before
+                assert await pilot.click(button)
+                await pilot.pause()
+            assert button.disabled and app.ai_panel.chat.proposal is None
             assert app.editor.text == expected and app._document_identity == page
+            assert app.editor.cursor_location == cursor
+            assert explorer.active == "tab-dbt" and app.pane_visible("schema") == (not automatic)
             assert declarations.read_text() == original + "      - name: staff\n"
             if model:
                 assert file is not None and file.read_text() == expected
@@ -122,13 +131,14 @@ def test_yaml_file_tool_applies_without_model_or_sql_fence(tmp_path, monkeypatch
         async with app.run_test(size=(155, 60)) as pilot:
             app.open_dbt_file(str(home), path)
             await pilot.pause()
+            await pilot.press("alt+y")
+            tree = app.query_one("#yaml-tree", Tree)
+            tree.move_cursor_to_line(tree.last_line)
+            field = tree.cursor_node.data
             await send(app, pilot, "Change the staffing selector description to Reviewed")
-            assert file.read_text() == original
-            button = app.query_one("#ai-apply", Button)
-            assert app.ai_panel.chat is not None
-            assert not button.disabled, app.ai_panel.chat.status_text
-            await pilot.click(button)
+            assert app.query_one("#ai-apply", Button).disabled
             assert file.read_text() == app.editor.text == original.replace("Old", "Reviewed")
+            assert app.query_one("#yaml-form").display and tree.cursor_node.data == field
             assert not app.session.history
 
     asyncio.run(scenario())

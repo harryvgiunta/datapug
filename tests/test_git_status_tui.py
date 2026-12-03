@@ -1,0 +1,116 @@
+"""The Git footer and branch form use the active project, not the process cwd."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from textual.widgets import Button, Input, OptionList, Static, TextArea
+
+from d8r.tui.app import D8RApp
+from d8r.tui.session import Session
+from tests.test_dbt_exchange import project, put
+from tests.test_dbt_workspace import open_home, select, workspace
+from tests.test_git_status import repo
+
+
+@pytest.fixture
+def git_project(repo):
+    directory, git = repo
+    root = project(directory)
+    put(root, "models/current.sql", "select 1\n")
+    git("add", "--", "project")
+    git("commit", "-qm", "baseline")
+    return root, git
+
+
+def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, git_project):
+    root, git = git_project
+    head = git("rev-parse", "HEAD")
+
+    async def scenario():
+        session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
+        app = D8RApp(session)
+        async with app.run_test(size=(110, 36)) as pilot:
+            badge = app.query_one("#git-status", Button)
+            assert not badge.display
+            tree = await open_home(app, pilot, root)
+            assert badge.display and "clean" in str(badge.label) and "trunk" in str(badge.label)
+
+            model = put(root, "models/current.sql", "select 2\n")
+            git("add", "--", "project/models/current.sql")
+            put(root.parent, "outside project.txt", "not staged\n")
+            await select(tree, pilot, ("file", "models/current.sql"))
+            page = app._document_identity
+            app.editor.load_text("select 3\n")
+            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            await app.workers.wait_for_complete()
+            assert model.read_text() == "select 3\n" and "dirty" in str(badge.label)
+            before = git("status", "--porcelain=v1", "-z")
+
+            await pilot.press("alt+g")
+            await app.workers.wait_for_complete()
+            files = app.screen.query_one("#git-changes", OptionList)
+            labels = [str(files.get_option_at_index(i).prompt) for i in range(files.option_count)]
+            assert any("Untracked" in label and "outside project.txt" in label for label in labels)
+            files.highlighted = next(i for i, label in enumerate(labels) if "models/current.sql" in label)
+            files.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            patch = app.screen.query_one("#dbt-diff-text", TextArea).text
+            assert "-select 1" in patch and "+select 2" in patch
+            assert "-select 2" in patch and "+select 3" in patch
+            await pilot.press("escape")
+
+            name = app.screen.query_one("#git-branch-name", Input)
+            name.value = "trunk"
+            name.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert name.value == "trunk" and str(app.screen.query_one("#dbt-message", Static).content)
+            assert git("branch", "--show-current").strip() == b"trunk"
+            name.value = "review/changes"
+            assert await pilot.click("#git-create-branch")
+            await app.workers.wait_for_complete()
+            assert git("branch", "--show-current").strip() == b"review/changes"
+            assert git("rev-parse", "HEAD") == head and git("status", "--porcelain=v1", "-z") == before
+            assert "review/changes" in str(badge.label) and "dirty" in str(badge.label)
+            await pilot.press("escape")
+            assert app._document_identity == page and app.editor.text == model.read_text() == "select 3\n"
+
+    asyncio.run(scenario())
+
+
+def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project):
+    root, git = git_project
+    plain_project = project(tmp_path)
+
+    async def scenario():
+        app = D8RApp(workspace(tmp_path))
+        async with app.run_test(size=(80, 24)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
+            await app.workers.wait_for_complete()
+            badge = app.query_one("#git-status", Button)
+            assert await pilot.click(badge)
+            await app.workers.wait_for_complete()
+            form = app.screen
+            put(root, "models/new.sql", "select 4\n")
+            await pilot.press("f5")
+            await app.workers.wait_for_complete()
+            assert "dirty" in str(badge.label) and form.query_one("#git-changes", OptionList).option_count == 1
+            assert app.set_dbt_project_dir(str(plain_project))
+            await app.workers.wait_for_complete()
+            assert not badge.display
+            assert app.set_dbt_project_dir(str(root))
+            await app.workers.wait_for_complete()
+            field = form.query_one("#git-branch-name", Input)
+            field.value = "stale-form"
+            field.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert not git("branch", "--list", "stale-form")
+            assert form.query_one("#git-create-branch", Button).disabled
+            await pilot.press("escape")
+            assert app.set_dbt_enabled(False) and not badge.display
+
+    asyncio.run(scenario())

@@ -276,6 +276,7 @@ class CommandPalette(OptionList):
         self._ai_status = ""
         self._last_document = ""
         self._edit_serial = 0
+        self._restored_edit: tuple[int, int] | None = None
         self._accepting = False
         self._close_generation = 0
 
@@ -366,6 +367,11 @@ class CommandPalette(OptionList):
                 not self._eligible(ai=True) or self._snapshot() != self._ai_snapshot):
             self.close()
 
+    def page_restored(self, editor: QueryTextArea) -> None:
+        """A page switch is navigation, not a request to complete its saved text."""
+        self.close()
+        self._restored_edit = (editor.document_load_serial, editor.user_edit_serial)
+
     def document_changed(self) -> None:
         self._guard_ai()
         editor = self.editor
@@ -414,6 +420,10 @@ class CommandPalette(OptionList):
             return
         if self._view is not None and self._view.phase == "ai":
             return
+        if self._restored_edit is not None:
+            if not manual and self._restored_edit == (editor.document_load_serial, editor.user_edit_serial):
+                return
+            self._restored_edit = None
         row, column = editor.cursor_location
         result = None
         if self.local_completion is None and self.template_completion is not None and not self._sql_muted:
@@ -721,6 +731,7 @@ class CommandPalette(OptionList):
         if self._sql_muted or (self._view is not None and self._view.phase == "command"):
             self.close()
         else:
+            self._restored_edit = None
             self.sync()  # Restore local offers without requesting AI or values.
 
     def move(self, delta: int) -> None:

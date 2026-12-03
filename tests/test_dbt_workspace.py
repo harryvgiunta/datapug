@@ -638,7 +638,7 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
     async def scenario():
         session = workspace(tmp_path)
         session.update_settings(ai=AIConfig(base_url="http://127.0.0.1:9999/v1", model="synthetic"),
-                                remember_ai_key=False, ai_auto_accept=True)
+                                remember_ai_key=False, ai_auto_accept=False)
         app = D8RApp(session)
         async with app.run_test(size=(155, 60)) as pilot:
             tree = await open_home(app, pilot, root)

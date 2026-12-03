@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain, islice
 from pathlib import Path
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from d8r.dbt import DbtError, _call, _expression_end, _JINJA_OPEN, _yaml
-from d8r.dbt_files import DbtFile, DbtFiles, DbtModel
+from d8r.dbt import DbtError, _call, _expression_end, _JINJA_OPEN, _safe_root, _yaml
+from d8r.dbt_create import project_file_destination
+from d8r.dbt_files import DbtFile, DbtFiles, DbtModel, _TREE_LIMIT, _save_bytes, file_revision
+from d8r.dbt_ignore import DbtIgnore
 from d8r.sql import SqlError, lex_sql, split_statements
 
 
@@ -19,6 +24,93 @@ class DbtDraft:
     path: str
     before: DbtFile
     text: str
+    new_model: bool = False
+
+
+def _make_parents(path: Path, created: dict[Path, os.stat_result]) -> None:
+    if path.is_dir():
+        return
+    _make_parents(path.parent, created)
+    path.mkdir()
+    created[path] = path.stat()
+
+
+def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
+                    occupied: Iterable[str] = ()) -> dict[str, DbtFile]:
+    """Apply one reviewed bundle with optimistic revision checks and rollback, not crash atomicity."""
+    project = DbtFiles(project.root)  # Configured model and excluded paths may have changed since review.
+    ignored = DbtIgnore(project)
+    pages = tuple(islice(occupied, _TREE_LIMIT + 1)) if any(d.new_model for d in drafts) else ()
+    paths = {Path(d.path.casefold()) for d in drafts}
+    if len(paths) != len(drafts) or any(parent in paths for path in paths for parent in path.parents):
+        raise DbtError("Conflicting file destinations in the reviewed dbt changes.")
+
+    originals = {}
+    outputs = {}
+    writes = {}
+    for draft in drafts:
+        relative = draft.path
+        path = project.editable_path(relative)
+        if path.relative_to(project.root).as_posix() != relative:
+            raise DbtError(f"Not a canonical project path: {relative}")
+        if ignored.match_file(relative):
+            raise DbtError(f"Project ignore rules exclude {relative}.")
+        if draft.new_model:
+            others = (d.path for d in drafts if d is not draft)
+            if (draft.before != DbtFile("", "") or
+                    project_file_destination(project, relative, model=True, occupied=chain(pages, others)) != relative):
+                raise DbtError(f"Not a reviewed create-only model destination: {relative}")
+        disk = project.read(relative, missing=True)
+        if (disk.revision, disk.bom) != (draft.before.revision, draft.before.bom):
+            raise DbtError(f"{relative} changed on disk. Review the changes again before applying.")
+        # The editor's request-start text can be dirty. Roll back to the actual disk snapshot.
+        originals[relative] = disk
+        if disk.revision and draft.text == disk.text:
+            outputs[relative] = disk
+        else:
+            writes[relative] = _save_bytes(draft.text, disk.bom)
+            outputs[relative] = DbtFile(draft.text, file_revision(draft.text), disk.bom)
+
+    published: dict[str, os.stat_result] = {}
+    created_dirs: dict[Path, os.stat_result] = {}
+    try:
+        for relative, data in writes.items():
+            _safe_root(project.root)
+            _make_parents(project.editable_path(relative).parent, created_dirs)
+            published[relative] = project._publish(relative, originals[relative], data)
+        for relative, output in outputs.items():
+            if project.read(relative) != output:
+                raise DbtError(f"{relative} changed on disk during Apply.")
+    except (DbtError, OSError) as exc:
+        errors = []
+        for relative, identity in reversed(published.items()):
+            try:
+                _safe_root(project.root)
+                path = project.editable_path(relative)
+                output, original = outputs[relative], originals[relative]
+                if project.read(relative) != output or not os.path.samestat(path.stat(), identity):
+                    raise DbtError("The published file changed externally.")
+                if original.revision:
+                    project._publish(relative, output, _save_bytes(original.text, original.bom), expected_identity=identity)
+                else:
+                    path.unlink()
+            except (DbtError, OSError) as failure:
+                errors.append(f"{relative}: {failure}")
+        for directory, identity in reversed(created_dirs.items()):
+            try:
+                _safe_root(project.root)
+                project._path(directory.relative_to(project.root).as_posix())
+                if not os.path.samestat(directory.stat(), identity):
+                    raise DbtError("The created directory changed externally.")
+                directory.rmdir()
+            except FileNotFoundError:
+                continue
+            except (DbtError, OSError) as failure:
+                errors.append(f"{directory.relative_to(project.root)}: {failure}")
+        if errors:
+            raise DbtError(f"Apply failed: {exc} Rollback incomplete; inspect: " + "; ".join(errors)) from exc
+        raise DbtError(f"Apply failed: {exc} No reviewed changes were left on disk.") from exc
+    return outputs
 
 
 def add_description(model: DbtModel, before: DbtFile, description: str) -> str:

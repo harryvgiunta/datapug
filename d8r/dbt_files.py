@@ -26,6 +26,18 @@ def file_revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _save_bytes(text: str, bom: bool) -> bytes:
+    if not bom and text.startswith("\ufeff"):
+        raise DbtError("Remove the leading byte-order mark from the editor text before saving.")
+    try:
+        data = text.encode("utf-8-sig" if bom else "utf-8")
+    except UnicodeError as exc:
+        raise DbtError("Save requires valid UTF-8 text.") from exc
+    if len(data) > _FILE_LIMIT or any(ord(char) < 32 and char not in "\r\n\t" for char in text):
+        raise DbtError("Save requires UTF-8 text of at most 2 MiB without control characters.")
+    return data
+
+
 @dataclass(frozen=True)
 class DbtFile:
     text: str
@@ -135,15 +147,18 @@ class DbtFiles:
 
     def save(self, relative: str, text: str, expected: str) -> DbtFile:
         """Replace one file atomically; never clobber a draft's changed disk baseline."""
-        path = self.editable_path(relative)
         before = self.read(relative, missing=True)
         if before.revision != expected:
             raise DbtError(f"{relative} changed on disk. Review Git Diff or reload before saving.")
         if before.revision and text == before.text:
             return before
-        data = text.encode("utf-8-sig" if before.bom else "utf-8")
-        if len(data) > _FILE_LIMIT or any(ord(char) < 32 and char not in "\r\n\t" for char in text):
-            raise DbtError("Save requires UTF-8 text of at most 2 MiB without control characters.")
+        self._publish(relative, before, _save_bytes(text, before.bom))
+        return DbtFile(text, file_revision(text), before.bom)
+
+    def _publish(self, relative: str, before: DbtFile, data: bytes, *,
+                 expected_identity: os.stat_result | None = None) -> os.stat_result:
+        """Publish validated bytes against the observed disk file; return the published file's identity."""
+        path = self.editable_path(relative)
         temp = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,20 +167,28 @@ class DbtFiles:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            _safe_root(self.root)
             if self.read(relative, missing=True) != before:
                 raise DbtError(f"{relative} changed on disk while saving; nothing was overwritten.")
+            if expected_identity is not None and not os.path.samestat(expected_identity, path.stat()):
+                raise DbtError(f"{relative} was replaced while saving; nothing was overwritten.")
             if before.revision:
                 temp.chmod(stat.S_IMODE(path.stat().st_mode))
+                identity = temp.stat()
                 temp.replace(path)
             else:
                 # Exclusive publication: a concurrent creation cannot be replaced.
+                identity = temp.stat()
                 os.link(temp, path)
         except OSError as exc:
             raise DbtError(f"Could not save {relative}: {exc.strerror or type(exc).__name__}.") from exc
         finally:
             if temp is not None:
-                temp.unlink(missing_ok=True)
-        return DbtFile(text, file_revision(text), before.bom)
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass  # A hidden temp file does not change whether publication succeeded.
+        return identity
 
     def directories(self, key: str, default: str) -> tuple[Path, ...]:
         if self.config_error:

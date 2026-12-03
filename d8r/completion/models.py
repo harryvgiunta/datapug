@@ -74,6 +74,8 @@ class Context:
     projection_unbound: bool = False
     # A lone projection can add its source in the same edit, including its qualifier.
     projection_source_start: int | None = None
+    # Simple JOIN equality at the caret; the RHS is present only once fully bound.
+    join_equality: tuple[Field, Field | None, int] | None = None
 
 
 @dataclass(frozen=True)

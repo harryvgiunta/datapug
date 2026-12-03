@@ -48,9 +48,9 @@ def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored
                 raise DbtError(f"Versioned model {name!r} already exists: {relative}.")
 
 
-def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,
-                        occupied: Iterable[str] = ()) -> tuple[str, DbtFile]:
-    """Publish a new file and return its canonical editor path and saved revision."""
+def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
+                             model_subfolders: bool = False) -> str:
+    """Validate a create-only path. The manual model dialog also accepts model-directory-relative subpaths."""
     _safe_root(project.root)
     path = _relative(destination)
     if path.as_posix() != destination or not path.name or any(part.startswith(".") for part in path.parts):
@@ -60,7 +60,8 @@ def create_project_file(project: DbtFiles, destination: str, text: str, *, model
         raise DbtError("Fix dbt_project.yml before creating a model or SQL file.")
     roots = project.directories("model-paths", "models") if model or path.suffix.lower() in _MODEL_SUFFIXES else ()
     if model:
-        if len(path.parts) == 1:
+        project_path = project.root / path
+        if len(path.parts) == 1 or (model_subfolders and not any(project_path.is_relative_to(root) for root in roots)):
             path = roots[0].relative_to(project.root) / path
         if not path.suffix:
             path = path.with_suffix(".sql")
@@ -93,4 +94,11 @@ def create_project_file(project: DbtFiles, destination: str, text: str, *, model
             raise DbtError(f"A model named {path.stem!r} already has an open page: {value}.")
     if is_model:
         _check_models(project, roots, path.stem, ignored)
+    return relative
+
+
+def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,
+                        occupied: Iterable[str] = ()) -> tuple[str, DbtFile]:
+    """Publish a new file and return its canonical editor path and saved revision."""
+    relative = project_file_destination(project, destination, model=model, occupied=occupied, model_subfolders=model)
     return relative, project.save(relative, text, expected="")

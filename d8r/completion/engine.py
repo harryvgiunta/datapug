@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
+from heapq import nsmallest
 from itertools import chain, islice
 import math
 import re
@@ -528,24 +529,24 @@ def function_insertion(document: str, offset: int, fn: FnDef, schema: SchemaCont
                       start=context.start, end=end)
 
 
-def _fk_fields(relation: Relation, dialect: str) -> dict[tuple[str, object | None], dict[str, str | None]]:
+def _fk_fields(relation: Relation, dialect: str) -> dict[tuple[str, object | None], dict[str, Field | None]]:
     def visible(name: str) -> str:
         return name if dialect == "postgres" else name.lower()
 
     counts = Counter(visible(field.name) for field in relation.fields)
-    groups: dict[tuple[str, object | None], dict[str, str | None]] = {}
+    groups: dict[tuple[str, object | None], dict[str, Field | None]] = {}
     for field in relation.fields:
         if not field.table or not field.column or counts[visible(field.name)] != 1:
             continue
         if field.occurrence is None and field.table != relation.table:
             continue
         columns = groups.setdefault((field.table, field.occurrence), {})
-        columns[field.column] = field.name if field.column not in columns else None
+        columns[field.column] = field if field.column not in columns else None
     return groups
 
 
 def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, dialect: str,
-                   *, individual: bool = False) -> Iterable[str]:
+                   *, individual: bool = False, casts: bool = False) -> Iterable[str]:
     if not source.reference or not target.reference:
         return
     if source.table:
@@ -564,11 +565,10 @@ def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, di
                     continue
                 pairs = []
                 for source_column, target_column in zip(key.columns, key.target_columns):
-                    source_name, target_name = left.get(source_column), right.get(target_column)
-                    if source_name is None or target_name is None:
+                    a, b = left.get(source_column), right.get(target_column)
+                    if a is None or b is None:
                         break
-                    pairs.append(source.reference + "." + _identifier(source_name, dialect) + " = "
-                                 + target.reference + "." + _identifier(target_name, dialect))
+                    pairs.append(_condition(source, a, target, b, dialect, casts))
                 else:
                     if individual:
                         yield from pairs
@@ -576,30 +576,113 @@ def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, di
                         yield " AND ".join(pairs)
 
 
-def _joins(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str) -> None:
+def _comparison_cast(left: Field, right: Field, dialect: str) -> str:
+    """Only emit a known native cast, never interpolate arbitrary type metadata."""
+    if dialect not in {"postgres", "duckdb"}:
+        return ""
+
+    def scalar(dtype: str) -> tuple[str, str]:
+        dtype = dtype.lower().strip()
+        if dtype in {"int", "integer", "bigint", "smallint", "int2", "int4", "int8"} or (
+                dialect == "duckdb" and dtype in {"tinyint", "hugeint", "utinyint", "usmallint", "uinteger", "ubigint"}):
+            return "integer", dtype
+        if re.fullmatch(r"(?:text|varchar|character varying|char|character)(?:\s*\(\d+\))?", dtype) or (
+                dialect == "duckdb" and dtype == "string"):
+            return "text", "text"  # Do not truncate a key to a fixed width.
+        return "", ""
+
+    family, dtype = scalar(left.type)
+    other, _ = scalar(right.type)
+    return "::" + dtype if family and other and family != other else ""
+
+
+def _condition(left: Relation, a: Field, right: Relation, b: Field, dialect: str, casts: bool) -> str:
+    return (left.reference + "." + _identifier(a.name, dialect) + " = " + right.reference + "."
+            + _identifier(b.name, dialect) + (_comparison_cast(a, b, dialect) if casts else ""))
+
+
+_JOIN_TYPES = {"int": "integer", "int4": "integer", "int2": "smallint", "int8": "bigint",
+               "character varying": "varchar", "unknown": "", "null": "", "any": "", "user-defined": ""}
+
+
+def _join_dtype(field: Field) -> str:
+    dtype = field.type.strip().casefold()
+    return _JOIN_TYPES.get(dtype, dtype)
+
+
+def _inferred_conditions(lefts: tuple[Relation, ...], right: Relation, dialect: str) -> Iterable[tuple[str, str]]:
+    # Match names first. Index a small set of useful representatives for each
+    # type, so two wide tables never materialize a Cartesian product of fields.
+    def unique(relation: Relation) -> dict[str, Field]:
+        result: dict[str, Field | None] = {}
+        for field in relation.fields:
+            key = field.name if dialect == "postgres" else field.name.lower()
+            result[key] = field if key not in result else None
+        return {key: f for key, f in result.items() if f is not None}
+
+    def priority(field: Field) -> int:
+        return int(field.name.lower().split("_")[-1] not in {"id", "key", "code"})
+
+    lefts = tuple(left for left in lefts if left.reference and not _same_name(left.reference, right.reference, dialect))
+    if not right.reference or not lefts:
+        return
+    targets = unique(right)
+    sources = [(left, unique(left)) for left in lefts]
+    matching = ((priority(a), left, a, targets[key]) for left, fields in sources
+                for key, a in fields.items() if key in targets)
+    named = nsmallest(8, matching, key=lambda row: row[0])
+    if named:
+        for _, left, a, b in named:
+            yield _condition(left, a, right, b, dialect, True), "matching column name"
+        return
+
+    by_type: dict[str, list[Field]] = {}
+    for b in targets.values():
+        if dtype := _join_dtype(b):
+            bucket = by_type.setdefault(dtype, [])
+            if len(bucket) < 3 or priority(b) < priority(bucket[-1]):
+                bucket.append(b)
+                bucket.sort(key=priority)
+                del bucket[3:]
+    typed = ((priority(a) + priority(b), left, a, b) for left, fields in sources for a in fields.values()
+             for b in by_type.get(_join_dtype(a), ()))
+    for _, left, a, b in nsmallest(8, typed, key=lambda row: row[0]):
+        yield _condition(left, a, right, b, dialect, False), "matching column type"
+
+
+def _joins(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
+           infer_keys: bool) -> None:
     if context.join_target is None or context.clause not in {"on", "after_join"}:
         return
-    if context.value_field is not None or context.predicate_field is not None:
+    if context.value_field is not None or context.predicate_field is not None or context.join_equality is not None:
         return
     if context.qualifier and not any(_same_name(relation.reference, context.qualifier, dialect)
                                      for relation in (*context.join_left, context.join_target)):
         return
-    for left in context.join_left:
-        for source, target in ((left, context.join_target), (context.join_target, left)):
-            for condition in _fk_conditions(source, target, schema, dialect):
-                insert = ("ON " if context.clause == "after_join" else "") + condition
-                # The whole condition replaces the typed component; qualified
-                # prefixes must be replaced too or they would be duplicated.
-                start = context.start
-                if context.qualifier:
-                    prefix = document[context.statement_start:context.start]
-                    match = re.search(re.escape(context.qualifier) + r"\s*\.\s*$", prefix)
-                    start = context.statement_start + match.start() if match else start - len(context.qualifier) - 1
-                prefix = _clause_separator(document, start) if context.clause == "after_join" else ""
-                offers.add(Suggestion(insert, prefix + insert, "foreign-key join", "join",
-                                      start=max(context.statement_start, start), end=context.end),
-                           name=insert, relevance=-1, force=not context.token or (
-                               context.clause == "after_join" and "on".startswith(context.token.casefold())))
+    if infer_keys and context.clause == "after_join" and (
+            re.match(r"(?:ON|USING)\b", _following(document, context.end), re.I) or _has_following_alias(document, context.end)):
+        return
+    conditions = ((condition, "foreign-key join") for left in context.join_left
+                  for source, target in ((left, context.join_target), (context.join_target, left))
+                  for condition in _fk_conditions(source, target, schema, dialect, casts=infer_keys))
+    first = next(conditions, None)
+    if first is None and not infer_keys:
+        return
+    start = context.start
+    if context.qualifier:
+        prefix = document[context.statement_start:start]
+        match = re.search(re.escape(context.qualifier) + r"\s*\.\s*$", prefix)
+        start = context.statement_start + match.start() if match else start - len(context.qualifier) - 1
+    after = context.clause == "after_join"
+    prefix = _clause_separator(document, start) if after else ""
+    candidates = (chain((first,), conditions) if first is not None else
+                  _inferred_conditions(context.join_left, context.join_target, dialect))
+    for rank, (condition, detail) in enumerate(candidates):
+        insert = ("ON " if after else "") + condition
+        offers.add(Suggestion(insert, prefix + insert, detail, "join",
+                              start=max(context.statement_start, start), end=context.end),
+                   name=insert, relevance=-1 if first else rank - 8, force=not context.token or (
+                       after and "on".startswith(context.token.casefold())))
 
 
 def _star(document: str, context: Context, offers: _Offers, dialect: str) -> None:
@@ -891,7 +974,7 @@ def _compatible(left: Field, right: Field) -> bool:
 
 
 def _counterparts(context: Context, field: Field | None, schema: SchemaContext | None,
-                  dialect: str) -> Iterable[tuple[Relation, Field, int]]:
+                  dialect: str, *, infer_keys: bool = False) -> Iterable[tuple[Relation, Field, int]]:
     if context.join_target is None or field is None:
         return
     relations = (*context.join_left, context.join_target)
@@ -903,23 +986,31 @@ def _counterparts(context: Context, field: Field | None, schema: SchemaContext |
     for target in opposites:
         if not target.reference:
             continue
+        dtype = _join_dtype(field) if infer_keys else ""
         keys = ({condition for a, b in ((source, target), (target, source))
                  for condition in _fk_conditions(a, b, schema, dialect, individual=True)}
                 if schema is not None else set())
         for other in target.fields:
             rhs = target.reference + "." + _identifier(other.name, dialect)
             fk = lhs + " = " + rhs in keys or rhs + " = " + lhs in keys
-            if fk or _compatible(field, other):
-                yield target, other, -4 if fk else -3 if field.name == other.name else -1
+            same = field.name == other.name
+            if infer_keys and dialect != "postgres":
+                same = field.name.lower() == other.name.lower()
+            compatible = bool(dtype and dtype == _join_dtype(other)) if infer_keys else _compatible(field, other)
+            if fk or infer_keys and same or compatible:
+                yield target, other, -4 if fk else -3 if same else -1
 
-def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str) -> None:
+def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
+               infer_keys: bool) -> None:
     field = context.predicate_field
     if field is None:
         return
     lead = _clause_separator(document, context.start)
     family = _type_family(field.type)
-    for target, other, rank in _counterparts(context, field, schema, dialect):
+    for target, other, rank in _counterparts(context, field, schema, dialect, infer_keys=infer_keys):
         rhs = target.reference + "." + _identifier(other.name, dialect)
+        if infer_keys:
+            rhs += _comparison_cast(field, other, dialect)
         offers.add(Suggestion("= " + rhs, lead + "= " + rhs, "foreign key" if rank == -4 else other.type,
                               "join"), relevance=rank)
     ops = ["=", "IN", "<>", "IS NULL", "IS NOT NULL"]
@@ -1042,10 +1133,10 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
 def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str = "postgres",
              parameters: Iterable[str] = (), usage: Usage | None = None, values: Values | None = None,
              manual: bool = False, auto_from: bool = True, qualify_columns: bool = True,
-             auto_cte_from: bool | None = None) -> Completion:
+             auto_cte_from: bool | None = None, infer_join_keys: bool = False) -> Completion:
     """Propose native SQL edits from immutable scope and cached metadata only."""
     parameters = tuple(parameters)
-    context = analyze(document, offset, schema, dialect=dialect, parameters=parameters)
+    context = analyze(document, offset, schema, dialect=dialect, parameters=parameters, infer_join_keys=infer_join_keys)
     # Template editors disable physical pool source edits but may opt into CTE sources.
     add_cte_source = auto_from if auto_cte_from is None else auto_cte_from
     if (not add_cte_source and context.token == "*" and context.qualifier
@@ -1055,16 +1146,39 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     offers = _Offers(context.token, usage or {})
     if context.blocked and not context.literal:
         return Completion(context)
+    if infer_join_keys and context.join_equality is not None and context.join_target is not None:
+        lhs, rhs, at = context.join_equality
+        target = context.join_target
+        if rhs is not None:
+            if (any(f is lhs for f in target.fields) != any(f is rhs for f in target.fields)
+                    and (cast := _comparison_cast(lhs, rhs, dialect))):
+                offers.add(Suggestion(cast, cast, "cast join key to " + lhs.type, "join", start=at, end=at),
+                           force=True, relevance=-5)
+        else:
+            for relation, field, rank in _counterparts(context, lhs, schema, dialect, infer_keys=True):
+                if context.qualifier and not _same_name(context.qualifier, relation.reference, dialect):
+                    continue
+                cast = _comparison_cast(lhs, field, dialect)
+                component = _identifier(field.name, dialect, context.quote)
+                label = relation.reference + "." + component + cast
+                insert = component + cast if context.qualifier else label
+                kind = "join"
+                if context.qualifier and not cast:
+                    label, kind = relation.reference + "." + field.name, "column"
+                if at == context.start and not context.qualifier and document[at - 1:at] == "=":
+                    insert = " " + insert
+                offers.add(Suggestion(label, insert, field.type or "join key", kind, field.doc),
+                           name=field.name, relevance=rank - 1)
     phrases = continuations_for(context.clause, dialect)
     if context.predicate_field is not None:
-        _predicate(document, context, offers, schema, dialect)
+        _predicate(document, context, offers, schema, dialect, infer_join_keys)
         return Completion(context, offers.result())
     if context.clause == "cte_first_name" and not context.token and not manual:
         return Completion(context)  # The user is naming the CTE, not choosing a catalog item.
     if phrases is not None:
         _continuations(document, context, phrases, offers)
         if context.clause == "after_join":
-            _joins(document, context, offers, schema, dialect)
+            _joins(document, context, offers, schema, dialect, infer_join_keys)
         if not context.quote and not context.qualifier:
             _group_edit(context, offers)
         return Completion(context, offers.result())
@@ -1147,7 +1261,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
             _same_name(relation.reference, context.qualifier, dialect) for relation in context.relations)
         if not relation_qualifier:
             _functions(document, context, schema, offers, dialect, relation_only)
-    _joins(document, context, offers, schema, dialect)
+    _joins(document, context, offers, schema, dialect, infer_join_keys)
     _values(context, offers, dialect, values)
     if context.projection_append is not None:
         return Completion(context, tuple(_projection_edit(document, context, item) for item in offers.result()

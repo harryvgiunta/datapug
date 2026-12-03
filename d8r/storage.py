@@ -14,7 +14,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 import tempfile
 import time
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from d8r.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from d8r.credentials import CredentialError, CredentialVault
@@ -359,10 +359,7 @@ class _JSONStore:
         try:
             self._snapshot = self._read()
             if self._snapshot is not None:
-                self.document = self._validate(json.loads(
-                    self._snapshot.decode("utf-8"), object_pairs_hook=_object,
-                    parse_constant=_constant,
-                ))
+                self.document = self._decode(self._snapshot)
         except (OSError, ValueError, RecursionError):
             self.error = (
                 f"Cannot load local {self._name} at {self.path}: invalid or unreadable file. "
@@ -370,6 +367,10 @@ class _JSONStore:
                 "Local saves are disabled until restart."
             )
         self._sweep()
+
+    def _decode(self, data: bytes) -> dict:
+        return self._validate(json.loads(data.decode("utf-8"), object_pairs_hook=_object,
+                                         parse_constant=_constant))
 
     def _read(self) -> bytes | None:
         try:
@@ -423,15 +424,19 @@ class _JSONStore:
             os.close(descriptor)
             return
 
-    def _save(self, value: dict) -> None:
-        """Commit a complete snapshot, only if the loaded file is still current."""
+    def _for_disk(self, document: dict, current: bytes | None) -> dict:
+        if current != self._snapshot:
+            raise ValueError(
+                f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
+                f"Copy your unsaved draft and restart PGTUI to load the latest {self._name}."
+            )
+        return document
+
+    def _save(self, value: dict) -> bool:
+        """Commit under the lock; report whether the disk document differs from the local one."""
         if self.error:
             raise ValueError(self.error)
         document = self._validate(value)
-        try:
-            data = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        except (ValueError, UnicodeError, RecursionError):
-            raise ValueError(f"Invalid local {self._name}; nothing was saved.") from None
         lock = self.path.with_suffix(".lock")
         temporary: str | None = None
         locked = False
@@ -439,11 +444,12 @@ class _JSONStore:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._acquire_lock(lock)
             locked = True
-            if self._read() != self._snapshot:
-                raise ValueError(
-                    f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
-                    f"Copy your unsaved draft and restart PGTUI to load the latest {self._name}."
-                )
+            current = self._read()
+            published = self._for_disk(document, current)
+            try:
+                data = (json.dumps(published, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            except (ValueError, UnicodeError, RecursionError):
+                raise ValueError(f"Invalid local {self._name}; nothing was saved.") from None
             with tempfile.NamedTemporaryFile(
                 mode="wb", prefix=f".{self._name}-", suffix=".tmp", dir=self.path.parent, delete=False,
             ) as stream:
@@ -452,10 +458,10 @@ class _JSONStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             # Detect external edits made while the temporary file was being written.
-            if self._read() != self._snapshot:
+            if self._read() != current:
                 raise ValueError(
                     f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
-                    f"Copy your unsaved draft and restart PGTUI to load the latest {self._name}."
+                    "Retry after the other writer finishes."
                 )
             os.replace(temporary, self.path)
             temporary = None
@@ -474,6 +480,7 @@ class _JSONStore:
                         pass
         self._snapshot = data
         self.document = document
+        return published is not document and published != document
 
 
 class _CredentialStore(_JSONStore):
@@ -825,6 +832,10 @@ def _workspace_document(value: object) -> dict:
         if isinstance(page, dict):
             page.setdefault("description", "")
         fields = {"id", "title", "description", "document", "cursor", "source", "dialect"}
+        if isinstance(page, dict) and "pinned" in page:
+            fields.add("pinned")
+            if type(page["pinned"]) is not bool:
+                raise ValueError("invalid query page pin")
         if isinstance(page, dict) and "dbt_views" in page:
             fields.add("dbt_views")
             raw_views = page["dbt_views"]
@@ -955,16 +966,239 @@ def _workspace_document(value: object) -> dict:
     return document
 
 
+class _WorkspaceConflict(ValueError):
+    """Two writers changed the same durable record since this writer last saw it."""
+
+    resolution = "Undo the conflicting change here or make both versions match, then save again."
+
+
+class _DeletedPage(_WorkspaceConflict):
+    resolution = "To keep your draft, duplicate this page, then delete the old page from Pages."
+
+
+_ABSENT = object()
+
+
+def _choose(base, local, remote, label):
+    if local == base:
+        return remote
+    if remote == base or local == remote:
+        return local
+    raise _WorkspaceConflict(label)
+
+
+def _merge_records(base, local, remote, label, combine=None, recover=None):
+    """Keep disk order, append local creations, and apply explicit deletions only."""
+    result = dict(remote)
+    for key in dict.fromkeys((*local, *base)):
+        before = base.get(key, _ABSENT)
+        ours = local.get(key, _ABSENT)
+        theirs = remote.get(key, _ABSENT)
+        if ours == before:
+            continue
+        name = f"{label} {key}"
+        try:
+            if combine is not None and ours is not _ABSENT and theirs is not _ABSENT and theirs != before:
+                updated = combine(before, ours, theirs, name)
+            else:
+                updated = _choose(before, ours, theirs, name)
+        except _WorkspaceConflict:
+            if recover is None:
+                raise
+            updated = recover(before, ours, theirs, name)
+        if updated is _ABSENT:
+            result.pop(key, None)
+        else:
+            result[key] = updated
+    return result
+
+
+def _merge_page(base, local, remote, label):
+    if base is _ABSENT:
+        return _choose(base, local, remote, label)
+    # A draft and its dialect, linked file and compiled views must travel together.
+    content = ("document", "source", "dialect", "dbt_file", "dbt_views")
+    def draft(page):
+        return {key: page[key] for key in content if key in page}
+    def details(page):
+        return {key: value for key, value in page.items() if key not in content and key != "cursor"}
+    before, ours, theirs = draft(base), draft(local), draft(remote)
+    text = _choose(before, ours, theirs, label)
+    result = _merge_records(details(base), details(local), details(remote), label)
+    cursor = (local if text == ours and (ours != before or local["cursor"] != base["cursor"])
+              else remote)["cursor"]
+    return {**result, **text, "cursor": cursor}
+
+
+def _merge_state(base, local, remote, label):
+    # Navigation is a bookmark, not a competing draft. The last change wins.
+    before = {"function_draft": None, "dbt_project_dir": "", "dbt_profiles_path": "", "dbt_enabled": False,
+              "dbt_target_override": "", "dbt_runtime_path": ""} if base is _ABSENT else base
+    navigation = ("active_view", "document_id")
+    def work(record):
+        return {k: v for k, v in record.items() if k not in navigation}
+    state = _merge_records(work(before), work(local), work(remote), label)
+    state.update({k: local[k] if local[k] != before.get(k) else remote[k] for k in navigation})
+    return state
+
+
+def _merge_counts(base, local, remote, label):
+    before = empty_ai_usage() if base is _ABSENT else base
+    result = {}
+    for kind, counts in local.items():
+        result[kind] = {}
+        for key, count in counts.items():
+            previous = before[kind][key]
+            other = remote[kind][key]
+            if min(count, other) < previous:
+                raise _WorkspaceConflict(label)
+            result[kind][key] = other + count - previous
+    return result
+
+
+def _merge_history(base, local, remote):
+    # History is newest first. Distinct runs can have identical entries, so a
+    # set union would lose events. Replay only this writer's new prefix.
+    added = len(local) - len(base)
+    if added >= 0 and local[added:] == base:
+        return local[:added] + remote
+    return _choose(base, local, remote, "query history")
+
+
+def _merge_workspace(base, local, remote, recovered):
+    def recover_page(before, ours, page, name):
+        if ours is _ABSENT or page is _ABSENT:
+            survivor = page if ours is _ABSENT else ours
+            if {**before, "cursor": survivor["cursor"]} == survivor:
+                return _ABSENT  # cursor movement doesn't undo a deletion
+            if page is _ABSENT:
+                raise _DeletedPage(name)
+        # A recovered buffer must never autosave to the original dbt project file.
+        copy = {k: v for k, v in page.items() if k != "dbt_file"}
+        name = page["title"] or page.get("dbt_file", {}).get("path") or "Query"
+        recovered.append({**copy, "id": uuid4().hex, "title": f"Recovered: {name}"})
+        return ours
+
+    before, ours, theirs = ({p["id"]: p for p in doc["pages"]} for doc in (base, local, remote))
+    merged_pages = _merge_records(before, ours, theirs, "query page", _merge_page, recover_page)
+    merged_pages.update((page["id"], page) for page in recovered)
+    result = dict(remote)
+    result["pages"] = list(merged_pages.values())
+    for field, combine in (("sources", None), ("chats", None), ("source_workspaces", _merge_state),
+                           ("ai_usage", _merge_counts)):
+        result[field] = _merge_records(base[field], local[field], remote[field], field, combine)
+    result["history"] = _merge_history(base["history"], local["history"], remote["history"])
+
+    # Keep live editors private. On restart use the last writer's navigation,
+    # but rehydrate mirrors from the winning records, never its stale buffer.
+    selection = local
+    page_id = local["document_id"]
+    if page_id not in merged_pages and page_id in ours:
+        selection = remote  # another session deleted the local selection
+    for key in ("source", "dialect", "document_id", "cursor", "document", "active_view", "explorer_tab"):
+        result[key] = selection[key]
+    page = merged_pages.get(result["document_id"])
+    if page is not None:
+        result.update({k: page[k] for k in ("document", "cursor", "source", "dialect")})
+    elif result["document_id"] in before:
+        replacement = next((p for p in reversed(result["pages"]) if p["source"] == result["source"]), None)
+        result.update(document_id=replacement["id"] if replacement else "",
+                      document=replacement["document"] if replacement else "",
+                      cursor=replacement["cursor"] if replacement else [0, 0])
+    elif not local["pages"] and not remote["pages"]:
+        # Older workspaces can still carry a query in the top-level record only.
+        keys = ("source", "dialect", "document_id", "cursor", "document")
+        result.update(_choose(*({k: doc[k] for k in keys} for doc in (base, local, remote)), "query draft"))
+    state = result["source_workspaces"].get(result["source"])
+    if state is not None:
+        result["source_workspaces"][result["source"]] = {
+            **state, "document_id": result["document_id"], "active_view": result["active_view"]}
+        result["function_draft"] = state["function_draft"]
+    else:
+        result["function_draft"] = _choose(base["function_draft"], local["function_draft"],
+                                           remote["function_draft"], "function draft")
+    return result
+
+
+def _empty_workspace() -> dict:
+    return {
+        "version": 1, "document": None, "document_id": "", "cursor": [0, 0],
+        "source": "", "dialect": "", "sources": {}, "active_view": "workspace",
+        "function_draft": None, "chats": {}, "history": [],
+        "pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
+    }
+
+
 class WorkspaceStore(_JSONStore):
     """Autosaved drafts and histories; never executable state or credentials."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
-        super().__init__(data_dir, "workspace", {
-            "version": 1, "document": None, "document_id": "", "cursor": [0, 0],
-            "source": "", "dialect": "", "sources": {}, "active_view": "workspace",
-            "function_draft": None, "chats": {}, "history": [],
-            "pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
-        }, _workspace_document)
+        super().__init__(data_dir, "workspace", _empty_workspace(), _workspace_document)
+        self._local_base: dict | None = None
+        self._recovery: _JSONStore | None = None
+        self._recovered_pages: list[dict] = []
+
+    def _decode(self, data: bytes) -> dict:
+        try:
+            return super()._decode(data)
+        except TypeError as exc:
+            # Even syntactically valid JSON can put a list in an enum field.
+            raise ValueError("invalid workspace field type") from exc
+
+    def _acquire_lock(self, lock: Path) -> None:
+        # Let two autosaves that arrive together take turns, without waiting
+        # indefinitely for a hung writer or changing credential-store semantics.
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                return super()._acquire_lock(lock)
+            except ValueError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def _for_disk(self, document: dict, current: bytes | None) -> dict:
+        if current == self._snapshot and self._local_base is None:
+            return document
+        if current is None:
+            raise ValueError(f"Workspace removed outside this session at {self.path}. "
+                             "Restore the file before retrying; your draft is still open.")
+        try:
+            remote = self._decode(current)
+        except (ValueError, RecursionError):
+            raise ValueError(f"Invalid workspace changed outside this session at {self.path}. "
+                             "Nothing was overwritten; repair the file and retry.") from None
+        base = self._local_base
+        if base is None:
+            base = self._decode(self._snapshot) if self._snapshot is not None else _empty_workspace()
+        if remote == base:
+            return document
+        return self._validate(_merge_workspace(base, document, remote, self._recovered_pages))
 
     def save(self, document: dict) -> None:
-        self._save(document)
+        self._recovered_pages = []
+        try:
+            diverged = self._save(document)
+        except _WorkspaceConflict as exc:
+            if self._recovery is None:
+                folder = self.path.parent / f"workspace-recovery-{uuid4().hex}"
+                self._recovery = _JSONStore(folder, "workspace", _empty_workspace(), _workspace_document)
+            self._recovery._save(document)
+            raise ValueError(f"Conflicting edits to {exc}. Shared workspace unchanged at {self.path}. "
+                             f"Your local workspace is saved at {self._recovery.path}. "
+                             f"{exc.resolution}") from None
+        # The caller still sees its own editor snapshot. On *every* later save
+        # diff against that snapshot, not against the merged bytes it never saw.
+        self._local_base = deepcopy(self.document) if diverged else None
+
+    def include_recovered_pages(self, workspace: dict) -> dict:
+        """Expose committed recovery copies without replacing any live editor state."""
+        pages = self._recovered_pages
+        if not pages:
+            return workspace
+        self._recovered_pages = []
+        # Only a Session adopting the pages should ever be able to delete them
+        # on its next save. Other clients can keep submitting their private view.
+        self._local_base["pages"].extend(deepcopy(pages))
+        self.document = {**self.document, "pages": [*self.document["pages"], *pages]}
+        return {**workspace, "pages": [*workspace["pages"], *pages]}

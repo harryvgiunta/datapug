@@ -1,13 +1,18 @@
 """Boundary cases for projecting draft dbt SQL into native editor scopes."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from d8r.dbt_files import DbtFiles
 from d8r.dbt_index import DbtIndex
-from d8r.sql import ColumnDef, SchemaContext, TableDef
+from d8r.sql import ColumnDef, ForeignKey, SchemaContext, TableDef
+from d8r.tui.app import D8RApp
 from d8r.tui.dbt_completion import complete_dbt_sql
-from tests.test_dbt_exchange import project, put
+from tests.test_dbt_analysis import feedback_ready
+from tests.test_dbt_exchange import manifest, node, project, put
+from tests.test_dbt_workspace import open_home, workspace
 
 
 @pytest.fixture
@@ -106,3 +111,142 @@ def test_unaliased_source_projection_append_preserves_template(index):
     edited = document[:start] + item.insert + document[end:]
     assert edited == "select id, label  from {{ source('logical', 'orders') }}"
     assert start + len(item.insert) - item.cursor_back == len('select id, label ')
+
+
+def applied(sql, result, item):
+    document = sql.replace('|', '')
+    start = result.context.start if item.start is None else item.start
+    end = result.context.end if item.end is None else item.end
+    return document[:start] + item.insert + document[end:]
+
+
+@pytest.mark.parametrize(('alias', 'qualifier'), [('', "{{ ref('model') }}"), (' m', 'm'),
+                                                  (' o', 'o'), (' AS "New Rows"', '"New Rows"')])
+def test_join_after_authored_ref_uses_projection_and_preserves_alias(index, alias, qualifier):
+    base = "SELECT * FROM local_input a LEFT JOIN {{ ref('model') }}" + alias
+    sql = base + '|'
+    result = at(index, sql, SchemaContext((table('local_input', 'model_key', 'another_int'),)))
+    joins = [item for item in result.items if item.kind == 'join']
+    assert any(applied(sql, result, item) == base + ' ON a.model_key = ' + qualifier + '.model_key' for item in joins)
+    assert all('another_int' not in item.label and '_d0_' not in repr(item) for item in joins)
+
+
+@pytest.mark.parametrize('suffix', [' O|', ' ON|', ' ON |', ' ON a.model_key|', ' ON a.model_key =|',
+                                    ' ON a.model_key = m.|', ' ON a.model_key = m.model_key|'])
+def test_join_cast_edits_work_through_typed_equality(index, suffix):
+    base = "SELECT * FROM local_input a LEFT JOIN {{ ref('model') }} AS m"
+    sql = base + suffix
+    schema = SchemaContext((TableDef('local_input', columns=(ColumnDef('model_key', 'text'),)),))
+    result = at(index, sql, schema)
+    assert applied(sql, result, result.items[0]) == base + ' ON a.model_key = m.model_key::text'
+
+
+@pytest.mark.parametrize(('dialect', 'dtype', 'cast'), [('postgres', 'varchar(12)', '::integer'),
+                                                       ('duckdb', 'VARCHAR', '::integer'), ('d1', 'text', ''),
+                                                       ('postgres', '', ''), ('postgres', 'integer[]', '')])
+def test_completed_join_cast_requires_opposite_known_scalar_fields(index, dialect, dtype, cast):
+    base = "SELECT * FROM local_input a LEFT JOIN {{ ref('model') }} AS m ON m.model_key = a.company_code"
+    schema = SchemaContext((TableDef('local_input', columns=(ColumnDef('company_code', dtype),)),))
+    result = at(index, base + ' |', schema, dialect)
+    casts = [item for item in result.items if item.insert.startswith('::')]
+    assert [applied(base + ' |', result, item) for item in casts] == ([base + cast + ' '] if cast else [])
+
+
+def test_manifest_ref_fk_wins_and_keeps_composite_pairs(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/local.sql', 'select 1 as id')
+    manifest(root, {'model.demo.local': node('local'), 'model.pkg.parent': node('parent', 'physical.parent',
+                                                                                package_name='pkg')})
+    index = DbtIndex(DbtFiles(root), {})
+    schema = SchemaContext((table('physical.parent', 'tenant', 'id'), TableDef('child', columns=(
+        ColumnDef('tenant', 'integer'), ColumnDef('parent_id', 'integer'), ColumnDef('id', 'integer')),
+        foreign_keys=(ForeignKey(('tenant', 'parent_id'), 'physical.parent', ('tenant', 'id')),))))
+    sql = '''SELECT * FROM child c LEFT JOIN {{ ref('pkg', 'parent') }} AS "P"|'''
+    result = at(index, sql, schema)
+    joins = [item for item in result.items if item.kind == 'join']
+    assert [applied(sql, result, item) for item in joins] == [
+        sql[:-1] + ' ON c.tenant = "P".tenant AND c.parent_id = "P".id']
+
+
+def test_type_only_candidates_are_bounded_and_prefer_key_like_names(index):
+    schema = SchemaContext((table('wide', *(f'column_{n}' for n in range(50)), 'customer_id'),))
+    sql = "SELECT * FROM wide w JOIN {{ ref('model') }} AS m|"
+    result = at(index, sql, schema)
+    joins = [item for item in result.items if item.kind == 'join']
+    assert 0 < len(joins) <= 8
+    assert applied(sql, result, joins[0]).endswith(' ON w.customer_id = m.model_key')
+
+
+@pytest.mark.parametrize('expression', ["ref(var('model'))", "ref('absent')", "'model' ~ ''"])
+def test_unknown_join_binding_never_gets_inferred_keys(index, expression):
+    sql = "SELECT * FROM local_input a JOIN {{ " + expression + ' }} AS m|'
+    # A real native table of the same name must not stand in for a dbt binding.
+    result = at(index, sql, SchemaContext((table('local_input', 'id'), table('model', 'id'))))
+    assert not any(item.kind == 'join' for item in result.items)
+
+
+@pytest.mark.parametrize('comparison', ['a.a_id = a.label|', 'a.a_id + a.a_id = m.model_key|',
+                                        'a.label = m.model_key|::text', 'a.label = m.missing|'])
+def test_do_not_cast_unbound_existing_cast_or_same_side_expression(index, comparison):
+    sql = "SELECT * FROM local_input a JOIN {{ ref('model') }} AS m ON " + comparison
+    schema = SchemaContext((TableDef('local_input', columns=(ColumnDef('a_id', 'integer'), ColumnDef('label', 'text'))),))
+    assert not any('::' in item.insert for item in at(index, sql, schema).items)
+
+
+def test_accept_joined_ref_immediately_offers_on_before_where(tmp_path):
+    home = project(tmp_path)
+    put(home, 'models/accounts.sql', 'select 1 as account_id')
+    put(home, 'models/sales_orders.sql', "select '1' as account_id")
+    path = 'models/report.sql'
+    source = "SELECT * FROM {{ ref('accounts') }} AS a LEFT JOIN "
+    head, tail = source + "{{ ref('sa", "') }}\nWHERE a.account_id > 0"
+    put(home, path, head + tail)
+    app = D8RApp(workspace(tmp_path))
+
+    async def scenario():
+        async with app.run_test(size=(145, 50)) as pilot:
+            await open_home(app, pilot, home)
+            app.open_dbt_file(str(home), path)
+            await feedback_ready(app, pilot)
+            editor, palette = app.editor, app.palette
+            editor.move_cursor((0, len(head)))
+            editor.focus()
+            await pilot.press('l')
+            await pilot.pause(0.05)
+            assert palette.suggestions_visible
+            palette.highlighted = palette.view.labels.index('sales_orders')
+            await pilot.press('tab')
+            joined = source + "{{ ref('sales_orders') }} AS so"
+            suffix = '\nWHERE a.account_id > 0'
+            assert editor.text == joined + suffix
+            assert editor.cursor_location == (0, len(joined))
+            assert palette.suggestions_visible
+            assert palette.view.entries[0].label == 'ON a.account_id = so.account_id::integer'
+            await pilot.press('tab')
+            assert editor.text == joined + ' ON a.account_id = so.account_id::integer' + suffix
+            assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_authored_projection_inherits_indexed_upstream_type(tmp_path):
+    home = project(tmp_path)
+    put(home, 'models/sources.yml', '''sources:
+  - name: landing
+    tables: [{name: orders, columns: [{name: customer_code, data_type: bigint}]}]
+''')
+    put(home, 'models/recent.sql', "select customer_code as order_key from {{ source('landing', 'orders') }}")
+    index = DbtIndex(DbtFiles(home), {}, include_artifact=False)
+    schema = SchemaContext((TableDef('customers', columns=(ColumnDef('order_key', 'text'),)),))
+    sql = "SELECT * FROM customers c JOIN {{ ref('recent') }} AS r ON r.order_key = c.order_key|"
+    result = at(index, sql, schema)
+    assert applied(sql, result, result.items[0]) == sql[:-1] + '::bigint'
+
+
+def test_completed_equality_with_literal_ref_qualifier(index):
+    ref = "{{ ref('model') }}"
+    sql = f'SELECT * FROM local_input a JOIN {ref} ON a.code = {ref}.model_key|'
+    schema = SchemaContext((TableDef('local_input', columns=(ColumnDef('code', 'text'),)),))
+    result = at(index, sql, schema)
+    assert applied(sql, result, result.items[0]) == sql[:-1] + '::text'
+    assert '_d0_' not in repr(result)

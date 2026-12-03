@@ -12,7 +12,7 @@ import os
 from time import monotonic
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from threading import Event
 from pathlib import Path
@@ -51,7 +51,7 @@ from d8r.ai.dbt import DbtAIContext
 from d8r.completion.engine import function_insertion
 from d8r.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from d8r.dbt_create import create_project_file
-from d8r.dbt_edits import DbtDraft, add_description
+from d8r.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from d8r.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
 from d8r.dbt_preview import dbt_preview_query
 from d8r.dbt_profiles import DbtTargetSettings
@@ -73,11 +73,12 @@ from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtRenameScreen,
 from .dbt_authoring import DbtAuthoring
 from .dbt_setup import DbtSetupScreen
 from .editor_tools import FindBar, format_editor
+from .git_status import GitStatusButton, GitStatusScreen
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .palette import CommandPalette, EditorPane
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .query_editor import QueryTextArea
-from .page_details import CopyPageScreen, PageDetails
+from .page_details import CopyPageScreen, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .session import RunOutcome, Session
 from .settings import CompletionKeyScreen, SettingsScreen, binding_tooltip
@@ -300,7 +301,11 @@ class D8RApp(App):
         Binding("ctrl+d", "delete_function", "Delete function", show=False),
         Binding("ctrl+o", "add_source", "Data source", priority=True),
         Binding("ctrl+n", "new_query", "New query", priority=True),
+        Binding("alt+p", "toggle_page_pin", "Pin / unpin page", show=False),
+        Binding("ctrl+pageup", "cycle_pinned(-1)", "Previous pinned page", show=False),
+        Binding("ctrl+pagedown", "cycle_pinned(1)", "Next pinned page", show=False),
         Binding("alt+y", "toggle_yaml_form", "Switch YAML RAW / UI", show=False),
+        Binding("alt+g", "git_status", "Git status", show=False),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
         Binding("f12", "dbt_definition", "Open dbt definition", show=False),
@@ -329,6 +334,7 @@ class D8RApp(App):
         # A loaded page or conversion preview is not itself an edit to a project file.
         self._dbt_autosave_text = ""
         self.dbt_authoring = DbtAuthoring(self)
+        self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
         self._compiled_dbt: _CompiledDbt | None = None
         self._last_dbt_run: tuple[str, DbtRun, DbtRunResult, Callable[[str], None] | None] | None = None
         self._workspace_editor: TextArea | None = None
@@ -485,6 +491,10 @@ class D8RApp(App):
                             yield Switch(id="dbt-toggle", animate=False,
                                          tooltip="Switch between dbt source and SQL; confirm compile when required")
                             yield Static("dbt", classes="dbt-switch-label")
+                    with Horizontal(id="page-pin-bar"):
+                        yield Button("Pin Page", id="page-pin", compact=True,
+                                     tooltip=binding_tooltip(self.BINDINGS, "toggle_page_pin"))
+                        yield PinnedPageTabs(id="pinned-pages")
                     yield FindBar(id="sql-find")
                     with Horizontal(id="dbt-compile-split"):
                         with EditorPane(id="editor-pane"):
@@ -554,7 +564,9 @@ class D8RApp(App):
                 )
         with Vertical(id="footer"):
             yield Static(KEY_HINTS, id="keymap")
-            yield Static("", id="status", markup=False)
+            with Horizontal(id="status-row"):
+                yield Static("", id="status", markup=False)
+                yield self.git_badge
 
     def on_mount(self) -> None:
         self.query_one("#schema-tree", Tree).auto_expand = False
@@ -656,6 +668,8 @@ class D8RApp(App):
             self._workspace_status.update(message)
             if message != self._autosave_error:
                 self.notify(message, title="Workspace could not be saved", severity="error", timeout=15)
+        elif not message and not self._closing and (notice := self.session.take_workspace_notice()):
+            self.notify(notice, title="Concurrent workspace edits", severity="warning", timeout=15)
         self._autosave_error = message
 
     def _capture_workspace(self) -> None:
@@ -717,11 +731,14 @@ class D8RApp(App):
         try:
             while self._workspace_write_pending and not self._closing:
                 self._workspace_write_pending = False
+                pages = self.session.workspace["pages"]
                 try:
                     await asyncio.to_thread(self.session.flush_workspace)
                 except ValueError:
                     pass  # The session retains both the draft and the save error.
                 self._report_workspace_save(self.session.workspace_error)
+                if not self._closing and self.session.workspace["pages"] is not pages:
+                    self._refresh_pages()  # A concurrent save may have contributed another draft.
         finally:
             self._workspace_writer_running = False
 
@@ -796,10 +813,14 @@ class D8RApp(App):
             return
         self.query_one("#page-details", PageDetails).sync()
         search = self.query_one("#page-search", Input).value.casefold().strip()
-        pages = [page for page in self.session.workspace["pages"]
-                 if page["source"] == self._workspace_key and
-                 (not search or any(search in text.casefold() for text in (
-                     page["title"], page.get("description", ""), page["document"], page.get("dbt_file", {}).get("path", ""))))]
+        pages = [page for page in self.session.workspace["pages"] if page["source"] == self._workspace_key]
+        strip = self.query_one(PinnedPageTabs)
+        strip.sync(pages, self._document_identity)
+        self.query_one("#page-pin", Button).label = (
+            "Unpin Page" if any(key == self._document_identity for key, _, _ in strip.entries) else "Pin Page")
+        if search:
+            pages = [page for page in pages if any(search in text.casefold() for text in (
+                page["title"], page.get("description", ""), page["document"], page.get("dbt_file", {}).get("path", "")))]
         rows = tuple((page["id"], page["title"], page.get("description", ""),
                       page["document"], page["source"], page.get("dbt_file")) for page in pages)
         # Options wrap by default, so a long title silently becomes a 4-line
@@ -819,12 +840,10 @@ class D8RApp(App):
         listing.clear_options()
         for page in pages:
             link = page.get("dbt_file")
-            title = link["path"] if link else page["title"] or next(
-                (line.strip() for line in page["document"].splitlines() if line.strip()), "Untitled query")
             marker = "• " if page["id"] == self._document_identity else ""
             label = (f"dbt{' draft' if not self.session.dbt_enabled else ''} · {Path(link['project_dir']).name}"
                      if link else page["source"])
-            listing.add_option(Option(self._page_label(title, label, marker, width), id=page["id"]))
+            listing.add_option(Option(self._page_label(page_title(page), label, marker, width), id=page["id"]))
         if active_changed and any(page["id"] == self._document_identity for page in pages):
             listing.highlighted = listing.get_option_index(self._document_identity)
         elif highlighted_id is not None and any(page["id"] == highlighted_id for page in pages):
@@ -840,6 +859,33 @@ class D8RApp(App):
     def _search_pages(self) -> None:
         if self._workspace_ready:
             self._flush_workspace()
+
+    @on(Button.Pressed, "#page-pin")
+    def action_toggle_page_pin(self) -> None:
+        page = self._active_page()
+        if not page or self.function_mode or self._modal_open():
+            return
+        pinned = not page.get("pinned", False)
+        pages = [{**item, "pinned": pinned} if item["id"] == page["id"] else item
+                 for item in self.session.workspace["pages"]]
+        self._capture_workspace()
+        if self.save_workspace(pages=pages, page_details=self.query_one(PageDetails).values(), **self._workspace_snapshot):
+            self._set_status("Page pinned" if pinned else "Page unpinned · draft kept in Pages")
+        else:
+            self._refresh_pages()  # The in-memory draft is still usable.
+
+    @on(Button.Pressed, ".pinned-page")
+    def _open_pinned_page(self, event: Button.Pressed) -> None:
+        if event.button.name == self._document_identity:
+            self._focus_editor()
+        elif event.button.name is not None:
+            self.open_page(event.button.name)
+
+    def action_cycle_pinned(self, direction: int) -> None:
+        ids = [key for key, _, _ in self.query_one(PinnedPageTabs).entries]
+        if ids:
+            current = ids.index(self._document_identity) if self._document_identity in ids else (-1 if direction > 0 else 0)
+            self.open_page(ids[(current + direction) % len(ids)])
 
     @on(Button.Pressed, "#page-details-toggle")
     def _toggle_page_details(self) -> None:
@@ -990,22 +1036,14 @@ class D8RApp(App):
         for palette in self.query(CommandPalette):
             palette.close()
         self._cancel_connection()
-        changed_source = page["source"] != self._workspace_key
-        if changed_source:
+        if page["source"] != self._workspace_key:
             self._prepare_workspace_switch()
-        elif self.editor.file_format == "sql":
-            self._last_query_page[self._workspace_key] = self._document_identity
-        self.session.restore_source(page["source"])
-        if changed_source:
+            self.session.restore_source(page["source"])
             self._load_source_workspace(page)
-        else:
-            self._load_page_text(page)
-        with self.prevent(Select.Changed):
-            self.query_one("#source-select", Select).set_options(self._source_options())
-        self._sync_source_select()
-        self._refresh_header()
-        self._refresh_tree()
-        self.palette.close()
+            return
+        if self.editor.file_format == "sql":
+            self._last_query_page[self._workspace_key] = self._document_identity
+        self._load_page_text(page)
         self.ai_panel.target_changed()
 
     def _load_page_text(self, page: dict) -> None:
@@ -1025,6 +1063,7 @@ class D8RApp(App):
         self._dbt_autosave_text = self.editor.text if self._dbt_file else ""
         self.editor.move_cursor(tuple(page["cursor"]))
         self._sync_dbt_controls()
+        self.palette.page_restored(self.editor)
 
     @on(TabbedContent.TabActivated, "#explorer-tabs")
     def _explorer_tab_changed(self, event: TabbedContent.TabActivated) -> None:
@@ -1428,6 +1467,7 @@ class D8RApp(App):
         self.query_one("#explorer-slot").display = self.session.pane_visibility["schema"]
         self.query_one("#fn-param-guide").display = self.function_mode
         self.query_one("#query-header").display = not self.function_mode
+        self.query_one("#page-pin-bar").display = not self.function_mode
         self.query_one("#dbt-compile-split").display = not self.function_mode
         self._sync_yaml_view()
         self.function_editor.display = self.function_mode
@@ -1491,8 +1531,13 @@ class D8RApp(App):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if self.screen_stack and isinstance(self.screen, (CompletionKeyScreen, DbtTestScreen, DbtRenameScreen,
-                                                          DbtRunScreen, DbtRunOptionsScreen, CopyPageScreen)):
+                                                          DbtRunScreen, DbtRunOptionsScreen, CopyPageScreen,
+                                                          GitStatusScreen)):
             return False  # Keep workspace shortcuts out of the modal editor.
+        if action == "git_status":
+            return self._workspace_ready and not self._modal_open() and self.git_badge.display
+        if action in {"toggle_page_pin", "cycle_pinned"}:
+            return self._workspace_ready and not self._modal_open() and not self.function_mode
         if action == "close_yaml_file":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.editor.file_format == "yaml")
@@ -1969,7 +2014,9 @@ class D8RApp(App):
         editor.read_only = bool(self._dbt_file and not enabled or preview and views.get("render_only"))
         editor.file_format = "sql" if sql else "yaml" if suffix in {".yaml", ".yml"} else "text"
         self._sync_yaml_view()
-        editor.dbt_navigation = bool(self._dbt_home)
+        home = self._dbt_home
+        self.git_badge.set_project(home, self._workspace_key)
+        editor.dbt_navigation = bool(home)
         dbt_template = enabled and sql and not preview and has_query_jinja(
             editor.text, dialect=self.session.dialect, dbt_file=link is not None)
         if dbt_template and not editor.dbt_template:
@@ -2628,67 +2675,72 @@ class D8RApp(App):
         return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
                             ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
                             user_request=user_request,
-                            create_model=lambda dest, sql: self.create_dbt_file(home, dest, sql, model=True))
+                            occupied=(link["path"] for _, link, _ in self._linked_dbt_pages(home, all_sources=True)))
 
     def _apply_dbt_drafts(self, proposal: AIProposal) -> str:
         target = self._ai_target()
-        if not target.dbt_home or (target.dbt_file and proposal.dbt_document is not None):
+        if not target.dbt_home or proposal.dbt_document is not None and (
+                target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
-        drafts = proposal.dbt_drafts
         project = DbtFiles(home)
         read_file, _ = self._dbt_draft_reader(home)
-        pages = self.session.workspace["pages"]
-        updates = {}
-        for draft in drafts:
-            if not target.dbt_file and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
-                raise DbtError("An unlinked query can stage project YAML, not a new model or SQL file.")
-            existing = self._dbt_page(home, draft.path)
+        drafts = []
+        for draft in proposal.dbt_drafts:
+            if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
+                raise DbtError("An unlinked query can only propose project YAML or a requested new model.")
             if read_file(project, draft.path) != draft.before:
-                raise DbtError(f"{draft.path} changed since the request started; no drafts were applied.")
-            page = existing or self._dbt_file_page(home, draft.path, draft.before)
-            updates[page["id"]] = {**page, "document": draft.text,
-                                    "dbt_file": {**page["dbt_file"], "revision": draft.before.revision}}
+                raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
+            if target.dbt_file and draft.path == target.dbt_file[1]:
+                # Publish the same newline convention the undoable TextArea edit will use.
+                text = draft.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", self.editor.document.newline)
+                if text != draft.text:
+                    draft = replace(draft, text=text)
+            drafts.append(draft)
+        paths = {draft.path for draft in drafts}
+        occupied = []
+        for page, link, text in self._linked_dbt_pages(home, all_sources=True):
+            occupied.append(link["path"])
+            if page["source"] != self._workspace_key and link["path"] in paths and file_revision(text) != link["revision"]:
+                raise DbtError(f"An unsaved page for {link['path']} is open in another workspace; no changes were applied.")
+        saved = save_dbt_drafts(project, tuple(drafts), occupied=occupied)
+
+        # Publish Pages and the editor only after every project file is on disk.
+        pages = []
+        for page in self.session.workspace["pages"]:
+            link = page.get("dbt_file")
+            if (page["source"] == self._workspace_key and link and link["project_dir"] == home
+                    and (contents := saved.pop(link["path"], None)) is not None):
+                page = {**page, "dbt_file": {**link, "revision": contents.revision}, "document": contents.text}
+                page.pop("dbt_views", None)
+                if page["id"] == self._document_identity:
+                    self._dbt_file = page["dbt_file"]
+                    self._replace_dbt_draft(self.editor, contents.text, keep_cursor=True)
+                    if self._yaml_form_page == page["id"]:
+                        try:
+                            self.query_one(YamlForm).refresh_document(contents.text)
+                        except YamlFormError:
+                            self._yaml_form_page = None  # The new YAML is only editable in RAW.
+                    self._dbt_autosave_text = self.editor.text
+            pages.append(page)
+        pages.extend(self._dbt_file_page(home, path, contents) for path, contents in saved.items())
         if proposal.dbt_document is not None:
-            self._replace_dbt_draft(self.editor, proposal.dbt_document)
-        if self._document_identity in updates:
-            current = updates[self._document_identity]
-            self._replace_dbt_draft(self.editor, current["document"])
-            current["document"] = self.editor.text  # TextArea preserves the active file's newline style.
-            self._dbt_autosave_text = self.editor.text
-            current.pop("dbt_views", None)
-        saved, errors = 0, []
-        refresh_tree = False
-        for page in updates.values():
-            link = page["dbt_file"]
-            try:
-                result = self._persist_dbt_file(page, project)
-            except (DbtError, OSError) as exc:
-                errors.append(str(exc))
-            else:
-                saved += 1
-                refresh_tree |= not link["revision"] or link["path"] == PROJECT_YAML
-                link["revision"] = result.revision
-        if current := updates.get(self._document_identity):
-            self._dbt_file = current["dbt_file"]
-        if saved:
+            self._replace_dbt_draft(self.editor, proposal.dbt_document, keep_cursor=True)
+        if drafts:
             self._mark_dbt_compile_stale(home)
-        pages = [updates.pop(page["id"], page) for page in pages] + list(updates.values())
+            self.git_badge.request_status()
         self._capture_workspace()
         stored = self.save_workspace(pages=pages, dbt_views={} if proposal.dbt_document is not None else None,
                                      **self._workspace_snapshot)
-        if not self.pane_visible("schema"):
-            self.update_settings(panes={"schema": True})
-            self.set_pane("schema", True)
-        self.query_one("#explorer-tabs", TabbedContent).active = "tab-pages"
         self._sync_dbt_controls()
         self.dbt_authoring.invalidate()
-        if refresh_tree:
+        if any(not draft.before.revision or draft.path == PROJECT_YAML for draft in drafts):
             self.query_one(DbtExplorer).refresh_project(force=True)
         changes = ["Query page updated"] if proposal.dbt_document is not None else []
-        if drafts:
-            changes.append(f"Autosaved {saved} of {len(drafts)} dbt files; unsaved edits kept in Pages. {errors[0]}"
-                           if errors else f"Autosaved {saved} dbt file(s)")
+        for label, created in (("Created", True), ("Updated", False)):
+            names = [draft.path for draft in drafts if (not draft.before.revision) == created]
+            if names:
+                changes.append(label + " " + ", ".join(names))
         status = " · ".join((*changes, "nothing executed"))
         if stored:
             self._set_status(status)
@@ -2861,7 +2913,7 @@ class D8RApp(App):
         except (DbtError, OSError) as exc:
             self._set_status(str(exc))
 
-    def create_dbt_file(self, home: str, destination: str, text: str, *, model: bool) -> tuple[str, bool]:
+    def create_dbt_file(self, home: str, destination: str, text: str, *, model: bool) -> str:
         if (self._closing or not self.session.dbt_enabled or not home or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; reopen the project before creating a file.")
@@ -2870,11 +2922,11 @@ class D8RApp(App):
         path, contents = create_project_file(project, destination, text, model=model, occupied=occupied)
         page = self._dbt_file_page(home, path, contents)
         self._capture_workspace()
-        stored = self.save_workspace(pages=[*self.session.workspace["pages"], page], **self._workspace_snapshot)
+        self.save_workspace(pages=[*self.session.workspace["pages"], page], **self._workspace_snapshot)
         self._mark_dbt_compile_stale(home)
         self.dbt_authoring.invalidate()
         self.query_one(DbtExplorer).refresh_project(force=True)
-        return path, stored
+        return path
 
     def action_new_dbt_file(self, *, model: bool = False) -> None:
         if not self._dbt_action_allowed("Create dbt file") or not self._finish_yaml_edit():
@@ -2957,7 +3009,10 @@ class D8RApp(App):
         if (views and (text == views.get("sql") or not has_query_jinja(text, dbt_file=True))
                 and has_query_jinja(before.text or views["jinja"], dbt_file=True)):
             raise DbtError(f"Switch {link['path']} back to dbt to autosave without losing its template.")
-        return project.save(link["path"], text, link["revision"])
+        saved = project.save(link["path"], text, link["revision"])
+        if not self._closing and saved.revision != before.revision:
+            self.git_badge.request_status()
+        return saved
 
     def _save_active_dbt_file(self, text: str) -> None:
         link = self._dbt_file
@@ -3001,6 +3056,11 @@ class D8RApp(App):
         self._flush_workspace()
         self._set_status(f"Reloaded {self._dbt_file['path']} · undo to restore the draft")
 
+    @on(Button.Pressed, "#git-status")
+    def action_git_status(self) -> None:
+        if not self._modal_open():
+            self.git_badge.open_status()
+
     @on(Button.Pressed, "#dbt-file-diff")
     def action_dbt_diff(self) -> None:
         if not self.session.dbt_enabled or self._dbt_file is None or self.function_mode:
@@ -3009,11 +3069,12 @@ class D8RApp(App):
         explorer.run_worker(explorer.show_diff(self._dbt_home, self._dbt_file["path"], self.editor.text,
                                                self._document_identity), group="dbt-diff", exclusive=True, exit_on_error=False)
 
-    def _replace_dbt_draft(self, editor: TextArea, text: str) -> None:
+    def _replace_dbt_draft(self, editor: TextArea, text: str, *, keep_cursor: bool = False) -> None:
+        cursor = editor.cursor_location if keep_cursor else (0, 0)
         editor.history.checkpoint()
         end = editor.document.get_location_from_index(len(editor.text))
         editor.replace(text, (0, 0), end, maintain_selection_offset=False)
-        editor.move_cursor((0, 0))
+        editor.move_cursor(cursor)
         editor.history.checkpoint()
         for palette in self.query(CommandPalette):
             palette.close()

@@ -1,8 +1,13 @@
 """Input conventions shared by the workspace's multiline draft editors."""
+import re
+
 from textual import events
 from textual.binding import Binding
 from textual.widgets import TextArea
 from textual.widgets.text_area import Selection
+
+
+_LEADING_INDENT = re.compile(r"[ \t]+")
 
 
 class DraftTextArea(TextArea):
@@ -14,6 +19,14 @@ class DraftTextArea(TextArea):
         Binding("alt+up", "cursor_page_up", "Page up", show=False),
         Binding("alt+down", "cursor_page_down", "Page down", show=False),
     ]
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "enter" and not self.read_only:
+            row, column = min(self.selection)
+            if indent := _LEADING_INDENT.match(self.document[row], 0, column):
+                event.stop()
+                event.prevent_default()
+                self._replace_via_keyboard("\n" + indent[0], *self.selection)
 
     def on_click(self, event: events.Click) -> None:
         if event.button != 1 or event.chain not in (2, 3) or event.shift or event.ctrl or event.meta:
