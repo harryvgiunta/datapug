@@ -80,6 +80,32 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
     asyncio.run(scenario())
 
 
+def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_project):
+    root, _ = git_project
+    put(root, "models/current.sql", "select 2\n")
+
+    async def scenario():
+        app = D8RApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
+        async with app.run_test(size=(160, 55)) as pilot:
+            app.open_dbt_file(str(root), "models/current.sql")
+            await pilot.pause()
+            assert await pilot.click("#dbt-inline-toggle")
+            await app.workers.wait_for_complete()
+            assert "select 1" in app.editor.render_line(0).text
+            assert "select 2" in app.editor.render_line(1).text and app.editor.text == "select 2\n"
+            page = app._document_identity
+            app.action_new_query()
+            assert not app.query_one("#dbt-inline-controls").display
+            assert "select 1" not in app.editor.render_line(0).text
+            app.open_page(page)
+            await app.workers.wait_for_complete()
+            assert "select 1" in app.editor.render_line(0).text
+            await pilot.press("alt+shift+g")
+            assert "select 2" in app.editor.render_line(0).text and app.editor.text == "select 2\n"
+
+    asyncio.run(scenario())
+
+
 def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project):
     root, git = git_project
     plain_project = project(tmp_path)

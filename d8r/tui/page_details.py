@@ -153,6 +153,8 @@ class PageDetails(Vertical):
     @on(TextArea.Changed, "#page-description")
     def _changed(self) -> None:
         self.ide._queue_workspace_save()
+        if self.ide._workspace_ready:
+            self.ide.ai_panel.target_changed()
 
     def _status(self, message: str) -> None:
         self.query_one("#page-details-status", Static).update(message)

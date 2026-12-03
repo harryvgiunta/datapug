@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
+from rich.measure import Measurement
 from rich.style import Style
 from textual import events, on
 from textual.app import ComposeResult
@@ -25,6 +26,19 @@ from textual.widgets import Button, DataTable, Input, Select, Static, Tree
 from .session import ResultPage, RunOutcome, Session
 
 MIN_COLUMN_WIDTH = 4
+DEFAULT_COLUMN_CAP = 40
+
+
+class ResultText(Text):
+    """Limit DataTable's preferred width, not the renderable or its raw value."""
+
+    def __rich_measure__(self, console, options) -> Measurement:
+        return super().__rich_measure__(console, options).with_maximum(DEFAULT_COLUMN_CAP)
+
+
+def result_cell(value: object) -> ResultText:
+    return ResultText("NULL" if value is None else str(value), style="dim" if value is None else "",
+                      no_wrap=True, overflow="ellipsis")
 
 
 _PLAN_QUALS = ("Filter", "Index Cond", "Recheck Cond", "Hash Cond", "Merge Cond", "Join Filter",
@@ -159,14 +173,12 @@ class ResultsTable(DataTable):
         if not self.raw_columns:
             return
         self.add_columns(*[
-            Text.assemble(name, (" · " + outcome.dtypes[index], "dim"))
-            if index < len(outcome.dtypes) and outcome.dtypes[index] else Text(name)
+            ResultText.assemble(name, (" · " + outcome.dtypes[index], "dim"))
+            if index < len(outcome.dtypes) and outcome.dtypes[index] else ResultText(name)
             for index, name in enumerate(self.raw_columns)
         ])
         for index, row in enumerate(self.raw_rows):
-            self.add_row(*[
-                Text("NULL", style="dim") if value is None else Text(str(value)) for value in row
-            ], label=str(self.page_offset + index + 1))
+            self.add_row(*(result_cell(value) for value in row), label=str(self.page_offset + index + 1))
         self.move_cursor(row=0, column=0)
 
     def _selection_caption(self) -> None:

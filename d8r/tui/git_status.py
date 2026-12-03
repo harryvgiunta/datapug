@@ -9,6 +9,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.content import Content
+from textual.message import Message
 from textual.widgets import Button, Input, OptionList, Static
 
 from d8r.dbt import DbtError
@@ -192,6 +193,9 @@ class GitStatusScreen(DbtDialog):
 class GitStatusButton(Button):
     """One background status read at a time, scoped to the active project."""
 
+    class HeadChanged(Message):
+        """A different HEAD, worktree, or repository availability was observed."""
+
     def __init__(self, tooltip: str) -> None:
         super().__init__(id="git-status", compact=True, tooltip=tooltip)
         self.display = False
@@ -237,6 +241,11 @@ class GitStatusButton(Button):
             self._reading = False
 
     def _publish(self, status: GitStatus | None, error: str) -> None:
+        previous, _ = self._snapshot
+        if ((previous.root, previous.worktree_id, previous.head) if previous else None) != (
+            (status.root, status.worktree_id, status.head) if status else None
+        ):
+            self.post_message(self.HeadChanged())
         self._snapshot = status, error
         self.display = status is not None or bool(error)
         dirty = bool(status and status.changes)

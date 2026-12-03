@@ -220,3 +220,33 @@ async def test_provider_echoed_key_is_not_exposed_as_an_edit(request_context, pr
     with pytest.raises(AIError) as failure:
         await complete_sql(config, request_context)
     assert secret not in str(failure.value)
+
+
+@pytest.mark.parametrize('dbt', [False, True])
+@run_async
+async def test_inline_splice_validates_only_dbt_enabled_edits(request_context, provider, dbt):
+    doc = "select ' old '"
+    start = doc.index('old')
+    request = replace(request_context, document=doc, cursor=start + 3, start=start, end=start + 3,
+                      dbt_enabled=dbt, allow_schema=False)
+    insert = '{{var("name")}}'
+    requests = provider(stream_response(completed(json.dumps({'suggestions': [{'insert': insert}]}))))
+    if dbt:
+        with pytest.raises(AIError, match='escape_single_quotes'):
+            await complete_sql(CONFIG, request)
+    else:
+        assert await complete_sql(CONFIG, request) == (AICompletion(insert),)
+    guide = json.loads(requests[0].content)['messages'][0]['content']
+    assert ('escape_single_quotes' in guide) is dbt
+
+
+@run_async
+async def test_inline_dbt_rejects_partial_bundles_and_keeps_valid_calls(request_context, provider):
+    request = replace(request_context, document='select * from ', start=14, cursor=14, end=14,
+                      dbt_enabled=True, allow_schema=False)
+    good = "{{ ref('orders') }}"
+    provider(stream_response(completed(json.dumps({'suggestions': [{'insert': good}, {'insert': "{{ ref('x')"}]}))))
+    with pytest.raises(AIError, match='Invalid dbt Jinja'):
+        await complete_sql(CONFIG, request)
+    provider(stream_response(completed(json.dumps({'suggestions': [{'insert': good}]}))))
+    assert await complete_sql(CONFIG, request) == (AICompletion(good),)

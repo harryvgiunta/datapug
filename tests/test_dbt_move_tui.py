@@ -211,10 +211,10 @@ async def test_moved_project_retains_report_without_jump_or_rerun(tmp_path, monk
     calls = []
 
     def prepare(home, model, revision, settings, command, **kwargs):
-        calls.append((model, command))
         return DbtRun(root, command, model, None, root / "target", root / "logs", DbtRuntime("test", ("dbt",)))
 
     async def execute(self, progress):
+        calls.append((self.selector, self.verb))
         return DbtRunResult(0, (DbtNodeResult("model.demo.activity", "success", "", path),))
 
     monkeypatch.setattr("d8r.tui.app.prepare_dbt_run", prepare)

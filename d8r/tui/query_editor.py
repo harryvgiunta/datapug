@@ -14,8 +14,8 @@ from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
+from textual.color import Color
 from textual.containers import VerticalScroll
-from textual.document._document_navigator import DocumentNavigator
 from textual.geometry import Offset, Size
 from textual.message import Message
 from textual.reactive import reactive
@@ -30,9 +30,10 @@ from d8r.sql import SqlError, Token, _relation_end, _relation_sites, cte_declara
 from d8r.completion.catalog import KEYWORDS
 from .editor_tools import format_editor
 from .editing import DraftTextArea
-from .query_folds import FoldedDocument, LineFold, hidden_lines, line_folds
+from .query_folds import FoldedDocument, LineFold, ProjectedNavigator, hidden_lines, line_folds
 
 if TYPE_CHECKING:
+    from d8r.dbt_git import InlineChanges
     from d8r.dbt_analysis import Diagnostic, Insight
 
 _TOKENS = re.compile(
@@ -264,6 +265,7 @@ class QueryTextArea(DraftTextArea):
         self.selection_revision = 0
         self._syntax_revision = 0
         self._fold_regions: dict[int, LineFold] | None = None
+        self._inline_diff: InlineChanges | None = None
         self._collapsed: set[int] = set()
         self._dbt_feedback_revision = -1
         self._dbt_marks: dict[int, list[tuple[int, int, str]]] = {}
@@ -341,6 +343,7 @@ class QueryTextArea(DraftTextArea):
     def _set_document(self, text: str, language: str | None) -> None:
         self._collapsed.clear()
         self._fold_regions = None
+        self._inline_diff = None
         super()._set_document(text, language)
 
     def _sections(self) -> dict[int, LineFold]:
@@ -386,9 +389,30 @@ class QueryTextArea(DraftTextArea):
             self.scroll_to(y=y, animate=False, immediate=True, force=True)
             self.post_message(self.FoldsChanged())
 
+    @property
+    def draft_revision(self) -> int:
+        return self._syntax_revision
+
+    def set_inline_diff(self, changes: InlineChanges | None) -> None:
+        if changes == self._inline_diff:
+            return
+        wrapped = self.wrapped_document
+        scroll = self.scroll_offset.y
+        top = wrapped.offset_to_location(Offset(0, scroll)) if scroll else None
+        cursor_y = wrapped.location_to_offset(self.cursor_location).y
+        cursor_was_visible = scroll <= cursor_y < scroll + self.content_size.height
+        self.dismiss_feedback_hover()
+        self._inline_diff = changes
+        self._project_folds()
+        self.scroll_to(y=wrapped.location_to_offset(top).y if top else 0, animate=False, immediate=True, force=True)
+        if cursor_was_visible and self.has_focus:
+            self.scroll_cursor_visible()
+        self.post_message(self.FoldsChanged())
+
     def _project_folds(self) -> None:
         wrapped = self.wrapped_document
-        wrapped.project(hidden_lines(self._sections(), self._collapsed) if self._collapsed else ())
+        wrapped.project(hidden_lines(self._sections(), self._collapsed) if self._collapsed else (),
+                        self._inline_diff.removed if self._inline_diff else None)
         self._line_cache.clear()
         self._refresh_size()
         self._recompute_cursor_offset()
@@ -401,12 +425,13 @@ class QueryTextArea(DraftTextArea):
             self.wrapped_document.wrap(self.wrap_width, self.indent_width)
         else:
             self.wrapped_document = FoldedDocument(self.document, self.wrap_width, self.indent_width)
-            self.navigator = DocumentNavigator(self.wrapped_document)
+            self.navigator = ProjectedNavigator(self.wrapped_document)
         self._project_folds()
 
     def _refresh_size(self) -> None:
         if not self.soft_wrap and isinstance(self.wrapped_document, FoldedDocument) and self.wrapped_document.folded:
             width, _ = self.document.get_size(self.indent_width)
+            width = max(width, self.wrapped_document.ghost_width)
             self.virtual_size = Size(width + self.gutter_width + 1, self.wrapped_document.height)
             self._refresh_scrollbars()
         else:
@@ -512,7 +537,8 @@ class QueryTextArea(DraftTextArea):
             return
         detail = ''
         if (self.has_focus and self._dbt_feedback_revision == self._syntax_revision
-                and event.x - self.gutter.left >= self.gutter_width and not self._selecting):
+                and event.x - self.gutter.left >= self.gutter_width and not self._selecting
+                and self.wrapped_document.ghost(event.y - self.gutter.top + self.scroll_offset.y) is None):
             location = self.get_target_document_location(event)
             offset = self.document.get_index_from_location(location)
             matches = (item for item in self._dbt_insights if item.start <= offset < item.end)
@@ -535,7 +561,8 @@ class QueryTextArea(DraftTextArea):
             self.selection_revision += 1
             wrapped = self.wrapped_document
             if isinstance(wrapped, FoldedDocument) and wrapped.folded:
-                self._set_collapsed(self._keep_endpoints(self._collapsed, selection))
+                if self._collapsed:
+                    self._set_collapsed(self._keep_endpoints(self._collapsed, selection))
                 if not self.soft_wrap:
                     self._line_cache.clear()  # Plain TextArea caches by raw, not folded, row.
         super()._watch_selection(previous_selection, selection)
@@ -553,7 +580,7 @@ class QueryTextArea(DraftTextArea):
         if delta > 0 and y + delta >= wrapped.height:
             row = self.cursor_location[0]
             return (row, len(self.document[row]))
-        return wrapped.offset_to_location(Offset(max(x, self.navigator.last_x_offset), y + delta))
+        return wrapped.navigation_location(Offset(max(x, self.navigator.last_x_offset), y + delta), delta)
 
     def get_cursor_up_location(self) -> Location:
         return self._vertical_target(super().get_cursor_up_location(), -1)
@@ -561,12 +588,43 @@ class QueryTextArea(DraftTextArea):
     def get_cursor_down_location(self) -> Location:
         return self._vertical_target(super().get_cursor_down_location(), 1)
 
+    def render_line(self, y: int) -> Strip:
+        # TextArea's empty-document placeholder otherwise masks deletion-only diffs.
+        if self._inline_diff and self.placeholder and self.document.line_count == 1 and not self.document[0]:
+            return self._render_line(y)
+        return super().render_line(y)
+
+    def _added_strip(self, strip: Strip) -> Strip:
+        # Tint the actual rendered background, retaining selection, caret and lexical ink.
+        green = self.get_component_styles('query--added').color
+        background = self.background_colors[1]
+        def tint(segment: Segment) -> Segment:
+            style = segment.style or Style()
+            base = Color.from_rich_color(style.bgcolor, ansi=False) if style.bgcolor else background
+            return Segment(segment.text, style + Style(bgcolor=base.blend(green, 0.16).rich_color), segment.control)
+        return Strip((tint(segment) for segment in strip), strip.cell_length)
+
     def _render_line(self, y: int) -> Strip:
+        wrapped = self.wrapped_document
+        visual_y = y + self.scroll_offset.y
+        ghost = wrapped.ghost(visual_y)
+        if ghost is not None:
+            ink = self.get_component_styles('query--removed').color
+            style = Style(color=ink.rich_color, bgcolor=self.background_colors[1].blend(ink, 0.14).rich_color)
+            gutter = self.gutter_width
+            width = max(0, self.scrollable_content_region.width - gutter)
+            left = self.scroll_offset.x
+            body = Strip([Segment(ghost, style)]).crop_extend(left, left + width, style)
+            return Strip.join((Strip([Segment('−'.rjust(gutter), style)]) if gutter else None, body))
         strip = super()._render_line(y)
-        if not self.show_line_numbers:
-            return strip
-        line = self.wrapped_document.visual_line(y + self.scroll_offset.y)
-        if line is None or line[1]:
+        line = wrapped.visual_line(visual_y)
+        if line is not None and self._inline_diff and line[0] in self._inline_diff.added:
+            strip = self._added_strip(strip)
+            if self.show_line_numbers and not line[1]:
+                col = self.gutter_width - 1
+                style = self.get_component_rich_style('query--added', partial=True)
+                strip = Strip.join((strip.crop(0, col), Strip([Segment('+', style)], 1), strip.crop(col + 1)))
+        if not self.show_line_numbers or line is None or line[1]:
             return strip
         row = line[0]
         fold = row in self._sections()
@@ -585,6 +643,8 @@ class QueryTextArea(DraftTextArea):
 
     def _on_mouse_down(self, event: events.MouseDown) -> None:
         self.dismiss_feedback_hover()
+        if self._block_ghost_click(event):
+            return
         if self.dbt_navigation and self.file_format == "sql" and event.button == 1 and event.ctrl:
             if event.x - self.gutter.left >= self.gutter_width:
                 location = self.get_target_document_location(event)
@@ -600,6 +660,16 @@ class QueryTextArea(DraftTextArea):
             event.prevent_default()
             event.stop()
             self._toggle_to(self._collapsed ^ {line[0]})
+
+    def _block_ghost_click(self, event: events.MouseEvent) -> bool:
+        if self.wrapped_document.ghost(event.y - self.gutter.top + self.scroll_offset.y) is None:
+            return False
+        event.prevent_default()
+        event.stop()
+        return True
+
+    def on_click(self, event: events.Click) -> None:
+        self._block_ghost_click(event)
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if event.button == 1 and self._selecting and not self.selection.is_empty and self._dbt_insights:
@@ -662,7 +732,7 @@ class QueryTextArea(DraftTextArea):
     COMPONENT_CLASSES = {
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
-        "query--table", "query--error", "query--warning", "query--datatype",
+        "query--table", "query--error", "query--warning", "query--datatype", "query--added", "query--removed",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -681,6 +751,8 @@ class QueryTextArea(DraftTextArea):
         & .query--datatype { color: $text-accent; text-style: italic; }
         & .query--error { color: $error; text-style: underline; }
         & .query--warning { color: $warning; text-style: underline; }
+        & .query--added { color: $success; }
+        & .query--removed { color: $text-error; }
     }
     """
 
@@ -702,6 +774,8 @@ class QueryTextArea(DraftTextArea):
         # avoids joining the entire document again for every visible line.
         self._syntax_revision += 1
         self.dismiss_feedback_hover()
+        had_diff = self._inline_diff is not None
+        self._inline_diff = None  # Coordinates belong only to the preceding document revision.
         old, self._fold_regions = self._fold_regions, None
         if self._collapsed and old is not None:
             # Rematch unchanged, unambiguous headers after source rows move.
@@ -713,6 +787,8 @@ class QueryTextArea(DraftTextArea):
                 {row for row, fold in current.items() if fold.heading in wanted and after[fold.heading] == 1},
                 self.selection,
             )
+            self._project_folds()
+        elif had_diff:
             self._project_folds()
         super()._build_highlight_map()
 

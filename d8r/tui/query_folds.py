@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import re
 
+from rich.cells import cell_len, chop_cells
+from textual.document._document_navigator import DocumentNavigator
 from textual.document._wrapped_document import WrappedDocument
 from textual.geometry import Offset
 from textual.widgets.text_area import Location
@@ -107,7 +109,9 @@ class FoldedDocument(WrappedDocument):
     _unfolded_rows: list[tuple[int, int]] | None = None
     _cuts: list[int]
     _cut_ends: list[int]
-    _removed: list[int]
+    _shifts: list[int]
+    _ghosts: dict[int, str] | None = None
+    ghost_width = 0
 
     @property
     def folded(self) -> bool:
@@ -118,34 +122,65 @@ class FoldedDocument(WrappedDocument):
         return len(self._offset_to_line_info)
 
     def visual_line(self, y: int) -> tuple[int, int] | None:
+        if self._ghosts and y in self._ghosts:
+            return None
         return self._offset_to_line_info[y] if 0 <= y < self.height else None
 
-    def project(self, ranges: Iterable[tuple[int, int]]) -> None:
+    def ghost(self, y: int) -> str | None:
+        return self._ghosts.get(y) if self._ghosts else None
+
+    def project(self, ranges: Iterable[tuple[int, int]], deleted: dict[int, tuple[str, ...]] | None = None) -> None:
         self._unproject()
         source = self._offset_to_line_info
-        start = 0
+        # Splice visual rows only. Keep the original wrapped map available for
+        # incremental edits and use cumulative shifts to locate the real caret.
+        edits = [(top, stop, ()) for top, stop in ranges]
+        if deleted:
+            edits.extend((row, row, lines) for row, lines in deleted.items())
+            edits.sort(key=lambda item: (item[0], -item[1]))  # Folds consume ghosts in their body.
+        if not edits:
+            return
+        self._cuts, self._cut_ends, self._shifts = [], [], [0]
+        self._ghosts = {}
         visible: list[tuple[int, int]] = []
-        self._cuts, self._cut_ends, self._removed = [], [], [0]
-        for top, stop in ranges:
-            first = self._line_index_to_offsets[top][0]
-            end = self._line_index_to_offsets[stop][0] if stop < self.document.line_count else len(source)
+        start = 0
+
+        def original_y(row: int) -> int:
+            return self._line_index_to_offsets[row][0] if row < self.document.line_count else len(source)
+
+        for top, stop, lines in edits:
+            first, end = original_y(top), original_y(stop)
+            if first < start:
+                continue
             visible.extend(source[start:first])
+            # Hit-testing or extending a selection over deleted text lands at
+            # its insertion boundary. The ghost itself is never a cursor stop.
+            anchor = source[first] if first < len(source) else source[-1]
+            for line in lines:
+                line = line.expandtabs(self._tab_width)
+                if not self._width:
+                    self.ghost_width = max(self.ghost_width, cell_len(line))
+                parts = (chop_cells(line, self._width) or ['']) if self._width else (line,)
+                for part in parts:
+                    self._ghosts[len(visible)] = part
+                    visible.append(anchor)
             self._cuts.append(first)
             self._cut_ends.append(end)
-            self._removed.append(self._removed[-1] + end - first)
+            self._shifts.append(len(visible) - end)
             start = end
-        if start:
-            visible.extend(source[start:])
-            self._unfolded_rows = source
-            self._offset_to_line_info = visible
+        visible.extend(source[start:])
+        self._unfolded_rows = source
+        self._offset_to_line_info = visible
 
     def _unproject(self) -> None:
         if self._unfolded_rows is not None:
             self._offset_to_line_info = self._unfolded_rows
             self._unfolded_rows = None
+        self._ghosts = None
+        self.ghost_width = 0
 
     def wrap(self, width: int, tab_width: int | None = None) -> None:
-        self._unfolded_rows = None
+        self._unproject()
         super().wrap(width, tab_width)
 
     def wrap_range(self, start: Location, old_end: Location, new_end: Location) -> None:
@@ -157,14 +192,43 @@ class FoldedDocument(WrappedDocument):
         if self.folded and (i := bisect_right(self._cuts, offset.y) - 1) >= 0:
             if offset.y < self._cut_ends[i]:
                 # E.g. the old top of the viewport was just folded away.
-                return Offset(0, self._cuts[i] - self._removed[i] - 1)
-            return Offset(offset.x, offset.y - self._removed[i + 1])
+                return Offset(0, self._cuts[i] + self._shifts[i] - 1)
+            return Offset(offset.x, offset.y + self._shifts[i + 1])
         return offset
 
+    def navigation_location(self, offset: Offset, direction: int) -> Location:
+        y = max(0, min(offset.y, self.height - 1))
+        if self._ghosts and y in self._ghosts:
+            step = 1 if direction > 0 else -1
+            while y in self._ghosts:
+                y += step
+            if y < 0:
+                return 0, 0
+            if y >= self.height:
+                last = self.document.line_count - 1
+                return last, len(self.document[last])
+        return self.offset_to_location(Offset(offset.x, y))
+
     def offset_to_location(self, offset: Offset) -> Location:
+        if self._ghosts:
+            y = max(0, min(offset.y, self.height - 1))
+            if y in self._ghosts:
+                row = self._offset_to_line_info[y][0]
+                # An EOF ghost has no next editable line.
+                end = (row, len(self.document[row]))
+                return end if y > self.location_to_offset(end).y else (row, 0)
         if self.folded and not self._width:
             # Textual's no-wrap fast path treats y as a source row rather than
             # looking it up. Correct y before delegating its column math.
             row, _ = self._offset_to_line_info[max(0, min(offset.y, self.height - 1))]
             offset = Offset(offset.x, row)
         return super().offset_to_location(offset)
+
+
+class ProjectedNavigator(DocumentNavigator):
+    """Page keys, unlike vertical arrow keys, navigate by screen offsets."""
+
+    def get_location_at_y_offset(self, location: Location, vertical_offset: int) -> Location:
+        wrapped = self._wrapped_document
+        x, y = wrapped.location_to_offset(location)
+        return wrapped.navigation_location(Offset(x, y + vertical_offset), vertical_offset)

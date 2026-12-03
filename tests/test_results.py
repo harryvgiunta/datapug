@@ -11,7 +11,7 @@ from decimal import Decimal
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Input, Select, Static
 
-from d8r.tui.results import ExportModal, ResultsTable
+from d8r.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
 from d8r.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
 
 
@@ -131,6 +131,25 @@ def test_select_all_resets_on_new_result_and_resize_still_works():
         assert app.clipboard == "7"
 
     run_grid(scenario)
+
+
+def test_long_text_starts_compact_but_resize_copy_and_export_keep_full_value():
+    value = "界" * 400
+    result = RunOutcome(ok=True, columns=["notes", "id"], rows=[[value, 7]], total=1)
+
+    async def scenario(app, pilot, table):
+        column, short = table.ordered_columns
+        padding = 2 * table.cell_padding
+        assert column.get_render_width(table) == DEFAULT_COLUMN_CAP + padding
+        assert short.get_render_width(table) < DEFAULT_COLUMN_CAP
+        await pilot.press("alt+right", "ctrl+c")
+        assert column.get_render_width(table) == DEFAULT_COLUMN_CAP + padding + 2
+        assert app.clipboard == value
+        table.action_export()
+        await pilot.pause()
+        assert app.screen.snapshot.rows == ((value, 7),)
+
+    run_grid(scenario, result)
 
 
 def cell_offset(table, row, column):

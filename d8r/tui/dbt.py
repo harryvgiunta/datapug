@@ -107,7 +107,7 @@ class DbtRunScreen(DbtDialog):
     def __init__(self, prepare: Callable[[str], DbtRun] | None, *, sql_source: str,
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
                  can_rerun: bool = True, compile_reason: str = "", run_label: str = "",
-                 vars_override: str = "", stale_reason: str = "") -> None:
+                 vars_override: str = "", stale_reason: str = "", model_guard: Callable[[], bool] | None = None) -> None:
         super().__init__()
         if prepare is None and completed is None:
             raise ValueError("DbtRunScreen needs a command or a completed result.")
@@ -120,6 +120,8 @@ class DbtRunScreen(DbtDialog):
         self._compile_reason = compile_reason
         self._run_label = run_label
         self._vars_override = vars_override
+        self._model_guard = model_guard
+        self._reviewed: DbtRun | None = None
         self._approval = asyncio.Event() if compile_reason else None
         self._prepared: DbtRun | None = None
         self._execution: asyncio.Task[DbtRunSelection] | None = None
@@ -141,7 +143,8 @@ class DbtRunScreen(DbtDialog):
                          id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
                 if self._run_label:
-                    yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True)
+                    yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True,
+                                 disabled=self._model_guard is not None)
                 yield Button("Cancel", id="dbt-run-dismiss", variant="primary", compact=True)
                 if self._approval is not None:
                     approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True)
@@ -163,8 +166,23 @@ class DbtRunScreen(DbtDialog):
             run, result = self._completed
             self._show_command(run)
             self._show_result(self._outcome(run, result))
+        elif self._model_guard is not None:
+            self.run_worker(self._review_model(), exit_on_error=False)
         elif not self._run_label:
             self._start()
+
+    async def _review_model(self) -> None:
+        """Resolve the saved model and profile locally. No subprocess before confirmation."""
+        assert self._prepare is not None
+        self._message("Checking the saved model and dbt profile…")
+        try:
+            self._reviewed = await asyncio.to_thread(self._prepare, self._vars_override)
+        except (DbtError, OSError) as exc:
+            self._message(str(exc) if isinstance(exc, DbtError) else "Cannot access the dbt project or profile.")
+            return
+        self._show_command(self._reviewed)
+        self._message("This writes model materializations and can execute project hooks on the dbt target.")
+        self.query_one("#dbt-run-start", Button).disabled = False
 
     def _start(self) -> None:
         if self._prepare is not None:
@@ -175,6 +193,9 @@ class DbtRunScreen(DbtDialog):
     @on(Button.Pressed, "#dbt-run-start")
     def action_submit_run(self) -> None:
         if not self._run_label or self._execution is not None or self._selection is not None:
+            return
+        if self._model_guard is not None and (self._reviewed is None or not self._model_guard()):
+            self._message("The model or dbt workspace is not ready. Reopen dbt Run to review its target.")
             return
         editor = self.query_one("#dbt-run-vars", DraftTextArea)
         try:
@@ -210,6 +231,12 @@ class DbtRunScreen(DbtDialog):
     async def _run(self, prepare: Callable[[str], DbtRun], vars_override: str) -> DbtRunSelection:
         try:
             run = await asyncio.to_thread(prepare, vars_override)
+            if self._model_guard is not None:
+                reviewed = self._reviewed
+                if (not self._model_guard() or reviewed is None or run.target != reviewed.target
+                        or run.selector != reviewed.selector or run.runtime != reviewed.runtime
+                        or run.model_path != reviewed.model_path or run.root != reviewed.root):
+                    raise DbtError("The dbt target or selection changed. Reopen dbt Run; nothing was executed.")
             self._prepared = run
             self._show_command(run)
             if self._approval is not None:
@@ -1038,6 +1065,7 @@ class DbtExplorer(Vertical):
         self.ide = ide
         self.home: str | None = None
         self.workspace: str | None = None
+        self.model_paths: frozenset[str] = frozenset()
         self.docs = DbtDocs()
 
     def compose(self) -> ComposeResult:
@@ -1066,6 +1094,7 @@ class DbtExplorer(Vertical):
         tree = self.query_one("#dbt-tree", Tree)
         self.home, self.workspace = home, workspace
         if not same:
+            self.model_paths = frozenset()
             self._reset_tree(tree, home)
         self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
         if home:
@@ -1149,8 +1178,11 @@ class DbtExplorer(Vertical):
 
         test_roots = roots.get("tests", ())
         files, tests = [], []
+        models = set()
         for path in paths:
             relative = Path(path)
+            if relative.suffix.lower() in {".sql", ".py"} and any(relative.is_relative_to(root) for root in roots.get("models", ())):
+                models.add(path)
             if any(relative.is_relative_to(root) for root in test_roots) and (
                 relative.suffix.lower() == ".sql" or relative.parts[0] == "tests"
             ):
@@ -1173,6 +1205,9 @@ class DbtExplorer(Vertical):
                     tree.move_cursor(node)  # Selecting the node would reopen its file or run its action.
                     break
         status.update(warning or "Enter open · Ctrl+click / F12 follow dbt references")
+        self.model_paths = frozenset(models)
+        self.ide._sync_dbt_controls()
+        self.ide.ai_panel.target_changed()
 
     @on(Button.Pressed, "#dbt-home")
     def _home(self) -> None:

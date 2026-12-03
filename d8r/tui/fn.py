@@ -35,6 +35,7 @@ from .ai import AIPanel, AITarget
 
 from .palette import CommandPalette, EditorPane, prompt
 from .query_editor import QueryTextArea
+from .results import ResultText, result_cell
 
 if TYPE_CHECKING:
     from .app import D8RApp
@@ -678,12 +679,12 @@ class FnEditor(Vertical):
             return
         grid.add_columns(
             *[
-                Text.assemble(column, (" · " + dtype, "dim")) if dtype else Text(column)
+                ResultText.assemble(column, (" · " + dtype, "dim")) if dtype else ResultText(column)
                 for column, dtype in zip(outcome.columns, outcome.dtypes)
             ]
         )
         if outcome.rows:
-            grid.add_rows([[_cell(value) for value in row] for row in outcome.rows])
+            grid.add_rows([[result_cell(value) for value in row] for row in outcome.rows])
             grid.move_cursor(row=0, column=0)
         self._status(f"preview · {outcome.status}")
 
@@ -708,8 +709,3 @@ class FnEditor(Vertical):
     def action_back(self) -> None:
         """Return to the query without unmounting editors or cancelling chats."""
         self.ide.return_to_query()
-
-
-def _cell(value: object) -> str:
-    """A cell as the preview grid shows it: NULL for nothing, compact otherwise."""
-    return "NULL" if value is None else str(value)

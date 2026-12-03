@@ -12,6 +12,7 @@ from d8r.ai.context import AIContext, AIProposal, _tool
 from d8r.ai.dbt_create import creation_blocks, fence_echo, requested_model_destination
 from d8r.ai.dbt_models import model_guidance, project_default_model
 from d8r.ai.dbt_move import MoveRequest
+from d8r.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_dbt_sql
 from d8r.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, companion_model_names
 from d8r.dbt import DbtError, _yaml, has_query_jinja
 from d8r.dbt_create import project_file_destination
@@ -118,6 +119,14 @@ class DbtAIContext(AIContext):
             self.tools = [t for t in self.tools if t["function"]["name"] in {"ask_user", "schema", *YAML_TOOL_NAMES}]
             self.tools.append(_CREATE_MODEL)
 
+    @property
+    def model_target_label(self) -> str:
+        if self._new_model is not None:
+            return self._new_model.path
+        if self._destination is not None:
+            return self._destination or "new model (name pending)"
+        return self.model.path if self.model is not None else "none"
+
     def _move_workspace_error(self) -> str | None:
         if (not self.session.dbt_enabled or self.session.active_id != self.source_id
                 or Path(self.session.dbt_project_dir) != Path(self.yaml.home)):
@@ -176,6 +185,11 @@ class DbtAIContext(AIContext):
             self._move = move
             return {"source": move.source, "destination": move.destination, "pending_apply": True,
                     "saved": False, "executed": False}
+        if name == "validate_sql" and "parameters" not in args:
+            try:
+                validate_dbt_sql(args["text"], self.source.dialect, dbt_file=self.path is not None)
+            except DbtJinjaError as exc:
+                return {"valid": False, "error": str(exc), "scope": "lexical/template-only"}
         if name not in YAML_TOOL_NAMES and name != "create_dbt_model":
             return await super()._editor_tool(name, args)
 
@@ -215,6 +229,7 @@ class DbtAIContext(AIContext):
                 raise DbtError("Use the model name or path requested by the user.")
         if len(sql) > 64_000 or re.search(r"^\s*(?:```|~~~)", sql, re.MULTILINE) or any(ord(c) < 32 and c not in "\r\n\t" for c in sql):
             raise DbtError("Supply complete SQL/Jinja without Markdown fences or control characters, at most 64,000 characters.")
+        validate_dbt_sql(sql, self.source.dialect)
         if not self.preferences.config_header:
             pasted = _SQL_BLOCK.findall(self._user_request) or (self._user_request,)
             sql = project_default_model(sql, "", pasted, self.source.dialect)
@@ -267,7 +282,7 @@ class DbtAIContext(AIContext):
         creating = self._destination is not None
         if self.project is None and not creating:
             return (super().system_prompt() + "\n\nThis query page is linked to a dbt project. "
-                    "For native SQL keep using the native tools and proposal format.\n" + _YAML_GUIDE
+                    "For native SQL keep using the native tools and proposal format.\n" + JINJA_GUIDANCE + "\n" + _YAML_GUIDE
                     + "\n\n" + model_guidance(self.preferences) + "\n\nFor a dbt conversion return the converted SQL "
                     'with {"kind":"dbt","edit_model":true} in a json fence. This changes the current page, not a new .sql file.')
         metadata = None
@@ -280,9 +295,8 @@ class DbtAIContext(AIContext):
                 metadata = "The properties file is not readable YAML."
         snapshot = {"project": self.project.name if self.project else None, "path": self.path, "dialect": self.source.dialect,
                     "model_ref": model_ref(self.model) if self.model else None, "model_properties": metadata,
-                    "document": self.document[:_DOCUMENT_LIMIT],
-                    "document_truncated": len(self.document) > _DOCUMENT_LIMIT}
-        sections = [_GUIDE, _YAML_GUIDE]
+                    "document": self.document[:_DOCUMENT_LIMIT], "document_truncated": len(self.document) > _DOCUMENT_LIMIT}
+        sections = [_GUIDE, JINJA_GUIDANCE, _YAML_GUIDE]
         if creating:
             sections.extend((model_guidance(self.preferences), _CREATE_GUIDE))
         elif self.model is not None:
@@ -293,6 +307,19 @@ class DbtAIContext(AIContext):
                             for field in fields)
         sections.append("Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False))
         return "\n\n".join(sections)
+
+    def _native_proposal(self, answer: str) -> AIProposal | None:
+        proposal = super().read_proposal(answer)
+        if proposal is not None:
+            self._validate_query_jinja(proposal)
+        return proposal
+
+    def _validate_query_jinja(self, proposal: AIProposal) -> None:
+        if proposal.queries:
+            for query in proposal.queries:
+                validate_dbt_sql(query.body, self.source.dialect, dbt_file=False)
+        else:
+            validate_dbt_sql(proposal.body, self.source.dialect, dbt_file=False)
 
     def read_proposal(self, answer: str) -> AIProposal | None:
         if self._revoked:
@@ -323,28 +350,28 @@ class DbtAIContext(AIContext):
                 raise DbtError("Stage YAML with dbt tools before returning SQL; a YAML fence does not match a unique staged edit.")
         # A single templated model is still a dbt draft if the provider omits its metadata.
         templated = (len(sql) == 1 and (self.path is None or self.model is not None)
-                     and has_query_jinja(sql[0], dialect=self.source.dialect))
+                     and has_query_jinja(sql[0], dialect=self.source.dialect, dbt_file=self.path is not None))
         if len(blocks) != len(openings) or len(blocks) > 1:
             if self.path is None and not self.yaml.used_edit:
-                return super().read_proposal(answer)
+                return self._native_proposal(answer)
             raise DbtError("A dbt proposal needs one complete JSON metadata block.")
         if blocks:
             try:
                 fields = json.loads(blocks[0])
             except ValueError as exc:
                 if self.path is None and not self.yaml.used_edit:
-                    return super().read_proposal(answer)
+                    return self._native_proposal(answer)
                 raise DbtError("The dbt proposal metadata is malformed.") from exc
             if fields == {"kind": "document"} and (templated or self.yaml.used_edit and len(sql) == 1):
                 fields = {"kind": "dbt", "edit_model": True}
             if not isinstance(fields, dict) or fields.get("kind") != "dbt":
                 if self.yaml.used_edit:
                     raise DbtError("Do not mix staged dbt edits with other proposal kinds.")
-                return super().read_proposal(answer) if self.path is None else None
+                return self._native_proposal(answer) if self.path is None else None
         elif self.yaml.used_edit or templated:
             fields = {"kind": "dbt", "edit_model": bool(sql)}
         else:
-            return super().read_proposal(answer) if self.path is None else None
+            return self._native_proposal(answer) if self.path is None else None
         if set(fields) - {"kind", *_SKILL_SLUGS}:
             raise DbtError("Unknown dbt proposal fields.")
         if self.model is None and ("description" in fields or fields.get("tests")):
@@ -358,6 +385,8 @@ class DbtAIContext(AIContext):
             raise DbtError("Supply one complete SQL block per model edit and distinct test name (at most 30 tests).")
         if sum(map(len, sql)) + len(description or "") > 64_000:
             raise DbtError("The dbt proposal exceeds 64,000 characters.")
+        for statement in sql:
+            validate_dbt_sql(statement, self.source.dialect)
         drafts = dict(self.yaml.drafts)
         page_sql = None
         if edit_model:
@@ -383,7 +412,8 @@ class DbtAIContext(AIContext):
         if names and self.project is not None and self.model is not None:
             for name, statement in zip(names, sql[int(edit_model):]):
                 path = self.project.test_file(name)
-                drafts[path] = DbtDraft(path, DbtFile("", ""), singular_test(statement, self.model, self.project.name))
+                drafts[path] = DbtDraft(path, DbtFile("", ""), singular_test(statement, self.model, self.project.name,
+                                                                             dialect=self.source.dialect))
         return self._proposal(drafts, page_sql)
 
     def _proposal(self, drafts: dict[str, DbtDraft], page_sql: str | None) -> AIProposal | None:
@@ -407,7 +437,13 @@ class DbtAIContext(AIContext):
 
     def validate_replacement(self, proposal: AIProposal, *, draft_only: bool = False) -> str | None:
         if proposal.kind != "dbt" and self.path is None:
-            return super().validate_replacement(proposal, draft_only=draft_only)
+            if error := super().validate_replacement(proposal, draft_only=draft_only):
+                return error
+            try:
+                self._validate_query_jinja(proposal)
+            except DbtJinjaError as exc:
+                return str(exc)
+            return None
         if error := self.replacement_guard(proposal):
             return error
         if proposal.kind != "dbt":
@@ -432,6 +468,14 @@ class DbtAIContext(AIContext):
             except (DbtError, OSError):
                 return "The move paths are no longer available; reopen the project and try again."
             return None
+        try:
+            if proposal.dbt_document is not None:
+                validate_dbt_sql(proposal.dbt_document, self.source.dialect)
+            for draft in proposal.dbt_drafts:
+                if draft.path.lower().endswith(".sql"):
+                    validate_dbt_sql(draft.text, self.source.dialect)
+        except DbtJinjaError as exc:
+            return str(exc)
         paths = {d.path: d.before.revision for d in proposal.dbt_drafts}
         if self.path is not None:
             paths[self.path] = self.current.revision

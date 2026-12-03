@@ -6,7 +6,7 @@ import shutil
 import stat
 import subprocess
 from dataclasses import dataclass
-from difflib import unified_diff
+from difflib import SequenceMatcher, unified_diff
 from pathlib import Path
 from threading import Timer
 from time import monotonic
@@ -362,3 +362,66 @@ def git_diff(project: DbtFiles, relative: str, draft: str) -> str:
     if diff:
         sections.append("Editor draft (not saved)\n" + diff)
     return "\n\n".join(sections) or "No changes in Git or the editor."
+
+
+def inline_git_baseline(home: str, relative: str) -> str | None:
+    """Read one confined regular HEAD blob. None means this path is new to HEAD."""
+    project = DbtFiles(home)
+    file = project.editable_path(relative)
+    if project.config_error and relative != "dbt_project.yml":
+        raise DbtError("Cannot verify the project's file exclusions.")
+    if file.exists() and not file.is_file():
+        raise DbtError("Not a regular project file.")
+    repository = _repository(project.root)
+    if repository is None:
+        raise DbtError("Git is unavailable or the project is not in a Git working tree.")
+    git, _, root = repository
+    _worktree_id(root)
+    path = file.relative_to(root).as_posix()
+    code, entry = git.run(root, "ls-tree", "-z", "HEAD", "--", path)
+    if code:
+        # Only an unborn branch has an intentionally missing HEAD.
+        code, ref = git.run(root, "symbolic-ref", "--quiet", "HEAD")
+        if not code and git.run(root, "show-ref", "--verify", "--quiet", os.fsdecode(ref.rstrip(b"\n")))[0] == 1:
+            return None
+        raise DbtError("Git could not read the HEAD tree.")
+    if not entry:
+        return None
+    info, _, name = entry.partition(b"\t")
+    fields = info.split()
+    if (len(fields) != 3 or fields[:2] not in ([b"100644", b"blob"], [b"100755", b"blob"])
+            or name != os.fsencode(path) + b"\0"):
+        raise DbtError("The HEAD entry is not a regular project file.")
+    text = git.blob(root, fields[2].decode("ascii"), _PATCH_LIMIT)
+    if text is None:
+        raise DbtError("Git could not read the HEAD blob.")
+    return text
+
+
+@dataclass(frozen=True)
+class InlineChanges:
+    added: frozenset[int]
+    removed: dict[int, tuple[str, ...]]  # Old lines immediately before this draft row (or EOF).
+
+
+def inline_changes(before: str | None, draft: str) -> InlineChanges:
+    """Compare physical lines, including their terminators; do not normalize the draft."""
+    def lines(text: str) -> list[str]:
+        if len(text) > _PATCH_LIMIT or len(text.encode('utf-8')) > _PATCH_LIMIT:
+            raise DbtError("This file exceeds the 128 KiB inline diff limit.")
+        if any(not c.isprintable() and c not in '\r\n\t' for c in text):
+            raise DbtError("This file contains non-displayable text.")
+        result = text.splitlines(keepends=True)
+        if len(result) > 2000:
+            raise DbtError("This file exceeds the 2,000-line inline diff limit.")
+        return result
+
+    old, new = lines(before or ''), lines(draft)
+    added: set[int] = set()
+    removed: dict[int, tuple[str, ...]] = {}
+    for tag, a, b, c, d in SequenceMatcher(None, old, new).get_opcodes():
+        if tag != 'equal':
+            added.update(range(c, d))
+            if a < b:
+                removed[c] = tuple(line.rstrip('\r\n') for line in old[a:b])
+    return InlineChanges(frozenset(added), removed)

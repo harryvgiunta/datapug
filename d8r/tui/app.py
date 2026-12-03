@@ -50,6 +50,7 @@ from d8r.ai.context import AIProposal
 from d8r.ai.dbt import DbtAIContext
 from d8r.ai.dbt_move import requested_file_move
 from d8r.completion.engine import function_insertion
+from d8r.cte_selection import selected_cte_query
 from d8r.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from d8r.dbt_create import create_project_file
 from d8r.dbt_edits import DbtDraft, add_description, save_dbt_drafts
@@ -62,7 +63,7 @@ from d8r.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_cur
                          discover_dbt_project, prepare_dbt_run)
 from d8r.dbt_vars import PROJECT_YAML
 from d8r.engine import POSTGRES_VERSION, DataSource, postgres_definition
-from d8r.sql import ColumnDef, format_parameters
+from d8r.sql import ColumnDef, SqlError, format_parameters
 from d8r.themes import COZY_PASTEL
 from d8r.yaml_form import YamlFormError
 
@@ -76,6 +77,7 @@ from .dbt_authoring import DbtAuthoring
 from .dbt_setup import DbtSetupScreen
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
+from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .palette import CommandPalette, EditorPane
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
@@ -342,6 +344,7 @@ class D8RApp(App):
         Binding("ctrl+pagedown", "cycle_pinned(1)", "Next pinned page", show=False),
         Binding("alt+y", "toggle_yaml_form", "Switch YAML RAW / UI", show=False),
         Binding("alt+g", "git_status", "Git status", show=False),
+        Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
         Binding("f12", "dbt_definition", "Open dbt definition", show=False),
@@ -359,7 +362,7 @@ class D8RApp(App):
         self.update_keymap(self.session.completion_keys)
         self.register_theme(COZY_PASTEL)
         self.theme = self.session.theme
-        self.ai_chats = AIChats(self, self.session)
+        self.ai_chats = AIChats(self, self.session, page_current=self._chat_page_current)
         self._document_identity = self.session.workspace.get("document_id") or str(uuid4())
         self._workspace_key = self.session.source_key()
         document = self.session.workspace.get("document")
@@ -372,6 +375,7 @@ class D8RApp(App):
         self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
+        self.inline_git: InlineGit | None = None
         self._compiled_dbt: _CompiledDbt | None = None
         self._last_dbt_run: _DbtReport | None = None
         self._workspace_editor: TextArea | None = None
@@ -484,6 +488,9 @@ class D8RApp(App):
                         with Horizontal(id="document-actions"):
                             yield Button("Run SQL", id="run-query", compact=True,
                                          tooltip=binding_tooltip(self.BINDINGS, "run") + " · Page reads; execute writes once")
+                            yield Select([("Model only", "run"), ("Model + upstream", "run-with-deps")],
+                                         prompt="dbt Run…", compact=True, id="dbt-model-run",
+                                         tooltip="Materialize the saved model on the dbt profile target")
                             yield Button("Explain", id="explain-query", compact=True,
                                          tooltip=r"\explain · PostgreSQL estimates only; no ANALYZE")
                             yield Button("New Query", id="query-new", compact=True,
@@ -517,6 +524,10 @@ class D8RApp(App):
                                          tooltip=binding_tooltip(self.BINDINGS, "toggle_yaml_form"))
                             yield Static("UI", classes="dbt-switch-label")
                         yield Button("Git Diff", id="dbt-file-diff", compact=True)
+                        with Horizontal(id="dbt-inline-controls"):
+                            yield Static("Inline ±", classes="dbt-switch-label")
+                            yield Switch(id="dbt-inline-toggle", animate=False,
+                                         tooltip=binding_tooltip(self.BINDINGS, "inline_git_diff"))
                         yield Button("Rename Model", id="dbt-rename-model", compact=True,
                                      tooltip=binding_tooltip(self.BINDINGS, "dbt_rename"))
                         yield Button("Inspect", id="dbt-inspect", compact=True,
@@ -606,6 +617,8 @@ class D8RApp(App):
                 yield self.git_badge
 
     def on_mount(self) -> None:
+        self.inline_git = InlineGit(self.editor, target=self._inline_git_target,
+                                    draft=lambda: self._page_document(self.editor.text), status=self._set_status)
         self.query_one("#schema-tree", Tree).auto_expand = False
         for splitter in self.query(PaneSplitter):
             splitter.set_preferred_size(self.session.pane_sizes[splitter.setting_key])
@@ -980,7 +993,7 @@ class D8RApp(App):
     @on(Button.Pressed, "#query-new")
     def action_new_query(self) -> None:
         """Open a blank query without discarding query, function or chat drafts."""
-        if self._modal_open() or self.refuse_busy("New query page") or not self._finish_yaml_edit():
+        if self._modal_open() or self._navigation_busy("New query page") or not self._finish_yaml_edit():
             return
         if self.function_mode:
             self.action_workspace()
@@ -993,7 +1006,7 @@ class D8RApp(App):
     def _duplicate_page(self) -> None:
         if self.editor.file_format != "sql":
             return
-        if self.refuse_busy("Duplicate query page"):
+        if self._navigation_busy("Duplicate query page"):
             return
         self._flush_workspace()
         self._cancel_connection()
@@ -1020,7 +1033,7 @@ class D8RApp(App):
         if index is None:
             return
         active = page_id == self._document_identity
-        if active and self.session.busy != "AI context lookup running" and self.refuse_busy("Delete query page"):
+        if active and self._navigation_busy("Delete query page"):
             return
         if active and not self._finish_yaml_edit():
             return
@@ -1052,7 +1065,7 @@ class D8RApp(App):
             self._set_status("Query page removed from this session, but deletion was not saved. " + self._autosave_error)
 
     def open_page(self, page_id: str) -> None:
-        if self.refuse_busy("Open query page"):
+        if self._navigation_busy("Open query page"):
             return
         if page_id == self._document_identity:
             if self.function_mode:
@@ -1237,12 +1250,33 @@ class D8RApp(App):
             unavailable = "Open the editable draft before using the assistant on this page."
         elif self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
             unavailable = "Finish or cancel the edited YAML field before using the assistant."
+        details = self.query_one(PageDetails)
+        title = (self.query_one("#page-name", Input).value if details.page_id == self._document_identity
+                 else self._active_page().get("title", ""))
         return AITarget(
             (self.session.source_key(), self._document_identity),
-            self.session.active_id, "" if unavailable else self.editor.text, dbt_file=target_file,
+            self.session.active_id, "" if unavailable else self._page_document(self.editor.text), dbt_file=target_file,
+            page_title=title if not link else "",
             dbt_home="" if unavailable else home, unavailable=unavailable,
             dbt_settings=self.session.dbt_target_settings(home) if home and not unavailable else None,
         )
+
+    def _chat_page_current(self, target: AITarget) -> bool:
+        """A background turn may read/stage against its unchanged page, never write an editor."""
+        if (target.parameters is not None or target.unavailable or target.source_id != self.session.active_id
+                or self._workspace_key != target.identity[0] or self._workspace_key != self.session.source_key()
+                or self._document_identity == target.identity[1] and not self.function_mode):
+            return False  # The visible editor is always checked live, never against its last autosave.
+        home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        if target.dbt_home != home or (home and self.session.dbt_target_settings(home) != target.dbt_settings):
+            return False
+        page = next((p for p in self.session.workspace["pages"] if p["id"] == target.identity[1]
+                     and p["source"] == self._workspace_key), None)
+        if page is None or page["document"] != target.document:
+            return False
+        link = page.get("dbt_file")
+        return ((link["project_dir"], link["path"], link["revision"]) if link else None) == target.dbt_file and (
+            bool(link) or page.get("title", "") == target.page_title)
 
     def _apply_ai_document(self, proposal: AIProposal) -> str | None:
         if proposal.kind == "dbt":
@@ -1304,6 +1338,8 @@ class D8RApp(App):
     def _ai_document_changed(self) -> None:
         if self._workspace_ready and self.is_running and not self._closing:
             self._sync_dbt_controls()
+            if self.inline_git:
+                self.inline_git.changed()
             self.ai_panel.target_changed()
             self._queue_workspace_save()
 
@@ -1595,6 +1631,8 @@ class D8RApp(App):
             return self._workspace_ready and not self._modal_open()
         if action == "git_status":
             return self._workspace_ready and not self._modal_open() and self.git_badge.display
+        if action == "inline_git_diff":
+            return self._workspace_ready and not self._modal_open() and self._inline_git_target() is not None
         if action in {"toggle_page_pin", "cycle_pinned"}:
             return self._workspace_ready and not self._modal_open() and not self.function_mode
         if action == "close_yaml_file":
@@ -1659,6 +1697,10 @@ class D8RApp(App):
         """True while a modal screen owns the keyboard."""
         return isinstance(self.screen, ModalScreen)
 
+    def _navigation_busy(self, action: str) -> bool:
+        # An AI context/tool read owns its connection, not the page stack.
+        return self.session.busy != "AI context lookup running" and self.refuse_busy(action)
+
     def refuse_busy(self, action: str) -> bool:
         """Refuse shared-state work without blocking editor/navigation events."""
         if not self.session.busy:
@@ -1686,6 +1728,18 @@ class D8RApp(App):
     def _run_query_clicked(self) -> None:
         self.action_run()
 
+    def _selected_query(self) -> tuple[str, str, bool]:
+        editor = self.editor
+        document = editor.text
+        if editor.selection.is_empty:
+            return document, self._dbt_query_path, False
+        start, end = sorted(editor.document.get_index_from_location(loc) for loc in editor.selection)
+        cte = selected_cte_query(document, start, end, dialect=self.session.dialect, dbt=editor.dbt_template)
+        if cte is not None:
+            return cte, "", True
+        # A fragment cannot borrow a complete model's compiled artifact.
+        return document[start:end], self._dbt_query_path if start == 0 and end == len(document) else "", False
+
     def action_run(self, paged_read: bool | None = None) -> None:
         """Capture this submission and reserve the session before dispatching it."""
         if self._modal_open() or self.ai_panel.has_focus_within:
@@ -1702,9 +1756,14 @@ class D8RApp(App):
         if not self._can_query_workspace():
             return
         dbt_home = self._dbt_home
-        dbt_path = self._dbt_query_path
         dbt_preview = self._dbt_preview_key()
-        document = self.editor.selected_text or self.editor.text
+        try:
+            document, dbt_path, cte = self._selected_query()
+        except SqlError as exc:
+            self._set_status(f"Not executed · {exc}")
+            return
+        if cte:
+            paged_read = True
         self.submit_sql(self.session.source, "Query",
                         lambda source, stop: self.session.run_all(document, paged_read=paged_read, cancel_event=stop,
                                                                   source=source, dbt_home=dbt_home, dbt_path=dbt_path,
@@ -1819,8 +1878,12 @@ class D8RApp(App):
         if source.dialect != "postgres" or not self.session.source_connected():
             self._set_status("Connect to PostgreSQL to inspect query plans.")
             return
-        document, dbt_home, page = self.editor.selected_text or self.editor.text, self._dbt_home, self._document_identity
-        dbt_path = self._dbt_query_path
+        try:
+            document, dbt_path, _ = self._selected_query()
+        except SqlError as exc:
+            self._set_status(f"Not explained · {exc}")
+            return
+        dbt_home, page = self._dbt_home, self._document_identity
         dbt_preview = self._dbt_preview_key()
         self.palette.close()
         self.submit_sql(source, "Explain query", lambda target, stop: self.session.explain_query(
@@ -2101,6 +2164,8 @@ class D8RApp(App):
             self.query_one("#page-details-toggle", Button).label = "Show Page Details"
         can_query = self._can_query_workspace()
         self.query_one("#run-query", Button).display = can_query
+        self.query_one("#dbt-model-run", Select).display = bool(link and link["project_dir"] == self.session.dbt_project_dir
+                                                                and self.is_dbt_model(link["path"]))
         self.query_one("#copy-page-to-ws", Button).display = sql and not editor.read_only
         self.query_one("#explain-query", Button).display = can_query and self.session.dialect == "postgres"
         for selector in ("#format-query", "#query-sections", "#page-details-toggle"):
@@ -2141,6 +2206,39 @@ class D8RApp(App):
         switch = self.query_one("#yaml-toggle", Switch)
         with switch.prevent(Switch.Changed):
             switch.value = show
+        self._sync_inline_git()
+
+    def _inline_git_target(self) -> tuple[str, str, str, str] | None:
+        link = self._dbt_file
+        if (not self.function_mode and self.session.dbt_enabled and link and not self.editor.read_only
+                and self._yaml_form_page is None and link["project_dir"] == self.session.dbt_project_dir
+                and self._dbt_preview_key() is None):
+            return self._workspace_key, self._document_identity, link["project_dir"], link["path"]
+        return None
+
+    def _sync_inline_git(self) -> None:
+        self.query_one("#dbt-inline-controls").display = self._inline_git_target() is not None
+        if self.inline_git:
+            self.inline_git.sync()
+            switch = self.query_one("#dbt-inline-toggle", Switch)
+            with switch.prevent(Switch.Changed):
+                switch.value = self.inline_git.enabled
+
+    @on(Switch.Changed, "#dbt-inline-toggle")
+    def _inline_git_switched(self, event: Switch.Changed) -> None:
+        if self.inline_git and event.value != self.inline_git.enabled:
+            self.action_inline_git_diff()
+
+    def action_inline_git_diff(self) -> None:
+        if self.inline_git and self._inline_git_target() is not None and not self._modal_open():
+            self.inline_git.toggle()
+            self._sync_inline_git()
+            self.editor.focus()
+
+    @on(GitStatusButton.HeadChanged)
+    def _git_baseline_changed(self) -> None:
+        if self.inline_git:
+            self.inline_git.sync(force=True)
 
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.
@@ -2321,14 +2419,18 @@ class D8RApp(App):
     def _show_dbt_run(self, prepare: Callable[[str], DbtRun] | None, *, repeat: Callable[[str], None] | None = None,
                       accept: Callable[[DbtRun, DbtRunResult], None] | None = None,
                       completed: tuple[DbtRun, DbtRunResult] | None = None, compile_reason: str = "",
-                      run_label: str = "", vars_override: str = "", stale_reason: str = "") -> None:
+                      run_label: str = "", vars_override: str = "", stale_reason: str = "", review_model: bool = False) -> None:
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        source = self.session.source
+
+        def current() -> bool:
+            return (not self._closing and self.session.dbt_enabled and workspace == self._workspace_key
+                    and self.session.source is source and home == self.session.dbt_project_dir
+                    and settings == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
 
         def closed(selection: DbtRunSelection | None) -> None:
-            if (selection is None or self._closing or self._workspace_key != workspace or not self.session.dbt_enabled
-                    or self.session.dbt_project_dir != home
-                    or settings != (self.session.dbt_target_settings(home), self.session.dbt_runtime_path)):
+            if selection is None or not current():
                 return
             self._set_status(selection.message)
             if completed is None:
@@ -2347,7 +2449,21 @@ class D8RApp(App):
         self.push_screen(DbtRunScreen(prepare, sql_source=self.session.source.display, auto_close=accept is not None,
                                       completed=completed, can_rerun=repeat is not None,
                                       compile_reason=compile_reason, run_label=run_label,
-                                      vars_override=vars_override, stale_reason=stale_reason), closed)
+                                      vars_override=vars_override, stale_reason=stale_reason,
+                                      model_guard=current if review_model else None), closed)
+
+    def is_dbt_model(self, path: str) -> bool:
+        explorer = self.query_one(DbtExplorer)
+        return explorer.home == self.session.dbt_project_dir and path in explorer.model_paths
+
+    @on(Select.Changed, "#dbt-model-run")
+    def _choose_dbt_run(self, event: Select.Changed) -> None:
+        if event.value not in {"run", "run-with-deps"}:
+            return
+        with event.select.prevent(Select.Changed):
+            event.select.clear()
+        if self._dbt_file and self.is_dbt_model(self._dbt_file["path"]):
+            self._run_dbt_model("run" if event.value == "run" else "run-with-deps")
 
     def _run_dbt_model(self, command: DbtModelCommand, vars_override: str = "") -> None:
         if not self._dbt_action_allowed("Run dbt") or not (model := self._dbt_model_input()):
@@ -2372,7 +2488,8 @@ class D8RApp(App):
 
         self._show_dbt_run(lambda overrides: prepare_dbt_run(home, path, revision, settings, command,
                                                             runtime_path=runtime, vars_override=overrides),
-                           repeat=repeat, run_label=command.replace("-", " ").title(), vars_override=vars_override)
+                           repeat=repeat, run_label="Run model" if command in {"run", "run-with-deps"} else command.title(),
+                           vars_override=vars_override, review_model=command in {"run", "run-with-deps"})
 
     def action_dbt_debug(self) -> None:
         if self._dbt_action_allowed("dbt debug") and (home := self.session.dbt_project_dir):
@@ -2825,7 +2942,7 @@ class D8RApp(App):
 
     def open_dbt_file(self, home: str, path: str, *, row: int | None = None,
                       draft: DbtDraft | None = None, autosave: bool = False) -> None:
-        if not self.session.dbt_enabled or self.refuse_busy("Open dbt file") or not self._finish_yaml_edit():
+        if not self.session.dbt_enabled or self._navigation_busy("Open dbt file") or not self._finish_yaml_edit():
             return
         self.ai_panel._flush_chat()
         self._flush_workspace()
@@ -3201,6 +3318,23 @@ class D8RApp(App):
         self.ai_panel.open()
         self.call_after_refresh(self._refresh_splitters)
 
+    def action_open_chat_model(self) -> None:
+        target = self._ai_target()
+        if not target.dbt_home or self._modal_open() or self._navigation_busy("Open dbt model"):
+            return
+        paths = self.query_one(DbtExplorer).model_paths
+        if not paths:
+            self.ai_panel._status("No indexed models in this project. Refresh its Files list.")
+            return
+
+        def selected(path: str | None) -> None:
+            if path and target == self._ai_target() and self.is_dbt_model(path):
+                self.open_dbt_file(target.dbt_home, path)
+                if self._dbt_file and self._dbt_file["path"] == path:
+                    self.action_ai()
+
+        self.push_screen(DbtModelScreen(tuple(sorted(paths, key=str.casefold))), selected)
+
     def action_conversations(self) -> None:
         """Reveal recent conversations without changing the query document."""
         if self._modal_open():
@@ -3237,14 +3371,19 @@ class D8RApp(App):
         if function_mode:
             self._open_fn(reveal_list=False)
         else:
-            self.action_workspace()
+            if chat.page_id and chat.page_id != self._document_identity:
+                self.open_page(chat.page_id)
+                if self._document_identity != chat.page_id:
+                    return
+            elif self.function_mode:
+                self.action_workspace()
         self.ai_panel.select_chat(chat.id)
         self.call_after_refresh(self._refresh_splitters)
 
     def _open_fn(self, focus: str = "", new_name: str = "", new_body: str = "", *,
                  restore_draft: bool = True, reveal_list: bool = True) -> None:
         """Open the function editor while keeping the workspace mounted."""
-        if self._modal_open() or self.refuse_busy("Function library") or not self._finish_yaml_edit():
+        if self._modal_open() or self._navigation_busy("Function library") or not self._finish_yaml_edit():
             return
         if reveal_list and not self.session.pane_visibility["schema"]:
             if not self.update_settings(panes={"schema": True}):

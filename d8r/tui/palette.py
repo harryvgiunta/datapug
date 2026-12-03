@@ -205,6 +205,7 @@ class _CompletionTarget:
     intellisense: bool
     ai_completion: bool
     allow_schema: bool
+    dbt_project: str | None
     document_load: int
     dismissal: int
     provider_revision: int
@@ -327,6 +328,8 @@ class CommandPalette(OptionList):
                 function_mode=getattr(self.app, "function_mode", False),
                 intellisense=self.session.intellisense, ai_completion=self.session.ai_completion,
                 allow_schema=self.session.ai_allow_schema_refreshes,
+                dbt_project=(self.session.dbt_project_dir if self.workspace_actions and self.session.dbt_enabled
+                             and not getattr(self.app, "function_mode", False) else None),
                 document_load=getattr(editor, "document_load_serial", 0), dismissal=self._close_generation,
                 provider_revision=self.session.ai_provider_revision,
             )
@@ -551,7 +554,7 @@ class CommandPalette(OptionList):
                     dialect=source.dialect, server_version=source.server_version,
                     schema=self.session.schema, parameters=self._parameters(),
                     allow_schema=self.session.ai_allow_schema_refreshes,
-                    metadata_cache_info=self.session.schema_cache_info())
+                    metadata_cache_info=self.session.schema_cache_info(), dbt_enabled=bool(snapshot.target.dbt_project))
                 config = self.session.ai_config
             keys = self.session.completion_keys
             toggle = key_label(keys["completion_toggle"])
@@ -577,6 +580,10 @@ class CommandPalette(OptionList):
             self._render_details()
         except asyncio.CancelledError:
             pass
+        except sql_completion.InvalidDbtCompletion as exc:
+            if self._ai_current(generation, snapshot):
+                self._ai_status = str(exc)
+                self._render_details()
         except Exception:
             if self._ai_current(generation, snapshot):
                 # Provider exception text may contain URLs, credentials or response bodies.

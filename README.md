@@ -169,6 +169,12 @@ PostgreSQL finishes native reads even if a view updates rows beyond the preview.
 **Ctrl+Shift+F5** for an explicit native run, e.g. for a side-effecting function;
 a rejected paged read is never automatically retried as a native command.
 
+Highlight a top-level CTE name, declaration, or complete body and use **Run SQL**
+to read its rows, including earlier CTEs it depends on. The final statement and
+later statements do not run. Ordinary SQL selections still run as written.
+If the selection would retain a write or has ambiguous template boundaries,
+PGTUI refuses it. Use **Preview CTE** for a model that needs dbt compilation.
+
 Before sending SQL on an idle PostgreSQL connection, Run checks that the server
 still answers. If the connection has expired, the same Run reconnects to the saved
 target and submits the captured SQL once. A lost transaction is not resumed on a
@@ -210,6 +216,8 @@ pageable result on its original connection, outside a user transaction. Choose
 running SQL again. Clipboard copying still uses only the displayed buffer.
 Copying one result cell gives you just its value, with no column name or added
 newline. Copying multiple cells includes column headers and uses tab-separated text.
+Result columns initially fit their contents up to 40 terminal cells. **Alt+Left**
+and **Alt+Right** resize the focused column; copying and exporting use the full value.
 
 Parquet connections are in-memory and restricted to the selected file. The file
 is never modified. External writes, attachments, extension loading and configuration
@@ -428,6 +436,10 @@ project macros; it does not run or build the models or change the native connect
   The new branch starts at the current HEAD and keeps staged changes, edits,
   and untracked files. PGTUI does not stage, commit, or contact a remote.
 - The file editor's **Git Diff** shows staged, working-tree, and unsaved changes.
+  Toggle **Inline ±** (**Alt+Shift+G**) to compare the editable draft with HEAD:
+  removed lines appear in red above green additions. Removed text is visual only;
+  selection, copy, undo, and saved files contain only your draft. The inline view
+  supports files up to 128 KiB and 2,000 lines; the full Git Diff is still available.
   If a file changed externally, autosave keeps your draft without overwriting
   the file. **Actions → Reload File from Disk** loads the new baseline and leaves
   the previous editor text available via Undo.
@@ -518,8 +530,10 @@ connect to the warehouse and evaluate project code; use trusted projects.
 
 ### Run a model with dbt
 
-In a dbt-enabled workspace, open a SQL model from the configured project and
-type `\dbt` in the editor to find these actions:
+On a linked model, open **dbt Run…** beside **Run SQL** and choose **Model only**
+or **Model + upstream**. Review the profile, target, and selection, then choose
+**Run model** to materialize it. Run SQL still executes SQL on the native connection.
+The editor also supports these commands:
 
 | Backslash command | Selection |
 | --- | --- |
@@ -599,6 +613,11 @@ uses three bundled skills: [Edit Model](d8r/ai/skills/dbt-edit-model/SKILL.md),
 one diff. With **Automatically Apply AI Edits** off, nothing is written until you
 choose **Apply all changes**. With it on, PGTUI saves the whole proposal without
 a click. Neither mode runs models, tests, or dbt.
+
+PGTUI parses proposed dbt SQL's Jinja before offering Apply. A standalone
+`{{ ref('orders') }}` or `{{ var('days') }}` wrapped in SQL quotes is rejected;
+either quote style inside the call is valid. For an intentional SQL string,
+escape the variable explicitly. These checks do not run dbt or validate the warehouse SQL.
 
 With dbt enabled and a **Project Home** selected, you can also paste a query into
 chat or the editor and ask **“Convert this to dbt and add sources based on schema.”**
@@ -1043,10 +1062,14 @@ than silently deleting them. Re-enter missing credentials, or unlock the vault a
 restart. Existing single-provider settings load as a Default profile without
 rewriting the file until an explicit settings save; secrets never fall back to plaintext.
 
-The assistant receives native PostgreSQL/D1 SQLite/DuckDB guidance, the actual engine version, the current
-draft, and permitted schema/history/function context. Complete proposals use SQL
-fences. Manual Apply is required unless **Automatically Apply AI Edits** is enabled; neither
-path executes SQL. To authorize one immediate workspace function save, send
+The chat header identifies the **AI model**, **Current page**, and, in dbt workspaces,
+the **dbt model** targeted by the turn. Each turn sends fresh page identity and editor
+text; linked-file snapshots are bounded, and a move-only request sends paths, not file
+contents. A query page has no implicit existing model. **Open model…** opens the selected
+model's page and chat; creating a new model keeps the original page. The assistant also
+receives engine guidance and permitted schema/history/function context. Complete proposals
+use SQL fences. Manual Apply is required unless **Automatically Apply AI Edits** is enabled;
+neither path executes SQL. To authorize one immediate workspace function save, send
 `Save function NAME` as its own message. Other function proposals remain available
 for review and manual saving without opening the function form.
 
@@ -1114,9 +1137,11 @@ chat history remain available. No app HTTP server or browser is involved.
 
 Recent conversations appear as closable tabs with status-colored dots. Hover over a
 tab to read its full title, target, and status. Ctrl+J focuses the strip; arrows
-navigate, Enter selects, and Delete/Ctrl+W closes a tab. Closing or switching tabs retains its draft, history and background request;
-History reopens closed chats. Only explicit permanent deletion removes history and
-cancels the request. Conversations remain source-scoped.
+navigate, Enter selects, and Delete/Ctrl+W closes a tab. Closing or switching tabs retains its draft, history and background request.
+You can also open or create another page while a chat uses tools. Its reply and proposal
+stay with the originating chat; another page is never edited. Select the conversation to
+return to its page and review the proposal. History reopens closed chats. Permanent
+deletion cancels the request. Conversations remain source-scoped.
 
 Choose **Usage** in the assistant, or view **Settings → AI providers**, for the
 current workspace's cumulative chat, inline completion and utility statistics.

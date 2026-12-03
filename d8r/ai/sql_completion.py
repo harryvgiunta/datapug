@@ -17,6 +17,10 @@ MAX_SUGGESTIONS = 3
 MAX_REQUEST_BYTES = 48_000
 
 
+class InvalidDbtCompletion(AIError):
+    """Offline validation feedback safe to display without provider output."""
+
+
 @dataclass(frozen=True)
 class CompletionRequest:
     document: str
@@ -29,6 +33,7 @@ class CompletionRequest:
     parameters: tuple[str, ...] = ()
     allow_schema: bool = True
     metadata_cache_info: str = ""
+    dbt_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,7 +197,12 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     except ValueError as exc:
         raise AIError(str(exc)) from None
     packet = _request_data(request)
-    messages = [{"role": "system", "content": _GUIDE},
+    guide = _GUIDE
+    if request.dbt_enabled:
+        from .dbt_validation import JINJA_GUIDANCE
+
+        guide += "\nFor a dbt edit only: " + JINJA_GUIDANCE
+    messages = [{"role": "system", "content": guide},
                 {"role": "user", "content": _bounded_packet(packet)}]
     bounded = replace(config, max_attempts=1, max_tool_rounds=1, max_tool_calls=1,
                       timeout=min(config.timeout, 15.0))
@@ -217,4 +227,12 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     secrets = credential_values(config)
     for item in suggestions:
         reject_credentials((item.insert, item.detail), secrets)
+        if request.dbt_enabled:
+            from .dbt_validation import DbtJinjaError, validate_dbt_sql
+
+            sql = request.document[:request.start] + item.insert + request.document[request.end:]
+            try:
+                validate_dbt_sql(sql, request.dialect, dbt_file=False)
+            except DbtJinjaError as exc:
+                raise InvalidDbtCompletion(str(exc)) from None
     return suggestions
