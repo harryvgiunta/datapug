@@ -23,6 +23,8 @@ def split_workspace_key(key: str) -> tuple[str, str]:
 
 
 def profile_key(profile: dict) -> str:
+    if "workspace_key" in profile:
+        return profile["workspace_key"]  # An edit may move the target, never its workspace.
     if "account_id" in profile:
         target = f"d1:{profile['account_id'].lower()}:{UUID(profile['database'])}"
     else:

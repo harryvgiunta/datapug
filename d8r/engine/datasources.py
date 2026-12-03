@@ -44,6 +44,7 @@ class DataSource:
         default=None, init=False, repr=False, compare=False,
     )
     workspace_id: str = ""  # Independent scope for an explicitly cloned connection.
+    workspace_key: str = ""  # Original durable identity after an in-place edit.
 
 
 def load() -> dict[str, DataSource]:

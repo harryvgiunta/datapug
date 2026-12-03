@@ -13,7 +13,7 @@ from time import monotonic
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum
 from threading import Event
 from pathlib import Path
 from typing import TypeVar
@@ -211,8 +211,9 @@ class _WorkspaceSourceOverlay(SelectOverlay):
 
 
 class _SourceAction(Enum):
-    ADD = auto()
-    CLONE = auto()
+    ADD = "add-source"
+    EDIT = "edit-source"
+    CLONE = "clone-source"
 
 
 class _WorkspaceSourceSelect(Select[str | _SourceAction]):
@@ -1217,6 +1218,7 @@ class D8RApp(App):
     def _source_options(self) -> list[tuple[Content, str | _SourceAction]]:
         actions = [(Content("Add data source…"), _SourceAction.ADD)]
         if self.session.connection_templates():
+            actions.append((Content("Edit connection…"), _SourceAction.EDIT))
             actions.append((Content("Clone connection…"), _SourceAction.CLONE))
         return actions + [
             (Content(label), source_id)
@@ -1765,20 +1767,23 @@ class D8RApp(App):
     def action_add_source(self, *, clone: bool = False) -> None:
         """Open the add-source modal; the built source registers on `Add`."""
         if not self._modal_open():
-            self.open_source_form(clone=clone)
+            self.open_source_form(_SourceAction.CLONE if clone else _SourceAction.ADD)
 
-    def open_source_form(self, *, clone: bool, connected=None) -> None:
-        """Open from the workspace picker or Settings without selecting the template."""
-        if self.refuse_busy("Add data source"):
+    def open_source_form(self, action: _SourceAction | str) -> None:
+        """Open a connection form without switching to or connecting its target."""
+        mode = _SourceAction(action)
+        if self.refuse_busy("Manage connections"):
             return
-        templates = self.session.connection_templates() if clone else None
-        if clone and not templates:
-            self._set_status("Add a data source before cloning a connection.")
-            return
-        if clone:
+        templates = None if mode is _SourceAction.ADD else self.session.connection_templates()
+        if templates is not None:
+            if not templates:
+                self._set_status("No configured connections.")
+                return
             self._cancel_connection()
         self.palette.close()
-        self.push_screen(AddSourceModal(self.session, templates=templates), connected or self._source_added)
+        edit = mode is _SourceAction.EDIT
+        self.push_screen(AddSourceModal(self.session, templates=templates, edit=edit),
+                         self._source_edited if edit else self._source_added)
 
     @on(Button.Pressed, "#reconnect-source")
     def _reconnect_active_source(self) -> None:
@@ -3402,6 +3407,26 @@ class D8RApp(App):
             return
         function_key = self.session.source_key(self.function_editor.source_id)
         self.session.register(source, activate=False)
+        self._show_registered_source(source, function_key, activate=activate)
+
+    def _source_edited(self, source: DataSource | None) -> None:
+        if source is None:
+            return
+        # The form committed and registered the replacement. Old result buffers
+        # belong to its predecessor, which may have used a different database or role.
+        key = self.session.source_key(source.id)
+        self._workspace_outputs.pop(key, None)
+        for tab_id in [name for name, tab in self._data_tabs.items() if tab["source"] == key]:
+            self._remove_data_tab(tab_id)
+        if key == self._workspace_key:
+            self._remove_plan_tab()
+            self._render_results(None)
+            self._set_sql("")
+            self.dbt_authoring.request()
+        self._show_registered_source(source, self.session.source_key(self.function_editor.source_id), activate=False)
+        self._set_status(f"Connection updated · {source.display}")
+
+    def _show_registered_source(self, source: DataSource, function_key: str, *, activate: bool) -> None:
         self.function_editor.retarget(source, function_key)
         with self.prevent(Select.Changed):
             self.query_one("#source-select", Select).set_options(self._source_options())
@@ -3416,7 +3441,7 @@ class D8RApp(App):
         if self.session.metadata_cache_warning:
             self.notify(self.session.metadata_cache_warning, title="Metadata cache", severity="warning", timeout=15)
         if isinstance(self.screen, SettingsScreen):
-            self.screen._draw()
+            self.screen._draw(self.screen.query_one("#settings-menu", OptionList).highlighted or 0)
 
     # -- messages -----------------------------------------------------------
 
@@ -3427,7 +3452,8 @@ class D8RApp(App):
             return
         if isinstance(event.value, _SourceAction):
             self._sync_source_select()
-            self.action_add_source(clone=event.value is _SourceAction.CLONE)
+            if not self._modal_open():
+                self.open_source_form(event.value)
         elif isinstance(event.value, str) and event.value != self.session.active_id:
             self.select_source(event.value)
 

@@ -120,7 +120,16 @@ Click the database name at the top left of the query workspace to switch sources
 The list lines up with the database field's left edge, below the query toolbar.
 Clicking **Run SQL** or visible SQL outside the list dismisses it and acts on the same click.
 
-Choose **Clone connection…** from the database menu or **Settings → Data sources**
+Choose **Edit connection…** from the database menu or **Settings → Data source** to
+update a PostgreSQL, Cloudflare D1, or local Parquet connection. Pick the workspace,
+change its fields, then **Save and reconnect**. The workspace keeps its pages,
+history, and local functions, even if the database or file changes. Editing another
+workspace does not switch you to it. **Test connection** and **Cancel** leave the
+original connection untouched. Saving clears results and closes the old connection;
+finish any open transaction first. Uncheck **Remember** to remove the stored login
+and use the new password or token for this session only.
+
+Choose **Clone connection…** from the database menu or **Settings → Data source**
 to start from an existing workspace. The form defaults to the current connection;
 you can also pick a saved connection without connecting to it. For example, keep
 the PostgreSQL host and database, change the user, and enter that user's password.

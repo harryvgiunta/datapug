@@ -259,7 +259,7 @@ class SettingsScreen(ModalScreen[None]):
             "menus": "enter / click toggle",
             "theme": "enter / click apply and save theme",
             "values": "enter / click toggle, edit or clear",
-            "sources": "enter / click select or add",
+            "sources": "enter / click select, add, edit or clone",
             "workspace": "space toggle dbt · ↓ project actions · enter open or create",
             "dbt-preferences": "enter / click change choice",
             "autocomplete": "enter / click toggle",
@@ -318,6 +318,7 @@ class SettingsScreen(ModalScreen[None]):
         if self.menu == "sources":
             actions = [Row("Add data source", "PostgreSQL, Cloudflare D1 or Local Parquet", "add-source")]
             if self.session.connection_templates():
+                actions.append(Row("Edit connection…", "Update an existing workspace's connection", "edit-source"))
                 actions.append(Row("Clone connection…", "Use a workspace's connection settings as a template", "clone-source"))
             return actions + [
                 Row(
@@ -503,12 +504,8 @@ class SettingsScreen(ModalScreen[None]):
                 lambda _: self._draw(event.option_index),
             )
             return
-        elif row.action in {"add-source", "clone-source"}:
-            def source_added(source) -> None:
-                self.ide._source_added(source)
-                self._draw(event.option_index)
-
-            self.ide.open_source_form(clone=row.action == "clone-source", connected=source_added)
+        elif row.action in {"add-source", "edit-source", "clone-source"}:
+            self.ide.open_source_form(row.action)
             return
         elif row.action == "source":
             self.ide.select_source(row.value)

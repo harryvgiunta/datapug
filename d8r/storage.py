@@ -21,7 +21,7 @@ from d8r.credentials import CredentialError, CredentialVault
 from d8r.dbt_preferences import DbtPreferences
 from d8r.formatting import normalize_formatting_profiles
 from d8r.keybindings import completion_keymap
-from d8r.source_keys import is_d1_key, profile_key
+from d8r.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key
 from d8r.themes import DEFAULT_THEME, THEMES
 
 # How long a lock or temp file may exist before it is assumed to belong to a
@@ -70,6 +70,17 @@ def _profile_record(profile: object, fields: set[str], label: str) -> None:
         if not isinstance(workspace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", workspace_id):
             raise ValueError("invalid connection workspace ID")
         fields.add("workspace_id")
+    if isinstance(profile, dict) and "workspace_key" in profile:
+        key = profile["workspace_key"]
+        kind = "d1-live" if "account_id" in fields else "postgres-live"
+        if (not isinstance(key, str) or connection_template(key, kind, "") is None
+                or split_workspace_key(key)[1] != profile.get("workspace_id", "")):
+            raise ValueError("invalid edited connection workspace")
+        fields.add("workspace_key")
+    if isinstance(profile, dict) and "remember" in profile:
+        if profile["remember"] is not False:
+            raise ValueError("invalid connection credential preference")
+        fields.add("remember")
     _record(profile, fields, label)
 
 
@@ -118,7 +129,8 @@ def _validate(value: object) -> dict:
     for profile in postgres_profiles:
         _profile_record(profile, {"host", "port", "database", "user", "password", "schema", "sslmode", "display"}, "PostgreSQL profile")
         for key, text in profile.items():
-            _text(text, f"PostgreSQL profile {key}", nonempty=key != "password")
+            if key != "remember":
+                _text(text, f"PostgreSQL profile {key}", nonempty=key != "password")
         if not profile["port"].isascii() or not profile["port"].isdigit() or not 1 <= int(profile["port"]) <= 65535:
             raise ValueError("PostgreSQL port must be between 1 and 65535")
         if profile["sslmode"] not in {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}:
@@ -133,7 +145,8 @@ def _validate(value: object) -> dict:
     for profile in document["d1_profiles"]:
         _profile_record(profile, {"account_id", "database", "api_token", "display"}, "D1 profile")
         for key, text in profile.items():
-            _text(text, f"D1 profile {key}", nonempty=key != "api_token")
+            if key != "remember":
+                _text(text, f"D1 profile {key}", nonempty=key != "api_token")
         if not re.fullmatch(r"[0-9a-fA-F]{32}", profile["account_id"]):
             raise ValueError("D1 account ID must contain 32 hexadecimal characters")
         try:
@@ -145,6 +158,9 @@ def _validate(value: object) -> dict:
             raise ValueError("duplicate D1 profile")
         identities.add(identity)
     document = deepcopy(document)
+    for profile in document["postgres_profiles"]:
+        if profile["password"]:
+            profile["display"] = profile["display"].replace(profile["password"], "[redacted]")
     for profile in document["d1_profiles"]:
         profile["account_id"] = profile["account_id"].lower()
         profile["database"] = str(UUID(profile["database"]))
@@ -280,6 +296,8 @@ def _memory_document(value: object) -> dict:
             if not isinstance(profile, dict) or "credential_ref" not in profile or secret in profile:
                 raise ValueError("invalid credential metadata")
             _reference(profile["credential_ref"])
+            if profile.get("remember") is False and profile["credential_ref"] is not None:
+                raise ValueError("session-only connection cannot reference saved credentials")
             profiles.append({**{key: item for key, item in profile.items() if key != "credential_ref"}, secret: ""})
         runtime[group] = profiles
     normalized = _validate(runtime)
@@ -547,7 +565,9 @@ class MemoryStore(_CredentialStore):
                     value = self._get(reference)
                     profile = {key: item for key, item in stored.items() if key != "credential_ref"}
                     profile[secret] = value if value is not None else ""
-                    if value is None and (reference is not None or group == "d1_profiles"):
+                    if stored.get("remember") is False:
+                        profile["credentials_missing"] = True
+                    elif value is None and (reference is not None or group == "d1_profiles"):
                         profile["credentials_missing"] = True
                         self._missing()
                     runtime[group].append(profile)
@@ -592,7 +612,11 @@ class MemoryStore(_CredentialStore):
             old = {profile_key(profile): profile for profile in self._disk[group]}
             for original, profile in zip(supplied[group], normalized[group]):
                 previous = old.get(profile_key(profile), {})
-                if original.get("credentials_missing"):
+                if profile.get("remember") is False:
+                    metadata = {key: value for key, value in profile.items() if key != secret}
+                    metadata["credential_ref"] = None
+                    profile.update({secret: "", "credentials_missing": True})
+                elif original.get("credentials_missing"):
                     metadata = deepcopy(previous)
                     profile["credentials_missing"] = True
                 else:
@@ -612,7 +636,7 @@ class MemoryStore(_CredentialStore):
         except Exception:
             self._discard(created)
             raise
-        if not any(profile.get("credentials_missing")
+        if not any(profile.get("credentials_missing") and profile.get("remember") is not False
                    for group in ("postgres_profiles", "d1_profiles") for profile in runtime[group]):
             self._clear_missing()
 

@@ -12,7 +12,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time as clock_time
@@ -42,7 +42,7 @@ from d8r.engine import (
     preflight_source, refresh_source_schema, transaction_open,
 )
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
-from d8r.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
+from d8r.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from d8r.sql import (
     FnDef, SQLDocument, SchemaContext, SqlError, TableDef, function_query,
     lex_sql, open_tables, parse_parameters, parse_sql, quote_identifier,
@@ -214,6 +214,24 @@ class TxState:
 # ---------------------------------------------------------------------------
 
 
+class ConnectionEditError(EngineError):
+    """An edit was not published; the message is safe to display."""
+
+
+_PROFILE_FIELDS = {"postgres-live": POSTGRES_FIELDS, "d1-live": ("account_id", "database")}
+
+
+def _replace_profile(profiles: list[dict], key: str, replacement: dict) -> list[dict]:
+    result = list(profiles)
+    for index, profile in enumerate(result):
+        if profile_key(profile) == key:
+            result[index] = replacement
+            break
+    else:
+        result.append(replacement)
+    return result
+
+
 class _MissingAIConfig(AIConfig):
     """Keep provider metadata editable while rejecting every network request."""
 
@@ -255,7 +273,8 @@ class Session:
         }
         self.postgres_profiles: list[dict[str, str]] = self._memory.document["postgres_profiles"]
         self.d1_profiles: list[dict[str, str]] = self._memory.document["d1_profiles"]
-        self._session_only: set[str] = set()
+        self._session_only = {profile_key(profile) for profile in chain(self.postgres_profiles, self.d1_profiles)
+                              if profile.get("remember") is False}
         self._settings = SettingsStore(self._memory.path.parent)
         settings = self._settings.document
         if settings["source"] in self.sources:
@@ -848,6 +867,8 @@ class Session:
 
     @staticmethod
     def _source_identity(source: DataSource) -> str:
+        if source.workspace_key:
+            return source.workspace_key
         target = source.connection_key
         if not target and source.kind in {"postgres-live", "d1-live"}:
             target = profile_key(source.postgres if source.kind == "postgres-live" else source.d1)
@@ -881,7 +902,7 @@ class Session:
         if source_id is None:
             saved = self.workspace["sources"].get(key, {})
             profile = self.saved_source_profile(key)
-            label = saved.get("display") or (profile.get("display") if profile else None) or key
+            label = (profile.get("display") if profile else None) or saved.get("display") or key
             is_parquet = saved.get("kind") == "parquet" or (profile and profile.get("kind") == "parquet")
             is_d1 = saved.get("kind") == "d1-live" or is_d1_key(key)
             source_id = key
@@ -927,17 +948,11 @@ class Session:
 
     def remember_postgres(self, profile: dict[str, str], *, persist: bool = True) -> None:
         """Keep credentials session-only unless explicitly remembered."""
-        profile = {key: value for key, value in profile.items() if key != "kind"}
+        profile = {key: value for key, value in profile.items() if key not in ("kind", "remember")}
         profile["port"] = str(int(profile["port"]))
         profile = self._memory.validate_profile(profile)
         identity = profile_key(profile)
-        profiles = list(self.postgres_profiles)
-        for index, saved in enumerate(profiles):
-            if profile_key(saved) == identity:
-                profiles[index] = profile
-                break
-        else:
-            profiles.append(profile)
+        profiles = _replace_profile(self.postgres_profiles, identity, profile)
         if persist:
             self._save_memory(self.fns, profiles, persistent=identity)
             self._session_only.discard(identity)
@@ -948,17 +963,11 @@ class Session:
 
     def remember_d1(self, profile: dict[str, str], *, persist: bool = True) -> None:
         """Remember a resolved D1 target; later saves never promote session secrets."""
-        profile = {key: value for key, value in profile.items() if key != "kind"}
+        profile = {key: value for key, value in profile.items() if key not in ("kind", "remember")}
         profile = self._memory.validate_d1_profile(profile)
         profile["display"] = profile["display"].replace(profile["api_token"], "[redacted]")
         identity = profile_key(profile)
-        profiles = list(self.d1_profiles)
-        for index, saved in enumerate(profiles):
-            if profile_key(saved) == identity:
-                profiles[index] = profile
-                break
-        else:
-            profiles.append(profile)
+        profiles = _replace_profile(self.d1_profiles, identity, profile)
         if persist:
             self._save_memory(self.fns, d1_profiles=profiles, persistent=identity)
             self._session_only.discard(identity)
@@ -985,6 +994,8 @@ class Session:
         target, workspace_id = split_workspace_key(source_id)
         scope = {"workspace_id": workspace_id} if workspace_id else {}
         if saved.get("kind") == "parquet" and saved["path"]:
+            if saved["path"] != target:
+                scope["workspace_key"] = source_id
             return {"kind": "parquet", "path": saved["path"], "display": saved["display"], **scope}
         if is_d1_key(source_id):
             _, account_id, database = target.split(":")
@@ -997,17 +1008,164 @@ class Session:
         return None
 
     def connection_templates(self) -> dict[str, dict]:
-        """Public fields for cloning; include inactive profiles and remember-off targets."""
-        targets = {key: (saved["kind"], saved["display"], saved["path"])
-                   for key, saved in self.workspace["sources"].items()}
+        """Public connection fields only, even when the profile contains a decrypted login."""
+        targets = {key: template for key, saved in self.workspace["sources"].items()
+                   if (template := connection_template(key, saved["kind"], saved["display"], saved["path"])) is not None}
         for kind, profiles in (("postgres-live", self.postgres_profiles), ("d1-live", self.d1_profiles)):
             for profile in profiles:
-                targets[profile_key(profile)] = (kind, profile["display"], "")
+                targets[profile_key(profile)] = {"kind": kind, "display": profile["display"],
+                                                 **{field: profile[field] for field in _PROFILE_FIELDS[kind]}}
         for source in self.sources.values():
-            if source.kind != "disconnected":
-                targets[self.source_key(source.id)] = (source.kind, source.display, source.connection_key)
-        return {key: template for key, fields in targets.items()
-                if (template := connection_template(key, *fields)) is not None}
+            if source.kind == "disconnected":
+                continue
+            key = self._source_identity(source)
+            fields = source.postgres if source.kind == "postgres-live" else source.d1
+            if source.kind in _PROFILE_FIELDS and all(field in fields for field in _PROFILE_FIELDS[source.kind]):
+                targets[key] = {"kind": source.kind, "display": source.display,
+                                **{field: fields[field] for field in _PROFILE_FIELDS[source.kind]}}
+            elif template := connection_template(key, source.kind, source.display, source.connection_key):
+                targets[key] = template
+        return targets
+
+    def connection_edit_profile(self, key: str) -> tuple[dict, bool]:
+        """Read a fresh form draft without changing the active workspace or opening a driver."""
+        template = self.connection_templates().get(key)
+        if template is None:
+            raise ConnectionEditError("This connection is no longer configured.")
+        kind = template["kind"]
+        if kind == "parquet":
+            return template, False
+        secret = "password" if kind == "postgres-live" else "api_token"
+        profiles = self.postgres_profiles if kind == "postgres-live" else self.d1_profiles
+        saved = next((item for item in profiles if profile_key(item) == key), None)
+        if saved is not None:
+            template[secret] = saved[secret]
+            if saved.get("credentials_missing"):
+                template["credentials_missing"] = True
+            return template, key not in self._session_only
+        source = next((s for s in self.sources.values() if self._source_identity(s) == key), None)
+        template[secret] = getattr(source.con, "api_token", "") if source and kind == "d1-live" else ""
+        if not template[secret]:
+            template["credentials_missing"] = True
+        return template, False
+
+    def apply_connection_edit(self, key: str, source: DataSource, profile: dict, *, remember: bool) -> None:
+        """Publish a tested handle only after its one authoritative store commits.
+
+        On failure the caller still owns the new handle; the registry and the
+        previous connection (including its transaction) are untouched.
+        """
+        current, _ = self.connection_edit_profile(key)
+        if (source.kind != current["kind"] or profile.get("kind") != source.kind
+                or source.con is None or getattr(source.con, "closed", False)
+                or any(source is item or source.con is item.con for item in self.sources.values())):
+            raise ConnectionEditError("A newly connected source of the original type is required.")
+        originals = [s for s in self.sources.values() if self._source_identity(s) == key]
+        original = next((s for s in originals if s.id == self.active_id), next(iter(originals), None))
+        saved_id = self.workspace["sources"].get(key, {}).get("id") or key
+        source_id = original.id if original else saved_id
+        if not original and source_id in self.sources:
+            source_id = self.next_source_id(source.kind)
+        source.workspace_key = key
+        source.workspace_id = split_workspace_key(key)[1]
+        with ExitStack() as locks:
+            if self.busy:
+                raise ConnectionEditError("A connection is busy. Wait for the operation to finish, then save again.")
+            for item in originals:
+                if not item._lock.acquire(blocking=False):
+                    raise ConnectionEditError("This connection is busy. Wait for the operation to finish, then save again.")
+                locks.callback(item._lock.release)
+                if transaction_open(item):
+                    raise ConnectionEditError("Commit or roll back the open transaction before editing this connection.")
+            try:
+                if source.kind != "parquet":
+                    self._save_edited_profile(key, source, profile, current, remember=remember)
+                elif not source.connection_key:
+                    raise ConnectionEditError("A connected local Parquet file is required.")
+                # Network profiles own their public fields and vault references
+                # in memory.json. Parquet has no login; its path lives in workspace.json.
+                record = {"id": source_id, "display": source.display, "kind": source.kind,
+                          "path": source.connection_key if source.kind == "parquet" else ""}
+                with self._workspace_write_lock, self._workspace_lock:
+                    document = {**self.workspace, "sources": {**self.workspace["sources"], key: record}}
+                    if source.kind == "parquet":
+                        self._workspace.save(document)
+                    self.workspace = document
+                    self._workspace_revision += 1
+                    if source.kind == "parquet":
+                        self._written_workspace_revision = self._workspace_revision
+            except (ConnectionEditError, CredentialError):
+                raise
+            except Exception:
+                raise ConnectionEditError("Could not save the connection. Check its details and local storage, then retry.") from None
+            source.id = source_id
+            with self._value_cache_lock:
+                self.clear_value_cache(key)
+                for item in originals:
+                    self._schema_snapshots.pop(item.id, None)
+                    self._hydrated_schemas.pop(item.id, None)
+                    if item.id != source_id:
+                        del self.sources[item.id]
+                self.sources[source_id] = source
+            for item in originals:
+                try:
+                    close_source(item)
+                except Exception:
+                    pass  # The replacement has committed; never report a failed save now.
+        self.cache_source_schema(source)
+        if source_id == self.active_id:
+            self.refresh_schema()
+
+    def _save_edited_profile(self, key: str, source: DataSource, entered: dict, current: dict, *, remember: bool) -> None:
+        postgres = source.kind == "postgres-live"
+        group, secret = ("postgres_profiles", "password") if postgres else ("d1_profiles", "api_token")
+        fields = source.postgres if postgres else source.d1
+        # Never copy arbitrary form or driver metadata to disk. D1 names must
+        # already have been resolved to a UUID, and PG defaults normalized.
+        profile = {field: fields[field] for field in _PROFILE_FIELDS[source.kind]}
+        profile.update(display=source.display, workspace_key=key)
+        if source.workspace_id:
+            profile["workspace_id"] = source.workspace_id
+        profile[secret] = entered[secret]
+        if entered.get("credentials_missing") or (current.get("credentials_missing") and not profile[secret]):
+            raise CredentialError("Re-enter missing credentials before saving the connection.")
+        durable = self._memory.document[group]
+        previous = next((p for p in durable if profile_key(p) == key), {})
+        for value in (profile[secret], current.get(secret), previous.get(secret)):
+            if value:
+                profile["display"] = profile["display"].replace(value, "[redacted]")
+        if postgres:
+            profile["port"] = str(int(profile["port"]))
+            profile = self._memory.validate_profile(profile)
+        else:
+            profile = self._memory.validate_d1_profile(profile)
+        if not remember:
+            profile["remember"] = False
+        updated = _replace_profile(getattr(self, group), key, profile)
+        # Start from the committed profiles, not the session-only credentials
+        # for other workspaces. MemoryStore removes the old reference after commit.
+        self._memory.save(self._memory.document["functions"], **{group: _replace_profile(durable, key, profile)})
+        setattr(self, group, updated)
+        (self._session_only.discard if remember else self._session_only.add)(key)
+        source.display = profile["display"]
+
+    def bind_connection_scope(self, source: DataSource, profile: dict) -> None:
+        """Assign an unregistered handle its saved scope, or a free scope for a reused address."""
+        source.workspace_key = profile.get("workspace_key", "")
+        source.workspace_id = profile.get("workspace_id", "")
+        key = self._source_identity(source)
+        configured = self.saved_source_profile(key)
+        if configured and configured.get("workspace_key") == key:
+            expected = (configured["path"] if configured["kind"] == "parquet" else
+                        profile_key({field: configured[field] for field in _PROFILE_FIELDS[configured["kind"]]}))
+            if expected != (source.connection_key or profile_key(source.postgres)):
+                # Add can reuse saved fields, but only an explicit edit may move that workspace.
+                source.workspace_key = ""
+                source.workspace_id = uuid4().hex
+        if source.kind == "parquet" and (source.workspace_key or source.workspace_id
+                or (source.id in self.sources and self.source_key(source.id) != self._source_identity(source))):
+            # File-derived engine IDs can collide even when the workspaces differ.
+            source.id = self.next_source_id(source.display)
 
     def _source_choices(self) -> list[tuple[str, str, str]]:
         """Display label, selector ID and native dialect; no target needs to be opened."""

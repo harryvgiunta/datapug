@@ -92,10 +92,6 @@ def build_saved_source(session: Session, *, profile: dict | None = None) -> Data
         raise CredentialError("Saved credentials are unavailable. Re-enter them before connecting.")
     if profile.get("kind") == "parquet":
         source = session.build_parquet_source(profile["path"], profile.get("display", ""))
-        if profile.get("workspace_id"):
-            # The engine's default registry ID is file-derived. Never replace a
-            # different workspace's live DuckDB connection for the same file.
-            source.id = session.next_source_id(source.display)
     elif profile.get("kind") == "d1-live":
         if not profile.get("api_token"):
             raise CredentialError("Re-enter the missing D1 API token before connecting.")
@@ -111,7 +107,11 @@ def build_saved_source(session: Session, *, profile: dict | None = None) -> Data
         )
     else:
         raise ValueError("Only PostgreSQL, Cloudflare D1 and local Parquet sources are supported.")
-    source.workspace_id = profile.get("workspace_id", "")
+    try:
+        session.bind_connection_scope(source, profile)
+    except Exception:
+        release_source(source)
+        raise
     return source
 
 
