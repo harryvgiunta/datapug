@@ -10,6 +10,8 @@ from time import perf_counter
 from typing import TextIO
 from uuid import uuid4
 
+import psycopg
+
 from d8r.sql import SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, split_statements
 
 from .datasources import (
@@ -19,6 +21,7 @@ from .datasources import (
 
 _DEFAULT_ROWS = 10000
 _PLAN_CHARS = 64000
+_PG_CANCEL_GRACE = 2.0  # Allow a responsive server to acknowledge cancellation and release its transaction.
 # Standalone SET is already excluded by _QUERY_WORDS. Within a query SET
 # also names the generated column of a recursive CTE's SEARCH/CYCLE clause;
 # UPDATE/MERGE and other writes remain prohibited independently.
@@ -29,6 +32,7 @@ _NATIVE_VALUE_WORDS = _QUERY_WORDS | {"INSERT"}
 _DUCK_EXTERNAL = frozenset(("COPY", "EXPORT", "IMPORT", "ATTACH", "DETACH", "LOAD", "INSTALL", "EXTENSION", "PREPARE", "EXECUTE", "CALL"))
 _UNSAFE_FUNCTIONS = frozenset(("set_config", "nextval", "setval", "pg_notify", "pg_stat_file", "pg_file_rename", "pg_file_unlink", "pg_file_write", "pg_promote", "http", "system", "shell", "exec"))
 _UNSAFE_PREFIXES = ("lo_", "dblink", "http_", "pg_read_", "pg_write_", "pg_ls_", "pg_advisory_", "pg_try_advisory_", "pg_log_", "pg_logical_", "pg_replication_", "pg_create_", "pg_drop_", "pg_backup_", "pg_wal_", "pg_stat_reset", "pg_reload_", "pg_rotate_", "pg_terminate_", "pg_cancel_", "pg_switch_")
+_CATALOG_COMMANDS = frozenset("CREATE ALTER DROP COMMENT GRANT REVOKE SECURITY DO CALL COMMIT END ROLLBACK ABORT".split())
 
 
 def _row_limit(value) -> int:
@@ -111,6 +115,30 @@ def _observable_insert_returning(tokens):
     return returning
 
 
+def _pg_catalog_change(first, words, tokens):
+    if first in _CATALOG_COMMANDS or first in {"REINDEX", "DISCARD"}:
+        return True
+    if first not in {"SELECT", "WITH"} or "INTO" not in words:
+        return False
+    # Only the outer SELECT can create a table. An INSERT INTO in a CTE (or
+    # following WITH) does not change the catalog.
+    depth = 0
+    selecting = False
+    for token in tokens:
+        if token.text == "(":
+            depth += 1
+        elif token.text == ")":
+            depth -= 1
+        elif not depth and token.kind == "word":
+            word = token.text.upper()
+            if word == "INTO":
+                return selecting
+            if word in _DML_WORDS:
+                return False
+            selecting = selecting or word == "SELECT"
+    return False
+
+
 def _pg_previewable(con, words, tokens):
     # DECLARE cannot run DML/SELECT INTO. Run locking queries and explicit
     # volatile calls as the original command rather than through a portal.
@@ -167,6 +195,7 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index):
             _pg_fetch_page(cursor, sql, cap, offset, exhaust=not readonly)
         else:
             cursor.execute(sql, prepare=False)
+        status = cursor.statusmessage or "OK"
         if cursor.description:
             columns = [column.name for column in cursor.description]
             result = cursor.pgresult
@@ -181,14 +210,22 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index):
             for column in cursor.description:
                 info = con.adapters.types.get(column.type_code)
                 dtypes.append(info.name if info is not None else str(column.type_code))
-            buffered = cursor.fetchmany(cap + 1)
+            try:
+                buffered = cursor.fetchmany(cap + 1)
+            except Exception:
+                # A regular cursor already owns the complete PGresult. A local
+                # loader failure cannot undo the acknowledged command.
+                if server_cursor or status.partition(" ")[0] not in _DML_WORDS:
+                    raise
+                return ([], [], [], max(0, cursor.rowcount), status, (),
+                        "Preview unavailable: PostgreSQL acknowledged the write, but its returned values could not be displayed.")
             total = len(buffered)
             rows = [list(row) for row in buffered[:cap]]
         else:
             columns, dtypes, rows = [], [], []
             origins = ()
             total = max(0, cursor.rowcount)
-        return columns, dtypes, rows, total, cursor.statusmessage or "OK", origins
+        return columns, dtypes, rows, total, status, origins, ""
 
 
 def _pg_explain(con, sql):
@@ -324,7 +361,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
         from .d1api import execute_d1
         readonly = readonly or (page_reads and _page_read_by_default(words))
         return execute_d1(source, sql, statements[0], cap=cap, readonly=readonly, timeout=timeout,
-                          prepare_only=prepare_only, offset=offset)
+                          prepare_only=prepare_only, offset=offset, tokens=tokens, words=words)
     first = words[0] if words else ""
     with source._lock:
         if source.con is None or source.kind not in {"postgres-live", "parquet"}:
@@ -339,10 +376,16 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
         if page_reads and not user_transaction and source.kind == "postgres-live":
             readonly = readonly or _page_read_by_default(words)
         started = perf_counter()
+        pg = source.con if source.kind == "postgres-live" else None
+        if pg is not None:
+            pg.wait_deadline = started + timeout + _PG_CANCEL_GRACE
         expired = threading.Event()
         def interrupt():
             expired.set()
-            cancel_source(source)
+            # Older libpq's cancel_safe falls back to a blocking cancel. The
+            # hard driver deadline still retires a silent connection there.
+            if pg is None or psycopg.capabilities.has_cancel_safe():
+                cancel_source(source)
         timer = threading.Timer(float(timeout), interrupt)
         timer.daemon = True
         own_transaction = False
@@ -403,12 +446,12 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     count = _cursor_to_csv(source.con.sql(sql), csv_writer, cap, expired)
                 return {"total": count}
             backend_result = {}
+            catalog_change = (_pg_catalog_change(first, words, tokens) if pg is not None
+                              else first in _CATALOG_COMMANDS)
             if source.kind == "postgres-live":
                 # Native commands can change the meaning of an OID/attribute
                 # pair before the next catalog discovery, even outside Session.
-                if (first in {"ALTER", "CREATE", "DROP", "DO", "CALL", "DISCARD",
-                              "COMMIT", "END", "ROLLBACK", "ABORT"}
-                        or (first in _QUERY_WORDS and "INTO" in words)):
+                if catalog_change:
                     source._pg_origin_catalog = None
                 origin_index = None
                 if source._pg_origin_catalog is not None:
@@ -425,11 +468,13 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 # nor a savepoint that would mask an error in the user's transaction.
                 transaction = source.con.transaction() if server_cursor and not (readonly or user_transaction) else nullcontext()
                 with transaction:
-                    columns, dtypes, rows, total, status, origins = _pg_result(
+                    columns, dtypes, rows, total, status, origins, preview_warning = _pg_result(
                         source.con, sql, cap, server_cursor=server_cursor, readonly=readonly,
                         offset=offset, origin_index=origin_index)
                 pageable = server_cursor and not user_transaction
                 backend_result["origins"] = origins
+                if preview_warning:
+                    backend_result["preview_warning"] = preview_warning
                 native_result = native_syntax and not transaction_open(source)
                 native_read = native_result and (server_cursor or status.startswith("SELECT "))
                 native_insert = native_result and status.startswith("INSERT ") and source.con.autocommit
@@ -447,13 +492,11 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 own_transaction or (native_read and _observable_native_read(words))
                 or (native_insert and _observable_insert_returning(tokens))
             )
-            if expired.is_set():
+            # A native command acknowledged during cancellation is still a
+            # successful command; never invite a duplicate write.
+            if expired.is_set() and (pg is None or readonly):
                 raise EngineError("Query deadline exceeded")
-            schema_changed = not readonly and (
-                first in {"CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "SECURITY", "DO", "CALL",
-                          "COMMIT", "END", "ROLLBACK", "ABORT"}
-                or (source.kind == "postgres-live" and first == "REINDEX")
-            )
+            schema_changed = not readonly and catalog_change
             return {"columns": columns, "dtypes": dtypes, "rows": rows, "total": total,
                     "ms": (perf_counter() - started) * 1000, "sql": sql,
                     "status": status, "schema_changed": schema_changed, "pageable": pageable,
@@ -474,7 +517,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
             # never cancel the next user statement or the cleanup ROLLBACK.
             timer.cancel()
             timer.join()
-            if disconnected:
+            if disconnected or getattr(pg, "wait_expired", False):
                 _discard_connection(source)
             elif own_transaction:
                 try:
@@ -487,6 +530,8 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     # Do not return an unsafe connection to subsequent callers.
                     _discard_connection(source)
                     raise EngineError("Read-only transaction cleanup failed; reconnect the source") from None
+            if pg is not None:
+                pg.wait_deadline = None
             if source.kind == "postgres-live" and source.con is not None and not source.con.closed:
                 # Keep the last known user state in case libpq reports UNKNOWN
                 # by the next Run (e.g. idle_in_transaction_session_timeout).

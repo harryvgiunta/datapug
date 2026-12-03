@@ -142,6 +142,17 @@ def test_uncertain_native_constructs_are_not_rewritten(dialect, sql):
     assert format_sql(sql, dialect, profile) == sql
 
 
+@pytest.mark.parametrize("projection", ["'$name::part(x)'", '1 as "@param(x)"', '1 /* :param(x) */'])
+def test_sqlite_formats_around_parameter_lookalikes(projection):
+    assert format_sql(f"select {projection} from records", "sqlite") == f"select {projection}\nfrom records"
+
+
+def test_format_keeps_atomic_body_and_formats_only_the_following_query():
+    body = ("/* select a from t */;\r\nCREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC\r\n"
+            "select 1 AS end; select a from t; END  ;\r\n")
+    assert format_sql(body + "select a from t;") == body + "select a\r\nfrom t;"
+
+
 @pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite"])
 def test_profile_casing_and_explicit_aliases_are_native_span_edits(dialect):
     profile = replace(DEFAULT_FORMATTING, keyword_case="upper", alias_case="upper", identifier_case="lower",
@@ -396,6 +407,34 @@ def test_format_as_you_type_debounces_real_edits_and_respects_undo():
             await pilot.pause(0.5)
             assert body.text == "SELECT 1\nFROM records\nWHERE id=4"
             assert not session.functions_for() and not session.history
+
+    asyncio.run(exercise())
+
+
+def test_empty_undo_then_format_never_schedules_inline_ai_but_deletion_does(monkeypatch):
+    async def exercise():
+        session = Session()
+        session.update_settings(intellisense=True, ai_completion=True)
+        app = D8RApp(session)
+        async with app.run_test(size=(100, 30)) as pilot:
+            editor = app.editor
+            requests = []
+            monkeypatch.setattr(app.palette, "request_ai", lambda *, automatic: requests.append(automatic))
+            editor.load_text("select 1 from items")
+            editor.move_cursor(editor.document.end)
+            editor.focus()
+            await pilot.pause()
+            serial = editor.user_edit_serial
+            await pilot.press("ctrl+z", "ctrl+shift+f")
+            assert editor.text == "select 1\nfrom items"
+            assert editor.user_edit_serial == serial and requests == []
+
+            await pilot.press("delete", "backspace")
+            assert editor.text == "select 1\nfrom item"
+            assert editor.user_edit_serial == serial + 1 and requests == [True]
+            await pilot.press("ctrl+z", "ctrl+y")
+            assert editor.text == "select 1\nfrom item"
+            assert editor.user_edit_serial == serial + 3 and requests == [True] * 3
 
     asyncio.run(exercise())
 

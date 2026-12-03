@@ -33,9 +33,9 @@ def composite_schema():
 
 def relation(schema, table, alias):
     definition = schema.table_by_name(table)
-    return Relation(table, alias, tuple(Field(column.name, column.type, table, column.name,
-                                             column.doc, column.values) for column in definition.columns),
-                    table, definition.doc)
+    fields = tuple(Field(column.name, column.type, table, column.name, column.doc, column.values)
+                   for column in definition.columns)
+    return Relation(table, alias, fields, table, definition.doc, projection_slots=fields)
 
 
 def candidates(monkeypatch, context, schema, document="", **options):
@@ -184,7 +184,7 @@ def test_using_offers_only_shared_unused_columns(monkeypatch, schema):
 
 def test_qualified_star_expands_ordered_visible_fields_and_whole_span(monkeypatch, schema):
     document = "SELECT u.* FROM users u"
-    context = Context(9, 10, "*", "u", clause="select", relations=(relation(schema, "users", "u"),))
+    context = Context(9, 10, "*", "u", clause="select", relations=(relation(schema, "users", "u"),), editable_star=True)
     item = candidates(monkeypatch, context, schema, document).items[0]
     assert item.start == 7 and item.end == 10
     assert item.insert == "u.id, u.display_name, u.email, u.active"
@@ -194,7 +194,8 @@ def test_qualified_star_expands_ordered_visible_fields_and_whole_span(monkeypatc
 
 def test_bare_star_qualifies_ambiguous_fields_and_excludes_outer(monkeypatch, schema):
     context = Context(7, 8, "*", clause="select", relations=(relation(schema, "users", "u"),
-                      relation(schema, "orders", "o"), Relation("outer", "x", (Field("hidden"),), outer=True)))
+                      relation(schema, "orders", "o"), Relation("outer", "x", (Field("hidden"),), outer=True)),
+                      editable_star=True)
     item = candidates(monkeypatch, context, schema, "SELECT *").items[0]
     assert "u.id" in item.insert and "o.id" in item.insert
     assert "hidden" not in item.insert
@@ -504,6 +505,33 @@ def test_native_relation_call_cannot_accidentally_select_saved_template(monkeypa
 ])
 def test_nonprojection_stars_do_not_offer_invalid_column_expansion(schema, document):
     result = engine.complete(document, document.index("*") + 1, schema, dialect="duckdb")
+    assert not any(item.kind == "expansion" for item in result.items)
+
+
+@pytest.mark.parametrize("sources", ["users u JOIN orders o USING (id)", "users u NATURAL JOIN orders o",
+                                     "users u CROSS JOIN missing", "users u, (orders JOIN audit_log ON true)"])
+def test_bare_star_requires_complete_unmerged_inputs(schema, sources):
+    result, _ = complete_marked(f"SELECT *| FROM {sources}", schema)
+    assert not any(item.kind == "expansion" for item in result.items)
+    result, _ = complete_marked(f"SELECT u.*| FROM {sources}", schema)
+    assert by_label(result, "Expand u.*").insert == "u.id, u.display_name, u.email, u.active"
+
+
+@pytest.mark.parametrize("body", ["SELECT * FROM users JOIN orders USING (id)",
+                                  "SELECT u.*, m.* FROM users u, missing m",
+                                  "SELECT display_name, 1 FROM users",
+                                  "SELECT display_name, display_name FROM users"])
+def test_partial_or_unaddressable_cte_still_suggests_named_columns(schema, body):
+    result, _ = complete_marked(f"WITH c AS ({body}) SELECT c.*| FROM c", schema)
+    assert not any(item.kind == "expansion" for item in result.items)
+    result, _ = complete_marked(f"WITH c AS ({body}) SELECT c.di| FROM c", schema)
+    assert by_label(result, "c.display_name").insert.rstrip() == "display_name"
+
+
+@pytest.mark.parametrize("body", ["SELECT display_name FROM users UNION ALL BY NAME SELECT active FROM users",
+                                  "SELECT CAST(id AS VARCHAR) FROM users"])
+def test_duckdb_unproven_names_or_width_cannot_rewrite_star(schema, body):
+    result, _ = complete_marked(f"WITH c AS ({body}) SELECT c.*| FROM c", schema, dialect="duckdb")
     assert not any(item.kind == "expansion" for item in result.items)
 
 

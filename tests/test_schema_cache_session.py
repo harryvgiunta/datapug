@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from uuid import uuid4
 
+import duckdb
 import pytest
 
 from d8r.completion.engine import complete
-from d8r.engine import execute_sql
+from d8r.engine import add_parquet_source, close_source, execute_sql
 from d8r.schema_cache import SchemaCacheStore
 from d8r.sql import relation_name
 from d8r.tui.session import Session
@@ -16,6 +18,56 @@ from tests.test_native_engine import postgres_source
 
 def remember_workspace(session):
     session.save_workspace(document="SELECT 1", source=session.source_key(), dialect=session.dialect)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_offline_restart_rejects_cache_from_before_failed_retarget_write(parquet_source, tmp_path, monkeypatch, legacy):
+    home = tmp_path / "state"
+    session = Session({parquet_source.id: parquet_source}, data_dir=home)
+    remember_workspace(session)
+    key = session.source_key()
+    path = session._schema_cache.path
+    if legacy:
+        old = json.loads(path.read_bytes())
+        del old["snapshots"][key]["physical_target"]
+        path.write_text(json.dumps(old), encoding="utf-8")
+    previous = path.read_bytes()
+    next_file = tmp_path / "next.parquet"
+    with duckdb.connect() as writer:
+        writer.execute("COPY (SELECT 1 AS new_column) TO ? (FORMAT PARQUET)", [str(next_file)])
+    replacement = add_parquet_source(str(next_file))
+    try:
+        def unavailable(*args):
+            raise ValueError("Cache is read-only")
+
+        monkeypatch.setattr(session._schema_cache, "save_snapshot", unavailable)
+        session.apply_connection_edit(key, replacement, {"kind": "parquet", "path": str(next_file)}, remember=False)
+        assert session.metadata_cache_warning and session.source_key() == key
+        assert session.schema.table_by_name("data").columns[0].name == "new_column"
+        assert path.read_bytes() == previous
+        restored = Session(data_dir=home)
+        assert restored.saved_source_profile(key)["path"] == replacement.connection_key
+        assert restored.source_key() == key and not restored.source_connected()
+        assert not restored.schema.tables and not restored.schema_cache_info()
+    finally:
+        close_source(replacement)
+
+
+def test_offline_parquet_catalog_survives_shadowed_and_replaced_live_view(parquet_source, tmp_path):
+    home = tmp_path / "state"
+    session = Session({parquet_source.id: parquet_source}, data_dir=home)
+    remember_workspace(session)
+    columns = session.schema.table_by_name("data").columns
+    assert session.run("CREATE TEMP TABLE data AS SELECT 42 AS shadow_column", record=False).ok
+    assert session.run("SELECT shadow_column FROM data", record=False).rows == [[42]]
+    restored = Session(data_dir=home)
+    assert restored.schema.table_by_name("data").columns == columns
+    assert session.run("DROP TABLE temp.main.data", record=False).ok
+    assert session.run("CREATE OR REPLACE VIEW data AS SELECT 9 AS replacement_column", record=False).ok
+    assert session.run("SELECT replacement_column FROM data", record=False).rows == [[9]]
+    restored = Session(data_dir=home)
+    assert restored.schema.table_by_name("data").columns == columns
+    assert len(restored.schema.tables) == 1
 
 
 @pytest.mark.parametrize("fixture", ["parquet_source", "d1_source"])

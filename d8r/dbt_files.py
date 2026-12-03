@@ -38,6 +38,21 @@ def _save_bytes(text: str, bom: bool) -> bytes:
     return data
 
 
+def _stage_bytes(directory: Path, data: bytes, *, prefix: str) -> Path:
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=prefix, delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return temp
+    except OSError:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
+
+
 @dataclass(frozen=True)
 class DbtFile:
     text: str
@@ -162,11 +177,7 @@ class DbtFiles:
         temp = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pgtui-", delete=False) as handle:
-                temp = Path(handle.name)
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
+            temp = _stage_bytes(path.parent, data, prefix=".pgtui-")
             _safe_root(self.root)
             if self.read(relative, missing=True) != before:
                 raise DbtError(f"{relative} changed on disk while saving; nothing was overwritten.")
@@ -206,14 +217,15 @@ class DbtFiles:
             raise DbtError(f"A dbt test named {name!r} already exists at that path.")
         return (roots[0] / f"{name}.sql").relative_to(self.root).as_posix()
 
-    def _models(self) -> tuple[list[str], list[str]]:
+    def _models(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[list[str], list[str]]:
         roots = self.directories("model-paths", "models")
-        paths = [path for path in self.paths() if any((self.root / path).is_relative_to(root) for root in roots)]
+        paths = [path for path in self.paths(ignore_directory=ignore_directory)
+                 if any((self.root / path).is_relative_to(root) for root in roots)]
         return ([path for path in paths if Path(path).suffix.lower() in {".sql", ".py"}],
                 [path for path in paths if Path(path).suffix.lower() in {".yml", ".yaml"}])
 
-    def models(self) -> tuple[str, ...]:
-        return tuple(self._models()[0])
+    def models(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[str, ...]:
+        return tuple(self._models(ignore_directory=ignore_directory)[0])
 
     def _properties(self, paths: list[str], drafts: dict[str, str]):
         for path in sorted(set(paths) | set(drafts)):

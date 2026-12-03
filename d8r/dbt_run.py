@@ -7,10 +7,12 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -19,7 +21,7 @@ from typing import Any, Literal
 import yaml
 
 from d8r.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, _artifact_directory, _linked,
-                     _read_artifact, _safe_root, _yaml)
+                     _literal, _read_artifact, _safe_root, _yaml)
 from d8r.dbt_files import DbtFile, DbtFiles
 from d8r.dbt_profiles import DbtTarget, DbtTargetSettings
 from d8r.dbt_vars import validate_run_vars
@@ -134,7 +136,7 @@ def find_dbt_runtime(root: Path, override: str = "") -> DbtRuntime:
 
 
 def dbt_named_selectors(home: str) -> tuple[str, ...]:
-    project = DbtFiles(discover_dbt_project(home))
+    project = DbtFiles(home)
     try:
         document = project.read("selectors.yml", missing=True)
         if not document.revision:
@@ -192,6 +194,9 @@ class DbtRun:
     limit: int = 50
     profiles_dir: Path | None = None  # Fallback for debug without a resolved target.
     vars_override: str = field(default="", repr=False)
+    include_parents: bool = False
+    package: str = ""
+    version_id: str = ""
 
     @property
     def project_compile(self) -> bool:
@@ -207,7 +212,7 @@ class DbtRun:
                 "--no-send-anonymous-usage-stats"]
         if self.verb != "debug":
             args.append("--no-write-json" if self.verb == "show" else "--write-json")
-        if self.verb in {"show", "compile"}:
+        if self.verb in {"show", "compile", "parse"}:
             args.append("--no-partial-parse")
         args.extend((self.verb, "--project-dir", str(self.root)))
         if self.target:
@@ -219,7 +224,10 @@ class DbtRun:
             args.extend(("--vars", self.vars_override))
         if self.verb == "debug":
             return tuple(args)
-        args.extend(("--target-path", str(artifact_dir), "--defer" if self.defer else "--no-defer"))
+        args.extend(("--target-path", str(artifact_dir)))
+        if self.verb == "parse":
+            return tuple(args)
+        args.append("--defer" if self.defer else "--no-defer")
         if self.state_path:
             args.extend(("--state", str(self.state_path)))
         if self.verb == "show":
@@ -267,8 +275,22 @@ class DbtRun:
                        if events.debug_passed and not events.conflict else "dbt returned no verified connection check.")
             return DbtRunResult(code, message=message)
 
+        if self.include_parents:
+            # Core expands '+' before intersecting selectors. Expanding path and package
+            # independently can run parents of an unrelated model with the same path.
+            with tempfile.TemporaryDirectory(prefix="pgtui-dbt-graph-") as directory:
+                temp = Path(directory)
+                parse = replace(self, verb="parse", artifact_dir=temp / "target", log_dir=temp / "logs")
+                parsed = _Events("parse", self.limit, progress)
+                code = await _execute(parse, parse.args, parsed)
+                if code:
+                    return DbtRunResult(code, message=parsed.failure())
+                selectors = await asyncio.to_thread(_upstream_selection, self, parse.artifact_dir, parsed)
+            args = (*self.args[:-1], *selectors)
+        else:
+            args = self.args
         before = await asyncio.to_thread(_before_run, self)
-        code = await _execute(self, self.args, events)
+        code = await _execute(self, args, events)
         return await asyncio.to_thread(_run_result, self, before, code, events)
 
 
@@ -319,12 +341,13 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     vars_override = validate_run_vars(vars_override)
     if command == "compile-project" and (path or revision or named_selector or state_path or defer or vars_override):
         raise DbtError("Compile Project uses all saved project files and the workspace target's default variables.")
-    project = DbtFiles(discover_dbt_project(home))
+    project = DbtFiles(home)
     if project.config_error:
         raise DbtError("Invalid dbt_project.yml. Fix its YAML before running dbt.")
     runtime = find_dbt_runtime(project.root, runtime_path)
     try:
-        target = settings.resolve(project.root, project.config)
+        templated_debug = command == "debug" and not settings.override and not _literal(project.config.get("profile"))
+        target = None if templated_debug else settings.resolve(project.root, project.config)
     except DbtError:
         raise DbtError("Cannot select a dbt target. Check the profiles.yml path, YAML, profile and target settings.") from None
     if target is None and command != "debug":
@@ -340,6 +363,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         raise DbtError("Set target-path and log-path to safe project-relative directories in dbt_project.yml.") from None
     selector = ""
     model_path = ""
+    version_id = ""
     if command in {"show", "debug"} and (named_selector or state_path or defer):
         raise DbtError("Selectors and state cannot be used with dbt debug or inline preview.")
     if command == "show":
@@ -362,22 +386,91 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         model_path = path
         _check_source(project, model_path, revision)
         if command != "show":
-            selector = f"{model.name}.v{model.version}" if model.version else model.name
-            if not _SELECTOR_NAME.fullmatch(selector):
-                raise DbtError("This model name cannot be used as a literal dbt model selector.")
+            package = project.name
+            if not isinstance(package, str) or not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(path):
+                raise DbtError("This model path or package contains a dbt selector operator and cannot be selected literally.")
+            selector = f"package:{package},path:{path}"
+            if model.version:
+                versioned = f"{model.name}.v{model.version}"
+                if not _SELECTOR_NAME.fullmatch(versioned):
+                    raise DbtError("This model version cannot be used as a literal dbt selector.")
+                selector += f",fqn:{versioned}"
+                version_id = f"model.{package}.{versioned}"
             if command == "compile" and Path(model_path).suffix.lower() != ".sql":
                 raise DbtError("Compiled SQL is available only for SQL models.")
-            if command == "run-with-deps":
-                selector = "+" + selector
     state = _check_state(project.root, output, state_path, defer)
-    debug_profiles = None
-    if target is None:
-        # Mirror settings discovery: avoid running debug against a stray global profile.
-        debug_profiles = project.root if (project.root / "profiles.yml").is_file() else Path.home() / ".dbt"
+    debug_profiles = settings.profiles_directory(project.root) if target is None else None
     verb = "compile" if command == "compile-project" else "run" if command == "run-with-deps" else command
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
-                  vars_override=vars_override)
+                  vars_override=vars_override, include_parents=command == "run-with-deps", package=project.name,
+                  version_id=version_id)
+
+
+def _selector_literal(value: str) -> bool:
+    # CLI splits on spaces and commas; path/file methods interpret glob syntax.
+    return bool(value) and not any(ch.isspace() or ch in ",*?[]" for ch in value) and not value.endswith("+")
+
+
+def _upstream_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[str, ...]:
+    try:
+        artifact = _read_current(directory / "manifest.json", parse=True)
+        if not artifact or not (manifest := artifact[1]) or not events.invocation or events.conflict:
+            raise ValueError
+        header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
+        if header.get("project_name") != run.package:
+            raise ValueError
+        nodes, parents = manifest["nodes"], manifest["parent_map"]
+        if not isinstance(nodes, dict) or not isinstance(parents, dict):
+            raise ValueError
+        # Core's path selector globs against the *active* project's filesystem, even
+        # for dependencies. For package models verify a unique literal file selector.
+        matches: Counter[tuple[str, str]] = Counter()
+        roots = []
+        for key, node in nodes.items():
+            if node["resource_type"] != "model":
+                continue
+            package, path = node["package_name"], _original_path(node)
+            if package == run.package:
+                if path == run.model_path:
+                    roots.append(key)
+            else:
+                file = Path(path)
+                for name in (file.name, file.stem):
+                    matches[(os.path.normcase(package), os.path.normcase(name))] += 1
+        if len(roots) != 1 or run.version_id and roots[0] != run.version_id:
+            raise ValueError
+        selected = [run.selector]
+        visited = {roots[0]}
+        pending = [roots[0]]
+        while pending:
+            upstream = parents[pending.pop()]
+            if not isinstance(upstream, list):
+                raise ValueError
+            for key in upstream:
+                if key in visited:
+                    continue
+                visited.add(key)
+                pending.append(key)
+                node = nodes.get(key)
+                if node is None or node["resource_type"] != "model":
+                    continue  # dbt run executes models, not seeds, sources, or snapshots.
+                package, path = node["package_name"], _original_path(node)
+                if Path(path).suffix.lower() not in {".sql", ".py"}:
+                    raise ValueError
+                if package == run.package:
+                    criterion = f"path:{path}"
+                else:
+                    name = Path(path).name
+                    if matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
+                        raise ValueError
+                    criterion = f"file:{name}"
+                if not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(criterion):
+                    raise ValueError
+                selected.append(f"package:{package},{criterion}")
+        return tuple(selected)
+    except (KeyError, TypeError, ValueError):
+        raise DbtError("Cannot identify the exact upstream models in this project's fresh dbt manifest; nothing was run.") from None
 
 
 def _verify_show_source(run: DbtRun) -> None:
@@ -618,16 +711,72 @@ async def _lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
             start = newline + 1
 
 
-async def _kill_and_reap(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+class _WindowsJob:
+    """The parent owns this handle even if the dbt launcher has already exited."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        for name, args, result in (("CreateJobObjectW", (LPVOID, LPCWSTR), HANDLE),
+                                   ("AssignProcessToJobObject", (HANDLE, HANDLE), BOOL),
+                                   ("TerminateJobObject", (HANDLE, DWORD), BOOL)):
+            func = getattr(self.api, name)
+            func.argtypes, func.restype = args, result
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.assigned = False
+
+    def assign(self, pid: int) -> None:
+        import _winapi
+        import ctypes
+
+        handle = _winapi.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
+        try:
+            if not self.api.AssignProcessToJobObject(self.handle, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.assigned = True
+        finally:
+            _winapi.CloseHandle(handle)
+
+    def terminate(self) -> None:
+        import ctypes
+
+        if not self.api.TerminateJobObject(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        import _winapi
+
+        _winapi.CloseHandle(self.handle)
+
+
+# A new Windows process can spawn children before its parent assigns it to a
+# job. Start only this isolated gate; release it after assignment succeeds.
+_WINDOWS_GATE = ("import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL) "
+                 "if sys.stdin.buffer.read(1) == b'x' else 1)")
+
+
+def _stop_process_tree(process: asyncio.subprocess.Process, job: _WindowsJob | None) -> None:
+    try:
+        if job is None:
+            os.killpg(process.pid, signal.SIGKILL)  # The group may outlive its leader.
+        elif job.assigned:
+            job.terminate()
+        elif process.returncode is None:
+            process.kill()  # The gate has never been released.
+    except ProcessLookupError:
+        pass
+
+
+async def _kill_and_reap(spawn: asyncio.Task[asyncio.subprocess.Process], job: _WindowsJob | None) -> None:
     try:
         process = await spawn
     except (OSError, ValueError, NotImplementedError):
         return  # Failed before a child existed.
-    if process.returncode is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
+    _stop_process_tree(process, job)
     try:
         if process.stdout:
             while await process.stdout.read(64 * 1024):
@@ -636,20 +785,42 @@ async def _kill_and_reap(spawn: asyncio.Task[asyncio.subprocess.Process]) -> Non
         await process.wait()
 
 
+def _check_execution_project(run: DbtRun) -> None:
+    project = DbtFiles(run.root)
+    if project.config_error or project.name != run.package:
+        raise DbtError("The linked dbt project changed before launch. Open the project and try again.")
+
+
 async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
+    await asyncio.to_thread(_check_execution_project, run)
+    try:
+        job = _WindowsJob() if os.name == "nt" else None
+    except OSError:
+        raise DbtError("Cannot create a process job for dbt Core.") from None
+    argv = (*run.runtime.argv, *args)
+    if job is not None:
+        # A Windows venv python.exe may itself be a forwarding launcher. Gate
+        # the base interpreter so no forwarding child escapes job assignment.
+        argv = (sys._base_executable, "-I", "-S", "-c", _WINDOWS_GATE, *argv)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-        *run.runtime.argv, *args, cwd=run.root, env=run._env(), stdin=subprocess.DEVNULL,
+        *argv, cwd=run.root, env=run._env(), stdin=subprocess.PIPE if job else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        start_new_session=job is None,
     ))
     try:
         process = await asyncio.shield(spawn)
+        if job is not None:
+            job.assign(process.pid)
+            assert process.stdin is not None
+            process.stdin.write(b"x")
+            process.stdin.close()
         if process.stdout:
             # dbt owns its local logs; interpret allowlisted JSON events, never relay stdout.
             async for line in _lines(process.stdout):
                 events.feed(line)
         return await process.wait()
     except BaseException as exc:
-        cleanup = asyncio.create_task(_kill_and_reap(spawn))
+        cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
         # A second cancel must not interrupt the kill/reap begun by the first.
         cancelled = isinstance(exc, asyncio.CancelledError)
         while True:
@@ -663,6 +834,9 @@ async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
         if isinstance(exc, (OSError, ValueError, NotImplementedError)):
             raise DbtError("Could not launch or read dbt Core. Check the selected runtime and its permissions.") from None
         raise
+    finally:
+        if job is not None:
+            job.close()
 
 
 type _StatKey = tuple[int, int, int, int, int]

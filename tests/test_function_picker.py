@@ -311,7 +311,7 @@ async def test_quality_button_stores_only_and_collision_is_atomic(parquet_source
         assert not session.history
 
 
-@pytest.mark.parametrize("source_fixture", ["parquet_source", "d1_source", "postgres_source"])
+@pytest.mark.parametrize("source_fixture", ["parquet_source", "d1_source", pytest.param("postgres_source", marks=pytest.mark.postgres)])
 @async_test
 async def test_quality_picker_starts_a_runnable_query(request, source_fixture):
     source = request.getfixturevalue(source_fixture)

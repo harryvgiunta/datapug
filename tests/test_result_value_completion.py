@@ -12,7 +12,7 @@ from d8r.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
-@pytest.fixture(params=["parquet_source", "d1_source", "postgres_source"])
+@pytest.fixture(params=["parquet_source", "d1_source", pytest.param("postgres_source", marks=pytest.mark.postgres)])
 def result_table(request):
     source = request.getfixturevalue(request.param)
     session = Session({source.id: source})

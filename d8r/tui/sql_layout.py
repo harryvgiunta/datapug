@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import re
 
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
-from d8r.sql import SqlError, Token, cte_declarations, lex_sql, split_statements
+from d8r.sql import SqlError, Token, cte_declarations, lex_sql, statement_spans
 from d8r.tui.sql_style import style_tokens
 
 
@@ -65,6 +65,7 @@ _DIALECT_LAYOUTS = {
 }
 _CONTINUATIONS = frozenset("SELECT DISTINCT FROM JOIN WHERE HAVING BY ON AND OR".split())
 _AND_CLAUSES = frozenset({"WHERE", "HAVING", "ON", "QUALIFY"})
+_SQLITE_PARAMETER_SUFFIX = re.compile(r"[$:@][\w:$\x80-\U0010ffff]+\(")
 
 
 def _clause_column(indent: int, word: str, profile: FormattingProfile) -> int:
@@ -239,11 +240,8 @@ class LayoutEdit:
     replacement: str
 
 
-def _statements(sql: str, dialect: str) -> Iterator[list[Token]]:
-    # Use native compound-statement boundaries, not a naive semicolon split. Locate
-    # them on real token boundaries: the next query might also occur inside a comment.
+def _statements(sql: str, dialect: str) -> Iterator[tuple[Token, ...]]:
     try:
-        statements = split_statements(sql, dialect=dialect)
         raw = lex_sql(sql, dialect=dialect)
     except SqlError:
         return  # Incomplete quote, comment or dollar body: don't guess its boundary.
@@ -252,24 +250,8 @@ def _statements(sql: str, dialect: str) -> Iterator[list[Token]]:
     if dialect == "postgres" and any(t.kind == "string" and t.text.startswith("'") and "\\'" in t.text
                                      for t in raw):
         return
-    pos = 0
-    for statement in statements:
-        while pos < len(raw):
-            while pos < len(raw) and raw[pos].kind == "whitespace":
-                pos += 1
-            significant = pos
-            while significant < len(raw) and raw[significant].kind in {"whitespace", "comment"}:
-                significant += 1
-            if significant == len(raw):
-                return
-            if raw[significant].text != ";":
-                break
-            pos = significant + 1  # An empty or comment-only statement.
-        first = pos
-        boundary = raw[pos].start + len(statement)
-        while pos < len(raw) and raw[pos].start < boundary:
-            pos += 1
-        yield list(raw[first:pos])
+    for span in statement_spans(raw, dialect=dialect):
+        yield raw[span.start:span.stop]
 
 
 def _indent(column: int, profile: FormattingProfile) -> str:
@@ -382,7 +364,10 @@ def layout_edits(
         if raw[-1].end <= start:
             continue
         # SQLite's Tcl-style named parameter suffix is opaque, not a SQL subquery.
-        if dialect == "sqlite" and re.search(r"[$:@][\w:$]+\(", sql[raw[0].start:raw[-1].end]):
+        if dialect == "sqlite" and any(
+            _SQLITE_PARAMETER_SUFFIX.match(sql, t.start if t.kind == "parameter" else t.end - 1)
+            for t in tokens if t.kind == "parameter" or t.kind == "symbol" and t.text[-1] in "$:@"
+        ):
             continue
         # Native routine and trigger bodies need not consist of standalone SQL
         # statements. Never interpret their contents as the outer query.

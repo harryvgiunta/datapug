@@ -432,63 +432,73 @@ def relation_name(*parts: str) -> str:
     return ".".join(quote_identifier(part) for part in parts)
 
 
-def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]:
-    """Split top-level semicolons, preserving native SQL routine/rule bodies.
+@dataclass(frozen=True)
+class StatementSpan:
+    """Token indices: [start, stop) includes comments but not outer whitespace.
 
-    BEGIN ATOMIC is a SQL-standard routine body, unlike the ordinary BEGIN
-    transaction command. SQLite CREATE TRIGGER owns its BEGIN ... END body.
-    CASE expressions own their END inside either kind of body.
-    Delimiter tracking finds boundaries only; the server validates their grammar.
+    head is the first non-comment token; terminator is the top-level semicolon, if any.
     """
-    statements: list[str] = []
-    start = 0
-    significant = False
-    parentheses = 0
-    blocks: list[str] = []
+    start: int
+    head: int
+    stop: int
+    terminator: int | None
+
+
+def statement_spans(tokens: Sequence[Token], *, dialect: str = "postgres") -> Iterable[StatementSpan]:
+    """Identify native statement boundaries in one lossless token stream."""
+    start = head = None
+    stop = 0
+    parentheses = compound_depth = 0
     previous_word = ""
     prefix: list[str] = []
-    trigger_body = False
-    previous_text = ""
-    for token in lex_sql(text, dialect=dialect):
-        if token.kind in _TRIVIA:
+    body_boundary = False
+    for i, token in enumerate(tokens):
+        if token.kind == "whitespace":
             continue
+        if token.text == ";" and not parentheses and not compound_depth:
+            if start is not None and head is not None:
+                yield StatementSpan(start, head, stop, i)
+            start = head = None
+            previous_word = ""
+            prefix.clear()
+            body_boundary = False
+            continue
+        if start is None:
+            start = i
+        stop = i + 1
+        if token.kind == "comment":
+            continue
+        if head is None:
+            head = i
         word = token.text.upper() if token.kind == "word" else ""
-        if len(prefix) < 3:
-            prefix.append(word or token.text)
-        trigger = (prefix[:2] == ["CREATE", "TRIGGER"]
-                   or prefix == ["CREATE", "TEMP", "TRIGGER"]
-                   or prefix == ["CREATE", "TEMPORARY", "TRIGGER"])
-        if dialect == "sqlite" and trigger and word == "BEGIN" and not trigger_body:
-            blocks.append("trigger")
-            trigger_body = True
-        elif dialect != "sqlite" and word == "ATOMIC" and previous_word == "BEGIN":
-            blocks.append("atomic")
-        elif word == "CASE" and blocks:
-            blocks.append("case")
-        elif word == "END" and blocks:
-            if blocks[-1] != "trigger" or previous_text in {";", "BEGIN"}:
-                blocks.pop()
-        if token.kind == "symbol":
-            if token.text == "(":
-                parentheses += 1
-            elif token.text == ")":
-                parentheses = max(0, parentheses - 1)
-            elif token.text == ";" and not parentheses and not blocks:
-                if significant:
-                    statements.append(text[start:token.start].strip())
-                start = token.end
-                significant = False
-                previous_word = ""
-                prefix.clear()
-                trigger_body = False
-                previous_text = ""
-                continue
-        significant = True
+        if dialect == "sqlite":
+            if len(prefix) < 3:
+                prefix.append(word)
+            opens = (word == "BEGIN" and not compound_depth and
+                     (prefix[:2] == ["CREATE", "TRIGGER"] or prefix in (
+                         ["CREATE", "TEMP", "TRIGGER"], ["CREATE", "TEMPORARY", "TRIGGER"])))
+        else:
+            opens = word == "ATOMIC" and previous_word == "BEGIN"
+        if opens:
+            compound_depth += 1
+        elif compound_depth and word == "END" and body_boundary:
+            # Only END at the beginning of a body statement closes a routine or
+            # trigger. CASE ... END and a column labelled AS END are inside it.
+            compound_depth -= 1
+        elif token.text == "(":
+            parentheses += 1
+        elif token.text == ")":
+            parentheses = max(0, parentheses - 1)
+        body_boundary = opens or token.text == ";"
         previous_word = word
-        previous_text = word or token.text
-    if significant:
-        statements.append(text[start:].strip())
-    return tuple(statements)
+    if start is not None and head is not None:
+        yield StatementSpan(start, head, stop, None)
+
+
+def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]:
+    tokens = lex_sql(text, dialect=dialect)
+    return tuple(text[tokens[s.start].start:tokens[s.stop - 1].end]
+                 for s in statement_spans(tokens, dialect=dialect))
 
 
 def cte_declarations(tokens: Sequence[Token]) -> Iterable[tuple[int, int]]:
@@ -555,7 +565,7 @@ class _RelationFrame:
     expect: bool = False
 
 
-def _relation_sites(tokens: tuple[Token, ...]) -> Iterable[int]:
+def _relation_sites(tokens: Sequence[Token], *, dialect: str = "postgres") -> Iterable[int]:
     """Find relation heads, including comma lists and parenthesized joins.
 
     Each expression parenthesis gets a fresh frame, so FROM in extract/trim and
@@ -569,6 +579,9 @@ def _relation_sites(tokens: tuple[Token, ...]) -> Iterable[int]:
         frame = frames[-1]
         text = token.text
         word = text.upper() if token.kind == "word" else ""
+        if (word == "UPDATE" or dialect == "duckdb" and word == "FROM") and (
+                not index or tokens[index - 1].text == ";"):
+            frame.query = True
         if text in {"(", "[", "{"} and token.kind == "symbol":
             relation_group = frame.expect and text == "("
             frame.expect = False
@@ -625,7 +638,7 @@ def open_tables(text: str, *, dialect: str = "postgres") -> tuple[OpenTable, ...
     except SqlError:
         return ()
     tables: list[OpenTable] = []
-    for index in _relation_sites(tokens):
+    for index in _relation_sites(tokens, dialect=dialect):
         if tokens[index].kind not in _IDENTIFIERS:
             continue
         end = _relation_end(tokens, index)
@@ -697,7 +710,7 @@ def _function_body(fn: FnDef, *, dialect: str = "postgres") -> str:
                     break
                 if token.text.upper() in {"INSERT", "UPDATE", "DELETE", "MERGE"}:
                     raise SqlError(f"{fn.name}() must return a query, not a data-modifying statement.")
-    relation_sites = set(_relation_sites(tokens))
+    relation_sites = set(_relation_sites(tokens, dialect=dialect))
     for index, token in enumerate(tokens):
         if token.kind != "parameter":
             continue
@@ -795,7 +808,7 @@ class _Expansion:
         pieces: list[str] = []
         start = 0
         size = len(text)
-        for index in _relation_sites(tokens):
+        for index in _relation_sites(tokens, dialect=self.dialect):
             token = tokens[index]
             if token.start < start or index + 1 >= len(tokens) or tokens[index + 1].text != "(":
                 continue

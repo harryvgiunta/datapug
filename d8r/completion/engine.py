@@ -16,7 +16,7 @@ from itertools import chain, islice
 import math
 import re
 
-from d8r.sql import FnDef, RoutineDef, SchemaContext, SqlError, lex_sql
+from d8r.sql import FnDef, RoutineDef, SchemaContext
 
 from .catalog import continuations_for, dialect_name, keywords_for, types_for
 from .context import analyze
@@ -685,8 +685,18 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
                        after and "on".startswith(context.token.casefold())))
 
 
+def _addressable_fields(relation: Relation, dialect: str) -> bool:
+    slots = relation.projection_slots
+    if not slots or len(slots) != len(relation.fields):
+        return False
+    # An anonymous or duplicate output cannot be addressed by its name.
+    return all(f.name for f in slots) and len({f.name if dialect == "postgres" else f.name.lower()
+                                               for f in slots}) == len(slots)
+
+
 def _star(document: str, context: Context, offers: _Offers, dialect: str) -> None:
-    if context.token != "*" or context.clause not in {"select", "returning"} or context.call is not None:
+    if (not context.editable_star or context.token != "*" or context.clause not in {"select", "returning"}
+            or context.call is not None):
         return
     start = context.start
     if context.qualifier:
@@ -694,44 +704,31 @@ def _star(document: str, context: Context, offers: _Offers, dialect: str) -> Non
         match = re.search(re.escape(context.qualifier) + r"\s*\.\s*$", prefix)
         if match:
             start = context.statement_start + match.start()
-    try:
-        before = [token for token in lex_sql(document[context.statement_start:start], dialect=dialect)
-                  if token.kind not in {"whitespace", "comment"}]
-    except SqlError:
-        return
-    if not before:
-        return
-    last = before[-1]
-    projection = (last.kind == "word" and last.text.upper() in {"SELECT", "DISTINCT", "ALL", "RETURNING"}
-                  or last.text == ",")
-    if not projection and last.text == ")":
-        # PostgreSQL DISTINCT ON (...) precedes the projection, not a multiply.
-        depth = 0
-        for index in range(len(before) - 1, -1, -1):
-            if before[index].kind != "symbol":
-                continue
-            if before[index].text == ")":
-                depth += 1
-            elif before[index].text == "(":
-                depth -= 1
-                if depth == 0:
-                    projection = (index >= 2 and before[index - 1].text.upper() == "ON"
-                                  and before[index - 2].text.upper() == "DISTINCT")
-                    break
-    if not projection or re.match(r"(?:EXCLUDE|EXCEPT|REPLACE|RENAME)\b", _following(document, context.end), re.I):
+        else:
+            return
+    if re.match(r"(?:EXCLUDE|EXCEPT|REPLACE|RENAME)\b", _following(document, context.end), re.I):
         return
     relations = tuple(relation for relation in context.relations if not relation.outer)
     if context.qualifier:
         relations = tuple(relation for relation in relations
                           if _same_name(relation.reference, context.qualifier, dialect))
-    fields = [(relation, field) for relation in relations for field in relation.fields]
-    if not fields:
+    if not relations or any(not _addressable_fields(r, dialect) for r in relations):
+        return
+    if len({_parts(r.reference, dialect) for r in relations}) != len(relations):
         return
     counts: dict[str, int] = {}
-    for _, field in fields:
-        counts[field.name] = counts.get(field.name, 0) + 1
-    parts = [(relation.reference + "." if context.qualifier or counts[field.name] > 1 else "")
-             + _identifier(field.name, dialect) for relation, field in fields]
+    for relation in relations:
+        for field in relation.fields:
+            key = field.name if dialect == "postgres" else field.name.lower()
+            counts[key] = counts.get(key, 0) + 1
+    parts = []
+    for relation in relations:
+        for field in relation.fields:
+            key = field.name if dialect == "postgres" else field.name.lower()
+            qualify = bool(context.qualifier) or counts[key] > 1
+            if qualify and not relation.reference:
+                return
+            parts.append((relation.reference + "." if qualify else "") + _identifier(field.name, dialect))
     offers.add(Suggestion("Expand " + (context.qualifier + "." if context.qualifier else "") + "*",
                           ", ".join(parts), f"{len(parts)} visible columns", "expansion",
                           start=start, end=context.end), force=True, relevance=0)
@@ -1108,7 +1105,7 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
         snippets.append(("OVER", "OVER (PARTITION BY  ORDER BY )", 11, "window specification"))
     if context.clause == "select" and not context.token:
         for relation in context.relations:
-            if relation.outer or not relation.fields:
+            if relation.outer or not relation.reference or not _addressable_fields(relation, dialect):
                 continue
             projection = ", ".join(relation.reference + "." + _identifier(field.name, dialect)
                                    for field in relation.fields)

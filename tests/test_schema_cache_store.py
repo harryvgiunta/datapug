@@ -164,7 +164,7 @@ def test_postgres_catalog_filtering_preserves_labels_signatures_and_fk_pairs(d1_
     # Exercise pure catalog capture using the real isolated fixture connection;
     # PostgreSQL catalog records need no PostgreSQL server or driver operations.
     source = d1_source
-    snapshot = catalog_snapshot()
+    snapshot = replace(catalog_snapshot(), physical_target=source.connection_key)
     source.dialect = "postgres"
     source.server_version = snapshot.server_version
     source.default_schema = snapshot.default_schema
@@ -271,15 +271,19 @@ def test_failed_replace_preserves_disk_document_and_decoded_snapshot(tmp_path, m
     def fail_replace(*args):
         raise OSError("private failure details")
 
-    monkeypatch.setattr(storage.os, "replace", fail_replace)
-    with pytest.raises(ValueError, match="Nothing was changed") as caught:
-        store.save_snapshot("target", replace(snapshot, server_version="19.0"))
+    with monkeypatch.context() as failing:
+        failing.setattr(storage.os, "replace", fail_replace)
+        with pytest.raises(ValueError, match="Nothing was changed") as caught:
+            store.save_snapshot("target", replace(snapshot, server_version="19.0"))
     assert "private failure" not in str(caught.value)
     assert store.path.read_bytes() == original
     assert store.document is document
     assert store.snapshots["target"] is snapshot
-    assert not store.path.with_suffix(".lock").exists()
     assert not list(tmp_path.glob(".schema_cache-*.tmp"))
+    retry = SchemaCacheStore(tmp_path)
+    updated = replace(snapshot, server_version="19.1")
+    retry.save_snapshot("target", updated)
+    assert SchemaCacheStore(tmp_path).snapshots["target"] == updated
 
 
 def test_saved_sources_are_isolated_and_decoded_once(tmp_path, monkeypatch):

@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -148,15 +149,18 @@ def test_failed_replace_preserves_old_file_and_secret(tmp_path, monkeypatch, cre
     def fail_replace(*args):
         raise OSError("driver-secret must not be exposed")
 
-    monkeypatch.setattr(storage.os, "replace", fail_replace)
-    with pytest.raises(ValueError, match="Nothing was changed") as caught:
-        store.save({}, [profile("replacement-secret")])
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.os, "replace", fail_replace)
+        with pytest.raises(ValueError, match="Nothing was changed") as caught:
+            store.save({}, [profile("replacement-secret")])
     assert "driver-secret" not in str(caught.value)
     assert store.path.read_bytes() == original
     assert store.document["functions"] == functions()
     assert credential_backend.values == entries
     assert not list(tmp_path.glob(".memory-*.tmp"))
-    assert not store.path.with_suffix(".lock").exists()
+    reopened = MemoryStore(tmp_path)
+    reopened.save({}, [profile()])
+    assert reopened.document["functions"] == {}
 
 
 @pytest.mark.parametrize("contents", [
@@ -178,19 +182,56 @@ def test_corrupt_and_legacy_memory_are_not_migrated(tmp_path, contents, credenti
     assert not credential_backend.values
 
 
-def test_fresh_locks_block_and_stale_locks_recover(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage.time, "time", lambda: 10_000.0)
-    store = MemoryStore(tmp_path)
+def _own_lock_until_exit(directory, pipe):
+    store = MemoryStore(directory)
+    with store._writer_lock():
+        pipe.send("owned")
+        pipe.recv()
+        os._exit(0)  # Deliberately bypass finally: the OS must release the lock.
+
+
+def test_aged_lock_cannot_be_stolen_and_process_exit_releases_ownership(tmp_path):
     lock = tmp_path / "memory.lock"
-    lock.write_text("", encoding="utf-8")
-    os.utime(lock, (10_000, 10_000))
-    with pytest.raises(ValueError, match="busy"):
-        store.save({}, [])
-    assert lock.exists()
-    os.utime(lock, (9_000, 9_000))
-    store.save({}, [])
-    assert store.path.exists()
-    assert not lock.exists()
+    lock.touch()
+    os.utime(lock, (1, 1))
+    identity = lock.stat()
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    owner = ctx.Process(target=_own_lock_until_exit, args=(tmp_path, child))
+    owner.start()
+    child.close()
+    try:
+        assert parent.poll(15) and parent.recv() == "owned"
+        contender = MemoryStore(tmp_path)
+        with pytest.raises(ValueError, match="busy"):
+            contender.save({}, [])
+        assert not contender.path.exists()
+        parent.send("exit")
+        owner.join(10)
+        assert owner.exitcode == 0
+        contender.save({}, [])
+        assert contender.path.is_file()
+        assert os.path.samestat(identity, lock.stat())
+    finally:
+        parent.close()
+        if owner.is_alive():
+            owner.terminate()
+        owner.join(10)
+        owner.close()
+
+
+def test_optional_authored_dbt_view_preserves_exact_text_and_rejects_nontext(tmp_path):
+    store = WorkspaceStore(tmp_path)
+    document = workspace(store)
+    views = {"project_dir": str(tmp_path), "jinja": "{{ value }}\n", "sql": "42\n", "authored": "42\r\n"}
+    document["pages"][0]["dbt_views"] = views
+    store.save(document)
+    assert WorkspaceStore(tmp_path).document["pages"][0]["dbt_views"] == views
+    saved = store.path.read_bytes()
+    views["authored"] = None
+    with pytest.raises(ValueError, match="authored"):
+        store.save(document)
+    assert store.path.read_bytes() == saved
 
 
 def test_only_stale_temporary_files_are_swept(tmp_path, monkeypatch):

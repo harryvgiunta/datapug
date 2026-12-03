@@ -1,4 +1,5 @@
 """Manual dbt creation through the Files explorer, with no SQL or dbt run."""
+import asyncio
 from copy import copy
 
 import pytest
@@ -51,8 +52,9 @@ async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, m
         assert tree_node(tree.root, ("file", relative)) is not None
         edited = body + "-- a later edit\n"
         app.editor.load_text(edited)
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
-        assert (root / relative).read_bytes() == edited.encode()
+        async with asyncio.timeout(3):
+            while (root / relative).read_bytes() != edited.encode():
+                await pilot.pause(0.025)
         assert not session.history
 
 

@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,8 @@ _RESULTS_SCHEMA = "https://schemas.getdbt.com/dbt/run-results/v6.json"
 
 
 @pytest.fixture
-def project(tmp_path):
+def project(tmp_path, monkeypatch):
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path))
     (tmp_path / "dbt_project.yml").write_text("name: demo\nprofile: demo\n", encoding="utf-8")
     (tmp_path / "profiles.yml").write_text(
         "demo:\n  target: dev\n  outputs:\n    dev:\n      type: postgres\n", encoding="utf-8"
@@ -34,7 +36,7 @@ def project(tmp_path):
 
 
 def _plan(project, command, *, model=True, **options):
-    return runtime.prepare_dbt_run(str(project / "models"), _MODEL if model else "",
+    return runtime.prepare_dbt_run(str(project), _MODEL if model else "",
                                    file_revision(_SQL) if model else "", DbtTargetSettings(str(project / "profiles.yml")),
                                    command, **options)
 
@@ -82,6 +84,88 @@ def test_runtime_override_with_spaces_and_no_silent_fallback(project):
     assert runtime.find_dbt_runtime(project, str(executable.relative_to(project))).argv == (str(executable),)
     with pytest.raises(DbtError, match="override"):
         runtime.find_dbt_runtime(project, "missing env/dbt")
+
+
+@pytest.mark.parametrize("command", ["run", "build", "compile", "test", "run-with-deps"])
+def test_model_uses_exact_file_and_active_package(project, command):
+    target = "models/demo.sql"  # Bare 'demo' also matches every model in this project.
+    (project / target).write_bytes(_SQL.encode())
+    run = runtime.prepare_dbt_run(str(project), target, file_revision(_SQL), DbtTargetSettings(), command)
+    assert run.args[run.args.index("--select") + 1:] == ("package:demo,path:models/demo.sql",)
+    assert run.include_parents == (command == "run-with-deps")
+
+
+def test_versioned_model_selects_defined_file_and_version(project):
+    (project / "models/schema.yml").write_text(
+        "version: 2\nmodels:\n- name: revenue\n  versions:\n  - v: 1\n    defined_in: report\n  - v: 2\n",
+        encoding="utf-8")
+    run = _plan(project, "run")
+    assert run.selector == "package:demo,path:models/report.sql,fqn:revenue.v1"
+
+
+@pytest.mark.parametrize("folder", ["one two", "one,two", "one[two]"])
+def test_model_refuses_selector_syntax_in_file_path(project, folder):
+    path = f"models/{folder}/metric.sql"
+    (project / path).parent.mkdir()
+    (project / path).write_bytes(_SQL.encode())
+    with pytest.raises(DbtError, match="selected literally"):
+        runtime.prepare_dbt_run(str(project), path, file_revision(_SQL), DbtTargetSettings(), "run")
+
+
+def test_upstream_selection_follows_only_exact_models_parents(project, monkeypatch):
+    run = _plan(project, "run-with-deps")
+    root, foreign = "model.demo.report", "model.other.report"
+    base, unused = "model.other.base", "model.demo.unused"
+    calls = []
+
+    async def execute(plan, args, events):
+        calls.append(plan.verb)
+        if plan.verb == "parse":
+            assert "--select" not in args and "--no-partial-parse" in args
+            assert plan.artifact_dir != run.artifact_dir
+            plan.artifact_dir.mkdir()
+            nodes = {key: {"package_name": key.split(".")[1], "resource_type": "model", "original_file_path": path}
+                     for key, path in ((root, _MODEL), (foreign, _MODEL), (base, "models/base.sql"),
+                                       (unused, "models/unused.sql"))}
+            manifest = {"metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA,
+                                     "project_name": "demo"}, "nodes": nodes,
+                        "parent_map": {root: [base], foreign: [unused], unused: [], base: []}}
+            (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            _event(events, "MainReportVersion", "A001")
+        else:
+            assert args[args.index("--select") + 1:] == (f"package:demo,path:{_MODEL}", "package:other,file:base.sql")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    asyncio.run(run.execute())
+    assert calls == ["parse", "run"]
+
+
+def test_lost_nested_project_does_not_fall_back_to_parent(project):
+    nested = project / "nested"
+    nested.mkdir()
+    config = nested / "dbt_project.yml"
+    config.write_text("name: inner\n", encoding="utf-8")
+    debug = runtime.prepare_dbt_run(str(nested), "", "", DbtTargetSettings(), "debug")
+    config.unlink()
+    assert runtime.discover_dbt_project(nested) == project  # Explicit CLI discovery still walks up.
+    with pytest.raises(DbtError, match="dbt_project.yml"):
+        runtime.prepare_dbt_run(str(nested), "", "", DbtTargetSettings(), "debug")
+    with pytest.raises(DbtError, match="dbt_project.yml"):
+        runtime.dbt_named_selectors(str(nested))
+    with pytest.raises(DbtError, match="dbt_project.yml"):
+        asyncio.run(debug.execute())
+
+
+@pytest.mark.parametrize("workspace_override", [False, True])
+def test_debug_uses_effective_directory_for_templated_profile(project, monkeypatch, workspace_override):
+    (project / "dbt_project.yml").write_text("name: demo\nprofile: \"{{ env_var('DBT_PROFILE') }}\"\n", encoding="utf-8")
+    monkeypatch.setenv("DBT_PROFILES_DIR", "shell-dir")
+    path = "workspace-dir/profiles.yml" if workspace_override else ""
+    run = runtime.prepare_dbt_run(str(project), "", "", DbtTargetSettings(path), "debug")
+    expected = project / ("workspace-dir" if workspace_override else "shell-dir")
+    assert run.args[run.args.index("--profiles-dir") + 1] == str(expected)
+    assert "--profile" not in run.args
 
 
 def test_named_selector_and_state_are_separate_argv(project):
@@ -219,13 +303,14 @@ def test_cancellation_during_spawn_still_reaps_the_child(project, monkeypatch):
         child = Child()
 
         async def spawn(*argv, **kwargs):
-            assert argv[:len(run.runtime.argv)] == run.runtime.argv
+            assert argv[-(len(run.runtime.argv) + len(run.args)):] == (*run.runtime.argv, *run.args)
             assert kwargs["cwd"] == project
             starting.set()
             await release.wait()
             return child
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(runtime, "_stop_process_tree", lambda process, job: process.kill())
         task = asyncio.create_task(runtime._execute(run, run.args, runtime._Events("debug", 50, None)))
         await starting.wait()
         task.cancel()
@@ -235,6 +320,54 @@ def test_cancellation_during_spawn_still_reaps_the_child(project, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
         assert child.killed and child.reaped
+
+    asyncio.run(cancel())
+
+
+@pytest.mark.parametrize("exit_wrapper", [False, True])
+def test_cancel_terminates_real_launcher_and_descendant_holding_stdout(project, exit_wrapper):
+    # Each process keeps a separate control connection alive. Closing them in finally
+    # releases the children even if a regression fails to terminate a process.
+    connect = ("import socket,sys; "
+               "s=socket.create_connection(('127.0.0.1', int(sys.argv[1]))); ")
+    child = ("import sys; " + ("sys.stdin.buffer.read(1); " if exit_wrapper else "") + connect +
+             "s.sendall(b'child\\n'); s.recv(1)")
+    wrapper = (connect + "import subprocess; s.sendall(b'wrapper\\n'); "
+               "p=subprocess.Popen([sys.executable, '-I', '-c', sys.argv[2], sys.argv[1]], stdin=subprocess.PIPE); "
+               + ("sys.exit(0)" if exit_wrapper else "s.recv(1)"))
+
+    async def cancel():
+        ready = asyncio.Event()
+        peers = {}
+
+        async def connected(reader, writer):
+            peers[await reader.readline()] = (reader, writer)
+            if len(peers) == 2:
+                ready.set()
+
+        async with await asyncio.start_server(connected, "127.0.0.1", 0) as server:
+            port = str(server.sockets[0].getsockname()[1])
+            run = replace(_plan(project, "debug", model=False), runtime=runtime.DbtRuntime(
+                "launcher", (sys.executable, "-I", "-c", wrapper, port, child)))
+            task = asyncio.create_task(runtime._execute(run, (), runtime._Events("debug", 50, None)))
+            try:
+                await asyncio.wait_for(ready.wait(), 10)
+                assert set(peers) == {b"wrapper\n", b"child\n"}
+                task.cancel()
+                done, _ = await asyncio.wait((task,), timeout=5)
+                assert task in done, "dbt cancellation hung while a descendant held stdout"
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                for reader, _ in peers.values():
+                    try:
+                        assert await asyncio.wait_for(reader.read(1), 3) == b""
+                    except ConnectionResetError:
+                        pass  # Windows can reset the socket when its process is killed.
+            finally:
+                for _, writer in peers.values():
+                    writer.close()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(cancel())
 

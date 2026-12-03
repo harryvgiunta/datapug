@@ -42,6 +42,8 @@ class AddSourceModal(ModalScreen):
         self._template_key = next(iter(self._templates), "")
         if self._templates and (active := session.source_key()) in self._templates:
             self._template_key = active
+        self._shown_backend = ""
+        self._remember_choices: dict[str, bool] = {}
         self._clone_id = uuid4().hex if self._templates and not edit else ""
         self._profile_identities: dict[str, dict[str, str]] = {}
         self._postgres_profiles = [] if self._templates else list(session.postgres_profiles)
@@ -175,8 +177,8 @@ class AddSourceModal(ModalScreen):
     def _load_identity(self, backend: str, profile: dict) -> None:
         self._profile_identities[backend] = {key: profile[key] for key in ("workspace_id", "workspace_key")
                                              if profile.get(key)}
-        if profile and not self._templates:
-            self.query_one("#remember-credentials", Checkbox).value = profile.get("remember", True)
+        if backend != "parquet" and profile and not self._templates:
+            self.query_one("#remember-credentials", Checkbox).value = self.session.remembers_credentials(profile)
 
     def _fill_profile(self, profile: dict) -> None:
         backend = self._backend_for(profile)
@@ -238,6 +240,13 @@ class AddSourceModal(ModalScreen):
 
     def _show_backend(self, *, focus: bool = False) -> None:
         backend = self.query_one("#source-backend", Select).value
+        if not self._templates and backend != self._shown_backend:
+            remember = self.query_one("#remember-credentials", Checkbox)
+            if self._shown_backend in {"postgres", "d1"}:
+                self._remember_choices[self._shown_backend] = remember.value
+            if backend in self._remember_choices:
+                remember.value = self._remember_choices[backend]
+            self._shown_backend = backend
         for name in ("parquet", "postgres", "d1"):
             self.query_one(f"#{name}-fields").display = backend == name
         self.query_one("#remember-credentials").display = backend != "parquet"

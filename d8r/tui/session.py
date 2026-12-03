@@ -23,7 +23,7 @@ from math import isfinite
 from os.path import normcase
 from pathlib import Path
 from sys import getsizeof
-from threading import Event, Lock, RLock
+from threading import Event, RLock
 from typing import TextIO
 from uuid import uuid4
 
@@ -49,7 +49,7 @@ from d8r.sql import (
     relation_parts, split_statements, validate_function,
 )
 from d8r.storage import AI_TOKEN_FIELDS, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage
-from d8r.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema
+from d8r.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
 
 PREVIEW_ROW_CAP = 10000
 """Maximum buffered preview rows; never an implicit SQL LIMIT or full count."""
@@ -221,6 +221,13 @@ class ConnectionEditError(EngineError):
 _PROFILE_FIELDS = {"postgres-live": POSTGRES_FIELDS, "d1-live": ("account_id", "database")}
 
 
+def _profile_target(profile: dict) -> str:
+    kind = profile["kind"]
+    if kind == "parquet":
+        return profile["path"]
+    return profile_key({field: profile[field] for field in _PROFILE_FIELDS[kind]})
+
+
 def _replace_profile(profiles: list[dict], key: str, replacement: dict) -> list[dict]:
     result = list(profiles)
     for index, profile in enumerate(result):
@@ -292,7 +299,7 @@ class Session:
         self._workspace = WorkspaceStore(self._memory.path.parent)
         # The disk writer may take the state lock, never the other way around.
         self._workspace_lock = RLock()
-        self._workspace_write_lock = Lock()
+        self._workspace_write_lock = RLock()
         self._workspace_revision = 0
         self._written_workspace_revision = -1
         self.workspace = deepcopy(self._workspace.document)
@@ -763,6 +770,20 @@ class Session:
             self.workspace = document
             self._workspace_revision += 1
 
+    @contextmanager
+    def guard_dbt_move(self, home: str, source: str, destination: str) -> Iterator[None]:
+        """Serialize the file move and its nested save with other workspace writers."""
+        with self._workspace_write_lock, ExitStack() as guard:
+            with self._workspace_lock:
+                pages = self.workspace["pages"]
+            try:
+                guard.enter_context(self._workspace.guard_file_move(home, source, destination, pages))
+            except ValueError as exc:
+                raise DbtError(str(exc)) from None
+            except OSError:
+                raise DbtError("Could not lock or read the workspace. Nothing was moved.") from None
+            yield
+
     def flush_workspace(self) -> None:
         """Serialize writers, then capture the latest snapshot; no state lock during I/O."""
         with self._workspace_write_lock:
@@ -883,10 +904,7 @@ class Session:
     def _source_identity(source: DataSource) -> str:
         if source.workspace_key:
             return source.workspace_key
-        target = source.connection_key
-        if not target and source.kind in {"postgres-live", "d1-live"}:
-            target = profile_key(source.postgres if source.kind == "postgres-live" else source.d1)
-        return workspace_key(target or source.id, source.workspace_id)
+        return workspace_key(physical_target(source) or source.id, source.workspace_id)
 
     def source_key(self, source_id: str | None = None) -> str:
         source_id = self.active_id if source_id is None else source_id
@@ -919,11 +937,16 @@ class Session:
             label = (profile.get("display") if profile else None) or saved.get("display") or key
             is_parquet = saved.get("kind") == "parquet" or (profile and profile.get("kind") == "parquet")
             is_d1 = saved.get("kind") == "d1-live" or is_d1_key(key)
+            target, _ = split_workspace_key(key)
+            if profile:
+                target = _profile_target(profile)
+            if self._memory.error and not is_parquet:
+                target = ""  # A possibly retargeted network profile could not be loaded.
             source_id = key
             self.sources[key] = DataSource(
                 id=key, display=f"{label} · disconnected", doc="Reconnect explicitly to use this target.",
                 kind="disconnected", dialect="sqlite" if is_d1 else "duckdb" if is_parquet else "postgres",
-                connection_key=key,
+                connection_key=target, workspace_key=key,
             )
         self._hydrate_cached_schema(self.sources[source_id])
         if activate:
@@ -959,6 +982,9 @@ class Session:
         ] for key, definitions in functions.items()}, **durable)
 
 
+
+    def remembers_credentials(self, profile: dict) -> bool:
+        return profile.get("remember", True) and profile_key(profile) not in self._session_only
 
     def remember_postgres(self, profile: dict[str, str], *, persist: bool = True) -> None:
         """Keep credentials session-only unless explicitly remembered."""
@@ -1056,7 +1082,7 @@ class Session:
             template[secret] = saved[secret]
             if saved.get("credentials_missing"):
                 template["credentials_missing"] = True
-            return template, key not in self._session_only
+            return template, self.remembers_credentials(saved)
         source = next((s for s in self.sources.values() if self._source_identity(s) == key), None)
         template[secret] = getattr(source.con, "api_token", "") if source and kind == "d1-live" else ""
         if not template[secret]:
@@ -1170,13 +1196,10 @@ class Session:
         source.workspace_id = profile.get("workspace_id", "")
         key = self._source_identity(source)
         configured = self.saved_source_profile(key)
-        if configured and configured.get("workspace_key") == key:
-            expected = (configured["path"] if configured["kind"] == "parquet" else
-                        profile_key({field: configured[field] for field in _PROFILE_FIELDS[configured["kind"]]}))
-            if expected != (source.connection_key or profile_key(source.postgres)):
-                # Add can reuse saved fields, but only an explicit edit may move that workspace.
-                source.workspace_key = ""
-                source.workspace_id = uuid4().hex
+        if configured and configured.get("workspace_key") == key and _profile_target(configured) != physical_target(source):
+            # Add can reuse saved fields, but only an explicit edit may move that workspace.
+            source.workspace_key = ""
+            source.workspace_id = uuid4().hex
         if source.kind == "parquet" and (source.workspace_key or source.workspace_id
                 or (source.id in self.sources and self.source_key(source.id) != self._source_identity(source))):
             # File-derived engine IDs can collide even when the workspaces differ.
@@ -1291,12 +1314,20 @@ class Session:
         except Exception:
             self.metadata_cache_warning = "Metadata cache could not be saved; live metadata remains available."
 
+    def _cached_schema_for(self, source: DataSource) -> SchemaSnapshot | None:
+        snapshot = self._cached_schemas.get(self._source_identity(source))
+        # Legacy snapshots without an address cannot establish which target produced them.
+        if (snapshot is not None and snapshot.dialect == source.dialect and snapshot.physical_target
+                and snapshot.physical_target == physical_target(source)):
+            return snapshot
+        return None
+
     def _hydrate_cached_schema(self, source: DataSource) -> None:
         """Attach last-known catalog metadata to an offline source, without I/O."""
         if source.con is not None and not getattr(source.con, "closed", False):
             return
-        snapshot = self._cached_schemas.get(self._source_identity(source))
-        if snapshot is None or snapshot.dialect != source.dialect:
+        snapshot = self._cached_schema_for(source)
+        if snapshot is None:
             return
         hydrated = self._hydrated_schemas.get(source.id)
         if (hydrated is not None and hydrated[0] is source and hydrated[1] is snapshot
@@ -1314,8 +1345,8 @@ class Session:
         source = self.sources.get(self.active_id if source_id is None else source_id)
         if source is None or self.source_connected(source.id):
             return ""
-        snapshot = self._cached_schemas.get(self._source_identity(source))
-        if snapshot is None or snapshot.dialect != source.dialect:
+        snapshot = self._cached_schema_for(source)
+        if snapshot is None:
             return ""
         return f"Cached metadata from {snapshot.captured_at} · may be stale"
 
@@ -1641,21 +1672,23 @@ class Session:
             return str(exc)
         return f"{operation} failed. Check the SQL, connection and permissions; driver details are withheld to protect credentials."
 
-    def parse(self, doc: str) -> SQLDocument:
+    def parse(self, doc: str, *, source: DataSource | None = None) -> SQLDocument:
         """Expand saved functions and split native SQL; no server validation or IO."""
-        return parse_sql(doc, self.fns, dialect=self.source.dialect)
+        source = self.source if source is None else source
+        return parse_sql(doc, self._source_functions.get(self._source_identity(source), {}), dialect=source.dialect)
 
     def compile(self, doc: str, *, dbt_home: str = "", dbt_path: str = "",
                 dbt_preview: str | None = None) -> RunOutcome:
         """Preview rendered SQL and expanded native functions, without execution."""
-        outcome = RunOutcome(source=self.active_id, dialect=self.source.dialect, doc=doc)
+        source = self.source
+        outcome = RunOutcome(source=source.id, dialect=source.dialect, doc=doc)
         try:
-            native, _ = self._native_query(doc, self.source, dbt_home, dbt_path, dbt_preview)
+            native, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
         except (DbtError, OSError) as exc:
             outcome.error = str(exc)
             outcome.status = f"not executed · {outcome.error}"
             return outcome
-        document = self.parse(native)
+        document = self.parse(native, source=source)
         if document.errors:
             first = document.errors[0]
             outcome.error = f"line {first.line}: {first.message}"
@@ -1663,7 +1696,7 @@ class Session:
             return outcome
         outcome.ok = True
         outcome.sql = document.sql
-        outcome.status = (f"expanded SQL · {self.source.dialect} · {len(document.statements)} statements"
+        outcome.status = (f"expanded SQL · {source.dialect} · {len(document.statements)} statements"
                           " · server syntax/schema not validated")
         return outcome
 
@@ -1671,9 +1704,11 @@ class Session:
                       dbt_preview: str | None) -> tuple[str, bool]:
         if dbt_preview is None and not has_query_jinja(doc, dialect=source.dialect, dbt_file=bool(dbt_path)):
             return doc, False
-        if not self.dbt_enabled:
+        state = self.workspace["source_workspaces"].get(self._source_identity(source), {})
+        home = state.get("dbt_project_dir", "")
+        if not state.get("dbt_enabled", bool(home)):
             raise DbtError("dbt is disabled in Settings → Workspace Settings.")
-        directory = dbt_home or self.dbt_project_dir
+        directory = dbt_home or home
         if not directory:
             raise DbtError("Set a project home in Settings → Workspace Settings before running dbt Jinja.")
         target = source.postgres or self.saved_source_profile(source.id) or {}
@@ -1691,7 +1726,7 @@ class Session:
             doc, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
         except (DbtError, OSError) as exc:
             raise EngineError(str(exc)) from None
-        document = parse_sql(doc, self.functions_for(source.id), dialect=source.dialect)
+        document = self.parse(doc, source=source)
         if document.errors:
             first = document.errors[0]
             raise EngineError(f"line {first.line}: {first.message}")
@@ -1710,7 +1745,7 @@ class Session:
 
     def run_all(self, doc: str, record: bool = True, *, paged_read: bool | None = None,
                 cancel_event: Event | None = None, dbt_home: str = "", dbt_path: str = "",
-                dbt_preview: str | None = None) -> list[RunOutcome]:
+                dbt_preview: str | None = None, source: DataSource | None = None) -> list[RunOutcome]:
         """Execute statements in order, stopping at the first server error.
 
         dbt Jinja is rendered offline before parsing. Conversion,
@@ -1723,26 +1758,31 @@ class Session:
         A per-submission event stops queued statements; native interruption of
         the in-flight statement is separate and does not release ownership.
         """
-        source = self.source
+        source = self.source if source is None else source
+        if self.sources.get(source.id) is not source:
+            message = "Run target changed; nothing was executed"
+            return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
         try:
             native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
         except (DbtError, OSError) as exc:
             message = str(exc)
-            return [RunOutcome(status=f"not executed · {message}", error=message, doc=doc)]
-        document = self.parse(native)
+            return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
+                               dialect=source.dialect, doc=doc)]
+        document = self.parse(native, source=source)
         if document.errors:
             first = document.errors[0]
             message = f"line {first.line}: {first.message}"
-            return [RunOutcome(status=f"not executed · {message}", error=message, doc=doc)]
+            return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
+                               dialect=source.dialect, doc=doc)]
         if not document.statements:
-            return [RunOutcome(ok=True, status="nothing to run", source=self.active_id,
-                               dialect=self.source.dialect, doc=doc)]
+            return [RunOutcome(ok=True, status="nothing to run", source=source.id,
+                               dialect=source.dialect, doc=doc)]
         if paged_read and len(document.statements) != 1:
             message = "Select one read-only statement to page through. Nothing was executed."
-            return [RunOutcome(status=message, error=message, doc=doc)]
-        if not self.source_connected():
+            return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
+        if source.con is None or getattr(source.con, "closed", False):
             message = "The saved target is disconnected. Reconnect it or explicitly select another source before running."
-            return [RunOutcome(status=message, error=message, doc=doc)]
+            return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
         # A rendered dbt query is one statement. History keeps its authored form.
         authored = (doc,) if is_dbt else split_statements(doc, dialect=source.dialect)
         outcomes = []
@@ -1825,7 +1865,7 @@ class Session:
             page=ResultPage(source, sql, size, offset) if result["pageable"] and (readonly or page_reads) else None,
         )
         outcome.status = " · ".join(part for part in (
-            result["status"], self._status_for(outcome), schema_warning,
+            result["status"], self._status_for(outcome), result.get("preview_warning", ""), schema_warning,
         ) if part)
         if publish_epoch is not None and outcome.rows and result.get("can_observe_values"):
             origins = result.get("origins")
@@ -1838,7 +1878,7 @@ class Session:
             self._record_history(HistoryEntry(
                 at=time.strftime("%Y-%m-%d %H:%M:%S%z"), source=source.id,
                 dialect=source.dialect, rows=outcome.total, ms=outcome.ms,
-                doc=doc, target=self.source_key(source.id),
+                doc=doc, target=self._source_identity(source),
             ), outcome)
         return outcome
 

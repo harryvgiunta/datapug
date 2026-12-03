@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+from unittest.mock import Mock
 
 import duckdb
 import pytest
 from textual.widgets import Checkbox, Input, OptionList, Select, Static
 
-from d8r.engine import close_source
-from d8r.source_keys import profile_key
+from d8r.engine import DataSource, close_source
+from d8r.source_keys import POSTGRES_FIELDS, profile_key
 from d8r.tui.add_source import AddSourceModal
 from d8r.tui.app import D8RApp
 from d8r.tui.connection import build_saved_source
@@ -48,6 +49,55 @@ async def submit(app, pilot, button):
     assert await pilot.click(button)
     await app.workers.wait_for_complete()
     await pilot.pause()
+
+
+@pytest.mark.parametrize("backend", ["postgres", "d1"])
+@async_test
+async def test_add_reselect_rename_never_promotes_session_only_credentials(backend, d1_harness, credential_backend,
+                                                                          monkeypatch):
+    from psycopg.pq import TransactionStatus
+
+    session = Session()
+    if backend == "postgres":
+        saved = postgres_profile()
+        session.remember_postgres(saved, persist=False)
+
+        def connected(**fields):
+            con = Mock(closed=False)
+            con.info.transaction_status = TransactionStatus.IDLE
+            return DataSource("test-postgres", fields["display"], "", "postgres-live", "postgres", con=con,
+                              postgres={key: fields[key] for key in POSTGRES_FIELDS})
+
+        monkeypatch.setattr(session, "build_postgres_source", connected)
+    else:
+        saved = profile()
+        session.remember_d1(saved, persist=False)
+    app = D8RApp(session)
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.action_add_source()
+        await pilot.pause()
+        modal = app.screen
+        backend_picker = modal.query_one("#source-backend", Select)
+        backend_picker.value = backend
+        await pilot.pause()
+        modal.query_one(f"#{backend}-profile", Select).value = 0
+        await pilot.pause()
+        remember = modal.query_one("#remember-credentials", Checkbox)
+        assert not remember.value
+        backend_picker.value = "d1" if backend == "postgres" else "postgres"
+        await pilot.pause()
+        remember.value = True
+        backend_picker.value = backend
+        await pilot.pause()
+        assert not remember.value
+        modal.query_one("#display-name", Input).value = "Renamed"
+        await submit(app, pilot, "#add")
+        assert app.screen is not modal and session.source.display == "Renamed"
+    close_source(session.source)
+    session.save_fn("unrelated", "", "SELECT 1", "")
+    assert not credential_backend.values
+    restarted = Session()
+    assert not restarted.postgres_profiles and not restarted.d1_profiles
 
 
 @async_test
@@ -222,10 +272,10 @@ async def test_failed_edit_and_cancel_preserve_open_transaction(parquet_source):
 
 
 @async_test
-async def test_edit_postgres_reconnects_with_same_workspace(request):
+async def test_edit_postgres_reconnects_with_same_workspace(postgres_source):
     from psycopg.conninfo import conninfo_to_dict
 
-    source = request.getfixturevalue("postgres_source")
+    source = postgres_source
     session = Session({source.id: source})
     key = session.source_key()
     params = conninfo_to_dict(os.environ["PGTUI_TEST_POSTGRES_DSN"])

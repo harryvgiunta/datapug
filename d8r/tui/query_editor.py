@@ -77,11 +77,9 @@ def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
             return  # FROM function(...) is a call, unlike INSERT INTO t(col).
         offsets.update(sig[j].start for j in range(i, end, 2))
 
-    # Reuse the expander's scoped FROM/JOIN/comma logic (which distinguishes
-    # expression FROM, e.g. extract(... FROM col), from a query relation).
-    # Supply query context for UPDATE ... FROM and DuckDB FROM-first SELECTs.
-    scan: list[Token] = []
-    original: list[int] = []
+    # The scoped relation scanner handles native FROM/JOIN/comma sources. For
+    # highlighting only, project DELETE/MERGE USING onto the same source scan.
+    scan = None
     commands = [""]
     for i, t in enumerate(sig):
         verb = word(i)
@@ -94,17 +92,16 @@ def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
             commands = [""]
         elif head and verb in {"SELECT", "DELETE", "MERGE", "UPDATE", "INSERT", "CREATE", "ALTER"}:
             commands[-1] = verb
-        duck_from = dialect == "duckdb" and verb == "FROM" and (not i or sig[i - 1].text == ";")
-        if (head and verb in {"UPDATE", "MERGE"}) or duck_from:
-            scan.append(Token("word", "SELECT", t.start, t.start))
-            original.append(i)
-        # DELETE/MERGE USING introduces a source, unlike JOIN USING(columns).
-        if (verb == "USING" and commands[-1] in {"MERGE", "DELETE"}
-                and i + 1 < len(sig) and sig[i + 1].text != "("):
-            scan.append(Token("word", "FROM", t.start, t.end))
-        else:
-            scan.append(t)
-        original.append(i)
+        replacement = None
+        if head and verb == "MERGE":
+            replacement = "SELECT"
+        elif (verb == "USING" and commands[-1] in {"MERGE", "DELETE"}
+              and i + 1 < len(sig) and sig[i + 1].text != "("):
+            replacement = "FROM"
+        if replacement:
+            if scan is None:
+                scan = list(sig)
+            scan[i] = Token("word", replacement, t.start, t.end)
 
         if ((verb == "INTO" and word(i - 1) in {"INSERT", "REPLACE", "MERGE"})
             or (verb == "INTO" and word(i - 3) == "INSERT" and word(i - 2) == "OR")
@@ -127,9 +124,9 @@ def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
                 if word(j) == "IF":
                     j += 3 if word(j + 1) == "NOT" else 2
                 mark(j + (word(j) == "ONLY"), allow_columns=True)
-    for i in _relation_sites(tuple(scan)):
-        if word(original[i]) not in {"VALUES", "ROWS"}:
-            mark(original[i])
+    for i in _relation_sites(sig if scan is None else scan, dialect=dialect):
+        if word(i) not in {"VALUES", "ROWS"}:
+            mark(i)
     return offsets
 
 
@@ -338,7 +335,6 @@ class QueryTextArea(DraftTextArea):
             navigate(insight)
 
     def load_text(self, text: str) -> None:
-        self.programmatic_edit_serial = self.user_edit_serial
         self.document_load_serial += 1
         super().load_text(text)
 
@@ -611,47 +607,34 @@ class QueryTextArea(DraftTextArea):
 
     def on_key(self, event: events.Key) -> None:
         self.dismiss_feedback_hover()
-        # Restoration, caret movement and provider publication never count as typing.
-        if event.is_printable or event.key in {"enter", "backspace", "delete", "ctrl+v", "ctrl+x"}:
-            self.user_edit_serial += 1
 
     def on_paste(self, event: events.Paste) -> None:
         self.dismiss_feedback_hover()
-        self.user_edit_serial += 1
-
-    def action_delete_left(self) -> None:
-        self.user_edit_serial += 1
-        super().action_delete_left()
-
-    def action_delete_right(self) -> None:
-        self.user_edit_serial += 1
-        super().action_delete_right()
-
-    def action_cut(self) -> None:
-        self.user_edit_serial += 1
-        super().action_cut()
-
-    def action_paste(self) -> None:
-        self.user_edit_serial += 1
-        super().action_paste()
 
     def action_undo(self) -> None:
-        self.user_edit_serial += 1
+        before = self.text
         super().action_undo()
+        if before != self.text:
+            self.user_edit_serial += 1
 
     def action_redo(self) -> None:
-        self.user_edit_serial += 1
+        before = self.text
         super().action_redo()
+        if before != self.text:
+            self.user_edit_serial += 1
 
     def _replace_via_keyboard(self, insert: str, start: Location, end: Location) -> EditResult | None:
         result = super()._replace_via_keyboard(insert, start, end)
-        if result is not None and result.replaced_text != insert:
+        if (result is not None and
+                result.replaced_text != self.document.get_text_range(min(start, end), result.end_location)):
+            self.user_edit_serial += 1
             self._queue_auto_format()
         return result
 
     def _delete_via_keyboard(self, start: Location, end: Location) -> EditResult | None:
         result = super()._delete_via_keyboard(start, end)
         if result is not None and result.replaced_text:
+            self.user_edit_serial += 1
             self._queue_auto_format()
         return result
 
@@ -712,6 +695,9 @@ class QueryTextArea(DraftTextArea):
 
     def _build_highlight_map(self) -> None:
         self._cancel_auto_format()  # Loads, programmatic edits and undo revoke pending formatting.
+        # The keyboard handlers advance beyond this baseline only after a real
+        # mutation. A subsequent API edit must not inherit a pending typing event.
+        self.programmatic_edit_serial = self.user_edit_serial
         # TextArea invokes this after loads, edits, undo and redo. A revision
         # avoids joining the entire document again for every visible line.
         self._syntax_revision += 1

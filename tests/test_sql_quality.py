@@ -187,6 +187,45 @@ def test_all_sqlite_templates_execute_without_extensions(tmp_path):
         connection.close()
 
 
+def test_d1_schema_quality_run_and_preview_use_guarded_metadata(d1_source, d1_harness, tmp_path):
+    d1_harness.connection.execute("CREATE TABLE metrics(base INTEGER, "
+                                  "twice INTEGER AS (base * 2) VIRTUAL, plus INTEGER AS (base + 1) STORED)")
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path)
+    session.install_quality_functions()
+    for name, args, expected in (
+        ("dq_schema_columns", "'main', 'metrics'", [["base", "INTEGER", 1], ["twice", "INTEGER", 2], ["plus", "INTEGER", 3]]),
+        ("dq_schema_column_count", "'main', 'metrics'", [[3]]),
+        ("dq_column_exists", "'main', 'metrics', 'twice'", [[1]]),
+        ("dq_column_exists", "'main', 'pragma_table_xinfo', 'arg'", [[0]]),
+        ("dq_column_type_matches", "'main', 'metrics', 'plus', 'integer'", [[1]]),
+        ("dq_column_type_matches", "'main', 'metrics', 'plus', 'text'", [[0]]),
+        ("dq_schema_column_count", "'main', 'missing'", [[0]]),
+    ):
+        d1_harness.requests.clear()
+        run = session.run(f"SELECT * FROM {name}({args})")
+        preview = session.fn_preview(name, args)
+        for outcome in (run, preview):
+            assert outcome.ok, outcome.error
+            assert outcome.rows == expected
+        queries = [json.loads(request.content)["sql"] for request in d1_harness.requests]
+        assert len(queries) == 4
+        assert all(sql.startswith("EXPLAIN ") for sql in queries[::2])
+        assert all(sql.startswith("SELECT * FROM (\n") and " LIMIT " in sql for sql in queries[1::2])
+
+
+def test_d1_freshness_uses_newest_instant(d1_source, d1_harness, tmp_path):
+    d1_harness.connection.executescript("CREATE TABLE stamps(ts TEXT);"
+        "INSERT INTO stamps VALUES ('2024-01-01T23:00:00+10:00'), ('2024-01-01T19:00:00Z');"
+        "CREATE VIEW newest AS SELECT ts FROM stamps WHERE ts LIKE '%Z';")
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path)
+    session.install_quality_functions()
+    # SQLite evaluates 'now' once per step; both ages share that instant.
+    outcome = session.run("SELECT a.value = b.value FROM dq_freshness_seconds(stamps, ts) AS a "
+                          "CROSS JOIN dq_freshness_seconds(newest, ts) AS b")
+    assert outcome.ok, outcome.error
+    assert outcome.rows == [[1]]
+
+
 @pytest.fixture
 def postgres_quality(postgres_source):
     connection = postgres_source.con
@@ -266,7 +305,8 @@ def test_quality_install_is_opt_in_atomic_source_local_and_persistent(parquet_so
 def test_typed_ai_proposals_and_baselines_survive_storage(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "typed-ai")
     original = session.save_fn("project", "source:relation, field:identifier", "SELECT @field FROM @source", "")
-    context = AIContext(session, parquet_source.id, "SELECT 1", save_guard=lambda: None)
+    context = AIContext(session, parquet_source.id, "SELECT 1", user_request="Save function project",
+                        save_guard=lambda: None)
     metadata = {"kind": "function", "original_name": "project", "name": "project", "description": "typed",
                 "parameters": ["source:relation", "field:identifier"], "arguments": "data, id"}
     answer = "```sql\nSELECT @field FROM @source\n```\n```json\n" + json.dumps(metadata) + "\n```"

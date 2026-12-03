@@ -1,6 +1,7 @@
 """Native D1 session lifecycle, source isolation, and offline SQL behavior."""
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -8,15 +9,44 @@ from d8r import credentials
 from d8r.completion.engine import complete
 from d8r.credentials import CredentialError
 from d8r.engine import EngineError, close_source
+from d8r.schema_cache import SchemaCacheStore
 from d8r.storage import MemoryStore
 from d8r.tui import session as session_module
 from d8r.tui.connection import build_connection, build_saved_source, saved_source_label
 from d8r.tui.session import Session
+from tests import d1_support
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME
 
 
 KEY = f"d1:{ACCOUNT_ID}:{DATABASE_ID}"
 OTHER_DATABASE = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+
+def test_offline_edited_d1_rejects_previous_target_after_stale_cache_write(d1_source, monkeypatch):
+    session = Session()
+    previous = {"kind": "d1-live", **profile(database=OTHER_DATABASE)}
+    with monkeypatch.context() as first_database:
+        first_database.setattr(d1_support, "DATABASE_ID", OTHER_DATABASE)
+        original = build_saved_source(session, profile=previous)
+    try:
+        session.remember_d1(previous)
+        session.register(original)
+        key = session.source_key()
+        session.save_workspace(source=key, dialect="sqlite")
+        concurrent = SchemaCacheStore(session.storage_path.parent)
+        snapshot = concurrent.snapshots[key]
+        assert snapshot.physical_target == original.connection_key
+        concurrent.save_snapshot(key, replace(snapshot, server_version="another discovery"))
+        before = concurrent.path.read_bytes()
+
+        session.apply_connection_edit(key, d1_source, {"kind": "d1-live", **profile()}, remember=False)
+        assert session.source_key() == key and session.metadata_cache_warning
+        assert concurrent.path.read_bytes() == before
+        restored = Session()
+        assert restored.source_key() == key and restored.saved_source_profile(key)["database"] == DATABASE_ID
+        assert not restored.schema.tables and not restored.schema_cache_info()
+    finally:
+        close_source(original)
 
 
 def profile(**changes):
@@ -185,6 +215,23 @@ def test_d1_functions_and_completion_use_sqlite_without_network(d1_source, d1_ha
     preview = session.fn_preview("selected", "1")
     assert preview.ok and preview.rows == [["beta"], [None]]
     assert session.history == []
+
+
+def test_run_uses_reserved_handle_functions_dialect_and_history_during_editor_scope(d1_source, parquet_source):
+    session = Session({d1_source.id: d1_source, parquet_source.id: parquet_source})
+    session.save_fn("selected", "", "SELECT [label] FROM [records] WHERE id = 1", "")
+    with session.target_source(parquet_source.id):
+        session.save_fn("selected", "", "SELECT 99 AS label", "")
+        sql = "SELECT [label] FROM selected()"
+        outcome, = session.run_all(sql, source=d1_source, paged_read=True)
+        assert outcome.ok and outcome.rows == [["alpha"]]
+        assert outcome.source == d1_source.id and outcome.dialect == "sqlite"
+        assert session.source is parquet_source and not session.history
+        refused, = session.run_all("DELETE FROM records", source=d1_source, paged_read=True)
+        assert refused.error and session.run_all("SELECT count(*) FROM records", source=d1_source,
+                                                 record=False)[0].rows == [[3]]
+    assert [entry.doc for entry in session.history] == [sql]
+    assert session.history[0].target == session.source_key(d1_source.id)
 
 
 def test_d1_trigger_document_splits_and_executes_native_statements(d1_source):

@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 import tokenize
 
 import yaml
@@ -19,7 +18,7 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 from yaml.tokens import ScalarToken
 
 from d8r.dbt import DbtError, _linked, _yaml
-from d8r.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT, _TREE_LIMIT, file_revision
+from d8r.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT, _TREE_LIMIT, _stage_bytes, file_revision
 from d8r.dbt_ignore import DbtIgnore
 from d8r.dbt_index import template_calls, template_declarations
 
@@ -831,20 +830,14 @@ def _check_inventory(project: DbtFiles, plan: DbtRenamePlan, *, published: dict[
 
 
 def _stage(project: DbtFiles, relative: str, file: DbtFile, mode: int) -> Path:
-    path = project.editable_path(relative)
-    temp = None
+    directory = project.editable_path(relative).parent
+    temp = _stage_bytes(directory, file.text.encode("utf-8-sig" if file.bom else "utf-8"), prefix=".pgtui-rename-")
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pgtui-rename-", delete=False) as handle:
-            temp = Path(handle.name)
-            handle.write(file.text.encode("utf-8-sig" if file.bom else "utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
         temp.chmod(mode)
-        return temp
     except OSError:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
+        temp.unlink(missing_ok=True)
         raise
+    return temp
 
 
 @dataclass(frozen=True)

@@ -43,6 +43,13 @@ def test_statement_ranges_use_native_boundaries_and_not_matching_comment_text():
     assert len(sections(opaque, "postgres")) == 2
 
 
+def test_atomic_fold_includes_internal_semicolons_and_the_true_terminator():
+    body = ("CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC\r\n"
+            "SELECT 1 AS end;\r\nSELECT CASE WHEN true THEN 2 END;\r\nEND  ;")
+    sql = f"/* SELECT 2; */; -- routine\r\n {body}\r\n SELECT 2 -- trailing spaces   \r\n  "
+    assert [sql[r.start:r.end] for r in sections(sql, "postgres")] == [body, "SELECT 2 -- trailing spaces   "]
+
+
 def test_gutter_folds_keep_mouse_selection_and_run_in_the_editor(parquet_source):
     async def run():
         session = Session({parquet_source.id: parquet_source})

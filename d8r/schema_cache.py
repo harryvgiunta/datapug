@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from d8r.engine.datasources import DataSource, transaction_open
+from d8r.source_keys import profile_key
 from d8r.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, RoutineDef, TableDef, relation_parts
 from d8r.storage import _JSONStore, _record, _text
 
@@ -19,6 +20,7 @@ class SchemaSnapshot:
     routines: tuple[RoutineDef, ...]
     captured_at: str
     objects: tuple[CatalogObject, ...] = ()
+    physical_target: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
@@ -58,6 +60,15 @@ def _catalog_column(column: ColumnDef, *, enum_labels: bool) -> ColumnDef:
     return ColumnDef(column.name, column.type, column.doc, values)
 
 
+def physical_target(source: DataSource) -> str:
+    """Public address of the actual catalog, independent of its workspace key."""
+    if source.connection_key:
+        return source.connection_key
+    if source.kind in {"postgres-live", "d1-live"}:
+        return profile_key(source.postgres if source.kind == "postgres-live" else source.d1)
+    return ""
+
+
 def capture_schema(source: DataSource) -> SchemaSnapshot | None:
     """Copy published metadata without querying, reading files, or taking a lock.
 
@@ -67,10 +78,18 @@ def capture_schema(source: DataSource) -> SchemaSnapshot | None:
     if (source.con is None or getattr(source.con, "closed", False)
             or source.kind == "disconnected" or transaction_open(source)):
         return None
+    stamp = datetime.now(timezone.utc).isoformat()
+    target = physical_target(source)
+    if source.kind == "parquet":
+        # The runtime `data` view can be dropped, replaced, or shadowed.
+        if source.parquet_columns is None:
+            return None
+        table = TableDef("data", columns=tuple(_catalog_column(c, enum_labels=False) for c in source.parquet_columns))
+        return SchemaSnapshot(source.dialect, source.server_version, source.default_schema, (table,), (), stamp,
+                              physical_target=target)
     datasets, routines, objects = source.datasets, source.routines, source.objects
     durable = {name: entry for name, entry in datasets.items()
-               if not entry.get("temp", False) and not _temporary(name, source.dialect)
-               and (source.kind != "parquet" or name == "data")}
+               if not entry.get("temp", False) and not _temporary(name, source.dialect)}
     excluded = {relation_parts(name, dialect=source.dialect)
                 for name in datasets if name not in durable}
     tables = tuple(TableDef(
@@ -83,7 +102,7 @@ def capture_schema(source: DataSource) -> SchemaSnapshot | None:
         kind=entry.get("kind", "table"), indexes=tuple(entry.get("indexes", ())),
         partition_parent=entry.get("partition_parent") if entry.get("partition_parent") in durable else None,
     ) for name, entry in durable.items())
-    native = () if source.kind == "parquet" else tuple(RoutineDef(
+    native = tuple(RoutineDef(
         routine.name, routine.parameters, routine.return_type, routine.doc,
         routine.kind, routine.variadic, routine.parameter_types,
         tuple(_catalog_column(column, enum_labels=False) for column in routine.columns),
@@ -94,7 +113,7 @@ def capture_schema(source: DataSource) -> SchemaSnapshot | None:
                   for obj in objects if source.dialect == "postgres" and not _temporary(obj.name, "postgres"))
     return SchemaSnapshot(source.dialect, source.server_version,
                           source.default_schema or source.postgres.get("schema"),
-                          tables, native, datetime.now(timezone.utc).isoformat(), extra)
+                          tables, native, stamp, extra, physical_target=target)
 
 
 def _list(value: object, label: str) -> list:
@@ -155,7 +174,9 @@ def _optional_record(value: object, required: set[str], optional: set[str], labe
 
 def _snapshot_record(value: object) -> None:
     snapshot = _optional_record(value, {"dialect", "server_version", "default_schema", "tables",
-                                        "routines", "captured_at"}, {"objects"}, "schema snapshot")
+                                        "routines", "captured_at"}, {"objects", "physical_target"}, "schema snapshot")
+    if "physical_target" in snapshot:
+        _text(snapshot["physical_target"], "physical target", nonempty=True)
     dialect = snapshot["dialect"]
     _text(dialect, "dialect")
     if dialect not in {"postgres", "duckdb", "sqlite"}:
@@ -277,6 +298,7 @@ def _encode_table(table: TableDef) -> dict:
 def _encode(snapshot: SchemaSnapshot) -> dict:
     return {
         "dialect": snapshot.dialect, "server_version": snapshot.server_version,
+        **({"physical_target": snapshot.physical_target} if snapshot.physical_target else {}),
         "default_schema": snapshot.default_schema, "captured_at": snapshot.captured_at,
         "tables": [_encode_table(table) for table in snapshot.tables],
         "routines": [{"name": routine.name, "parameters": list(routine.parameters),
@@ -307,6 +329,7 @@ def _decode(value: dict) -> SchemaSnapshot:
               for routine in value["routines"]),
         value["captured_at"],
         tuple(CatalogObject(**{**obj, "columns": _decode_columns(obj)}) for obj in value.get("objects", ())),
+        physical_target=value.get("physical_target", ""),
     )
 
 

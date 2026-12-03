@@ -349,6 +349,26 @@ def test_nested_saved_queries_execute_with_explicit_aliases(parquet_source):
     assert execute_sql(parquet_source, sql)["rows"] == [[7]]
 
 
+def test_duckdb_from_first_expands_only_unqualified_relation_calls(parquet_source):
+    from d8r.engine import execute_sql
+
+    fn = FnDef("range", body="SELECT 7 AS n")
+    sql = "FROM range() r SELECT r.n, range(2)"
+    expanded = expand_functions(sql, [fn], dialect="duckdb")
+    assert expanded == "FROM LATERAL (SELECT 7 AS n\n) r SELECT r.n, range(2)"
+    assert execute_sql(parquet_source, expanded)["rows"][0][0] == 7
+    script = "SELECT 1; /* next query */ FROM main.range(2) r, range() s SELECT s.n"
+    assert expand_functions(script, [fn], dialect="duckdb") == script.replace(
+        "range() s", "LATERAL (SELECT 7 AS n\n) s")
+
+
+def test_update_from_expands_only_unqualified_relation_calls():
+    fn = FnDef("entry", body="SELECT 7 AS n")
+    sql = ("UPDATE target SET v = entry() FROM entry() e, public.entry() native "
+           "WHERE target.n = e.n AND native.n IS DISTINCT FROM entry() RETURNING entry()")
+    assert expand_functions(sql, [fn]) == sql.replace("FROM entry() e", "FROM LATERAL (SELECT 7 AS n\n) e")
+
+
 @pytest.mark.parametrize("body", [
     "SELECT * FROM @x", "SELECT 1 AS @x", "SELECT t.@x FROM data t",
     "SELECT @x(1)", "TABLE @x", "WITH @x AS (SELECT 1) SELECT 1",
@@ -372,7 +392,9 @@ def test_sql_standard_atomic_routine_body_is_one_native_statement():
 LANGUAGE SQL
 BEGIN /* retain the routine body */ ATOMIC
     SELECT CASE WHEN n < 0 THEN -1 ELSE CASE WHEN n = 0 THEN 0 ELSE 1 END END;
-    SELECT CASE n WHEN 0 THEN 10 ELSE 20 END;
+    SELECT CASE n WHEN 0 THEN 10 ELSE 20 END AS END;
+    SELECT n AS end;
+    SELECT n;
 END"""
     sql = "BEGIN;\n" + routine + ";\nSELECT public.classify(0);\nCOMMIT;"
     assert split_statements(sql) == ("BEGIN", routine, "SELECT public.classify(0)", "COMMIT")

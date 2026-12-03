@@ -5,7 +5,8 @@ import csv
 import hashlib
 import io
 import os
-import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import duckdb
@@ -48,6 +49,25 @@ def test_parquet_metadata_and_native_query(parquet_source):
     assert result["sql"] == "SELECT id, label FROM data ORDER BY id"
     assert not result["schema_changed"]
     assert result["ms"] >= 0
+
+
+def test_parquet_shadow_and_replacement_keep_distinct_schemas(parquet_source):
+    source = parquet_source
+    original = source.parquet_columns
+    assert [column.name for column in original] == ["id", "label"]
+    execute_sql(source, "CREATE TEMP TABLE data AS SELECT 9 AS other")
+    refresh_source_schema(source)
+    temporary, = (name for name, meta in source.datasets.items() if meta["temp"])
+    file_view, = (name for name, meta in source.datasets.items() if not meta["temp"])
+    assert [column.name for column in source.datasets[temporary]["columns"]] == ["other"]
+    assert source.datasets[file_view]["columns"] == original
+    assert sample_rows(source, temporary, ["other"])["rows"] == [[9]]
+    assert sample_rows(source, file_view, ["label"], 1)["rows"] == [["alpha"]]
+    execute_sql(source, f"DROP TABLE {temporary}")
+    execute_sql(source, "CREATE OR REPLACE VIEW data AS SELECT 3 AS replacement")
+    refresh_source_schema(source)
+    assert [column.name for column in source.datasets["data"]["columns"]] == ["replacement"]
+    assert source.parquet_columns == original
 
 
 def test_preview_limit_is_not_query_limit(parquet_source):
@@ -194,14 +214,24 @@ def test_deadline_rolls_back_and_connection_remains_usable(parquet_source):
 
 
 def test_explicit_cancel_and_close(parquet_source):
-    timer = threading.Timer(0.05, cancel_source, args=(parquet_source,))
-    timer.start()
-    try:
-        with pytest.raises(EngineError):
-            execute_sql(parquet_source, "SELECT sum(sqrt(i::DOUBLE)) FROM range(1000000000000) t(i)", timeout=3)
-    finally:
-        timer.cancel()
-        timer.join()
+    # Sequence advancement is visible to another DuckDB connection while the
+    # aggregate is running; no optional Python UDF or timing guess is needed.
+    parquet_source.con.execute("CREATE SEQUENCE cancel_started")
+    query = ("SELECT sum(CASE WHEN i=0 THEN nextval('cancel_started') ELSE sqrt(i::DOUBLE) END) "
+             "FROM range(1000000000000) t(i)")
+    with parquet_source.con.cursor() as observer, ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(execute_sql, parquet_source, query, timeout=5)
+        deadline = time.monotonic() + 2
+        try:
+            while observer.execute("SELECT last_value FROM duckdb_sequences() "
+                                   "WHERE sequence_name='cancel_started'").fetchone()[0] is None:
+                assert time.monotonic() < deadline, "Query did not begin evaluating"
+                time.sleep(0.005)
+        finally:
+            cancel_source(parquet_source)
+        with pytest.raises(EngineError) as interrupted:
+            pending.result(timeout=2)
+    assert interrupted.value.sqlstate == "57014"  # The query deadline is a different error.
     assert execute_sql(parquet_source, "SELECT 1")["rows"] == [[1]]
     close_source(parquet_source)
     close_source(parquet_source)
@@ -226,7 +256,7 @@ def postgres_source():
         close_source(source)
 
 
-@pytest.mark.parametrize("fixture", ["parquet_source", "postgres_source"])
+@pytest.mark.parametrize("fixture", ["parquet_source", pytest.param("postgres_source", marks=pytest.mark.postgres)])
 def test_full_csv_crosses_preview_cap_but_respects_query_window(request, fixture):
     source = request.getfixturevalue(fixture)
     query = ("SELECT n, CASE WHEN n = 2 THEN 'café, \"ok\"' END AS label "
@@ -259,7 +289,35 @@ def test_postgres_native_dml_ddl_and_server_function(postgres_source):
     assert execute_sql(source, "SELECT pg_temp.double_it(4)")["rows"] == [[8]]
 
 
-@pytest.mark.parametrize("fixture", ["postgres_source", "parquet_source"])
+def test_postgres_acknowledged_write_survives_returning_conversion(postgres_source):
+    from d8r.tui.session import Session
+
+    source = postgres_source
+    execute_sql(source, "CREATE TEMP TABLE preview_receipt(n int)")
+    session = Session({source.id: source})
+    sql = "INSERT INTO preview_receipt VALUES (42) RETURNING DATE '12000-01-01'"
+    outcome = session.run(sql)
+    assert outcome.ok and not outcome.error and not outcome.rows and outcome.page is None
+    assert outcome.total == 1 and "INSERT 0 1" in outcome.status
+    assert "preview unavailable" in outcome.status.lower() and "12000" not in outcome.status
+    assert [(entry.doc, entry.rows) for entry in session.history] == [(sql, 1)]
+    assert source.con.execute("TABLE preview_receipt").fetchall() == [(42,)]
+
+
+def test_postgres_select_into_and_discard_refresh_catalog(postgres_source):
+    from d8r.tui.session import Session
+
+    session = Session({postgres_source.id: postgres_source})
+    created = session.run("WITH seed AS (SELECT 12 AS n) SELECT n INTO TEMP TABLE discover_into FROM seed")
+    assert created.ok and created.schema_changed
+    table = session.schema.table_by_name("discover_into")
+    assert table is not None and [column.name for column in table.columns] == ["n"]
+    discarded = session.run("DISCARD TEMP")
+    assert discarded.ok and discarded.schema_changed
+    assert session.schema.table_by_name("discover_into") is None
+
+
+@pytest.mark.parametrize("fixture", [pytest.param("postgres_source", marks=pytest.mark.postgres), "parquet_source"])
 def test_session_commit_and_rollback_publish_all_writes(request, fixture):
     import psycopg
     from d8r.tui.session import Session

@@ -294,6 +294,9 @@ the local chat draft: it never sends a provider request, runs SQL or saves a def
 Functions → **Install quality templates** stores a source-local native SQL library.
 Installation never executes SQL and never runs automatically. Identical installations
 are idempotent; a conflicting function name cancels the entire install without overwriting it.
+Previously installed templates are saved functions and are not updated in place. To pick
+up revised D1 schema and freshness checks, review the conflicting saved definitions,
+rename any you want to keep or remove the old copies, then install the templates again.
 Choose a template through the same searchable picker, provide its arguments, inspect
 expanded SQL with Ctrl+K, then explicitly Run. In a hand-written query use
 `SELECT * FROM name(...)`, not a bare call or a scalar SELECT expression: these are
@@ -518,12 +521,12 @@ connect to the warehouse and evaluate project code; use trusted projects.
 In a dbt-enabled workspace, open a SQL model from the configured project and
 type `\dbt` in the editor to find these actions:
 
-| Backslash command | dbt invocation |
+| Backslash command | Selection |
 | --- | --- |
-| `\dbt-run` | `dbt run --select model` |
-| `\dbt-run-with-deps` | `dbt run --select +model` (includes upstream models) |
-| `\dbt-build` | `dbt build --select model` |
-| `\dbt-test` | `dbt test --select model` |
+| `\dbt-run` | Run the selected model file in this project. |
+| `\dbt-run-with-deps` | Run the selected model and its upstream dependencies. |
+| `\dbt-build` | Build the selected model, including its applicable tests. |
+| `\dbt-test` | Run the tests selected for this model. |
 
 PGTUI saves the open model before running dbt Core in the workspace's selected
 runtime. dbt uses the workspace target override, or the profile default, without
@@ -617,6 +620,11 @@ you nor the reply supplies a name, a standalone SQL draft uses `new_model.sql` i
 the configured model directory. An occupied model name or a file changed since
 review blocks the proposal.
 
+To move an existing project file, ask **“Move `models/file.py` to `models/survey/file.py`.”**
+With the file open, **“Move this model into `models/survey`”** also works. Chat shows
+the old and new paths and uses the same Apply setting. A move keeps the filename and
+contents; it does not rewrite folder-specific configuration or path selectors.
+
 **Settings → DBT preferences** controls the sections the assistant uses for new
 model drafts in this workspace. **Model config** defaults to inheriting project
 settings: generated models don't acquire a `{{ config(...) }}` header. Turn it
@@ -633,6 +641,14 @@ In **New Model**, `survey/model_name` and `survey/model_name.sql` both create
 Bare names and subfolders use the first configured model directory. To use another,
 include its full project-relative path. **Create** opens the file for editing without
 running SQL or dbt. The actions are also available as `\dbt-new-file` and `\dbt-new-model`.
+
+**Move Model** (`\dbt-move-model`) lets you select a SQL or Python model. Enter a
+project-relative destination folder, such as `models/survey`, then choose **Preview
+Move** and **Apply Move**. Missing folders are created on Apply. Open pages follow
+the file to its new location. An occupied destination or unsaved source draft blocks the move.
+Moving keeps the filename and file contents; it does not rewrite folder-specific
+dbt settings or path selectors. After a source mapping changes, switch a stale SQL
+preview back to its authored dbt draft and render it again before running it.
 
 **Create Data Test** opens a manual editor with local SQL and model-column
 IntelliSense (**Ctrl+Space**), without a database connection. Manual and AI-created
@@ -1003,6 +1019,9 @@ no SQL, follows no redirects, makes one bounded request, and never runs on start
 or while typing. Cancel or edit the connection fields to discard an in-flight
 lookup. Manual model-ID entry remains available when discovery is unsupported.
 Listing a model does not prove Chat Completions streaming or tool-call support.
+If a provider prints a tool invocation instead of sending a structured call, chat
+keeps it out of the transcript and reports the problem. No tool runs from printed
+text. Use a model and endpoint with Chat Completions tool calling enabled.
 
 Save stores profile names, URLs, selected model IDs, limits and Remember choices
 locally. Remember stores **both API keys and header text only in the OS keyring**;
@@ -1027,8 +1046,9 @@ rewriting the file until an explicit settings save; secrets never fall back to p
 The assistant receives native PostgreSQL/D1 SQLite/DuckDB guidance, the actual engine version, the current
 draft, and permitted schema/history/function context. Complete proposals use SQL
 fences. Manual Apply is required unless **Automatically Apply AI Edits** is enabled; neither
-path executes SQL. Explicitly requested workspace function saves can persist through
-the guarded save tool without opening the function form.
+path executes SQL. To authorize one immediate workspace function save, send
+`Save function NAME` as its own message. Other function proposals remain available
+for review and manual saving without opening the function form.
 
 Schema discovery returns table names and column counts, not the full catalog of
 columns. The `schema` tool takes `query` to find tables or `table` to retrieve

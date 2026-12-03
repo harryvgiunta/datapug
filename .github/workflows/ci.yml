@@ -41,21 +41,25 @@ jobs:
           version: "0.11.13"
       - run: uv sync --locked
       - name: Start the isolated PostgreSQL service
-        run: |
-          # The entrypoint's temporary init server accepts Unix sockets only.
-          docker compose -f compose.yaml -f - up -d --build --wait --wait-timeout 60 <<'YAML'
-          services:
-            postgres:
-              healthcheck:
-                test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgtui", "-d", "pgtui"]
-          YAML
+        run: docker compose up -d --build --wait --wait-timeout 60
       - name: Run the PostgreSQL-focused tests
         env:
           PGTUI_TEST_POSTGRES_DSN: postgresql://pgtui:ci-only-password@127.0.0.1:55434/pgtui?sslmode=disable
-        run: >-
-          uv run --locked pytest -q -k
-          'postgres or probe_does_not_disturb_uncommitted_or_failed_transaction
-          or known_lost_transaction_cannot_resume_in_autocommit or result_samples_do_not_escape_rollback'
+        run: uv run --locked pytest -q -m postgres
       - name: Remove the isolated PostgreSQL service
         if: always()
         run: docker compose down --volumes
+
+  windows:
+    name: Windows project moves and workspace locks
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.13"
+      - run: uv sync --locked
+      - run: uv run --locked pytest -q tests/test_dbt_move.py tests/test_workspace_writers.py

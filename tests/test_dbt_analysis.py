@@ -623,6 +623,72 @@ def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parq
     asyncio.run(scenario())
 
 
+def test_hover_f12_and_ctrl_click_share_indexed_local_definitions(tmp_path, parquet_source, monkeypatch):
+    home = project(tmp_path)
+    csv = 'seeds/colors.csv'
+    put(home, csv, 'id,name\n1,red\n')
+    put(home, 'models/legacy.sql', 'select 1 as id')
+    put(home, 'models/versions.yml', 'models: [{name: orders, versions: [{v: 1, defined_in: legacy}]}]\n')
+    put(home, 'models/ignored.sql', 'select 7 as id')
+    put(home, '.dbtignore', 'models/ignored.sql\n')
+    report = 'models/report.sql'
+    sql = ("select * from {{ ref('colors') }}\nunion all select * from {{ ref('orders', v=1) }}\n"
+           "union all select * from {{ ref('ignored') }}\n")
+    put(home, report, sql)
+    monkeypatch.setattr('d8r.dbt.render_template', lambda *a, **k: pytest.fail('Navigation rendered project Jinja'))
+    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(150, 60)) as pilot:
+            await open_home(app, pilot, home)
+            editor = app.editor
+
+            async def locate(word):
+                app.open_dbt_file(str(home), report)
+                await feedback_ready(app, pilot)
+                location = editor.document.get_location_from_index(sql.index(word))
+                editor.move_cursor(location)
+                visual = editor.wrapped_document.location_to_offset(location)
+                return (editor.gutter.left + editor.gutter_width + visual.x - editor.scroll_offset.x,
+                        editor.gutter.top + visual.y - editor.scroll_offset.y)
+
+            cell = await locate('colors')
+            await pilot.hover(editor, offset=cell)
+            await pilot.pause()
+            popup = editor.parent.query_one(RelationHover)
+            assert popup.display and popup.insight is not None
+            assert [f.name for f in popup.insight.fields] == ['id', 'name']
+            await pilot.click(popup._title)
+            assert app._dbt_file['path'] == csv
+
+            # F12 immediately after restoring the page must not lose the request
+            # while feedback for the previously selected seed is still current.
+            app.open_dbt_file(str(home), report)
+            editor.move_cursor(editor.document.get_location_from_index(sql.index('colors')))
+            await pilot.press('f12')
+            async with asyncio.timeout(3):
+                while app._dbt_file['path'] == report:
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+            assert app._dbt_file['path'] == csv
+            cell = await locate('orders')
+            await pilot.click(editor, offset=cell, control=True)
+            assert app._dbt_file['path'] == 'models/legacy.sql'
+            await locate('ignored')
+            await pilot.press('f12')
+            assert app._dbt_file['path'] == report
+            assert 'No local definition' in str(app.query_one('#status').content)
+
+            # A newer page selection wins over an outstanding definition request.
+            app.dbt_authoring.invalidate()
+            assert app.dbt_authoring.open_definition(sql.index('colors'))
+            app.open_dbt_file(str(home), 'models/legacy.sql')
+            await app.workers.wait_for_complete()
+            assert app._dbt_file['path'] == 'models/legacy.sql'
+
+    asyncio.run(scenario())
+
+
 def test_native_cte_hover_and_selection_show_definition_without_querying_d1(tmp_path, d1_source, d1_harness):
     app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
 

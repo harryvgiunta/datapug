@@ -123,3 +123,30 @@ def test_unfinished_qualifier_hint_does_not_mask_other_errors(sql, source):
     assert 'Expected a column name' not in problem.message
     if sql.startswith(('WITH', 'SELECT (')):
         assert ')' in problem.message
+
+
+def test_yaml_alias_budget_precedes_project_and_variable_mapping_construction(tmp_path, monkeypatch):
+    from d8r import dbt
+    from d8r.dbt_vars import read_project_vars, save_project_vars, validate_run_vars
+
+    home = project(tmp_path)
+    text = 'name: demo\nbase: &base {a: 1, b: 2}\nvars: {<<: [*base, *base, *base]}\n'
+    put(home, 'dbt_project.yml', text)
+    monkeypatch.setattr(dbt, '_MAX_YAML_NODES', 20)
+    def no_mapping(*args, **kwargs):
+        pytest.fail('Constructed a project mapping before checking the expanded YAML budget')
+    monkeypatch.setattr(dbt._UniqueLoader, 'construct_document', no_mapping)
+
+    files = DbtFiles(home)
+    assert 'YAML analysis limit' in files.config_error
+    assert any('YAML analysis limit' in w for w in DbtIndex(files, {}).warnings)
+    with pytest.raises(DbtError, match='YAML analysis limit'):
+        dbt.DbtProject(home)
+    with pytest.raises(DbtError, match='Cannot read variables'):
+        read_project_vars(files)
+    before = files.read('dbt_project.yml')
+    with pytest.raises(DbtError):
+        save_project_vars(files, before, text)
+    with pytest.raises(DbtError):
+        validate_run_vars(text)
+    assert files.read('dbt_project.yml') == before

@@ -9,7 +9,7 @@ import re
 
 from d8r.sql import SchemaContext, format_parameters, relation_parts
 from .catalog import index_metadata
-from .client import AIConfig, AIError, UsageCallback, parse_headers, run_turn
+from .client import AIConfig, AIError, UsageCallback, credential_values, reject_credentials, run_turn
 
 MAX_INSERT_CHARS = 2048
 MAX_RESPONSE_CHARS = 8192
@@ -214,7 +214,7 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     except TimeoutError:
         raise AIError("SQL completion timed out; nothing was inserted.") from None
     suggestions = _decode("".join(answer))
-    secrets = (config.api_key, *parse_headers(config.headers).values())
-    if any(secret and (secret in item.insert or secret in item.detail) for secret in secrets for item in suggestions):
-        raise AIError("The SQL completion contained a credential and was discarded.")
+    secrets = credential_values(config)
+    for item in suggestions:
+        reject_credentials((item.insert, item.detail), secrets)
     return suggestions

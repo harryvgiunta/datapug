@@ -121,10 +121,19 @@ def setup_directory(folder: str | Path) -> SetupDirectory:
     return SetupDirectory(path, parent_id, existing_id)
 
 
-def setup_name(value: str, label: str) -> str:
+def _setup_identifier(value: str, label: str) -> str:
     name = value.strip()
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name) or ntpath.isreserved(name):
         raise DbtError(f"{label} must start with a lowercase letter and use at most 48 lowercase letters, digits or underscores.")
+    return name
+
+
+def setup_name(value: str, label: str) -> str:
+    from dbt.contracts.project import BANNED_PROJECT_NAMES
+
+    name = _setup_identifier(value, label)
+    if name in BANNED_PROJECT_NAMES:
+        raise DbtError(f"{name!r} is reserved by dbt. Choose a different project name.")
     return name
 
 
@@ -221,7 +230,7 @@ or execute the starter SQL.
 def plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, *,
                   model: str, materialization: str, check: str, key: str = "") -> DbtScaffold:
     project = setup_name(project, "Project name")
-    model = setup_name(model, "Staging model name")
+    model = _setup_identifier(model, "Staging model name")
     if target not in TARGETS or materialization not in MATERIALIZATIONS or check not in CHECKS:
         raise DbtError("Choose a supported target, model materialization and starter check.")
     summary = f"{project}_row_count"

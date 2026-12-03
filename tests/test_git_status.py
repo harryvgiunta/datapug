@@ -12,27 +12,6 @@ from d8r.dbt import DbtError
 from d8r.dbt_git import GitChange, create_git_branch, git_change_diff, git_status
 
 
-@pytest.fixture
-def repo(tmp_path):
-    exe = shutil.which("git")
-    if exe is None:
-        pytest.skip("Git is not installed")
-    root = tmp_path / "repo"
-    root.mkdir()
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")
-
-    def git(*args, cwd=root):
-        return subprocess.run([exe, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
-                               "-c", "core.fsmonitor=false",
-                               "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
-                              cwd=cwd, env=env, capture_output=True, timeout=5, check=True).stdout
-
-    git("init", "-q", "-b", "trunk")
-    git("config", "core.autocrlf", "false")
-    return root, git
-
-
 def put(root, name, text):
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +46,8 @@ def test_nested_status_rename_and_both_diff_layers(repo):
     status = snapshot(home)
     assert status.root == root and status.branch == "trunk"
     rows = {row.path: row for row in status.changes}
-    assert rows["nested/new \u03bb.md"] == GitChange("R ", "nested/new \u03bb.md", "nested/old [1].md")
+    renamed = rows["nested/new \u03bb.md"]
+    assert (renamed.xy, renamed.original) == ("R ", "nested/old [1].md")
     assert rows["nested/model.sql"].xy == "MM"
     assert rows["nested/notes/new.sql"].xy == "??"
     patch = git_change_diff(home, status, rows["nested/model.sql"])
@@ -76,6 +56,26 @@ def test_nested_status_rename_and_both_diff_layers(repo):
     for path in ("outside.sql", "nested/profiles.yml", "nested/custom/compiled.sql", "nested/notes/new.sql"):
         preview = git_change_diff(home, status, rows[path])
         assert "private" not in preview
+
+
+@pytest.mark.parametrize("already_staged", [False, True])
+def test_diff_refuses_an_index_changed_since_status(repo, already_staged):
+    root, git = repo
+    put(root, "model.sql", "base\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    if already_staged:
+        put(root, "model.sql", "first staged version\n")
+        git("add", "model.sql")
+    put(root, "model.sql", "second version\n")
+    before = snapshot(root)
+    git("add", "model.sql")
+    if already_staged:
+        put(root, "model.sql", "unstaged tail\n")  # Same MM flags, different index blob.
+    with pytest.raises(DbtError, match="Refresh"):
+        git_change_diff(root, before, before.changes[0])
+    after = snapshot(root)
+    assert "+second version" in git_change_diff(root, after, after.changes[0])
 
 
 def test_branch_preserves_index_worktree_and_rejects_stale_targets(repo, tmp_path, monkeypatch):
@@ -136,7 +136,7 @@ def test_unborn_detached_and_linked_worktree(repo, tmp_path):
     put(root, "model.sql", "select 1\n")
     git("add", ".")
     unborn = snapshot(root)
-    assert unborn.branch == "trunk" and unborn.changes == (GitChange("A ", "model.sql"),)
+    assert unborn.branch == "trunk" and [(r.xy, r.path) for r in unborn.changes] == [("A ", "model.sql")]
     assert "+select 1" in git_change_diff(root, unborn, unborn.changes[0])
     create_git_branch(root, unborn, "first")
     assert snapshot(root).branch == "first" and git("show", ":model.sql") == b"select 1\n"
@@ -236,7 +236,7 @@ def test_repo_filter_cannot_run_during_status(repo):
     except DbtError:
         pass  # Git may refuse to inspect a file that needs its disabled filter.
     else:
-        assert GitChange(" M", "model.sql") in status.changes
+        assert any((r.xy, r.path) == (" M", "model.sql") for r in status.changes)
     assert not (root / "ran-filter").exists()
 
 

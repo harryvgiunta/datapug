@@ -81,11 +81,12 @@ depending on a published `postgres:18.7` tag. With `PGTUI_TEST_POSTGRES_DSN` set
 to your own **isolated test database**, run the same PostgreSQL-focused selection:
 
 ```sh
-uv run --locked pytest -q -k 'postgres or probe_does_not_disturb_uncommitted_or_failed_transaction or known_lost_transaction_cannot_resume_in_autocommit or result_samples_do_not_escape_rollback'
+uv run --locked pytest -q -m postgres
 ```
 
 Live PostgreSQL checks skip when the DSN is unset. Never use production data or
 someone else's credentials for live database or AI-provider checks.
+The Windows job covers case-insensitive move paths, junctions, and workspace locking.
 
 UI changes should exercise the actual Textual surface through `App.run_test()`/Pilot.
 Keep regression tests deterministic and focused on behavior, not implementation text.

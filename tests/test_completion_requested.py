@@ -1,13 +1,14 @@
 """Consumer regressions for inline commands, relation edits and cached predicates."""
-from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from d8r.ai.client import AIConfig
 from d8r.completion.context import analyze, command_span
 from d8r.completion.engine import complete, function_insertion
 from d8r.sql import ColumnDef, FnDef, SchemaContext, TableDef
-from d8r.tui.palette import CommandPalette, view_for
+from d8r.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
 from d8r.tui.session import Session
 
 
@@ -343,23 +344,20 @@ def test_fresh_statement_scope_records_only_relation_span(schema):
     assert analyze(target, len(target), schema).statement_relation_start is None
 
 
-def value_publication(schema, *, changed_index=None, eligible=True):
+def value_publication(schema, *, eligible=True, **target_change):
     source = SimpleNamespace(dialect="postgres")
     prefix = "SELECT * FROM public.dataset_symbol WHERE display_name = '"
     original, updated = prefix + "O", prefix + "Ot"
-    snapshot = (original, (0, len(original)), source, id(source), schema, id(schema),
-                (), (), None, "page", "draft", False, True, False, False, 1, 0, 1, 0, 0)
-    current = list(snapshot)
-    current[0], current[1], current[15], current[17] = updated, (0, len(updated)), 2, 2
-    if changed_index is not None:
-        current[changed_index] = "changed"
+    target = _CompletionTarget(source=source, schema=schema, source_identity=id(source), schema_identity=id(schema),
+                               parameters=(), provider=AIConfig(), page="page", function_draft="draft",
+                               function_mode=False, intellisense=True, ai_completion=False, allow_schema=False,
+                               document_load=1, dismissal=0, provider_revision=0)
+    snapshot = _CompletionSnapshot(target=target, document=original, caret=(0, len(original)), user_edit=1, selection=1)
+    current = replace(snapshot, target=replace(target, **target_change), document=updated,
+                      caret=(0, len(updated)), user_edit=2, selection=2)
     published = []
-    palette = SimpleNamespace(
-        local_completion=None,
-        _eligible=lambda: eligible, _snapshot=lambda: tuple(current),
-        session=SimpleNamespace(target_source=lambda source_id: nullcontext(), schema=schema),
-        source_id=None, editor=SimpleNamespace(text=updated, cursor_location=(0, len(updated))),
-        _parameters=lambda: (), sync=lambda: published.append(True))
+    palette = SimpleNamespace(local_completion=None, _eligible=lambda: eligible, _snapshot=lambda: current,
+                              sync=lambda: published.append(True))
     return palette, snapshot, source, published
 
 
@@ -369,9 +367,11 @@ def test_value_publication_survives_typing_same_physical_predicate(schema):
     assert published == [True]
 
 
-@pytest.mark.parametrize("index", [3, 5, 9, 10, 11, 12, 16, 18])
-def test_value_publication_rejects_identity_load_and_dismissal_changes(schema, index):
-    palette, snapshot, source, published = value_publication(schema, changed_index=index)
+@pytest.mark.parametrize("change", [{"source_identity": -1}, {"schema_identity": -1}, {"page": "next"},
+                                    {"function_draft": "next"}, {"function_mode": True}, {"intellisense": False},
+                                    {"document_load": 2}, {"dismissal": 1}, {"provider_revision": 1}])
+def test_value_publication_rejects_identity_load_and_dismissal_changes(schema, change):
+    palette, snapshot, source, published = value_publication(schema, **change)
     assert not CommandPalette.values_ready(palette, snapshot, source, "public.dataset_symbol", "display_name")
     assert published == []
 

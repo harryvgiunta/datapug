@@ -25,6 +25,8 @@ from d8r.dbt_docs import DbtDocs
 from d8r.dbt_edits import DbtDraft, model_ref, singular_test
 from d8r.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
 from d8r.dbt_git import git_diff
+from d8r.dbt_ignore import DbtIgnore
+from d8r.dbt_move import DbtFileMove, plan_file_move
 from d8r.dbt_profiles import DbtTargetSettings
 from d8r.dbt_references import DbtReferences
 from d8r.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
@@ -105,7 +107,7 @@ class DbtRunScreen(DbtDialog):
     def __init__(self, prepare: Callable[[str], DbtRun] | None, *, sql_source: str,
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
                  can_rerun: bool = True, compile_reason: str = "", run_label: str = "",
-                 vars_override: str = "") -> None:
+                 vars_override: str = "", stale_reason: str = "") -> None:
         super().__init__()
         if prepare is None and completed is None:
             raise ValueError("DbtRunScreen needs a command or a completed result.")
@@ -113,7 +115,8 @@ class DbtRunScreen(DbtDialog):
         self._sql_source = sql_source
         self._auto_close = auto_close
         self._completed = completed
-        self._can_rerun = can_rerun
+        self._can_rerun = can_rerun and not stale_reason
+        self._stale_reason = stale_reason
         self._compile_reason = compile_reason
         self._run_label = run_label
         self._vars_override = vars_override
@@ -189,6 +192,8 @@ class DbtRunScreen(DbtDialog):
         target = (f"{run.target.profile} / {run.target.name}" if run.target
                   else "Not resolved from project profiles")
         selection = f"\nSelection: {run.selector}" if run.selector else ""
+        if run.include_parents:
+            selection += " (including upstream models)"
         variables = "\nPer-run variable overrides applied" if run.vars_override else ""
         artifacts = f"\nArtifacts: {run.artifact_dir}" if run.verb == "compile" else ""
         logs = "Temporary for this preview" if run.verb == "show" else str(run.log_dir / "dbt.log")
@@ -253,7 +258,7 @@ class DbtRunScreen(DbtDialog):
             exit_summary = f"Exit {result.exit_code}{suffix}"
             summary = f"{exit_summary}\n{result.message}" if result.message else exit_summary
             self._result_nodes = sorted(result.nodes, key=self._node_order)
-        self._message(summary)
+        self._message(f"{summary}\n{self._stale_reason}" if self._stale_reason else summary)
         button = self.query_one("#dbt-run-dismiss", Button)
         button.label = "Close"
         button.disabled = False
@@ -292,8 +297,8 @@ class DbtRunScreen(DbtDialog):
         listing.highlighted = int(bool(first))
         help_text = self.query_one("#dbt-run-help", Static)
         help_text.display = True
-        help_text.update(
-            f"Nodes {first + 1}–{stop} of {len(self._result_nodes)} · Enter opens nodes with a local file (↳) or changes pages.")
+        instruction = "Enter changes pages." if self._stale_reason else "Enter opens nodes with a local file (↳) or changes pages."
+        help_text.update(f"Nodes {first + 1}–{stop} of {len(self._result_nodes)} · {instruction}")
 
     @on(OptionList.OptionSelected, "#dbt-run-nodes")
     def _open_node(self, event: OptionList.OptionSelected) -> None:
@@ -303,7 +308,7 @@ class DbtRunScreen(DbtDialog):
             self._show_nodes(self._first - self._PAGE_SIZE)
         elif event.option_id == "next":
             self._show_nodes(self._first + self._PAGE_SIZE)
-        elif event.option_id is not None:
+        elif event.option_id is not None and not self._stale_reason:
             node = self._result_nodes[int(event.option_id)]
             if node.path:
                 self.dismiss(replace(self._selection, jump=node))
@@ -524,6 +529,99 @@ class DbtCreateScreen(DbtDialog):
             self._message(str(exc))
         else:
             self.dismiss(path)
+
+
+class DbtMoveScreen(DbtDialog):
+    """Preview one directory move without changing the model's name or text."""
+
+    def __init__(self, ide: D8RApp, home: str) -> None:
+        super().__init__()
+        self.ide, self.home = ide, home
+        self.source = ide.session.source
+        self.workspace = ide._workspace_key
+        self.page = ide._document_identity
+        self.plan: DbtFileMove | None = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static("Move Model")
+            yield Select([], prompt="Select a model", id="dbt-move-model", disabled=True)
+            yield Static("Destination folder (project-relative)")
+            yield Input(placeholder="Folder under a configured model path", id="dbt-move-destination")
+            yield Static("Loading models…", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Preview Move", id="dbt-move-submit", variant="primary", disabled=True)
+                yield Button("Cancel", id="dbt-close")
+
+    def _workspace_current(self) -> bool:
+        ide = self.ide
+        if (not ide._closing and ide.session.dbt_enabled and ide.session.source is self.source
+                and ide.session.dbt_project_dir == self.home and ide._document_identity == self.page
+                and ide._workspace_key == self.workspace == ide.session.source_key()):
+            return True
+        self._message("The workspace changed. Reopen Move Model in the intended project.")
+        return False
+
+    async def on_mount(self) -> None:
+        def choices() -> tuple[str, ...]:
+            project = DbtFiles(self.home)
+            ignored = DbtIgnore(project)
+            return tuple(path for path in project.models(ignore_directory=ignored.git_ignored) if not ignored.match_file(path))
+
+        if not self._workspace_current():
+            return
+        try:
+            paths = await asyncio.to_thread(choices)
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+            return
+        if not self._workspace_current():
+            return
+        if not paths:
+            self._message("No SQL or Python models found under the configured model paths.")
+            return
+        picker = self.query_one(Select)
+        picker.set_options((Text(path), path) for path in paths)
+        picker.disabled = False
+        link = self.ide._dbt_file
+        if link and link["project_dir"] == self.home and link["path"] in paths:
+            picker.value = link["path"]
+            self.query_one(Input).focus()
+        else:
+            picker.focus()
+        self.query_one("#dbt-move-submit", Button).disabled = False
+        self._message("")
+
+    @on(Input.Submitted, "#dbt-move-destination")
+    @on(Button.Pressed, "#dbt-move-submit")
+    def _submit(self) -> None:
+        ide = self.ide
+        if not self._workspace_current():
+            return
+        picker, folder = self.query_one(Select), self.query_one(Input)
+        button = self.query_one("#dbt-move-submit", Button)
+        if not isinstance(source := picker.value, str):
+            self._message("Select a model to move.")
+            picker.focus()
+            return
+        try:
+            if self.plan is None:
+                self.plan = plan_file_move(DbtFiles(self.home), source, folder.value, model_only=True,
+                                           dirty=ide._dbt_rename_dirty(self.home), occupied=ide._dbt_open_paths(self.home))
+                self._message(f"{self.plan.source} → {self.plan.destination}\n"
+                              "Folder-specific dbt settings and path selectors are not rewritten.")
+                picker.disabled = folder.disabled = True
+                button.label = "Apply Move"
+                button.focus()
+            else:
+                ide.apply_dbt_file_move(self.home, self.plan)
+                self.dismiss(None)
+        except (DbtError, OSError) as exc:
+            self.plan = None
+            picker.disabled = folder.disabled = False
+            button.label = "Preview Move"
+            folder.focus()
+            self._message(str(exc))
 
 
 class DbtVarsScreen(DbtDialog):
@@ -983,7 +1081,7 @@ class DbtExplorer(Vertical):
         for key, label in (
             ("new-file", "New File"), ("new-model", "New Model"),
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
-            ("rename", "Rename Open Model"),
+            ("dbt-move-model", "Move Model"), ("rename", "Rename Open Model"),
             ("compile-project", "Compile Project"),
             ("debug", "Debug dbt Connection"), ("selection", "Run Named dbt Selection"),
             ("results", "Show Last dbt Results"),
@@ -1114,6 +1212,8 @@ class DbtExplorer(Vertical):
             self.ide.action_create_dbt_test()
         elif value == "reload":
             self.ide.reload_dbt_file()
+        elif value == "dbt-move-model":
+            self.ide._dispatch_command(value)
         elif value == "rename":
             self.ide.action_dbt_rename()
         elif value == "compile-project":

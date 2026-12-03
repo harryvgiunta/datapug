@@ -92,6 +92,36 @@ def test_correlated_subquery_in_on_cannot_see_future_join(schema):
     assert all(r.outer for r in context.relations)
 
 
+@pytest.mark.parametrize("tail", ["|", " ON |", " ON EXISTS (SELECT |)"])
+def test_join_operands_start_after_comma_but_keep_chained_joins(schema, tail):
+    sql = "SELECT * FROM users hidden, teams t JOIN orders o ON t.id = o.id JOIN users u"
+    ctx = at(sql + tail, schema, infer_join_keys=True)
+    if "SELECT" in tail:
+        assert set(refs(ctx)) == {"t", "o", "u"}
+    else:
+        assert [r.reference for r in ctx.join_left] == ["t", "o"]
+        assert ctx.join_target.reference == "u"
+
+
+@pytest.mark.parametrize("limit", [16, 19])
+def test_field_budget_is_shared_across_wildcards_and_cte_references(schema, monkeypatch, limit):
+    from d8r.completion import context
+
+    # Six slots build seed; six bind its two occurrences. At 16 the second
+    # wildcard fails; at 19 the outer reference to widened fails instead.
+    monkeypatch.setattr(context, "_MAX_FIELDS", limit)
+    ctx = at("WITH seed AS (SELECT * FROM users), widened AS (SELECT a.*, b.* FROM seed a, seed b) "
+             "SELECT w.*| FROM widened w", schema)
+    assert len(ctx.ctes[0].fields) == 3
+    widened = ctx.ctes[1]
+    if limit == 16:
+        assert widened.fields == () and widened.projection_slots is None
+    else:
+        assert len(widened.fields) == 6
+    assert refs(ctx)["w"].fields == () and refs(ctx)["w"].projection_slots is None
+    assert not ctx.editable_star and not ctx.outputs
+
+
 def test_cte_explicit_names_preserve_physical_lineage(schema):
     context = at("WITH people(user_key, display_name) AS (SELECT id, name FROM users) SELECT p.| FROM people p", schema)
     outputs = fields(refs(context)["p"])
@@ -137,6 +167,15 @@ def test_cte_cannot_see_forward_or_nonrecursive_self(schema):
     context = at("WITH first AS (SELECT |), later AS (SELECT id FROM users) SELECT * FROM later", schema)
     assert context.ctes == ()
     assert context.relations == ()
+
+
+@pytest.mark.parametrize("name", ['"ORDERS"', "'orders'", "[OrderS]"])
+def test_sqlite_forward_cte_has_no_catalog_or_correlated_value_origin(schema, name):
+    sql = ("SELECT * FROM users u WHERE EXISTS (WITH c AS (SELECT id AS k FROM orders), "
+           f"{name} AS (SELECT 7 AS id) SELECT * FROM c WHERE k = |)")
+    field = at(sql, schema, dialect="d1").value_field
+    assert field is not None and field.name == "k"
+    assert (field.table, field.column, field.values) == (None, None, None)
 
 
 def test_recursive_cte_explicit_columns_available_in_body(schema):

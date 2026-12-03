@@ -634,6 +634,31 @@ async def test_provider_errors_are_sanitized_and_exit_cancels(parquet_source, mo
 
 
 @async_test
+async def test_d1_forward_cte_never_requests_physical_distinct_values(d1_source, monkeypatch):
+    session = Session({d1_source.id: d1_source})
+    session.update_settings(value_cache_enabled=True)
+    reads = []
+
+    def distinct(source, dataset, column, **kwargs):
+        reads.append((dataset, column))
+        return [], False
+
+    monkeypatch.setattr(session, "distinct_values", distinct)
+    app = D8RApp(session)
+    async with app.run_test(size=(140, 45)) as pilot:
+        async def request(document):
+            await load_editor(app, pilot, document, (0, len(document)))
+            await pilot.press("ctrl+space")
+            await app.workers.wait_for_complete()
+
+        await request('WITH c AS (SELECT label FROM records), "RECORDS" AS (SELECT 1 AS label) '
+                      "SELECT * FROM c WHERE label = 'a")
+        assert reads == []
+        await request("SELECT * FROM records WHERE label = 'a")
+        assert reads == [('"records"', "label")]
+
+
+@async_test
 async def test_cached_local_completion_remains_available_while_query_busy(parquet_source, monkeypatch):
     session = configured(parquet_source)
 

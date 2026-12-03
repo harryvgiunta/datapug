@@ -71,7 +71,8 @@ def test_d1_ai_sample_projection_and_source_replacement_are_guarded(d1_source):
 
 def test_d1_authorized_function_save_stays_offline_and_native(d1_source, d1_harness):
     session = Session({d1_source.id: d1_source})
-    context = AIContext(session, d1_source.id, "SELECT * FROM records", save_guard=lambda: None)
+    context = AIContext(session, d1_source.id, "SELECT * FROM records", save_guard=lambda: None,
+                        user_request="Save function by_label")
     before = len(d1_harness.requests)
     args = {"name": "by_label", "original_name": None, "description": "", "parameters": ["needle"],
             "body": "SELECT `id`, [label] FROM records WHERE label = @needle"}

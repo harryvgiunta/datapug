@@ -7,14 +7,17 @@ import json
 import math
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
 
+from .diagnostics import secret_forms
+
 MAX_RESPONSE_BYTES = 1_048_576
+MAX_REQUEST_BYTES = 1_048_576  # Entire serialized POST, including tools and prior exchanges.
 # Token-sized SSE deltas repeat the envelope (IDs, model, choice, etc.). Budget
 # those bytes separately from answer text and from small auxiliary requests.
 MAX_CHAT_STREAM_BYTES = 8_388_608
@@ -162,6 +165,65 @@ class AIError(Exception):
     """A safe, user-facing transport or protocol error."""
 
 
+class CredentialEcho(AIError):
+    def __init__(self) -> None:
+        super().__init__("The AI response contained a configured credential and was discarded.")
+
+
+def credential_values(config: AIConfig) -> tuple[str, ...]:
+    values = [config.api_key]
+    for name, value in parse_headers(config.headers).items():
+        values.append(value)
+        if name.lower() == "authorization":
+            scheme, _, token = value.partition(" ")
+            if scheme.lower() in {"bearer", "basic"}:
+                values.append(token.strip())
+    return secret_forms(values)
+
+
+def reject_credentials(value: object, secrets: tuple[str, ...]) -> None:
+    """Check strings after protocol decoding as well as in their wire representation."""
+    if not secrets:
+        return
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any(secret in item for secret in secrets):
+                raise CredentialEcho()
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif is_dataclass(item) and not isinstance(item, type):
+            pending.extend(getattr(item, attr.name) for attr in fields(item))
+
+
+@dataclass
+class _CredentialStream:
+    secrets: tuple[str, ...] = field(repr=False)
+    pending: str = field(default="", repr=False)
+
+    def feed(self, text: str, *, final: bool) -> str:
+        text = self.pending + text
+        self.pending = ""
+        reject_credentials(text, self.secrets)
+        if final or not text:
+            return text
+        # Only an unfinished credential prefix needs to wait for another delta.
+        end = len(text)
+        for secret in self.secrets:
+            start = text.find(secret[0], max(0, len(text) - len(secret) + 1), end)
+            while start >= 0:
+                if secret.startswith(text[start:]):
+                    end = start
+                    break
+                start = text.find(secret[0], start + 1, end)
+        self.pending = text[end:]
+        return text[:end]
+
+
 @dataclass
 class AIEvent:
     kind: str
@@ -236,6 +298,7 @@ async def discover_models(config: AIConfig) -> tuple[str, ...]:
                     if not isinstance(data, list) or not data or len(data) > MAX_MODELS:
                         raise AIError("The AI provider must return a nonempty model list of at most 1000 entries.")
                     models: dict[str, None] = {}
+                    secrets = credential_values(config)
                     for entry in data:
                         model = entry.get("id") if isinstance(entry, dict) else None
                         if (
@@ -246,6 +309,7 @@ async def discover_models(config: AIConfig) -> tuple[str, ...]:
                         ):
                             raise AIError("The AI provider returned an invalid model identifier.")
                         _size(model)
+                        reject_credentials(model, secrets)
                         models[model] = None
                     return tuple(models)
     except (httpx.TimeoutException, TimeoutError):
@@ -358,9 +422,65 @@ class _ToolCall:
             self.arguments.append(arguments)
 
 
+# Model templates sometimes leak these opening tags into delta.content. They
+# are never a source of tool names or arguments; only delta.tool_calls is.
+_TOOL_TAGS = frozenset(
+    f"<{prefix}{name}"
+    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c")
+    for name in ("tool_call", "tool_calls", "function_call", "function_calls", "invoke")
+)
+_TAG_PREFIXES = frozenset(tag[:n] for tag in _TOOL_TAGS for n in range(1, len(tag) + 1))
+_CHAT_TOKENS = re.compile(r"`+|<[\w:.|\uff5c-]*")
+
+
+@dataclass
+class _ChatText:
+    """Stream prose and backtick-quoted examples; quarantine a printed tool round."""
+
+    pending: str = ""
+    printed_call: bool = False
+    code_ticks: int = 0
+    trailing_ticks: int = 0
+
+    def _end_ticks(self) -> None:
+        if not self.code_ticks:
+            self.code_ticks = self.trailing_ticks
+        elif self.trailing_ticks == self.code_ticks or self.trailing_ticks >= self.code_ticks >= 3:
+            self.code_ticks = 0
+        self.trailing_ticks = 0
+
+    def feed(self, text: str, *, final: bool) -> str:
+        if self.printed_call or not (text or final):
+            return ""
+        text = self.pending + text
+        self.pending = ""
+        end = 0
+        for token in _CHAT_TOKENS.finditer(text):
+            start = token.start()
+            ticks = text[start] == "`"
+            if self.trailing_ticks and (start != end or not ticks):
+                self._end_ticks()
+            end = token.end()
+            if ticks:
+                self.trailing_ticks += end - start
+            elif not self.code_ticks:
+                tag = token[0].lower()
+                if end == len(text) and not final and tag in _TAG_PREFIXES:
+                    self.pending = text[start:]
+                    return text[:start]
+                if tag in _TOOL_TAGS and (end == len(text) or text[end] in " \t\r\n/>"):
+                    self.printed_call = True
+                    return text[:start]
+        if self.trailing_ticks and end < len(text):
+            self._end_ticks()
+        return text
+
+
 @dataclass
 class _Response:
     max_tool_calls: int
+    chat_text: _ChatText | None = None
+    credentials: _CredentialStream | None = None
     started: bool = False
     content: list[str] = field(default_factory=list)
     content_size: int = 0
@@ -394,8 +514,14 @@ class _Response:
             self.content_size += _size(content)
             if self.content_size > MAX_CONTENT_BYTES:
                 raise AIError("The AI answer exceeded PGTUI's text size limit; no proposal is available.")
-            self.content.append(content)
             self.started |= bool(content)
+        text = content or ""
+        if self.chat_text is not None:
+            text = self.chat_text.feed(text, final=choice.get("finish_reason") is not None)
+        if self.credentials is not None:
+            text = self.credentials.feed(text, final=choice.get("finish_reason") is not None)
+        if text:
+            self.content.append(text)
         fragments = delta.get("tool_calls", [])
         if not isinstance(fragments, list):
             raise AIError("The AI provider returned invalid tool calls.")
@@ -413,13 +539,16 @@ class _Response:
         if finish is not None:
             if finish not in ("stop", "tool_calls", "length", "content_filter"):
                 raise AIError("The AI provider returned an unsupported finish reason; no proposal is available.")
+            if finish in ("stop", "tool_calls") and self.chat_text and self.chat_text.printed_call and not self.calls:
+                raise AIError("The AI provider printed a tool call instead of sending a structured tool call. "
+                              "Nothing was run from that text. Use a model and endpoint with tool calling enabled.")
             if finish in ("stop", "tool_calls") and (finish == "tool_calls") != bool(self.calls):
                 raise AIError("The AI provider returned an incomplete tool response.")
             # Keep consuming the terminal usage envelope even when the answer
             # cannot be applied, without retrying this completed attempt.
             self.started |= finish in ("length", "content_filter")
             self.finish = finish
-        return content or ""
+        return text
 
     def complete(self) -> tuple[dict, list[tuple[str, dict]]]:
         if self.finish is None:
@@ -458,8 +587,8 @@ class _Response:
     def diagnostic(self) -> str:
         """Unfinished model output, never treated as a completed tool request."""
         parts = ["Incomplete assistant response (not applicable):", "".join(self.content)]
-        for call in self.calls.values():
-            parts.append(f"Unfinished tool {call.id} ({call.name}):\n{''.join(call.arguments)}")
+        if self.calls:
+            parts.append("Unfinished tool identifiers and arguments withheld.")
         return "\n".join(parts)
 
 
@@ -487,6 +616,29 @@ class _Retryable(Exception):
         self.delay = delay
 
 
+def _request_body(payload: dict) -> bytes:
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    body = bytearray()
+    try:
+        for piece in encoder.iterencode(payload):
+            remaining = MAX_REQUEST_BYTES - len(body)
+            if len(piece) > remaining or len(encoded := piece.encode("utf-8")) > remaining:
+                raise AIError("The AI request exceeds the conversation size limit. Shorten the draft or start a new chat.")
+            body.extend(encoded)
+    except (ValueError, TypeError, RecursionError):
+        raise AIError("The AI request contains invalid text or history.") from None
+    return bytes(body)
+
+
+def _guard_results(messages: list[dict], guard: Callable[[str, str], str]) -> None:
+    names = {}
+    for message in messages:
+        if message["role"] == "assistant":
+            names = {call["id"]: call["function"]["name"] for call in message.get("tool_calls", [])}
+        elif message["role"] == "tool":
+            message["content"] = guard(names[message["tool_call_id"]], message["content"])
+
+
 async def run_turn(
     config: AIConfig,
     messages: list[dict],
@@ -495,6 +647,7 @@ async def run_turn(
     *,
     max_output_tokens: int | None = None,
     on_usage: UsageCallback | None = None,
+    guard_result: Callable[[str, str], str] | None = None,
 ) -> AsyncGenerator[AIEvent, None]:
     """Stream a turn; only normal iterator exhaustion makes the answer complete.
 
@@ -529,13 +682,17 @@ async def run_turn(
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     headers = _request_headers(config, "text/event-stream")
+    headers["Content-Type"] = "application/json"
+    secrets = credential_values(config)
     max_stream_bytes = MAX_RESPONSE_BYTES if max_output_tokens is None else MAX_CHAT_STREAM_BYTES
     retries = rounds = 0
     request_number = 0
     loop = asyncio.get_running_loop()
     async with create_client(config) as client:
         while True:
-            state = _Response(max_tool_calls=config.max_tool_calls)
+            # Tool-free auxiliary requests return data, not user-visible chat text.
+            state = _Response(config.max_tool_calls, _ChatText() if tools or max_output_tokens is not None else None,
+                              _CredentialStream(secrets) if secrets else None)
             payload = {"model": config.model.strip(), "messages": messages, "stream": True}
             for option in ("thinking_level", "reasoning_effort"):
                 if value := getattr(config, option):
@@ -553,8 +710,9 @@ async def run_turn(
                     guidance = (
                         f"You have {remaining} tool rounds remaining for this turn. "
                         f"Request at most {config.max_tool_calls} tool calls per round. "
+                        "Send calls through the API's structured tool_calls field, not as markup in your reply. "
                         "Reuse context already collected and batch independent lookups. "
-                        "Reserve a tool round for save_function when the user requests a function save. "
+                        "Use save_function only if supplied for this turn's explicitly named save. "
                         "For query edits, return a complete proposal for the IDE's Apply or auto-accept "
                         "flow; do not ask permission to update the page or claim it is already applied."
                     )
@@ -582,13 +740,16 @@ async def run_turn(
             if max_output_tokens is not None:
                 yield AIEvent("diagnostic", f"Request {request_number}: provider max_tokens={max_output_tokens:,}; "
                               f"PGTUI decoded stream cap={max_stream_bytes:,} bytes.")
+            if guard_result is not None:
+                _guard_results(messages, guard_result)
+            body = _request_body(payload)
             usage = AIUsage()
             if on_usage is not None:
                 on_usage("request", None)
             outcome: tuple[dict, list[tuple[str, dict]]] | _Retryable
             try:
                 async with asyncio.timeout(config.timeout) as deadline:
-                    async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    async with client.stream("POST", url, headers=headers, content=body) as response:
                         status = response.status_code
                         yield AIEvent("diagnostic", f"Request {request_number}: HTTP {status}.")
                         if status in {408, 429} or 500 <= status <= 599:
@@ -621,8 +782,13 @@ async def run_turn(
                         if not done:
                             raise AIError("The AI stream was interrupted before completion; no proposal is available.")
                         outcome = state.complete()
+                        message, requests = outcome
+                        reject_credentials(message, secrets)
+                        reject_credentials(requests, secrets)
             except _Retryable as exc:
                 outcome = exc
+            except CredentialEcho:
+                raise  # Never emit a raw-response diagnostic for a credential rejection.
             except AIError as exc:
                 yield AIEvent("diagnostic", f"Request {request_number}: {exc}")
                 if state.started:
@@ -674,7 +840,11 @@ async def run_turn(
                     raise AIError("An AI context tool failed; no final answer is available.") from None
                 if not isinstance(result, str) or _size(result) > MAX_TOOL_RESULT_BYTES:
                     raise AIError("An AI context tool returned an invalid or oversized result.")
+                reject_credentials(result, secrets)
                 yield AIEvent("diagnostic", f"Tool result {tool_call['id']} ({name}):\n{result}")
                 results.append({"role": "tool", "tool_call_id": tool_call["id"], "content": result})
+            if guard_result is not None:
+                for (name, _), result_message in zip(requests, results):
+                    result_message["content"] = guard_result(name, result_message["content"])
             messages.extend([message, *results])
             rounds += 1

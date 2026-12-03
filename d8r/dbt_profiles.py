@@ -66,6 +66,19 @@ class DbtTargetSettings:
     profiles_path: str = ""
     override: str = ""
 
+    def profiles_directory(self, root: Path) -> Path:
+        try:
+            configured = self.profiles_path or os.environ.get("DBT_PROFILES_DIR")
+            if configured:
+                path = root / Path(configured).expanduser()
+                if os.path.normcase(path.name) == "profiles.yml":
+                    path = path.parent
+            else:
+                path = root if (root / "profiles.yml").exists() else Path.home() / ".dbt"
+            return path.resolve()
+        except (OSError, RuntimeError):
+            raise DbtError("Cannot locate profiles.yml. Check the Path to dbt Profiles setting.") from None
+
     def profile(self, root: Path, config: dict) -> DbtProfile | None:
         name = config.get("profile")
         required = bool(self.profiles_path or self.override)
@@ -74,22 +87,12 @@ class DbtTargetSettings:
                 raise DbtError("Set a literal profile: name in dbt_project.yml before configuring a dbt target.")
             return None
         try:
-            configured = self.profiles_path or os.environ.get("DBT_PROFILES_DIR")
-            if configured:
-                path = Path(configured).expanduser()
-                if not path.is_absolute():
-                    path = root / path
-                if os.path.normcase(path.name) != "profiles.yml":
-                    path /= "profiles.yml"
-            else:
-                path = root / "profiles.yml"
-                if not path.exists():
-                    path = Path.home() / ".dbt" / "profiles.yml"
-            if not path.exists() and not (required or configured):
+            directory = self.profiles_directory(root)
+            path = directory / "profiles.yml"
+            if not path.exists() and not (required or os.environ.get("DBT_PROFILES_DIR")):
                 return None
             if not path.is_file():
                 raise DbtError("Choose a directory containing profiles.yml, or the profiles.yml file itself.")
-            directory = path.parent.resolve()
             with path.open("rb") as handle:
                 content = handle.read(_PROFILE_LIMIT + 1)
             if len(content) > _PROFILE_LIMIT:

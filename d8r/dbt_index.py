@@ -341,7 +341,6 @@ _MAX_PROJECT_TEXT = 32 * 1024 * 1024
 _MAX_RESOURCES = 10_000
 _MAX_EDGES = 40_000
 _MAX_WARNINGS = 100
-_MAX_YAML_NODES = 40_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,25 +390,12 @@ def _latest(versions: Iterable[str]) -> str:
 
 
 def _yaml_document(text: str, path: str) -> tuple[dict, yaml.Node]:
-    # Compose first to retain marks. Bound alias expansion as well as node count:
-    # merge keys can multiply work in SafeLoader's mapping construction.
+    # Retain marks from the same bounded parse that constructed these values.
     loader = _UniqueLoader(text)
     try:
         node = loader.get_single_node()
         if not isinstance(node, yaml.MappingNode):
             raise DbtError(f"{path} must contain a YAML mapping.")
-        pending = [(node, 0)]
-        count = 0
-        while pending:
-            current, depth = pending.pop()
-            count += 1
-            if count > _MAX_YAML_NODES or depth > _MAX_DEPTH:
-                raise DbtError(f"{path} exceeds the YAML analysis limit.")
-            if isinstance(current, yaml.MappingNode):
-                for key, value in current.value:
-                    pending.extend(((key, depth + 1), (value, depth + 1)))
-            elif isinstance(current, yaml.SequenceNode):
-                pending.extend((item, depth + 1) for item in current.value)
         return loader.construct_document(node), node
     except (yaml.YAMLError, RecursionError, ValueError, TypeError) as exc:
         raise DbtError(f"Invalid YAML in {path}: {str(exc)[:240]}") from exc
@@ -1083,9 +1069,15 @@ class _IndexBuilder:
                     self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
                     continue
                 relation = node.get("relation_name")
-                if (not _resource_name(relation) or not relation_parts(relation, dialect=self.dialect) or
-                        config.get("materialized") == "ephemeral"):
+                parts = relation_parts(relation, dialect=self.dialect) if _resource_name(relation) else None
+                if not parts or config.get("materialized") == "ephemeral":
                     relation = ""
+                elif self.dialect == "postgres" and (database := node.get("database")):
+                    # Do not match a relation from another database to a local schema.table.
+                    if not _resource_name(database) or len(parts) == 1 or len(parts) == 3 and parts[0] != database:
+                        relation = ""
+                    elif len(parts) == 2:
+                        relation = quote_identifier(database) + "." + relation
                 item = DbtResource(uid, kind, name, package=package, version=node_version, source=source,
                                    columns=_columns(node), relation=relation, latest_version=latest)
                 external.append((item, node.get("depends_on")))

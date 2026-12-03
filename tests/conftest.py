@@ -1,7 +1,38 @@
 """Isolated local state, native vault boundary, and generated Parquet test data."""
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+
 import pytest
+from keyring.errors import PasswordDeleteError
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    # Static fixture dependencies include fixtures requested transitively. Mixed-backend
+    # parameterizations mark just their PostgreSQL parameter at the declaration.
+    for item in items:
+        if "postgres_source" in item.fixturenames or "postgres_routine_source" in item.fixturenames:
+            item.add_marker(pytest.mark.postgres)
+
+
+class MemoryKeyring:
+    def __init__(self):
+        self.values = {}
+
+    def get_password(self, service, username):
+        return self.values.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.values[service, username] = password
+
+    def delete_password(self, service, username):
+        try:
+            del self.values[service, username]
+        except KeyError:
+            raise PasswordDeleteError("missing test credential") from None
 
 
 @pytest.fixture(autouse=True)
@@ -11,27 +42,7 @@ def _isolated_memory(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def credential_backend(monkeypatch):
-    from keyring.backend import KeyringBackend
-    from keyring.errors import PasswordDeleteError
     from d8r import credentials
-
-    class MemoryKeyring(KeyringBackend):
-        priority = 1
-
-        def __init__(self):
-            self.values = {}
-
-        def get_password(self, service, username):
-            return self.values.get((service, username))
-
-        def set_password(self, service, username, password):
-            self.values[service, username] = password
-
-        def delete_password(self, service, username):
-            try:
-                del self.values[service, username]
-            except KeyError:
-                raise PasswordDeleteError("missing test credential") from None
 
     backend = MemoryKeyring()
     monkeypatch.setattr(credentials, "_secure_backend", lambda: backend)
@@ -87,3 +98,24 @@ def d1_source(d1_harness):
         yield source
     finally:
         close_source(source)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    exe = shutil.which("git")
+    if exe is None:
+        pytest.skip("Git is not installed")
+    root = tmp_path / "repo"
+    root.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")
+
+    def git(*args, cwd=root):
+        return subprocess.run([exe, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                               "-c", "core.fsmonitor=false",
+                               "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                              cwd=cwd, env=env, capture_output=True, timeout=5, check=True).stdout
+
+    git("init", "-q", "-b", "trunk")
+    git("config", "core.autocrlf", "false")
+    return root, git

@@ -76,6 +76,8 @@ class Context:
     projection_source_start: int | None = None
     # Simple JOIN equality at the caret; the RHS is present only once fully bound.
     join_equality: tuple[Field, Field | None, int] | None = None
+    # True only for a standalone projection star with a known ordered input.
+    editable_star: bool = False
 
 
 @dataclass(frozen=True)

@@ -21,6 +21,7 @@ class GitChange:
     path: str
     original: str = ""
     submodule: bool = False
+    index_oid: str = ""
 
 
 @dataclass(frozen=True)
@@ -193,7 +194,8 @@ def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
                 fields = row.split(b" ", splits)
                 changes.append(GitChange(fields[1].decode("ascii").replace(".", " "), os.fsdecode(fields[splits]),
                                          os.fsdecode(next(records)) if row.startswith(b"2 ") else "",
-                                         fields[2].startswith(b"S")))
+                                         fields[2].startswith(b"S"),
+                                         fields[7].decode("ascii") if row[:1] != b"u" else ""))
             elif row and not row.startswith(b"# "):
                 raise ValueError
             if len(changes) > 5000:
@@ -277,6 +279,9 @@ def git_change_diff(home: str | Path, status: GitStatus, change: GitChange) -> s
         return "Metadata only: this path is protected or outside the active project's editable files."
     if "U" in change.xy or change.xy in {"DD", "AA"}:
         return "Unmerged file. A two-way patch is unavailable."
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head) or change not in current.changes:
+        raise DbtError("Git HEAD or the selected file's status changed. Refresh before opening the diff.")
     limit = _PATCH_LIMIT // 4
     index_path = change.original if change.xy[1] in "RC" else change.path
     head_path = change.original if change.xy[0] in "RC" else index_path
@@ -287,7 +292,8 @@ def git_change_diff(home: str | Path, status: GitStatus, change: GitChange) -> s
             raise DbtError("Git could not read the captured file revision. Refresh the status.")
         return value
 
-    index = baseline(":" + index_path) if change.xy[0] != "D" and change.xy[1] != "A" else ""
+    # Address the captured blob, never a mutable index entry between size and content reads.
+    index = baseline(change.index_oid) if change.xy[0] != "D" and change.xy[1] != "A" else ""
     patches = []
     if change.xy[0] != " ":
         head = baseline(status.head + ":" + head_path) if change.xy[0] != "A" else ""

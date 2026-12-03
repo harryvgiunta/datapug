@@ -19,7 +19,7 @@ from uuid import UUID
 
 import httpx
 
-from d8r.sql import ColumnDef, ForeignKey, cte_declarations, lex_sql, relation_name
+from d8r.sql import ColumnDef, ForeignKey, cte_declarations, relation_name
 from .datasources import DataSource, EngineError, _sql_error_message
 from .execute import _observable_insert_returning, _observable_native_read
 
@@ -268,8 +268,8 @@ class CloudflareD1:
         meta = result.get("meta", {})
         if not isinstance(meta, dict):
             raise _malformed()
-        changes = meta.get("changes", 0)
-        if type(changes) is not int or changes < 0:
+        changes = meta.get("changes")
+        if "changes" in meta and (type(changes) is not int or changes < 0):
             raise _malformed()
         operation.remaining()
         return columns, rows, changes
@@ -376,6 +376,11 @@ def _guard_readonly(con, sql, tokens, operation):
     for index, token in enumerate(tokens[:-1]):
         if (token.kind in {"word", "quoted_identifier"} and tokens[index + 1].text == "("
                 and index not in declarations and _unsafe_function(_function_name(token))):
+            # Only the table-valued column metadata used by the quality library.
+            # Keep scalar calls (including those in views) subject to the opcode guard.
+            if (_function_name(token) == "pragma_table_xinfo" and index > 0
+                    and tokens[index - 1].text.upper() == "FROM"):
+                continue
             raise EngineError("Read-only D1 tools cannot call file, network, extension or mutation functions")
     names, rows, _ = con.raw("EXPLAIN " + sql, operation)
     required = {"addr", "opcode", "p1", "p2", "p3", "p4", "p5"}
@@ -412,9 +417,28 @@ def _guard_readonly(con, sql, tokens, operation):
                 raise EngineError("Read-only D1 EXPLAIN rejected an unsafe function")
 
 
-def execute_d1(source, sql, statement, *, cap, readonly, timeout, prepare_only=False, offset=0):
-    tokens = [token for token in lex_sql(statement, dialect="sqlite") if token.kind not in {"whitespace", "comment"}]
-    words = [token.text.upper() for token in tokens if token.kind == "word"]
+def _command_status(first, tokens, changes):
+    command = first
+    if first == "WITH" and changes is not None:
+        # A CTE body ends at depth zero. Its next token is either a comma
+        # (another CTE) or the terminal command; ignore nested statements.
+        depth = 0
+        for i, token in enumerate(tokens):
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth == 0 and i + 1 < len(tokens) and tokens[i + 1].kind == "word":
+                    following = tokens[i + 1].text.upper()
+                    if following in {"INSERT", "REPLACE", "UPDATE", "DELETE", "SELECT", "VALUES"}:
+                        command = following
+                        break
+    if changes is not None and command in {"INSERT", "REPLACE", "UPDATE", "DELETE"}:
+        return f"{command} {changes}"
+    return first or "OK"
+
+
+def execute_d1(source, sql, statement, *, tokens, words, cap, readonly, timeout, prepare_only=False, offset=0):
     first = words[0] if words else ""
     if first in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ABORT", "START"}:
         raise EngineError("Cloudflare D1 does not support session transactions across HTTP requests")
@@ -440,14 +464,14 @@ def execute_d1(source, sql, statement, *, cap, readonly, timeout, prepare_only=F
                 if offset:
                     native += f" OFFSET {offset}"
             columns, rows, changes = con.raw(native, operation)
-            total = min(len(rows), cap + 1) if columns else changes
+            total = min(len(rows), cap + 1) if columns else (changes or 0)
             guarded = bool(readonly)
             can_observe_values = bool(columns) and (
                 guarded or _observable_native_read(words) or _observable_insert_returning(tokens)
             )
             result = {"columns": columns, "dtypes": ["" for _ in columns], "rows": rows[:cap],
                       "total": total, "ms": (perf_counter() - started) * 1000, "sql": sql,
-                      "status": first or "OK", "pageable": readonly,
+                      "status": _command_status(first, tokens, changes), "pageable": readonly,
                       "readonly": guarded, "can_observe_values": can_observe_values,
                       "schema_changed": not readonly and first in {"CREATE", "ALTER", "DROP", "REINDEX"}}
         return result

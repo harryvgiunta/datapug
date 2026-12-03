@@ -8,6 +8,7 @@ import pytest
 from textual.widgets import Button, TextArea, Tree
 
 from d8r.ai.dbt import DbtAIContext
+from d8r.ai.dbt_move import requested_file_move
 from d8r.dbt import DbtError
 from d8r.dbt_files import DbtFile
 from d8r.tui.session import Session
@@ -128,7 +129,7 @@ def creation_context(tmp_path, home, prompt, guard=lambda: None):
     session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
     return DbtAIContext(session, session.active_id, None, str(home), DbtFile("", ""), None, None,
                         ask_user=None, save_guard=guard, read_file=lambda p, path: p.read(path, missing=True),
-                        user_request=prompt)
+                        user_request=prompt, move_request=requested_file_move(prompt, None))
 
 
 def test_existing_model_or_stale_request_cannot_redirect_writes(tmp_path):
@@ -262,5 +263,34 @@ def test_truncated_turn_discards_staged_files_with_auto_apply_on(tmp_path, monke
             assert app.ai_panel.chat.status == "error" and app.query_one("#ai-apply", Button).disabled
             assert not list((home / "models").iterdir())
             assert not any(page.get("dbt_file") for page in app.session.workspace["pages"])
+
+    asyncio.run(scenario())
+
+
+def test_competing_declaration_after_review_blocks_entire_apply(tmp_path, monkeypatch):
+    home = project(tmp_path)
+    path = put(home, 'models/sources.yml', 'version: 2\nsources: []\n')
+    before = path.read_bytes()
+
+    def respond(messages, tools):
+        if messages[-1]['role'] == 'user':
+            return calls(('stage_dbt_source', {'schema': 'raw', 'table': 'orders'}),
+                         ('create_dbt_model', {'destination': 'orders', 'sql': "select * from {{ source('raw', 'orders') }}"}))
+        return stream_response(completed('Both files are staged.'))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        app.session.update_settings(ai_auto_accept=False)
+        async with app.run_test(size=(150, 58)) as pilot:
+            await send(app, pilot, 'Create a model named orders and add its source')
+            assert not app.query_one('#ai-apply', Button).disabled
+            late = put(home, 'models/late.yml', 'sources: [{name: other, schema: raw, tables: [{name: orders}]}]\n')
+            late_before = late.read_bytes()
+            assert await pilot.click('#ai-apply')
+            assert app.ai_panel.chat.status == 'error'
+            assert late.read_bytes() == late_before and path.read_bytes() == before
+            assert not (home / 'models/orders.sql').exists() and app.session.ai_usage()['chat']['accepts'] == 0
 
     asyncio.run(scenario())

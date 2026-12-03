@@ -10,7 +10,6 @@ from d8r.tui.app import D8RApp
 from d8r.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
-from tests.test_git_status import repo
 
 
 @pytest.fixture

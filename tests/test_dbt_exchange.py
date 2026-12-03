@@ -165,14 +165,107 @@ def test_query_conversion_refuses_ambiguous_quoted_template_markers(tmp_path, sq
         DbtProject(root).query_views(sql, database="warehouse")
 
 
-def test_query_conversion_refuses_source_call_shared_by_multiple_relations(tmp_path):
+def test_query_conversion_uses_the_root_source_and_refuses_shadowed_relations(tmp_path):
     root = project(tmp_path)
     manifest(root, {}, {
         "source.demo.landing.orders": node("orders", "raw.orders", source_name="landing", resource_type="source"),
         "source.pkg.landing.orders": node("orders", "other.orders", source_name="landing", resource_type="source", package_name="pkg"),
     })
-    with pytest.raises(DbtError, match="unambiguously"):
-        DbtProject(root).query_views("SELECT * FROM raw.orders", database="warehouse")
+    dbt = DbtProject(root)
+    assert dbt.query_views("SELECT * FROM raw.orders", database="warehouse")[1] == (
+        "SELECT * FROM {{ source('landing', 'orders') }}")
+    with pytest.raises(DbtError, match="No authoritative"):
+        dbt.query_views("SELECT * FROM other.orders", database="warehouse")
+
+
+def test_authored_source_and_dependency_manifest_resolve_identically_in_editor_and_run(tmp_path):
+    from d8r.dbt_files import DbtFiles
+    from d8r.dbt_index import DbtIndex
+
+    root = project(tmp_path)
+    source(root)
+    deps = {"source.pkg.landing.orders": node("orders", "other.orders", package_name="pkg",
+                                            resource_type="source", source_name="landing")}
+    def artifacts():
+        put(root, "target/manifest.json", json.dumps({"metadata": {"project_name": "demo"}, "sources": deps}))
+
+    artifacts()
+    dbt = DbtProject(root)
+    args = ("landing", "orders")
+    draft = "SELECT * FROM {{ source('landing', 'orders') }}"
+    index = DbtIndex(DbtFiles(root), {})
+    local = index.resolve("source", args, {})
+    assert local is not None and local.path == "models/sources.yml"
+    assert dbt.render_query(draft, database="warehouse") == 'SELECT * FROM ' + local.relation
+    with pytest.raises(DbtError, match="No authoritative"):
+        dbt.to_dbt("SELECT * FROM other.orders", database="warehouse")
+
+    # Ambiguous names remain ambiguous even when both packages report the same table.
+    (root / "models/sources.yml").unlink()
+    deps["source.pkg2.landing.orders"] = dict(deps["source.pkg.landing.orders"], package_name="pkg2")
+    artifacts()
+    assert DbtIndex(DbtFiles(root), {}).resolve("source", args, {}) is None
+    with pytest.raises(DbtError, match="Ambiguous source"):
+        DbtProject(root).render_query(draft, database="warehouse")
+
+
+def test_source_with_database_metadata_never_implies_a_local_relation(tmp_path):
+    from d8r.dbt_files import DbtFiles
+    from d8r.dbt_index import DbtIndex
+
+    root = project(tmp_path)
+    entry = node("orders", "raw.orders", package_name="other", database="remote",
+                 resource_type="source", source_name="landing")
+    put(root, "target/manifest.json", json.dumps({"metadata": {"project_name": "demo"},
+                                                "sources": {"source.other.landing.orders": entry}}))
+    external = DbtIndex(DbtFiles(root), {}).resolve("source", ("landing", "orders"), {})
+    assert external is not None and external.relation == '"remote".raw.orders'
+    dbt = DbtProject(root)
+    with pytest.raises(DbtError, match="another database"):
+        dbt.render_query("select * from {{ source('landing', 'orders') }}", database="warehouse")
+    with pytest.raises(DbtError, match="No authoritative"):
+        dbt.to_dbt("select * from raw.orders", database="warehouse")
+    with pytest.raises(DbtError, match="target is unknown"):
+        dbt.render_query("select * from {{ source('landing', 'orders') }}", database="")
+    with pytest.raises(DbtError, match="No authoritative"):
+        dbt.to_dbt("select * from raw.orders")
+
+
+@pytest.mark.parametrize("change", ["move", "retarget"])
+def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet_source, change):
+    from d8r.tui.app import D8RApp
+    from d8r.tui.session import Session
+
+    root = project(tmp_path)
+    properties = put(root, "models/sources.yml", "sources: [{name: raw, schema: main, tables: [{name: rows, identifier: data}]}]\n")
+    raw = "select * from {{ source('raw', 'rows') }}\n"
+    path = "models/report.sql"
+    model = put(root, path, raw)
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state")
+    app = D8RApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(140, 50)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
+            app.open_dbt_file(str(root), path)
+            await pilot.pause()
+            await pilot.click("#dbt-toggle")
+            assert app.editor.text == 'select * from "main"."data"\n'
+            if change == "move":
+                properties.rename(root / "sources.yml")
+            else:
+                put(root, "models/sources.yml", properties.read_text().replace("identifier: data", "identifier: other"))
+            await pilot.press("ctrl+k")
+            assert "stale" in str(app.query_one("#status").content)
+            app.editor.focus()
+            await pilot.press("ctrl+enter")
+            await app.workers.wait_for_complete()
+            assert "stale" in app._main_outcome.error and not session.history
+            await pilot.pause(0.25)
+            await pilot.click("#dbt-toggle")
+            assert app.editor.text == raw and model.read_bytes() == raw.encode()
+
+    asyncio.run(scenario())
 
 
 def test_editor_toggle_preserves_crlf_and_is_undoable(tmp_path):
@@ -298,6 +391,21 @@ def test_jinja_loop_budget_covers_iterations_that_emit_nothing(tmp_path):
     draft = "{% for x in range(200) %}{% for y in range(200) %}{% endfor %}{% endfor %}select 1"
     with pytest.raises(DbtError, match="Jinja render limit exceeded"):
         dbt.render_query(draft, database="")
+
+
+@pytest.mark.parametrize("block", [
+    "{% set hidden %}{% for i in range(8) %}12345678{% endfor %}{% endset %}",
+    "{% filter length %}{% for i in range(8) %}12345678{% endfor %}{% endfilter %}",
+    "{% macro capture() %}12345678{% endmacro %}{% set hidden = capture() %}",
+])
+def test_intermediate_jinja_buffers_require_dbt_compilation(tmp_path, monkeypatch, block):
+    from d8r.dbt import DbtCompileRequired
+
+    monkeypatch.setattr("d8r.dbt_jinja._MAX_SQL", 32)
+    dbt = DbtProject(project(tmp_path))
+    with pytest.raises(DbtCompileRequired, match="Buffered Jinja blocks"):
+        dbt.render_query(block + "select 1", database="")
+    assert dbt.render_query("{% set n = 1 %}select {{ n }}", database="") == "select 1"
 
 
 def test_compiled_file_uses_custom_target_and_refuses_stale(tmp_path):

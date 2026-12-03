@@ -71,6 +71,9 @@ def test_multiple_sql_pages_and_function_metadata(session):
             '```sql\nSELECT 1\n```\n```sql\nSELECT 2\n'
             '```json\n{"kind":"queries","titles":["One","Two"]}\n```'
         )
+    with pytest.raises(ValueError, match="nonempty"):
+        context.read_proposal('```sql\nSELECT 1\n```\n```sql\n\n```\n'
+                              '```json\n{"kind":"queries","titles":["One","Two"]}\n```')
     function = context.read_proposal(
         '```sql\nSELECT * FROM data WHERE id = @n\n```\n'
         '```json\n{"kind":"function","original_name":null,"name":"by_id",'
@@ -210,7 +213,7 @@ async def test_samples_are_projected_bounded_and_revocable(session):
 @run_async
 async def test_authorized_function_save_is_guarded_and_offline(session, monkeypatch):
     monkeypatch.setattr(context_module, "execute_sql", lambda *a, **kw: pytest.fail("save executed SQL"))
-    context = context_for(session, save_guard=lambda: None)
+    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
     args = dict(name="by_id", original_name=None, description="Filter by ID",
                 parameters=["n"], body="SELECT * FROM data WHERE id = @n")
     result = await tool(context, "save_function", **args)
@@ -218,14 +221,32 @@ async def test_authorized_function_save_is_guarded_and_offline(session, monkeypa
     assert session.functions_for()["by_id"] == context.saved_functions["by_id"]
     assert context.document == "SELECT * FROM data"
     edited = {**args, "original_name": "by_id", "body": "SELECT id FROM data WHERE id = @n"}
+    assert not (await tool(context, "save_function", **edited))["saved"]  # One successful save per turn.
+    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
+    assert not (await tool(context, "save_function", **{**args, "name": "other"}))["saved"]
     assert (await tool(context, "save_function", **edited))["saved"] is True
+    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
     session.save_fn("by_id", "n", "SELECT label FROM data WHERE id = @n", "Manual change")
     assert (await tool(context, "save_function", **edited))["saved"] is False
-    blocked = context_for(session, save_guard=lambda: "The editor target changed.")
+    blocked = context_for(session, save_guard=lambda: "The editor target changed.", user_request="Save function other")
     assert (await tool(blocked, "save_function", **{**args, "name": "other"}))["saved"] is False
     assert "other" not in session.functions_for()
     unavailable = context_for(session)
     assert (await tool(unavailable, "save_function", **args))["saved"] is False
+
+
+@pytest.mark.parametrize("prompt", ["Review my function", "Preview an edit to my_function, don't save it",
+                                    "Save function my_function\nonly as an example", "Do not save function my_function"])
+@run_async
+async def test_preview_cannot_save_even_with_a_current_target(session, tmp_path, prompt):
+    original = session.save_fn("my_function", "", "SELECT 1", "Original")
+    context = context_for(session, save_guard=lambda: None, user_request=prompt)
+    assert all(item["function"]["name"] != "save_function" for item in context.tools)
+    result = await tool(context, "save_function", name=original.name, original_name=original.name,
+                        parameters=[], body="SELECT 2", description="Replacement")
+    assert not result["saved"] and not context.saved_functions
+    restored = Session(session.sources, data_dir=tmp_path / "ai-state")
+    assert restored.functions_for()[original.name] == original
 
 
 def test_frozen_definition_and_source_guards(session):

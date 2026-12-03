@@ -47,6 +47,7 @@ def add_parquet_source(path, display="") -> DataSource:
                             con=con, connection_key=str(resolved),
                             default_schema="main", server_version=duckdb.__version__)
         refresh_source_schema(source)
+        source.parquet_columns = source.datasets["data"]["columns"]
         return source
     except Exception as exc:
         if con is not None:

@@ -48,11 +48,13 @@ from textual.widgets.option_list import Option
 
 from d8r.ai.context import AIProposal
 from d8r.ai.dbt import DbtAIContext
+from d8r.ai.dbt_move import requested_file_move
 from d8r.completion.engine import function_insertion
 from d8r.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from d8r.dbt_create import create_project_file
 from d8r.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from d8r.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
+from d8r.dbt_move import DbtFileMove, apply_file_move
 from d8r.dbt_preview import dbt_preview_query
 from d8r.dbt_profiles import DbtTargetSettings
 from d8r.dbt_rename import DbtRenamePlan
@@ -68,8 +70,8 @@ from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, saved_source_label
-from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtRenameScreen, DbtRunOptions, DbtRunOptionsScreen,
-                  DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
+from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen, DbtRunOptions,
+                  DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring
 from .dbt_setup import DbtSetupScreen
 from .editor_tools import FindBar, format_editor
@@ -104,7 +106,41 @@ class _CompiledDbt:
     stale: bool = False
 
 
+@dataclass
+class _DbtReport:
+    workspace: str
+    run: DbtRun
+    result: DbtRunResult
+    repeat: Callable[[str], None] | None
+    stale_reason: str = ""
 
+
+@dataclass(frozen=True)
+class _DbtDraftText:
+    authored: str
+    authored_dirty: bool
+    edited_preview: bool = False
+
+    @property
+    def dirty(self) -> bool:
+        return self.authored_dirty or self.edited_preview
+
+    @classmethod
+    def from_page(cls, link: dict, document: str, views: dict) -> _DbtDraftText:
+        revision = link["revision"]
+        if file_revision(document) == revision:
+            return cls(document, False)
+        if views.get("project_dir") != link["project_dir"] or views["sql"] == views["jinja"]:
+            return cls(document, True)
+        # Older Pages kept only the pair. Native SQL can itself be the original.
+        authored = views.get("authored")
+        if authored is None:
+            authored = views["sql"] if file_revision(views["sql"]) == revision else views["jinja"]
+        if document in (views["sql"], views["jinja"]):
+            return cls(authored, file_revision(authored) != revision)
+        if has_query_jinja(authored, dbt_file=True) and not has_query_jinja(document, dbt_file=True):
+            return cls(authored, file_revision(authored) != revision, edited_preview=True)
+        return cls(document, True)
 
 
 class IdeScreen(Screen):
@@ -333,10 +369,11 @@ class D8RApp(App):
         self._last_query_page: dict[str, str] = {}
         # A loaded page or conversion preview is not itself an edit to a project file.
         self._dbt_autosave_text = ""
+        self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
         self._compiled_dbt: _CompiledDbt | None = None
-        self._last_dbt_run: tuple[str, DbtRun, DbtRunResult, Callable[[str], None] | None] | None = None
+        self._last_dbt_run: _DbtReport | None = None
         self._workspace_editor: TextArea | None = None
         self._workspace_timer = None
         self._workspace_edited = 0.0
@@ -669,13 +706,26 @@ class D8RApp(App):
             if message != self._autosave_error:
                 self.notify(message, title="Workspace could not be saved", severity="error", timeout=15)
         elif not message and not self._closing and (notice := self.session.take_workspace_notice()):
+            if self._dbt_file:
+                workspace = self.session.workspace
+                current = self._active_page().get("dbt_file", {})
+                recovered = next((page for page in workspace["pages"] if page["id"] == workspace["document_id"]), {})
+                if (current.get("project_dir") == self._dbt_file["project_dir"]
+                        and current.get("path") != self._dbt_file["path"]
+                        and recovered.get("source") == self._workspace_key and "dbt_file" not in recovered):
+                    # The durable move won. Continue typing in the store's unlinked recovery.
+                    self._document_identity = recovered["id"]
+                    self._dbt_file = self._dbt_load_baseline = None
+                    self._capture_workspace()
+                    self._sync_dbt_controls()
+                    self.ai_panel.target_changed()
             self.notify(notice, title="Concurrent workspace edits", severity="warning", timeout=15)
         self._autosave_error = message
 
     def _capture_workspace(self) -> None:
         if self._workspace_editor is not None:
             self._workspace_snapshot = {
-                "document": self._workspace_editor.text,
+                "document": self._page_document(self._workspace_editor.text),
                 "document_id": self._document_identity,
                 "cursor": list(self._workspace_editor.cursor_location),
                 "source": self._workspace_key,
@@ -953,10 +1003,6 @@ class D8RApp(App):
     def _page_selected(self, event: OptionList.OptionSelected) -> None:
         self.open_page(str(event.option_id or ""))
 
-    @on(OptionList.OptionHighlighted, "#pages-list")
-    def _page_highlighted(self) -> None:
-        self.query_one("#page-delete", Button).disabled = self.query_one("#pages-list", OptionList).highlighted is None
-
     @on(Button.Pressed, "#page-delete")
     def _delete_page_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -1046,6 +1092,17 @@ class D8RApp(App):
         self._load_page_text(page)
         self.ai_panel.target_changed()
 
+    def _page_document(self, displayed: str) -> str:
+        # TextArea chooses one newline convention. Preserve the exact loaded file
+        # when the editor is still at (or has undone back to) that representation.
+        baseline = self._dbt_load_baseline
+        return baseline[1] if self._dbt_file and baseline and displayed == baseline[0] else displayed
+
+    def _remember_dbt_load(self, document: str) -> None:
+        displayed = self.editor.text
+        self._dbt_load_baseline = (displayed, document) if displayed != document else None
+        self._dbt_autosave_text = document
+
     def _load_page_text(self, page: dict) -> None:
         self._document_identity = page["id"]
         self._dbt_file = dict(page["dbt_file"]) if "dbt_file" in page else None
@@ -1060,7 +1117,7 @@ class D8RApp(App):
                 self._dbt_file["revision"] = actual.revision
                 self.dbt_authoring.opened(self._dbt_file["project_dir"], self._dbt_file["path"], document)
         self.editor.load_text(document)
-        self._dbt_autosave_text = self.editor.text if self._dbt_file else ""
+        self._remember_dbt_load(document)
         self.editor.move_cursor(tuple(page["cursor"]))
         self._sync_dbt_controls()
         self.palette.page_restored(self.editor)
@@ -1534,6 +1591,8 @@ class D8RApp(App):
                                                           DbtRunScreen, DbtRunOptionsScreen, CopyPageScreen,
                                                           GitStatusScreen)):
             return False  # Keep workspace shortcuts out of the modal editor.
+        if action == "compile":
+            return self._workspace_ready and not self._modal_open()
         if action == "git_status":
             return self._workspace_ready and not self._modal_open() and self.git_badge.display
         if action in {"toggle_page_pin", "cycle_pinned"}:
@@ -1648,7 +1707,7 @@ class D8RApp(App):
         document = self.editor.selected_text or self.editor.text
         self.submit_sql(self.session.source, "Query",
                         lambda source, stop: self.session.run_all(document, paged_read=paged_read, cancel_event=stop,
-                                                                  dbt_home=dbt_home, dbt_path=dbt_path,
+                                                                  source=source, dbt_home=dbt_home, dbt_path=dbt_path,
                                                                   dbt_preview=dbt_preview),
                         self._publish_run)
 
@@ -2033,7 +2092,8 @@ class D8RApp(App):
             elif sql and views and views.get("sql") != views.get("jinja") and not dbt_template:
                 mode = "SQL preview (read-only)" if editor.read_only else "SQL preview"
             else:
-                mode = "draft" if file_revision(editor.text) != project_file["revision"] else "saved"
+                draft = _DbtDraftText.from_page(project_file, self._page_document(editor.text), views)
+                mode = "draft" if draft.dirty else "saved"
             file_path.update(f"{project_file['path']} · {mode}")
             file_path.tooltip = str(Path(project_file["project_dir"]) / project_file["path"])
             details = self.query_one("#page-details", PageDetails)
@@ -2211,6 +2271,7 @@ class D8RApp(App):
             return
         # Persist prior edits, not the representation change itself. Edits made
         # in a native preview become writable once they are converted back.
+        original = (self._active_dbt_draft().authored if self._dbt_file else document)
         edited_sql_view = False
         if self._dbt_file and to_dbt and not templated and views and not restored:
             try:
@@ -2223,13 +2284,15 @@ class D8RApp(App):
         self.query_one(FindBar).close(restore_focus=False)
         self._replace_dbt_draft(editor, replacement)
         if self._dbt_file:
-            self._dbt_autosave_text = document if edited_sql_view else editor.text
+            self._dbt_autosave_text = document if edited_sql_view else self._page_document(editor.text)
             if edited_sql_view:
                 self._queue_workspace_save()
         editor.focus()
         self._capture_workspace()
         views = {"project_dir": directory, "sql": sql, "jinja": jinja, "render_only": render_only,
                  "artifact_key": artifact_key, next_view: editor.text}
+        if self._dbt_file:
+            views["authored"] = editor.text if edited_sql_view else original
         saved = self.save_workspace(dbt_views=views, **self._workspace_snapshot)
         self._sync_dbt_controls()
         if saved:
@@ -2249,19 +2312,16 @@ class D8RApp(App):
             return None
         self._flush_workspace()
         path, revision = link["path"], self._dbt_file["revision"]
-        text = self.editor.text
-        views = self._dbt_views
-        if text == views.get("sql"):
-            text = views["jinja"]
-        if not revision or file_revision(text) != revision:
+        draft = self._active_dbt_draft()
+        if not revision or draft.dirty:
             self._set_status(f"Save {path} before running dbt. Check for unsaved edits or a disk conflict.")
             return None
-        return home, path, revision, text
+        return home, path, revision, draft.authored
 
     def _show_dbt_run(self, prepare: Callable[[str], DbtRun] | None, *, repeat: Callable[[str], None] | None = None,
                       accept: Callable[[DbtRun, DbtRunResult], None] | None = None,
                       completed: tuple[DbtRun, DbtRunResult] | None = None, compile_reason: str = "",
-                      run_label: str = "", vars_override: str = "") -> None:
+                      run_label: str = "", vars_override: str = "", stale_reason: str = "") -> None:
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
 
@@ -2274,8 +2334,8 @@ class D8RApp(App):
             if completed is None:
                 self.dbt_authoring.invalidate()
             run, result = selection.run, selection.result
-            if run and result is not None and run.verb in {"run", "build", "test"}:
-                self._last_dbt_run = (workspace, run, result, repeat)
+            if completed is None and run and result is not None and run.verb in {"run", "build", "test"}:
+                self._last_dbt_run = _DbtReport(workspace, run, result, repeat)
             if selection.jump is not None and selection.jump.path:
                 self.open_dbt_file(home, selection.jump.path, row=selection.jump.row)
             elif selection.rerun and repeat is not None:
@@ -2287,7 +2347,7 @@ class D8RApp(App):
         self.push_screen(DbtRunScreen(prepare, sql_source=self.session.source.display, auto_close=accept is not None,
                                       completed=completed, can_rerun=repeat is not None,
                                       compile_reason=compile_reason, run_label=run_label,
-                                      vars_override=vars_override), closed)
+                                      vars_override=vars_override, stale_reason=stale_reason), closed)
 
     def _run_dbt_model(self, command: DbtModelCommand, vars_override: str = "") -> None:
         if not self._dbt_action_allowed("Run dbt") or not (model := self._dbt_model_input()):
@@ -2365,7 +2425,7 @@ class D8RApp(App):
                 self._dbt_file = current["dbt_file"]
                 self.editor.load_text(content.text)
                 self.editor.move_cursor(caret)
-                self._dbt_autosave_text = self.editor.text
+                self._remember_dbt_load(content.text)
                 self.ai_panel.target_changed()
             if updates:
                 pages = [updates.get(page["id"], page) for page in self.session.workspace["pages"]]
@@ -2382,10 +2442,10 @@ class D8RApp(App):
     def action_dbt_results(self) -> None:
         if not self._dbt_action_allowed("View dbt results"):
             return
-        if self._last_dbt_run is not None:
-            workspace, run, result, repeat = self._last_dbt_run
-            if workspace == self._workspace_key and str(run.root) == self.session.dbt_project_dir:
-                self._show_dbt_run(None, repeat=repeat, completed=(run, result))
+        if (report := self._last_dbt_run) is not None:
+            if report.workspace == self._workspace_key and str(report.run.root) == self.session.dbt_project_dir:
+                self._show_dbt_run(None, repeat=report.repeat, completed=(report.run, report.result),
+                                   stale_reason=report.stale_reason)
                 return
         self._set_status("No dbt run results for this workspace yet.")
 
@@ -2421,7 +2481,7 @@ class D8RApp(App):
             if not result.compiled_sql or not self._dbt_file or self._dbt_file["path"] != path:
                 return
             if switch_reason:
-                if (self._document_identity != page or self.editor.text != source
+                if (self._document_identity != page or self._page_document(self.editor.text) != source
                         or not dbt_artifact_current(run, result.artifact_revision)):
                     self._set_status("The source or artifacts changed during compile. Switch to SQL again.")
                     return
@@ -2449,13 +2509,10 @@ class D8RApp(App):
                             and link["path"] == snapshot.file and link["project_dir"] == home == str(snapshot.run.root))
         if not pane.display or snapshot is None:
             return
-        document = self.editor.text
-        views = self._dbt_views
-        if document == views.get("sql"):
-            document = views["jinja"]
+        draft = self._active_dbt_draft()
         snapshot.stale |= (snapshot.settings != self.session.dbt_target_settings(home)
                            or snapshot.runtime_path != self.session.dbt_runtime_path
-                           or file_revision(document) != snapshot.revision)
+                           or draft.dirty or link["revision"] != snapshot.revision)
         target = snapshot.run.target
         self.query_one("#dbt-compiled-status", Static).update(
             "Compiled SQL · " + (f"{target.profile}/{target.name}" if target else "dbt target")
@@ -2557,7 +2614,7 @@ class D8RApp(App):
         # A pending edit remains in Pages, where it can be resumed later.
         self._capture_workspace()
         if self._dbt_file:
-            self._dbt_autosave_text = self.editor.text
+            self._dbt_autosave_text = self._page_document(self.editor.text)
         saved = self._dbt_workspace_settings(dbt_enabled=enabled)
         self._page_rows = ()
         self._refresh_pages()
@@ -2640,8 +2697,8 @@ class D8RApp(App):
     def _dbt_draft_reader(self, home: str) -> tuple[Callable[[DbtFiles, str], DbtFile], tuple[str, ...]]:
         # Tool calls may run on a worker thread. Capture page state on the UI thread;
         # only immutable text and revision values are consulted alongside the disk file.
-        edits = {link["path"]: (text, link["revision"])
-                 for _, link, text in self._linked_dbt_pages(home) if file_revision(text) != link["revision"]}
+        edits = {link["path"]: (draft.authored, link["revision"])
+                 for _, link, draft in self._dbt_page_drafts(home) if draft.authored_dirty}
 
         def read_file(project: DbtFiles, path: str) -> DbtFile:
             disk = project.read(path, missing=True)
@@ -2660,22 +2717,24 @@ class D8RApp(App):
         home = target.dbt_home
         read_file, draft_paths = self._dbt_draft_reader(home)
         project: DbtFiles | str = home  # An ordinary query turn need not open the project.
-        current, path, model, properties = DbtFile(target.document, ""), None, None, None
+        path = target.dbt_file[1] if target.dbt_file else None
+        move_request = requested_file_move(user_request, path)
+        current, model, properties = DbtFile(target.document, ""), None, None
         if target.dbt_file:
             _, path, revision = target.dbt_file
             project = DbtFiles(home)
-            saved = project.read(path, missing=True)
-            if saved.revision != revision:
+            current = read_file(project, path)
+            if current.revision != revision:
                 raise DbtError(f"{path} changed on disk. Reload it before starting an AI request.")
-            current = DbtFile(target.document, revision, saved.bom)
-            if Path(path).suffix.lower() in {".sql", ".py"}:
+            if move_request is None and Path(path).suffix.lower() in {".sql", ".py"}:
                 yaml_edits = {p: read_file(project, p).text for p in draft_paths}
                 model = project.model(path, yaml_edits)
                 properties = read_file(project, model.properties) if model else None
         return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
                             ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
-                            user_request=user_request,
-                            occupied=(link["path"] for _, link, _ in self._linked_dbt_pages(home, all_sources=True)))
+                            user_request=user_request, move_request=move_request, occupied=self._dbt_open_paths(home),
+                            dirty=self._dbt_rename_dirty(home) if move_request else (),
+                            review_files=lambda: self._dbt_draft_reader(home))
 
     def _apply_dbt_drafts(self, proposal: AIProposal) -> str:
         target = self._ai_target()
@@ -2683,6 +2742,8 @@ class D8RApp(App):
                 target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
+        if proposal.dbt_move is not None:
+            return self.apply_dbt_file_move(home, proposal.dbt_move)
         project = DbtFiles(home)
         read_file, _ = self._dbt_draft_reader(home)
         drafts = []
@@ -2699,9 +2760,9 @@ class D8RApp(App):
             drafts.append(draft)
         paths = {draft.path for draft in drafts}
         occupied = []
-        for page, link, text in self._linked_dbt_pages(home, all_sources=True):
+        for page, link, state in self._dbt_page_drafts(home, all_sources=True):
             occupied.append(link["path"])
-            if page["source"] != self._workspace_key and link["path"] in paths and file_revision(text) != link["revision"]:
+            if page["source"] != self._workspace_key and link["path"] in paths and state.dirty:
                 raise DbtError(f"An unsaved page for {link['path']} is open in another workspace; no changes were applied.")
         saved = save_dbt_drafts(project, tuple(drafts), occupied=occupied)
 
@@ -2721,7 +2782,7 @@ class D8RApp(App):
                             self.query_one(YamlForm).refresh_document(contents.text)
                         except YamlFormError:
                             self._yaml_form_page = None  # The new YAML is only editable in RAW.
-                    self._dbt_autosave_text = self.editor.text
+                    self._remember_dbt_load(contents.text)
             pages.append(page)
         pages.extend(self._dbt_file_page(home, path, contents) for path, contents in saved.items())
         if proposal.dbt_document is not None:
@@ -2799,29 +2860,54 @@ class D8RApp(App):
             current = page["id"] == self._document_identity
             link = self._dbt_file if current else page.get("dbt_file")
             if link and link["project_dir"] == home:
-                yield page, link, self.editor.text if current else page["document"]
+                yield page, link, self._page_document(self.editor.text) if current else page["document"]
+
+    def _active_dbt_draft(self) -> _DbtDraftText:
+        return _DbtDraftText.from_page(self._dbt_file, self._page_document(self.editor.text), self._dbt_views)
+
+    def _dbt_page_drafts(self, home: str, *, all_sources: bool = False):
+        for page, link, text in self._linked_dbt_pages(home, all_sources=all_sources):
+            yield page, link, _DbtDraftText.from_page(link, text, page.get("dbt_views", {}))
 
     def _dbt_project_drafts(self, home: str) -> dict[str, str]:
-        drafts = {}
-        for page, link, text in self._linked_dbt_pages(home):
-            views = page.get("dbt_views", {})
-            if (views.get("project_dir") == home and views.get("sql") != views.get("jinja")
-                    and (text == views.get("sql") or not has_query_jinja(text, dbt_file=True))):
-                # Converted SQL previews are not the project authoring buffer.
-                continue
-            if file_revision(text) != link["revision"]:
-                drafts[link["path"]] = text
-        return drafts
+        return {link["path"]: draft.authored for _, link, draft in self._dbt_page_drafts(home) if draft.authored_dirty}
+
+    def _dbt_open_paths(self, home: str) -> tuple[str, ...]:
+        return tuple(link["path"] for _, link, _ in self._linked_dbt_pages(home, all_sources=True))
 
     def _dbt_rename_dirty(self, home: str) -> frozenset[str]:
+        project = DbtFiles(home)
+        revisions: dict[str, str | None] = {}
         dirty = set()
-        for page, link, text in self._linked_dbt_pages(home, all_sources=True):
-            views = page.get("dbt_views", {})
-            if text == views.get("sql") and views.get("project_dir") == home:
-                text = views["jinja"]  # Only a clean preview can be discarded on rename.
-            if file_revision(text) != link["revision"]:
-                dirty.add(link["path"])
+        for _, link, draft in self._dbt_page_drafts(home, all_sources=True):
+            path = link["path"]
+            if not draft.dirty and path not in revisions:
+                try:
+                    revisions[path] = project.read(path, missing=True).revision
+                except (DbtError, OSError):
+                    revisions[path] = None
+            if draft.dirty or revisions[path] != link["revision"]:
+                dirty.add(path)
         return frozenset(dirty)
+
+    def action_dbt_move_model(self) -> None:
+        if not self._dbt_action_allowed("Move model") or not self._finish_yaml_edit():
+            return
+        if not (home := self.session.dbt_project_dir):
+            self._set_status("Open a dbt project home first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtMoveScreen(self, home))
+
+    def apply_dbt_file_move(self, home: str, move: DbtFileMove) -> str:
+        if (self._closing or not self.session.dbt_enabled or self.session.dbt_project_dir != home
+                or self._workspace_key != self.session.source_key()):
+            raise DbtError("The dbt workspace changed; review the move again.")
+        with self.session.guard_dbt_move(home, move.source, move.destination):
+            saved = apply_file_move(DbtFiles(home), move, dirty=self._dbt_rename_dirty(home),
+                                    occupied=self._dbt_open_paths(home))
+            return self._finish_dbt_paths(home, {Path(move.source): (move.destination, saved)},
+                                          f"Moved {move.source} → {move.destination} · nothing executed")
 
     @on(Button.Pressed, "#dbt-rename-model")
     def action_dbt_rename(self) -> None:
@@ -2851,24 +2937,35 @@ class D8RApp(App):
             self.dbt_authoring.references()
 
     def finish_dbt_rename(self, home: str, plan: DbtRenamePlan, saved: dict[str, DbtFile]) -> None:
-        """Retarget open/saved pages before the next autosave can see an old filename."""
+        updates = {Path(edit.path): (edit.destination, saved[edit.destination]) for edit in plan.edits}
+        status = f"Renamed {plan.old_name} → {plan.new_name} · {len(saved)} file(s) · nothing executed"
+        self._finish_dbt_paths(home, updates, status)
+
+    def _finish_dbt_paths(self, home: str, updates: dict[Path, tuple[str, DbtFile]], status: str) -> str:
+        """Retarget linked pages before the next autosave can see an old filename."""
         self._mark_dbt_compile_stale(home)
-        updated = {edit.path: edit.destination for edit in plan.edits}
+        if (report := self._last_dbt_run) is not None and str(report.run.root) == home:
+            report.stale_reason = "Project files changed since this run. Navigation and rerun are disabled."
+            report.repeat = None
         pages = []
         for item in self.session.workspace["pages"]:
             page = dict(item)
             link = page.get("dbt_file", {})
-            if link.get("project_dir") == home and (destination := updated.get(link["path"])):
-                content = saved[destination]
+            if link.get("project_dir") == home and (change := updates.get(Path(link["path"]))) is not None:
+                destination, content = change
+                converted = page.pop("dbt_views", None)
                 page.update(document=content.text, dbt_file={**link, "path": destination, "revision": content.revision})
                 if page["id"] == self._document_identity:
-                    caret = self.editor.cursor_location
+                    self.palette.close()
                     self._dbt_file = dict(page["dbt_file"])
-                    self.editor.load_text(content.text)
-                    self.editor.move_cursor(caret)
-                    self._dbt_autosave_text = self.editor.text
-            if page.get("dbt_views", {}).get("project_dir") == home:
-                page.pop("dbt_views")
+                    if converted or self._page_document(self.editor.text) != content.text:
+                        caret = self.editor.cursor_location
+                        self.editor.load_text(content.text)
+                        self.editor.move_cursor(caret)
+                    self._remember_dbt_load(content.text)
+            elif (views := page.get("dbt_views", {})).get("project_dir") == home:
+                # Retain both representations: stale SQL must not become an ordinary runnable page.
+                page["dbt_views"] = {**views, "artifact_key": "stale"}
             pages.append(page)
         self._capture_workspace()
         stored = self.save_workspace(pages=pages, **self._workspace_snapshot)
@@ -2876,19 +2973,14 @@ class D8RApp(App):
         self._sync_dbt_controls()
         self.query_one(DbtExplorer).refresh_project(force=True)
         self.dbt_authoring.invalidate()
-        if stored:
-            self._set_status(f"Renamed {plan.old_name} → {plan.new_name} · {len(saved)} file(s) · nothing executed")
+        if not stored:
+            raise DbtError(f"{status}. Workspace links could not be saved: {self._autosave_error}")
+        self._set_status(status)
+        return status
 
     def _dbt_yaml_drafts(self, home: str) -> dict[str, str]:
-        drafts = {}
-        for item in self.session.workspace["pages"]:
-            link = item.get("dbt_file")
-            if (item["source"] == self._workspace_key and link and link["project_dir"] == home
-                    and Path(link["path"]).suffix.lower() in {".yml", ".yaml"}):
-                text = self.editor.text if item["id"] == self._document_identity else item["document"]
-                if file_revision(text) != link["revision"]:
-                    drafts[link["path"]] = text
-        return drafts
+        return {path: text for path, text in self._dbt_project_drafts(home).items()
+                if Path(path).suffix.lower() in {".yml", ".yaml"}}
 
     def _open_dbt_properties(self) -> None:
         link = self._dbt_file
@@ -2918,8 +3010,7 @@ class D8RApp(App):
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; reopen the project before creating a file.")
         project = DbtFiles(home)
-        occupied = (link["path"] for _, link, _ in self._linked_dbt_pages(home, all_sources=True))
-        path, contents = create_project_file(project, destination, text, model=model, occupied=occupied)
+        path, contents = create_project_file(project, destination, text, model=model, occupied=self._dbt_open_paths(home))
         page = self._dbt_file_page(home, path, contents)
         self._capture_workspace()
         self.save_workspace(pages=[*self.session.workspace["pages"], page], **self._workspace_snapshot)
@@ -2980,10 +3071,12 @@ class D8RApp(App):
             self._set_status(str(exc))
 
     def action_dbt_definition(self, offset: int | None = None) -> None:
-        if self._modal_open() or self.function_mode or not self._dbt_home or self.editor.file_format != "sql":
+        if self._modal_open() or self.function_mode or not self._dbt_home:
             return
         if offset is None:
             offset = self.editor.document.get_index_from_location(self.editor.cursor_location)
+        if self.dbt_authoring.open_definition(offset) or self.editor.file_format != "sql":
+            return
         document = self.editor.text
         home = self._dbt_home
         try:
@@ -3002,29 +3095,20 @@ class D8RApp(App):
     def _dbt_definition_clicked(self, event: QueryTextArea.DefinitionRequested) -> None:
         self.action_dbt_definition(event.offset)
 
-    def _persist_dbt_file(self, page: dict, project: DbtFiles) -> DbtFile:
-        link, text = page["dbt_file"], page["document"]
-        before = project.read(link["path"], missing=True)
-        views = page.get("dbt_views")
-        if (views and (text == views.get("sql") or not has_query_jinja(text, dbt_file=True))
-                and has_query_jinja(before.text or views["jinja"], dbt_file=True)):
-            raise DbtError(f"Switch {link['path']} back to dbt to autosave without losing its template.")
-        saved = project.save(link["path"], text, link["revision"])
-        if not self._closing and saved.revision != before.revision:
-            self.git_badge.request_status()
-        return saved
-
     def _save_active_dbt_file(self, text: str) -> None:
         link = self._dbt_file
         # Observe each edit once. A conflict leaves the draft in Pages, and
         # cursor moves must not keep retrying the same failed write.
         self._dbt_autosave_text = text
-        if file_revision(text) == link["revision"]:
+        draft = _DbtDraftText.from_page(link, text, self._dbt_views)
+        if not draft.dirty:
             return
         try:
             project = DbtFiles(link["project_dir"])
-            page = {**self._active_page(), "dbt_file": link, "document": text}
-            saved = self._persist_dbt_file(page, project)
+            if draft.edited_preview or (self._dbt_views and not has_query_jinja(draft.authored, dbt_file=True)
+                    and has_query_jinja(project.read(link["path"], missing=True).text, dbt_file=True)):
+                raise DbtError(f"Switch {link['path']} back to dbt to autosave without losing its template.")
+            saved = project.save(link["path"], draft.authored, link["revision"])
         except (DbtError, OSError) as exc:
             if not self._closing:
                 self._set_status(f"dbt file not saved · {exc}")
@@ -3033,6 +3117,7 @@ class D8RApp(App):
         self._dbt_file = {**link, "revision": saved.revision}
         self._mark_dbt_compile_stale(link["project_dir"])
         if not self._closing:
+            self.git_badge.request_status()
             self._sync_dbt_controls()
             self.dbt_authoring.invalidate()
             self.ai_panel.target_changed()
@@ -3050,7 +3135,7 @@ class D8RApp(App):
             return
         self._replace_dbt_draft(self.editor, disk.text)
         self._dbt_file["revision"] = disk.revision
-        self._dbt_autosave_text = self.editor.text
+        self._remember_dbt_load(disk.text)
         self._sync_dbt_controls()
         self.dbt_authoring.invalidate()
         self._flush_workspace()
@@ -3804,6 +3889,7 @@ class D8RApp(App):
         self.query_one(FindBar).close(restore_focus=False)
         self._document_identity = str(uuid4())
         self._dbt_file = None
+        self._dbt_load_baseline = None
         self._dbt_autosave_text = ""
         self.editor.load_text(document)
         self._sync_dbt_controls()
@@ -3816,6 +3902,9 @@ class D8RApp(App):
 
     @on(CommandPalette.ActionPerformed)
     def _palette_action(self, event: CommandPalette.ActionPerformed) -> None:
+        self._dispatch_command(event.action)
+
+    def _dispatch_command(self, command: str) -> None:
         actions = {
             "run": self.action_run,
             "compile": self.action_compile,
@@ -3823,6 +3912,7 @@ class D8RApp(App):
             "dbt": self.action_dbt,
             "dbt-new-file": self.action_new_dbt_file,
             "dbt-new-model": lambda: self.action_new_dbt_file(model=True),
+            "dbt-move-model": self.action_dbt_move_model,
             "dbt-run": lambda: self._run_dbt_model("run"),
             "dbt-run-with-deps": lambda: self._run_dbt_model("run-with-deps"),
             "dbt-build": lambda: self._run_dbt_model("build"),
@@ -3851,10 +3941,10 @@ class D8RApp(App):
             "export-results": self.action_export_results,
             "ai": self.action_ai,
         }
-        if event.action.startswith("fn-new:"):
-            self._open_fn(new_name=event.action[len("fn-new:") :], restore_draft=False)
+        if command.startswith("fn-new:"):
+            self._open_fn(new_name=command[len("fn-new:") :])
             return
-        action = actions.get(event.action)
+        action = actions.get(command)
         if action is not None:
             action()
 

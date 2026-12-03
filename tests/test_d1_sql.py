@@ -62,6 +62,18 @@ def test_sqlite_backticks_adjacent_to_operators_stay_opaque(sqlite_connection):
     assert sqlite_connection.execute(text).fetchone() == (5,)
 
 
+@pytest.mark.parametrize(("expression", "name", "expected"), [
+    ("$ns::field(payload)", "ns::field(payload)", 7), ("1<@field(payload)", "field(payload)", 1),
+])
+def test_sqlite_native_parameter_suffix_is_opaque_to_formatting(sqlite_connection, expression, name, expected):
+    from d8r.tui.sql_layout import format_sql
+
+    sql = f"select {expression} from (select 1)"
+    formatted = format_sql(sql, "sqlite")
+    assert formatted == sql
+    assert sqlite_connection.execute(formatted, {name: 7}).fetchone() == (expected,)
+
+
 @pytest.mark.parametrize("temporary", ["", "TEMP ", "TEMPORARY "])
 def test_sqlite_trigger_case_and_internal_semicolons_execute_as_one_statement(sqlite_connection, temporary):
     text = f"""CREATE TABLE records(id INTEGER, label TEXT);

@@ -105,6 +105,7 @@ def test_noncooperating_write_during_merge_is_not_overwritten(tmp_path, monkeypa
     a, b = _two_pages(tmp_path)
     a.save_workspace(document="other writer")
     writer = b._workspace
+    before = writer.path.read_bytes()
     read = writer._read
     reads = 0
 
@@ -120,7 +121,9 @@ def test_noncooperating_write_during_merge_is_not_overwritten(tmp_path, monkeypa
         b.save_workspace(document_id="a", document="still in my editor")
     assert writer.path.read_bytes() == b"external replacement"
     assert b.workspace["document"] == "still in my editor"
-    assert not writer.path.with_suffix(".lock").exists()
+    writer.path.write_bytes(before)
+    b.flush_workspace()
+    assert _pages(WorkspaceStore(tmp_path).document)["a"]["document"] == "still in my editor"
 
 
 def test_duplicate_history_events_and_usage_are_added_once_per_writer(tmp_path):
@@ -169,3 +172,118 @@ def test_workspace_refuses_corrupt_external_replacement_and_accepts_repair(tmp_p
     writer.path.write_bytes(previous)
     writer.save(next_draft)
     assert WorkspaceStore(tmp_path).document["document"] == "local draft"
+
+
+@pytest.mark.parametrize("endpoint", ["models/old.sql", "models/new.sql"])
+def test_file_move_guard_refuses_unseen_link_at_either_endpoint(tmp_path, endpoint):
+    mover, other = _two_pages(tmp_path)
+    home = str(tmp_path)
+    old, new = "models/old.sql", "models/new.sql"
+    other.save_workspace(document_id="unseen", document="unsaved work",
+                         dbt_file={"project_dir": home, "path": endpoint, "revision": ""})
+    # Advancing a private writer's generation does not mean it has seen the other page.
+    mover.save_workspace(explorer_tab="dbt")
+    with pytest.raises(ValueError, match="linked page"):
+        with mover.guard_dbt_move(home, old, new):
+            pytest.fail("an unseen linked page must block before the file move")
+    reopened = _pages(Session(data_dir=tmp_path).workspace)["unseen"]
+    assert (reopened["dbt_file"]["path"], reopened["document"]) == (endpoint, "unsaved work")
+
+
+def test_file_move_guard_checks_durable_draft_and_ignores_unrelated_edits(tmp_path):
+    setup, _ = _two_pages(tmp_path)
+    old, new = "models/old.sql", "models/new.sql"
+    link = {"project_dir": str(tmp_path), "path": old, "revision": ""}
+    setup.save_workspace(dbt_file=link)
+    mover, other = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
+    other.save_workspace(document_id="a", document="unrelated draft")
+    with mover.guard_dbt_move(str(tmp_path), old, new):
+        pass  # This update is not an endpoint conflict.
+    other.save_workspace(document_id="b", document="dirty linked draft")
+    with pytest.raises(ValueError, match="linked page"):
+        with mover.guard_dbt_move(str(tmp_path), old, new):
+            pytest.fail("an unseen draft on a known link must block the move")
+
+
+def test_guard_keeps_ownership_across_reentrant_save_and_releases_on_failure(tmp_path, monkeypatch):
+    mover, other = _two_pages(tmp_path)
+    monkeypatch.setattr(other._workspace, "_lock_timeout", 0.0)
+    with pytest.raises(RuntimeError, match="move aborted"):
+        with mover.guard_dbt_move(str(tmp_path), "models/old.sql", "models/new.sql"):
+            mover.save_workspace(explorer_tab="dbt")
+            with pytest.raises(ValueError, match="busy"):
+                other.save_workspace(document_id="a", document="waiting draft")
+            raise RuntimeError("move aborted")
+    other.flush_workspace()
+    assert _pages(Session(data_dir=tmp_path).workspace)["a"]["document"] == "waiting draft"
+
+
+def test_stale_linked_edit_after_move_keeps_canonical_path_and_reuses_unlinked_draft(tmp_path):
+    setup = Session(data_dir=tmp_path)
+    old, new = "models/old.sql", "models/new.sql"
+    home = str(tmp_path)
+    link = {"project_dir": home, "path": old, "revision": "a" * 64}
+    setup.save_workspace(document_id="model", document="authored", dbt_file=link)
+    mover, stale = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
+    with mover.guard_dbt_move(home, old, new):
+        mover.save_workspace(dbt_file={**link, "path": new})
+    stale.save_workspace(explorer_tab="dbt")
+    stale.save_workspace(document="draft from the stale editor")
+
+    recovery_id = stale.workspace["document_id"]
+    assert recovery_id != "model" and stale.take_workspace_notice()
+    pages = _pages(Session(data_dir=tmp_path).workspace)
+    assert pages["model"]["dbt_file"] == {**link, "path": new}
+    assert pages["model"]["document"] == "authored"
+    assert pages[recovery_id]["document"] == "draft from the stale editor"
+    assert "dbt_file" not in pages[recovery_id]
+    stale.save_workspace(document="more typing")
+    mover.save_workspace(page_details={"pinned": True})
+    saved = Session(data_dir=tmp_path).workspace
+    pages = _pages(saved)
+    assert set(pages) == {"model", recovery_id}
+    assert pages["model"]["dbt_file"]["path"] == new and pages["model"]["pinned"]
+    assert pages[recovery_id]["document"] == "more typing" and "dbt_file" not in pages[recovery_id]
+
+
+def test_file_move_guard_preserves_corrupt_external_workspace(tmp_path):
+    mover, _ = _two_pages(tmp_path)
+    mover._workspace.path.write_bytes(b"invalid workspace")
+    with pytest.raises(ValueError, match="repair"):
+        with mover.guard_dbt_move(str(tmp_path), "models/old.sql", "models/new.sql"):
+            pytest.fail("a corrupt workspace must block the move")
+    assert mover._workspace.path.read_bytes() == b"invalid workspace"
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_changes_staged_during_move_recovery_never_republish_stale_path(tmp_path, monkeypatch, close):
+    setup, _ = _two_pages(tmp_path)
+    old = {"project_dir": str(tmp_path), "path": "models/old.sql", "revision": ""}
+    new = {**old, "path": "models/new.sql"}
+    setup.save_workspace(dbt_file=old)
+    mover, stale = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
+    with mover.guard_dbt_move(str(tmp_path), old["path"], new["path"]):
+        mover.save_workspace(dbt_file=new)
+    save = stale._workspace.save
+
+    def stage_while_saving(document):
+        save(document)
+        if close:
+            stale.stage_workspace(pages=[_pages(stale.workspace)["a"]], document_id="a", document="first")
+        else:
+            stale.stage_workspace(document="the latest keystroke")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stale._workspace, "save", stage_while_saving)
+        stale.save_workspace(document="the stale edit")
+    stale.flush_workspace()
+    saved = Session(data_dir=tmp_path).workspace
+    pages = _pages(saved)
+    assert pages["b"]["dbt_file"] == new and pages["b"]["document"] == "second"
+    if close:
+        assert set(pages) == {"a", "b"}
+        assert saved["document_id"] == "a"
+    else:
+        draft = pages[saved["document_id"]]
+        assert len(pages) == 3 and "dbt_file" not in draft
+        assert draft["document"] == "the latest keystroke"

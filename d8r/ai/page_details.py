@@ -41,6 +41,7 @@ async def generate_details(config: client.AIConfig, document: str, *,
             value = result[key]
             if not isinstance(value, str) or not value.strip() or len(value) > limit:
                 raise ValueError
+        client.reject_credentials(result, client.credential_values(config))
         return result["title"].strip(), result["description"].strip()
     except (ValueError, TypeError, KeyError, RecursionError):
         raise client.AIError("AI returned invalid page details; existing details were kept.") from None

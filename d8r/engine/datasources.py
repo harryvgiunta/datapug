@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 import threading
+from time import perf_counter
+
+import psycopg
 
 from d8r.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, RoutineDef, quote_identifier, relation_name
 
@@ -11,6 +14,29 @@ POSTGRES_VERSION = "18.7"
 _RUN_PROBE_SECONDS = 2.0
 _TRANSACTION_TIMEOUTS = {"25P03", "25P04"}
 _TERMINATED = _TRANSACTION_TIMEOUTS | {"57P01", "57P02", "57P04", "57P05"}
+
+
+class _PostgresConnection(psycopg.Connection):
+    # Set by the execution owner under the source lock. Driver operations such
+    # as portal close and transaction exit all use this same wait method.
+    wait_deadline: float | None = None
+    wait_expired = False
+
+    def wait(self, gen, interval=0.1, timeout=None):
+        if self.wait_expired:
+            raise psycopg.OperationalError("PostgreSQL reply deadline expired")
+        if self.wait_deadline is not None:
+            remaining = max(0.0, self.wait_deadline - perf_counter())
+            timeout = remaining if timeout is None else min(remaining, timeout)
+        try:
+            return super().wait(gen, interval=interval, timeout=30.0 if timeout is None else timeout)
+        except psycopg.errors._WaitTimeout:
+            # No ReadyForQuery: even a cleanup command cannot use this stream.
+            self.wait_expired = True
+            if self.wait_deadline is None:
+                self.close()
+            # During execution the source owner closes after joining Cancel.
+            raise
 
 
 class EngineError(ValueError):
@@ -45,6 +71,7 @@ class DataSource:
     )
     workspace_id: str = ""  # Independent scope for an explicitly cloned connection.
     workspace_key: str = ""  # Original durable identity after an in-place edit.
+    parquet_columns: tuple[ColumnDef, ...] | None = None  # Original file view at connect, never a session replacement.
 
 
 def load() -> dict[str, DataSource]:
@@ -154,10 +181,9 @@ def add_postgres_source(source_id, *, host, port=5432, database, user, password,
     metadata.update(port=str(port), sslmode=sslmode)
     con = None
     try:
-        import psycopg
-        con = psycopg.connect(host=metadata["host"], port=port, dbname=metadata["database"],
-                              user=metadata["user"], password=password, sslmode=sslmode,
-                              connect_timeout=10, autocommit=True)
+        con = _PostgresConnection.connect(host=metadata["host"], port=port, dbname=metadata["database"],
+                                          user=metadata["user"], password=password, sslmode=sslmode,
+                                          connect_timeout=10, autocommit=True)
         with con.cursor() as cursor:
             cursor.execute("SELECT has_schema_privilege(%s, 'USAGE')", (metadata["schema"],))
             if not cursor.fetchone()[0]:
@@ -479,14 +505,22 @@ def refresh_source_schema(source: DataSource) -> None:
                     objects = _postgres_objects(cursor)
             elif source.kind == "parquet":
                 rows = source.con.execute("""
-                    SELECT table_schema, table_name, column_name, data_type
+                    SELECT table_catalog, table_schema, table_name, column_name, data_type
                     FROM information_schema.columns
                     WHERE table_catalog = current_database() OR table_catalog = 'temp'
-                    ORDER BY table_schema, table_name, ordinal_position
+                    ORDER BY table_catalog, table_schema, table_name, ordinal_position
                 """).fetchall()
-                for namespace, name, column, dtype in rows:
-                    key = "data" if namespace == "main" and name == "data" else relation_name(namespace, name)
-                    item = datasets.setdefault(key, {"columns": [], "doc": "", "rows": None, "foreign_keys": []})
+                temporary = {(schema.casefold(), name.casefold()) for catalog, schema, name, _, _ in rows
+                             if catalog == "temp"}
+                for catalog, namespace, name, column, dtype in rows:
+                    # When shadowed, a two-part name can resolve to the wrong
+                    # catalog. Both explorer entries must be directly usable SQL.
+                    if (namespace.casefold(), name.casefold()) in temporary:
+                        key = relation_name(catalog, namespace, name)
+                    else:
+                        key = "data" if namespace == "main" and name == "data" else relation_name(namespace, name)
+                    item = datasets.setdefault(key, {"columns": [], "doc": "", "rows": None,
+                                                     "foreign_keys": [], "temp": catalog == "temp"})
                     item["columns"].append(ColumnDef(column, dtype))
                 routines = _duckdb_routines(source.con)
             else:

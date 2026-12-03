@@ -119,6 +119,7 @@ class DbtAuthoring:
         self._index_key: tuple | None = None
         self._requested: _Site | None = None
         self._published: _Site | None = None
+        self._pending_definition: tuple[_Site, int] | None = None
         self._feedback = _Feedback(DbtAnalysis(), {})
         self._timer = None
         self._running = False
@@ -181,6 +182,8 @@ class DbtAuthoring:
         if site == previous:
             return
         self._requested = site
+        if self._pending_definition is not None and self._pending_definition[0] != site:
+            self._pending_definition = None
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -251,6 +254,11 @@ class DbtAuthoring:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and editor.dbt_template):
                 self.ide.palette.queue_sync()
+            if self._pending_definition is not None and self._pending_definition[0] == site:
+                _, offset = self._pending_definition
+                self._pending_definition = None
+                if not self.ide._modal_open():
+                    self.open_definition(offset)
         finally:
             self._running = False
             if (self._requested is not None and self._requested != site and self._timer is None
@@ -260,6 +268,32 @@ class DbtAuthoring:
     @property
     def current(self) -> bool:
         return self._published is not None and self._published == self._site()
+
+    def open_definition(self, offset: int) -> bool:
+        """Use the published editor binding; only unlinked native SQL needs conversion."""
+        site = self._site()
+        if site is None or not site.home or (not site.linked and site.native):
+            return False
+        if self._published != site:
+            self.request()
+            self._pending_definition = (site, offset)
+            if self._timer is not None:
+                self._timer.stop()
+                self._timer = None
+            if not self._running:
+                self._launch()
+            return True
+        if self._index is None:
+            self.ide._set_status('No local dbt index is available for this project.')
+            return True
+        insight = min((item for item in self._feedback.analysis.hovers
+                       if item.resource_key and item.start <= offset < item.end),
+                      key=lambda item: item.end - item.start, default=None)
+        if insight is None or not self._index.resources[insight.resource_key].path:
+            self.ide._set_status('No local definition at this location in the indexed project.')
+        else:
+            self._navigate_hover(insight)
+        return True
 
     def _navigate_hover(self, insight: Insight) -> None:
         ide, site, index = self.ide, self._published, self._index

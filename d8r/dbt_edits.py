@@ -1,22 +1,24 @@
 """Model-aware dbt edits. Build reviewable file drafts, never execute dbt or SQL."""
 from __future__ import annotations
 
-import io
 import json
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path
 
-from ruamel.yaml import YAML
-from ruamel.yaml.error import YAMLError
+import yaml
+from yaml.tokens import BlockEntryToken, FlowEntryToken, KeyToken, ScalarToken
 
 from d8r.dbt import DbtError, _call, _expression_end, _JINJA_OPEN, _safe_root, _yaml
 from d8r.dbt_create import project_file_destination
 from d8r.dbt_files import DbtFile, DbtFiles, DbtModel, _TREE_LIMIT, _save_bytes, file_revision
 from d8r.dbt_ignore import DbtIgnore
+from d8r.dbt_index import _child, _yaml_document
 from d8r.sql import SqlError, lex_sql, split_statements
+from d8r.yaml_form import _string
 
 
 @dataclass(frozen=True)
@@ -113,56 +115,107 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
     return outputs
 
 
-def add_description(model: DbtModel, before: DbtFile, description: str) -> str:
-    """Round-trip YAML while preserving unrelated keys, comments and formatting conventions."""
-    if before.revision or before.text:
-        _yaml(before.text, Path(model.properties))
-    editor = YAML()
-    editor.preserve_quotes = True
-    editor.indent(mapping=2, sequence=4, offset=2)
-    editor.line_break = "\r\n" if "\r\n" in before.text else "\n"
-    try:
-        data = editor.load(before.text) if before.text else {"version": 2, "models": []}
-        items = data.setdefault("models", [])
-        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-            raise DbtError("Properties YAML models must be a list of mappings.")
-        entries = [item for item in items if item.get("name") == model.name]
-        if len(entries) > 1:
-            raise DbtError(f"Multiple YAML entries describe {model.name!r}.")
-        if entries:
-            entry = entries[0]
+def _append_yaml(text: str, node: yaml.Node, fragment: list | dict, newline: str) -> str:
+    """Insert into one block/flow collection without emitting its existing members."""
+    start, end = node.start_mark.index, node.end_mark.index
+    if node.flow_style:
+        previous = None
+        for token in yaml.scan(text, Loader=yaml.SafeLoader):
+            if token.start_mark.index < start:
+                continue
+            if token.start_mark.index == end - 1:
+                break
+            previous = token
+        pos = end - 1
+        separator = '' if not node.value else ' ' if isinstance(previous, FlowEntryToken) else ', '
+        insertion = separator + json.dumps(fragment, ensure_ascii=False)[1:-1]
+    else:
+        # Anchor/tag prefixes don't give the indentation of a compact mapping after a list dash.
+        kind = BlockEntryToken if isinstance(node, yaml.SequenceNode) else KeyToken
+        token = next(t for t in yaml.scan(text, Loader=yaml.SafeLoader) if t.start_mark.index >= start and isinstance(t, kind))
+        indent = ' ' * token.start_mark.column
+        fragment_text = yaml.safe_dump(fragment, sort_keys=False, allow_unicode=True, width=1000)
+        lines = newline.join(indent + line for line in fragment_text.rstrip('\n').split('\n'))
+        line_start = max(text.rfind('\n', 0, end), text.rfind('\r', 0, end)) + 1
+        if text[line_start:end].strip() or end == len(text) and end != line_start:
+            pos, insertion = end, newline + lines
         else:
-            entry = {"name": model.name}
-            items.append(entry)
+            pos, insertion = line_start, lines + newline
+    return text[:pos] + insertion + text[pos:]
+
+
+def _replace_description(text: str, node: yaml.Node, description: str) -> str:
+    if not isinstance(node, yaml.ScalarNode):
+        raise DbtError('The description is not a scalar. Edit the YAML manually.')
+    start, end = node.start_mark.index, node.end_mark.index
+    spelling = _string(description)
+    if start == end:  # `description:` without a value
+        return text[:start] + ' ' + spelling + text[end:]
+    # Scalar tokens exclude anchor/tag prefixes; a composed node can include them.
+    token = next((t for t in yaml.scan(text, Loader=yaml.SafeLoader)
+                  if isinstance(t, ScalarToken) and t.end_mark.index == end), None)
+    if token is None:
+        raise DbtError('The description has no editable scalar text. Edit the YAML manually.')
+    start = token.start_mark.index
+    if token.style == "'" and description.isprintable():
+        spelling = "'" + description.replace("'", "''") + "'"
+    elif token.style == '"':
+        spelling = yaml.safe_dump(description, default_style='"', allow_unicode=True, width=2**31).rstrip('\n')
+    elif token.style in ('|', '>'):
+        raw = text[start:end]
+        # Keep header comments and the separator after a block scalar, including CR-only files.
+        spelling += re.match(r'[|>][0-9+-]*([^\r\n]*)', raw)[1] + raw[len(raw.rstrip('\r\n')):]
+    return text[:start] + spelling + text[end:]
+
+
+def add_description(model: DbtModel, before: DbtFile, description: str) -> str:
+    """Patch one description; refuse shared YAML aliases that would change other entries."""
+    text = before.text
+    newline = '\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
+    if not any(s and not s.startswith('#') for s in map(str.strip, text.splitlines())):
+        text += (newline if text and not text.endswith(('\r', '\n')) else '') + 'version: 2' + newline
+    data, root = _yaml_document(text, model.properties)
+    items = data.get('models', [])
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise DbtError('Properties YAML models must be a list of mappings.')
+    indices = [i for i, item in enumerate(items) if item.get('name') == model.name]
+    if len(indices) > 1:
+        raise DbtError(f'Multiple YAML entries describe {model.name!r}.')
+    models = _child(root, 'models')
+    updated = items.copy()
+    if not indices:
         if model.version:
-            versions = [item for item in entry.get("versions", []) if isinstance(item, dict)
-                        and str(item.get("v")) == model.version]
-            if len(versions) != 1:
+            raise DbtError("The model's version is no longer defined in the properties file.")
+        entry = {'name': model.name, 'description': description}
+        updated.append(entry)
+        result = (_append_yaml(text, models, [entry], newline) if models is not None else
+                  _append_yaml(text, root, {'models': [entry]}, newline))
+    else:
+        index, = indices
+        entry = updated[index] = items[index].copy()
+        owner = models.value[index]
+        if model.version:
+            versions = entry.get('versions', [])
+            if not isinstance(versions, list):
+                raise DbtError('Properties YAML versions must be a list.')
+            indices = [i for i, v in enumerate(versions) if isinstance(v, dict) and str(v.get('v')) == model.version]
+            if len(indices) != 1:
                 raise DbtError("The model's version is no longer defined in the properties file.")
-            entry = versions[0]
-        if entry.get("description") == description:
+            index, = indices
+            version = versions[index].copy()
+            entry['versions'] = versions.copy()
+            entry['versions'][index] = version
+            entry = version
+            owner = _child(owner, 'versions').value[index]
+        if entry.get('description') == description:
             return before.text
-        entry["description"] = description
-        output = io.StringIO()
-        editor.dump(data, output)
-        result = output.getvalue()
-        # Shared YAML aliases must not change an unrelated model's description.
-        old = _yaml(before.text, Path(model.properties)) if before.text else {"version": 2, "models": []}
-        updated = _yaml(result, Path(model.properties))
-        expected = json.loads(json.dumps(old, default=str))  # detach YAML aliases
-        expected_items = expected.setdefault("models", [])
-        expected_entry = next((item for item in expected_items if item.get("name") == model.name), None)
-        if expected_entry is None:
-            expected_entry = {"name": model.name}
-            expected_items.append(expected_entry)
-        if model.version:
-            expected_entry = next(item for item in expected_entry["versions"] if str(item.get("v")) == model.version)
-        expected_entry["description"] = description
-        if json.loads(json.dumps(updated, default=str)) != expected:
-            raise DbtError("The YAML description shares an alias or would change unrelated data. Edit the YAML manually.")
-        return result
-    except (YAMLError, RecursionError, TypeError, StopIteration) as exc:
-        raise DbtError("Cannot safely update this YAML description. Edit the YAML manually.") from exc
+        entry['description'] = description
+        scalar = _child(owner, 'description')
+        result = (_replace_description(text, scalar, description) if scalar is not None else
+                  _append_yaml(text, owner, {'description': description}, newline))
+    if _yaml(result, Path(model.properties)) != {**data, 'models': updated}:
+        raise DbtError('The YAML description shares an alias or would change unrelated data. Edit the YAML manually.')
+    return result
 
 
 def model_ref(model: DbtModel) -> str:

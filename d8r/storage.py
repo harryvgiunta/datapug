@@ -6,13 +6,16 @@ PGTUI uses its own data directory and never migrates another application's files
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 import tempfile
+from threading import local
 import time
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -24,9 +27,7 @@ from d8r.keybindings import completion_keymap
 from d8r.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key
 from d8r.themes import DEFAULT_THEME, THEMES
 
-# How long a lock or temp file may exist before it is assumed to belong to a
-# crashed save. A save is two writes plus one fsync (sub-second), so anything
-# older than a minute is debris, not an in-flight save.
+# Orphaned staging files, unlike OS locks, can survive a crashed process.
 _STALE_SECONDS = 60.0
 
 _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
@@ -349,10 +350,13 @@ def _settings_document(value: object) -> dict:
 class _JSONStore:
     """One loaded snapshot; errors preserve the file and block unsafe writes."""
 
+    _lock_timeout = 0.0
+
     def __init__(self, data_dir: Path | None, name: str, default: dict, validate) -> None:
         self.path = (data_directory() if data_dir is None else Path(data_dir)) / f"{name}.json"
         self._name = name
         self._validate = validate
+        self._lock_state = local()
         self.error = ""
         self.document = default
         self._snapshot: bytes | None = None
@@ -379,50 +383,54 @@ class _JSONStore:
             return None
 
     def _sweep(self) -> None:
-        """Remove temp files older than the grace period — orphaned debris of
-        crashed saves. Fresh ones belong to a save in flight, active or not."""
+        """Remove abandoned staging files, never one owned by a slow writer."""
         deadline = time.time() - _STALE_SECONDS
         try:
-            artifacts = list(self.path.parent.glob(f".{self._name}-*.tmp"))
-        except OSError:
+            artifacts = [p for p in self.path.parent.glob(f".{self._name}-*.tmp")
+                         if p.stat().st_mtime < deadline]
+            if artifacts:
+                with self._writer_lock():
+                    for artifact in artifacts:
+                        artifact.unlink(missing_ok=True)
+        except (OSError, ValueError):
             return
-        for artifact in artifacts:
-            try:
-                if artifact.stat().st_mtime < deadline:
-                    artifact.unlink(missing_ok=True)
-            except OSError:
-                pass
 
-    def _acquire_lock(self, lock: Path) -> None:
-        """Take the save lock, clearing it only when it is older than the
-        grace period — a crashed save's lock, not one being held now."""
-        for attempt in (0, 1):
-            try:
-                descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                if attempt:
-                    raise ValueError(
-                        f"Local {self._name} is busy at {self.path}. Retry after the other "
-                        f"save finishes; a lock left by a crash clears itself after "
-                        f"{int(_STALE_SECONDS)} seconds."
-                    ) from None
-                try:
-                    age = time.time() - lock.stat().st_mtime
-                except FileNotFoundError:
-                    continue  # vanished between checks; retry the open
-                if age <= _STALE_SECONDS:
-                    raise ValueError(
-                        f"Local {self._name} is busy at {self.path}. Retry after the other "
-                        f"save finishes; a lock left by a crash clears itself after "
-                        f"{int(_STALE_SECONDS)} seconds."
-                    ) from None
-                try:
-                    lock.unlink(missing_ok=True)
-                except OSError:
-                    pass  # raced another taker; retry the open
-                continue
-            os.close(descriptor)
+    @contextmanager
+    def _writer_lock(self):
+        # Independent opens must lock the same inode for its entire lifetime.
+        # Closing the descriptor (including on process exit) releases ownership.
+        if getattr(self._lock_state, "owner", None) == os.getpid():
+            yield
             return
+        fd = None
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            deadline = time.monotonic() + self._lock_timeout
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise ValueError(f"Local {self._name} is busy at {self.path}. "
+                                         "Retry after the other writer finishes.") from None
+                    time.sleep(0.01)
+            self._lock_state.owner = os.getpid()
+            try:
+                yield
+            finally:
+                del self._lock_state.owner
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _for_disk(self, document: dict, current: bytes | None) -> dict:
         if current != self._snapshot:
@@ -437,13 +445,18 @@ class _JSONStore:
         if self.error:
             raise ValueError(self.error)
         document = self._validate(value)
-        lock = self.path.with_suffix(".lock")
-        temporary: str | None = None
-        locked = False
         try:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._acquire_lock(lock)
-            locked = True
+            with self._writer_lock():
+                return self._write_locked(document)
+        except OSError:
+            raise ValueError(
+                f"Cannot save local {self._name} at {self.path}. "
+                "Nothing was changed; check directory permissions and free disk space, then retry."
+            ) from None
+
+    def _write_locked(self, document: dict) -> bool:
+        temporary: str | None = None
+        try:
             current = self._read()
             published = self._for_disk(document, current)
             try:
@@ -465,19 +478,13 @@ class _JSONStore:
                 )
             os.replace(temporary, self.path)
             temporary = None
-        except OSError:
-            raise ValueError(
-                f"Cannot save local {self._name} at {self.path}. "
-                "Nothing was changed; check directory permissions and free disk space, then retry."
-            ) from None
         finally:
             # Cleanup must not turn a successful replace into a reported failed save.
-            for artifact in (temporary, lock if locked else None):
-                if artifact is not None:
-                    try:
-                        Path(artifact).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            if temporary is not None:
+                try:
+                    Path(temporary).unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._snapshot = data
         self.document = document
         return published is not document and published != document
@@ -548,9 +555,17 @@ class _CredentialStore(_JSONStore):
                 for group in ("postgres_profiles", "d1_profiles") for profile in document[group]
                 if profile["credential_ref"] is not None}
 
-    def _commit(self, disk: dict, runtime: dict) -> None:
+    def _commit(self, disk: dict, runtime: dict, pending: list[tuple[dict, str, str, str | None]]) -> None:
+        self._validate(disk)  # Validate every profile before writing the first vault entry.
+        created: set[str] = set()
+        try:
+            for metadata, field, payload, previous_ref in pending:
+                metadata[field] = self._reference_for(payload, previous_ref, created)
+            self._save(disk)
+        except Exception:
+            self._discard(created)
+            raise
         previous = self._references(self._disk)
-        self._save(disk)
         self._disk = self.document
         self.document = deepcopy(runtime)
         self._discard(previous - self._references(self._disk))
@@ -631,18 +646,10 @@ class MemoryStore(_CredentialStore):
                         _text(profile[secret], "D1 API token", nonempty=True)
                     metadata = {key: value for key, value in profile.items() if key != secret}
                     metadata["credential_ref"] = None
-                    pending.append((metadata, profile[secret], previous.get("credential_ref")))
+                    pending.append((metadata, "credential_ref", profile[secret], previous.get("credential_ref")))
                 disk[group].append(metadata)
                 runtime[group].append(profile)
-        _memory_document(disk)
-        created: set[str] = set()
-        try:
-            for metadata, payload, previous in pending:
-                metadata["credential_ref"] = self._reference_for(payload, previous, created)
-            self._commit(disk, runtime)
-        except Exception:
-            self._discard(created)
-            raise
+        self._commit(disk, runtime, pending)
         if not any(profile.get("credentials_missing") and profile.get("remember") is not False
                    for group in ("postgres_profiles", "d1_profiles") for profile in runtime[group]):
             self._clear_missing()
@@ -698,15 +705,7 @@ class SettingsStore(_CredentialStore):
                     profile["config"][field] = None
                     if profile["remember"]:
                         pending.append((profile["config"], field, payload, reference))
-        _settings_document(disk)
-        created: set[str] = set()
-        try:
-            for config, field, payload, reference in pending:
-                config[field] = self._reference_for(payload, reference, created)
-            self._commit(disk, runtime)
-        except Exception:
-            self._discard(created)
-            raise
+        self._commit(disk, runtime, pending)
         self.missing_ai_credentials = missing
         if not missing:
             self._clear_missing()
@@ -840,12 +839,14 @@ def _workspace_document(value: object) -> dict:
             fields.add("dbt_views")
             raw_views = page["dbt_views"]
             names = {"project_dir", "sql", "jinja"}
-            optional = {"render_only", "artifact_key"} & raw_views.keys() if isinstance(raw_views, dict) else set()
+            optional = {"render_only", "artifact_key", "authored"} & raw_views.keys() if isinstance(raw_views, dict) else set()
             views = _record(raw_views, names | optional, "query page dbt views")
             for name in names:
                 _text(views[name], f"query page dbt {name}", nonempty=name == "project_dir")
             if "artifact_key" in views:
                 _text(views["artifact_key"], "query page dbt artifact key")
+            if "authored" in views:
+                _text(views["authored"], "query page authored dbt text")
             if "render_only" in views and type(views["render_only"]) is not bool:
                 raise ValueError("invalid query page dbt preview mode")
         if isinstance(page, dict) and "dbt_file" in page:
@@ -1065,23 +1066,46 @@ def _merge_history(base, local, remote):
     return _choose(base, local, remote, "query history")
 
 
+def _endpoint(page):
+    if page is not _ABSENT and (link := page.get("dbt_file")):
+        return Path(link["project_dir"]), Path(link["path"])
+    return None
+
+
+@dataclass
+class _RecoveredPage:
+    draft: dict
+    moved: dict | None  # The original ID now belongs to the committed destination.
+
+    def detach(self, page):
+        return {**{k: v for k, v in page.items() if k != "dbt_file"},
+                "id": self.draft["id"], "title": self.draft["title"]}
+
+
 def _merge_workspace(base, local, remote, recovered):
     def recover_page(before, ours, page, name):
+        old = _endpoint(before)
+        moved = old is not None and _endpoint(page) not in (old, None)
         if ours is _ABSENT or page is _ABSENT:
             survivor = page if ours is _ABSENT else ours
             if {**before, "cursor": survivor["cursor"]} == survivor:
                 return _ABSENT  # cursor movement doesn't undo a deletion
             if page is _ABSENT:
                 raise _DeletedPage(name)
+            if moved:
+                return page  # A stale deletion must not unlink a committed move.
         # A recovered buffer must never autosave to the original dbt project file.
-        copy = {k: v for k, v in page.items() if k != "dbt_file"}
-        name = page["title"] or page.get("dbt_file", {}).get("path") or "Query"
-        recovered.append({**copy, "id": uuid4().hex, "title": f"Recovered: {name}"})
-        return ours
+        stale_link = moved and _endpoint(ours) != _endpoint(page)
+        losing = ours if stale_link else page
+        copy = {k: v for k, v in losing.items() if k != "dbt_file"}
+        title = losing["title"] or losing.get("dbt_file", {}).get("path") or "Query"
+        recovered.append(_RecoveredPage({**copy, "id": uuid4().hex, "title": f"Recovered: {title}"},
+                                        page if stale_link else None))
+        return page if stale_link else ours
 
     before, ours, theirs = ({p["id"]: p for p in doc["pages"]} for doc in (base, local, remote))
     merged_pages = _merge_records(before, ours, theirs, "query page", _merge_page, recover_page)
-    merged_pages.update((page["id"], page) for page in recovered)
+    merged_pages.update((r.draft["id"], r.draft) for r in recovered)
     result = dict(remote)
     result["pages"] = list(merged_pages.values())
     for field, combine in (("sources", None), ("chats", None), ("source_workspaces", _merge_state),
@@ -1093,6 +1117,11 @@ def _merge_workspace(base, local, remote, recovered):
     # but rehydrate mirrors from the winning records, never its stale buffer.
     selection = local
     page_id = local["document_id"]
+    redirected = {r.moved["id"]: r.draft["id"] for r in recovered if r.moved is not None}
+    if page_id in redirected:
+        selection = {**local, "document_id": redirected[page_id]}
+    if redirected:
+        result["source_workspaces"] = _redirect_bookmarks(result["source_workspaces"], redirected)
     if page_id not in merged_pages and page_id in ours:
         selection = remote  # another session deleted the local selection
     for key in ("source", "dialect", "document_id", "cursor", "document", "active_view", "explorer_tab"):
@@ -1120,6 +1149,11 @@ def _merge_workspace(base, local, remote, recovered):
     return result
 
 
+def _redirect_bookmarks(states, redirected):
+    return {key: {**state, "document_id": redirected[state["document_id"]]}
+            if state["document_id"] in redirected else state for key, state in states.items()}
+
+
 def _empty_workspace() -> dict:
     return {
         "version": 1, "document": None, "document_id": "", "cursor": [0, 0],
@@ -1132,11 +1166,13 @@ def _empty_workspace() -> dict:
 class WorkspaceStore(_JSONStore):
     """Autosaved drafts and histories; never executable state or credentials."""
 
+    _lock_timeout = 0.5  # Let ordinary concurrent autosaves take turns.
+
     def __init__(self, data_dir: Path | None = None) -> None:
         super().__init__(data_dir, "workspace", _empty_workspace(), _workspace_document)
         self._local_base: dict | None = None
         self._recovery: _JSONStore | None = None
-        self._recovered_pages: list[dict] = []
+        self._recovered_pages: list[_RecoveredPage] = []
 
     def _decode(self, data: bytes) -> dict:
         try:
@@ -1145,17 +1181,36 @@ class WorkspaceStore(_JSONStore):
             # Even syntactically valid JSON can put a list in an enum field.
             raise ValueError("invalid workspace field type") from exc
 
-    def _acquire_lock(self, lock: Path) -> None:
-        # Let two autosaves that arrive together take turns, without waiting
-        # indefinitely for a hung writer or changing credential-store semantics.
-        deadline = time.monotonic() + 0.5
-        while True:
-            try:
-                return super()._acquire_lock(lock)
-            except ValueError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.01)
+    @contextmanager
+    def guard_file_move(self, home: str, source: str, destination: str, pages: list[dict]):
+        """Exclude other publishers from endpoint approval through link publication."""
+        if self.error:
+            raise ValueError(self.error)
+        endpoints = {(Path(home), Path(source)), (Path(home), Path(destination))}
+
+        def affected(inventory):
+            return {p["id"]: (p["dbt_file"], p["document"], p.get("dbt_views"), p["source"], p["dialect"])
+                    for p in inventory if _endpoint(p) in endpoints}
+
+        with self._writer_lock():
+            current = self._read()
+            if current is None:
+                if self._snapshot is not None:
+                    raise ValueError(f"Workspace removed outside this session at {self.path}. Restore it before moving files.")
+                durable = []
+            else:
+                durable = self._latest_workspace(current)["pages"]
+            if affected(durable) != affected(pages):
+                raise ValueError("A linked page for this move changed in another workspace session. "
+                                 "Reopen the workspace and review the move again.")
+            yield
+
+    def _latest_workspace(self, current: bytes) -> dict:
+        try:
+            return self._decode(current)
+        except (ValueError, RecursionError):
+            raise ValueError(f"Invalid workspace changed outside this session at {self.path}. "
+                             "Nothing was overwritten; repair the file and retry.") from None
 
     def _for_disk(self, document: dict, current: bytes | None) -> dict:
         if current == self._snapshot and self._local_base is None:
@@ -1163,11 +1218,7 @@ class WorkspaceStore(_JSONStore):
         if current is None:
             raise ValueError(f"Workspace removed outside this session at {self.path}. "
                              "Restore the file before retrying; your draft is still open.")
-        try:
-            remote = self._decode(current)
-        except (ValueError, RecursionError):
-            raise ValueError(f"Invalid workspace changed outside this session at {self.path}. "
-                             "Nothing was overwritten; repair the file and retry.") from None
+        remote = self._latest_workspace(current)
         base = self._local_base
         if base is None:
             base = self._decode(self._snapshot) if self._snapshot is not None else _empty_workspace()
@@ -1192,13 +1243,30 @@ class WorkspaceStore(_JSONStore):
         self._local_base = deepcopy(self.document) if diverged else None
 
     def include_recovered_pages(self, workspace: dict) -> dict:
-        """Expose committed recovery copies without replacing any live editor state."""
-        pages = self._recovered_pages
-        if not pages:
+        """Adopt recovery identities without losing changes staged during this save."""
+        recovered = self._recovered_pages
+        if not recovered:
             return workspace
         self._recovered_pages = []
-        # Only a Session adopting the pages should ever be able to delete them
-        # on its next save. Other clients can keep submitting their private view.
-        self._local_base["pages"].extend(deepcopy(pages))
-        self.document = {**self.document, "pages": [*self.document["pages"], *pages]}
-        return {**workspace, "pages": [*workspace["pages"], *pages]}
+        moved = {r.moved["id"]: r for r in recovered if r.moved is not None}
+        redirected = {key: r.draft["id"] for key, r in moved.items()}
+
+        def adopt(document):
+            pages = []
+            missing = set(moved)
+            for page in document["pages"]:
+                if (conflict := moved.get(page["id"])) is not None:
+                    pages.extend((conflict.moved, conflict.detach(page)))
+                    missing.remove(page["id"])
+                else:
+                    pages.append(page)
+            # Closing a stale editor during publication deletes its draft only.
+            pages.extend(moved[key].moved for key in missing)
+            pages.extend(r.draft for r in recovered if r.moved is None)
+            return {**document, "pages": pages,
+                    "document_id": redirected.get(document["document_id"], document["document_id"]),
+                    "source_workspaces": _redirect_bookmarks(document["source_workspaces"], redirected)}
+
+        self.document = adopt(self.document)
+        self._local_base = deepcopy(self.document)
+        return adopt(workspace)

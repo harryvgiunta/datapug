@@ -153,7 +153,7 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
     second = "SELECT unknown_column FROM data"
     drafts, feedback = [], []
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         assert max_output_tokens == client.CHAT_OUTPUT_TOKENS  # Repairs use the long-form budget too.
         on_usage("request", None)
         on_usage("usage", client.AIUsage(total_tokens=10))
@@ -214,7 +214,7 @@ async def test_unusable_repair_preserves_last_query_for_manual_edit(session, mon
     draft = "SELECT 'unterminated"
     answers = iter([f"```sql\n{draft}\n```", "No replacement."])
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         answer = next(answers, None)
         if answer is None:
             # Even a provider ignoring the empty tool list cannot save a function.
@@ -265,7 +265,7 @@ async def test_hover_conversation_tab_paints_literal_details(session):
 async def test_switch_close_reopen_preserves_running_request_and_drafts(session, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         started.set()
         await release.wait()
         answer = "```sql\nSELECT 2\n```"
@@ -380,7 +380,7 @@ async def test_actual_tool_stages_and_retry_status_without_timers(session, monke
         observed.append((name, chat.stage, chat.status_text))
         return await original_tool(context, name, arguments)
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         yield AIEvent("status", "Retrying AI request in 1s (2/3).")
         retrying.set()
         await release.wait()
@@ -413,7 +413,7 @@ async def test_actual_tool_stages_and_retry_status_without_timers(session, monke
 async def test_cancel_and_provider_error_remain_honest(session, monkeypatch):
     started = asyncio.Event()
 
-    async def pending(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def pending(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         on_usage("request", None)
         started.set()
         await asyncio.Event().wait()
@@ -435,7 +435,7 @@ async def test_cancel_and_provider_error_remain_honest(session, monkeypatch):
         assert session.ai_usage()["chat"]["requests"] == 1
         assert session.ai_usage()["chat"]["usage_requests"] == 0
 
-        async def failing(config, messages, tools, callback, *, max_output_tokens, on_usage):
+        async def failing(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
             raise client.AIError("The AI connection failed. Retry manually.")
             yield AIEvent("text", "unreachable")
 
@@ -453,7 +453,7 @@ async def test_provider_roundtrip_revokes_chat_tools_and_redacts_headers(session
     started, release = asyncio.Event(), asyncio.Event()
     session.update_settings(ai=replace(session.ai_config, headers="X-Device: synthetic-header-secret"))
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         yield AIEvent("diagnostic", "Gateway echoed synthetic-header-secret")
         started.set()
         await release.wait()
@@ -489,7 +489,7 @@ async def test_chat_reasoning_override_restores_and_does_not_mutate_provider_def
                             ai_test_queries=False)
     observed = []
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
         observed.append((config.thinking_level, config.reasoning_effort))
         on_usage("request", None)
         on_usage("usage", client.AIUsage(2, 3, 5))
@@ -618,3 +618,152 @@ async def test_streamed_dataset_batch_after_schema_and_clarification(session, mo
             assert prefix not in chat.transcript and prefix in chat.diagnostics.text
             assert "Completed clarification answers were retained" in chat.messages[-1]["content"]
             assert json.loads(chat.messages[-2]["content"]) == {"answer": "All"}
+
+
+@async_test
+async def test_queued_reads_rechecked_after_user_question_before_dispatch(session, monkeypatch):
+    session.update_settings(ai_allow_sample_data=True, ai_allow_query_execution=True)
+    app = ConversationHost(session)
+    arrived = asyncio.Event()
+    pending = AIChats._ask_user
+
+    async def question(manager, *args):
+        arrived.set()
+        return await pending(manager, *args)
+
+    payloads = []
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            calls = [tool_call("sample_rows", '{"table":"data"}', id="sample"),
+                     tool_call("schema", '{"table":"data"}', index=1, id="schema"),
+                     tool_call("test_query", '{"text":"SELECT label FROM data"}', index=2, id="query"),
+                     tool_call("ask_user", json.dumps({"question": "Which?", "options": [
+                         {"label": "First"}, {"label": "Last"}]}), index=3, id="ask")]
+            return stream_response(event(delta(tools=calls, finish="tool_calls")), b"data: [DONE]\n\n")
+        return stream_response(completed("Finished."))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(AIChats, "_ask_user", question)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot)
+        await asyncio.wait_for(arrived.wait(), 3)
+        assert len(payloads) == 1 and chat.question is not None
+        session.update_settings(ai_allow_sample_data=False, ai_allow_schema_refreshes=False)
+        assert app.ai_chats.answer_question(chat, "First")
+        await app.workers.wait_for_complete()
+        assert len(payloads) == 2 and chat.status == "idle"
+        receipts = {m["tool_call_id"]: json.loads(m["content"]) for m in payloads[1]["messages"] if m["role"] == "tool"}
+        assert set(receipts["sample"]) == set(receipts["schema"]) == {"error"}
+        assert "disabled" in receipts["sample"]["error"] and "disabled" in receipts["schema"]["error"]
+        assert receipts["query"]["executed"] and receipts["query"]["row_count"] > 0 and "rows" not in receipts["query"]
+        assert receipts["ask"] == {"answer": "First"}
+
+
+@async_test
+async def test_streamed_key_never_reaches_chat_widgets_proposal_or_storage(session, monkeypatch):
+    session.update_settings(ai_auto_accept=True, ai_test_queries=False)
+    secret = session.ai_config.api_key
+    prefix = "```sql\nSELECT '"
+    def respond(request):
+        return stream_response(event(delta(prefix + secret[:4])), event(delta(secret[4:])), completed("'\n```"))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    app = ConversationHost(session)
+    drawn = []
+    draw = AIPanel._draw_chat
+    def observe(panel):
+        draw(panel)
+        if panel.chat:
+            drawn.append(panel.chat.partial)
+
+    monkeypatch.setattr(AIPanel, "_draw_chat", observe)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot)
+        await app.workers.wait_for_complete()
+        assert prefix in drawn and all(secret[:4] not in text for text in drawn)
+        assert chat.status == "error" and "credential" in chat.status_text and not chat.proposal
+        assert not app.applied and not chat.messages
+        assert secret not in chat.diagnostics.text + chat.transcript + str(app.query_one("#ai-transcript", Static).content)
+        assert secret not in json.dumps(session.load_chats())
+
+
+@async_test
+async def test_rejected_move_steering_supersedes_delayed_response(session, monkeypatch):
+    from d8r.ai.dbt_move import requested_file_move
+
+    session.update_settings(ai_auto_accept=True, ai_test_queries=False)
+    started, release = asyncio.Event(), asyncio.Event()
+    async def provider(config, messages, tools, callback, **options):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            pass  # A delayed completion still must not publish against this generation.
+        text = "```sql\nSELECT 99\n```"
+        messages.append({"role": "assistant", "content": text})
+        yield AIEvent("text", text)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot)
+        await asyncio.wait_for(started.wait(), 2)
+        generation = chat.generation
+        def reject(target, *, ask_user, save_guard, user_request):
+            requested_file_move(user_request, "models/orders.sql")
+            pytest.fail("Compound move should be rejected")
+
+        monkeypatch.setattr(app, "dbt_ai_context", reject, raising=False)
+        target = replace(app.target(), dbt_home="project")
+        assert not app.ai_chats.start(chat, target, "Move this file into models/survey and move models/a.py into models/old")
+        assert chat.generation != generation and chat.worker is None
+        release.set()
+        try:
+            await app.workers.wait_for_complete()
+        except WorkerCancelled:
+            pass
+        assert app.query_one("#editor", TextArea).text == "SELECT 1"
+        assert not app.applied and not chat.proposal and "SELECT 99" not in chat.transcript
+
+
+@pytest.mark.parametrize("authorize", [False, True])
+@async_test
+async def test_immediate_function_edit_requires_explicit_named_turn(session, tmp_path, monkeypatch, authorize):
+    session.update_settings(ai_auto_accept=False)
+    session.save_fn("by_id", "", "SELECT 1", "Original")
+    requests = []
+    def respond(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if len(requests) == 1:
+            assert ("save_function" in [t["function"]["name"] for t in payload["tools"]]) == authorize
+            args = json.dumps({"name": "by_id", "original_name": "by_id", "parameters": [],
+                               "body": "SELECT 2", "description": "Edited"})
+            return stream_response(event(delta(tools=[tool_call("save_function", args)], finish="tool_calls")),
+                                   b"data: [DONE]\n\n")
+        assert json.loads(payload["messages"][-1]["content"])["saved"] == authorize
+        return stream_response(completed("Finished."))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot, "Save function by_id" if authorize else "Review by_id. Preview edits only.")
+        await app.workers.wait_for_complete()
+        assert len(requests) == 2 and chat.status == "idle"
+        assert not app.applied and not session.history
+        assert app.query_one("#editor", TextArea).text == "SELECT 1"
+    restored = Session(session.sources, data_dir=tmp_path / "chat-state")
+    assert restored.functions_for()["by_id"].body == ("SELECT 2" if authorize else "SELECT 1")
+
+
+@async_test
+async def test_draft_containing_configured_credential_is_not_persisted_or_sent(session, monkeypatch):
+    monkeypatch.setattr(client, "create_client", lambda _: pytest.fail("Credential-bearing prompt was dispatched"))
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        secret = session.ai_config.api_key
+        chat = await send(app, pilot, "Do not send " + secret)
+        app.panel._flush_chat()
+        assert not chat.worker and not chat.transcript and "credential" in chat.status_text
+        assert "credential" in chat.save_error and secret not in json.dumps(session.load_chats())

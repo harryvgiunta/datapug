@@ -7,10 +7,11 @@ import threading
 
 import httpx
 import pytest
-from textual.widgets import Button, TabbedContent, TextArea, Tree
+from textual.widgets import Button, Static, TabbedContent, TextArea, Tree
 
 from d8r.ai import client
 from d8r.ai.dbt import DbtAIContext
+from d8r.ai.dbt_move import requested_file_move
 from d8r.dbt import DbtError
 from d8r.dbt_files import DbtFile
 from d8r.tui.app import D8RApp
@@ -116,9 +117,14 @@ def test_yaml_file_tool_applies_without_model_or_sql_fence(tmp_path, monkeypatch
 
     def respond(messages, tools):
         if messages[-1]["role"] == "user":
-            return calls(("read_dbt_yaml", {"path": path}))
+            # Only the structured call authorizes the read, even if the provider echoes another path.
+            return stream_response(event(delta("Checking the selector.\n<fun")),
+                                   event(delta('ction_calls><invoke name="read_dbt_yaml">wrong.yml</invoke></function_calls>')),
+                                   event(delta(tools=[tool_call("read_dbt_yaml", json.dumps({"path": path}))], finish="tool_calls")),
+                                   b"data: [DONE]\n\n")
         result = json.loads(messages[-1]["content"])
         if "text" in result:
+            assert messages[-2]["content"] == "Checking the selector.\n"
             assert result["text"] == original
             return calls(("edit_dbt_yaml", {"path": path, "old_text": "description: Old", "new_text": "description: Reviewed"}))
         assert result["pending_apply"] and not result["saved"]
@@ -139,7 +145,50 @@ def test_yaml_file_tool_applies_without_model_or_sql_fence(tmp_path, monkeypatch
             assert app.query_one("#ai-apply", Button).disabled
             assert file.read_text() == app.editor.text == original.replace("Old", "Reviewed")
             assert app.query_one("#yaml-form").display and tree.cursor_node.data == field
+            transcript = str(app.query_one("#ai-transcript", Static).content)
+            assert "The selector description is ready for review." in transcript and "<invoke" not in transcript
+            assert "wrong.yml" not in json.dumps(app.session.load_chats()[app.ai_panel.chat.id])
             assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_printed_yaml_read_is_hidden_in_live_and_saved_chat(tmp_path, monkeypatch):
+    home = project(tmp_path)
+    path = "selectors.yaml"
+    original = "selectors: []\n"
+    file = put(home, path, original)
+
+    async def scenario():
+        paused, release = asyncio.Event(), asyncio.Event()
+
+        class PrintedCall(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield event(delta("Checking the selector.\n<to"))
+                yield event(delta('ol_call><function_calls><invoke name="read_dbt_yaml">selectors.yaml</invoke>'))
+                paused.set()
+                await release.wait()
+                yield completed("</function_calls></tool_call>")
+
+        provider(monkeypatch, lambda *_: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=PrintedCall()))
+        app = project_app(tmp_path, home)
+        async with app.run_test(size=(155, 60)) as pilot:
+            app.open_dbt_file(str(home), path)
+            sending = asyncio.create_task(send(app, pilot, "Inspect my selector"))
+            try:
+                await asyncio.wait_for(paused.wait(), 5)
+                visible = app.query_one("#ai-transcript", Static)
+                assert str(visible.content).endswith("Assistant: Checking the selector.\n")
+            finally:
+                release.set()
+                await sending
+            chat = app.ai_panel.chat
+            assert chat.status == "error" and "structured tool call" in chat.status_text
+            assert "<tool_call" not in str(visible.content) and "read_dbt_yaml" not in str(visible.content)
+            saved = app.session.load_chats()[chat.id]
+            assert "read_dbt_yaml" not in saved["transcript"] and not saved["messages"]
+            assert app.query_one("#ai-input", TextArea).text == "Inspect my selector"
+            assert app.query_one("#ai-apply", Button).disabled and file.read_text() == original
 
     asyncio.run(scenario())
 
@@ -171,7 +220,7 @@ def test_explicit_model_config_uses_pinned_workspace_preference(tmp_path):
     state = session.workspace["source_workspaces"][session.source_key()]
     state["dbt_preferences"] = {"config_header": True, "source_ctes": True, "final_cte": True}
     ctx = DbtAIContext(session, session.active_id, None, str(home), DbtFile("", ""), None, None,
-                       ask_user=None, save_guard=lambda: None, read_file=lambda project, path: project.read(path))
+                       move_request=None, ask_user=None, save_guard=lambda: None, read_file=lambda project, path: project.read(path))
     model = "{{ config(materialized='table') }}\nwith final as (select 1) select * from final\n"
     proposal = ctx.read_proposal("```sql\n" + model + "```")
     assert proposal is not None and proposal.dbt_document == model
@@ -180,10 +229,11 @@ def test_explicit_model_config_uses_pinned_workspace_preference(tmp_path):
     assert ctx.validate_replacement(proposal) is not None
 
 
-def scratch(tmp_path, home, *, reader=None, document="select 1", user_request=""):
+def scratch(tmp_path, home, *, reader=None, document="select 1", user_request="", review_files=None):
     session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
     return DbtAIContext(session, session.active_id, None, str(home), DbtFile(document, ""), None, None,
-                        ask_user=None, save_guard=lambda: None,
+                        move_request=requested_file_move(user_request, None), ask_user=None,
+                        save_guard=lambda: None, review_files=review_files,
                         read_file=reader or (lambda project, path: project.read(path, missing=True)), user_request=user_request)
 
 
@@ -281,3 +331,24 @@ def test_project_disable_during_read_withholds_yaml_and_revokes_turn(tmp_path):
         assert file.read_text() == "notes: private-content\n"
 
     asyncio.run(scenario())
+
+
+def test_binding_review_sees_late_unpublished_drafts(tmp_path):
+    home = project(tmp_path)
+    original = 'sources: [{name: hr, schema: raw, tables: [{name: staff}]}]\n'
+    properties = put(home, 'models/team.yaml', original)
+    live = {}
+
+    def reader(project, path):
+        return live[path] if path in live else project.read(path, missing=True)
+
+    ctx = scratch(tmp_path, home, review_files=lambda: (reader, live.keys()))
+    receipt = asyncio.run(invoke(ctx, 'stage_dbt_source', schema='raw', table='staff'))
+    proposal = ctx.read_proposal('```sql\nselect * from ' + receipt['source_expression'] + '\n```')
+    assert proposal is not None and not proposal.dbt_drafts and ctx.validate_replacement(proposal) is None
+    path = 'models/new.yml'
+    live[path] = DbtFile('models: [{name: independent}]', '')
+    assert ctx.validate_replacement(proposal) is None
+    live[path] = DbtFile('sources: [{name: other, schema: raw, tables: [{name: staff}]}]', '')
+    assert ctx.validate_replacement(proposal) is not None
+    assert properties.read_bytes() == original.encode() and not (home / path).exists()

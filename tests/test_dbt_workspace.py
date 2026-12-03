@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import socket
-import subprocess
 import sys
 
 import httpx
@@ -68,8 +66,12 @@ async def select(tree, pilot, data):
 async def follow(app, pilot, line, column):
     await pilot.pause()  # Wait for the previous page's editor and toolbar layout to settle.
     editor = app.editor
+    page = app._document_identity
     await pilot.click(editor, offset=(editor.gutter.left + editor.gutter_width + column, editor.gutter.top + line), control=True)
-    await pilot.pause()
+    async with asyncio.timeout(5):
+        while app._document_identity == page:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
 
 
 def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
@@ -572,22 +574,17 @@ def test_open_model_previews_and_runs_jinja_without_rewriting_file(tmp_path, par
     asyncio.run(scenario())
 
 
-def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path):
-    git = shutil.which("git")
-    if git is None:
-        pytest.skip("Git is not installed")
-    root = project(tmp_path)
+def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkeypatch):
+    directory, git = repo
+    root = project(directory)
     model = put(root, "models/current.sql", "select 1\n")
+    caller_index = tmp_path / "caller.index"
+    monkeypatch.setenv("GIT_INDEX_FILE", str(caller_index))
 
-    def run(*args):
-        subprocess.run([git, *args], cwd=root, check=True, capture_output=True)
-
-    run("init", "-q")
-    run("add", "--", "models/current.sql")
-    run("-c", "user.name=Test", "-c", "user.email=dbt@example.invalid", "-c", "commit.gpgsign=false",
-        "commit", "--no-verify", "-qm", "baseline")
+    git("add", "--", "models/current.sql", cwd=root)
+    git("commit", "-qm", "baseline", cwd=root)
     model.write_text("select 2\n", newline="\n")
-    run("add", "--", "models/current.sql")
+    git("add", "--", "models/current.sql", cwd=root)
     model.write_text("select 3\n", newline="\n")
 
     async def scenario():
@@ -615,6 +612,7 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path):
             assert model.read_text() == "select 4\n"
 
     asyncio.run(scenario())
+    assert not caller_index.exists()
 
 
 def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypatch):
@@ -629,7 +627,7 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
     reply += "\n```json\n" + json.dumps({"kind": "dbt", "tests": names, "edit_model": True,
                                         "description": "Synthetic order fields"}) + "\n```"
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage):
+    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result=None):
         messages.append({"role": "assistant", "content": reply})
         yield AIEvent("text", reply)
 

@@ -141,6 +141,32 @@ def test_byte_boundaries_multiline_events_and_multiple_streamed_tools(transport)
     assert len(requests) == 2
 
 
+@pytest.mark.parametrize(("opener", "finish"), [
+    ("<tool_call>", "stop"), ("<function_calls>", "tool_calls"), ('<invoke name="read_dbt_yaml">', "stop"),
+    ("<antml:function_calls>", "stop"), ("<\uff5cDSML\uff5cfunction_calls>", "stop"),
+])
+def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, finish):
+    prose = "Checking the project.\n"
+    raw = opener + '<invoke name="read_dbt_yaml">private.yml</invoke>\n```sql\nSELECT 42\n```'
+    requests = transport(lambda _: stream_response(event(delta(prose)), *(event(delta(c)) for c in raw),
+                                                  event(delta(finish=finish)), b"data: [DONE]\n\n"))
+    messages, events = [], []
+    with pytest.raises(ai.AIError, match="structured tool call"):
+        asyncio.run(collect(messages, tools=TOOLS, events=events))
+    assert "".join(e.text for e in events if e.kind == "text") == prose
+    assert all("private.yml" not in e.text for e in events)
+    assert not messages and len(requests) == 1
+
+
+def test_literal_tool_examples_and_sql_comparisons_stream_unchanged(transport):
+    answer = ('The `<invoke name="read_dbt_yaml">` tag is text.\n```sql\n'
+              "SELECT '<function_calls>' WHERE 1 < 2\n```\n<tool_callback> is not a call. A trailing <")
+    transport(lambda _: stream_response(*(event(delta(c)) for c in answer), completed("")))
+    messages = []
+    events = asyncio.run(collect(messages, tools=TOOLS))
+    assert "".join(e.text for e in events if e.kind == "text") == messages[-1]["content"] == answer
+
+
 def test_full_completion_url_and_keyless_local_provider(transport):
     def handler(request):
         assert str(request.url) == "http://localhost:8080/v1/chat/completions"
@@ -990,3 +1016,55 @@ def test_truncated_response_still_reports_final_usage(transport):
     with pytest.raises(ai.AIError, match="finish_reason=length"):
         asyncio.run(collect([], on_usage=lambda *args: observed.append(args)))
     assert observed == [("request", None), ("usage", ai.AIUsage(total_tokens=42))]
+
+
+@pytest.mark.parametrize("source", ["api-key", "header", "bearer-token"])
+def test_split_credentials_never_enter_stream_diagnostics_or_history(transport, source):
+    config = (CONFIG if source == "api-key" else replace(CONFIG, api_key="", headers=(
+        "X-Device: " if source == "header" else "Authorization: Bearer ") + SECRET))
+    transport(lambda _: stream_response(event(delta("Safe prose. ")),
+                                        *(event(delta(ch)) for ch in SECRET), completed(".")))
+    messages, events = [], []
+    with pytest.raises(ai.CredentialEcho):
+        asyncio.run(collect(messages, config=config, events=events))
+    assert "".join(e.text for e in events if e.kind == "text") == "Safe prose. "
+    assert all(SECRET not in e.text for e in events) and not messages
+
+
+def test_credential_in_later_structured_arguments_prevents_entire_batch(transport):
+    escaped = "".join(f"\\u{ord(ch):04x}" for ch in SECRET)
+    calls = [tool_call(), tool_call("ask_user", '{"question":"' + escaped + '"}', index=1, id="q")]
+    transport(lambda _: stream_response(event(delta(tools=calls, finish="tool_calls")), b"data: [DONE]\n\n"))
+    events, messages = [], []
+    with pytest.raises(ai.CredentialEcho):
+        asyncio.run(collect(messages, tools=TOOLS, events=events))
+    assert not messages and not any("Executing tool" in e.text or escaped in e.text for e in events)
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_oversized_serialized_initial_request_is_not_dispatched(transport, monkeypatch, history):
+    monkeypatch.setattr(ai, "MAX_REQUEST_BYTES", 1024)
+    requests = transport(lambda _: pytest.fail("Oversized request reached the provider"))
+    messages = ([{"role": "system", "content": "\u754c" * 400}] if not history else
+                [{"role": role, "content": "x" * 90} for _ in range(6) for role in ("user", "assistant")])
+    original = deepcopy(messages)
+    usage = []
+    with pytest.raises(ai.AIError, match="conversation size limit"):
+        asyncio.run(collect(messages, on_usage=lambda *args: usage.append(args)))
+    assert not requests and not usage and messages == original
+
+
+def test_tool_round_cannot_dispatch_oversized_history_or_split_exchange(transport, monkeypatch):
+    monkeypatch.setattr(ai, "MAX_REQUEST_BYTES", 4096)
+    requests = transport(lambda _: stream_response(event(delta(tools=[tool_call()], finish="tool_calls")),
+                                                  b"data: [DONE]\n\n"))
+    async def lookup(name, args):
+        return "x" * 4096
+
+    messages: list[dict] = [{"role": "user", "content": "Read metadata"}]
+    with pytest.raises(ai.AIError, match="conversation size limit"):
+        asyncio.run(collect(messages, tools=TOOLS, callback=lookup))
+    assert len(requests) == 1
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+    assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"]
+    assert len(messages[2]["content"]) == 4096

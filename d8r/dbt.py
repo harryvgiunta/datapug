@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 _JINJA_OPEN = re.compile(r"\{[{%#]")
 _NO_DEFAULT = object()
 _JINJA_PART = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{}'"]''', re.DOTALL)
+_MAX_PROJECT_FILE = 2 * 1024 * 1024
+_MAX_YAML_NODES = 40_000
+_MAX_YAML_DEPTH = 128
 _MAX_ARTIFACT = 32 * 1024 * 1024
 _ARTIFACT_SCHEMA = re.compile(r"https://schemas\.getdbt\.com/dbt/manifest/v(?:[4-9]|1\d)\.json\Z")
 
@@ -67,7 +70,26 @@ def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool 
 
 
 class _UniqueLoader(yaml.SafeLoader):
-    pass
+    def get_single_node(self):
+        node = super().get_single_node()
+        # Charge each alias occurrence: SafeLoader expands merge keys before
+        # constructing mappings. A small graph can describe enormous work.
+        pending = [(node, 0)] if node is not None else []
+        count = len(pending)
+        while pending:
+            current, depth = pending.pop()
+            mapping = isinstance(current, yaml.MappingNode)
+            if not mapping and not isinstance(current, yaml.SequenceNode):
+                continue
+            count += len(current.value) * (2 if mapping else 1)
+            if count > _MAX_YAML_NODES or depth >= _MAX_YAML_DEPTH:
+                raise yaml.MarkedYAMLError(problem="Document exceeds the YAML analysis limit.",
+                                           problem_mark=current.start_mark)
+            if mapping:
+                pending.extend((child, depth + 1) for pair in current.value for child in pair)
+            else:
+                pending.extend((child, depth + 1) for child in current.value)
+        return node
 
 
 def _mapping(loader: _UniqueLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
@@ -88,9 +110,13 @@ _UniqueLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
 def _yaml(text: str, path: Path) -> dict:
+    if len(text) > _MAX_PROJECT_FILE:
+        raise DbtError(f"{path.name} exceeds the project YAML size limit.")
     try:
         value = yaml.load(text, Loader=_UniqueLoader)
-    except (yaml.YAMLError, RecursionError) as exc:
+    except DbtError:
+        raise
+    except (yaml.YAMLError, RecursionError, TypeError, ValueError, OverflowError) as exc:
         raise DbtError(f"Invalid YAML in {path.name}: {exc}") from exc
     if not isinstance(value, dict):
         raise DbtError(f"{path.name} must contain a YAML mapping.")
@@ -149,13 +175,18 @@ def _artifact_directory(config: dict, target: DbtTarget | None) -> Path:
     return directory
 
 
-def _read_artifact(path: Path) -> dict:
+def _read_bytes(path: Path, limit: int) -> bytes:
     if not stat.S_ISREG(path.stat().st_mode):
         raise DbtError(f"{path.name} is not a regular file.")
     with path.open("rb") as handle:
-        content = handle.read(_MAX_ARTIFACT + 1)
-    if len(content) > _MAX_ARTIFACT:
-        raise DbtError(f"{path.name} exceeds the offline artifact size limit.")
+        content = handle.read(limit + 1)
+    if len(content) > limit:
+        raise DbtError(f"{path.name} exceeds the offline file size limit.")
+    return content
+
+
+def _read_artifact(path: Path) -> dict:
+    content = _read_bytes(path, _MAX_ARTIFACT)
     try:
         value = json.loads(content.decode("utf-8-sig"))
     except (ValueError, RecursionError):
@@ -222,6 +253,7 @@ class _Relation:
     source: str = ""
     version: Any = None
     latest_version: Any = None
+    database: str = ""
 
     def expression(self) -> str:
         if self.kind == "source":
@@ -382,15 +414,16 @@ class DbtProject:
                 raise
             self.artifact_issue = str(exc)
             self.manifest = {}
+        self.relations: list[_Relation] = []
+        self.nodes: list[dict] = []
+        self._ambiguous_sources: set[tuple[str, str]] = set()
+        source_mappings = self._index()
         key = (sha256(project_yaml.encode("utf-8")).hexdigest(),
-               self.manifest.get("metadata", {}).get("invocation_id", ""))
+               self.dialect, self.manifest.get("metadata", {}).get("invocation_id", ""), source_mappings)
         if target:
             key += (str(target.profiles_dir), target.profile, target.name, target.adapter, target.database,
                     artifact_dir.as_posix())
         self.artifact_key = sha256(json.dumps(key).encode("utf-8")).hexdigest()
-        self.relations: list[_Relation] = []
-        self.nodes: list[dict] = []
-        self._index()
 
     def _artifact_help(self) -> str:
         if self.dbt_target:
@@ -412,12 +445,32 @@ class DbtProject:
     def _read(self, value: str) -> str:
         path = self._path(value)
         try:
-            return path.read_text(encoding="utf-8-sig")
+            limit = _MAX_PROJECT_FILE if path.suffix.lower() in {".yaml", ".yml"} else _MAX_ARTIFACT
+            return _read_bytes(path, limit).decode("utf-8-sig")
         except (OSError, UnicodeError) as exc:
             raise DbtError(f"Cannot read {path.name}: {exc}") from exc
 
-    def _index(self) -> None:
-        source_keys = set()
+    def _literal_source_relation(self, source: dict, table: dict) -> str:
+        parts = [("database", source["database"])] if source.get("database") is not None else []
+        parts += [("schema", source.get("schema", source["name"])),
+                  ("identifier", table.get("identifier", table["name"]))]
+        if not all(_literal(value) for _, value in parts):
+            return ""
+        quoting = {}
+        for owner in (self.project, source, table):
+            policy = owner.get("quoting", {})
+            if not isinstance(policy, dict) or any(not isinstance(value, bool) for value in policy.values()):
+                raise DbtError("Source quoting must be a mapping of literal booleans.")
+            quoting.update(policy)
+        rendered = [quote_identifier(value) if quoting.get(label, True) else value for label, value in parts]
+        if any(len(relation_parts(value, dialect=self.dialect) or ()) != 1 for value in rendered):
+            raise DbtError("An unquoted source identifier is not one SQL identifier; enable quoting or supply a manifest.")
+        return ".".join(rendered)
+
+    def _index(self) -> list[tuple[str, ...]]:
+        manifest_local = set()
+        sources: dict[tuple[str, str], list[_Relation]] = {}
+        provenance = []
         for group in ("nodes", "sources"):
             entries = self.manifest.get(group, {})
             if not isinstance(entries, dict):
@@ -426,35 +479,43 @@ class DbtProject:
                 if not isinstance(node, dict):
                     raise DbtError(f"manifest.json contains an invalid {group} entry.")
                 kind = node.get("resource_type", "source" if group == "sources" else "")
-                if kind == "source":
-                    source_keys.add((node.get("source_name"), node.get("name")))
                 config = node.get("config") or {}
                 if not isinstance(config, dict):
                     raise DbtError("Manifest node config must be an object.")
+                package, name = node.get("package_name"), node.get("name")
+                source_name = node.get("source_name", "")
+                if kind == "source" and package == self.name and _literal(source_name) and _literal(name):
+                    manifest_local.add((source_name, name))
+                    if config.get("enabled") is False:
+                        sources.setdefault((source_name, name), []).append(_Relation("source", package, name, "", source_name))
                 if config.get("enabled") is False:
                     continue
                 if kind in {"model", "test", "analysis", "snapshot"}:
                     self.nodes.append(node)
                 if kind not in {"model", "seed", "snapshot", "source"}:
                     continue
+                if not _literal(package) or not _literal(name) or (kind == "source" and not _literal(source_name)):
+                    continue
                 relation = node.get("relation_name")
-                if not _literal(relation) or relation_parts(relation, dialect=self.dialect) is None:
-                    continue
-                if config.get("materialized") == "ephemeral":
-                    continue
-                package, name = node.get("package_name"), node.get("name")
-                if not _literal(package) or not _literal(name):
-                    continue
-                self.relations.append(_Relation(
-                    "source" if kind == "source" else "ref", package, name, relation,
-                    str(node.get("source_name", "")), node.get("version"), node.get("latest_version"),
-                ))
-        for data in self.yaml_files.values():
+                if (not _literal(relation) or relation_parts(relation, dialect=self.dialect) is None or
+                        config.get("materialized") == "ephemeral"):
+                    relation = ""
+                database = node.get("database") or ""
+                if not isinstance(database, str):
+                    raise DbtError("Manifest node database must be a string.")
+                item = _Relation("source" if kind == "source" else "ref", package, name, relation,
+                                 source_name, node.get("version"), node.get("latest_version"), database)
+                if kind == "source":
+                    sources.setdefault((source_name, name), []).append(item)
+                elif relation:
+                    self.relations.append(item)
+        authored, disabled = set(), set()
+        for path, data in self.yaml_files.items():
             for source in self._entries(data, "sources"):
                 source_name = source.get("name")
                 for table in self._entries(source, "tables"):
                     name = table.get("name")
-                    if (source_name, name) in source_keys:
+                    if not _literal(source_name) or not _literal(name):
                         continue
                     enabled = True
                     for owner in (source, table):
@@ -462,27 +523,43 @@ class DbtProject:
                         if not isinstance(source_config, dict):
                             raise DbtError("Source config must be a mapping.")
                         enabled = source_config.get("enabled", owner.get("enabled", enabled))
-                    if enabled is not True:
+                    key = (source_name, name)
+                    if enabled is False:
+                        disabled.add(key)
                         continue
-                    schema = source.get("schema", source_name)
-                    database = source.get("database")
-                    identifier = table.get("identifier", name)
-                    parts = ([database] if database is not None else []) + [schema, identifier]
-                    if not all(_literal(part) for part in [source_name, name, *parts]):
-                        continue
-                    quoting = {}
-                    for owner in (self.project, source, table):
-                        policy = owner.get("quoting", {})
-                        if not isinstance(policy, dict) or any(not isinstance(value, bool) for value in policy.values()):
-                            raise DbtError("Source quoting must be a mapping of literal booleans.")
-                        quoting.update(policy)
-                    labels = (["database"] if database is not None else []) + ["schema", "identifier"]
-                    rendered = [quote_identifier(part) if quoting.get(label, True) else part
-                                for label, part in zip(labels, parts)]
-                    if any(relation_parts(value, dialect=self.dialect) is None or
-                           len(relation_parts(value, dialect=self.dialect)) != 1 for value in rendered):
-                        raise DbtError("An unquoted source identifier is not one SQL identifier; enable quoting or supply a manifest.")
-                    self.relations.append(_Relation("source", self.name, name, ".".join(rendered), source_name))
+                    if key in authored:
+                        self._ambiguous_sources.add(key)
+                    authored.add(key)
+                    relative = path.relative_to(self.root).as_posix()
+                    try:
+                        relation = self._literal_source_relation(source, table) if enabled is True else ""
+                    except DbtError:
+                        if key not in manifest_local:
+                            raise
+                        relation = ""  # The compiled relation is authoritative for this package.
+                    provenance.append((relative, self.name, source_name, name, relation))
+                    if key not in manifest_local:
+                        # Even a dynamic local declaration shadows dependencies.
+                        sources.setdefault(key, []).append(_Relation("source", self.name, name, relation, source_name))
+
+        # source() has no package argument. Keep exactly the declarations its
+        # unqualified call can reach, including for SQL-to-dbt conversion.
+        for key, candidates in sources.items():
+            local = [item for item in candidates if item.package == self.name]
+            if key in disabled and key not in authored:
+                matches = [item for item in candidates if item.package != self.name]
+                if not matches:
+                    continue
+            else:
+                matches = local or candidates
+            if len(matches) != 1 or key in self._ambiguous_sources:
+                self._ambiguous_sources.add(key)
+                continue
+            item = matches[0]
+            if item.relation:
+                self.relations.append(item)
+            provenance.append(("", item.package, item.source, item.name, item.relation, item.database))
+        return sorted(provenance)
 
     @staticmethod
     def _entries(data: dict, key: str) -> list[dict]:
@@ -605,7 +682,7 @@ class DbtProject:
             raise DbtError("Cannot normalize template markers inside native SQL. Use literal dbt calls or remove the markers.")
         ctes = _cte_ranges(tokens, self.dialect)
         replacements = []
-        sites = set(_relation_sites(tokens))
+        sites = set(_relation_sites(tokens, dialect=self.dialect))
         authored = {(start, end): template for start, end, template in templates if start != end}
         # PostgreSQL/DuckDB TABLE query shorthand has no FROM keyword.
         for index, token in enumerate(tokens[:-1]):
@@ -638,7 +715,9 @@ class DbtProject:
             if self.dialect == "postgres" and database and len(parts) == 3 and parts[0] != database:
                 raise DbtError(f"{raw!r} belongs to another database; choose this project's PostgreSQL target.")
             matches = [item for item in self.relations
-                       if in_database(relation_parts(item.relation, dialect=self.dialect) or ()) == parts]
+                       if in_database(relation_parts(item.relation, dialect=self.dialect) or ()) == parts
+                       and not (self.dialect == "postgres" and item.database and
+                                item.database != (parts[0] if len(parts) == 3 else database))]
             expressions = {item.expression() for item in matches}
             if len(expressions) != 1:
                 reason = "Ambiguous" if expressions else "No authoritative"
@@ -672,7 +751,7 @@ class DbtProject:
         """Map a native relation click using the same scope and authority as conversion."""
         tokens = self._query_tokens(sql)
         ctes = _cte_ranges(tokens, self.dialect)
-        sites = set(_relation_sites(tokens))
+        sites = set(_relation_sites(tokens, dialect=self.dialect))
         if tokens[0].text.upper() == "TABLE" and len(tokens) > 1:
             sites.add(1)
         for start in sites:
@@ -693,6 +772,8 @@ class DbtProject:
         if kind == "source":
             if len(args) != 2 or kwargs or not all(isinstance(arg, str) for arg in args):
                 raise DbtError("source() requires two literal names.")
+            if tuple(args) in self._ambiguous_sources:
+                raise DbtError(f"Ambiguous source{tuple(args)!r}; resolve the duplicate declarations.")
             matches = [item for item in self.relations if item.kind == kind and (item.source, item.name) == tuple(args)]
         else:
             if len(args) not in {1, 2} or not all(isinstance(arg, str) for arg in args) or set(kwargs) - {"v", "version"} or len(kwargs) > 1:
@@ -709,9 +790,12 @@ class DbtProject:
                 raise _NeedsCompiled(f"No compiled relation for {call} on this dbt target.")
             raise DbtError(f"{call} maps to multiple SQL relations in the selected artifacts.")
         relation = values.pop()
-        if self.dialect == "postgres" and database:
+        if self.dialect == "postgres":
             parts = relation_parts(relation, dialect=self.dialect)
-            if parts is not None and len(parts) == 3 and parts[0] != database:
+            qualified_database = parts[0] if parts and len(parts) == 3 else ""
+            if any(item.database and item.database != (qualified_database or database) for item in matches):
+                raise DbtError(f"Cannot verify {relation!r} in this database; it belongs to another database or its target is unknown.")
+            if database and qualified_database and qualified_database != database:
                 raise DbtError(f"{relation!r} belongs to another database; refresh the project's target manifest.")
         return relation
 
@@ -795,7 +879,7 @@ class DbtProject:
         try:
             sql = self._simple_import(raw, config)
             used_compiled = False
-        except DbtError as exc:
+        except _NeedsCompiled as exc:
             sql = self._compiled(path, raw, node)
             if sql is None:
                 if self.dbt_target:

@@ -1,7 +1,7 @@
 """SQL section boundaries and their projection into a TextArea's visual rows."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 import re
@@ -10,7 +10,7 @@ from textual.document._wrapped_document import WrappedDocument
 from textual.geometry import Offset
 from textual.widgets.text_area import Location
 
-from d8r.sql import SqlError, cte_declarations, lex_sql, split_statements
+from d8r.sql import SqlError, cte_declarations, lex_sql, statement_spans
 
 
 _NEWLINE = re.compile(r"\r\n|\n|\r")
@@ -25,25 +25,10 @@ class Section:
 
 def sections(sql: str, dialect: str) -> list[Section]:
     """Exact nested source ranges. Reuse native routine/trigger statement boundaries."""
-    tokens = tuple(t for t in lex_sql(sql, dialect=dialect) if t.kind not in {"whitespace", "comment"})
-    result = []
-    cursor = 0
-    for statement in split_statements(sql, dialect=dialect):
-        # split_statements strips surrounding whitespace and the terminating ';'.
-        # Ignore empty/comment-only statements using token offsets. Searching
-        # for statement text could match identical SQL inside an earlier comment.
-        first = bisect_left(tokens, cursor, key=lambda t: t.start)
-        while tokens[first].text == ";":
-            cursor = tokens[first].end
-            first += 1
-        while sql[cursor].isspace():
-            cursor += 1
-        end = cursor + len(statement)
-        after = end
-        while after < len(sql) and sql[after].isspace():
-            after += 1
-        cursor = after + 1 if sql.startswith(";", after) else end
-        result.append(Section(tokens[first].start, cursor, "statement"))
+    raw = lex_sql(sql, dialect=dialect)
+    result = [Section(raw[s.head].start, raw[s.terminator if s.terminator is not None else s.stop - 1].end,
+                      "statement") for s in statement_spans(raw, dialect=dialect)]
+    tokens = tuple(t for t in raw if t.kind not in {"whitespace", "comment"})
 
     ctes = {opening: name for name, opening in cte_declarations(tokens)}
     stack: list[int] = []

@@ -41,9 +41,19 @@ def test_uuid_source_metadata_and_secret_boundaries(d1_source, d1_harness):
     assert API_TOKEN not in repr(d1_source.con)
     assert all(request.method == "POST" for request in d1_harness.requests)
     assert all(request.url.path.endswith("/raw") for request in d1_harness.requests)
-    assert all(request.url.host == "api.cloudflare.com" for request in d1_harness.requests)
+    assert all((request.url.scheme, request.url.netloc) == ("https", b"api.cloudflare.com")
+               for request in d1_harness.requests)
     assert not any("FROM records" in sql or "COUNT(" in sql.upper() for sql in _queries(d1_harness))
     assert not transaction_open(d1_source)
+
+
+@pytest.mark.parametrize("origin", ["http://api.cloudflare.com", "https://api.cloudflare.com:444",
+                                    "https://other.invalid"])
+def test_harness_rejects_token_at_wrong_origin(d1_harness, origin):
+    with d1_harness.client() as client:
+        response = client.get(f"{origin}/client/v4/accounts/{ACCOUNT_ID}/d1/database",
+                              headers={"Authorization": f"Bearer {API_TOKEN}"})
+    assert response.status_code == 403
 
 
 def test_name_resolution_canonical_identity(d1_harness):
@@ -163,11 +173,36 @@ def test_native_writes_and_schema_change(d1_source):
     assert created["schema_changed"]
     inserted = execute_sql(d1_source, "INSERT INTO records VALUES (4, 'delta')")
     assert inserted["total"] == 1
+    assert inserted["status"] == "INSERT 1"
     assert inserted["columns"] == []
     assert not inserted["schema_changed"]
     assert execute_sql(d1_source, "SELECT label FROM records WHERE id=4")["rows"] == [["delta"]]
     refresh_source_schema(d1_source)
     assert relation_name("new table") in d1_source.datasets
+
+
+def test_native_update_receipts_separate_changes_from_preview(d1_source):
+    zero = execute_sql(d1_source, "UPDATE records SET label = 'none' WHERE id = 0")
+    assert (zero["status"], zero["columns"], zero["rows"]) == ("UPDATE 0", [], [])
+    ctes = "WITH a(x) AS (SELECT id FROM records), b AS (SELECT x FROM a) "
+    update = ctes + "UPDATE records SET label = 'changed' WHERE id IN (SELECT x FROM b)"
+    changed = execute_sql(d1_source, update)
+    assert (changed["status"], changed["columns"], changed["rows"]) == ("UPDATE 3", [], [])
+    returning = execute_sql(d1_source, update + " RETURNING label", max_rows=1)
+    assert returning["status"] == "UPDATE 3"
+    assert returning["rows"] == [["changed"]] and returning["total"] == 2
+
+
+def test_missing_change_metadata_does_not_claim_zero(d1_source, d1_harness):
+    def handler(request):
+        payload = d1_harness.handle(request).json()
+        del payload["result"][0]["meta"]["changes"]
+        return httpx.Response(200, json=payload)
+
+    with _transport(d1_source, handler):
+        result = execute_sql(d1_source, "UPDATE records SET label = 'changed'")
+    assert result["status"] == "UPDATE"
+    assert result["rows"] == []
 
 
 @pytest.mark.parametrize("sql", ["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT x", "RELEASE x",
@@ -217,7 +252,8 @@ def test_paged_read_limits_the_remote_engine_not_just_the_grid(d1_source):
 @pytest.mark.parametrize("sql", ["DELETE FROM records", "PRAGMA user_version=7", "VACUUM",
     "SELECT load_extension('secret')", 'SELECT "writefile"(\'secret\', label) FROM records',
     "WITH load_extension(x) AS (VALUES (1)) SELECT load_extension('secret') FROM load_extension",
-    "SELECT * FROM pragma_writable_schema(1)", "SELECT 1; DROP TABLE records"])
+    "SELECT * FROM pragma_writable_schema(1)", "SELECT pragma_table_xinfo('records')",
+    "SELECT * FROM pragma_table_info('records')", "SELECT 1; DROP TABLE records"])
 def test_readonly_unsafe_statements_never_execute(d1_source, d1_harness, sql):
     d1_harness.requests.clear()
     with pytest.raises(EngineError):
@@ -228,7 +264,8 @@ def test_readonly_unsafe_statements_never_execute(d1_source, d1_harness, sql):
 
 def test_with_write_is_rejected_by_real_sqlite_opcodes(d1_source, d1_harness):
     d1_harness.requests.clear()
-    sql = "WITH selected AS (SELECT 1) DELETE FROM records WHERE id IN (SELECT * FROM selected) RETURNING id"
+    sql = ("WITH selected AS (SELECT cid + 1 FROM pragma_table_xinfo('records', 'main')) "
+           "DELETE FROM records WHERE id IN (SELECT * FROM selected) RETURNING id")
     with pytest.raises(EngineError, match="EXPLAIN"):
         execute_sql(d1_source, sql, readonly=True)
     assert _queries(d1_harness) == ["EXPLAIN " + sql]

@@ -1,4 +1,8 @@
 """Preview must select the authored CTE, not a different compiled query."""
+import asyncio
+import os
+from uuid import uuid4
+
 import pytest
 
 from d8r.dbt import DbtError
@@ -34,3 +38,54 @@ def test_preview_refuses_nested_or_missing_cte_binding():
 def test_preview_refuses_mutating_ctes_and_extra_statements(compiled):
     with pytest.raises(DbtError, match="requires"):
         dbt_preview_query(compiled, "postgres", source=compiled, caret=None)
+
+
+@pytest.mark.postgres
+def test_postgres_dbt_build_and_preview_exact_model(tmp_path, monkeypatch):
+    dsn = os.environ.get("PGTUI_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set PGTUI_TEST_POSTGRES_DSN to exercise the PostgreSQL dbt adapter")
+    import psycopg
+    from psycopg import sql
+
+    from d8r.dbt_files import file_revision
+    from d8r.dbt_profiles import DbtTargetSettings
+    from d8r.dbt_run import prepare_dbt_run
+    from d8r.dbt_setup import _profile
+
+    root = tmp_path / "project"
+    (root / "models").mkdir(parents=True)
+    (root / "dbt_project.yml").write_text(
+        "name: demo\nversion: '1.0.0'\nconfig-version: 2\nprofile: demo\n", encoding="utf-8")
+    model = "models/demo.sql"
+    source = "select 42 as answer\n"
+    (root / model).write_bytes(source.encode())
+    (root / "models/unrelated.sql").write_text("select 99 as answer\n", encoding="utf-8")
+    (tmp_path / "profiles.yml").write_text(_profile("postgres", "demo"), encoding="utf-8")
+    settings = DbtTargetSettings(str(tmp_path))
+    schema = "pgtui_dbt_" + uuid4().hex
+    params = psycopg.conninfo.conninfo_to_dict(dsn)
+
+    async def build_and_preview():
+        def run(command, **options):
+            return prepare_dbt_run(str(root), model, file_revision(source), settings, command, **options)
+
+        built = await run("build").execute()
+        assert built.exit_code == 0, built.message
+        assert [(node.unique_id, node.status) for node in built.nodes] == [("model.demo.demo", "success")]
+        query, _ = dbt_preview_query(f'SELECT answer FROM "{schema}".demo', "postgres", source=source, caret=None)
+        result = await run("show", preview_sql=query, limit=1).execute()
+        assert result.exit_code == 0 and result.preview_available, result.message
+        assert result.preview == ({"answer": 42},)
+
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as control:
+        for name, value in {"DBT_PG_HOST": control.info.host, "DBT_PG_PORT": str(control.info.port),
+                            "DBT_PG_USER": control.info.user, "DBT_PG_DATABASE": control.info.dbname,
+                            "DBT_ENV_SECRET_PG_PASSWORD": params.get("password", os.environ.get("PGPASSWORD", "")),
+                            "DBT_PG_SSLMODE": params.get("sslmode", "prefer"), "DBT_PG_SCHEMA": schema}.items():
+            monkeypatch.setenv(name, value)
+        control.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            asyncio.run(asyncio.wait_for(build_and_preview(), timeout=60))
+        finally:
+            control.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

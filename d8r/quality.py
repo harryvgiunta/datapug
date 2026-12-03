@@ -90,7 +90,7 @@ def quality_functions(dialect: str) -> tuple[FnDef, ...]:
     freshness = {
         "postgres": "EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - MAX(@field)))",
         "duckdb": "EPOCH(CURRENT_TIMESTAMP - MAX(@field))",
-        "sqlite": "(JULIANDAY('now') - JULIANDAY(MAX(@field))) * 86400.0",
+        "sqlite": "(JULIANDAY('now') - MAX(JULIANDAY(@field))) * 86400.0",
     }[dialect]
     add("freshness_seconds", column, f"SELECT {freshness} AS value FROM @source",
         "Age of newest timestamp in seconds; NULL without timestamps; future values are negative.")
@@ -102,7 +102,8 @@ def quality_functions(dialect: str) -> tuple[FnDef, ...]:
         add("regex_count", column + ", pattern", f"SELECT COUNT(*) AS value FROM @source WHERE {regex}",
             "Regex search matches; anchor ^...$ for full-string validation; native regex dialect.")
     if dialect == "sqlite":
-        metadata = "SELECT name AS column_name, type AS data_type, cid + 1 AS ordinal_position FROM pragma_table_info(@table_name, @schema_name)"
+        metadata = ("SELECT name AS column_name, type AS data_type, cid + 1 AS ordinal_position "
+                    "FROM pragma_table_xinfo(@table_name, @schema_name) WHERE hidden != 1")
     else:
         metadata = ("SELECT column_name, data_type, ordinal_position FROM information_schema.columns "
                     "WHERE table_schema = @schema_name AND table_name = @table_name AND table_catalog = CURRENT_DATABASE()")

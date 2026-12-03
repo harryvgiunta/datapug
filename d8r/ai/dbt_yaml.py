@@ -14,7 +14,7 @@ from d8r.dbt import DbtError
 from d8r.dbt_create import project_file_destination
 from d8r.dbt_edits import DbtDraft
 from d8r.dbt_files import DbtFile, DbtFiles
-from d8r.dbt_source_edits import plan_source_table
+from d8r.dbt_source_edits import plan_source_table, validate_source_bindings
 from d8r.dbt_ignore import DbtIgnore
 
 _SUFFIXES = {".yml", ".yaml"}
@@ -23,6 +23,7 @@ _MAX_FILE = 512 * 1024
 _MAX_CAPTURE = 2 * 1024 * 1024
 _TEXT = {"type": "string"}
 _OFFSET = {"type": "integer", "minimum": 0, "maximum": 2**31 - 1}
+DraftReader = Callable[[DbtFiles, str], DbtFile]
 
 YAML_TOOLS = (
     _tool("stage_dbt_source", "Register a physical schema and table for review; reuse existing source names, "
@@ -76,10 +77,13 @@ def companion_model_names(text: str) -> set[str]:
 
 
 class DbtYamlTools:
-    def __init__(self, home: str, read_file: Callable[[DbtFiles, str], DbtFile], draft_paths: Iterable[str]) -> None:
+    def __init__(self, home: str, read_file: DraftReader, draft_paths: Iterable[str],
+                 review_files: Callable[[], tuple[DraftReader, Iterable[str]]] | None) -> None:
         self.home = home
         self._read_file = read_file
         self._draft_paths = tuple(draft_paths)
+        self._review_files = review_files
+        self._bindings: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._before: dict[str, DbtFile] = {}
         self.drafts: dict[str, DbtDraft] = {}
         self.used_edit = False  # Even an already-declared source can accompany a dbt SQL conversion.
@@ -159,12 +163,21 @@ class DbtYamlTools:
         key = project_file_destination(project, path, model=False, occupied=occupied)
         return DbtDraft(key, DbtFile("", ""), text)
 
-    def reviewed_revisions(self, project: DbtFiles) -> dict[str, str]:
-        # An unchanged declaration can still be the basis of a new source() call.
+    def reviewed_revisions(self, project: DbtFiles, drafts: Iterable[DbtDraft]) -> dict[str, str]:
+        # Tool calls use the turn's snapshot. Approval uses live editor baselines and fresh disk paths.
+        reader, open_paths = self._review_files() if self._review_files else (self._read_file, self._draft_paths)
         ignored = DbtIgnore(project)
-        for path in self._before:
-            if ignored.match_file(path):
-                raise DbtError(f"{path} is now ignored by the project.")
+        for path, before in self._before.items():
+            if ignored.match_file(path) or reader(project, path) != before:
+                raise DbtError(f'{path} changed or is now ignored; request a new draft.')
+        if self._bindings:
+            proposed = {d.path: DbtFile(d.text, d.before.revision, d.before.bom) for d in drafts
+                        if Path(d.path).suffix.lower() in _SUFFIXES}
+
+            def effective(path: str) -> DbtFile:
+                return proposed[path] if path in proposed else reader(project, path)
+
+            validate_source_bindings(project, effective, set(open_paths).union(proposed), self._bindings)
         return {path: before.revision for path, before in self._before.items()}
 
     def call(self, name: str, args: dict) -> dict:
@@ -186,6 +199,7 @@ class DbtYamlTools:
                     path=path, draft_paths=extra_paths,
                 )
                 receipt = self._stage(draft.path, draft.before, draft.text)
+                self._bindings[args['schema'], args['table']] = (draft.path, source_name, table_name)
                 return {**receipt, "source_expression": "{{ source(" + repr(source_name) + ", " + repr(table_name) + ") }}"}
             query = args.get("query", "").casefold()
             ignored = DbtIgnore(project)

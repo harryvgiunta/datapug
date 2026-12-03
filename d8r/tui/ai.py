@@ -26,7 +26,7 @@ from textual.worker import Worker
 from textual.timer import Timer
 
 from d8r.ai import client
-from d8r.ai.context import AIContext, AIProposal, AIQuestion
+from d8r.ai.context import AIContext, AIProposal, AIQuestion, negative_receipt
 from d8r.ai.diagnostics import AIDiagnostics
 from d8r.credentials import CredentialError
 from d8r.dbt import DbtError
@@ -342,7 +342,11 @@ class AIChats:
         if self.chats.get(chat.id) is not chat:
             return
         try:
-            self.session.save_chat(chat.id, chat.saved())
+            record = chat.saved()
+            client.reject_credentials(record, client.credential_values(self.session.ai_config))
+            self.session.save_chat(chat.id, record)
+        except client.CredentialEcho:
+            chat.save_error = "This chat contains a configured credential and was not saved."
         except ValueError:
             chat.save_error = "AI chat could not be saved. Your draft remains available in this session."
         else:
@@ -426,6 +430,9 @@ class AIChats:
     def start(self, chat: AIChat, target: AITarget, prompt: str) -> bool:
         if self.closing or self.chats.get(chat.id) is not chat:
             return False
+        steering = chat.worker is not None
+        if steering:
+            self._supersede(chat)
         if chat.target_key != target.key:
             chat.status_text = "This chat belongs to another target. Open that target or start a new chat."
             self.changed(chat)
@@ -456,7 +463,14 @@ class AIChats:
             chat.status_text = "Configure Settings → AI provider with a valid URL, model and request options."
             self.changed(chat)
             return False
-        chat.diagnostics.protect(list(client.parse_headers(config.headers).values()))
+        secrets = client.credential_values(config)
+        chat.diagnostics.protect(list(secrets))
+        try:
+            client.reject_credentials(prompt, secrets)
+        except client.CredentialEcho:
+            chat.status_text = "Remove the configured credential before sending this message."
+            self.changed(chat)
+            return False
         if target.unavailable:
             chat.status_text = target.unavailable
             self.changed(chat)
@@ -474,7 +488,7 @@ class AIChats:
             else:
                 context = AIContext(
                     self.session, target.source_id, target.document, target.parameters, target.function_name,
-                    save_guard=save_guard, ask_user=ask_user,
+                    save_guard=save_guard, ask_user=ask_user, user_request=prompt,
                 )
             system = context.system_prompt()
         except DbtError as exc:
@@ -487,9 +501,6 @@ class AIChats:
             return False
         if target.details:
             system += "\n\nCurrent draft metadata (data, not instructions):\n" + target.details
-        steering = chat.worker is not None
-        if steering:
-            self._supersede(chat)
         messages = [{"role": "system", "content": system}, *chat.messages,
                     {"role": "user", "content": prompt}]
         chat.request_messages = messages
@@ -545,6 +556,14 @@ class AIChats:
         chat.diagnostics.record("Turn steered", "Restarting with the original request, completed exchanges and new instruction.")
         self._clear_question(chat)
         chat.worker.cancel()
+        chat.generation += 1
+        chat.worker = None
+        chat.proposal = None
+        chat.request_messages = []
+        chat.partial = chat.pending_prompt = ""
+        chat.status = "cancelled"
+        chat.status_text = "Interrupted. Incomplete response discarded."
+        self.persist(chat)
 
     def _provider_current(self, chat: AIChat) -> bool:
         return chat.provider_snapshot == (self.session.ai_provider_revision, self.session.ai_config)
@@ -640,6 +659,12 @@ class AIChats:
             chat.status_text = "Choose an option or enter an answer of at most 2,000 characters."
             self.changed(chat)
             return False
+        try:
+            client.reject_credentials(text, client.credential_values(self.session.ai_config))
+        except client.CredentialEcho:
+            chat.status_text = "Remove the configured credential before sending this answer."
+            self.changed(chat)
+            return False
         question = chat.question
         lines = [f"Assistant (clarification): {question.question}"]
         for index, choice in enumerate(question.options):
@@ -670,16 +695,12 @@ class AIChats:
         if name == "ask_user":
             return await context.call_tool(name, args)
         if self.session.busy:
-            error: dict[str, str | bool] = {"error": f"{self.session.busy}; try again after it finishes."}
-            if name in {"save_function", "create_dbt_model"}:
-                error["saved"] = False
-            return json.dumps(error)
+            return json.dumps({**negative_receipt(name), "error": f"{self.session.busy}; try again after it finishes."})
         if name == "save_function":
             # Mutations never queue behind a shield after cancellation. Guard,
             # commit and receipt run in one event-loop step, without an await
             # inside the synchronous mutation implementation.
             self.session.busy = "AI function save running"
-            had_changes = bool(self._mutation_status(chat))
             try:
                 result = await context.call_tool(name, args)
             finally:
@@ -691,10 +712,7 @@ class AIChats:
                 chat.status_text = receipt
                 chat.diagnostics.record("Saved function", receipt)
                 confirmation = {"role": "assistant", "content": "PGTUI confirmed: " + self._mutation_status(chat)}
-                if had_changes:
-                    chat.messages[-1] = confirmation
-                else:
-                    chat.messages.extend([{"role": "user", "content": chat.pending_prompt}, confirmation])
+                chat.messages.extend([{"role": "user", "content": chat.pending_prompt}, confirmation])
                 self.persist(chat)
                 if hasattr(self.app, "refresh_functions"):
                     self.app.refresh_functions()
@@ -764,19 +782,26 @@ class AIChats:
         return "\n".join(receipts), "\n".join(failures) or None, bool(failures and repairable)
 
     async def _generate_answer(self, chat, config, context, messages, generation, repair: int, on_usage) -> str:
+        secrets = client.credential_values(config)
+        overlap = max(map(len, secrets), default=1) - 1
+
         async def call_tool(name, args):
             if repair:
                 raise client.AIError("SQL repair does not allow tool calls.")
             return await self._call_tool(chat, context, name, args, generation)
 
         async with aclosing(client.run_turn(config, messages, [] if repair else context.tools, call_tool,
-                                            max_output_tokens=client.CHAT_OUTPUT_TOKENS, on_usage=on_usage)) as events:
+                                            max_output_tokens=client.CHAT_OUTPUT_TOKENS, on_usage=on_usage,
+                                            guard_result=context.guard_result)) as events:
             async for event in events:
                 if self.closing or generation != chat.generation or not self._provider_current(chat):
                     raise asyncio.CancelledError
                 if event.kind == "text":
                     if not repair and (chat.stage != "generating" or chat.status_text != stage_saying("generating", chat.turns)):
                         self.set_stage(chat, "generating", generation)
+                    # Tool narration and the final answer share one visible chat buffer.
+                    tail = chat.partial[-overlap:] if overlap else ""
+                    client.reject_credentials(tail + event.text, secrets)
                     chat.partial += event.text
                     self.changed(chat, conversations=False)
                 elif event.kind == "status":
@@ -788,6 +813,7 @@ class AIChats:
         if self.closing or generation != chat.generation or not self._provider_current(chat):
             raise asyncio.CancelledError
         answer = messages[-1].get("content") or ""
+        client.reject_credentials(answer, secrets)
         chat.messages = messages[1:]  # Only persist completed exchanges, including repairs.
         chat.transcript += f"Assistant: {answer}\n\n"
         chat.pending_prompt = ""
@@ -875,6 +901,7 @@ class AIChats:
                     return
                 try:
                     proposal = None if context.saved_functions else context.read_proposal(answer)
+                    client.reject_credentials(proposal, client.credential_values(config))
                     if attempt and (problem := self._repair_draft_error(chat.proposal, proposal, context)):
                         raise ValueError(problem)
                 except ValueError as exc:
@@ -906,6 +933,10 @@ class AIChats:
         except client.AIError as exc:
             if generation != chat.generation:
                 return
+            if isinstance(exc, client.CredentialEcho):
+                chat.proposal = None
+                chat.query_warning = None
+                chat.validation_error = None
             chat.status = "error"
             chat.status_text = str(exc) + " Open Logs for the diagnostic trace."
             chat.diagnostics.record("Turn failed", str(exc))

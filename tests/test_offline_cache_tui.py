@@ -257,7 +257,7 @@ async def test_postgres_cached_enum_and_column_documentation_survive_restart(pos
             await load_editor(app, pilot, f"SELECT r.st FROM {relation} r", (0, 11))
             await pilot.press("ctrl+space")
             app.palette.highlighted = next(i for i, entry in enumerate(app.palette.view.entries)
-                                           if entry.insert == "status")
+                                           if entry.kind == "column" and entry.label == "r.status")
             await pilot.pause()
             assert "Declared workflow state" in app.palette.details.content.plain
             assert session.schema_cache_info() in app.palette.details.content.plain

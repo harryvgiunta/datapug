@@ -50,3 +50,4 @@ packages = ["d8r"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["postgres: requires an isolated PostgreSQL database (PGTUI_TEST_POSTGRES_DSN)"]

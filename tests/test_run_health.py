@@ -6,6 +6,7 @@ import select
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -60,6 +61,64 @@ def test_unresponsive_probe_has_client_deadline_and_retires_only_the_captured_ha
         assert sent == [b""]
         assert not session.source_connected() and reader.fileno() == -1
         assert session.source is captured and session.source_key() == "test-pg"
+
+
+@pytest.mark.parametrize("stall", ["write", "rollback"])
+def test_postgres_no_reply_bounds_execution_and_cleanup(monkeypatch, stall):
+    from psycopg.pq import ConnStatus
+    from psycopg.waiting import Wait
+    from d8r.engine import execute
+
+    reader, writer = socket.socketpair()
+    entered, stop = threading.Event(), threading.Event()
+    sent = []
+    with reader, writer:
+        wire = SimpleNamespace(socket=reader.fileno(), status=ConnStatus.OK,
+                               transaction_status=TransactionStatus.IDLE)
+        con = datasources._PostgresConnection(wire)
+
+        def finish():
+            wire.status = ConnStatus.BAD
+            reader.close()
+
+        wire.finish = finish
+
+        def silent_server():
+            entered.set()
+            while not stop.is_set():
+                yield Wait.R
+
+        def dispatch(sql, *args, **kwargs):
+            sent.append(sql)
+            if stall == "write" or sql == "ROLLBACK":
+                con.wait(silent_server())
+
+        con.cursor = lambda: nullcontext(SimpleNamespace(execute=dispatch))
+        con.rollback = lambda: dispatch("ROLLBACK")
+        con.cancel_safe = lambda **kw: None  # A sent cancel does not make the server answer.
+        monkeypatch.setattr(execute, "_PG_CANCEL_GRACE", 0.1)
+        session = pg_session(con)
+        source = session.source
+        if stall == "write":
+            operation, sql = execute_sql, "UPDATE effects SET n = n + 1"
+            message = "outcome may be unknown; nothing was replayed"
+        else:
+            operation, sql = execute.prepare_sql, "SELECT 1"
+            message = "cleanup failed; reconnect"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(operation, source, sql, timeout=0.2)
+            try:
+                assert entered.wait(2)
+                with pytest.raises(EngineError, match="busy"):
+                    session.preflight_run(source)
+                with pytest.raises(EngineError, match=message):
+                    pending.result(timeout=2)
+            finally:
+                stop.set()
+                writer.close()
+        assert sent.count(sql if stall == "write" else "ROLLBACK") == 1
+        assert source.con is None and reader.fileno() == -1
+        assert session.source is source and not session.history
 
 
 def test_preflight_detects_postgres_idle_timeout_before_dispatch(postgres_source):

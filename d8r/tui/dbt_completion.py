@@ -384,6 +384,16 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     if (context.blocked or context.literal or private_qualifier and context.join_equality is None
             or any(context.start < b and a < context.end for a, b in spans)):
         return blocked
+    if private_qualifier:
+        # The RHS may spell the same resolved resource differently from FROM.
+        span = next(((a, b) for a, b in reversed(spans) if b <= context.start), None)
+        if span and document[span[1]:context.start].strip() == ".":
+            qualifiers[context.qualifier.strip()] = document[span[0]:span[1]]
+    qualifier_pattern = rf"(?<![\w$]){prefix}[0-9a-f]+(?=\.)"
+
+    def authored(match: re.Match) -> str:
+        return qualifiers.get(match[0], match[0])
+
     items = []
     for item in result.items:
         start = context.start if item.start is None else item.start
@@ -392,23 +402,18 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             continue
         if item.kind == "expansion" or (context.group_expressions and item.kind == "snippet"
                                          and item.label.startswith("GROUP BY all")):
-            # Native relations don't track completeness through stars/CTEs;
-            # a dbt properties column list is not an exhaustive projection.
+            # A dbt properties column list is not an exhaustive projection.
             continue
         insert, detail = item.insert, item.detail
         label = item.label
-        if item.kind == "join" and qualifiers:
-            # A literal ref is a legal relation qualifier even when its eventual
-            # physical alias is not known. Authored SQL aliases pass through.
-            if prefix in insert or prefix in label:
-                def authored(match: re.Match) -> str:
-                    return qualifiers.get(match[0], match[0])
-                pattern = rf"(?<![\w$]){prefix}[0-9a-f]+(?=\.)"
-                insert, label = re.sub(pattern, authored, insert), re.sub(pattern, authored, label)
+        if qualifiers and (item.kind == "join" or private_qualifier) and (prefix in insert or prefix in label):
+            # A same-type RHS is a column edit; a cast is a join edit.
+            insert, label = re.sub(qualifier_pattern, authored, insert), re.sub(qualifier_pattern, authored, label)
         if start == offset and offset and document[offset - 1] == "}" and insert.startswith("ON"):
             insert = " " + insert
-        if item.kind == "column" and prefix not in item.label.casefold():
-            insert, _ = _unqualify_shadow_column(insert, bindings)
+        if item.kind == "column":
+            if prefix not in item.label.casefold():
+                insert, _ = _unqualify_shadow_column(insert, bindings)
             if prefix in detail.casefold():
                 for marker, table in bindings.items():
                     detail = detail.replace(marker, table.doc)

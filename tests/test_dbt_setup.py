@@ -19,6 +19,17 @@ from d8r.tui.session import Session
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_NAME
 
 
+@pytest.mark.parametrize("name", ["source", "ref", "adapter", "invocation_id"])
+def test_reserved_project_name_refused_before_scaffold_but_model_name_allowed(tmp_path, name):
+    root = tmp_path / "new"
+    args = dict(model=name, materialization="view", check="summary")
+    with pytest.raises(DbtError, match="reserved by dbt"):
+        plan_scaffold(str(root), name, "postgres", SetupInput("public", "orders"), **args)
+    assert not root.exists()
+    plan = plan_scaffold(str(root), "warehouse", "postgres", SetupInput("public", "orders"), **args)
+    assert f"models/{name}.sql" in dict(plan.files)
+
+
 def test_scaffold_late_collision_preserves_external_file_and_rolls_back_own_files(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
@@ -74,9 +85,17 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
             assert isinstance(setup, DbtSetupScreen)
             setup.query_one("#dbt-setup-target", Select).value = "d1"
             setup.query_one("#dbt-setup-directory", Input).value = str(root)
-            setup.query_one("#dbt-setup-name", Input).value = "private_project"
+            setup.query_one("#dbt-setup-name", Input).value = "source"
             await pilot.click("#dbt-setup-next")
-            await pilot.click("#dbt-setup-connect")
+            assert setup.stage == 1 and not session.dbt_enabled and not any(root.iterdir())
+            setup.query_one("#dbt-setup-name", Input).value = "private_project"
+            next_button = setup.query_one("#dbt-setup-next", Button)
+            async with asyncio.timeout(3):
+                while next_button.has_class("-active"):
+                    await pilot.pause()
+            assert await pilot.click(next_button)
+            assert setup.stage == 2
+            assert await pilot.click("#dbt-setup-connect")
             form = app.screen
             assert isinstance(form, AddSourceModal)
             assert form.query_one("#source-backend", Select).value == "d1"

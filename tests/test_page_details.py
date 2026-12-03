@@ -110,3 +110,33 @@ def test_invalid_metadata_response_is_rejected_atomically(monkeypatch):
             json.dumps({"title": "Valid title", "description": ["not a string"]}))))))
     with pytest.raises(client.AIError, match="invalid page details"):
         asyncio.run(generate_details(CONFIG, "SELECT * FROM events"))
+
+
+def test_decoded_credential_in_metadata_does_not_change_fields_or_workspace(tmp_path, monkeypatch):
+    escaped = "".join(f"\\u{ord(ch):04x}" for ch in CONFIG.api_key)
+    answer = '{"title":"Replacement","description":"' + escaped + '"}'
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: stream_response(completed(answer)))))
+    session = Session(data_dir=tmp_path)
+    session.save_ai_provider("Offline test", CONFIG, remember=False)
+    app = D8RApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(150, 48)) as pilot:
+            await pilot.pause()
+            app.editor.load_text("SELECT 1")
+            assert await pilot.click("#page-details-toggle")
+            app.query_one("#page-name", Input).value = "Keep this"
+            app.query_one("#page-description", TextArea).load_text("Keep both fields")
+            app.query_one("#page-details-generate").focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.query_one("#page-name", Input).value == "Keep this"
+            assert app.query_one("#page-description", TextArea).text == "Keep both fields"
+            assert session.ai_usage()["utility"]["requests"] == 1
+            assert session.ai_usage()["utility"]["accepts"] == 0
+            app._flush_workspace()
+
+    asyncio.run(scenario())
+    assert CONFIG.api_key not in json.dumps(Session(data_dir=tmp_path).workspace)

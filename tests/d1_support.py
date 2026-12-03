@@ -30,7 +30,7 @@ class D1Harness:
     def handle(self, request: httpx.Request) -> httpx.Response:
         with self.lock:
             self.requests.append(request)
-            if (request.url.host != "api.cloudflare.com"
+            if (request.url.scheme != "https" or request.url.netloc != b"api.cloudflare.com"
                     or request.headers.get("authorization") != f"Bearer {API_TOKEN}"):
                 return httpx.Response(403, json={"success": False, "errors": [{"code": 10000, "message": "Unauthorized"}], "result": []})
             base = f"/client/v4/accounts/{ACCOUNT_ID}/d1/database"

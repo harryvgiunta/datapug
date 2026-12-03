@@ -5,7 +5,8 @@ import pytest
 import yaml
 
 from d8r.dbt import DbtError
-from d8r.dbt_files import DbtFile, DbtFiles
+from d8r.dbt_edits import DbtDraft, add_description, save_dbt_drafts
+from d8r.dbt_files import DbtFile, DbtFiles, DbtModel
 from d8r.dbt_source_edits import plan_source_table
 from tests.test_dbt_exchange import project, put
 
@@ -129,3 +130,29 @@ def test_comment_only_conventional_yaml_is_preserved(tmp_path):
     draft, *_ = plan_source_table(files, lambda p: files.read(p, missing=True), 'people', 'staff')
     assert draft.path == path and draft.text.startswith(text + '\n')
     assert yaml.safe_load(draft.text)['sources'][0]['tables'] == [{'name': 'staff'}]
+
+
+@pytest.mark.parametrize(('existing', 'replacement'), [
+    ("        description : 'prior' # retained\r", "        description : 'new notes' # retained\r"),
+    ('        description: |- # block header\r          old line\r', '        description: new notes # block header\r'),
+    ('', '        description: new notes\r'),
+], ids=['quoted-scalar', 'block-scalar-with-comment', 'insert-version-description'])
+def test_description_patch_preserves_other_bytes(tmp_path, existing, replacement):
+    home = project(tmp_path)
+    path = 'models/notes.yml'
+    prefix = ('\ufeff# Caf\u00e9\rversion: 02\rdefaults: &tags [nightly,  daily]\rmodels:\r'
+              '  - name: report\r    versions:\r      - v: 1 # edit this version only\r')
+    suffix = '      - {v: 2, description: prior}\rother: *tags # alias\r'
+    file = put(home, path, prefix + existing + suffix)
+    project_files = DbtFiles(home)
+    before = project_files.read(path)
+    text = add_description(DbtModel('models/report_v1.sql', 'report', path, version='1'), before, 'new notes')
+    save_dbt_drafts(project_files, (DbtDraft(path, before, text),))
+    assert file.read_bytes() == (prefix + replacement + suffix).encode('utf-8')
+
+
+def test_description_shared_with_an_alias_is_not_rewritten():
+    text = 'models: [{name: report, description: &doc previous}, {name: other, description: *doc}]\n'
+    model = DbtModel('models/report.sql', 'report', 'models/schema.yml')
+    with pytest.raises(DbtError, match='alias'):
+        add_description(model, DbtFile(text, ''), 'changed')

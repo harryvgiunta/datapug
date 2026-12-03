@@ -17,6 +17,7 @@ from .index import completion_table
 _MAX_CHARS = 200_000
 _MAX_TOKENS = 24_000
 _MAX_DEPTH = 24
+_MAX_FIELDS = 16_384
 _IDS = frozenset({"word", "quoted_identifier", "parameter"})
 _STOP = frozenset("SELECT FROM WHERE JOIN LEFT RIGHT FULL INNER OUTER CROSS NATURAL ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH UNION INTERSECT EXCEPT RETURNING SET VALUES WINDOW QUALIFY INSERT UPDATE DELETE INTO AS WITH RECURSIVE LATERAL TABLESAMPLE FOR WHEN THEN ELSE END AND OR ASC DESC NULLS BY OVER PARTITION ROWS RANGE GROUPS CALL".split())
 _WORD = re.compile(r"(?:[^\W\d]|_)[\w$]*", re.UNICODE)
@@ -152,6 +153,7 @@ class _Source:
     end: int
     alias: int | None
     relation: Relation
+    join_group: int
 
 
 @dataclass
@@ -164,6 +166,7 @@ class _Scope:
     ctes: tuple[Relation, ...] = ()
     outputs: tuple[Field, ...] = ()
     projection_slots: tuple[Field, ...] | None = None
+    editable_stars: set[int] = field(default_factory=set)  # Token start offsets.
     children: list[_Scope] = field(default_factory=list)
     # Relation source positions make JOIN ON/USING visibility left-to-right.
     sources: list[_Source] = field(default_factory=list)
@@ -174,10 +177,20 @@ class _Scope:
     projection_span: tuple[int, int] | None = None
 
 
+@dataclass
+class _Budget:
+    tokens: int
+    fields: int
+
+    def take_fields(self, count: int) -> bool:
+        self.fields -= count
+        return self.fields >= 0
+
+
 class _Model:
     def __init__(self, text: str, tokens: tuple[Token, ...], schema: SchemaContext, dialect: str,
                  depth: int = 0, bindings: dict[str, Field] | None = None,
-                 budget: list[int] | None = None):
+                 budget: _Budget | None = None):
         self.text, self.tokens, self.schema, self.dialect = text, tokens, schema, dialect
         self.depth, self.bindings = depth, bindings or {}
         self.native_routines: dict[tuple[str, ...], RoutineDef] | None = None
@@ -192,7 +205,7 @@ class _Model:
                 self.pairs[opening] = i
         for opening in stack:
             self.pairs[opening] = len(tokens)
-        self.budget = budget if budget is not None else [_MAX_TOKENS * 4]
+        self.budget = budget if budget is not None else _Budget(_MAX_TOKENS * 4, _MAX_FIELDS)
 
     def upper(self, i: int) -> str:
         return self.tokens[i].text.upper() if 0 <= i < len(self.tokens) and self.tokens[i].kind == "word" else ""
@@ -226,6 +239,8 @@ class _Model:
             # Two references to one CTE are two input row occurrences. Keep
             # composite key components together within each reference only.
             fields = relation.projection_slots if relation.projection_slots is not None else relation.fields
+            if not self.budget.take_fields(len(fields)):
+                return Relation(name, name)
             bindings = {origin: object() for origin in {f.occurrence for f in fields} if origin is not None}
             if bindings:
                 fields = tuple(replace(f, occurrence=bindings[f.occurrence]) if f.occurrence is not None else f
@@ -234,10 +249,12 @@ class _Model:
                            projection_slots=fields if relation.projection_slots is not None else None)
         table = completion_table(self.schema, name, self.dialect)
         if table is not None:
+            if not self.budget.take_fields(len(table.columns)):
+                return Relation(name, name, table=table.name, doc=table.doc)
             occurrence = object()
             fields = tuple(Field(c.name, c.type, table.name, c.name, c.doc, c.values, occurrence)
                            for c in table.columns)
-            return Relation(name, name, fields, table.name, table.doc, projection_slots=fields)
+            return Relation(name, name, fields, table.name, table.doc, projection_slots=fields or None)
         return None
 
     def resolve(self, lo: int, hi: int, relations: tuple[Relation, ...]) -> Field | None:
@@ -250,18 +267,28 @@ class _Model:
             return None
         parts = _key(name, self.dialect)
         candidates = []
+        unknown_locals = []
         for relation in relations:
             if len(parts) > 1 and _key(relation.reference, self.dialect) != parts[:-1]:
                 continue
+            if not relation.outer and relation.projection_slots is None:
+                unknown_locals.append(relation)
             for column in relation.fields:
                 # PostgreSQL folds the reference, never a quoted catalog name.
                 actual = column.name if self.dialect == "postgres" else column.name.lower()
                 expected = parts[-1] if self.dialect == "postgres" else parts[-1].lower()
                 if actual == expected:
-                    candidates.append((relation.outer, column))
-        local = [column for outer, column in candidates if not outer]
-        matches = local or [column for _, column in candidates]
-        return matches[0] if len(matches) == 1 else None
+                    candidates.append((relation, column))
+        local = [(r, f) for r, f in candidates if not r.outer]
+        matches = local or candidates
+        if len(matches) != 1:
+            return None
+        owner, column = matches[0]
+        # An unresolved local source may bind this name instead, including
+        # when the only known column is from a correlated outer query.
+        if column.table and any(r is not owner for r in unknown_locals):
+            return _indirect(column)
+        return column
 
     def native(self, name: str) -> RoutineDef | None:
         if self.native_routines is None:
@@ -282,17 +309,15 @@ class _Model:
         if casts:
             at = casts[-1]
             begin = at + (2 if self.tokens[at].text == ":" else 1)
-            original = self.expression(lo, at, relations)
             typ = self.text[self.tokens[begin].start:self.tokens[hi - 1].end] if begin < hi else ""
-            return replace(_indirect(original), type=typ) if original else Field("", typ)
+            return Field("", typ)
         first = self.tokens[lo]
         if self.upper(lo) == "CAST" and lo + 1 < hi and self.tokens[lo + 1].text == "(":
             close = min(self.pairs.get(lo + 1, hi), hi)
             as_at = next((i for i in self.top(lo + 2, close) if self.upper(i) == "AS"), None)
             if as_at is not None and as_at + 1 < close:
-                original = self.expression(lo + 2, as_at, relations)
                 typ = self.text[self.tokens[as_at + 1].start:self.tokens[close - 1].end]
-                return replace(_indirect(original), type=typ) if original else Field("", typ)
+                return Field("", typ)
         if hi == lo + 1:
             if first.kind in {"string", "dollar_string"}:
                 return Field("", "text")
@@ -330,7 +355,8 @@ class _Model:
                     alias, end = _name(self.tokens[end - 1]), end - 1
             yield start, end, alias
 
-    def projection(self, lo: int, hi: int, relations: tuple[Relation, ...], *, merged_star: bool):
+    def projection(self, lo: int, hi: int, relations: tuple[Relation, ...], *, merged_star: bool,
+                   editable_stars: set[int]):
         result: list[Field] = []
         ordered = True
         for start, end, alias in self.projection_parts(lo, hi):
@@ -342,14 +368,24 @@ class _Model:
                     if bare:
                         sources = tuple(r for r in relations if not r.outer)
                     else:
-                        qualifier = self.text[self.tokens[start].start:self.tokens[end - 2].start]
-                        sources = tuple(r for r in relations if _key(r.reference, self.dialect) == _key(qualifier, self.dialect))
+                        qualifier, after = self.identifier(start, end - 2)
+                        sources = tuple(r for r in relations if qualifier and after == end - 2
+                                        and _key(r.reference, self.dialect) == _key(qualifier, self.dialect))
+                    width = sum(len(r.projection_slots if r.projection_slots is not None else r.fields)
+                                for r in sources)
+                    if not self.budget.take_fields(width):
+                        editable_stars.clear()
+                        return (), None
                     if bare and merged_star:
                         # USING/NATURAL can merge and reorder output columns.
                         result.extend(_indirect(f) for r in sources for f in r.fields)
                         ordered = False
                     else:
-                        ordered &= bool(sources) and all(r.projection_slots is not None for r in sources)
+                        complete = bool(sources) and (bare or len(sources) == 1) and all(
+                            r.projection_slots is not None for r in sources)
+                        ordered &= complete
+                        if complete and alias is None:
+                            editable_stars.add(self.tokens[end - 1].start)
                         for relation in sources:
                             slots = relation.projection_slots
                             result.extend(relation.fields if slots is None else slots)
@@ -362,6 +398,9 @@ class _Model:
                                 and i + 1 < end and self.tokens[i + 1].text == "(")):
                         ordered = False
                         break
+            if not self.budget.take_fields(1):
+                editable_stars.clear()
+                return (), None
             value = self.expression(start, end, relations) or Field("")
             result.append(replace(value, name=alias) if alias is not None else value)
         return tuple(f for f in result if f.name), tuple(result) if ordered else None
@@ -412,7 +451,9 @@ class _Model:
                 qualifier = self.text[self.tokens[a].start:self.tokens[b - 2].start] if b > a + 1 else ""
                 sources = [r for r in scope.relations if not r.outer
                            and (not qualifier or _key(r.reference, self.dialect) == _key(qualifier, self.dialect))]
-                unknown_star |= not sources or any(not r.fields for r in sources)
+                unknown_star |= self.tokens[b - 1].start not in scope.editable_stars
+                if not self.budget.take_fields(sum(len(r.fields) for r in sources)):
+                    return (), (), "", False
                 for relation in sources:
                     for column in relation.fields:
                         key = ("field", _key(relation.reference, self.dialect), column.name)
@@ -510,6 +551,8 @@ class _Model:
         names = [_name(self.tokens[a]) for a, b in self.split(opening + 1, close)
                  if b == a + 1 and self.tokens[a].kind in _IDS]
         slots = relation.projection_slots
+        if not self.budget.take_fields(max(len(names), len(slots or ()))):
+            return replace(relation, fields=(), projection_slots=None), min(close + 1, hi)
         if slots is None:
             if names:
                 relation = replace(relation, fields=tuple(Field(name) for name in names))
@@ -524,8 +567,8 @@ class _Model:
         start = self.tokens[lo].start if lo < hi else (self.tokens[lo - 1].end if lo else 0)
         end = self.tokens[hi].start if hi < len(self.tokens) else len(self.text)
         scope = _Scope(lo, hi, start, end, ctes=ctes)
-        self.budget[0] -= hi - lo
-        if depth + self.depth >= _MAX_DEPTH or self.budget[0] < 0:
+        self.budget.tokens -= hi - lo
+        if depth + self.depth >= _MAX_DEPTH or self.budget.tokens < 0:
             return scope
         consumed: set[int] = set()
         main = lo
@@ -539,6 +582,7 @@ class _Model:
             if recursive:
                 after(main, "cte_name")
             main += int(recursive)
+            declarations = []
             while main < hi:
                 explicit = None
                 recovered = self.tokens[main].text == "("
@@ -565,6 +609,12 @@ class _Model:
                     after(close, "cte_name")
                 else:
                     name, pos = self.identifier(main, hi)
+                    if not name and self.dialect == "sqlite" and self.tokens[main].kind == "string":
+                        # SQLite also accepts a single-quoted CTE name in a declaration.
+                        raw = self.tokens[main].text
+                        if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+                            name = '"' + raw[1:-1].replace("''", "'").replace('"', '""') + '"'
+                            pos = main + 1
                     if not name:
                         break
                     after(pos - 1, "cte_as")
@@ -588,11 +638,24 @@ class _Model:
                         break
                     close = min(self.pairs.get(pos, hi), hi)
                     next_main = close + 1
+                declarations.append((name, explicit, pos, close, recovered))
+                if close < hi:
+                    after(next_main - 1, "cte_main")
+                main = next_main
+                if main < hi and self.tokens[main].text == ",":
+                    after(main, "cte_name")
+                    main += 1
+                else:
+                    break
+            if self.dialect == "sqlite" or recursive and self.dialect == "postgres":
+                # A later CTE shadows the catalog before its output is known.
+                ctes += tuple(Relation(name, name) for name, _, _, _, recovered in declarations if not recovered)
+            for name, explicit, pos, close, recovered in declarations:
                 relation = Relation(name, name)
                 if explicit is not None:
                     relation, _ = self.renamed(relation, explicit, hi)
                 visible = tuple(r for r in ctes if _key(r.reference, self.dialect) != _key(name, self.dialect))
-                self_visible = recursive and not recovered
+                self_visible = (recursive or self.dialect == "sqlite") and not recovered
                 body_ctes = visible + (relation,) if self_visible else ctes
                 child = self.query(pos + 1, close, body_ctes, outer, depth + 1,
                                    recursive_self=relation if self_visible and explicit is None else None)
@@ -603,21 +666,15 @@ class _Model:
                 if recovered:
                     # The draft names these outputs, but has no legal binding yet.
                     # Do not attach physical lineage or claim a complete projection.
-                    relation = replace(relation, fields=tuple(_indirect(f) for f in child.outputs),
+                    outputs = (tuple(_indirect(f) for f in child.outputs)
+                               if self.budget.take_fields(len(child.outputs)) else ())
+                    relation = replace(relation, fields=outputs,
                                        doc="Incomplete CTE declaration; use name AS (...)")
                 else:
                     relation = replace(relation, fields=child.outputs, projection_slots=child.projection_slots)
                     if explicit is not None:
                         relation, _ = self.renamed(relation, explicit, hi)
                 ctes = visible + (relation,)
-                if close < hi:
-                    after(next_main - 1, "cte_main")
-                main = next_main
-                if main < hi and self.tokens[main].text == ",":
-                    after(main, "cte_name")
-                    main += 1
-                else:
-                    break
             scope.ctes = ctes
         # Set-operation branches are sibling scopes, never alias providers.
         sets = [i for i in self.top(main, hi) if self.upper(i) in {"UNION", "INTERSECT", "EXCEPT"}]
@@ -627,9 +684,12 @@ class _Model:
                 child = self.query(begin, stop, ctes, outer, depth + 1)
                 scope.children.append(child)
                 if begin == main:
-                    scope.outputs = tuple(_indirect(f) for f in child.outputs)
-                    if child.projection_slots is not None:
-                        scope.projection_slots = tuple(_indirect(f) for f in child.projection_slots)
+                    slots = child.projection_slots
+                    fields = child.outputs if slots is None else slots
+                    if self.budget.take_fields(len(fields)):
+                        indirect = tuple(_indirect(f) for f in fields)
+                        scope.projection_slots = None if slots is None else indirect
+                        scope.outputs = tuple(f for f in indirect if f.name) if slots is not None else indirect
                     # Without an explicit column list, the seed SELECT names
                     # the fields visible to the recursive arm of UNION [ALL].
                     if recursive_self is not None:
@@ -638,8 +698,14 @@ class _Model:
                 begin = stop + 1
                 if self.upper(begin) in {"ALL", "DISTINCT"}:
                     begin += 1
+                if self.dialect == "duckdb" and self.upper(begin) == "BY" and self.upper(begin + 1) == "NAME":
+                    # Later branches can add columns absent from the first branch.
+                    scope.projection_slots = None
+                    begin += 2
             return scope
         local: list[Relation] = []
+        join_group = 0
+        incomplete_source = False
         i, in_from, expect = main, False, False
         while i < hi:
             word = self.upper(i)
@@ -650,6 +716,7 @@ class _Model:
             if word in {"WHERE", "GROUP", "ORDER", "HAVING", "SET", "VALUES", "RETURNING", "LIMIT", "WINDOW", "QUALIFY"}:
                 in_from, expect = False, False
             if in_from and self.tokens[i].text == ",":
+                join_group += 1
                 expect = True
                 i += 1
                 continue
@@ -676,6 +743,7 @@ class _Model:
             else:
                 name, after = self.identifier(i, hi)
                 if not name:
+                    incomplete_source = True
                     expect = False
                     i += 1
                     continue
@@ -688,6 +756,7 @@ class _Model:
                 if relation is None:
                     relation = Relation(name, name)
             if relation is None:
+                incomplete_source = True
                 expect = False
                 continue
             body_end, alias = i, None
@@ -703,9 +772,8 @@ class _Model:
             if insert_target and i < hi and self.tokens[i].text == "(":
                 scope.insert_open = i
                 i = min(self.pairs.get(i, hi) + 1, hi)
-            if relation.reference or relation.fields:
-                local.append(relation)
-            scope.sources.append(_Source(source, body_end, i, alias, relation))
+            local.append(relation)
+            scope.sources.append(_Source(source, body_end, i, alias, relation, join_group))
             expect = False
         scope.relations = _merge(tuple(local), outer, self.dialect)
         top = list(self.top(main, hi))
@@ -730,8 +798,11 @@ class _Model:
                 if self.upper(begin) == "ON" and begin + 1 < hi and self.tokens[begin + 1].text == "(":
                     begin = self.pairs.get(begin + 1, hi) + 1
             stop = next((i for i in top if i > projection and self.upper(i) in {"FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "WINDOW", "QUALIFY", "INTO"}), hi)
-            merged_star = any(self.upper(i) in {"USING", "NATURAL", "SEMI", "ANTI"} for i in top if i > projection)
-            scope.outputs, scope.projection_slots = self.projection(begin, stop, scope.relations, merged_star=merged_star)
+            merged_star = (incomplete_source or expect or returning is not None and len(scope.sources) != 1
+                           or any(self.upper(i) in {"USING", "NATURAL", "SEMI", "ANTI", "PIVOT", "UNPIVOT"}
+                                  for i in top))
+            scope.outputs, scope.projection_slots = self.projection(
+                begin, stop, scope.relations, merged_star=merged_star, editable_stars=scope.editable_stars)
             scope.projection_span = (begin, stop)
         # Scalar/EXISTS subqueries correlate; ordinary expression parentheses do not make scopes.
         def children(a: int, b: int, level: int) -> None:
@@ -743,11 +814,12 @@ class _Model:
                 close = min(self.pairs.get(opening, b), b)
                 if self.upper(opening + 1) in {"SELECT", "WITH", "VALUES"}:
                     available = scope.relations
-                    preceding = [s.relation for s in scope.sources if s.start < opening]
                     # ON subqueries cannot see relations introduced by later joins.
                     last_clause = self.clause(scope, self.tokens[opening].start)[0]
                     if last_clause in {"on", "using"}:
-                        available = _merge(tuple(preceding), outer, self.dialect)
+                        preceding = [s for s in scope.sources if s.start < opening]
+                        available = _merge(tuple(s.relation for s in preceding
+                                                 if s.join_group == preceding[-1].join_group), outer, self.dialect)
                     child = self.query(opening + 1, close, ctes, available, depth + 1)
                     child.start = self.tokens[opening].end
                     scope.children.append(child)
@@ -760,7 +832,7 @@ class _Model:
 
     def routine(self, name: str, lo: int, hi: int, relations: tuple[Relation, ...], depth: int) -> Relation:
         fn = self.schema.fn_by_name(name)
-        if fn is not None and self.depth + depth + 1 < _MAX_DEPTH and self.budget[0] > 0 and len(fn.body) <= _MAX_CHARS:
+        if fn is not None and self.depth + depth + 1 < _MAX_DEPTH and self.budget.tokens > 0 and len(fn.body) <= _MAX_CHARS:
             arguments = self.split(lo, hi)
             bindings = {param.lower().lstrip("@"): value for param, span in zip(fn.params, arguments)
                         if (value := self.expression(*span, relations)) is not None}
@@ -770,7 +842,7 @@ class _Model:
                 scope = model.query(0, len(tokens))
                 return Relation(name, name, scope.outputs, doc=fn.doc, projection_slots=scope.projection_slots)
         native = next((r for r in self.schema.routines if _key(r.name, self.dialect) == _key(name, self.dialect) and r.columns), None)
-        if native:
+        if native and self.budget.take_fields(len(native.columns)):
             fields = tuple(Field(c.name, c.type, doc=c.doc, values=c.values) for c in native.columns)
             return Relation(name, name, fields, doc=native.doc, projection_slots=fields)
         return Relation(name, name)
@@ -1060,13 +1132,14 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     if clause in {"on", "using"} and visible_sources:
         join_target = visible_sources[-1].relation
         on_target = join_target
-        join_left = tuple(s.relation for s in visible_sources[:-1])
+        join_left = tuple(s.relation for s in visible_sources[:-1] if s.join_group == visible_sources[-1].join_group)
         relations = _merge(join_left + (join_target,), tuple(r for r in relations if r.outer), dialect)
         if clause == "on" and anchor + 1 < scope.hi and tokens[anchor + 1].start < qualifier_start:
             join_target = None  # Don't propose a whole FK predicate as an operand of another.
     elif clause == "join" and model.conditioned_join(scope, anchor):
         source_tail = "after_join"
-        join_left = tuple(s.relation for s in visible_sources if s.start < anchor)
+        preceding = [s for s in visible_sources if s.start < anchor]
+        join_left = tuple(s.relation for s in preceding if s.join_group == preceding[-1].join_group)
     # The innermost open call supplies the active argument, not commas in children.
     call = None
     containing = [i for i in range(scope.lo, scope.hi) if tokens[i].text == "(" and tokens[i].end <= offset
@@ -1310,4 +1383,4 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    tuple(used), statement_start, statement_end, identifiers,
                    group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table,
                    tuple(projected), projection_tail, projection_append, predicate_field, value_operator,
-                   projection_unbound, projection_source_start, join_equality)
+                   projection_unbound, projection_source_start, join_equality, start in scope.editable_stars)

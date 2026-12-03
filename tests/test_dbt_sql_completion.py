@@ -131,6 +131,23 @@ def test_join_after_authored_ref_uses_projection_and_preserves_alias(index, alia
     assert all('another_int' not in item.label and '_d0_' not in repr(item) for item in joins)
 
 
+def test_same_type_join_rhs_keeps_authored_ref_qualifier(index):
+    ref = "{{ ref('model') }}"
+    rhs = '{{ref("model")}}'
+    sql = f"SELECT * FROM local_input a JOIN {ref} ON a.model_key = {rhs}.|"
+    result = at(index, sql, SchemaContext((table('local_input', 'model_key'),)))
+    item, = [item for item in result.items if item.label == rhs + '.model_key']
+    assert item.kind == 'column' and applied(sql, result, item) == sql.replace('|', 'model_key')
+
+
+@pytest.mark.parametrize('suffix', ['|', ' ON |'])
+def test_comma_source_is_not_an_inferred_join_operand(index, suffix):
+    sql = "SELECT * FROM unrelated x, local_input a JOIN {{ ref('model') }} m" + suffix
+    result = at(index, sql, SchemaContext((table('unrelated', 'model_key'), table('local_input', 'id'))))
+    joins = [item for item in result.items if item.kind == 'join']
+    assert joins and all('a.id = m.model_key' in item.insert for item in joins)
+
+
 @pytest.mark.parametrize('suffix', [' O|', ' ON|', ' ON |', ' ON a.model_key|', ' ON a.model_key =|',
                                     ' ON a.model_key = m.|', ' ON a.model_key = m.model_key|'])
 def test_join_cast_edits_work_through_typed_equality(index, suffix):

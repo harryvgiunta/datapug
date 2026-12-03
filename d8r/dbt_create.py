@@ -15,11 +15,12 @@ _MODEL_SUFFIXES = {".sql", ".py"}
 _PROPERTIES_LIMIT = 16 * 1024 * 1024
 
 
-def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored: DbtIgnore) -> None:
+def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored: DbtIgnore,
+                  *, published: str | None = None) -> None:
     properties = []
     for relative in project.paths(ignore_directory=ignored.git_ignored):
         path = project.root / relative
-        if not any(root in path.parents for root in roots) or ignored.match_file(relative):
+        if relative == published or not any(root in path.parents for root in roots) or ignored.match_file(relative):
             continue
         suffix = path.suffix.lower()
         if suffix in _MODEL_SUFFIXES and path.stem.casefold() == name.casefold():
@@ -48,6 +49,26 @@ def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored
                 raise DbtError(f"Versioned model {name!r} already exists: {relative}.")
 
 
+def _check_new_name(project: DbtFiles, path: Path, roots: tuple[Path, ...], ignored: DbtIgnore,
+                    occupied: Iterable[str], *, is_model: bool) -> None:
+    relative = path.as_posix()
+    if is_model and not _MODEL_NAME.fullmatch(path.stem):
+        raise DbtError("Use letters, digits and underscores for a model name, starting with a letter or underscore.")
+    folded = Path(relative.casefold())
+    for count, value in enumerate(occupied, start=1):
+        if count > _TREE_LIMIT:
+            raise DbtError("Too many open project files to check for conflicts.")
+        other = _relative(value)
+        other_folded = Path(other.as_posix().casefold())
+        if folded.is_relative_to(other_folded) or other_folded.is_relative_to(folded):
+            raise DbtError(f"{relative} conflicts with an open project page: {value}.")
+        if (is_model and other.suffix.lower() in _MODEL_SUFFIXES and other.stem.casefold() == path.stem.casefold()
+                and any(root in (project.root / other).parents for root in roots)):
+            raise DbtError(f"A model named {path.stem!r} already has an open page: {value}.")
+    if is_model:
+        _check_models(project, roots, path.stem, ignored)
+
+
 def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
                              model_subfolders: bool = False) -> str:
     """Validate a create-only path. The manual model dialog also accepts model-directory-relative subpaths."""
@@ -73,27 +94,13 @@ def project_file_destination(project: DbtFiles, destination: str, *, model: bool
     if model and not under_models:
         raise DbtError("Create the model under a configured model-path.")
     is_model = under_models and path.suffix.lower() in _MODEL_SUFFIXES
-    if is_model and not _MODEL_NAME.fullmatch(path.stem):
-        raise DbtError("Use letters, digits and underscores for a model name, starting with a letter or underscore.")
     ignored = DbtIgnore(project)
     if ignored.match_file(relative):
         raise DbtError(f"Project ignore rules exclude {relative}.")
     if absolute.exists():
         raise DbtError(f"{relative} already exists; nothing was overwritten.")
 
-    folded = Path(relative.casefold())
-    for count, value in enumerate(occupied, start=1):
-        if count > _TREE_LIMIT:
-            raise DbtError("Too many open project files to check for conflicts.")
-        other = _relative(value)
-        other_folded = Path(other.as_posix().casefold())
-        if folded.is_relative_to(other_folded) or other_folded.is_relative_to(folded):
-            raise DbtError(f"{relative} conflicts with an open project page: {value}.")
-        if (is_model and other.suffix.lower() in _MODEL_SUFFIXES and other.stem.casefold() == path.stem.casefold()
-                and any(root in (project.root / other).parents for root in roots)):
-            raise DbtError(f"A model named {path.stem!r} already has an open page: {value}.")
-    if is_model:
-        _check_models(project, roots, path.stem, ignored)
+    _check_new_name(project, path, roots, ignored, occupied, is_model=is_model)
     return relative
 
 

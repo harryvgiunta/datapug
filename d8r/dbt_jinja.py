@@ -19,8 +19,15 @@ class _SqlEnvironment(ImmutableSandboxedEnvironment):
 
     def _parse(self, source, name, filename):
         tree = super()._parse(source, name, filename)
+        # These constructs concatenate into a private buffer before generate()
+        # yields anything. Leave them to dbt rather than counting only final SQL.
+        buffered = (nodes.AssignBlock, nodes.FilterBlock, nodes.Macro, nodes.CallBlock, nodes.Block)
+        if next(tree.find_all(buffered), None) is not None:
+            raise TemplateRuntimeError("Buffered Jinja blocks require dbt compilation")
         # Bound the work even in nested loops that don't emit any SQL.
         for loop in tree.find_all(nodes.For):
+            if loop.recursive:
+                raise TemplateRuntimeError("Recursive Jinja loops require dbt compilation")
             loop.iter = nodes.Filter(loop.iter, "_pgtui_iter", [], [], None, None, lineno=loop.lineno)
         return tree
 
