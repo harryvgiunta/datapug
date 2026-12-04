@@ -13,4 +13,28 @@ pugtui .
 
 For a SQL session without dbt, run `pugtui`. Use a development target or restricted database role.
 
-[User guide](GUIDE.md) · [Migrate from PGTUI](GUIDE.md#import-connections-from-pgtui) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[User guide](GUIDE.md) · [Migrate from PGTUI](#migrate-from-pgtui) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+
+## Migrate from PGTUI
+
+Close both apps and use the same OS account on the original machine. Leave the old
+`~/.pgtui` directory in place: its absolute path is used to find saved credentials.
+Preview the import first. This does not change any files or open the keyring:
+
+```sh
+pugtui --migrate-from-pgtui
+```
+
+To import the missing records, unlock your OS keyring and run:
+
+```sh
+pugtui --migrate-from-pgtui --apply
+```
+
+- **Connections:** Imports PostgreSQL and Cloudflare D1 connections and local Parquet bookmarks. Remembered passwords and tokens are copied into new OS keyring entries. Re-enter session-only or missing credentials the next time you connect.
+- **AI providers:** Profiles, remembered keys and custom headers are included unless you add `--connections-only` to both commands. Providers with a missing saved secret are skipped.
+- **What stays put:** Existing PugTUI records take precedence. The old files and keyring entries are untouched. Drafts, history, functions, chats and dbt project files are not imported. No SQL runs, and the active workspace does not change.
+
+For a custom old data directory, pass its original path after `--migrate-from-pgtui`
+or set `PGTUI_DATA_DIR`. The destination defaults to `~/.pugtui`; override it with
+`PUGTUI_DATA_DIR`. See the [migration guide](GUIDE.md#import-connections-from-pgtui) for recovery details.
