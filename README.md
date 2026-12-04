@@ -480,7 +480,7 @@ project macros; it does not run or build the models or change the native connect
   Jinja. In `source()`, typing the first argument suggests source names declared
   in the project; typing the second suggests only that source’s tables. Neither
   requires accepting the `source()` suggestion first. **Ctrl+Space** requests
-  suggestions; **Tab** or **Enter** accepts the selection. Type a word or a
+  suggestions; **Enter** (the default accept key) accepts the selection. Type a word or a
   substring, such as `attain` for `sales_attainment`. Choosing a source group
   stays in the table argument. Choosing a model or source table in `FROM` or
   `JOIN` finishes `) }}` and supplies a nonconflicting alias, preserving any
@@ -654,9 +654,12 @@ SQL and YAML are applied together. On an ordinary query page, converting SQL
 updates the page without creating an unrequested model file.
 Private profiles and ignored or generated files are not available to the YAML tools.
 
-With a dbt project open, **“make a model”** asks chat to create a new model from
-the current SQL. No filename or open model is required. For an explicit name and
-companion changes, ask **“Create a new dbt model named `daily_orders` from this
+With a dbt project open, **“make a model”** asks chat to create a model from the
+SQL you supplied, or from the current query when you didn't paste SQL. No filename
+or open model is required. To specify a destination, end the request with
+`put it under survey/rehires.sql`. With `model-paths: [models]`, this and
+`models/survey/rehires.sql` select the same file. To request a companion change,
+ask **“Create a new dbt model named `daily_orders` from this
 query and add its sources.”** Apply writes the new file (automatically only if
 Auto-Apply is enabled) without replacing the original page or running dbt.
 The model appears in **Pages** and the file explorer. If no name is supplied by
@@ -848,8 +851,8 @@ older builds did not write a durable snapshot that could be recovered retroactiv
 The popup shows kind, type, provenance and documentation. Long details and AI edit
 previews scroll with Alt+Up/Down while keyboard focus stays in the editor. Local
 completion remains available during a running query. Typing refreshes are coalesced;
-catalog-name decoding, source snapshots and popup layout are reused. Tab flushes
-pending local work before accepting an edit. These are editor suggestions, not server
+catalog-name decoding, source snapshots and popup layout are reused. Accepting a
+suggestion flushes pending local work first. These are editor suggestions, not server
 grammar validation or a guarantee that a query will run.
 
 Native SQL drafts also receive debounced local syntax annotations and advisory JOIN
@@ -878,8 +881,8 @@ data. Disabling schema sharing also removes schema context from inline requests.
 At most three bounded edits are returned, with a 15-second total deadline and no
 automatic retry. Edits, caret movement, source/schema/provider/parameter changes,
 page/function switches, Escape, pausing IntelliSense and app exit invalidate pending
-results. Inspect the preview, then use the configured accept key (Enter by default)
-or Tab. An invisible preview cannot be accepted.
+results. Inspect the preview, then use the configured accept key (Enter by default).
+An invisible preview cannot be accepted.
 Suggestions never apply automatically—even if chat Auto accept is enabled—and never
 execute SQL or save a function. For larger replacements, use the existing Ask AI chat.
 
@@ -920,16 +923,16 @@ key can be used in different contexts, but overlapping shortcuts are rejected.
 Typing keys such as Space can navigate or accept when suggestions are visible;
 otherwise they type normally. The IntelliSense toggle requires a non-typing key
 because it also works with the suggestion list closed.
-Tab remains an alternate accept key. Esc still dismisses inline AI after the
-IntelliSense toggle is rebound.
+Esc still dismisses inline AI after the IntelliSense toggle is rebound.
 
 In a multiline draft editor, **click once** to place the cursor. **Double-click**
 to select the word between whitespace boundaries (`orders.order_id` stays together).
 **Triple-click** to select the whole logical line, including indentation but not its
 newline, even if the line wraps on screen. Click and drag to select a custom range.
-In the SQL query pane, **Shift+Tab** moves the current line or selected lines to
-the previous indent stop using the active dialect's **Indent size**. One undo
-restores the indentation and selection. Forms keep their usual Shift+Tab navigation.
+In the SQL query pane, **Tab** inserts indentation at the caret, even when a
+suggestion is visible. With text selected, it indents the selected lines. **Shift+Tab**
+dedents. Both use the active dialect's **Indent size**; Tab also respects **Use tab
+character**. One undo restores the text and selection. Forms retain their field navigation.
 
 **Format SQL** (**Ctrl+Shift+F**) formats the selection or whole SQL draft in one
 undo step, in both the query and function editors. Open **Settings → Code
@@ -950,6 +953,9 @@ space** under **Around operators** to turn `emp=123` into `emp = 123` as well.
 Operators, commas, and parentheses each have an override; **Preserve** keeps
 their existing horizontal spacing. **Break before predicates** controls whether
 `AND` and `OR` start a new line, including in a standalone `WHERE` clause.
+**Wrap CASE branches** is on by default. Each `WHEN ... THEN ...` and `ELSE`
+starts one indent level below `CASE`; `END AS fieldname` aligns with `CASE`.
+Formatting preserves branch expressions and does not add a missing `ELSE`.
 
 The default keeps existing case, uses four-space indentation, and wraps SELECT
 lists at five items. Formatting leaves literal text, quoted names, and comment
@@ -974,7 +980,7 @@ folds that hide a match.
 | Shift+F8 | Return to the most recent query error in the unchanged draft |
 | Ctrl+F in SQL | Find in the current draft; Esc closes Find |
 | Ctrl+Shift+F in SQL | Format the selection or whole draft |
-| Shift+Tab in a SQL query | Dedent the current line or selection |
+| Tab / Shift+Tab in a SQL query | Indent / dedent |
 | F7 in SQL | Collapse or expand all sections |
 | Shift+F7 in SQL | Toggle the section at the caret's line |
 | F9 / F12 in SQL | Inspect a field or relation / jump to a known relation definition |
@@ -993,7 +999,7 @@ folds that hide a match.
 | Alt/Option+Left / Right in a text editor or chat composer | Jump by word |
 | Alt/Option+Up / Down | Jump by page; scroll completion details instead when they overflow |
 | Up Arrow / Down Arrow with completion open (defaults) | Navigate suggestions |
-| Tab / Enter with completion open (Enter configurable) | Accept completion |
+| Enter with completion open (configurable) | Accept completion |
 | Esc in the query editor (default toggle) | Pause or resume IntelliSense without changing the saved setting |
 | Escape in Explorer (Schema, Pages or Functions) | Hide Explorer and return to the query editor at the same cursor position |
 | Escape in the function editor (default bindings) | Return to the query and previous Explorer tab even with suggestions open; preserve the function draft |

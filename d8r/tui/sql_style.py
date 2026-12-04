@@ -19,6 +19,7 @@ _MAX_DEPTH = 48
 _HEADS = frozenset({"SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "CREATE"})
 # Provide parser context for fragments; only original native token positions can receive edits.
 _FRAGMENT_CONTEXT = {
+    "CASE": "SELECT ",
     "WHERE": "SELECT 1 ", "HAVING": "SELECT 1 ", "QUALIFY": "SELECT 1 ",
     "ON": "SELECT 1 FROM t JOIN u ", "AND": "SELECT 1 WHERE TRUE ", "OR": "SELECT 1 WHERE TRUE ",
 }

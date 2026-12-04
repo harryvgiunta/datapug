@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
+
+from rich.cells import cell_len
 
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 from d8r.sql import SqlError, Token, cte_declarations, lex_sql, statement_spans
@@ -78,8 +80,16 @@ def _clause_column(indent: int, word: str, profile: FormattingProfile) -> int:
     return indent
 
 
+@dataclass
+class _CaseLayout:
+    # Token -> enclosing CASE. A root opener owns itself.
+    owners: dict[int, int] = field(default_factory=dict)
+    inline: set[int] = field(default_factory=set)
+
+
 def _breaks(
     tokens: list[Token], head: int, dialect: str, line_starts: set[int], profile: FormattingProfile,
+    cases: _CaseLayout | None,
 ) -> tuple[dict[int, int], dict[int, int], list[tuple[list[int], int]]] | None:
     """Clause and projection breaks keyed by token index, plus local comma lists."""
     # Qualified names and prefixed parameters can contain clause keywords.
@@ -100,6 +110,7 @@ def _breaks(
     continuations: dict[int, int] = {}
     projections: dict[int, int] = {}
     groups: list[tuple[list[int], int]] = []
+    case_stack: list[int] = []
     range_separator = -2
     for i, (word, token) in enumerate(zip(words, tokens)):
         scope = scopes[-1]
@@ -146,12 +157,34 @@ def _breaks(
                     lines[i] = parent.indent
         elif word == "CASE":
             scope.cases += 1
+            if cases is not None:
+                if len(case_stack) >= _MAX_QUERY_DEPTH:
+                    return None
+                cases.owners[i] = case_stack[-1] if case_stack else i
+                case_stack.append(i)
+                if i != head and (len(case_stack) > 1 or i in line_starts or
+                                  scope.projection and scope.projection[-1] == i):
+                    lines[i] = scope.continuation(profile)
+                cases.inline.add(i + 1)  # Simple CASE keeps its selector beside it.
+            continue  # A CASE operand must not consume an enclosing BETWEEN's AND.
         elif scope.cases:
-            if profile.wrap_case and word in {"WHEN", "ELSE", "END"}:
-                lines[i] = scope.indent + profile.continuation_indent * (
-                    scope.cases + (word != "END"))
+            if cases is not None:
+                if word in {"WHEN", "ELSE", "END"}:
+                    cases.owners[i] = case_stack[-1]
+                    lines[i] = 0 if word == "END" else profile.indent_size
+                if word == "END":
+                    case_stack.pop()
+                    if following == "AS" and i + 2 < len(tokens) and tokens[i + 2].kind in {
+                        "word", "quoted_identifier", "string",
+                    }:
+                        cases.inline.update((i + 1, i + 2))
+                elif word == "THEN":
+                    cases.inline.update((i, i + 1))
+                elif word in {"WHEN", "ELSE"}:
+                    cases.inline.add(i + 1)
             if word == "END":
                 scope.cases -= 1
+            continue
         elif i == head and word in {"AND", "OR", "ON"}:
             scope.clause = "ON" if word == "ON" else "WHERE"
             lines[i] = _clause_column(scope.indent, word, profile)
@@ -290,6 +323,23 @@ def _line_end(gap: str) -> int:
     return max(gap.rfind("\n"), gap.rfind("\r")) + 1
 
 
+def _end_column(text: str, column: int) -> int:
+    """Advance a terminal column across untouched SQL or a whitespace edit."""
+    if offset := _line_end(text):
+        text, column = text[offset:], 0
+    if '\t' not in text:
+        return column + cell_len(text)
+    pieces = iter(text.split('\t'))
+    column += cell_len(next(pieces))
+    for piece in pieces:
+        column += 4 - column % 4 + cell_len(piece)
+    return column
+
+
+_ONE_NEWLINE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*\Z")
+_CASE_WORD = re.compile(r"\bCASE\b", re.I | re.ASCII)
+
+
 def _comma_gaps(
     sql: str, tokens: list[Token], groups: list[tuple[list[int], int]],
     breaks: dict[int, int], profile: FormattingProfile, newline: str, start: int, end: int,
@@ -393,6 +443,8 @@ def layout_edits(
         profile.keyword_case, profile.alias_case, profile.identifier_case, profile.type_case))
     spacing = profile.normalize_spacing or any(mode in {"compact", "space"} for mode in (
         profile.operator_spacing, profile.comma_spacing, profile.parenthesis_spacing))
+    wrap_cases = profile.wrap_case and _CASE_WORD.search(sql) is not None
+    output_at = column = 0  # Measured lazily, only at edits and CASE openers.
     for raw in _statements(sql, dialect):
         if raw[0].start >= end:
             break
@@ -420,19 +472,23 @@ def layout_edits(
             continue
         line_starts = {i for i, j in enumerate(significant) if j and raw[j - 1].kind == "whitespace"
                        and _line_end(raw[j - 1].text)}
-        plan = _breaks(tokens, head, dialect, line_starts, profile)
+        cases = _CaseLayout() if wrap_cases else None
+        plan = _breaks(tokens, head, dialect, line_starts, profile, cases)
         if plan is None:
             continue
         breaks, projections, groups = plan
         breaks.update(projections)
         comma_gaps = _comma_gaps(sql, tokens, groups, breaks, profile, newline, start, end)
         replacements, prefixes = style_tokens(sql, tokens, dialect, profile) if semantic else ({}, {})
+        case_columns: dict[int, int] = {}
         for i, raw_index in enumerate(significant):
             token = tokens[i]
             at = token.start
             previous = raw[raw_index - 1] if raw_index else None
             before = previous.start if previous is not None and previous.kind == "whitespace" else at
             gap = sql[before:at]
+            owner = cases.owners.get(i) if cases is not None else None
+            opener = owner is not None and token.text.upper() == "CASE"
             replacement = gap
             if i == 0:
                 # A right-aligned head has horizontal padding even at the start
@@ -451,21 +507,36 @@ def layout_edits(
                 elif i in breaks:
                     # Insert absent whitespace only at known boundaries. A tight
                     # @name can lex differently once separated from a word.
-                    if (gap or previous is not None and previous.text in {"(", ")", ","}
+                    if (gap or owner is not None or previous is not None and previous.text in {"(", ")", ","}
                             or token.text == ")" or i in projections and token.text != "@"):
+                        indent = breaks[i]
+                        if owner is not None and owner != i:
+                            base = case_columns[owner]
+                            indent = max(indent, base + 2 * profile.indent_size) if opener else base + indent
                         after_break = _line_end(gap)
-                        replacement = (gap[:after_break] if after_break else newline) + _indent(breaks[i], profile)
+                        replacement = (gap[:after_break] if after_break else newline) + _indent(indent, profile)
+                elif (cases is not None and i in cases.inline and before == tokens[i - 1].end
+                      and _ONE_NEWLINE.fullmatch(gap)):
+                    replacement = " "  # Never join across a comment, blank line, or literal boundary.
                 elif (spacing and not _line_end(gap) and previous is not None and
                       (previous == tokens[i - 1] or previous.kind == "whitespace" and
                        raw_index >= 2 and raw[raw_index - 2] == tokens[i - 1])):
                     # Spacing never crosses a comment or an existing line ending.
                     replacement = _spacing(tokens, i, gap, dialect, profile)
+            prefix = prefixes.get(i, "") if start <= at and token.end <= end else ""
+            if prefix and not replacement and previous is not None:
+                prefix = " " + prefix
+            if wrap_cases and (opener or replacement != gap or prefix):
+                column = _end_column(replacement, _end_column(sql[output_at:before], column))
+                output_at = at
+                if opener:
+                    # A leading comma or a selection beginning at CASE can shift its actual column.
+                    case_columns[i] = min(column, 2 * _MAX_QUERY_DEPTH * profile.indent_size + _CLAUSE_WIDTH)
+                column += len(prefix)  # Token casing otherwise preserves the width of authored ASCII.
             if replacement != gap:
                 yield LayoutEdit(before, at, replacement)
             if start <= at and token.end <= end:
-                if prefix := prefixes.get(i):
-                    if not replacement and previous is not None:
-                        prefix = " " + prefix
+                if prefix:
                     yield LayoutEdit(at, at, prefix)
                 if i in replacements:
                     yield LayoutEdit(at, token.end, replacements[i])

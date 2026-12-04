@@ -61,7 +61,7 @@ uv build
 For IntelliSense changes, run `uv run --locked pytest -q -m intellisense`.
 This covers native scopes and ranking, dbt argument and suffix edits, and actual
 keystrokes in the Textual editor. The typing traces accept visible items with
-Tab or Enter and check the resulting SQL, caret, next popup, and undo behavior.
+the configured accept key and check the resulting SQL, caret, next popup, and undo behavior.
 The default CI suite collects these same tests. Optional live PostgreSQL cases
 use `PGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
 

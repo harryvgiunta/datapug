@@ -251,7 +251,7 @@ async def test_d1_editor_completion_highlighting_and_native_results(d1_source, d
         app.editor.move_cursor((0, 3))
         app.editor.focus()
         await pilot.pause()
-        await pilot.press("tab")
+        await pilot.press("enter")
         assert app.editor.text == "SELECT " and app.editor.cursor_location == (0, 7)
         app.editor.load_text("SELECT [label], `id` FROM [records]")
         app.editor.get_line(0)

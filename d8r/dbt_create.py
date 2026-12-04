@@ -69,25 +69,38 @@ def _check_new_name(project: DbtFiles, path: Path, roots: tuple[Path, ...], igno
         _check_models(project, roots, path.stem, ignored)
 
 
-def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
-                             model_subfolders: bool = False) -> str:
-    """Validate a create-only path. The manual model dialog also accepts model-directory-relative subpaths."""
-    _safe_root(project.root)
+def _create_path(destination: str) -> Path:
     path = _relative(destination)
     if path.as_posix() != destination or not path.name or any(part.startswith(".") for part in path.parts):
         raise DbtError("Choose a project-relative file without dot, hidden, or empty path components.")
+    return path
+
+
+def _model_path(path: Path, project: DbtFiles, roots: tuple[Path, ...], subfolders: bool) -> Path:
+    if len(path.parts) == 1 or (subfolders and not any((project.root / path).is_relative_to(root) for root in roots)):
+        path = roots[0].relative_to(project.root) / path
+    if not path.suffix:
+        path = path.with_suffix(".sql")
+    if path.suffix.lower() != ".sql":
+        raise DbtError("Choose a .sql filename for the new model.")
+    return path
+
+
+def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
+                             model_subfolders: bool = False, requested_model: str | None = None) -> str:
+    """Resolve a create-only path; compare any named model request before checking for collisions."""
+    _safe_root(project.root)
+    path = _create_path(destination)
 
     if project.config_error and (model or path.suffix.lower() in _MODEL_SUFFIXES):
         raise DbtError("Fix dbt_project.yml before creating a model or SQL file.")
     roots = project.directories("model-paths", "models") if model or path.suffix.lower() in _MODEL_SUFFIXES else ()
     if model:
-        project_path = project.root / path
-        if len(path.parts) == 1 or (model_subfolders and not any(project_path.is_relative_to(root) for root in roots)):
-            path = roots[0].relative_to(project.root) / path
-        if not path.suffix:
-            path = path.with_suffix(".sql")
-        if path.suffix.lower() != ".sql":
-            raise DbtError("Choose a .sql filename for the new model.")
+        path = _model_path(path, project, roots, model_subfolders)
+        if requested_model and requested_model != destination:
+            expected = _model_path(_create_path(requested_model), project, roots, model_subfolders)
+            if expected.as_posix() != path.as_posix():
+                raise DbtError("Use the model name or path requested by the user.")
     relative = path.as_posix()
     absolute = project.editable_path(relative)
     under_models = any(root in absolute.parents for root in roots)

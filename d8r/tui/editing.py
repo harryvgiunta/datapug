@@ -7,12 +7,14 @@ from textual.binding import Binding
 from textual.widgets import TextArea
 from textual.widgets.text_area import Edit, EditResult, Location, Selection
 
+from d8r.formatting import FormattingProfile
+
 
 _LEADING_INDENT = re.compile(r"[ \t]+")
 
 
 @dataclass
-class _DedentEdit(Edit):
+class _IndentEdit(Edit):
     selection_after: Selection
 
     def do(self, text_area: TextArea, record_selection: bool = True) -> EditResult:
@@ -22,49 +24,67 @@ class _DedentEdit(Edit):
         return result
 
 
-def dedent_lines(editor: TextArea, indent_size: int) -> None:
-    """Move each touched logical line to the previous visual indent stop."""
+def _next_indent(column: int, profile: FormattingProfile, tab_width: int) -> str:
+    target = column + profile.indent_size - column % profile.indent_size
+    if profile.use_tabs and (tabs := target // tab_width - column // tab_width):
+        return '\t' * tabs + ' ' * (target % tab_width)
+    return ' ' * (target - column)
+
+
+def adjust_sql_indent(editor: TextArea, profile: FormattingProfile, *, dedent: bool = False) -> None:
+    """Tab inserts at the caret; block indent and dedent preserve the logical selection."""
     if editor.read_only:
         return
     doc = editor.document
     anchor, caret = editor.selection
+    tab_width = editor.indent_width
+    if anchor == caret and not dedent:
+        padding = _next_indent(editor.get_column_width(*caret), profile, tab_width)
+        editor.history.checkpoint()
+        editor.insert(padding, caret, maintain_selection_offset=False)
+        editor.history.checkpoint()
+        return
     (first, _), (last, last_column) = sorted((anchor, caret))
     if last > first and not last_column:
         last -= 1  # A selection ending at the next line's start excludes that line.
-    tab_width = editor.indent_width
     start: Location | None = None
     end: Location | None = None
     chunks: list[str] = []
     for row in range(first, last + 1):
         match = _LEADING_INDENT.match(doc.get_line(row))
-        if not match:
-            continue
-        prefix = match[0]
-        target = (len(prefix.expandtabs(tab_width)) - 1) // indent_size * indent_size
-        keep = target
-        padding = 0
-        if '\t' in prefix:
-            column = 0
-            for keep, char in enumerate(prefix):
-                following = column + (tab_width - column % tab_width if char == '\t' else 1)
-                if following > target:
-                    padding = target - column  # The requested stop may split a tab.
-                    break
-                column = following
+        prefix = match[0] if match else ''
+        width = len(prefix.expandtabs(tab_width))
+        if dedent:
+            if not width:
+                continue
+            target = (width - 1) // profile.indent_size * profile.indent_size
+            keep, padding = target, ''
+            if '\t' in prefix:
+                column = 0
+                for keep, char in enumerate(prefix):
+                    following = column + (tab_width - column % tab_width if char == '\t' else 1)
+                    if following > target:
+                        padding = ' ' * (target - column)  # The requested stop may split a tab.
+                        break
+                    column = following
+        else:
+            keep, padding = len(prefix), _next_indent(width, profile, tab_width)
         if end is None:
             start = (row, keep)
         else:
             chunks.append(doc.get_text_range(end, (row, keep)))
         if padding:
-            chunks.append(' ' * padding)
+            chunks.append(padding)
         end = (row, len(prefix))
-        if anchor[0] == row and anchor[1] > keep:
-            anchor = (row, keep + padding + max(0, anchor[1] - len(prefix)))
-        if caret[0] == row and caret[1] > keep:
-            caret = (row, keep + padding + max(0, caret[1] - len(prefix)))
+        # Keep a column-zero selection boundary at the start of the line.
+        first_shifted = keep + 1 if dedent else max(1, keep)
+        if anchor[0] == row and anchor[1] >= first_shifted:
+            anchor = (row, keep + len(padding) + max(0, anchor[1] - len(prefix)))
+        if caret[0] == row and caret[1] >= first_shifted:
+            caret = (row, keep + len(padding) + max(0, caret[1] - len(prefix)))
     if start is not None and end is not None:
         editor.history.checkpoint()
-        editor.edit(_DedentEdit(''.join(chunks), start, end, False, Selection(anchor, caret)))
+        editor.edit(_IndentEdit(''.join(chunks), start, end, False, Selection(anchor, caret)))
         editor.history.checkpoint()
 
 

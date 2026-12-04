@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import chain
 
-from d8r.dbt import DbtError
+from d8r.dbt import DbtError, _relative
+from d8r.dbt_create import _MODEL_NAME
+from d8r.dbt_index import _tags
 from d8r.sql import SqlError, lex_sql
 
 _FENCES = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*\r?$|\Z)", re.MULTILINE | re.DOTALL)
-_INLINE = re.compile(r"`[^`\n]*`|^[ \t]*>[^\n]*", re.MULTILINE)
+_INLINE = re.compile(r"`[^`\n]*`|^[ \t]*>[^\n]*|“[^”]*”|‘[^’]*’", re.MULTILINE)
 _NEGATIVE = re.compile(
     r"\b(?:don['’]?t|do not|never|not to|without|before)\s+(?:actually\s+)?"
-    r"(?:creat\w*|mak\w*|sav\w*|writ\w*|persist\w*|add\w*|chang\w*|touch\w*)\b"
+    r"(?:creat\w*|mak\w*|sav\w*|writ\w*|persist\w*|add\w*|chang\w*|touch\w*|put\w*|plac\w*|nam\w*|call\w*)\b"
+    r"|\b(?:not\s+(?:under|at|in)|(?:do not|don['’]?t|never)\s+use|instead of|avoid)[ \t]+(?:\x00|[^\s,;]+\.sql\b)"
+    r"|\bexamples?\s*:"
     r"|\b(?:preview|example|draft|proposal|in chat)\s+only\b|\b(?:only|just)\s+(?:show|preview|propose)\b"
     r"|\b(?:no (?:new )?files?|dry[- ]run|not yet|for example|show me how|how (?:to|do|can|would|could))\b"
     r"|^\s*(?:explain|preview|illustrate|suppose|imagine|propose|what if|can you explain)\b", re.IGNORECASE | re.MULTILINE)
@@ -24,8 +29,38 @@ _DIRECTIVE = re.compile(
     r"|(?:save|write)\s+(?:this|that|it)(?:\s+(?:sql|query|draft|page))?\s+as\s+" + _MODEL +
     r"|(?:turn|convert|make|save|write|put)\s+(?:this|that|it|the)(?:\s+(?:sql|query|draft|result|page))?"
     r"\s+(?:into|to|as|in)\s+(?:a\s+)?new\s+" + _MODEL + r")", re.IGNORECASE | re.MULTILINE)
-_NAMED = re.compile(r"[ \t]+(?:file[ \t]+)?(?:(?:named|called|at)[ \t]+(?:`([^`\n]+)`|\"([^\"\n]+)\"|"
-                    r"'([^'\n]+)'|([^\s,;!?]+))|`([^`\n]+)`|([\w./-]+\.sql)\b)", re.IGNORECASE)
+_SUFFIX = re.compile(r"[ \t]+(?:file[ \t]+)?(?:(named|called|at|under|in)(?=\s|$)[ \t]*)?", re.I)
+_PLACEMENT = re.compile(
+    r"(?:^|[.!?;,][ \t]+|\b(?:and(?: then)?|then)[ \t]+)[ \t]*(?:please[ \t]+)?"
+    r"(?:put|place|save|write)[ \t]+(?:it|(?:the|this)[ \t]+(?:new[ \t]+)?model)"
+    r"[ \t]+(?:under|in|at|as|to)\b[ \t]*", re.I | re.M)
+_OPERAND = re.compile(r'''(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;!?'"`]+))(?=\s|[,;.!?]|$)''')
+_SQL_MODEL_BODY = re.compile(r"\s+(?:if\s+not\s+exists\s+)?[\w.\x00]+\s+(?:as\s*(?:select\b|with\b|\()|options\s*\()", re.I)
+
+
+def _path_operand(prose: str, start: int, *, required: bool, filename: bool = False) -> str | None:
+    operand = _OPERAND.match(prose, start)
+    if not operand:
+        return None if required else ""
+    quoted = operand[4] is None
+    value = next(group for group in operand.groups() if group is not None)
+    if not quoted:
+        value = value.removesuffix(".")  # A sentence stop is not part of an unquoted filename.
+    looks_like_file = any(char in value for char in "/\\.")
+    if not required and not quoted and not looks_like_file:
+        return ""
+    try:
+        path = _relative(value)
+    except DbtError:
+        return None
+    suffix = path.suffix.lower()
+    if ((filename and suffix != ".sql") or suffix not in {"", ".sql"} or not _MODEL_NAME.fullmatch(path.stem)
+            or path.as_posix() != value or any(part.startswith(".") for part in path.parts)):
+        return None
+    tail = prose[operand.end():]
+    if re.match(r'''[!?.,;](?!\s|$)|[ \t]+or\b|(?:[ \t]+and[ \t]+|,[ \t]*)[`"']?[^\s,;]+\.sql\b''', tail, re.I):
+        return None  # Do not take a prefix of a filename or pick between alternatives.
+    return value
 
 
 def requested_model_destination(request: str, dialect: str) -> str | None:
@@ -33,19 +68,39 @@ def requested_model_destination(request: str, dialect: str) -> str | None:
     if len(request) > 128_000:
         return None
     prose = _FENCES.sub("\n", request)
-    # Keep offsets into prose for quoted filenames, but do not authorize writes from quoted SQL or examples.
-    masked = _INLINE.sub(lambda m: " " * len(m[0]), prose)
-    masked = re.sub(r"(?i)(?<=[a-z])'(?=(?:t|d|s|re|ll|ve|m)\b)", "’", masked)
+    # Keep offsets into prose so only an explicit directive can consume a quoted operand.
+    def hide(text: str) -> str:
+        return re.sub(r"[^\n]", "\x00", text)
+
     try:
+        parts = []
+        pos = 0
+        for tag in _tags(prose, strict=True):
+            parts.extend((prose[pos:tag.start], hide(prose[tag.start:tag.end])))
+            pos = tag.end
+        parts.append(prose[pos:])
+        masked = _INLINE.sub(lambda m: hide(m[0]), "".join(parts))
+        masked = re.sub(r"(?i)(?<=[a-z])'(?=(?:t|d|s|re|ll|ve|m)\b)", "’", masked)
         tokens = lex_sql(masked, dialect=dialect)
-    except SqlError:
+    except (DbtError, SqlError):
         return None
-    masked = "".join(re.sub(r"[^\n]", " ", t.text) if t.kind in {"comment", "string", "dollar_string", "quoted_identifier"}
+    masked = "".join(hide(t.text) if t.kind in {"comment", "string", "dollar_string", "quoted_identifier"}
                      else t.text for t in tokens)
-    if _NEGATIVE.search(masked) or not (match := _DIRECTIVE.search(masked)):
+    directives = _DIRECTIVE.finditer(masked)
+    if _NEGATIVE.search(masked) or not (first := next(directives, None)):
         return None
-    named = _NAMED.match(prose, match.end())
-    return next(value for value in named.groups() if value).removesuffix(".") if named else ""
+    destinations = set()
+    for directive in chain((first,), directives):
+        if re.search(r"\bcreate\s+model$", directive[0], re.I) and _SQL_MODEL_BODY.match(masked, directive.end()):
+            return None  # SQL CREATE MODEL ... AS SELECT is not a request to write a dbt file.
+        if suffix := _SUFFIX.match(prose, directive.end()):
+            required = bool(suffix[1] and suffix[1].lower() != "in")
+            destinations.add(_path_operand(prose, suffix.end(), required=required,
+                                           filename=(suffix[1] or "").lower() in {"under", "in"}))
+    for placement in _PLACEMENT.finditer(masked, first.end()):
+        destinations.add(_path_operand(prose, placement.end(), required=True, filename=True))
+    destinations.discard("")
+    return None if None in destinations or len(destinations) > 1 else next(iter(destinations), "")
 
 
 _FENCE_LINE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)\r?(?:\n|$)", re.M)

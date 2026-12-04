@@ -61,7 +61,7 @@ def test_breaks_only_inside_predicate_groups():
            "and j in (r and s) and case when a and (b or c) then d else e end")
     expected = ("select (a and b), count(*) over (partition by a and b)\nfrom t\njoin u\n    on (a\n    and b)"
                 "\nwhere ((x between (1 + 1) and 3\n    and y)\n    or not (k\n    and l))\n    and f(p and q)"
-                "\n    and j in (r and s)\n    and case when a and (b or c) then d else e end")
+                "\n    and j in (r and s)\n    and case\n            when a and (b or c) then d\n            else e\n        end")
     profile = replace(DEFAULT_FORMATTING, predicate_break="and_or")
     assert format_sql(sql, profile=profile) == expected
     assert format_sql(expected, profile=profile) == expected

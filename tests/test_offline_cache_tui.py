@@ -115,7 +115,7 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
         entry = next(i for i, entry in enumerate(app.palette.view.entries)
                      if entry.kind == "column" and entry.insert == "label ")
         app.palette.highlighted = entry
-        await pilot.press("tab")
+        await pilot.press("enter")
         assert app.editor.text == "SELECT r.label  FROM records r"
         assert app.editor.cursor_location == (0, len("SELECT r.label "))
         assert app._main_outcome is None and not session.history
@@ -270,7 +270,7 @@ async def test_postgres_cached_enum_and_column_documentation_survive_restart(pos
             await pilot.pause()
             assert "Declared workflow state" in app.palette.details.content.plain
             assert session.schema_cache_info() in app.palette.details.content.plain
-            await pilot.press("tab")
+            await pilot.press("enter")
             assert app.editor.text == document[:-3] + "'can''t'"
             assert session.cached_value_columns == 0
             assert not session.history

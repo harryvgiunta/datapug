@@ -404,7 +404,7 @@ class CommandPalette(OptionList):
         self._sync_pending = True
         if not self._sync_scheduled:
             self._sync_scheduled = True
-            # Coalesce key-repeat and selection messages without delaying Tab.
+            # Acceptance flushes this queue before applying the highlighted edit.
             self.set_timer(0.025, self._flush_queued_sync)
 
     def _flush_queued_sync(self) -> None:
@@ -569,7 +569,7 @@ class CommandPalette(OptionList):
             if not self._ai_current(generation, snapshot):
                 return
             self._ai_status = (
-                f"AI · review only · Tab/{accept} accepts · {toggle} dismisses"
+                f"AI · review only · {accept} accepts · {toggle} dismisses"
                 if suggestions else "AI · no suggestions"
             )
             if suggestions:
@@ -840,8 +840,8 @@ class EditorPane(Vertical):
                 ("completion_accept", "Accept suggestion"),
             )
         ),
-        Binding("tab", "palette_tab", "Accept suggestion (alternate)", show=False, priority=True),
-        Binding("shift+tab", "app.dedent_sql", "Dedent SQL lines", show=False),
+        Binding("tab", "app.indent_sql", "Indent SQL", show=False, priority=True),
+        Binding("shift+tab", "app.indent_sql(True)", "Dedent SQL lines", show=False),
         Binding("ctrl+space", "complete_local", "SQL completion", show=False, priority=True),
         Binding("ctrl+shift+space,f4", "complete_ai", "AI completion", show=False, priority=True),
         Binding("alt+up", "scroll_details(-3)", "Scroll completion details up", show=False, priority=True),
@@ -937,12 +937,6 @@ class EditorPane(Vertical):
             return
         self.palette.escape()
 
-    def action_palette_tab(self) -> bool:
-        accepted = self.palette.accept_highlighted()
-        if not accepted and self.palette.local_completion is not None:
-            raise SkipAction()  # Normal Tab focus traversal in the modal.
-        return accepted
-
     def action_complete_local(self) -> None:
         self.palette.manual_local()
 
@@ -971,3 +965,14 @@ class EditorPane(Vertical):
     def action_scroll_details(self, lines: int) -> None:
         if (details := self._scrollable_details()) is not None:
             details.scroll_relative(y=lines, animate=False)
+
+
+class FormEditorPane(EditorPane):
+    """In a form's SQL field, Tab accepts a suggestion or advances focus."""
+
+    BINDINGS = [Binding("tab", "complete_or_advance", "Accept suggestion or next field", show=False, priority=True)]
+
+    def action_complete_or_advance(self) -> None:
+        if not self.palette.accept_highlighted():
+            self.palette.close()
+            self.screen.focus_next()

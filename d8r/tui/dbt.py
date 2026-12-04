@@ -37,7 +37,7 @@ from d8r.dbt_vars import read_project_vars, save_project_vars, validate_run_vars
 from .dbt_authoring import DbtLineage, DbtProblems
 from .dbt_completion import DbtTestCompletion, model_columns
 from .editing import DraftTextArea
-from .palette import CommandPalette, EditorPane
+from .palette import CommandPalette, FormEditorPane
 from .query_editor import QueryTextArea
 from .session import Session
 
@@ -882,7 +882,7 @@ class DbtTestScreen(DbtDialog):
         with Vertical(classes="dbt-dialog"):
             yield Static(f"Create a singular data test for {self.model.name}", markup=False)
             yield Input(placeholder="test_name", id="dbt-test-name")
-            with EditorPane(id="dbt-test-editor"):
+            with FormEditorPane(id="dbt-test-editor"):
                 editor = QueryTextArea(f"select *\nfrom {model_ref(self.model)}\nwhere ", id="dbt-test-sql",
                                        show_line_numbers=True, dialect=self.dialect)
                 editor.dbt_template = True

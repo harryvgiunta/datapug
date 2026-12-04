@@ -75,7 +75,7 @@ from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, D
                   DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring
 from .dbt_setup import DbtSetupScreen
-from .editing import dedent_lines
+from .editing import adjust_sql_indent
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
@@ -156,17 +156,7 @@ class _DbtDraftText:
 
 
 class IdeScreen(Screen):
-    """The IDE's own screen: no key walks the panes.
-
-    Textual's `Screen` binds `tab`/`shift+tab` to focus next/previous, and its
-    `TextArea` moves focus on `tab` from its own key handler
-    (`tab_behavior="focus"`) — and inherited bindings survive a subclass's
-    `BINDINGS`, so the list is written out instead: both keys are claimed as
-    no-ops, and a claimed key is consumed before the focused widget sees it. In
-    the document `EditorPane`'s own `tab` wins the chain, and there it accepts
-    the intellisense suggestion. Modals keep Textual's behaviour — walking an
-    add-source form's fields with tab is what those fields are for.
-    """
+    """Keep Tab inside the workspace query; forms and dialogs retain field navigation."""
 
     BINDINGS = [
         Binding("tab", "noop", "Tab", show=False),
@@ -1222,9 +1212,10 @@ class D8RApp(App):
         editor.parent.query_one(CommandPalette).close()
         self.query_one(FindBar).open(editor, from_toolbar=from_toolbar)
 
-    def action_dedent_sql(self) -> None:
+    def action_indent_sql(self, dedent: bool = False) -> None:
         editor = self.editor
-        dedent_lines(editor, self.session.formatting_profile(editor.dialect).indent_size)
+        self.palette.close()
+        adjust_sql_indent(editor, self.session.formatting_profile(editor.dialect), dedent=dedent)
 
     @on(Button.Pressed, "#format-query")
     def action_format_sql(self) -> None:
@@ -1679,7 +1670,7 @@ class D8RApp(App):
                     and self.editor.has_run_highlight)
         if action == "cancel_operation":
             return (self._connection_progress is not None or self._query_runner.running) and not self._modal_open()
-        if action == "dedent_sql":
+        if action == "indent_sql":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.focused is self.editor and self.editor.file_format == "sql" and not self.editor.read_only)
         if action in {"find_sql", "format_sql", "query_sections"}:

@@ -62,7 +62,8 @@ def test_long_second_cte_expands_only_its_projection_list():
         f"report AS (SELECT DISTINCT ON (x, y) {', '.join(items)} FROM base ORDER BY x, y) "
         "SELECT * FROM report;"
     )
-    vertical = ",\n        ".join(items)
+    vertical = ",\n        ".join(items).replace(items[4], "CASE\n            WHEN x > 0 THEN 'a,b'\n"
+                                                         "            ELSE 'c'\n        END AS flag")
     expected = (
         "WITH base AS (\n    SELECT x, y, z\n    FROM records\n),\n"
         f"report AS (\n    SELECT DISTINCT ON (x, y)\n        {vertical}\n    FROM base\n    ORDER BY x, y\n)\n"
@@ -119,8 +120,8 @@ def test_lexical_invariants(dialect, sql):
 def test_only_real_clause_boundaries_and_keep_newline_literal_concatenation():
     sql = ("select 'a'\r\n  'b', extract(year from t.x), case when a and b then 1 end "
            "from t where t.i between (1 + 1) and 8 and t.p")
-    assert format_sql(sql) == ("select 'a'\r\n  'b', extract(year from t.x), case when a and b then 1 end"
-                               "\r\nfrom t\r\nwhere t.i between (1 + 1) and 8\r\n    and t.p")
+    assert format_sql(sql) == ("select 'a'\r\n  'b', extract(year from t.x),\r\n    case\r\n"
+                               "        when a and b then 1\r\n    end\r\nfrom t\r\nwhere t.i between (1 + 1) and 8\r\n    and t.p")
 
 
 @pytest.mark.parametrize(("dialect", "sql"), [
@@ -199,13 +200,66 @@ def test_profile_aligns_first_words_and_places_commas_per_list():
     )
 
 
+@pytest.mark.parametrize('dialect', ['postgres', 'duckdb', 'sqlite'])
+def test_case_fragment_keeps_each_branch_and_end_alias_together(dialect):
+    sql = 'CASE WHEN\nx = y\nTHEN\nZ WHEN p THEN q ELSE\notherwise_value END\nAS\nfieldname'
+    expected = 'CASE\n    WHEN x = y THEN Z\n    WHEN p THEN q\n    ELSE otherwise_value\nEND AS fieldname'
+    assert format_sql(sql, dialect) == expected
+    assert format_sql(expected, dialect) == expected
+    # The formatter may lay out a draft, but must not invent a value for its empty ELSE.
+    assert format_sql('CASE WHEN x = y THEN Z ELSE END AS fieldname', dialect) == (
+        'CASE\n    WHEN x = y THEN Z\n    ELSE\nEND AS fieldname')
+    assert format_sql('CASE WHEN p THEN 1 END', dialect) == 'CASE\n    WHEN p THEN 1\nEND'
+    assert format_sql(sql, dialect, replace(DEFAULT_FORMATTING, wrap_case=False)) == sql
+
+
+def test_nested_simple_case_uses_profile_indent_and_preserves_line_comments_and_literals():
+    profile = replace(DEFAULT_FORMATTING, indent_size=2, keyword_case='upper')
+    sql = "case code when 1 then case when flag then 'when  then' else  'low' end else 'x' end as tag"
+    expected = ("CASE code\n  WHEN 1 THEN\n    CASE\n      WHEN flag THEN 'when  then'\n"
+                "      ELSE 'low'\n    END\n  ELSE 'x'\nEND AS tag")
+    assert format_sql(sql, profile=profile) == expected
+    assert format_sql(expected, profile=profile) == expected
+    guarded = "SELECT CASE WHEN p -- retain THEN\r\n    THEN 'a'\r\n'b' ELSE 'x' END -- retain AS\r\nAS c"
+    output = format_sql(guarded)
+    assert "WHEN p -- retain THEN\r\n    THEN 'a'\r\n'b'" in output
+    assert "\r\n    END -- retain AS\r\nAS c" in output
+    assert format_sql(output) == output
+
+
+def test_case_aligned_to_actual_opener_with_leading_comma_and_selection():
+    profile = replace(DEFAULT_FORMATTING, projection_wrap=2, comma_placement='leading')
+    sql = 'SELECT x, CASE WHEN b THEN 1 ELSE 0 END AS y FROM t'
+    expected = ('SELECT\n    x\n    , CASE\n          WHEN b THEN 1\n'
+                '          ELSE 0\n      END AS y\nFROM t')
+    assert format_sql(sql, profile=profile) == expected
+    assert format_sql(expected, profile=profile) == expected
+
+    async def exercise():
+        app = D8RApp(Session())
+        async with app.run_test(size=(120, 36)) as pilot:
+            editor = app.editor
+            editor.load_text(sql)
+            editor.focus()
+            start, end = sql.index('CASE'), sql.index(' FROM')
+            editor.selection = Selection((0, end), (0, start))
+            await pilot.press('ctrl+shift+f')
+            assert editor.text == ('SELECT x, CASE\n              WHEN b THEN 1\n'
+                                   '              ELSE 0\n          END AS y FROM t')
+            assert editor.selection.end == (0, start) and editor.has_focus
+            await pilot.press('ctrl+z')
+            assert editor.text == sql and not app.session.history
+
+    asyncio.run(exercise())
+
+
 def test_profile_wraps_expressions_and_applies_spacing_without_merging_tokens():
     profile = replace(DEFAULT_FORMATTING, wrap_case=True, predicate_break="and_or", operator_spacing="compact",
                       comma_spacing="space", parenthesis_spacing="compact", use_tabs=True,
                       wrap_joins=False, wrap_join_conditions=False, continuation_indent=2)
     sql = ("select case when n = 0 then n + 1 else n - -2 end,coalesce( n,0 ) "
            "from t join u on t.id = u.id where n between 1 and 2 and n < 9 or n > 3")
-    expected = ("select case\n\twhen n=0 then n+1\n\telse n - -2\n  end, coalesce(n, 0)"
+    expected = ("select\n  case\n\t  when n=0 then n+1\n\t  else n - -2\n  end, coalesce(n, 0)"
                 "\nfrom t join u on t.id=u.id\nwhere n between 1 and 2\n  and n<9\n  or n>3")
     assert format_sql(sql, profile=profile) == expected
     assert format_sql(expected, profile=profile) == expected
@@ -448,6 +502,55 @@ def test_native_format_preserves_literal_markers_and_refuses_active_dbt_tags():
     asyncio.run(exercise())
 
 
+def test_tab_at_caret_uses_the_active_dialects_visual_indent_stops(parquet_source):
+    async def exercise():
+        session = Session({parquet_source.id: parquet_source})
+        app = D8RApp(session)
+        async with app.run_test(size=(110, 36)) as pilot:
+            editor = app.editor
+            editor.focus()
+            await pilot.press("tab", "tab")
+            assert editor.text == " " * 8 and editor.cursor_location == (0, 8) and editor.has_focus
+            await pilot.press("ctrl+z")
+            assert editor.text == " " * 4 and editor.cursor_location == (0, 4)
+
+            session.update_settings(formatting={"duckdb": replace(DEFAULT_FORMATTING, indent_size=6, use_tabs=True)})
+            editor.load_text("\u754cx")  # One codepoint, two terminal cells before the caret.
+            editor.move_cursor((0, 1))
+            await pilot.press("tab")
+            assert editor.text == "\u754c\t  x" and editor.cursor_location == (0, 4)
+            assert editor.get_column_width(*editor.cursor_location) == 6
+            await pilot.press("ctrl+z")
+            assert editor.text == "\u754cx" and editor.cursor_location == (0, 1)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('backwards', [False, True])
+def test_tab_indents_a_selection_without_overwriting_it(backwards):
+    async def exercise():
+        session = Session()
+        session.update_settings(formatting={"postgres": replace(DEFAULT_FORMATTING, use_tabs=True)})
+        app = D8RApp(session)
+        async with app.run_test(size=(110, 36)) as pilot:
+            editor = app.editor
+            original = "SELECT\r\n  a,\r\n\tb,\r\n\r\nc\r\nFROM records"
+            expected = "SELECT\r\n  \ta,\r\n\t\tb,\r\n\t\r\n\tc\r\nFROM records"
+            before = Selection((5, 0), (1, 2)) if backwards else Selection((1, 2), (5, 0))
+            after = Selection((5, 0), (1, 3)) if backwards else Selection((1, 3), (5, 0))
+            editor.load_text(original)
+            editor.focus()
+            editor.selection = before
+            await pilot.press("tab")
+            assert editor.text == expected and editor.selection == after and editor.has_focus
+            await pilot.press("ctrl+z")
+            assert editor.text == original and editor.selection == before
+            await pilot.press("ctrl+y")
+            assert editor.text == expected and editor.selection == after and not session.history
+
+    asyncio.run(exercise())
+
+
 def test_shift_tab_dedents_selected_sql_to_dialect_stops_and_undoes_as_one_edit():
     async def exercise():
         session = Session()
@@ -490,7 +593,7 @@ def test_shift_tab_only_dedents_the_writable_sql_query_pane():
             await pilot.press("shift+tab")
             assert editor.text == "    select 'keep   spaces'" and editor.cursor_location == editor.document.end
             editor.read_only = True
-            await pilot.press("shift+tab")
+            await pilot.press("tab", "shift+tab")
             assert editor.text == "    select 'keep   spaces'" and editor.has_focus
             editor.read_only = False
             app._open_fn(new_body="    select 1")

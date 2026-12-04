@@ -39,7 +39,7 @@ class Trace:
         assert palette.suggestions_visible, f'No suggestions for {self.app.editor.text!r}'
         return palette.view.labels
 
-    async def choose(self, label, key='tab'):
+    async def choose(self, label):
         labels = self.labels()
         assert label in labels
         palette = self.app.palette
@@ -47,7 +47,7 @@ class Trace:
         if steps:
             await self.pilot.press(*(['down'] * steps))
         assert self.labels()[palette.highlighted] == label
-        await self.pilot.press(key)
+        await self.pilot.press(self.app.session.completion_keys['completion_accept'])
         await self.pilot.pause(0.04)
 
 
@@ -106,7 +106,7 @@ async def test_source_group_then_table_is_one_final_edit(typing_project):
     head = 'SELECT * FROM '
     async with typing_project(head + '|') as t:
         await t.type("{{ source('la")
-        await t.choose('landing', 'enter')
+        await t.choose('landing')
         t.at(head + "{{ source('landing', |)")  # Group acceptance is not a relation acceptance.
         await t.type("'sales_a")
         typed = head + "{{ source('landing', 'sales_a|)"
@@ -131,7 +131,7 @@ async def test_casefolded_contains_in_visible_popup(typing_project, kind):
         assert 'accounts' not in t.labels() and 'foreign_attainment' not in t.labels()
         await t.pilot.press(*(['backspace'] * 6))
         await t.type('AiNm')  # Strictly inside a word.
-        await t.choose('sales_attainment', 'enter')
+        await t.choose('sales_attainment')
         t.at(head + call + 'sales_attainment") }} AS sa|')
 
 
@@ -154,7 +154,7 @@ async def test_relation_acceptance_immediately_offers_known_join(typing_project,
         joined = head + call + "sales_attainment') }}" + alias_sql
         t.at(joined + '|' + tail)
         condition = f'ON sa.account_id = {alias}.account_id'
-        await t.choose(condition, 'enter')  # No space, cursor motion, or manual completion before ON.
+        await t.choose(condition)  # No space, cursor motion, or manual completion before ON.
         t.at(joined + ' ' + condition + '|' + tail)
 
 
@@ -164,7 +164,7 @@ async def test_group_tab_enters_existing_table_and_preserves_conditional_predica
     tail = ' {% if enabled %} ON sa.account_id > 0 {% endif %}'
     async with typing_project(head + "|', \"obsolete\") }}" + tail) as t:
         await t.type("{{ source('la")
-        await t.choose('landing', 'enter')
+        await t.choose('landing')
         t.at(head + "{{ source('landing', \"|obsolete\") }}" + tail)
         await t.type('attain')
         await t.choose('sales_attainment')
@@ -184,7 +184,7 @@ async def test_relation_without_keys_offers_plain_on_then_columns(typing_project
     call = "{{ ref('" if kind == 'ref' else "{{ source('landing', '"
     async with typing_project(head + '|') as t:
         await t.type(call + 'unmap')
-        await t.choose('unmapped_events', 'enter')
+        await t.choose('unmapped_events')
         joined = head + call + "unmapped_events') }} AS ue"
         t.at(joined + '|')
         assert not any(label.startswith('ON ') for label in t.labels())

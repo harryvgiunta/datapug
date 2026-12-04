@@ -41,7 +41,7 @@ Apply does not execute SQL or dbt. Never claim pending files were saved, compile
 """
 
 _YAML_GUIDE = """For requests to convert SQL to dbt and add sources, actually call stage_dbt_source for
-each physical schema.table mentioned in the pasted query or editor. Use the returned source_expression
+each physical schema.table in the SQL being converted, not relations from unrelated pages. Use the returned source_expression
 in place of that relation in the SQL. Preserve joins, filters, aliases, literals and CTEs; do not
 declare CTEs, SQL aliases or dbt models as sources. Use the cached schema tool when supplied to
 resolve unclear relations, not sample rows or query execution. If schema sharing is off, use names
@@ -57,19 +57,23 @@ _MOVE_FILE = _tool("move_dbt_file", "Stage one requested physical dbt file move.
                    {"source": {"type": "string"}, "destination": {"type": "string"}}, ("source", "destination"))
 
 _CREATE_MODEL = _tool("create_dbt_model", "Stage the explicitly requested NEW dbt model for a single bundled Apply. "
-                      "Pass its complete SQL/Jinja without fences. Optionally supply a bare model name or a "
-                      "project-relative .sql path inside model-paths. If omitted, the IDE resolves the name. "
+                      "Pass its complete SQL/Jinja without fences. Use a bare name, a subpath relative to the "
+                      "first configured model-path, or a project-relative .sql path inside any model-path. "
+                      "If omitted, the IDE resolves the name. "
                       "Never overwrites an existing file and never runs dbt or SQL.",
                       {"destination": {"type": ["string", "null"]}, "sql": {"type": "string"}}, ("sql",))
-_CREATE_GUIDE = """The user requested a new dbt model file. Use the current page's SQL and the user's request
-to write its complete SQL/Jinja and call create_dbt_model. A plain "make a model" needs no existing model
-or filename: omit destination to let the IDE name the file. Do not ask the user just for a filename.
+_CREATE_GUIDE = """The user requested a new dbt model file. Use SQL pasted in the request as the model input,
+not SQL from an unrelated open page. When the user refers to the current query, use the page's SQL.
+Call create_dbt_model with the complete SQL/Jinja. A plain "make a model" needs no existing model or filename:
+omit destination to let the IDE name the file. Do not ask the user just for a filename.
+Honor the requested path: subfolders are relative to the first model-path unless already under a configured
+model-path. Use the canonical project-relative path in the tool receipt when referring to the staged file.
 If the page and request leave the model's purpose unclear, use ask_user to clarify what it should compute.
-Stage every requested YAML change using the YAML tools; for sources use the returned
-source() expressions in the model. Do not choose an alternate file to work around a collision. Report the
+Stage only requested YAML changes. If asked to register sources, use the returned source() expressions in
+the model. Do not choose an alternate file to work around a collision. Report the
 pending changes together; no tool publishes files and the original editor remains unchanged.
 If not using the model tool, return the complete new model in one sql fence, with a json fence containing
-{"kind":"dbt","create_model":"name_or_project_relative_sql_path"}. A named request needs no metadata.
+{"kind":"dbt","create_model":"name_or_model_path"}. A named request needs no metadata.
 For one NEW companion properties file you may include one complete yaml fence (default: <model-stem>.yml
 beside the model); set "yaml_path" in the dbt JSON to choose its project-relative path. For an unnamed
 model, one literal models entry in the YAML can supply its name instead of JSON. Without a name the IDE
@@ -161,21 +165,19 @@ class DbtAIContext(AIContext):
     async def call_tool(self, name: str, args: dict) -> str:
         receipt = await super().call_tool(name, args)
         # Track write intents even when the dispatcher rejects the arguments before _editor_tool.
-        # A successful retry clears only that destination (or source relation), not another failure.
-        if name == "move_dbt_file" or self._move_request:
-            if error := json.loads(receipt).get("error"):
-                self._failed_edits[(name,)] = error
-            else:
-                self._failed_edits.pop((name,), None)
-            return receipt
-        if name in {"stage_dbt_source", "edit_dbt_yaml"} or name == "create_dbt_model" and self._destination is not None:
-            keys = {"stage_dbt_source": ("schema", "table"), "edit_dbt_yaml": ("path",),
-                    "create_dbt_model": ("destination",)}[name]
+        # A turn authorizes one new model, but may request several independent YAML files or source relations.
+        if (name == "move_dbt_file" or self._move_request
+                or name == "create_dbt_model" and self._destination is not None):
+            operation = (name,)
+        elif name in {"stage_dbt_source", "edit_dbt_yaml"}:
+            keys = ("schema", "table") if name == "stage_dbt_source" else ("path",)
             operation = (name, *(args[k] if isinstance(args, dict) and isinstance(args.get(k), str) else "" for k in keys))
-            if error := json.loads(receipt).get("error"):
-                self._failed_edits[operation] = error
-            else:
-                self._failed_edits.pop(operation, None)
+        else:
+            return receipt
+        if error := json.loads(receipt).get("error"):
+            self._failed_edits[operation] = error
+        else:
+            self._failed_edits.pop(operation, None)
         return receipt
 
     async def _editor_tool(self, name: str, args: dict) -> dict:
@@ -241,16 +243,6 @@ class DbtAIContext(AIContext):
             raise DbtError("DBT preferences changed; request the model again.")
         if not destination or len(destination) > 1024:
             raise DbtError("Supply a model name or a project-relative path of at most 1,024 characters.")
-        if self._destination:
-            # A bare user name authorizes the default model directory, not an
-            # arbitrary folder with the same stem and different dbt configuration.
-            expected = self._destination.removesuffix(".sql")
-            supplied = destination.removesuffix(".sql")
-            if "/" not in expected and "/" in supplied:
-                root = project.directories("model-paths", "models")[0].relative_to(project.root)
-                expected = (root / expected).as_posix()
-            if expected != supplied:
-                raise DbtError("Use the model name or path requested by the user.")
         if len(sql) > 64_000 or re.search(r"^\s*(?:```|~~~)", sql, re.MULTILINE) or any(ord(c) < 32 and c not in "\r\n\t" for c in sql):
             raise DbtError("Supply complete SQL/Jinja without Markdown fences or control characters, at most 64,000 characters.")
         validate_dbt_sql(sql, self.source.dialect)
@@ -259,7 +251,8 @@ class DbtAIContext(AIContext):
             sql = project_default_model(sql, "", pasted, self.source.dialect)
         if not sql.strip():
             raise DbtError("The new model needs a nonempty SQL body.")
-        path = project_file_destination(project, destination, model=True, occupied=(*self._occupied, *self.yaml.drafts))
+        path = project_file_destination(project, destination, model=True, model_subfolders=True,
+                                        requested_model=self._destination, occupied=(*self._occupied, *self.yaml.drafts))
         return DbtDraft(path, DbtFile("", ""), sql, new_model=True)
 
     def _creation_destination(self, proposed: str | None, companion_names: set[str] | None = None) -> str:

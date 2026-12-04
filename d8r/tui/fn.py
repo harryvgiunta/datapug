@@ -33,7 +33,7 @@ from d8r.sql import FnDef, format_parameters, is_identifier
 
 from .ai import AIPanel, AITarget
 
-from .palette import CommandPalette, EditorPane, prompt
+from .palette import CommandPalette, FormEditorPane, prompt
 from .query_editor import QueryTextArea
 from .results import ResultText, result_cell
 
@@ -72,15 +72,7 @@ Quality templates install locally only;
 queries run only when you request it."""
 
 
-class FnBodyPane(EditorPane):
-    """Inherit the pane's priority Tab binding; navigate only without an acceptance."""
-
-    def action_palette_tab(self) -> bool:
-        if super().action_palette_tab():
-            return True
-        self.palette.close()
-        self.screen.focus_next()
-        return True
+class FnBodyPane(FormEditorPane):
 
     def action_completion_toggle(self) -> None:
         if self.palette.session.completion_keys["completion_toggle"] == "escape":

@@ -186,7 +186,7 @@ def test_typing_source_arguments_shows_project_names_without_accepting_macro(tmp
             await pilot.pause(0.05)
             assert app.palette.suggestions_visible and app.palette.view.labels == ['orders']
             typed = app.editor.text
-            await pilot.press('tab')
+            await pilot.press('enter')
             assert app.editor.text == head + "{{ source ('landing', 'orders'" + tail
             app.editor.action_undo()
             assert app.editor.text == typed
@@ -233,7 +233,7 @@ def test_jinja_left_join_completes_each_alias_before_where(tmp_path, request, so
                     assert 'column' in editor.dbt_detail(dot).lower()
                     assert not editor.dbt_detail(editor.text.index('WHERE'))
                 palette.highlighted = palette.view.labels.index(f'{alias}.{field}')
-                await pilot.press('tab')
+                await pilot.press('enter')
             assert editor.text == head + f'x.{field} = y.{field}' + tail
             await feedback_ready(app, pilot)
             assert not [d for d in app.query_one(DbtProblems).diagnostics if d.severity == 'error']
@@ -341,7 +341,7 @@ def test_ref_popup_accept_is_one_edit_and_leaves_caret_ready_to_join(tmp_path, p
             await pilot.pause()
             assert app.palette.suggestions_visible
             app.palette.highlighted = app.palette.view.labels.index('sales_orders')
-            await pilot.press('tab')
+            await pilot.press('enter')
             accepted = "select * from {{ ref('sales_orders') }} AS so"
             assert editor.text == accepted + '\nwhere true'
             assert editor.cursor_location == (0, len(accepted))

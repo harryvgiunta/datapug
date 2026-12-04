@@ -22,7 +22,7 @@ class FormattingProfile:
     wrap_join_conditions: bool = True
     always_as: bool = False
     predicate_break: str = "and"
-    wrap_case: bool = False
+    wrap_case: bool = True
     normalize_spacing: bool = True
     operator_spacing: str = "inherit"
     comma_spacing: str = "inherit"
@@ -87,7 +87,7 @@ FORMAT_GROUPS = (
     ("Expressions", (
         FormatOption("predicate_break", "Break before predicates", "Break predicates in WHERE, HAVING, JOIN ON and DuckDB QUALIFY. Leave BETWEEN ... AND intact.",
                      (("Preserve", "preserve"), ("AND", "and"), ("AND and OR", "and_or"))),
-        FormatOption("wrap_case", "Wrap CASE branches", "Start WHEN, ELSE and END on new lines in CASE expressions."),
+        FormatOption("wrap_case", "Wrap CASE branches", "Indent WHEN and ELSE one level below CASE; align END with CASE and keep its alias on the same line."),
     )),
     ("Spacing", (
         FormatOption("normalize_spacing", "Collapse extra spaces",

@@ -25,6 +25,17 @@ from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import tree_node
 
 
+def offline_manifest(tmp_path, home):
+    profiles = put(tmp_path, 'profiles/profiles.yml', 'demo:\n  target: offline\n  outputs:\n    offline:\n'
+                   '      type: postgres\n      host: 127.0.0.1\n      port: 1\n      user: offline\n'
+                   '      password: unused\n      dbname: offline\n      schema: public\n      threads: 1\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('DBT_')}
+    env.update(DBT_SEND_ANONYMOUS_USAGE_STATS='false', DBT_UPLOAD_TO_ARTIFACTS_INGEST_API='false')
+    subprocess.run([*find_dbt_runtime(home, sys.prefix).argv, 'parse', '--profiles-dir', str(profiles.parent)],
+                   cwd=home, env=env, check=True, capture_output=True, timeout=30)
+    return json.loads((home / 'target/manifest.json').read_bytes())
+
+
 @pytest.mark.parametrize(('linked', 'automatic'), [(False, False), (True, True)],
                          ids=['query-page-review', 'linked-model-auto-apply'])
 def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linked, automatic):
@@ -79,17 +90,74 @@ def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linke
 
     asyncio.run(scenario())
     if not automatic:
-        profiles = put(tmp_path, 'profiles/profiles.yml', 'demo:\n  target: offline\n  outputs:\n    offline:\n'
-                       '      type: postgres\n      host: 127.0.0.1\n      port: 1\n      user: offline\n'
-                       '      password: unused\n      dbname: offline\n      schema: public\n      threads: 1\n')
-        env = {k: v for k, v in os.environ.items() if not k.startswith('DBT_')}
-        env.update(DBT_SEND_ANONYMOUS_USAGE_STATS='false', DBT_UPLOAD_TO_ARTIFACTS_INGEST_API='false')
-        subprocess.run([*find_dbt_runtime(home, sys.prefix).argv, 'parse', '--profiles-dir', str(profiles.parent)],
-                       cwd=home, env=env, check=True, capture_output=True, timeout=30)
-        manifest = json.loads((home / 'target/manifest.json').read_bytes())
-        model = manifest['nodes']['model.demo.new_model']
+        model = offline_manifest(tmp_path, home)['nodes']['model.demo.new_model']
         assert Path(model['original_file_path']).as_posix() == relative
         assert model['depends_on']['nodes'] == ['model.demo.staff']
+
+
+def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_path, monkeypatch):
+    home = project(tmp_path, extra={'profile': 'demo', 'config-version': 2})
+    requested, canonical = 'survey/rehires.sql', 'models/survey/rehires.sql'
+    scratch = 'select 41 as unrelated_scratch_value\n'
+    pasted = 'select e.respondent_id\nfrom survey_feed.events as e\nwhere e.attempt_no > 1\n'
+    prompt = f'Create a new dbt model from this SQL and register its source.\n\n{pasted}\nput it under {requested}'
+    sql = pasted.replace('survey_feed.events', "{{ source('survey_feed', 'events') }}")
+    yaml_path = 'models/sources.yml'
+    before = 'version: 2\nsources:\n  - name: survey_feed\n    tables:\n      - name: forms  # retain\n'
+    sources = put(home, yaml_path, before)
+
+    def respond(messages, tools):
+        receipts = [json.loads(m['content']) for m in messages if m['role'] == 'tool']
+        if not receipts:
+            assert messages[-1]['content'] == prompt
+            assert {'stage_dbt_source', 'create_dbt_model'} <= tools
+            snapshot = json.loads(messages[0]['content'].split('Project snapshot (JSON data):\n', 1)[1])
+            assert snapshot['document'] == scratch
+            return calls(('stage_dbt_source', {'schema': 'survey_feed', 'table': 'events'}))
+        receipt = receipts[-1]
+        assert not receipt['saved']
+        if len(receipts) == 1:
+            assert receipt['path'] == yaml_path and receipt['source_expression'] in sql
+            destination = 'elsewhere/rehires.sql'
+        elif len(receipts) == 2:
+            assert 'requested by the user' in receipt['error']
+            destination = requested
+        else:
+            assert receipt['pending_apply'] and receipt['path'] == canonical
+            if len(receipts) == 4:
+                fields = json.dumps({'kind': 'dbt', 'create_model': requested})
+                return stream_response(completed(f'Ready for review.\n```sql\n{sql}```\n```json\n{fields}\n```'))
+            destination = canonical
+        return calls(('create_dbt_model', {'destination': destination, 'sql': sql}))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        app.session.update_settings(ai_auto_accept=False)
+        async with app.run_test(size=(150, 58)) as pilot:
+            app.editor.load_text(scratch)
+            page = app._document_identity
+            await send(app, pilot, prompt)
+            chat = app.ai_panel.chat
+            apply = app.query_one('#ai-apply', Button)
+            assert not apply.disabled, chat.status_text
+            diff = app.query_one('#ai-proposal', TextArea).text
+            assert canonical in diff and yaml_path in diff and scratch.strip() not in diff
+            assert sources.read_text() == before and not (home / canonical).exists()
+            assert await pilot.click(apply)
+            await app.workers.wait_for_complete()
+            assert (home / canonical).read_bytes() == sql.encode(), chat.status_text
+            assert sources.read_bytes() == (before + '      - name: events\n').encode()
+            assert list(home.rglob('*.sql')) == [home / canonical]
+            assert chat.proposal is None and apply.disabled
+            assert app._document_identity == page and app.editor.text == scratch and not app.session.history
+
+    asyncio.run(scenario())
+    manifest = offline_manifest(tmp_path, home)
+    model = manifest['nodes']['model.demo.rehires']
+    assert Path(model['original_file_path']).as_posix() == canonical
+    assert model['depends_on']['nodes'] == ['source.demo.survey_feed.events']
 
 
 def test_make_a_model_without_project_keeps_query_and_prompt(tmp_path, parquet_source, monkeypatch):
@@ -323,10 +391,11 @@ def test_failed_yaml_stage_must_be_corrected_before_applying_model(tmp_path):
     path = "models/orders.yml"
 
     async def scenario():
-        assert (await invoke(ctx, "create_dbt_model", destination="orders", sql="select 1 as id"))["pending_apply"]
+        assert 'error' in await invoke(ctx, 'create_dbt_model', destination='wrong', sql='select 1 as id')
         assert not (await invoke(ctx, "read_dbt_yaml", path=path))["exists"]
         assert "error" in await invoke(ctx, "edit_dbt_yaml", path=path, old_text="", new_text="models: [")
-        with pytest.raises(DbtError):
+        assert (await invoke(ctx, 'create_dbt_model', destination='models/orders.sql', sql='select 1 as id'))['pending_apply']
+        with pytest.raises(DbtError, match='YAML'):
             ctx.read_proposal("Ready to apply.")
         assert (await invoke(ctx, "edit_dbt_yaml", path=path, old_text="", new_text="models: [{name: orders}]"))["pending_apply"]
         proposal = ctx.read_proposal("Ready to apply.")
@@ -410,3 +479,35 @@ def test_named_model_cannot_be_redirected_to_a_different_folder(tmp_path):
     with pytest.raises(DbtError):
         ctx.read_proposal("Ready.")
     assert not list((home / "transform").rglob("*.sql"))
+
+
+@pytest.mark.parametrize(('requested', 'supplied', 'canonical'), [
+    ('transform/core/facts/counts.sql', 'facts/counts.sql', 'transform/core/facts/counts.sql'),
+    ('warehouse/marts/facts/counts.sql', None, 'warehouse/marts/facts/counts.sql'),
+])
+def test_ai_model_subpaths_respect_configured_roots(tmp_path, requested, supplied, canonical):
+    home = project(tmp_path, model_path='transform/core', extra={'model-paths': ['transform/core', 'warehouse/marts']})
+    ctx = creation_context(tmp_path, home, f'Create a model at `{requested}`')
+    receipt = asyncio.run(invoke(ctx, 'create_dbt_model', destination=supplied, sql='select 1'))
+    assert receipt['pending_apply'] and receipt['path'] == canonical
+    draft, = ctx.read_proposal('Ready.').dbt_drafts
+    assert draft.path == canonical and not (home / canonical).exists()
+
+
+@pytest.mark.parametrize(('destination', 'sql'), [('counts', 'select 2'), ('other/counts', 'select 1')])
+def test_later_conflicting_model_stage_blocks_until_retried(tmp_path, destination, sql):
+    home = project(tmp_path)
+    ctx = creation_context(tmp_path, home, 'Create a new model')
+
+    async def scenario():
+        assert (await invoke(ctx, 'create_dbt_model', destination='counts', sql='select 1'))['pending_apply']
+        assert 'error' in await invoke(ctx, 'create_dbt_model', destination=destination, sql=sql)
+        with pytest.raises(DbtError, match='not staged'):
+            ctx.read_proposal('Ready.')
+        assert (await invoke(ctx, 'create_dbt_model', destination='models/counts.sql', sql='select 1'))['pending_apply']
+        with pytest.raises(DbtError, match='conflicts'):
+            ctx.read_proposal('```sql\nselect 2\n```')
+        draft, = ctx.read_proposal('Ready.').dbt_drafts
+        assert draft.path == 'models/counts.sql' and draft.text == 'select 1'
+
+    asyncio.run(scenario())

@@ -41,6 +41,16 @@ def test_authored_predicate_uses_native_profile_around_dbt_tags(dialect):
     assert "AND      this" in formatted(sql, dialect, legacy)
 
 
+def test_case_branches_preserve_jinja_and_model_aliases():
+    var = "{{ var('kind', 'when  else') }}"
+    ref = "{{ ref('events') }}"
+    sql = f"select case when e.kind = {var} then 'OK' else 'CHECK' end as grade from {ref} as e"
+    expected = (f"SELECT\n    CASE\n        WHEN e.kind = {var} THEN 'OK'\n"
+                f"        ELSE 'CHECK'\n    END AS grade\nFROM {ref} AS e")
+    assert formatted(sql) == expected
+    assert formatted(expected) == expected
+
+
 def test_partial_selection_keeps_crlf_unicode_and_uses_full_query_context():
     model = "select '\N{SNOWMAN}' from {{ ref('x') }}\r\nwhere emp=123 and\t     this='that'"
     start = model.index("emp=")
