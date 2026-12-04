@@ -141,6 +141,29 @@ def test_upstream_selection_follows_only_exact_models_parents(project, monkeypat
     assert calls == ["parse", "run"]
 
 
+def test_upstream_parse_cannot_retarget_the_following_write(project, monkeypatch):
+    run = _plan(project, "run-with-deps")
+    execute = runtime._execute
+
+    async def parse_then_launch(plan, args, events):
+        if plan.verb != "parse":
+            return await execute(plan, args, events)
+        plan.artifact_dir.mkdir()
+        manifest = {"metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+                    "nodes": {"model.demo.report": {"package_name": "demo", "resource_type": "model", "original_file_path": _MODEL}},
+                    "parent_map": {"model.demo.report": []}}
+        (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        _event(events, "MainReportVersion", "A001")
+        with (project / "profiles.yml").open("a", encoding="utf-8") as profile:
+            profile.write("      schema: another_destination\n")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", parse_then_launch)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: pytest.fail("Launched dbt after its target changed"))
+    with pytest.raises(DbtError, match="profile changed before launch"):
+        asyncio.run(run.execute())
+
+
 def test_lost_nested_project_does_not_fall_back_to_parent(project):
     nested = project / "nested"
     nested.mkdir()

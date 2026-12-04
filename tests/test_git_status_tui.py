@@ -81,7 +81,7 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
 
 
 def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_project):
-    root, _ = git_project
+    root, git = git_project
     put(root, "models/current.sql", "select 2\n")
 
     async def scenario():
@@ -100,6 +100,16 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
             app.open_page(page)
             await app.workers.wait_for_complete()
             assert "select 1" in app.editor.render_line(0).text
+            # A Git refresh after an external commit must retire the old HEAD
+            # projection even when neither the page nor its draft has changed.
+            git('add', '--', 'project/models/current.sql')
+            git('commit', '-qm', 'adopt current draft')
+            app.git_badge.request_status()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert app.editor.render_line(0).text.strip().endswith('select 2')
+            assert 'select 1' not in app.editor.render_line(0).text
             await pilot.press("alt+shift+g")
             assert "select 2" in app.editor.render_line(0).text and app.editor.text == "select 2\n"
 

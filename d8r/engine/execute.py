@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import psycopg
 
-from d8r.sql import SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, split_statements
+from d8r.sql import SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, statement_spans
 
 from .datasources import (
     DataSource, EngineError, _discard_connection, _postgres_disconnected, _safe_error,
@@ -158,21 +158,15 @@ def _pg_previewable(con, words, tokens):
     return True
 
 
-def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust):
+def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust, submit):
     """Keep only the preview PGresult; native runs must still finish the query."""
-    import psycopg
     from psycopg.pq import TransactionStatus
 
     # Only generated identifiers and validated integers enter the control SQL.
     # Owning the prefix lets us map DECLARE diagnostics back to the user's text.
     name = f"pgtui_{uuid4().hex}"
     prefix = f"DECLARE {name} NO SCROLL CURSOR WITHOUT HOLD FOR "
-    try:
-        cursor.execute(prefix + sql, prepare=False)
-    except psycopg.Error as exc:
-        if _postgres_disconnected(cursor.connection, exc):
-            raise  # Keep native transport diagnostics for the connection owner.
-        raise _safe_error(exc, position_offset=len(prefix)) from None
+    submit(cursor.execute, sql, prefix=prefix, prepare=False)
     with cursor.connection.cursor() as control:
         try:
             if offset:
@@ -189,12 +183,12 @@ def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust):
                 control.execute(f"CLOSE {name}")
 
 
-def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index):
+def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index, submit):
     with con.cursor() as cursor:
         if server_cursor:
-            _pg_fetch_page(cursor, sql, cap, offset, exhaust=not readonly)
+            _pg_fetch_page(cursor, sql, cap, offset, exhaust=not readonly, submit=submit)
         else:
-            cursor.execute(sql, prepare=False)
+            submit(cursor.execute, sql, prepare=False)
         status = cursor.statusmessage or "OK"
         if cursor.description:
             columns = [column.name for column in cursor.description]
@@ -228,24 +222,24 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index):
         return columns, dtypes, rows, total, status, origins, ""
 
 
-def _pg_explain(con, sql):
+def _pg_explain(con, sql, submit):
     from psycopg.types.string import TextLoader
 
     # EXPLAIN is not valid in DECLARE CURSOR. libpq buffers this single JSON
     # cell; bound it before JSON decoding and never publish a partial plan tree.
     with con.cursor() as cursor:
         cursor.adapters.register_loader("json", TextLoader)
-        cursor.execute("EXPLAIN (FORMAT JSON, ANALYZE FALSE) " + sql, prepare=False)
+        submit(cursor.execute, sql, prefix="EXPLAIN (FORMAT JSON, ANALYZE FALSE) ", prepare=False)
         text = cursor.fetchone()[0]
     truncated = len(text) > _PLAN_CHARS
     return {"plan": None if truncated else json.loads(text),
             "truncated": truncated, "plan_limit": _PLAN_CHARS}
 
 
-def _duck_result(con, sql, cap, statement_type, offset):
+def _duck_result(con, sql, cap, statement_type, offset, submit):
     # DuckDB streams normal SELECTs. For a requested later page, skip rows in
     # the native relation rather than materializing the prefix in Python.
-    cursor = con.sql(sql).limit(cap + 1, offset) if offset else con.execute(sql)
+    cursor = submit(con.sql, sql).limit(cap + 1, offset) if offset else submit(con.execute, sql)
     description = cursor.description
     if description:
         buffered = cursor.fetchmany(cap + 1)
@@ -350,17 +344,21 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
             raise EngineError("Supply a query of at most 64,000 characters")
         timeout = min(timeout, 30.0)
     try:
-        statements = split_statements(sql, dialect=source.dialect)
-        tokens = [t for t in lex_sql(sql, dialect=source.dialect) if t.kind not in {"whitespace", "comment"}]
+        lexed = lex_sql(sql, dialect=source.dialect)
+        spans = tuple(statement_spans(lexed, dialect=source.dialect))
+        tokens = [t for t in lexed if t.kind not in {"whitespace", "comment"}]
         words = [t.text.upper() for t in tokens if t.kind == "word"]
-    except SqlError:
-        raise EngineError("SQL contains an unterminated literal or comment. Hint: Check matching quotes and close any block comment.") from None
-    if len(statements) != 1:
+    except SqlError as exc:
+        position = exc.span[0] + 1 if exc.span is not None else None
+        raise EngineError("SQL contains an unterminated literal or comment. Hint: Check matching quotes and close any block comment.",
+                          position=position) from None
+    if len(spans) != 1:
         raise EngineError("Execute exactly one SQL statement at a time")
     if source.kind == "d1-live":
         from .d1api import execute_d1
         readonly = readonly or (page_reads and _page_read_by_default(words))
-        return execute_d1(source, sql, statements[0], cap=cap, readonly=readonly, timeout=timeout,
+        start, end = lexed[spans[0].start].start, lexed[spans[0].stop - 1].end
+        return execute_d1(source, sql, start, end, cap=cap, readonly=readonly, timeout=timeout,
                           prepare_only=prepare_only, offset=offset, tokens=tokens, words=words)
     first = words[0] if words else ""
     with source._lock:
@@ -391,10 +389,30 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
         own_transaction = False
         disconnected = False
         statement_type = first
+        # Retain the identity of the failing command until transaction cleanup and
+        # timeout/disconnect handling finish. Control-command errors have no editor position.
+        failed_command = None
+
+        def submit(method, text, *, prefix="", parsing=False, **kwargs):
+            nonlocal failed_command
+            start = 0
+            if prefix:
+                # Empty statements before the query are legal on their own,
+                # but would terminate our DECLARE or EXPLAIN prematurely.
+                start = lexed[spans[0].start].start
+                native = prefix + text[start:lexed[spans[0].stop - 1].end]
+            else:
+                native = text
+            try:
+                return method(native, **kwargs)
+            except Exception as exc:
+                failed_command = (exc, native, len(prefix), start, parsing)
+                raise
+
         timer.start()
         try:
             if source.kind == "parquet":
-                statements_native = source.con.extract_statements(sql)
+                statements_native = submit(source.con.extract_statements, sql, parsing=True)
                 if len(statements_native) != 1:
                     raise EngineError("Execute exactly one SQL statement at a time")
                 statement_type = statements_native[0].type.name
@@ -404,6 +422,10 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     readonly = True
                 if readonly and statement_type != "SELECT":
                     raise EngineError("Read-only tools accept a single SELECT query only")
+                if statement_type not in {'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE_INTO', 'TRANSACTION'}:
+                    # DDL, search-path changes, etc. can inject stored SQL whose
+                    # DuckDB binder positions are indistinguishable from ours.
+                    source._duck_original_bindings = False
             elif readonly and (first not in _QUERY_WORDS or any(word in _WRITE_WORDS for word in words)):
                 # PostgreSQL READ ONLY allows writes to temporary tables. This
                 # additional lexical prohibition closes explicit temp DML/INTO;
@@ -423,14 +445,14 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     source._transaction = True
             if prepare_only or explain:
                 if explain:
-                    result = _pg_explain(source.con, sql)
+                    result = _pg_explain(source.con, sql, submit)
                 else:
                     # Fixed EXPLAIN, never caller-supplied options or ANALYZE.
                     if source.kind == "postgres-live":
                         with source.con.cursor() as cursor:
-                            cursor.execute("EXPLAIN (ANALYZE FALSE) " + sql, prepare=False)
+                            submit(cursor.execute, sql, prefix="EXPLAIN (ANALYZE FALSE) ", prepare=False)
                     else:
-                        source.con.execute("EXPLAIN " + sql)
+                        submit(source.con.execute, sql, prefix="EXPLAIN ")
                     result = {}
                 if expired.is_set():
                     raise EngineError("Query deadline exceeded")
@@ -443,7 +465,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                         cursor.execute(sql)
                         count = _cursor_to_csv(cursor, csv_writer, cap, expired)
                 else:
-                    count = _cursor_to_csv(source.con.sql(sql), csv_writer, cap, expired)
+                    count = _cursor_to_csv(submit(source.con.sql, sql), csv_writer, cap, expired)
                 return {"total": count}
             backend_result = {}
             catalog_change = (_pg_catalog_change(first, words, tokens) if pg is not None
@@ -470,7 +492,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 with transaction:
                     columns, dtypes, rows, total, status, origins, preview_warning = _pg_result(
                         source.con, sql, cap, server_cursor=server_cursor, readonly=readonly,
-                        offset=offset, origin_index=origin_index)
+                        offset=offset, origin_index=origin_index, submit=submit)
                 pageable = server_cursor and not user_transaction
                 backend_result["origins"] = origins
                 if preview_warning:
@@ -479,7 +501,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 native_read = native_result and (server_cursor or status.startswith("SELECT "))
                 native_insert = native_result and status.startswith("INSERT ") and source.con.autocommit
             else:
-                columns, dtypes, rows, total, status = _duck_result(source.con, sql, cap, statement_type, offset)
+                columns, dtypes, rows, total, status = _duck_result(source.con, sql, cap, statement_type, offset, submit)
                 pageable = statement_type == "SELECT" and not user_transaction
                 native_read = statement_type == "SELECT"
                 native_insert = statement_type == "INSERT"
@@ -511,6 +533,16 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                                   "nothing was replayed. Check the database before retrying." + lost) from None
             if expired.is_set():
                 raise EngineError("Query deadline exceeded") from None
+            if failed_command is not None and failed_command[0] is exc:
+                _, native, prefix_length, start, parsing = failed_command
+                # An original, isolated Parquet catalog has no user-defined
+                # views or macros. Dynamic SQL can still bind another query.
+                catalog = (source.datasets if source.kind == 'parquet' and source._duck_original_bindings
+                           and not any(t.kind in {'word', 'quoted_identifier'} and t.text.strip('"').lower() in
+                                       {'query', 'query_table', 'json_execute_serialized_sql'} for t in tokens)
+                           else None)
+                raise _safe_error(exc, sql=native, position_offset=prefix_length, source_start=start, parsing=parsing,
+                                  datasets=catalog) from None
             raise _safe_error(exc) from None
         finally:
             # Join before another query acquires the lane: a stale timer must

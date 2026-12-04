@@ -16,6 +16,7 @@ from d8r.sql import FnDef, SqlError, format_parameters, is_identifier, parse_par
 
 from .catalog import index_metadata
 from .client import credential_values, reject_credentials
+from .sql_guidance import SQL_ALIAS_GUIDANCE
 
 if TYPE_CHECKING:
     from d8r.dbt_edits import DbtDraft
@@ -113,7 +114,7 @@ when no parameters are needed. Preserve parameters unless the request calls for
 changing them. Infer sensible details from the request and schema; ask only if
 intent is unclear. For validate_sql, supply the proposed parameters AND body, even
 when parameters is empty. Saved function bodies are single SQL queries with
-@parameter placeholders of the declared kind, called as SELECT * FROM function_name(args).
+@parameter placeholders of the declared kind, called as SELECT f.* FROM function_name(args) AS f.
 They expand locally; do not wrap saved templates in CREATE FUNCTION.
 Validation checks only lexical/template structure, never server syntax or schema.
 save_function checks the supplied signature before persisting, without execution.
@@ -346,7 +347,8 @@ class AIContext:
             "use context already shared by the user or earlier tool results; explain missing context "
             "rather than inventing tables, columns or values."
         )
-        return LANGUAGE_GUIDE + "\n" + FUNCTION_GUIDE + "\n" + permissions + "\nEditor snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)
+        return "\n".join((LANGUAGE_GUIDE, SQL_ALIAS_GUIDANCE, FUNCTION_GUIDE, permissions,
+                          "Editor snapshot (JSON data):", json.dumps(snapshot, ensure_ascii=False)))
 
     def validate_proposal(self, text: str, *, draft_only: bool = False) -> str | None:
         if not isinstance(text, str) or not text.strip():

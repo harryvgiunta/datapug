@@ -78,6 +78,7 @@ class Context:
     join_equality: tuple[Field, Field | None, int] | None = None
     # True only for a standalone projection star with a known ordered input.
     editable_star: bool = False
+    projection_after_comma: bool = False
 
 
 @dataclass(frozen=True)

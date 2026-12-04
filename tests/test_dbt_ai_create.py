@@ -3,19 +3,112 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from textual.widgets import Button, TextArea, Tree
 
+from d8r.ai import client
 from d8r.ai.dbt import DbtAIContext
 from d8r.ai.dbt_move import requested_file_move
 from d8r.dbt import DbtError
 from d8r.dbt_files import DbtFile
+from d8r.dbt_run import find_dbt_runtime
+from d8r.tui.app import D8RApp
 from d8r.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, send
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import tree_node
+
+
+@pytest.mark.parametrize(('linked', 'automatic'), [(False, False), (True, True)],
+                         ids=['query-page-review', 'linked-model-auto-apply'])
+def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linked, automatic):
+    folder = 'transform/core'
+    home = project(tmp_path, model_path=folder, extra={'profile': 'demo', 'config-version': 2})
+    put(home, f'{folder}/staff.sql', 'select 7 as staff_id\n')
+    original = 'select s.staff_id from staff as s\n'
+    generated = "select s.staff_id from {{ ref('staff') }} as s\n"
+    source_path = put(home, f'{folder}/report.sql', original) if linked else None
+    relative = f'{folder}/new_model.sql'
+    output = home / relative
+    receipts = []
+
+    def respond(messages, tools):
+        if messages[-1]['role'] == 'user':
+            assert messages[-1]['content'] == 'make a model'
+            assert 'create_dbt_model' in tools
+            snapshot = json.loads(messages[0]['content'].split('Project snapshot (JSON data):\n', 1)[1])
+            assert snapshot['document'] == original
+            return calls(('create_dbt_model', {'sql': generated}))
+        receipt = json.loads(messages[-1]['content'])
+        assert receipt['pending_apply'] and receipt['path'] == relative
+        assert not receipt['saved'] and not receipt['executed'] and not output.exists()
+        receipts.append(receipt)
+        return stream_response(completed('Model ready for review.'))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        app.session.update_settings(ai_auto_accept=automatic)
+        async with app.run_test(size=(150, 58)) as pilot:
+            if source_path is None:
+                app.editor.load_text(original)
+            else:
+                app.open_dbt_file(str(home), source_path.relative_to(home).as_posix())
+            page = app._document_identity
+            await send(app, pilot, 'make a model')
+            chat = app.ai_panel.chat
+            assert len(receipts) == 1, chat.status_text
+            if not automatic:
+                assert not output.exists() and relative in app.query_one('#ai-proposal', TextArea).text
+                assert await pilot.click('#ai-apply')
+            await app.workers.wait_for_complete()
+            assert output.read_bytes() == generated.encode(), chat.status_text
+            assert chat.proposal is None and app.query_one('#ai-apply', Button).disabled
+            assert app._document_identity == page and app.editor.text == original and not app.session.history
+            assert source_path is None or source_path.read_bytes() == original.encode()
+            model_page, = [p for p in app.session.workspace['pages'] if p.get('dbt_file', {}).get('path') == relative]
+            app.open_page(model_page['id'])
+            assert app.editor.text == generated
+
+    asyncio.run(scenario())
+    if not automatic:
+        profiles = put(tmp_path, 'profiles/profiles.yml', 'demo:\n  target: offline\n  outputs:\n    offline:\n'
+                       '      type: postgres\n      host: 127.0.0.1\n      port: 1\n      user: offline\n'
+                       '      password: unused\n      dbname: offline\n      schema: public\n      threads: 1\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('DBT_')}
+        env.update(DBT_SEND_ANONYMOUS_USAGE_STATS='false', DBT_UPLOAD_TO_ARTIFACTS_INGEST_API='false')
+        subprocess.run([*find_dbt_runtime(home, sys.prefix).argv, 'parse', '--profiles-dir', str(profiles.parent)],
+                       cwd=home, env=env, check=True, capture_output=True, timeout=30)
+        manifest = json.loads((home / 'target/manifest.json').read_bytes())
+        model = manifest['nodes']['model.demo.new_model']
+        assert Path(model['original_file_path']).as_posix() == relative
+        assert model['depends_on']['nodes'] == ['model.demo.staff']
+
+
+def test_make_a_model_without_project_keeps_query_and_prompt(tmp_path, parquet_source, monkeypatch):
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace')
+    session.update_settings(ai=client.AIConfig(base_url='http://localhost:9999/v1', model='test'),
+                            remember_ai_key=False)
+    monkeypatch.setattr(client, 'create_client', lambda *_: pytest.fail('Sent a file request without a project'))
+
+    async def scenario():
+        app = D8RApp(session)
+        async with app.run_test(size=(150, 54)) as pilot:
+            app.editor.load_text('select id from data')
+            await send(app, pilot, 'make a model')
+            assert 'Project Home' in app.ai_panel.chat.status_text
+            assert app.query_one('#ai-input', TextArea).text == 'make a model'
+            assert app.query_one('#ai-apply', Button).disabled and not app.ai_panel.chat.messages
+            assert app.editor.text == 'select id from data' and not session.history
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("automatic", [False, True], ids=["one-click", "auto-apply"])
@@ -205,6 +298,9 @@ def test_unnamed_sql_only_model_uses_an_unoccupied_default(tmp_path):
     existing = put(home, draft.path, "select 3\n")
     with pytest.raises(DbtError):
         creation_context(tmp_path, home, "Make me a model").read_proposal(answer)
+    unnamed = creation_context(tmp_path, home, 'make a model')
+    rejected = asyncio.run(invoke(unnamed, 'create_dbt_model', sql='select 2'))
+    assert not rejected['saved'] and 'already exists' in rejected['error']
     assert existing.read_bytes() == b"select 3\n"
 
 
@@ -294,3 +390,23 @@ def test_competing_declaration_after_review_blocks_entire_apply(tmp_path, monkey
             assert not (home / 'models/orders.sql').exists() and app.session.ai_usage()['chat']['accepts'] == 0
 
     asyncio.run(scenario())
+
+
+def test_tool_omitted_name_respects_explicit_user_destination(tmp_path):
+    home = project(tmp_path, model_path='transform')
+    ctx = creation_context(tmp_path, home, 'make a model named daily_orders')
+    receipt = asyncio.run(invoke(ctx, 'create_dbt_model', destination=None, sql='select 1 as id'))
+    assert receipt['pending_apply'] and not receipt['saved'] and receipt['path'] == 'transform/daily_orders.sql'
+    draft, = ctx.read_proposal('Ready.').dbt_drafts
+    assert draft.new_model and draft.path == receipt['path'] and not (home / draft.path).exists()
+
+
+def test_named_model_cannot_be_redirected_to_a_different_folder(tmp_path):
+    home = project(tmp_path, model_path="transform")
+    (home / "transform" / "other").mkdir()
+    ctx = creation_context(tmp_path, home, "Create a new model named orders")
+    result = asyncio.run(invoke(ctx, "create_dbt_model", destination="transform/other/orders.sql", sql="select 1"))
+    assert not result["saved"] and "error" in result
+    with pytest.raises(DbtError):
+        ctx.read_proposal("Ready.")
+    assert not list((home / "transform").rglob("*.sql"))

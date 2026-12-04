@@ -58,6 +58,13 @@ uv run --locked pytest -q
 uv build
 ```
 
+For IntelliSense changes, run `uv run --locked pytest -q -m intellisense`.
+This covers native scopes and ranking, dbt argument and suffix edits, and actual
+keystrokes in the Textual editor. The typing traces accept visible items with
+Tab or Enter and check the resulting SQL, caret, next popup, and undo behavior.
+The default CI suite collects these same tests. Optional live PostgreSQL cases
+use `PGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
+
 On pushes and pull requests, CI uses Python 3.13 and `uv sync --locked`.
 It gates the default suite, including Textual Pilot, temporary Parquet, and the
 D1 HTTP adapter against a test-only Cloudflare-protocol harness backed by

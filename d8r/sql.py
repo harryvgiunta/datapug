@@ -205,15 +205,48 @@ class SchemaContext:
 
 
 class SqlError(ValueError):
-    def __init__(self, message: str, *, line: int = 1) -> None:
+    def __init__(self, message: str, *, line: int = 1, span: tuple[int, int] | None = None,
+                 in_definition: bool = False) -> None:
         super().__init__(message)
         self.line = line
+        self.span = span
+        self.in_definition = in_definition
+
+
+def line_column(text: str, offset: int) -> tuple[int, int]:
+    """One-based Unicode coordinates; CRLF is one logical line ending."""
+    line = 1 + text.count("\n", 0, offset) + text.count("\r", 0, offset) - text.count("\r\n", 0, offset)
+    return line, offset - max(text.rfind("\n", 0, offset), text.rfind("\r", 0, offset))
 
 
 @dataclass(frozen=True)
 class SQLIssue:
     line: int
     message: str
+    span: tuple[int, int] | None = None
+    in_definition: bool = False
+
+
+# Offsets in the input followed by the replacement length in the output.
+SQLEdit = tuple[int, int, int]
+
+
+def copied_span(span: tuple[int, int], edits: Sequence[SQLEdit]) -> tuple[int, int] | None:
+    """Invert an output range only if it lies entirely in one untouched input slice.
+
+    A point belongs to the character on its right. For EOF the caller maps the
+    preceding character instead, so generated endings cannot claim a source point.
+    """
+    start, end = span
+    delta = 0
+    for a, b, size in edits:
+        output = a + delta
+        if start < output:
+            return (start - delta, end - delta) if end <= output else None
+        if start < output + size:
+            return None
+        delta += size - (b - a)
+    return start - delta, end - delta
 
 
 @dataclass(frozen=True)
@@ -221,6 +254,8 @@ class SQLDocument:
     sql: str
     statements: tuple[str, ...]
     errors: tuple[SQLIssue, ...]
+    ranges: tuple[tuple[int, int], ...] = ()  # Statement bounds in sql (after expansion).
+    edits: tuple[SQLEdit, ...] = ()  # Top-level saved calls; bodies have no literal source map.
 
 
 @dataclass(frozen=True)
@@ -306,8 +341,8 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
                 i += 1
             kind = "whitespace"
         elif text.startswith("--", i):
-            # PostgreSQL ends a line comment at CR or LF; SQLite requires LF.
-            if dialect == "postgres":
+            # PostgreSQL and DuckDB end a line comment at CR or LF; SQLite requires LF.
+            if not sqlite:
                 end = _PG_LINE_END.search(text, i + 2)
                 i = end.start() if end else size
             else:
@@ -327,7 +362,7 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
                 else:
                     i += 1
             if depth:
-                raise SqlError("Unterminated block comment.", line=text.count("\n", 0, start) + 1)
+                raise SqlError("Unterminated block comment.", line=line_column(text, start)[0], span=(start, start + 2))
             kind = "comment"
         elif char in "'\"" or (sqlite and char in "`[") or (
             not sqlite and char in "eE" and i + 1 < size and text[i + 1] == "'"
@@ -352,12 +387,13 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
                 else:
                     i += 1
             else:
-                raise SqlError(f"Unterminated {kind.replace('_', ' ')}.", line=text.count("\n", 0, start) + 1)
+                raise SqlError(f"Unterminated {kind.replace('_', ' ')}.", line=line_column(text, start)[0],
+                               span=(start, start + (2 if escaped else 1)))
         elif not sqlite and char == "$" and (match := _DOLLAR.match(text, i)):
             delimiter = match.group()
             end = text.find(delimiter, match.end())
             if end < 0:
-                raise SqlError("Unterminated dollar-quoted body.", line=text.count("\n", 0, start) + 1)
+                raise SqlError("Unterminated dollar-quoted body.", line=line_column(text, start)[0], span=(start, match.end()))
             i = end + len(delimiter)
             kind = "dollar_string"
         elif (char == "@" and (i == 0 or not _word_char(text[i - 1]))
@@ -495,10 +531,15 @@ def statement_spans(tokens: Sequence[Token], *, dialect: str = "postgres") -> It
         yield StatementSpan(start, head, stop, None)
 
 
-def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]:
+def statement_ranges(text: str, *, dialect: str) -> Iterable[tuple[int, int]]:
+    """Half-open character ranges of precisely the strings supplied for execution."""
     tokens = lex_sql(text, dialect=dialect)
-    return tuple(text[tokens[s.start].start:tokens[s.stop - 1].end]
-                 for s in statement_spans(tokens, dialect=dialect))
+    for span in statement_spans(tokens, dialect=dialect):
+        yield tokens[span.start].start, tokens[span.stop - 1].end
+
+
+def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]:
+    return tuple(text[start:end] for start, end in statement_ranges(text, dialect=dialect))
 
 
 def cte_declarations(tokens: Sequence[Token]) -> Iterable[tuple[int, int]]:
@@ -731,39 +772,48 @@ def _function_body(fn: FnDef, *, dialect: str = "postgres") -> str:
     return body
 
 
-def _arguments(text: str, tokens: tuple[Token, ...], opening: int, name: str) -> tuple[int, list[str]]:
+def _arguments(text: str, tokens: tuple[Token, ...], opening: int, name: str) -> tuple[int, list[tuple[int, int]]]:
     closing = {"(": ")", "[": "]", "{": "}"}
     stack = [")"]
-    args: list[str] = []
+    args: list[tuple[int, int]] = []
     start = tokens[opening].end
     has_value = False
+
+    def argument(stop: int) -> tuple[int, int]:
+        left = start
+        while left < stop and text[left].isspace():
+            left += 1
+        while stop > left and text[stop - 1].isspace():
+            stop -= 1
+        return left, stop
+
     for index in range(opening + 1, len(tokens)):
         token = tokens[index]
         value = token.text
         if token.kind == "symbol":
             if value == ";":
-                raise SqlError(f"An argument to {name}() cannot contain a statement separator.")
+                raise SqlError(f"An argument to {name}() cannot contain a statement separator.", span=(token.start, token.end))
             if value in closing:
                 stack.append(closing[value])
             elif value in {")", "]", "}"}:
                 if value != stack[-1]:
-                    raise SqlError(f"Mismatched argument delimiter in {name}().")
+                    raise SqlError(f"Mismatched argument delimiter in {name}().", span=(token.start, token.end))
                 stack.pop()
                 if not stack:
                     if has_value:
-                        args.append(text[start:token.start].strip())
+                        args.append(argument(token.start))
                     elif args:
-                        raise SqlError(f"{name}() has an empty argument.")
+                        raise SqlError(f"{name}() has an empty argument.", span=(token.start, token.end))
                     return index, args
             elif value == "," and len(stack) == 1:
                 if not has_value:
-                    raise SqlError(f"{name}() has an empty argument.")
-                args.append(text[start:token.start].strip())
+                    raise SqlError(f"{name}() has an empty argument.", span=(token.start, token.end))
+                args.append(argument(token.start))
                 start = token.end
                 has_value = False
                 continue
         has_value = True
-    raise SqlError(f"A call to {name}() needs a closing ')'.")
+    raise SqlError(f"A call to {name}() needs a closing ')'.", span=(len(text), len(text)))
 
 
 def _bound_argument(text: str, kind: str, *, dialect: str) -> str:
@@ -803,7 +853,8 @@ class _Expansion:
     dialect: str = "postgres"
     count: int = 0
 
-    def expand(self, text: str, stack: tuple[str, ...] = (), depth: int = 0) -> str:
+    def expand(self, text: str, stack: tuple[str, ...] = (), depth: int = 0, *,
+               edits: list[SQLEdit] | None = None) -> str:
         tokens = _significant(text, dialect=self.dialect)
         pieces: list[str] = []
         start = 0
@@ -818,7 +869,7 @@ class _Expansion:
             fn = self.functions.get(key)
             if fn is None:
                 continue
-            line = text.count("\n", 0, token.start) + 1
+            call = (token.start, token.end)
             try:
                 if key in stack:
                     raise SqlError("Saved function cycle: " + " -> ".join((*stack, key)))
@@ -830,20 +881,35 @@ class _Expansion:
                 end, args = _arguments(text, tokens, index + 1, fn.name)
                 if len(args) != len(fn.params):
                     raise SqlError(f"{fn.name}() takes {len(fn.params)} argument(s); got {len(args)}.")
-                body = _function_body(fn, dialect=self.dialect)
-                bound = {
-                    param: _bound_argument(self.expand(arg, stack, depth + 1) if kind == "expression" else arg,
-                                           kind, dialect=self.dialect)
-                    for param, arg, kind in zip(fn.params, args, parameter_types(fn))
-                }
-                body = self.expand(_substitute(body, bound, dialect=self.dialect), (*stack, key), depth + 1)
+                # Body positions belong to a different document. Only the call
+                # itself, or an actual argument of that call, exists in this one.
+                try:
+                    body = _function_body(fn, dialect=self.dialect)
+                except SqlError as exc:
+                    raise SqlError(str(exc), span=call, in_definition=True) from None
+                bound = {}
+                for param, (a, b), kind in zip(fn.params, args, parameter_types(fn)):
+                    arg = text[a:b]
+                    try:
+                        if kind == "expression":
+                            arg = self.expand(arg, stack, depth + 1)
+                        bound[param] = _bound_argument(arg, kind, dialect=self.dialect)
+                    except SqlError as exc:
+                        span = (a, b) if exc.span is None else (a + exc.span[0], a + exc.span[1])
+                        raise SqlError(str(exc), span=span, in_definition=exc.in_definition) from None
+                try:
+                    body = self.expand(_substitute(body, bound, dialect=self.dialect), (*stack, key), depth + 1)
+                except SqlError as exc:
+                    raise SqlError(str(exc), span=call, in_definition=True) from None
                 after = end + 1
                 if after < len(tokens) and tokens[after].kind == "word" and tokens[after].text.upper() == "WITH":
-                    raise SqlError("WITH ORDINALITY is not supported on saved query functions.")
+                    raise SqlError("WITH ORDINALITY is not supported on saved query functions.",
+                                   span=(tokens[after].start, tokens[after].end))
                 lateral = (index > 0 and tokens[index - 1].kind == "word"
                            and tokens[index - 1].text.upper() == "LATERAL")
                 if lateral and self.dialect == "sqlite":
-                    raise SqlError("LATERAL is not supported on SQLite saved query functions; correlated arguments are not rewritten.")
+                    raise SqlError("LATERAL is not supported on SQLite saved query functions; correlated arguments are not rewritten.",
+                                   span=(tokens[index - 1].start, tokens[index - 1].end))
                 replacement = ("" if lateral or self.dialect == "sqlite" else "LATERAL ") + "(" + body + "\n)"
                 if _alias(tokens, after) is None:
                     replacement += " AS " + token.text
@@ -851,27 +917,38 @@ class _Expansion:
                 if size > MAX_EXPANDED_SQL:
                     raise SqlError("Saved function expansion is too large.")
             except SqlError as exc:
-                raise SqlError(str(exc), line=line) from None
+                span = exc.span or call
+                raise SqlError(str(exc), line=line_column(text, span[0])[0], span=span,
+                               in_definition=exc.in_definition) from None
             pieces.extend((text[start:token.start], replacement))
             start = tokens[end].end
+            if edits is not None:
+                edits.append((token.start, start, len(replacement)))
         if not pieces:
             return text
         pieces.append(text[start:])
         return "".join(pieces)
 
 
-def expand_functions(text: str, functions: Functions = (), *, dialect: str = "postgres") -> str:
+def expand_functions(text: str, functions: Functions = (), *, dialect: str = "postgres",
+                     edits: list[SQLEdit] | None = None) -> str:
     """Expand saved relations in their native dialect, without SQL translation."""
-    return _Expansion(_registry(functions), dialect=dialect).expand(text)
+    return _Expansion(_registry(functions), dialect=dialect).expand(text, edits=edits)
 
 
 def parse_sql(text: str, functions: Functions = (), *, dialect: str = "postgres") -> SQLDocument:
     """Report lexical/expansion errors only; success is not server validation."""
+    edits: list[SQLEdit] = []
     try:
-        sql = expand_functions(text, functions, dialect=dialect)
-        return SQLDocument(sql, split_statements(sql, dialect=dialect), ())
+        sql = expand_functions(text, functions, dialect=dialect, edits=edits)
     except SqlError as exc:
-        return SQLDocument(text, (), (SQLIssue(exc.line, str(exc)),))
+        return SQLDocument(text, (), (SQLIssue(exc.line, str(exc), exc.span, exc.in_definition),))
+    try:
+        ranges = tuple(statement_ranges(sql, dialect=dialect))
+        return SQLDocument(sql, tuple(sql[a:b] for a, b in ranges), (), ranges, tuple(edits))
+    except SqlError as exc:
+        # Never attach offsets from rewritten SQL to the authored input.
+        return SQLDocument(text, (), (SQLIssue(exc.line, str(exc), exc.span if sql == text else None),))
 
 
 def validate_function(fn: FnDef, functions: Functions = (), *, dialect: str = "postgres") -> None:

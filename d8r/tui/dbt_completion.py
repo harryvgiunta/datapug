@@ -10,7 +10,7 @@ from pathlib import Path
 
 from d8r.completion.catalog import dialect_name, keywords_for
 from d8r.completion.context import _MAX_CHARS, _MAX_TOKENS, _Model, _scan, command_span
-from d8r.completion.engine import complete
+from d8r.completion.engine import _following, complete
 from d8r.completion.index import _Identity
 from d8r.completion.models import Completion, Context
 from d8r.dbt import DbtError, _call, _JINJA_OPEN, _yaml
@@ -84,6 +84,91 @@ def _shadow(document: str, dialect: str, *,
         return None  # The bounded tag scanner stopped before EOF.
     chunks.append(document[previous:])
     return "".join(chunks), tuple(spans)
+
+
+def straight_sql_region(document: str, offset: int) -> tuple[int, int] | None:
+    """The SQL segment at the caret, without joining alternative template branches."""
+    start, end = 0, len(document)
+    for tag in _tags(document):
+        if tag.kind not in {"%", "raw"} and tag.closed and not tag.broken:
+            continue
+        if tag.end <= offset:
+            start = tag.end
+        elif tag.start >= offset:
+            end = tag.start
+            break
+        else:
+            return None
+    return (start, end) if start or end < len(document) else None
+
+
+_CLAUSE_START = re.compile(r"(?:WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|GROUP|ORDER|HAVING|LIMIT|OFFSET|"
+                           r"FETCH|UNION|INTERSECT|EXCEPT|WINDOW|QUALIFY)\b|[,;)]", re.I)
+
+
+def _template_allows_tail(suffix: str, *, predicate: bool) -> bool:
+    """Can an alias/predicate precede the first SQL emitted by *every* following branch?"""
+    if not _JINJA_OPEN.match(suffix):
+        return True  # The native parser sees a plain SQL suffix.
+    # Pending paths have not emitted a clause yet. Never evaluate conditions or macros.
+    pending = True
+    branches: list[tuple[bool, bool, bool]] = []  # entry, prior arm still pending, has else
+    position = 0
+    for tag in _tags(suffix):
+        text = _following(suffix[position:tag.start], 0)
+        if pending and text:
+            if not (_CLAUSE_START.match(text) or not predicate and re.match(r"(?:ON|USING)\b", text, re.I)):
+                return False
+            pending = False
+        if not pending and not branches:
+            return True
+        if not tag.closed or tag.broken:
+            return False
+        word = tag.tokens[0].text if tag.kind == "%" and tag.tokens else ""
+        if word == "if":
+            branches.append((pending, False, False))
+        elif word in {"elif", "else"}:
+            # If the caret is inside the preceding arm, its siblings cannot render with it.
+            entry, prior, _ = branches.pop() if branches else (False, False, False)
+            branches.append((entry, prior or pending, word == "else"))
+            pending = entry
+        elif word == "endif":
+            if branches:
+                entry, prior, has_else = branches.pop()
+                pending = pending or prior or (entry and not has_else)
+        elif pending and tag.kind != "#":
+            return False
+        position = tag.end
+    tail = _following(suffix, position)
+    return not branches and (not pending or not tail or bool(_CLAUSE_START.match(tail))
+                             or not predicate and bool(re.match(r"(?:ON|USING)\b", tail, re.I)))
+
+
+def _branch_join(document: str, offset: int, dialect: str) -> Completion | None:
+    region = straight_sql_region(document, offset)
+    if region is None:
+        return None
+    start, stop = region
+    projected = _shadow(document[start:stop], dialect)
+    if projected is None:
+        return None
+    text, spans = projected
+    caret = offset - start
+    if any(a <= caret < b for a, b in spans):
+        return None
+    result = complete(text, caret, SchemaContext(), dialect=dialect, infer_join_keys=True)
+    context = result.context
+    if context.clause != "after_join" or not context.join_left or context.join_target is None:
+        return None
+    suffix = _following(document, start + context.end)
+    if suffix.startswith("(") or not _template_allows_tail(suffix, predicate=True):
+        return Completion(Context(offset, offset, blocked=True))
+    # Both operands are in this segment, but the omitted branches can change their schemas.
+    lead = " " if offset and document[offset - 1] == "}" else ""
+    items = tuple(replace(item, start=start + (context.start if item.start is None else item.start),
+                          end=start + (context.end if item.end is None else item.end), insert=lead + item.insert)
+                  for item in result.items if item.kind == "keyword" and item.label in {"ON", "USING"})
+    return Completion(Context(start + context.start, start + context.end, context.token, clause="after_join"), items)
 
 
 @lru_cache(maxsize=32)
@@ -371,7 +456,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
 
     projected = _shadow(document, dialect, bind=bind)
     if projected is None:
-        return None
+        return _branch_join(document, offset, dialect)
     text, spans = projected
     blocked = Completion(Context(offset, offset, blocked=True))
     if any(a <= offset < b for a, b in spans):
@@ -384,6 +469,10 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     if (context.blocked or context.literal or private_qualifier and context.join_equality is None
             or any(context.start < b and a < context.end for a, b in spans)):
         return blocked
+    if context.clause == "after_join":
+        suffix = _following(document, context.end)
+        if suffix.startswith("(") or not _template_allows_tail(suffix, predicate=True):
+            return blocked
     if private_qualifier:
         # The RHS may spell the same resolved resource differently from FROM.
         span = next(((a, b) for a, b in reversed(spans) if b <= context.start), None)
@@ -409,7 +498,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
         if qualifiers and (item.kind == "join" or private_qualifier) and (prefix in insert or prefix in label):
             # A same-type RHS is a column edit; a cast is a join edit.
             insert, label = re.sub(qualifier_pattern, authored, insert), re.sub(qualifier_pattern, authored, label)
-        if start == offset and offset and document[offset - 1] == "}" and insert.startswith("ON"):
+        if start == offset and offset and document[offset - 1] == "}" and insert.startswith(("ON", "USING")):
             insert = " " + insert
         if item.kind == "column":
             if prefix not in item.label.casefold():

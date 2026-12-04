@@ -21,7 +21,7 @@ from jinja2 import TemplateError, TemplateSyntaxError
 
 from d8r.dbt_jinja import render_template
 from d8r.sql import (
-    SqlError, Token, _relation_end, _relation_sites, lex_sql, relation_parts,
+    SqlError, Token, _relation_end, _relation_sites, copied_span, lex_sql, relation_parts,
     quote_identifier, split_statements,
 )
 
@@ -42,17 +42,29 @@ _ARTIFACT_SCHEMA = re.compile(r"https://schemas\.getdbt\.com/dbt/manifest/v(?:[4
 class DbtError(ValueError):
     """An actionable project or conversion error, safe to show in the form."""
 
+    def __init__(self, message: str, *, run_message: str = "", run_span: tuple[int, int] | None = None) -> None:
+        super().__init__(message)
+        # Unlike a project form, a Run status must not echo file paths, literals, or variable values.
+        self.run_message = run_message
+        self.run_span = run_span
+
 
 class DbtCompileRequired(DbtError):
     """The current saved model needs a fresh dbt compile to show SQL."""
 
-    def __init__(self, reason: str, hint: str = "") -> None:
+    def __init__(self, reason: str, hint: str = "", *, run_message: str = "", run_span: tuple[int, int] | None = None) -> None:
         self.reason = reason.rstrip(". ") + "."
-        super().__init__(f"{self.reason} {hint}" if hint else self.reason)
+        super().__init__(f"{self.reason} {hint}" if hint else self.reason,
+                         run_message=run_message or "dbt requires current compiled SQL. Compile the saved model for the selected target.",
+                         run_span=run_span)
 
 
 class _NeedsCompiled(DbtError):
     """The offline context could not resolve a dbt template."""
+
+
+class _UnclosedExpression(_NeedsCompiled):
+    """The opening delimiter is known even though the remainder is not a complete expression."""
 
 
 def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool = False) -> bool:
@@ -63,9 +75,12 @@ def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool 
         return True
     try:
         tokens = lex_sql(document, dialect=dialect)
-    except SqlError:
-        # Raw Jinja literals may use escapes that SQL does not recognize.
-        return True
+    except SqlError as exc:
+        # An opener before the broken SQL token may introduce escaped Jinja
+        # literals. Markers inside that token are just unfinished SQL text.
+        if exc.span is None:
+            return False
+        tokens = lex_sql(document[:exc.span[0]], dialect=dialect)
     return any(token.kind == "symbol" and _JINJA_OPEN.match(document, token.start) for token in tokens)
 
 
@@ -361,7 +376,8 @@ def _expression_end(text: str, start: int) -> int:
                 break
         elif part[0] in {"'", '"'}:
             break  # unterminated quoted literal
-    raise _NeedsCompiled("Unbalanced Jinja expression.")
+    raise _UnclosedExpression("Unbalanced Jinja expression.", run_span=(start - 2, start),
+                              run_message="Unclosed dbt expression. Close its quotes, parentheses and }} delimiter.")
 
 
 class DbtProject:
@@ -575,51 +591,63 @@ class DbtProject:
             raise DbtError(f"Model {name!r} is described in multiple YAML files; resolve the ambiguity first.")
         return matches[0] if matches else (None, {})
 
-    def render_query(self, jinja: str, *, database: str, path: str = "") -> str:
-        """Render a draft to one native query. Only a linked file may use an artifact."""
-        sql, _ = self.preview_query(jinja, database=database, path=path)
+    def render_query(self, jinja: str, *, database: str, path: str = "",
+                     edits: list[tuple[int, int, int]] | None = None) -> str:
+        """Optionally record (authored start, end, rendered length) for editor diagnostics."""
+        sql, _ = self.preview_query(jinja, database=database, path=path, edits=edits)
         return sql
 
     def preview_query(self, jinja: str, *, database: str, path: str = "",
-                      compiled_only: bool = False) -> tuple[str, bool]:
+                      compiled_only: bool = False, edits: list[tuple[int, int, int]] | None = None) -> tuple[str, bool]:
         """Return native SQL and whether literal conversion can preserve the template."""
+        if edits is not None:
+            edits.clear()
         if compiled_only:
             sql = self._compiled_for_model(path, jinja, database)
             if sql is None:
                 raise DbtCompileRequired("No current compiled SQL for this model", self._artifact_help())
             reversible = False
+            if edits is not None:
+                edits.append((0, len(jinja), len(sql)))
         else:
             try:
-                sql = self._simple_import(jinja, {}, database=database)
-            except _NeedsCompiled:
-                sql = self._render_advanced(jinja, database, path)
+                sql = self._simple_import(jinja, {}, database=database, edits=edits)
+            except _NeedsCompiled as first_error:
+                sql = self._render_advanced(jinja, database, path, first_error)
+                if edits is not None:
+                    edits[:] = [(0, len(jinja), len(sql))]  # No origin map from Jinja or compiled artifacts.
                 reversible = False
             else:
                 reversible = has_query_jinja(jinja, dialect=self.dialect)
         if has_query_jinja(sql, dialect=self.dialect):
-            raise DbtError("The rendered SQL still contains Jinja outside of SQL strings or comments.")
-        self._query_tokens(sql)
+            message = "The rendered SQL still contains Jinja outside of SQL strings or comments."
+            raise DbtError(message, run_message=message)
+        self._query_tokens(sql, edits=edits)
         return sql, reversible
 
-    def _render_advanced(self, jinja: str, database: str, path: str) -> str:
+    def _render_advanced(self, jinja: str, database: str, path: str, first_error: _NeedsCompiled) -> str:
         def var(name: str, default=_NO_DEFAULT):
             variables = self.project.get("vars", {})
             if not isinstance(variables, dict):
-                raise DbtError("Project vars must be a mapping.")
+                raise DbtError("Project vars must be a mapping.", run_message="Use a YAML mapping for vars in dbt_project.yml.")
             local = variables.get(self.name, {})
             value = variables.get(name, default)
             if isinstance(local, dict):
                 value = local.get(name, value)
             if value is _NO_DEFAULT:
-                raise _NeedsCompiled(f"No project value for var({name!r}).")
+                raise _NeedsCompiled(f"No project value for var({name!r}).",
+                                     run_message="Missing dbt variable. Define it under project vars or supply a default to var().")
             if isinstance(value, str) and _JINJA_OPEN.search(value):
-                raise _NeedsCompiled(f"var({name!r}) requires dbt to render its value.")
+                raise _NeedsCompiled(f"var({name!r}) requires dbt to render its value.",
+                                     run_message="The dbt variable contains Jinja. Compile the model for the selected target.")
             return value
 
         def config(*args, **kwargs):
             self._config_values(args, kwargs)
             return ""
 
+        run_message = ""
+        run_span = None
         try:
             return render_template(
                 jinja, var=var, config=config, execute=True,
@@ -628,7 +656,15 @@ class DbtProject:
             )
         except TemplateSyntaxError as exc:
             reason = f"Jinja syntax at line {exc.lineno}: {exc.message}"
-        except (TemplateError, _NeedsCompiled) as exc:
+            run_message = (f"Invalid dbt Jinja syntax at template line {exc.lineno}. "
+                           "Check expression delimiters, arguments and closing block tags.")
+            if isinstance(first_error, _UnclosedExpression):
+                run_message, run_span = first_error.run_message, first_error.run_span
+        except _NeedsCompiled as exc:
+            reason, run_message = str(exc), exc.run_message
+            if run_message and exc.args == first_error.args:
+                run_span = first_error.run_span  # Both literal conversion and the evaluator identified the same call.
+        except TemplateError as exc:
             reason = str(exc)
         except DbtError:
             raise
@@ -637,7 +673,7 @@ class DbtProject:
         compiled = self._compiled_for_model(path, jinja, database)
         if compiled is not None:
             return compiled
-        raise DbtCompileRequired(reason, self._artifact_help())
+        raise DbtCompileRequired(reason, self._artifact_help(), run_message=run_message, run_span=run_span)
 
     def _compiled_for_model(self, path: str, raw: str, database: str) -> str | None:
         if not path:
@@ -661,15 +697,17 @@ class DbtProject:
             self.render_query(jinja, database=database)
         return sql, jinja
 
-    def _query_tokens(self, sql: str) -> tuple[Token, ...]:
+    def _query_tokens(self, sql: str, *, edits: list[tuple[int, int, int]] | None = None) -> tuple[Token, ...]:
         try:
             tokens = tuple(token for token in lex_sql(sql, dialect=self.dialect)
                            if token.kind not in {"whitespace", "comment"})
             statements = split_statements(sql, dialect=self.dialect)
         except SqlError as exc:
-            raise DbtError(str(exc)) from exc
+            span = copied_span(exc.span, edits) if edits is not None and exc.span is not None else None
+            raise DbtError(str(exc), run_message=str(exc), run_span=span) from exc
         if len(statements) != 1 or not tokens or tokens[0].text.upper() not in {"SELECT", "WITH", "VALUES", "TABLE"}:
-            raise DbtError("Use one native SELECT/WITH/VALUES/TABLE query, not a script or DDL statement.")
+            message = "Use one native SELECT/WITH/VALUES/TABLE query, not a script or DDL statement."
+            raise DbtError(message, run_message=message)
         return tokens
 
     def to_dbt(self, sql: str, *, database: str = "", schema: str = "") -> str:
@@ -771,13 +809,16 @@ class DbtProject:
     def _resolve(self, kind: str, args: list, kwargs: dict, *, database: str = "") -> str:
         if kind == "source":
             if len(args) != 2 or kwargs or not all(isinstance(arg, str) for arg in args):
-                raise DbtError("source() requires two literal names.")
+                message = "source() requires two literal names."
+                raise DbtError(message, run_message=message)
             if tuple(args) in self._ambiguous_sources:
-                raise DbtError(f"Ambiguous source{tuple(args)!r}; resolve the duplicate declarations.")
+                raise DbtError(f"Ambiguous source{tuple(args)!r}; resolve the duplicate declarations.",
+                               run_message="Ambiguous dbt source. Resolve duplicate source and table declarations.")
             matches = [item for item in self.relations if item.kind == kind and (item.source, item.name) == tuple(args)]
         else:
             if len(args) not in {1, 2} or not all(isinstance(arg, str) for arg in args) or set(kwargs) - {"v", "version"} or len(kwargs) > 1:
-                raise DbtError("ref() requires literal model/package names and optional version=.")
+                message = "ref() requires literal model/package names and optional version=."
+                raise DbtError(message, run_message=message)
             package, name = (self.name, args[0]) if len(args) == 1 else args
             version = kwargs.get("version", kwargs.get("v"))
             matches = [item for item in self.relations if item.kind == kind and item.package == package and item.name == name
@@ -787,16 +828,21 @@ class DbtProject:
         if len(values) != 1:
             call = f"{kind}({', '.join(map(repr, args))})"
             if not values:
-                raise _NeedsCompiled(f"No compiled relation for {call} on this dbt target.")
-            raise DbtError(f"{call} maps to multiple SQL relations in the selected artifacts.")
+                raise _NeedsCompiled(f"No compiled relation for {call} on this dbt target.", run_message=(
+                    "Unresolved dbt source(). Check the source and table in the project's YAML or target manifest."
+                    if kind == "source" else "Unresolved dbt ref(). Check the model, package and version, then compile for this target."))
+            raise DbtError(f"{call} maps to multiple SQL relations in the selected artifacts.",
+                           run_message=f"Ambiguous dbt {kind}(). Check the selected target and resolve duplicate relations.")
         relation = values.pop()
         if self.dialect == "postgres":
             parts = relation_parts(relation, dialect=self.dialect)
             qualified_database = parts[0] if parts and len(parts) == 3 else ""
             if any(item.database and item.database != (qualified_database or database) for item in matches):
-                raise DbtError(f"Cannot verify {relation!r} in this database; it belongs to another database or its target is unknown.")
+                raise DbtError(f"Cannot verify {relation!r} in this database; it belongs to another database or its target is unknown.",
+                               run_message="The dbt relation does not match the active database. Check the dbt target and connection.")
             if database and qualified_database and qualified_database != database:
-                raise DbtError(f"{relation!r} belongs to another database; refresh the project's target manifest.")
+                raise DbtError(f"{relation!r} belongs to another database; refresh the project's target manifest.",
+                               run_message="The dbt relation belongs to another database. Check the dbt target and connection.")
         return relation
 
     def _node_for_path(self, path: str) -> dict | None:
@@ -903,7 +949,8 @@ class DbtProject:
         return kwargs
 
     def _simple_import(self, raw: str, config: dict, *, database: str = "",
-                       templates: list[tuple[int, int, str]] | None = None) -> str:
+                       templates: list[tuple[int, int, str]] | None = None,
+                       edits: list[tuple[int, int, int]] | None = None) -> str:
         result = []
         offset = 0
         rendered_size = 0
@@ -915,11 +962,19 @@ class DbtProject:
             if raw[end - 1] == "-":
                 raise _NeedsCompiled("Jinja whitespace controls require rendering.")
             kind, args, kwargs = _call(raw[start:end])
-            if kind == "config":
-                config.update(self._config_values(args, kwargs))
-                replacement = ""
-            else:
-                replacement = self._resolve(kind, args, kwargs, database=database)
+            try:
+                if kind == "config":
+                    config.update(self._config_values(args, kwargs))
+                    replacement = ""
+                else:
+                    replacement = self._resolve(kind, args, kwargs, database=database)
+            except DbtError as exc:
+                exc.run_span = (match.start(), end + 2)
+                if kind == "config":
+                    exc.run_message = "Invalid dbt config(). Use keyword arguments or one dictionary with string keys."
+                raise
+            if edits is not None:
+                edits.append((match.start(), end + 2, len(replacement)))
             rendered_size += match.start() - offset
             if templates is not None:
                 templates.append((rendered_size, rendered_size + len(replacement), raw[match.start():end + 2]))

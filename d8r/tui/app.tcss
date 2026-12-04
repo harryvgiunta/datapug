@@ -630,12 +630,28 @@ CommandPalette.open {
     height: 1fr;
 }
 
-#results-error {
+#go-to-run-error {
     display: none;
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+    text-align: left;
+    color: $text-error;
+}
+
+#go-to-run-error.located {
+    display: block;
+}
+
+.data-error, #results-error {
     height: auto;
     padding: 0 1;
     color: $error;
     text-style: bold;
+}
+
+#results-error {
+    display: none;
 }
 
 #results-error.error {

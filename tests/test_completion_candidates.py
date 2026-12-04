@@ -9,6 +9,8 @@ from d8r.completion.catalog import functions_for, keywords_for, types_for
 from d8r.completion.models import Call, Context, Field, Relation
 from d8r.sql import ColumnDef, FnDef, ForeignKey, RoutineDef, SchemaContext, TableDef
 
+pytestmark = pytest.mark.intellisense
+
 
 @pytest.fixture
 def schema():
@@ -810,6 +812,40 @@ def test_schema_prefix_preserves_existing_dot():
     assert not any(item.kind == "table" for item in result.items)
 
 
+def test_scoped_identifier_substrings_rank_by_match_and_keep_suffix():
+    names = ("longdepartmentalpre_attainable", "departmentaloverattainment",
+             "attainable", "attain", "sales_attainment", "attian")
+    schema = SchemaContext((
+        TableDef("metrics", columns=tuple(ColumnDef(name, "text") for name in names)),
+        TableDef("hidden", columns=(ColumnDef("hidden_attainment", "text"),)),
+    ))
+    result, document = complete_marked("SELECT m.ATTaIn|old FROM metrics m", schema)
+    labels = [item.label for item in result.items]
+    assert labels[:2] == ["m.attain", "m.attainable"]
+    assert set(labels[2:4]) == {"m.sales_attainment", "m.longdepartmentalpre_attainable"}
+    assert labels[4:] == ["m.departmentaloverattainment"]
+    assert apply_completion(result, document, result.items[-1]) == "SELECT m.departmentaloverattainment FROM metrics m"
+
+
+def test_relation_and_routine_substrings_respect_namespace_and_kind():
+    schema = SchemaContext(
+        (TableDef("app.attained"), TableDef("app.sales_attainment"),
+         TableDef("app.departmentaloverattainment"), TableDef("hidden.attain")),
+        routines=(RoutineDef("app.departmentaloverattainvalue"),
+                  RoutineDef("hidden.attained"), RoutineDef("app.attainer", kind="procedure")),
+    )
+    tables, _ = complete_marked("SELECT * FROM app.attain|", schema)
+    assert [item.label for item in tables.items] == ["attained", "sales_attainment", "departmentaloverattainment"]
+    routines, _ = complete_marked("SELECT app.attain|()", schema)
+    assert [(item.label, item.kind) for item in routines.items] == [("departmentaloverattainvalue", "function")]
+
+
+def test_short_interior_query_does_not_flood_native_candidates():
+    schema = SchemaContext((TableDef("attic"), TableDef("departmentaloverattainment")))
+    result, _ = complete_marked("SELECT * FROM at|", schema)
+    assert [item.label for item in result.items if item.kind == "table"] == ["attic"]
+
+
 def test_catalog_index_narrows_before_the_cap_and_retains_typo_fallback():
     schema = SchemaContext(
         tuple(TableDef(f"archive.orders_{i:03}") for i in range(120))
@@ -852,6 +888,12 @@ def test_catalog_replacement_does_not_reuse_stale_entries():
 def test_incomplete_grouping_keeps_oversized_ordinal_bounded(schema):
     result, _ = complete_marked("SELECT id, count(*) FROM users GROUP BY " + "9" * 5000 + ", |", schema)
     assert result.items[0].insert == "id"
+
+
+@pytest.mark.parametrize('condition', ['/* keep */ ON o.user_id = u.id', '-- keep\nusing (id)'])
+def test_existing_join_predicate_blocks_both_keywords_and_fk_edits(schema, condition):
+    result, _ = complete_marked('SELECT * FROM users u JOIN orders AS o| ' + condition, schema)
+    assert not any(item.label in {'ON', 'USING'} or item.kind == 'join' for item in result.items)
 
 
 @pytest.mark.parametrize("marked", [

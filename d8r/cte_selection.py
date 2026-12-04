@@ -71,8 +71,16 @@ def _check_tags(document: str, tags: tuple[_Tag, ...], tokens: tuple[Token, ...]
         if tag.start >= end:
             break
         # Control blocks can enclose multiple statements; never detach their contents.
-        if tag.kind not in {"#", "{"} or not tag.closed or tag.broken or tag.start < start:
+        if tag.kind not in {"#", "{"} or not tag.closed or tag.broken:
             raise SqlError(_TEMPLATE_ERROR)
+        if tag.end <= start:
+            if tag.kind == "#" or _INT_VAR.fullmatch(document[tag.body_start:tag.body_end].strip()):
+                continue
+            try:
+                _call(document[tag.body_start:tag.body_end])  # Literal ref/source/config in a discarded statement.
+            except DbtError:
+                raise SqlError(_TEMPLATE_ERROR) from None
+            continue
         if document[tag.start + 2:tag.start + 3] in {"-", "+"} or document[tag.end - 3:tag.end - 2] in {"-", "+"}:
             raise SqlError(_TEMPLATE_ERROR)
         if tag.kind == "#":
@@ -127,7 +135,13 @@ def _target(tokens: tuple[Token, ...], spans: list[CteSpan], top: list[CteSpan],
     return None
 
 
-def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt: bool = False) -> str | None:
+@dataclass(frozen=True, slots=True)
+class SelectedCte:
+    sql: str
+    prefix: tuple[int, int]  # Verbatim editor range preceding the generated SELECT.
+
+
+def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt: bool = False) -> SelectedCte | None:
     """Return the authored WITH prefix plus a read of the highlighted CTE.
 
     None means ordinary explicit selection. SqlError means recognized but unsafe:
@@ -152,12 +166,20 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
             incomplete = True
     if any(tag.start < start < tag.end or tag.start < end < tag.end for tag in tags):
         return None  # A partial tag isn't a complete SQL name, declaration, or body.
+    shadow = _shadow(document, tags) if tags else document
     try:
-        scanned = lex_sql(_shadow(document, tags) if tags else document, dialect=dialect)
-    except SqlError:
-        return None  # A broken draft does not prevent running ordinary explicitly selected SQL.
+        scanned = lex_sql(shadow, dialect=dialect)
+    except SqlError as exc:
+        if exc.span is None or exc.span[0] < end:
+            return None
+        # A later unfinished token must not downgrade a selected modifying CTE to native DML.
+        scanned = lex_sql(shadow[:exc.span[0]], dialect=dialect)
     for span in statement_spans(scanned, dialect=dialect):
-        if scanned[span.head].text.upper() != "WITH" or start < scanned[span.head].start or end > scanned[span.stop - 1].end:
+        if start < scanned[span.head].start or end > scanned[span.stop - 1].end:
+            continue
+        outer_with = scanned[span.head].text.upper() == "WITH"
+        if not outer_with and not any(t.kind == "word" and t.text.upper() == "WITH" and t.start < start
+                                      for t in scanned[span.head:span.stop]):
             continue
         tokens = tuple(t for t in scanned[span.head:span.stop] if t.kind not in _TRIVIA)
         first = next((i for i, t in enumerate(tokens) if t.end > start), len(tokens))
@@ -166,8 +188,18 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
             return None
         spans = cte_spans(tokens)
         top = [cte for cte in spans if not cte.depth]
-        cte = _target(tokens, spans, top, first, last, dialect)
+        cte = _target(tokens, spans, top, first, last, dialect) if outer_with else None
         if cte is None:
+            if tokens[first].kind == "word" and tokens[first].text.upper() in _READ | _WRITE | {"FROM"}:
+                closes = {span.opening: span.close for span in spans}
+                for _, opening in cte_declarations(tokens):
+                    if opening >= first or first >= closes.get(opening, len(tokens)):
+                        continue
+                    if opening not in closes and first == opening + 1:
+                        raise SqlError("Finish the CTE's closing parenthesis before running its body; no query or write was sent.")
+                    if any(t.kind == "word" and t.text.upper() in _WRITE for t in tokens[first:last + 1]):
+                        raise SqlError("Cannot run a write inside a highlighted CTE as a standalone statement.")
+                    break
             return None
         if incomplete:
             raise SqlError(_TEMPLATE_ERROR)
@@ -197,7 +229,9 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
         if any(t.text == ";" or t.kind == "word" and t.text.upper() in _WRITE for t in retained):
             raise SqlError("Cannot run this CTE: a retained CTE is not a read-only query.")
         later = {_key(tokens[s.name], dialect) for s in top if s.name > cte.name}
-        if later and any(t.kind in _IDENTIFIER and _key(t, dialect) in later for t in retained):
+        if later and any(t.kind in _IDENTIFIER and _key(t, dialect) in later
+                         and not (i and retained[i - 1].kind == "word" and retained[i - 1].text.upper() == "AS")
+                         for i, t in enumerate(retained)):
             raise SqlError("Cannot isolate this CTE: its prefix may refer to a later CTE.")
         lo = tokens[0].start
         hi = tokens[cte.close].end
@@ -208,5 +242,5 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
                 i -= 1
             lo = scanned[i].start
             _check_tags(document, tags, tokens, top, lo, hi)
-        return f"{document[lo:hi]}\nSELECT * FROM {tokens[cte.name].text}"
+        return SelectedCte(f"{document[lo:hi]}\nSELECT * FROM {tokens[cte.name].text}", (lo, hi))
     return None

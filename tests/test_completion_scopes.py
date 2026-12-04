@@ -4,6 +4,8 @@ import pytest
 from d8r.completion.context import analyze
 from d8r.sql import ColumnDef, FnDef, RoutineDef, SchemaContext, TableDef
 
+pytestmark = pytest.mark.intellisense
+
 
 @pytest.fixture
 def schema():

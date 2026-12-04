@@ -742,6 +742,10 @@ async def run_turn(
                               f"PGTUI decoded stream cap={max_stream_bytes:,} bytes.")
             if guard_result is not None:
                 _guard_results(messages, guard_result)
+            try:
+                reject_credentials(messages, secrets)
+            except CredentialEcho:
+                raise AIError("The AI context contains a configured credential; nothing was sent in this request.") from None
             body = _request_body(payload)
             usage = AIUsage()
             if on_usage is not None:

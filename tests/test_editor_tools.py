@@ -232,8 +232,13 @@ def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source,
         session = Session({**load(), parquet_source.id: parquet_source, d1_source.id: d1_source})
         app = D8RApp(session)
         async with app.run_test(size=(80, 24)) as pilot:
-            original = "select 1 n from T"
+            original = "select 1 n from T where emp  =  123 and      this = 'that  value'"
             app.editor.load_text(original)
+            app.editor.focus()
+            await pilot.press("ctrl+shift+f")
+            assert app.editor.text == "select 1 n\nfrom T\nwhere emp = 123\n    and this = 'that  value'"
+            await pilot.press("ctrl+z")
+            assert app.editor.text == original
             await pilot.press("ctrl+comma")
             settings = app.screen
             assert isinstance(settings, SettingsScreen)
@@ -243,6 +248,8 @@ def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source,
             indent = settings.query_one("#formatting-indent-size", Input)
             explicit_as = settings.query_one("#formatting-always-as", Checkbox)
             auto_format = settings.query_one("#formatting-format-as-you-type", Checkbox)
+            collapse = settings.query_one("#formatting-normalize-spacing", Checkbox)
+            operators = settings.query_one("#formatting-operator-spacing", Select)
             options = settings.query_one("#formatting-options", VerticalScroll)
             preview = settings.query_one("#formatting-preview", QueryTextArea)
             status = settings.query_one("#formatting-status", Static)
@@ -289,6 +296,10 @@ def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source,
             assert explicit_as.has_focus
             assert "a.Id AS OrderId" in preview.text
             assert preview.scroll_y == 4
+            collapse.value = False
+            operators.value = "space"
+            await pilot.pause()
+            assert "AND      a.Total < 100" in preview.text
             await pilot.resize_terminal(80, 24)
             assert await pilot.click("#formatting-save")
             assert status.content == "PostgreSQL profile saved" and session.formatting_profile("postgres").always_as
@@ -327,7 +338,7 @@ def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source,
             await pilot.press("escape", "escape")
             app.editor.focus()
             await pilot.press("ctrl+shift+f")
-            assert app.editor.text == "SELECT 1 AS n\nFROM T"
+            assert app.editor.text == "SELECT 1 AS n\nFROM T\nWHERE emp = 123\n    AND      this = 'that  value'"
             await pilot.press("ctrl+z")
             assert app.editor.text == original
 
@@ -352,8 +363,142 @@ def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source,
         restored = Session()
         assert restored.formatting_profile("postgres").always_as
         assert restored.formatting_profile("postgres").format_as_you_type
+        assert not restored.formatting_profile("postgres").normalize_spacing
+        assert restored.formatting_profile("postgres").operator_spacing == "space"
         assert restored.formatting_profile("duckdb").indent_size == 2
         assert restored.formatting_profile("sqlite").keyword_case == "lower"
+
+    asyncio.run(exercise())
+
+
+def test_format_authored_dbt_selection_and_document_with_one_undo(tmp_path, parquet_source):
+    from tests.test_dbt_exchange import project, put
+    from tests.test_dbt_workspace import open_home, select
+
+    root = project(tmp_path)
+    path = "models/report.sql"
+    header = "select emp, 'a  b' as note from {{  ref('base')  }}"
+    predicate = "where emp   =   123 and      this = 'that' -- keep   this"
+    cleaned = "WHERE emp = 123\n    AND this = 'that' -- keep   this"
+    original = header + "\n" + predicate
+    put(root, "models/base.sql", "select 1 as emp")
+    put(root, path, original)
+
+    async def exercise():
+        session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
+        session.update_settings(formatting={"duckdb": replace(
+            DEFAULT_FORMATTING, keyword_case="upper", operator_spacing="space", format_as_you_type=True)})
+        app = D8RApp(session)
+        async with app.run_test(size=(155, 50)) as pilot:
+            tree = await open_home(app, pilot, root)
+            await select(tree, pilot, ("file", path))
+            editor = app.editor
+            assert editor.dbt_template and editor.text == original
+            editor.focus()
+            editor.selection = Selection((1, len(predicate)), (1, 0))
+            await pilot.press("ctrl+shift+f")
+            assert editor.text == header + "\n" + cleaned
+            assert editor.selected_text == cleaned and editor.selection.end == (1, 0)
+            await pilot.press("ctrl+z")
+            assert editor.text == original
+            editor.move_cursor(editor.document.end)
+            assert await pilot.click("#format-query")
+            assert editor.text == "SELECT emp, 'a  b' AS note\nFROM {{  ref('base')  }}\n" + cleaned
+            await pilot.press("ctrl+z")
+            assert editor.text == original
+            editor.move_cursor((1, predicate.index("123") + 3))
+            await pilot.press("4")
+            await pilot.pause(0.55)
+            assert editor.text == ("SELECT emp, 'a  b' AS note\nFROM {{  ref('base')  }}\n"
+                                   + cleaned.replace("123", "1234"))
+            await pilot.press("ctrl+z")
+            assert editor.text == original.replace("123", "1234")
+
+            unfinished = "select  1 from {{ ref('private_model"
+            editor.load_text(unfinished)
+            editor.move_cursor(editor.document.end)
+            await pilot.press("x")
+            await pilot.pause(0.55)
+            assert editor.text == unfinished + "x"
+            await pilot.press("ctrl+shift+f")
+            status = str(app.query_one("#status", Static).content)
+            assert "line 1" in status.lower() and "private_model" not in status
+            assert editor.text == unfinished + "x" and not session.history
+
+    asyncio.run(exercise())
+
+
+def test_native_format_preserves_literal_markers_and_refuses_active_dbt_tags():
+    async def exercise():
+        app = D8RApp(Session())
+        async with app.run_test() as pilot:
+            editor = app.editor
+            editor.focus()
+            literal = "'{{  ref(\"inner\")  }}'"
+            editor.load_text("select    " + literal + " as value")
+            await pilot.press("ctrl+shift+f")
+            assert editor.text == "select " + literal + " as value"
+            template = "select    * from {{  ref('private_model')  }}"
+            editor.load_text(template)
+            await pilot.press("ctrl+shift+f")
+            status = str(app.query_one("#status", Static).content)
+            assert editor.text == template and not app.session.history
+            assert "dbt" in status and "private_model" not in status
+
+    asyncio.run(exercise())
+
+
+def test_shift_tab_dedents_selected_sql_to_dialect_stops_and_undoes_as_one_edit():
+    async def exercise():
+        session = Session()
+        session.update_settings(intellisense=False, formatting={"postgres": replace(DEFAULT_FORMATTING, indent_size=2)})
+        app = D8RApp(session)
+        async with app.run_test(size=(110, 36)) as pilot:
+            editor = app.editor
+            original = "SELECT\r\n      alpha,\r\n\tbeta,\r\n \t  gamma,\r\n \r\n        keep\r\nFROM records"
+            expected = "SELECT\r\n    alpha,\r\n  beta,\r\n \tgamma,\r\n\r\n        keep\r\nFROM records"
+            editor.load_text(original)
+            editor.focus()
+            before = Selection((5, 0), (1, 8))
+            after = Selection((5, 0), (1, 6))
+            editor.selection = before
+            await pilot.press("shift+tab")
+            assert editor.text == expected and editor.selection == after and editor.has_focus
+            await pilot.press("ctrl+z")
+            assert editor.text == original and editor.selection == before
+            await pilot.press("ctrl+y")
+            assert editor.text == expected and editor.selection == after
+            # A caret within indentation clamps to the remaining indent; no selection is created.
+            editor.move_cursor((2, 1))
+            await pilot.press("shift+tab")
+            assert editor.document[2] == "beta," and editor.selection == Selection.cursor((2, 0))
+            await pilot.press("shift+tab", "ctrl+z")
+            assert editor.text == expected and editor.selection == Selection.cursor((2, 1))
+            assert not session.history
+
+    asyncio.run(exercise())
+
+
+def test_shift_tab_only_dedents_the_writable_sql_query_pane():
+    async def exercise():
+        app = D8RApp(Session())
+        async with app.run_test(size=(110, 36)) as pilot:
+            editor = app.editor
+            editor.load_text("      select 'keep   spaces'")
+            editor.move_cursor(editor.document.end)
+            editor.focus()
+            await pilot.press("shift+tab")
+            assert editor.text == "    select 'keep   spaces'" and editor.cursor_location == editor.document.end
+            editor.read_only = True
+            await pilot.press("shift+tab")
+            assert editor.text == "    select 'keep   spaces'" and editor.has_focus
+            editor.read_only = False
+            app._open_fn(new_body="    select 1")
+            body = app.active_sql_editor()
+            body.focus()
+            await pilot.press("shift+tab")
+            assert body.text == "    select 1" and not body.has_focus
+            assert editor.text == "    select 'keep   spaces'" and not app.session.history
 
     asyncio.run(exercise())
 

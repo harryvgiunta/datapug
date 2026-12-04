@@ -10,6 +10,7 @@ import re
 from d8r.sql import SchemaContext, format_parameters, relation_parts
 from .catalog import index_metadata
 from .client import AIConfig, AIError, UsageCallback, credential_values, reject_credentials, run_turn
+from .sql_guidance import SQL_ALIAS_GUIDANCE
 
 MAX_INSERT_CHARS = 2048
 MAX_RESPONSE_CHARS = 8192
@@ -34,6 +35,7 @@ class CompletionRequest:
     allow_schema: bool = True
     metadata_cache_info: str = ""
     dbt_enabled: bool = False
+    dbt_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,8 +53,9 @@ whole replacement token, not just the missing suffix. A typed qualifier before
 the replacement span stays in sql_before: do not repeat it. Avoid duplicating
 existing parentheses, aliases or punctuation in sql_after. cursor_back is an
 optional number of characters to leave after the caret inside the inserted text.
-Prefer a small accurate continuation over rewriting a query. Follow the user's
-current SQL intent; never invent tables/columns or change a read into a write.
+Prefer a small accurate continuation over rewriting a query. Reuse aliases in the
+surrounding SQL; do not introduce an alias that requires edits outside the replacement span.
+Follow the user's current SQL intent; never invent tables/columns or change a read into a write.
 Use native syntax for the specified dialect and server version, not translation.
 When a PostgreSQL source is disconnected, target PostgreSQL 18.7; an actual connected
 server_version takes precedence. Never assume PostgreSQL syntax works on other sources.
@@ -197,7 +200,7 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     except ValueError as exc:
         raise AIError(str(exc)) from None
     packet = _request_data(request)
-    guide = _GUIDE
+    guide = _GUIDE + "\n" + SQL_ALIAS_GUIDANCE
     if request.dbt_enabled:
         from .dbt_validation import JINJA_GUIDANCE
 
@@ -232,7 +235,7 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
 
             sql = request.document[:request.start] + item.insert + request.document[request.end:]
             try:
-                validate_dbt_sql(sql, request.dialect, dbt_file=False)
+                validate_dbt_sql(sql, request.dialect, dbt_file=request.dbt_file)
             except DbtJinjaError as exc:
                 raise InvalidDbtCompletion(str(exc)) from None
     return suggestions

@@ -165,3 +165,24 @@ def test_rejected_dbt_answer_is_never_applicable(tmp_path, monkeypatch, automati
             assert not app.session.history
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('extra', [
+    '  ```sql\nselect \'{{ ref("bad") }}\'\n  ```',
+    '~~~sql\nselect {{ var(\n~~~',
+    '```python\nprint(1)\n```',
+])
+def test_unrecognized_companion_cannot_publish_the_rest_of_a_dbt_bundle(tmp_path, extra):
+    home = project(tmp_path)
+    ctx = scratch(tmp_path, home)
+    assert asyncio.run(invoke(ctx, 'stage_dbt_source', schema='raw', table='orders'))['pending_apply']
+    answer = "```sql\nselect * from {{ source('raw', 'orders') }}\n```\n" + extra
+    with pytest.raises(DbtError, match='fence'):
+        ctx.read_proposal(answer)
+    assert not list((home / 'models').iterdir())
+
+
+def test_scratch_call_exceeding_tag_scan_limit_cannot_be_proposed():
+    sql = "select '{{ var(" + '(' * 130 + '1' + ')' * 130 + ") }}'"
+    with pytest.raises(DbtJinjaError, match='too complex'):
+        validate_dbt_sql(sql, 'postgres', dbt_file=False)

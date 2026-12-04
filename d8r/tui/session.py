@@ -44,9 +44,9 @@ from d8r.engine import (
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 from d8r.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from d8r.sql import (
-    FnDef, SQLDocument, SchemaContext, SqlError, TableDef, function_query,
-    lex_sql, open_tables, parse_parameters, parse_sql, quote_identifier,
-    relation_parts, split_statements, validate_function,
+    FnDef, SQLDocument, SQLEdit, SchemaContext, SqlError, TableDef, copied_span, function_query,
+    lex_sql, line_column, open_tables, parse_parameters, parse_sql, quote_identifier,
+    relation_parts, statement_ranges, statement_spans, validate_function,
 )
 from d8r.storage import AI_TOKEN_FIELDS, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage
 from d8r.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
@@ -177,6 +177,102 @@ class ResultPage:
     offset: int
 
 
+@dataclass(frozen=True)
+class RunDiagnostic:
+    """Only coordinates; start/end index the exact document supplied to run_all."""
+
+    statement: int
+    start: int | None
+    end: int | None
+    exact: bool
+    expanded_line: int | None = None
+    expanded_column: int | None = None
+
+    def _describe(self, document: str, reason: str = "") -> str:
+        parts = [f"statement {self.statement}"]
+        if self.exact and self.start is not None:
+            line, column = line_column(document, self.start)
+            parts.append(f"submitted SQL line {line}, column {column}")
+        if self.expanded_line is not None:
+            parts.append(f"expanded SQL line {self.expanded_line}, column {self.expanded_column}")
+        if reason:
+            parts.append(reason)
+        return " · ".join(parts)
+
+
+def _authored_span(start: int, end: int, *, eof: bool, local_edits: tuple[SQLEdit, ...],
+                   dbt_edits: list[SQLEdit]) -> tuple[int, int] | None:
+    # EOF belongs to the end of the preceding *executed* character, not to
+    # following unexecuted whitespace, separators or a removed template tag.
+    if eof and start == 0:
+        return None
+    span = copied_span((start - 1 if eof else start, end), local_edits)
+    if span is not None:
+        span = copied_span(span, dbt_edits)
+    return (span[1], span[1]) if span is not None and eof else span
+
+
+@dataclass(frozen=True)
+class _Submission:
+    document: str
+    number: int
+    start: int
+    end: int
+    rendered: bool
+    expanded_start: int
+    local_edits: tuple[SQLEdit, ...]
+    dbt_edits: list[SQLEdit]
+
+    def locate(self, sql: str, authored: str, dialect: str, position: int | None) -> tuple[RunDiagnostic, str]:
+        changed = self.rendered or sql != authored
+        valid = type(position) is int and 1 <= position <= len(sql) + 1
+        if valid:
+            point = position - 1
+            # A position at a token's start identifies it. Within a literal,
+            # comment, whitespace or at EOF the reported point alone is certain.
+            end = point
+            if point < len(sql):
+                for token in lex_sql(sql, dialect=dialect):
+                    if token.end > point:
+                        if point == token.start and token.kind not in {"whitespace", "comment"}:
+                            end = token.end
+                        break
+            at = self.expanded_start + point
+            mapped = _authored_span(at, self.expanded_start + end, eof=point == len(sql),
+                                    local_edits=self.local_edits, dbt_edits=self.dbt_edits)
+            if mapped is None and point < end:
+                # A token may straddle a template edit; its first character
+                # can still prove the driver's point, not the whole token.
+                mapped = _authored_span(at, at, eof=False, local_edits=self.local_edits, dbt_edits=self.dbt_edits)
+            if mapped is not None and self.start <= mapped[0] <= mapped[1] <= self.end:
+                diagnostic = RunDiagnostic(self.number, *mapped, True)
+                return diagnostic, diagnostic._describe(self.document)
+
+        line, column = line_column(sql, position - 1) if valid else (None, None)
+        diagnostic = RunDiagnostic(self.number, self.start, self.end, False, line, column)
+        reasons = []
+        if changed:
+            transformation = ("dbt rendered and saved functions expanded" if self.rendered and self.local_edits else
+                              "dbt rendered" if self.rendered else "saved functions expanded")
+            reasons.append(f"{transformation} this statement; the exact submitted SQL location is unknown")
+        if not valid:
+            reasons.append("no usable SQL position was reported")
+        return diagnostic, diagnostic._describe(self.document, "; ".join(reasons))
+
+
+def _render_error(exc: Exception) -> str:
+    if isinstance(exc, DbtError) and exc.run_message:
+        return exc.run_message
+    return "dbt could not render this query. Check the project, target, template and compiled artifacts."
+
+
+class _RunSetupError(DbtError):
+    """A fixed, user-facing message about a local workspace setting."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, run_message=message)
+
+
 @dataclass
 class RunOutcome:
     """One native statement's result; total is a buffered row-count lower bound."""
@@ -195,6 +291,7 @@ class RunOutcome:
     schema_changed: bool = False
     doc: str = ""
     page: ResultPage | None = None
+    diagnostic: RunDiagnostic | None = None
 
     @property
     def capped(self) -> bool:
@@ -1685,7 +1782,7 @@ class Session:
         try:
             native, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
         except (DbtError, OSError) as exc:
-            outcome.error = str(exc)
+            outcome.error = _render_error(exc)
             outcome.status = f"not executed · {outcome.error}"
             return outcome
         document = self.parse(native, source=source)
@@ -1701,23 +1798,23 @@ class Session:
         return outcome
 
     def _native_query(self, doc: str, source: DataSource, dbt_home: str, dbt_path: str,
-                      dbt_preview: str | None) -> tuple[str, bool]:
+                      dbt_preview: str | None, *, edits: list[SQLEdit] | None = None) -> tuple[str, bool]:
         if dbt_preview is None and not has_query_jinja(doc, dialect=source.dialect, dbt_file=bool(dbt_path)):
             return doc, False
         state = self.workspace["source_workspaces"].get(self._source_identity(source), {})
         home = state.get("dbt_project_dir", "")
         if not state.get("dbt_enabled", bool(home)):
-            raise DbtError("dbt is disabled in Settings → Workspace Settings.")
+            raise _RunSetupError("dbt is disabled in Settings → Workspace Settings.")
         directory = dbt_home or home
         if not directory:
-            raise DbtError("Set a project home in Settings → Workspace Settings before running dbt Jinja.")
+            raise _RunSetupError("Set a project home in Settings → Workspace Settings before running dbt Jinja.")
         target = source.postgres or self.saved_source_profile(source.id) or {}
         project = self.dbt_project(directory, source)
         if dbt_preview is not None:
             if dbt_preview != project.artifact_key:
-                raise DbtError("This SQL preview is stale for the workspace's dbt target. Switch back to dbt and render again.")
+                raise _RunSetupError("This SQL preview is stale for the workspace's dbt target. Switch back to dbt and render again.")
             return doc, False
-        return project.render_query(doc, database=target.get("database", ""), path=dbt_path), True
+        return project.render_query(doc, database=target.get("database", ""), path=dbt_path, edits=edits), True
 
     def explain_query(self, source: DataSource, doc: str, *, dbt_home: str = "", dbt_path: str = "",
                       dbt_preview: str | None = None, cancel_event: Event) -> dict:
@@ -1725,7 +1822,7 @@ class Session:
         try:
             doc, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
         except (DbtError, OSError) as exc:
-            raise EngineError(str(exc)) from None
+            raise EngineError(_render_error(exc)) from None
         document = self.parse(doc, source=source)
         if document.errors:
             first = document.errors[0]
@@ -1762,18 +1859,58 @@ class Session:
         if self.sources.get(source.id) is not source:
             message = "Run target changed; nothing was executed"
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
+        dbt_edits: list[SQLEdit] = []
         try:
-            native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
+            native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview, edits=dbt_edits)
         except (DbtError, OSError) as exc:
-            message = str(exc)
+            # Project, YAML and template errors can contain paths, variable values
+            # or snippets. They are not SQL positions and do not belong in status.
+            message = _render_error(exc)
+            span = exc.run_span if isinstance(exc, DbtError) else None
+            diagnostic = None
+            if (isinstance(span, tuple) and len(span) == 2 and all(type(i) is int for i in span)
+                    and 0 <= span[0] <= span[1] <= len(doc)):
+                diagnostic = RunDiagnostic(1, *span, True)
+                message += " · " + diagnostic._describe(doc)
+            else:
+                message += " No exact submitted SQL span is available for this render failure."
             return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
-                               dialect=source.dialect, doc=doc)]
+                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)]
         document = self.parse(native, source=source)
         if document.errors:
             first = document.errors[0]
-            message = f"line {first.line}: {first.message}"
+            diagnostic = None
+            if first.span is None:
+                location = "no submitted SQL position is available for this expansion error"
+            elif first.in_definition:
+                ranges = ((0, len(doc)),) if is_dbt else statement_ranges(doc, dialect=source.dialect)
+                for number, (a, b) in enumerate(ranges, 1):
+                    if is_dbt or a <= first.span[0] < b:
+                        diagnostic = RunDiagnostic(number, a, b, False)
+                        break
+                reason = "check the saved function definition; the failing expression is not in the submitted SQL"
+                location = diagnostic._describe(doc, reason) if diagnostic is not None else reason
+            elif is_dbt:
+                span = _authored_span(*first.span, eof=first.span == (len(native), len(native)),
+                                      local_edits=(), dbt_edits=dbt_edits)
+                if span is not None:
+                    diagnostic = RunDiagnostic(1, *span, True)
+                    location = diagnostic._describe(doc)
+                else:
+                    line, column = line_column(native, first.span[0])
+                    diagnostic = RunDiagnostic(1, 0, len(doc), False, line, column)
+                    location = diagnostic._describe(doc, "dbt rendered this statement; the exact submitted SQL location is unknown")
+            else:
+                start, end = first.span
+                # The prefix is valid even when the next token is unterminated.
+                # Only completed, nonempty native statements count toward the ordinal.
+                prefix = lex_sql(doc[:start], dialect=source.dialect)
+                number = 1 + sum(span.terminator is not None for span in statement_spans(prefix, dialect=source.dialect))
+                diagnostic = RunDiagnostic(number, start, end, True)
+                location = diagnostic._describe(doc)
+            message = f"{first.message} · {location}"
             return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
-                               dialect=source.dialect, doc=doc)]
+                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)]
         if not document.statements:
             return [RunOutcome(ok=True, status="nothing to run", source=source.id,
                                dialect=source.dialect, doc=doc)]
@@ -1784,16 +1921,24 @@ class Session:
             message = "The saved target is disconnected. Reconnect it or explicitly select another source before running."
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
         # A rendered dbt query is one statement. History keeps its authored form.
-        authored = (doc,) if is_dbt else split_statements(doc, dialect=source.dialect)
+        if is_dbt:
+            ranges = ((0, len(doc)),)
+        elif document.edits:
+            ranges = statement_ranges(doc, dialect=source.dialect)
+        else:
+            ranges = document.ranges
         outcomes = []
-        for sql, text in zip(document.statements, authored):
+        for number, (sql, (start, end)) in enumerate(zip(document.statements, ranges), 1):
+            text = doc[start:end]
             if cancel_event is not None and cancel_event.is_set():
                 message = "Run cancelled; remaining statements were not executed"
                 outcomes.append(RunOutcome(status=message, error=message, source=source.id,
                                            dialect=source.dialect, doc=text))
                 break
             outcome = self._run_statement(sql, text, record=record, source=source,
-                                          readonly=paged_read is True, page_reads=paged_read is None)
+                                          readonly=paged_read is True, page_reads=paged_read is None,
+                                          submission=_Submission(doc, number, start, end, is_dbt, document.ranges[number - 1][0],
+                                                                 document.edits, dbt_edits))
             outcomes.append(outcome)
             if outcome.error:
                 break
@@ -1819,7 +1964,8 @@ class Session:
                                    readonly=True, size=page.size, offset=page.offset + direction * page.size)
 
     def _run_statement(self, sql: str, doc: str, *, record: bool,
-                       source: DataSource | None = None, readonly=False, page_reads=True, size=None, offset=0) -> RunOutcome:
+                       source: DataSource | None = None, readonly=False, page_reads=True, size=None, offset=0,
+                       submission: _Submission | None = None) -> RunOutcome:
         source = self.source if source is None else source
         if size is None:
             size = min(self.default_rows or PREVIEW_ROW_CAP, PREVIEW_ROW_CAP)
@@ -1831,10 +1977,15 @@ class Session:
             result = execute_sql(source, sql, max_rows=size, readonly=readonly, offset=offset, page_reads=page_reads)
         except Exception as exc:
             message = self.execution_error(exc)
+            diagnostic = None
+            if submission is not None:
+                position = exc.position if isinstance(exc, EngineError) else None
+                diagnostic, location = submission.locate(sql, doc, source.dialect, position)
+                message = f"{message} · {location}"
             if not self.source_connected(source.id) and source is self.source:
                 self.refresh_schema()
             return RunOutcome(status=message, error=message, source=source.id,
-                              dialect=source.dialect, sql=sql, doc=doc)
+                              dialect=source.dialect, sql=sql, doc=doc, diagnostic=diagnostic)
         publish_epoch = None
         if not result["schema_changed"]:
             with self._value_cache_lock:

@@ -14,6 +14,7 @@ from d8r.ai.dbt_models import model_guidance, project_default_model
 from d8r.ai.dbt_move import MoveRequest
 from d8r.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_dbt_sql
 from d8r.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, companion_model_names
+from d8r.ai.sql_guidance import SQL_ALIAS_GUIDANCE
 from d8r.dbt import DbtError, _yaml, has_query_jinja
 from d8r.dbt_create import project_file_destination
 from d8r.dbt_edits import DbtDraft, add_description, model_ref, singular_test
@@ -56,12 +57,15 @@ _MOVE_FILE = _tool("move_dbt_file", "Stage one requested physical dbt file move.
                    {"source": {"type": "string"}, "destination": {"type": "string"}}, ("source", "destination"))
 
 _CREATE_MODEL = _tool("create_dbt_model", "Stage the explicitly requested NEW dbt model for a single bundled Apply. "
-                      "Pass its complete SQL/Jinja, without fences, plus a bare model name or a project-relative "
-                      ".sql path inside model-paths. Never overwrites an existing file and never runs dbt or SQL.",
-                      {"destination": {"type": "string"}, "sql": {"type": "string"}}, ("destination", "sql"))
-_CREATE_GUIDE = """The user asked for a new model file. Call create_dbt_model with its complete SQL/Jinja
-and the requested destination (a bare name uses the configured model directory). If unnamed, choose a
-descriptive name. Stage every requested YAML change using the YAML tools; for sources use the returned
+                      "Pass its complete SQL/Jinja without fences. Optionally supply a bare model name or a "
+                      "project-relative .sql path inside model-paths. If omitted, the IDE resolves the name. "
+                      "Never overwrites an existing file and never runs dbt or SQL.",
+                      {"destination": {"type": ["string", "null"]}, "sql": {"type": "string"}}, ("sql",))
+_CREATE_GUIDE = """The user requested a new dbt model file. Use the current page's SQL and the user's request
+to write its complete SQL/Jinja and call create_dbt_model. A plain "make a model" needs no existing model
+or filename: omit destination to let the IDE name the file. Do not ask the user just for a filename.
+If the page and request leave the model's purpose unclear, use ask_user to clarify what it should compute.
+Stage every requested YAML change using the YAML tools; for sources use the returned
 source() expressions in the model. Do not choose an alternate file to work around a collision. Report the
 pending changes together; no tool publishes files and the original editor remains unchanged.
 If not using the model tool, return the complete new model in one sql fence, with a json fence containing
@@ -120,26 +124,39 @@ class DbtAIContext(AIContext):
             self.tools.append(_CREATE_MODEL)
 
     @property
+    def model_target_kind(self) -> str:
+        if self._destination is not None:
+            return "new"
+        return "existing" if self.model is not None or self._move_request and self._move_request.model_only else "none"
+
+    @property
     def model_target_label(self) -> str:
         if self._new_model is not None:
             return self._new_model.path
         if self._destination is not None:
             return self._destination or "new model (name pending)"
+        if self._move_request and self._move_request.model_only:
+            return self._move_request.source
         return self.model.path if self.model is not None else "none"
 
-    def _move_workspace_error(self) -> str | None:
+    def _workspace_error(self) -> str | None:
         if (not self.session.dbt_enabled or self.session.active_id != self.source_id
+                or self.session.sources.get(self.source_id) is not self.source
                 or Path(self.session.dbt_project_dir) != Path(self.yaml.home)):
-            return "The dbt workspace changed; send a new move request."
+            return "The dbt workspace changed; send a new request."
         return None
 
     def _project_error(self) -> str | None:
         if self._revoked is None:
-            if not self.session.dbt_enabled or self.session.sources.get(self.source_id) is not self.source:
-                self._revoked = "The dbt workspace changed; send a new request."
-            else:
-                self._revoked = (self._move_workspace_error() if self._move_request else None) or self._project_guard()
+            self._revoked = self._workspace_error() or self._project_guard()
         return self._revoked
+
+    def guard_result(self, name: str, result: str) -> str:
+        # The target may have changed during a later tool or provider retry.
+        if name in YAML_TOOL_NAMES or name in {"create_dbt_model", "move_dbt_file"}:
+            if error := self._project_error():
+                return json.dumps({"error": error, "saved": False})
+        return super().guard_result(name, result)
 
     async def call_tool(self, name: str, args: dict) -> str:
         receipt = await super().call_tool(name, args)
@@ -197,7 +214,8 @@ class DbtAIContext(AIContext):
             return {"saved": False, "error": error}
         try:
             if name == "create_dbt_model":
-                draft = self._model_draft(DbtFiles(self.yaml.home), args["destination"], args["sql"])
+                destination = self._creation_destination(args.get("destination"))
+                draft = self._model_draft(DbtFiles(self.yaml.home), destination, args["sql"])
                 if self._new_model is not None and self._new_model != draft:
                     raise DbtError("One request can stage only one new model. Its path or SQL conflicts with the staged model.")
                 self._new_model = draft
@@ -224,8 +242,14 @@ class DbtAIContext(AIContext):
         if not destination or len(destination) > 1024:
             raise DbtError("Supply a model name or a project-relative path of at most 1,024 characters.")
         if self._destination:
-            expected, supplied = self._destination.removesuffix(".sql"), destination.removesuffix(".sql")
-            if expected != (supplied if "/" in expected else supplied.rsplit("/", 1)[-1]):
+            # A bare user name authorizes the default model directory, not an
+            # arbitrary folder with the same stem and different dbt configuration.
+            expected = self._destination.removesuffix(".sql")
+            supplied = destination.removesuffix(".sql")
+            if "/" not in expected and "/" in supplied:
+                root = project.directories("model-paths", "models")[0].relative_to(project.root)
+                expected = (root / expected).as_posix()
+            if expected != supplied:
                 raise DbtError("Use the model name or path requested by the user.")
         if len(sql) > 64_000 or re.search(r"^\s*(?:```|~~~)", sql, re.MULTILINE) or any(ord(c) < 32 and c not in "\r\n\t" for c in sql):
             raise DbtError("Supply complete SQL/Jinja without Markdown fences or control characters, at most 64,000 characters.")
@@ -238,18 +262,27 @@ class DbtAIContext(AIContext):
         path = project_file_destination(project, destination, model=True, occupied=(*self._occupied, *self.yaml.drafts))
         return DbtDraft(path, DbtFile("", ""), sql, new_model=True)
 
+    def _creation_destination(self, proposed: str | None, companion_names: set[str] | None = None) -> str:
+        if proposed:
+            return proposed
+        if self._new_model is not None:
+            return self._new_model.path
+        if self._destination:
+            return self._destination
+        names = self.yaml.added_model_names()
+        if companion_names:
+            names.update(companion_names)
+        if len(names) > 1:
+            raise DbtError("The YAML names multiple models; specify one unambiguous model destination.")
+        return next(iter(names), "new_model")
+
     def _creation_proposal(self, answer: str) -> AIProposal | None:
         if error := self._project_error():
             raise DbtError(error)
         fields, sql, yaml = creation_blocks(answer)
         names = companion_model_names(yaml) if yaml is not None else set()
         staged = self._new_model
-        destination = fields.get("create_model") or (staged.path if staged else self._destination)
-        if not destination:
-            candidates = names | self.yaml.added_model_names()
-            if len(candidates) > 1:
-                raise DbtError("The YAML names multiple models; specify one unambiguous create_model destination.")
-            destination = next(iter(candidates), "new_model")
+        destination = self._creation_destination(fields.get("create_model"), names)
         if sql is None:
             if staged is None:
                 raise DbtError("Supply the complete SQL for the new model.")
@@ -296,7 +329,7 @@ class DbtAIContext(AIContext):
         snapshot = {"project": self.project.name if self.project else None, "path": self.path, "dialect": self.source.dialect,
                     "model_ref": model_ref(self.model) if self.model else None, "model_properties": metadata,
                     "document": self.document[:_DOCUMENT_LIMIT], "document_truncated": len(self.document) > _DOCUMENT_LIMIT}
-        sections = [_GUIDE, JINJA_GUIDANCE, _YAML_GUIDE]
+        sections = [_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, _YAML_GUIDE]
         if creating:
             sections.extend((model_guidance(self.preferences), _CREATE_GUIDE))
         elif self.model is not None:
@@ -343,11 +376,15 @@ class DbtAIContext(AIContext):
         openings = re.findall(r"^```json\b", answer, re.M | re.I)
         sql = _SQL_BLOCK.findall(answer)
         # A native SQL fallback must not discard a second file in a dbt-linked chat either.
-        if (sql or blocks or self.yaml.used_edit) and (yaml_openings := _YAML_OPEN.findall(answer)):
+        if sql or blocks or self.yaml.used_edit:
             echoes = _YAML_BLOCK.findall(answer)
             matched = {d.path for text in echoes if (d := self.yaml.echo(text)) is not None}
-            if len(matched) != len(echoes) or len(echoes) != len(yaml_openings):
+            if len(matched) != len(echoes) or len(echoes) != len(_YAML_OPEN.findall(answer)):
                 raise DbtError("Stage YAML with dbt tools before returning SQL; a YAML fence does not match a unique staged edit.")
+            # Never publish the recognized half of a mixed, truncated or differently fenced bundle.
+            complete = len(sql) + len(blocks) + len(echoes)
+            if sum(1 for _ in re.finditer(r"^[ \t]*(?:`{3,}|~{3,})", answer, re.M)) != 2 * complete:
+                raise DbtError("Every proposed file must have a complete, supported sql, yaml or json fence.")
         # A single templated model is still a dbt draft if the provider omits its metadata.
         templated = (len(sql) == 1 and (self.path is None or self.model is not None)
                      and has_query_jinja(sql[0], dialect=self.source.dialect, dbt_file=self.path is not None))
@@ -429,6 +466,8 @@ class DbtAIContext(AIContext):
         return AIProposal("\n".join(diffs), dbt_drafts=changes, dbt_document=page_sql)
 
     def replacement_guard(self, proposal: AIProposal) -> str | None:
+        if error := self._revoked or self._workspace_error():
+            return error
         edits_model = (proposal.dbt_document is not None or any(draft.new_model or self.model is not None
                        and draft.path == self.model.path for draft in proposal.dbt_drafts))
         if edits_model and self.session.dbt_preferences != self.preferences:
@@ -448,14 +487,10 @@ class DbtAIContext(AIContext):
             return error
         if proposal.kind != "dbt":
             return "Not a dbt file proposal."
-        if not self.session.dbt_enabled:
-            return "dbt is disabled for this workspace."
         if move := proposal.dbt_move:
             if (move is not self._move or proposal.dbt_drafts or proposal.dbt_document is not None
                     or proposal.queries or proposal.function is not None):
                 return "Apply only the standalone move staged in this request."
-            if error := self._move_workspace_error():
-                return error
             try:
                 project = DbtFiles(self.yaml.home)
                 if project.read(move.source) != move.before:

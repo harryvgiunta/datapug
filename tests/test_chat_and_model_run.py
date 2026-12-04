@@ -110,11 +110,14 @@ async def choose_run(app, pilot, *, parents):
     return app.screen
 
 
+@pytest.mark.parametrize(("before", "after"), [("target: dev", "target: stage"), ("warehouse_dev", "warehouse_ops"),
+                                            ("schema: scratch", "schema: public_"), ("project", "staging")])
 @async_test
-async def test_model_run_reviews_target_and_refuses_changed_profile(tmp_path, monkeypatch):
+async def test_model_run_reviews_target_and_refuses_changed_config(tmp_path, monkeypatch, before, after):
     home = project(tmp_path, extra={"profile": "demo"})
     monkeypatch.setenv("DBT_PROFILES_DIR", str(home))
-    profile = "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres}\n    stage: {type: postgres}\n"
+    profile = ("demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: warehouse_dev, schema: scratch}\n"
+               "    stage: {type: postgres}\n")
     put(home, "profiles.yml", profile)
     path = "models/orders.sql"
     put(home, path, "select 1 as x\n")
@@ -128,7 +131,11 @@ async def test_model_run_reviews_target_and_refuses_changed_profile(tmp_path, mo
         summary = str(screen.query_one("#dbt-run-target", Static).content)
         assert "demo / dev" in summary and path in summary and "upstream" in summary
         assert not (home / "target").exists() and not (home / "logs").exists()
-        put(home, "profiles.yml", profile.replace("target: dev", "target: stage"))
+        if before == "project":
+            config = home / "dbt_project.yml"
+            config.write_text(config.read_text(encoding="utf-8") + f"models: {{demo: {{+schema: {after}}}}}\n", encoding="utf-8")
+        else:
+            put(home, "profiles.yml", profile.replace(before, after))
         assert await pilot.click("#dbt-run-start")
         async with asyncio.timeout(5):
             while str(screen.query_one("#dbt-run-dismiss", Button).label) != "Close":

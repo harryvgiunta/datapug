@@ -16,6 +16,8 @@ from d8r.tui.palette import CommandPalette
 from d8r.tui.session import Session
 from tests.test_native_engine import postgres_source
 
+pytestmark = pytest.mark.intellisense
+
 
 def async_test(function):
     @wraps(function)

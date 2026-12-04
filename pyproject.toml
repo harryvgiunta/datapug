@@ -17,6 +17,7 @@ dependencies = [
     "psycopg[binary]==3.3.6",
     "httpx==0.28.1",
     "textual==8.2.7",
+    "rich==15.0.0",
     "keyring==25.7.0",
     "PyYAML==6.0.3",
     "dbt-core==1.12.7",
@@ -50,4 +51,7 @@ packages = ["d8r"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["postgres: requires an isolated PostgreSQL database (PGTUI_TEST_POSTGRES_DSN)"]
+markers = [
+    "postgres: requires an isolated PostgreSQL database (PGTUI_TEST_POSTGRES_DSN)",
+    "intellisense: offline completion scopes, ranked edits, and real editor typing workflows",
+]

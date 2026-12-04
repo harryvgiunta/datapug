@@ -4,19 +4,21 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from heapq import nsmallest
 
 from d8r.completion.context import _MAX_CHARS, _scan, analyze
 from d8r.completion.engine import _alias, _following, _identifier
+from d8r.completion.matching import name_match
 from d8r.completion.models import Call, Completion, Context, Suggestion
 from d8r.dbt_index import (
     DbtIndex, DbtResource, _OPEN_TO_CLOSE, _REF_KINDS, _Tag, _Token, _calls, _string, _tags,
 )
 from d8r.sql import SchemaContext, relation_parts
-from .dbt_completion import _shadow
+from .dbt_completion import _shadow, _template_allows_tail, straight_sql_region
 
 _LIMIT = 100
 _BARE_NAME = re.compile(r"[\w.-]+\Z")
-_NAME_TAIL = re.compile(r"[\w.-]*")
+_NAME_TAIL = re.compile(r"(?:[\w.]|-(?![-}]))*")
 _SPACE = re.compile(r"\s*")
 _VERSION_KEY = re.compile(r"\s*(?:version|v)\s*=")
 _BRACES = re.compile(r"\s*[-+]?\}{1,2}")
@@ -176,7 +178,8 @@ def _draft_arguments(tag: _Tag, document: str, offset: int, args: _Arguments) ->
     if args.name == "ref" and (keyword := _VERSION_KEY.match(document, value_start, offset)):
         value_start = keyword.end()
     complete = _value(document, (value_start, span[1]))
-    if complete is not None and all(document.find(mark, offset, complete[1].end) < 0 for mark in ("\n", "\r", delimiter)):
+    if (complete is not None and (complete[1].quote or document.find("--", offset, complete[1].end) < 0)
+            and all(document.find(mark, offset, complete[1].end) < 0 for mark in ("\n", "\r", delimiter))):
         return args  # An intact literal may contain spaces or punctuation; replace it as a unit.
 
     before = (value_start, offset)
@@ -184,20 +187,15 @@ def _draft_arguments(tag: _Tag, document: str, offset: int, args: _Arguments) ->
     if slot is None:
         return args
     if slot.quote and _value(document, before) is not None:
-        if args.name != "ref":
-            return args
         end, closed_quote = slot.end, True
     else:
         end = _NAME_TAIL.match(document, offset, tag.body_end).end()
-        if end > offset and document.startswith("-" + delimiter, end - 1):
-            end -= 1
         closed_quote = bool(slot.quote and document.startswith(slot.quote, end))
         end += int(closed_quote)
     next_pos = _SPACE.match(document, end).end()
     following = document[next_pos:next_pos + 1]
-    host_tail = args.name == "ref" and (
-        following in {"}", ";"} or document.startswith(("--", "/*"), next_pos)
-        or next_pos > end and following.isalpha() and not re.match(r"(?:and|or|if|in|is|not)\b", document[next_pos:]))
+    host_tail = (following in {"}", ";"} or document.startswith(("--", "/*"), next_pos)
+                 or next_pos > end and following.isalpha() and not re.match(r"(?:and|or|if|in|is|not)\b", document[next_pos:]))
     if next_pos < tag.body_end and following not in {",", ")"} and not host_tail and not document.startswith(
             (delimiter, "-" + delimiter, "+" + delimiter), next_pos):
         # After a closed quote or a bare name, operators may continue a Jinja expression.
@@ -216,8 +214,8 @@ def _quote(name: str, quote: str = "'") -> str:
 
 
 def _matching(prefix: str, names: Iterable[str]) -> list[str]:
-    prefix = prefix.casefold()
-    return sorted({name for name in names if name.casefold().startswith(prefix)}, key=lambda s: (s.casefold(), s))[:_LIMIT]
+    ranked = ((match, name.casefold(), name) for name in names if (match := name_match(prefix, name)) is not None)
+    return [name for _, _, name in nsmallest(_LIMIT, ranked)]
 
 
 def _item(slot: _Slot, name: str, detail: str, kind: str, args: _Arguments, *,
@@ -264,8 +262,14 @@ def _complete_source(index: DbtIndex, document: str, offset: int, args: _Argumen
     sources = [item for item in index.resources.values() if item.kind == "source"]
     if args.index == 0:
         groups = {item.source for item in sources if index.resolve("source", (item.source, item.name), {}) is not None}
-        return _result(slot, (_item(slot, name, "source name", "source", args, next_slot=True)
-                              for name in _matching(slot.prefix, groups)), args)
+        choices = (_item(slot, name, "source name", "source", args, next_slot=True)
+                   for name in _matching(slot.prefix, groups))
+        if len(args.spans) == 2:
+            # Reuse the authored comma, whitespace and opening quote. The next key edits the table slot.
+            end = _SPACE.match(document, args.spans[1][0]).end()
+            end += int(document[end:end + 1] in {"'", '"'})
+            choices = (replace(item, insert=item.insert + document[slot.end:end], end=end) for item in choices)
+        return _result(slot, choices, args)
     if args.index == 1 and (first := _value(document, args.spans[0])):
         group = first[0]
         names = {item.name for item in sources if item.source == group and index.resolve("source", (group, item.name), {})}
@@ -336,15 +340,32 @@ def _complete_ref(index: DbtIndex, document: str, offset: int, args: _Arguments)
             options.extend(_literalize_before(_item(slot, version, "model version", "version", args, version=True,
                                                     key="version="), document, slot, before)
                            for version in _matching("", versions))
-    # Rank exact model-name matches ahead of an equal-named package constructor.
-    options.sort(key=lambda item: (item.label.casefold() != slot.prefix.casefold(), item.kind == "package", item.label.casefold()))
+    # Merge the individually bounded model/package/version lists by match strength first.
+    options.sort(key=lambda item: (name_match(slot.prefix, item.label), item.kind == "package", item.label.casefold(), item.label))
     return _result(slot, options, args)
 
 
-def _ref_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tuple[int, str, Context | None]:
+def _alias_end(document: str, end: int, dialect: str) -> int:
+    """A PostgreSQL/DuckDB alias may include a list of renamed columns."""
+    suffix = _following(document, end)
+    if dialect not in {"postgres", "duckdb"} or not suffix.startswith("("):
+        return end
+    want_name = True
+    for token in _scan(suffix[1:], dialect):
+        if token.kind in {"whitespace", "comment"}:
+            continue
+        if not want_name and token.text == ")":
+            return len(document) - len(suffix) + 1 + token.end
+        if not (token.kind in {"word", "quoted_identifier"} if want_name else token.text == ","):
+            break
+        want_name = not want_name
+    return end
+
+
+def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tuple[int, str, Context | None]:
     """Find the authored alias or the insertion point for one in this SQL scope."""
     dialect = index.dialect
-    marker = "_dbt_active_ref_"
+    marker = "_dbt_active_relation_"
     folded = document.casefold()
     while marker in folded:
         marker += marker
@@ -365,19 +386,9 @@ def _ref_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tup
 
     shadow = _shadow(host, dialect, bind=bind)
     conditional = shadow is None
-    if conditional:
-        # Don't combine alternate branches into a fictitious query. A straight-
-        # line segment may still contain a definite FROM/JOIN source.
-        stop = len(host)
-        for other in _tags(host):
-            if other.kind in {"%", "raw"} or other.broken or not other.closed:
-                if other.end <= start:
-                    origin = other.end
-                elif other.start > start:
-                    stop = other.start
-                    break
-        if origin or stop < len(host):
-            shadow = _shadow(host[origin:stop], dialect, bind=bind)
+    if conditional and (region := straight_sql_region(host, start)):
+        origin, stop = region
+        shadow = _shadow(host[origin:stop], dialect, bind=bind)
     if shadow is None:
         return end, "", None
     context = analyze(shadow[0], start + 1 - origin, SchemaContext(), dialect=dialect)
@@ -387,14 +398,19 @@ def _ref_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tup
     if relation is None:
         return end, "", None
     suffix = _following(document, end)
+    if not _template_allows_tail(suffix, predicate=False):
+        return end, "", None
     if suffix.startswith((".", "(")):
         return end, "", None
     explicit_as = re.match(r"AS\b", suffix, re.I)
     if explicit_as:
-        end = len(document) - len(suffix) + explicit_as.end()
-        suffix = _following(document, end)
+        as_end = len(document) - len(suffix) + explicit_as.end()
+        suffix = _following(document, as_end)
+        if not _template_allows_tail(suffix, predicate=False):
+            return end, "", None
+        end = as_end
     if relation.reference != marker and suffix.startswith(relation.reference):
-        return len(document) - len(suffix) + len(relation.reference), "", None
+        return _alias_end(document, len(document) - len(suffix) + len(relation.reference), dialect), "", None
     if conditional:
         # Aliases outside this segment may be visible when dbt renders it.
         identifiers = tuple(t.text for t in _scan(host, dialect) if t.kind in {"word", "quoted_identifier"})
@@ -404,20 +420,20 @@ def _ref_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tup
     return end, " " if explicit_as else " AS ", context
 
 
-def _finish_ref(result: Completion, document: str, tag: _Tag, args: _Arguments, index: DbtIndex) -> Completion:
-    if not result.items or tag.kind != "{" or tag.tokens[0].start != args.start:
-        return result  # Nested calls and {% ... %} statements do not own the expression.
-    last = len(args.spans) - 1
-    version, kwargs = _version_suffix(document, args.spans[-1:])
-    if args.index < last and version and not kwargs:
-        return result  # A version value still needs to be chosen.
-    value_end = _trim(document, *args.spans[-1])[1] if args.index < last else result.context.end
-    call_end = value_end
-    if args.closing:
-        close = _SPACE.match(document, call_end).end()
-        if not document.startswith(")", close):
-            return result
-        call_end = close + 1
+@dataclass(frozen=True, slots=True)
+class _RelationTail:
+    end: int
+    text: str
+    scope: Context | None
+    separator: str
+
+    def finish(self, item: Suggestion, call: str, name: str, dialect: str) -> Suggestion:
+        alias = _identifier(_alias(name, self.scope), dialect) if self.scope is not None else ""
+        return replace(item, insert=call + self.text + alias + self.separator,
+                       end=self.end, cursor_back=len(self.separator))
+
+
+def _relation_tail(document: str, tag: _Tag, call_end: int, index: DbtIndex) -> _RelationTail | None:
     braces = _BRACES.match(document, call_end)
     if braces:
         tag_end = braces.end()
@@ -426,17 +442,38 @@ def _finish_ref(result: Completion, document: str, tag: _Tag, args: _Arguments, 
             delimiter = (" " if delimiter == "}" else "") + delimiter + "}"
     else:
         suffix = document[_SPACE.match(document, call_end).end():]
-        compound = (suffix.startswith((".", "[", "|", "~", "+", "*", "/", "==", "!=", "<", ">"))
-                    and not suffix.startswith("/*") or re.match(r"(?:if|and|or|in|is|not)\b", suffix))
+        compound = (suffix.startswith(("(", ".", "[", "|", "~", "+", "-", "*", "/", "%", "=", "!=", "<", ">"))
+                    and not suffix.startswith(("/*", "--")) or re.match(r"(?:if|else|and|or|in|is|not)\b", suffix))
         if tag.closed and not tag.broken or compound:
-            return result  # A filter, attribute, or compound expression follows this call.
+            return None  # A filter, attribute, or compound expression follows this call.
         tag_end, delimiter = call_end, " }}"
         if not suffix and document[call_end:] and not re.search(r"[\r\n]", document[call_end:]):
             tag_end, delimiter = len(document), document[call_end:] + "}}"
-    end, alias_prefix, scope = _ref_alias_edit(document, tag.start, tag_end, index)
+    end, alias_prefix, scope = _relation_alias_edit(document, tag.start, tag_end, index)
     if end > tag_end and document[tag_end] not in " \t\r\n/-":
         delimiter += " "  # An existing alias or AS was flush against the braces.
     separator = " " if scope is not None and end < len(document) and (document[end].isalnum() or document[end] == "_") else ""
+    return _RelationTail(end, delimiter + document[tag_end:end] + alias_prefix, scope, separator)
+
+
+def _finish_relation(result: Completion, document: str, tag: _Tag, args: _Arguments, index: DbtIndex) -> Completion:
+    if (not result.items or tag.kind != "{" or tag.tokens[0].start != args.start
+            or args.name == "source" and args.index == 0):
+        return result  # A partial source, nested call or statement doesn't own the expression tail.
+    last = len(args.spans) - 1
+    version, kwargs = _version_suffix(document, args.spans[-1:]) if args.name == "ref" else (False, {})
+    if args.index < last and version and not kwargs:
+        return result
+    value_end = _trim(document, *args.spans[-1])[1] if args.index < last else result.context.end
+    call_end = value_end
+    if args.closing:
+        close = _SPACE.match(document, call_end).end()
+        if not document.startswith(")", close):
+            return result
+        call_end = close + 1
+    tail = _relation_tail(document, tag, call_end, index)
+    if tail is None:
+        return result
     items = []
     for item in result.items:
         name = item.label
@@ -453,11 +490,23 @@ def _finish_ref(result: Completion, document: str, tag: _Tag, args: _Arguments, 
             insert += document[value_end:call_end]
         elif args.index < last:
             insert += ")"  # Last-slot proposals already include the missing parenthesis.
-        insert += delimiter + document[tag_end:end]
-        if scope is not None:
-            insert += alias_prefix + _identifier(_alias(name, scope), index.dialect) + separator
-        items.append(replace(item, insert=insert, end=end, cursor_back=len(separator)))
+        items.append(tail.finish(item, insert, name, index.dialect))
     return replace(result, items=tuple(items))
+
+
+def _after_call(index: DbtIndex, document: str, offset: int, tag: _Tag) -> Completion | None:
+    """After the closing parenthesis, finish only an already resolved, literal relation call."""
+    if tag.kind != "{" or not tag.tokens or tag.tokens[0].text not in {"ref", "source", "builtins"}:
+        return None
+    call = next(_calls((tag,)), None)
+    if (call is None or call.dynamic or call.start != tag.tokens[0].start or call.end > offset
+            or not re.fullmatch(r"\s*(?:[-+]?\}?)", document[call.end:offset])):
+        return None
+    resource = index.resolve(call.kind, call.args, call.kwargs)
+    if resource is None or (tail := _relation_tail(document, tag, call.end, index)) is None:
+        return None
+    item = tail.finish(Suggestion(resource.name, "", resource.label, resource.kind), "", resource.name, index.dialect)
+    return _result(_Slot(call.end, tail.end, ""), (item,))
 
 
 def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Tag, manual: bool) -> Completion:
@@ -489,12 +538,8 @@ def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Ta
                 names[f"{macro.package}.{macro.name}"] = macro.package
             if macro.path:
                 names[macro.name] = macro.package or "local macro"
-    prefix = slot.prefix.casefold()
-    matches = [name for name in names if name.casefold().startswith(prefix) or
-               prefix and "." not in prefix and name.rsplit(".", 1)[-1].casefold().startswith(prefix)]
-    matches.sort(key=lambda name: (not name.casefold().startswith(prefix), "." in name, name.casefold(), name))
     return _result(slot, (Suggestion(name, name + tail, names[name], "macro", cursor_back=back)
-                          for name in matches[:_LIMIT]))
+                          for name in _matching(slot.prefix, names)))
 
 
 def complete_dbt(index: DbtIndex | None, document: str, offset: int, manual: bool) -> Completion | None:
@@ -504,14 +549,18 @@ def complete_dbt(index: DbtIndex | None, document: str, offset: int, manual: boo
     tag = _active(document, offset, index.dialect if index is not None else "postgres")
     if tag is None:
         return None
-    if tag.kind in {"#", "raw"} or offset > tag.body_end:
+    if tag.kind in {"#", "raw"}:
         return _result(_Slot(offset, offset, ""), ())
     args = _arguments(tag, document, offset)
     if args is not None:
         if index is None:
             return _result(_Slot(offset, offset, ""), (), args)
         args = _draft_arguments(tag, document, offset, args)
-        if args.name == "source":
-            return _complete_source(index, document, offset, args)
-        return _finish_ref(_complete_ref(index, document, offset, args), document, tag, args, index)
+        result = (_complete_source(index, document, offset, args) if args.name == "source"
+                  else _complete_ref(index, document, offset, args))
+        return _finish_relation(result, document, tag, args, index)
+    if index is not None and (finished := _after_call(index, document, offset, tag)) is not None:
+        return finished
+    if offset > tag.body_end:
+        return _result(_Slot(offset, offset, ""), ())
     return _complete_macro(index, document, offset, tag, manual)

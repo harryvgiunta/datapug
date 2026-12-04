@@ -14,7 +14,8 @@ from d8r.tui.session import Session
 
 def selected(text, highlight, dialect="postgres", *, last=False, dbt=False):
     start = (text.rindex if last else text.index)(highlight)
-    return selected_cte_query(text, start + len(highlight), start, dialect=dialect, dbt=dbt)
+    result = selected_cte_query(text, start + len(highlight), start, dialect=dialect, dbt=dbt)
+    return result.sql if result is not None else None
 
 
 @pytest.mark.parametrize("highlight", [
@@ -40,9 +41,9 @@ def test_recursive_body_self_reference_and_real_reference():
            "SELECT 0 FROM seq")
     ref = sql.index("seq WHERE")
     query = selected_cte_query(sql, ref, ref + 3, dialect="sqlite")
-    assert query == selected(sql, "seq", "sqlite", last=True)
+    assert query is not None and query.sql == selected(sql, "seq", "sqlite", last=True)
     with closing(sqlite3.connect(":memory:")) as connection:
-        assert connection.execute(query).fetchall() == [(1,), (2,), (3,)]
+        assert connection.execute(query.sql).fetchall() == [(1,), (2,), (3,)]
 
 
 def test_uses_exact_statement_and_dialect_and_can_drop_later_writes():
@@ -144,3 +145,52 @@ def test_run_selected_cte_preserves_editor_and_skips_unselected_writes(d1_source
 
     asyncio.run(exercise())
 
+
+
+def test_unfinished_next_statement_cannot_turn_a_cte_body_into_a_native_write(d1_source, d1_harness):
+    async def exercise():
+        app = D8RApp(Session({d1_source.id: d1_source}))
+        async with app.run_test(size=(120, 40)) as pilot:
+            body = "DELETE FROM records RETURNING id"
+            prefix = "WITH removed AS ("
+            app.editor.load_text(prefix + body + ") SELECT * FROM removed;\nSELECT 'still drafting")
+            app.editor.selection = Selection((0, len(prefix)), (0, len(prefix + body)))
+            before = len(d1_harness.requests)
+            await pilot.press("f5")
+            await app.workers.wait_for_complete()
+            assert d1_harness.connection.execute("SELECT count(*) FROM records").fetchone() == (3,)
+            assert len(d1_harness.requests) == before and not app.session.history
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("tail", ["", " RETURNING id)", " RETURNING id) SELECT 0;\nSELECT 'unfinished"])
+def test_write_inside_incomplete_or_partially_selected_cte_is_not_dispatched(tail):
+    sql = "WITH c AS (DELETE FROM records" + tail
+    with pytest.raises(SqlError, match="write"):
+        selected(sql, "DELETE FROM records")
+
+
+def test_nested_cte_write_and_unfinished_read_body_do_not_fall_back():
+    with pytest.raises(SqlError, match="write"):
+        selected("SELECT * FROM (WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c) sub", "DELETE FROM t RETURNING id")
+    with pytest.raises(SqlError, match="closing parenthesis"):
+        selected("WITH pending AS (SELECT change_state()", "SELECT change_state()")
+
+
+def test_later_cte_name_used_as_a_projection_alias_is_not_a_forward_reference():
+    doc = "WITH picked AS (SELECT 7 AS total), total AS (SELECT 99) SELECT * FROM total"
+    sql = selected(doc, "picked", dialect="sqlite")
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute(sql).fetchall() == [(7,)]
+
+
+def test_unrelated_literal_dbt_tag_does_not_block_later_cte():
+    prefix = "SELECT * FROM {{ ref('earlier') }};\r\n"
+    doc = prefix + "WITH chosen AS (SELECT 7) SELECT 9"
+    assert selected(doc, "chosen", dbt=True).strip() == "WITH chosen AS (SELECT 7)\nSELECT * FROM chosen"
+
+
+def test_cte_following_multiline_jinja_comment_keeps_sql_line_boundary():
+    doc = "-- note {# first\nsecond #}\nWITH chosen AS (SELECT 7) SELECT 9"
+    assert selected(doc, "chosen", dbt=True).endswith("WITH chosen AS (SELECT 7)\nSELECT * FROM chosen")

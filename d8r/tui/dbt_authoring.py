@@ -119,7 +119,7 @@ class DbtAuthoring:
         self._index_key: tuple | None = None
         self._requested: _Site | None = None
         self._published: _Site | None = None
-        self._pending_definition: tuple[_Site, int] | None = None
+        self._pending_definition: tuple[_Site, int | None, int] | None = None
         self._feedback = _Feedback(DbtAnalysis(), {})
         self._timer = None
         self._running = False
@@ -194,7 +194,7 @@ class DbtAuthoring:
             self._editor.set_dbt_feedback()
         self._editor = self.ide.active_sql_editor() if site else None
         if self._editor is not None:
-            self._editor.set_dbt_feedback()
+            self._editor.set_dbt_feedback(navigate=self._navigate_hover)
         problems = self.ide.query_one(DbtProblems)
         problems.clear("Checking this draft offline…" if site and site.path else "Open a SQL or dbt file to check it.")
         if site is None or previous is None or (site.workspace, site.home, site.path, site.page) != (
@@ -248,17 +248,17 @@ class DbtAuthoring:
             self._published = site
             editor = self.ide.active_sql_editor()
             editor.set_dbt_feedback(feedback.analysis.diagnostics, feedback.analysis.hovers,
-                                    navigate=self._navigate_hover if index is not None and site.home else None)
+                                    can_open=self._can_open, navigate=self._navigate_hover)
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and editor.dbt_template):
                 self.ide.palette.queue_sync()
             if self._pending_definition is not None and self._pending_definition[0] == site:
-                _, offset = self._pending_definition
+                _, offset, selection_revision = self._pending_definition
                 self._pending_definition = None
-                if not self.ide._modal_open():
-                    self.open_definition(offset)
+                if not self.ide._modal_open() and editor.has_focus and editor.selection_revision == selection_revision:
+                    self.ide.action_dbt_definition(offset)
         finally:
             self._running = False
             if (self._requested is not None and self._requested != site and self._timer is None
@@ -269,37 +269,60 @@ class DbtAuthoring:
     def current(self) -> bool:
         return self._published is not None and self._published == self._site()
 
-    def open_definition(self, offset: int) -> bool:
-        """Use the published editor binding; only unlinked native SQL needs conversion."""
+    def open_definition(self, offset: int | None = None) -> bool:
+        """Return False only when an unlinked native project relation may need conversion."""
         site = self._site()
-        if site is None or not site.home or (not site.linked and site.native):
-            return False
+        if site is None or not site.path or self.ide._modal_open():
+            return True
+        editor = self.ide.active_sql_editor()
         if self._published != site:
             self.request()
-            self._pending_definition = (site, offset)
+            self._pending_definition = (site, offset, editor.selection_revision)
             if self._timer is not None:
                 self._timer.stop()
                 self._timer = None
             if not self._running:
                 self._launch()
             return True
-        if self._index is None:
-            self.ide._set_status('No local dbt index is available for this project.')
-            return True
-        insight = min((item for item in self._feedback.analysis.hovers
-                       if item.resource_key and item.start <= offset < item.end),
-                      key=lambda item: item.end - item.start, default=None)
-        if insight is None or not self._index.resources[insight.resource_key].path:
-            self.ide._set_status('No local definition at this location in the indexed project.')
-        else:
+        insight = editor.relation_insight(offset)
+        if insight is not None and self._can_open(insight):
+            editor.dismiss_feedback_hover()
             self._navigate_hover(insight)
+            return True
+        if (site.native and not site.linked and site.home
+                and not (insight and (insight.column_reference_start is not None or insight.alias or insight.resource_key))
+                and (offset is not None or editor.selection.is_empty)):
+            return False
+        self.ide._set_status('No local definition at this location.')
         return True
+
+    def _can_open(self, insight: Insight) -> bool:
+        # Hover only consults published metadata, never the project or a provider.
+        site = self._published
+        if site is None or insight.column_reference_start is not None:
+            return False
+        if insight.definition is not None:
+            start, end = insight.definition
+            return 0 <= start < end <= len(site.text)
+        if insight.resource_key:
+            resource = self._index.resources.get(insight.resource_key) if self._index else None
+            return bool(site.home and resource and resource.path)
+        return bool(insight.catalog_name and site.source_id == self.ide.session.active_id
+                    and insight.catalog_name in self.ide.session.source.datasets)
 
     def _navigate_hover(self, insight: Insight) -> None:
         ide, site, index = self.ide, self._published, self._index
-        if (not self.current or site is None or index is None or not site.home
-                or ide.function_mode or ide._modal_open() or not ide.session.dbt_enabled
-                or not insight.resource_key or insight not in self._feedback.analysis.hovers):
+        if (site is None or not self.current or ide._modal_open() or not self._can_open(insight)
+                or insight not in self._feedback.analysis.hovers):
+            return
+        if insight.definition is not None:
+            ide.active_sql_editor().reveal_relation_definition(insight.definition)
+            return
+        if not insight.resource_key:
+            if not ide.reveal_catalog_relation(insight.catalog_name):
+                ide._set_status('This relation is not available in the current catalog.')
+            return
+        if index is None or ide.function_mode or not ide.session.dbt_enabled or not site.home:
             return
         resource = index.resources.get(insight.resource_key)
         if resource is None or not resource.path:
@@ -397,7 +420,10 @@ class DbtAuthoring:
         if not self.current:
             ide._set_status("Wait for offline analysis to finish")
             return
-        if editor.show_cte_at_caret():
+        if editor.show_relation_at_caret():
+            return
+        if not editor.selection.is_empty:
+            ide._set_status('No field or relation at the selection')
             return
         offset = editor.document.get_index_from_location(editor.cursor_location)
         detail = editor.dbt_detail(offset, at_caret=True)

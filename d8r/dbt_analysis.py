@@ -42,6 +42,9 @@ class Insight:
     resource_key: str = ""
     note: str = ""
     definition: tuple[int, int] | None = None  # Half-open span in the authored draft.
+    alias: str = ""  # Exact token spelling at the relation alias declaration.
+    catalog_name: str = ""  # Exact TableDef.name, never an inferred project path.
+    column_reference_start: int | None = None  # Full authored reference; start/end identify the field token.
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,14 @@ class ColumnLineage:
 
 
 @dataclass(frozen=True)
+class _FieldEvidence(ColumnLineage):
+    """Display-only value provenance; never a rename edge or a star-edit proof."""
+
+    kind: str = 'Field'
+    partial: bool = False
+
+
+@dataclass(frozen=True)
 class DbtAnalysis:
     diagnostics: tuple[Diagnostic, ...] = ()
     hovers: tuple[Insight, ...] = ()
@@ -111,6 +122,7 @@ _MAX_DEPTH = 10
 _MAX_UPSTREAM = 24
 _MAX_UPSTREAM_CHARS = 384_000
 _NEWLINE = re.compile(r"\r\n?|\n")
+_ASCII_FOLD = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 _ABSENT = ColumnDef("", "")
 _IMPLICIT_COLUMNS = {
     'postgres': {'tableoid', 'xmin', 'cmin', 'xmax', 'cmax', 'ctid'},
@@ -341,6 +353,23 @@ def _cte_ends(sql: str, dialect: str) -> dict[int, int]:
     return ends
 
 
+def _derived_spans(tokens: list[Token]) -> dict[int, tuple[int, int]]:
+    """Index a parenthesized body immediately before [AS] alias, using parser offsets."""
+    openings: list[int] = []
+    spans = {}
+    for i, token in enumerate(tokens):
+        if token.token_type == TokenType.L_PAREN:
+            openings.append(token.start)
+        elif token.token_type == TokenType.R_PAREN and openings:
+            start = openings.pop()
+            j = i + 1
+            if j < len(tokens) and tokens[j].token_type == TokenType.ALIAS:
+                j += 1
+            if j < len(tokens):
+                spans[tokens[j].start] = start, token.end + 1
+    return spans
+
+
 def _tag_call(tokens: list[str], name: str) -> bool:
     if tokens[:2] != [name, "("] or tokens[-1:] != [")"]:
         return False
@@ -473,6 +502,7 @@ class _Relation:
     qualifier: str
     shape: _Shape
     bindings: dict[str, ColumnLineage | None]
+    label: str = ''
 
 
 class _ColumnRewrite:
@@ -539,9 +569,13 @@ class _Analysis:
         self.dialect = {"d1": "sqlite", "postgresql": "postgres"}.get(dialect, dialect)
         self.parser = Dialect.get_or_raise(self.dialect)
         self.resources: dict[str, _Shape] = {}
+        self.field_resources: dict[str, _Shape] = {}
+        self.field_tables: dict[str, _Shape] = {}
+        self.collect_fields = True
         self.active: set[str] = set()
         self.physical_resources: dict[tuple[str, ...], list[DbtResource]] | None = None
         self.physical_shapes: dict[tuple[str, ...], tuple[_Shape, str, TableDef | None]] = {}
+        self.alias_catalog: dict[tuple[str, ...], TableDef | None] | None = None
         self.upstream_count = self.upstream_chars = 0
 
     def key(self, name: str) -> str:
@@ -550,6 +584,29 @@ class _Analysis:
     def relation_parts(self, name: str) -> tuple[str, ...] | None:
         parts = relation_parts(name, dialect=self.dialect)
         return tuple(map(self.key, parts)) if parts else None
+
+    def alias_table(self, parts: tuple[str, ...]) -> TableDef | None:
+        # Completion's unique-leaf fallback is not proof of search_path visibility.
+        # Index only exact names and proven default/temporary spellings. Conflicts
+        # stay unresolved; the current search path cannot be queried from the editor.
+        if self.alias_catalog is None:
+            catalog: dict[tuple[str, ...], TableDef | None] = {}
+            default = self.key(self.schema.default_schema) if self.schema.default_schema else None
+            for table in self.schema.tables:
+                identity = self.relation_parts(table.name)
+                if not identity:
+                    continue
+                names = {identity}
+                if len(identity) == 2 and identity[0] == default:
+                    names.add(identity[-1:])
+                if self.dialect == 'postgres' and len(identity) == 2 and (
+                    identity[0] == 'pg_temp' or re.fullmatch(r'pg_temp_\d+', identity[0])
+                ):
+                    names.update((identity[-1:], ('pg_temp', identity[-1])))
+                for name in names:
+                    catalog[name] = None if name in catalog else table
+            self.alias_catalog = catalog
+        return self.alias_catalog.get(parts)
 
     def physical(self, sql_name: str, parts: tuple[str, ...], label: str) -> tuple[_Shape, str, TableDef | None]:
         if parts in self.physical_shapes:
@@ -592,6 +649,7 @@ class _Analysis:
             return _Shape()
         declared = resource.columns
         projected = _Shape()
+        inspected: list[_Shape] = []
         if (self.index is not None and resource.path.lower().endswith(".sql")
                 and len(self.active) < _MAX_DEPTH and self.upstream_count < _MAX_UPSTREAM
                 and self.upstream_chars < _MAX_UPSTREAM_CHARS):
@@ -605,7 +663,7 @@ class _Analysis:
                 if len(text) <= _MAX_CHARS and self.upstream_chars <= _MAX_UPSTREAM_CHARS:
                     self.active.add(resource.key)
                     try:
-                        projected, _ = self.sql(text, package=resource.package, project=True)
+                        projected, _ = self.sql(text, package=resource.package, project=True, inspected=inspected)
                     finally:
                         self.active.remove(resource.key)
         projected = self.enrich(projected, declared)
@@ -621,11 +679,48 @@ class _Analysis:
         result = _shape(columns, resource.label, key=resource.key, complete=complete)
         if projected.limited:
             result = replace(result, complete=False, limited=True)
+        if self.collect_fields:
+            # Value evidence crosses the model boundary; the rename edge above
+            # still stops at the referenced model's own output column.
+            proof = self.enrich(inspected[0], declared) if len(inspected) == 1 else _Shape()
+            if catalog and resource.relation and not proof.fields:
+                identity = self.relation_parts(resource.relation)
+                if identity and self.alias_table(identity) is catalog:
+                    proof = self.enrich(_shape(catalog.columns, catalog.name, complete=bool(catalog.columns)), declared)
+            proven = list(proof.fields)
+            if not proof.complete:
+                names = {self.key(f.column.name) for f in proven}
+                proven.extend(islice((_FieldEvidence(col, (), partial=resource.kind == 'model') for col in declared
+                                      if self.key(col.name) not in names), _MAX_FIELDS + 1 - len(proven)))
+            evidence = []
+            for upstream in proven[:_MAX_FIELDS]:
+                origin = ColumnOrigin(resource.key, resource.label, upstream.column.name)
+                origins = _deduplicate((origin, *upstream.origins))
+                evidence.append(_FieldEvidence(upstream.column, origins or (origin,),
+                                               kind=getattr(upstream, 'kind', 'Field'),
+                                               partial=not origins or getattr(upstream, 'partial', False)))
+            self.field_resources[resource.key] = _Shape(tuple(evidence), (proof.complete or resource.columns_complete)
+                                                       and len(proven) <= _MAX_FIELDS, resource.key)
         self.resources[resource.key] = result
         return result
 
+    def finished_hovers(self, text: str, sql: str, exc: SqlError, *, shadow: _Shadow | None = None,
+                        package: str | None = None) -> tuple[Insight, ...]:
+        # Unterminated strings/comments swallow the rest of the draft. Only a
+        # lexer-confirmed terminator before their opening can end a safe prefix.
+        if exc.span is None or ';' not in sql[:exc.span[0]]:
+            return ()
+        tokens = lex_sql(sql[:exc.span[0]], dialect=self.dialect)
+        stop = next((t.end for t in reversed(tokens) if t.kind == 'symbol' and t.text == ';'), 0)
+        if not stop:
+            return ()
+        prefix = text[:shadow.span(stop - 1, stop)[1] if shadow else stop]
+        _, result = self.sql(prefix, package=package, warnings=_Warnings(prefix))
+        return tuple(h for h in result.hovers if h.column_reference_start is not None or h.alias or h.definition)
+
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
-            rewrite: _ColumnRewrite | None = None, project: bool = False) -> tuple[_Shape, DbtAnalysis]:
+            rewrite: _ColumnRewrite | None = None, project: bool = False,
+            inspected: list[_Shape] | None = None) -> tuple[_Shape, DbtAnalysis]:
         present = warnings is not None
         if self.native and not project:
             shadow = _Shadow(text)
@@ -656,10 +751,26 @@ class _Analysis:
                     raise DbtError('SQL exceeds the column analysis limit.')
                 return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else ())
             statements: list[exp.Expr | None] = []
+            invalid_sql = False
+            syntax: list[Diagnostic] = []
             # Query analysis does not validate native DDL or routines. Keeping
             # unsupported commands out also avoids SQLGlot logging their text.
             for chunk in _query_chunks(tokens):
-                statements.extend(self.parser.parser().parse(chunk, sql))
+                try:
+                    statements.extend(self.parser.parser().parse(chunk, sql))
+                except ParseError as exc:
+                    if rewrite is not None:
+                        raise DbtError('Cannot verify column bindings in invalid SQL.') from None
+                    if not present:
+                        return _Shape(), DbtAnalysis()
+                    invalid_sql = True
+                    problems = _sql_problems(text, shadow, sql, chunk, exc)
+                    if self.native:
+                        problems = tuple(replace(p, message=f'Offline syntax check: {p.message}')
+                                         for p in problems if _native_syntax_problem(p, chunk))
+                    syntax.extend(problems)
+                    if (preview := _unfinished_preview(self.parser, chunk, sql, exc)) is not None:
+                        statements.append(preview)
             if rewrite is not None and (len(statements) != 1 or not isinstance(statements[0], exp.Query)
                                         or any(token.token_type == TokenType.SEMICOLON for token in tokens[:-1])):
                 raise DbtError('Expected one authored SELECT query.')
@@ -674,16 +785,9 @@ class _Analysis:
                     start = lines[min(exc.line - 1, len(lines) - 1)]
                     end = next((m.start() for m in _NEWLINE.finditer(sql, start)), len(sql))
                     error = _problem(text, *shadow.span(start, end), str(exc), "SQL")
+                    hovers.extend(self.finished_hovers(text, sql, exc, shadow=shadow, package=package))
             return _Shape(), DbtAnalysis(diagnostics=(error,) if error else (),
                                          hovers=tuple(hovers) if present else ())
-        except ParseError as exc:
-            if rewrite is not None:
-                raise DbtError('Cannot verify column bindings in invalid SQL.') from None
-            problems = _sql_problems(text, shadow, sql, chunk, exc) if present else ()
-            if self.native:
-                problems = tuple(replace(problem, message=f"Offline syntax check: {problem.message}")
-                                 for problem in problems if _native_syntax_problem(problem, chunk))
-            return _Shape(), DbtAnalysis(diagnostics=problems, hovers=tuple(hovers) if present else ())
         except RecursionError:
             if rewrite is not None:
                 raise DbtError('SQL exceeds the column analysis limit.') from None
@@ -695,28 +799,45 @@ class _Analysis:
         call_details: dict[Insight, Insight] = {}
         cte_ends = (_cte_ends(sql, self.dialect)
                     if present and any(token.token_type == TokenType.WITH for token in tokens) else {})
-        if warnings is not None and not self.native:
+        derived_spans = _derived_spans(tokens) if present else {}
+        call_sites = {(h.start, h.end) for h in hovers} if invalid_sql else set()
+        if warnings is not None and not self.native and not invalid_sql:
             for warning in call_warnings(statements, tokens, dialect=self.dialect, routines=self.schema.routines):
                 warnings.add(*shadow.span(warning.start, warning.end), warning.message)
         for statement in statements:
             dml = isinstance(statement, exp.DML) and bool(cte_ends)
             if not isinstance(statement, exp.Query) and not dml:
                 continue
-            query = _Projection(self, shadow, hovers if present else None, stars if present and not dml else None,
-                                call_details, uses if present and not dml else None, rewrite,
-                                None if dml else warnings, cte_ends)
+            feedback = present and not dml and not invalid_sql
+            query = _Projection(self, shadow, hovers if present else None, stars if feedback else None,
+                                call_details, uses if feedback else None, rewrite,
+                                warnings if feedback else None, cte_ends, derived_spans)
+            field_query = None
+            if self.collect_fields and not dml and (present or inspected is not None):
+                field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
+                field_query.insights = hovers if present else None
             try:
-                result = query.analyze(statement)
+                result = query.analyze(statement, field_query)
+                if inspected is not None and field_query is not None and len(statements) == 1 and not any(
+                    token.token_type == TokenType.SEMICOLON for token in tokens[:-1]
+                ):
+                    inspected.append(field_query.outputs.get(id(statement.unnest()), _Shape()))
             except (OptimizeError, RecursionError):
                 if rewrite is not None:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
                 result = _Shape()
-            if not dml:
+            if not dml and not invalid_sql:
                 results.append(result)
         if call_details:
             hovers = [call_details.get(hover, hover) for hover in hovers]
+        if invalid_sql:
+            # Even with a recovered binding, publish no inferred columns, edits or
+            # new lint findings. Keep actual Jinja call hovers and inspection sites.
+            hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition
+                      or (h.start, h.end) in call_sites]
         return (results[0] if len(results) == 1 else _Shape(),
-                DbtAnalysis(hovers=tuple(sorted(set(hovers), key=lambda item: (item.start, item.end, item.text)))
+                DbtAnalysis(diagnostics=tuple(syntax),
+                            hovers=tuple(sorted(set(hovers), key=lambda item: (item.start, item.end, item.text)))
                             if present else (), stars=tuple(sorted(stars, key=lambda item: item.start)),
                             uses=tuple(sorted(set(uses), key=lambda item: (item.start, item.end, item.source.key,
                                                                          item.source.column)))))
@@ -724,14 +845,11 @@ class _Analysis:
 
 def _query_chunks(tokens: list[Token]) -> Iterator[list[Token]]:
     starts = {TokenType.SELECT, TokenType.WITH, TokenType.VALUES, TokenType.L_PAREN, TokenType.TABLE}
-    start = depth = 0
+    start = 0
     for i, token in enumerate(tokens):
-        kind = token.token_type
-        if kind == TokenType.L_PAREN:
-            depth += 1
-        elif kind == TokenType.R_PAREN:
-            depth = max(0, depth - 1)
-        elif kind == TokenType.SEMICOLON and depth == 0:
+        # In the supported query grammar a literal/comment is a single token;
+        # a real semicolon ends the statement even if its parentheses are broken.
+        if token.token_type == TokenType.SEMICOLON:
             if start < i:
                 if tokens[start].token_type not in starts:
                     return
@@ -778,6 +896,34 @@ def _unfinished_qualifier(tokens: list[Token], at: int, description: str) -> tup
             or tokens[dot - 1].token_type not in {TokenType.VAR, TokenType.IDENTIFIER}):
         return None
     return tokens[dot - 1], tokens[dot]
+
+
+def _unfinished_preview(parser: Dialect, tokens: list[Token], sql: str, error: ParseError) -> exp.Query | None:
+    """Recover one missing field for inspection, without changing authored offsets."""
+    if len(error.errors) != 1:
+        return None
+    entry = error.errors[0]
+    location = entry.get('line'), entry.get('col')
+    at = next((i for i, t in enumerate(tokens) if (t.line, t.col) == location), None)
+    if at is None or (unfinished := _unfinished_qualifier(tokens, at, entry.get('description', ''))) is None:
+        return None
+    name, dot = unfinished
+    pos = tokens.index(dot) + 1
+    missing = Token(TokenType.IDENTIFIER, '__missing_field', dot.line, dot.col, dot.end + 1, dot.end)
+    try:
+        parsed = parser.parser().parse([*tokens[:pos], missing, *tokens[pos:]], sql)
+    except ParseError:
+        return None
+    if len(parsed) != 1 or not isinstance(query := parsed[0], exp.Query):
+        return None
+    for column in query.find_all(exp.Column):
+        qualifier = column.args.get('table')
+        if (isinstance(qualifier, exp.Identifier) and _span(qualifier) == (name.start, name.end + 1)
+                and _span(column.this) == (missing.start, missing.start)
+                and (owner := column.find_ancestor(exp.Select)) is not None):
+            owner.meta['incomplete_qualifier'] = True
+            return query
+    return None
 
 
 def _sql_problems(text: str, shadow: _Shadow, sql: str, tokens: list[Token],
@@ -846,14 +992,18 @@ def _renamed(shape: _Shape, names: list[str]) -> _Shape:
 
 
 class _Projection:
+    field_only = False
+
     def __init__(self, analysis: _Analysis, shadow: _Shadow,
                  hovers: list[Insight] | None, stars: list[StarExpansion] | None,
                  call_details: dict[Insight, Insight], uses: list[ColumnUse] | None,
-                 rewrite: _ColumnRewrite | None, warnings: _Warnings | None, cte_ends: dict[int, int]) -> None:
+                 rewrite: _ColumnRewrite | None, warnings: _Warnings | None, cte_ends: dict[int, int],
+                 derived_spans: dict[int, tuple[int, int]]) -> None:
         self.analysis, self.shadow = analysis, shadow
         self.hovers, self.stars = hovers, stars
         self.call_details = call_details
         self.cte_ends = cte_ends
+        self.derived_spans = derived_spans
         self.uses, self.rewrite = uses, rewrite
         self.warnings = warnings
         self.outputs: dict[int, _Shape] = {}
@@ -864,7 +1014,7 @@ class _Projection:
             raise DbtError('Unsupported or incomplete SQL scope; column bindings cannot be verified.')
         return _Shape()
 
-    def analyze(self, statement: exp.Expr) -> _Shape:
+    def analyze(self, statement: exp.Expr, field_query: _FieldProjection | None = None) -> _Shape:
         ctes: list[exp.CTE] = []
         recursive = False
         for i, node in enumerate(statement.walk()):
@@ -887,22 +1037,40 @@ class _Projection:
                     return self.unsupported()
                 self.original_names[id(node)] = node.name
                 self.analysis.parser.normalize_identifier(node)
+                original = self.original_names[id(node)]
+                if field_query is not None and not original.isascii() and node.name not in (
+                    original, original.translate(_ASCII_FOLD)
+                ):
+                    field_query = None  # The parser's Unicode fold is not an identifier identity proof.
 
         statement = statement.unnest() if isinstance(statement, exp.Subquery) else statement
         scopes = traverse_scope(statement)
         if len(scopes) > _MAX_SCOPES:
-            self.cte_hovers(ctes, [])
+            self.binding_hovers(ctes, [])
             return self.unsupported()
         if recursive:
-            self.cte_hovers(ctes, scopes)
+            self.binding_hovers(ctes, scopes)
             return _Shape()  # Do not use recursive output guesses for lineage, lint or star edits.
+        self.project_scopes(scopes)
+        self.binding_hovers(ctes, scopes)
+        if field_query is not None:
+            field_query.original_names = self.original_names
+            try:
+                field_query.project_scopes(scopes)
+            except (OptimizeError, RecursionError):
+                field_query.outputs.clear()  # Inspection must not change edit or projection authority.
+        return self.outputs.get(id(statement), _Shape())
+
+    def project_scopes(self, scopes: list[Scope]) -> None:
         for scope in scopes:
             expr = scope.expression
             outer_names = scope.outer_columns
             alias = expr.parent.args.get("alias") if isinstance(expr.parent, (exp.CTE, exp.Subquery)) else None
             if isinstance(alias, exp.TableAlias) and all(isinstance(p, exp.Identifier) for p in alias.columns):
                 outer_names = [self.name(identifier) for identifier in alias.columns]
-            if isinstance(expr, exp.Select):
+            if expr.meta_get('incomplete_qualifier'):
+                result = _Shape()  # The temporary field is not an authored output.
+            elif isinstance(expr, exp.Select):
                 result = self.select(scope, expr, outer_names)
             elif isinstance(expr, exp.Union) and not expr.args.get("by_name"):
                 result = self.union(scope)
@@ -917,14 +1085,19 @@ class _Projection:
             self.outputs[id(expr)] = _renamed(result, outer_names)
             if self.rewrite is not None:
                 self.rewrite.check_output(self.outputs[id(expr)], self.analysis.dialect)
-        self.cte_hovers(ctes, scopes)
-        return self.outputs.get(id(statement), _Shape())
 
-    def cte_hovers(self, ctes: list[exp.CTE], scopes: list[Scope]) -> None:
-        if not ctes or self.hovers is None:
+    def binding_hovers(self, ctes: list[exp.CTE], scopes: list[Scope]) -> None:
+        if self.hovers is None:
             return
         by_body: dict[int, Insight] = {}
         sites: dict[tuple[int, int], Insight] = {}
+        declared: set[tuple[int, str]] = set()
+        duplicates: set[tuple[int, str]] = set()
+        for cte in ctes:
+            key = id(cte.parent), cte.alias
+            if key in declared:
+                duplicates.add(key)
+            declared.add(key)
         for cte in ctes:
             alias = cte.args.get('alias')
             if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
@@ -945,7 +1118,10 @@ class _Projection:
                 note = 'Only known output columns are shown.' if fields else 'Output columns could not be inferred.'
             title = f'CTE {self.shadow.original[start:stop]}'
             insight = replace(_relation_insight(start, stop, title, fields, note=note), definition=definition)
-            by_body[id(cte.this)] = sites[start, stop] = insight
+            sites[start, stop] = insight
+            if (id(cte.parent), cte.alias) in duplicates:
+                continue  # Keep each declaration, but do not choose a body for references.
+            by_body[id(cte.this)] = insight
             if isinstance(cte.this, exp.SetOperation) and isinstance(cte.parent, exp.With) and cte.parent.recursive:
                 # SQLGlot binds a recursive self-reference to the seed arm.
                 by_body[id(cte.this.this)] = insight
@@ -962,23 +1138,160 @@ class _Projection:
                 source = scope.cte_sources.get(table.name)
                 if not isinstance(source, Scope) or (insight := by_body.get(id(source.expression))) is None:
                     continue
-                alias = table.args.get('alias')
-                for identifier in (table.this, alias.this if isinstance(alias, exp.TableAlias) else None):
-                    if isinstance(identifier, exp.Identifier) and (span := _span(identifier)) is not None:
-                        start, end = self.shadow.span(*span)
-                        sites[start, end] = replace(insight, start=start, end=end)
+                if (span := _span(table.this)) is not None:
+                    start, end = self.shadow.span(*span)
+                    sites[start, end] = replace(insight, start=start, end=end)
+        self.alias_hovers(scopes, by_body, sites)
         if sites:
             self.hovers[:] = [hover for hover in self.hovers if (hover.start, hover.end) not in sites]
             self.hovers.extend(islice(sites.values(), _MAX_TOKENS - len(self.hovers)))
+
+    def alias_target(self, relation: exp.Expr, scope: Scope, ctes: dict[int, Insight]) -> Insight | None:
+        alias = relation.args.get('alias')
+        if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
+            return None
+        span = _span(alias.this)
+        if span is None:
+            return None
+        start, end = self.shadow.span(*span)
+        spelling = self.shadow.original[start:end]
+        label, note, resource_key, catalog_name = 'Unresolved relation', '', '', ''
+        definition = None
+        fields: tuple[ColumnDef, ...] = ()
+        complete = limited = False
+        body = relation.this if isinstance(relation, exp.Lateral) else relation
+        if isinstance(body, exp.Subquery) and isinstance(body.unnest(), exp.Query):
+            label = 'Derived query'
+            if (bounds := self.derived_spans.get(span[0])) is not None:
+                definition = self.shadow.span(*bounds)
+            shape = self.outputs.get(id(body.unnest()), _Shape())
+            fields = tuple(field.column for field in shape.fields)
+            complete, limited = shape.complete, shape.limited
+        elif isinstance(relation, exp.Table) and isinstance(relation.this, exp.Identifier) and all(
+            isinstance(p, exp.Identifier) for p in relation.parts
+        ):
+            first, last = _span(relation.parts[0]), _span(relation.parts[-1])
+            authored = (self.shadow.original[slice(*self.shadow.span(first[0], last[1]))]
+                        if first and last else relation.name)
+            cte = scope.cte_sources.get(relation.name) if len(relation.parts) == 1 else None
+            forward = None
+            if cte is None and len(relation.parts) == 1 and self.cte_ends:
+                # SQLGlot's scope map walks declarations in order. A recursive
+                # WITH (or SQLite WITH) can also see a later CTE before it sees
+                # a physical table of the same name.
+                parent = relation.parent
+                while parent is not None:
+                    if isinstance(parent, exp.With) and (parent.recursive or self.analysis.dialect == 'sqlite'):
+                        forward = next((item for item in parent.expressions if item.alias == relation.name), None)
+                        if forward is not None:
+                            break
+                    parent = parent.parent
+            if isinstance(cte, Scope) or forward is not None:
+                target = ctes.get(id(cte.expression if isinstance(cte, Scope) else forward.this))
+                label = f'CTE {authored}' if target is not None else f'Unresolved CTE {authored}'
+                if target is not None:
+                    fields, definition, note = target.fields, target.definition, target.note
+                    complete = not note
+            elif len(relation.parts) == 1 and relation.name in self.shadow.refs:
+                resource, call = self.shadow.refs[relation.name]
+                if resource is None:
+                    label = f'Unresolved dbt {self.shadow.original[call.start:call.end]}'
+                else:
+                    label, resource_key = f'dbt {resource.label}', resource.key
+                    shape = self.analysis.resource(resource)
+                    fields = tuple(field.column for field in shape.fields)
+                    complete, limited = shape.complete, shape.limited
+                    if not resource.path:
+                        note = 'No local project definition is available.'
+            else:
+                parts = tuple(p.name for p in relation.parts)
+                table = self.analysis.alias_table(parts)
+                if table is None:
+                    label = f'Unresolved relation {authored}'
+                else:
+                    label, catalog_name = f'{table.kind.capitalize()} {table.name}', table.name
+                    fields, complete = table.columns, bool(table.columns)
+        if alias.columns and all(isinstance(p, exp.Identifier) for p in alias.columns):
+            names = [self.name(p) for p in alias.columns]
+            if complete and len(names) <= len(fields):
+                fields = tuple(replace(col, name=names[i]) if i < len(names) else col for i, col in enumerate(fields))
+            else:
+                fields = tuple(ColumnDef(name, '') for name in names)
+                complete = False
+        if limited or len(fields) > _MAX_FIELDS:
+            availability = f'Preview limited to {_MAX_FIELDS} fields.'
+        elif not complete:
+            availability = 'Only known output columns are shown.' if fields else 'Output columns could not be inferred.'
+        else:
+            availability = ''
+        if availability and availability not in note:
+            note = f'{note}\n{availability}'.strip()
+        preview = _relation_insight(start, end, f'{spelling} → {label}', fields[:_MAX_FIELDS], resource_key, note)
+        return replace(preview, alias=spelling, definition=definition, catalog_name=catalog_name)
+
+    def alias_hovers(self, scopes: list[Scope], ctes: dict[int, Insight],
+                     sites: dict[tuple[int, int], Insight]) -> None:
+        # Set the namespace at query and JOIN boundaries, outer scopes first. An
+        # unaliased table (or duplicate alias) masks an outer alias of the same name.
+        contexts: dict[int, dict[str, Insight | None]] = {}
+
+        def visible(node: exp.Expr | None) -> dict[str, Insight | None]:
+            while node is not None:
+                if (bindings := contexts.get(id(node))) is not None:
+                    return bindings
+                node = node.parent
+            return {}
+
+        for scope in reversed(scopes):
+            query = scope.expression
+            outer = visible(query)
+            if (with_ := query.args.get('with_')) is not None:
+                contexts[id(with_)] = outer
+            if not isinstance(query, exp.Select):
+                continue
+            from_, joins = query.args.get('from_'), query.args.get('joins') or ()
+            if len(joins) >= _MAX_RELATIONS or query.args.get('laterals') or any(
+                j.side in {'SEMI', 'ANTI'} or j.kind in {'SEMI', 'ANTI'} for j in joins
+            ):
+                contexts[id(query)] = {}
+                continue
+            local: dict[str, Insight | None] = {}
+            group: dict[str, Insight | None] = {}
+            relations: list[tuple[exp.Join | None, exp.Expr]] = [(None, from_.this)] if from_ else []
+            relations.extend((join, join.this) for join in joins)
+            if any(r.args.get('pivots') or r.args.get('joins') or
+                   isinstance(r, exp.Subquery) and not isinstance(r.unnest(), exp.Query) for _, r in relations):
+                contexts[id(query)] = {}  # A transformed or grouped FROM may introduce other names.
+                continue
+            for join, relation in relations:
+                lateral = isinstance(relation, exp.Lateral) and self.analysis.dialect != 'sqlite'
+                contexts[id(relation)] = (outer | local if lateral and join is not None and
+                                          join.side not in {'RIGHT', 'FULL'} else outer)
+                target = self.alias_target(relation, scope, ctes)
+                if target is not None:
+                    sites[target.start, target.end] = target
+                name = relation.alias_or_name
+                if join is not None and set(join.args) == {'this'} and self.analysis.dialect != 'sqlite':
+                    group = {}  # Comma has lower precedence than explicit JOIN.
+                if name:
+                    for bindings in (local, group):
+                        bindings[name] = None if name in bindings else target
+                if join is not None and (on := join.args.get('on')) is not None:
+                    contexts[id(on)] = outer | group
+            contexts[id(query)] = outer | local
+            for column in scope.walk():
+                if not isinstance(column, exp.Column) or column.db or column.catalog:
+                    continue
+                qualifier = column.args.get('table')
+                if isinstance(qualifier, exp.Identifier) and (span := _span(qualifier)) is not None:
+                    if (target := visible(column).get(qualifier.name)) is not None:
+                        start, end = self.shadow.span(*span)
+                        sites[start, end] = replace(target, start=start, end=end)
 
     def name(self, node: exp.Identifier) -> str:
         if self.analysis.dialect == "postgres":
             return node.name
         return self.original_names.get(id(node), node.name)
-
-    def hover(self, span: tuple[int, int] | None, label: str) -> None:
-        if span is not None and self.hovers is not None and len(self.hovers) < _MAX_TOKENS:
-            self.hovers.append(Insight(*self.shadow.span(*span), label))
 
     def relation_hover(self, span: tuple[int, int] | None, label: str, shape: _Shape, note: str = "") -> None:
         if span is not None and self.hovers is not None and len(self.hovers) < _MAX_TOKENS:
@@ -991,6 +1304,15 @@ class _Projection:
         if self.uses is not None and len(self.uses) < _MAX_TOKENS and span is not None and field.name_from:
             self.uses.append(ColumnUse(*self.shadow.span(*span), field.name_from, implicit))
 
+    def physical(self, parts: tuple[str, ...], qualifier: str, label: str) -> tuple[_Shape, str, TableDef | None]:
+        return self.analysis.physical(qualifier, parts, label)
+
+    def resource(self, resource: DbtResource) -> _Shape:
+        return self.analysis.resource(resource)
+
+    def cte_shape(self, source: Scope | exp.Expr, relation: exp.Table) -> _Shape | None:
+        return self.outputs.get(id(source.expression), _Shape()) if isinstance(source, Scope) else None
+
     def sources(self, scope: Scope, select: exp.Select) -> tuple[_Relation, ...] | None:
         from_ = select.args.get("from_")
         joins = select.args.get("joins") or ()
@@ -1000,6 +1322,8 @@ class _Projection:
                 or any(join.side in {"SEMI", "ANTI"} or join.kind in {"SEMI", "ANTI"}
                        or join.args.get("pivots") for join in joins)):
             return None
+        if len({item.alias_or_name for item in authored}) != len(authored):
+            return None  # Duplicate inputs cannot provide unambiguous column lineage.
         selected = scope.selected_sources
         if len(authored) != len(selected):
             return None
@@ -1027,14 +1351,16 @@ class _Projection:
                 first, last = _span(identifiers[0]), _span(identifiers[-1])
                 table_span = (first[0], last[1]) if first and last else None
                 label = ".".join(self.name(p) for p in identifiers)
-                if isinstance(source, Scope):
-                    shape = self.outputs.get(id(source.expression), _Shape())
+                if (cte_shape := self.cte_shape(source, relation)) is not None:
+                    shape = cte_shape
+                    if self.field_only:
+                        label = f'CTE {label}'
                 elif len(parts) == 1 and parts[0] in self.shadow.refs:
                     resource, call = self.shadow.refs[parts[0]]
                     label = call.text
                     parts, qualifier = (), ""  # Never expose a synthetic SQL identifier.
                     if resource is not None:
-                        shape = self.analysis.resource(resource)
+                        shape = self.resource(resource)
                         if self.rewrite is not None and (names := self.rewrite.sources.get(resource.key)):
                             known = {field.column.name for field in shape.fields}
                             if not shape.complete or not names <= known:
@@ -1051,7 +1377,7 @@ class _Projection:
                                 parts = physical
                                 qualifier = resource.relation
                 else:
-                    shape, label, table = self.analysis.physical(qualifier, parts, label)
+                    shape, label, table = self.physical(parts, qualifier, label)
                 if isinstance(alias, exp.TableAlias) and alias.columns:
                     shape = (_renamed(shape, [self.name(p) for p in alias.columns])
                              if all(isinstance(p, exp.Identifier) for p in alias.columns) else _Shape())
@@ -1066,12 +1392,13 @@ class _Projection:
                 shape = self.outputs.get(id(source.expression), _Shape())
             if isinstance(alias_id, exp.Identifier):
                 parts, qualifier = (alias_id.name,), quote_identifier(self.name(alias_id))
-                self.relation_hover(_span(alias_id), f"{self.name(alias_id)} → {label}", shape)
+                if self.field_only and (site := _span(alias_id)) is not None:
+                    label += ' AS ' + self.shadow.original[slice(*self.shadow.span(*site))]
             bindings: dict[str, ColumnLineage | None] = {}
             for field in shape.fields:
                 key = self.analysis.key(field.column.name)
                 bindings[key] = field if key not in bindings else None
-            relations.append(_Relation(parts, qualifier, shape, bindings))
+            relations.append(_Relation(parts, qualifier, shape, bindings, label))
         return tuple(relations)
 
     @staticmethod
@@ -1113,14 +1440,7 @@ class _Projection:
             field = self.lookup(node, relations, merged)
             if field is not None:
                 resolved[id(node)] = field
-                label = _column_text(field.column)
-                if field.column.doc:
-                    label += f"\n{field.column.doc}"
-                if field.origins:
-                    label += "\nFrom " + ", ".join(f"{o.relation}.{o.column}" for o in field.origins[:8])
-                first, last = _span(node.parts[0]), _span(node.this)
-                self.hover((first[0], last[1]) if first and last else last, label)
-                self.use(last, field)
+                self.use(_span(node.this), field)
             elif self.warnings is not None and not self.analysis.native:
                 self.check_column(node, scope, relations, merged)
 
@@ -1136,6 +1456,13 @@ class _Projection:
                                            correlated=scope.can_be_correlated):
                 self.warn((warning.start, warning.end), warning.message)
 
+        shape = self.projections(select, relations, merged, resolved, outer_names)
+        if self.rewrite is not None:
+            self.rewrite_select(scope, select, joins, relations, merged, columns, resolved, shape.fields)
+        return shape
+
+    def projections(self, select: exp.Select, relations: tuple[_Relation, ...], merged: bool,
+                    resolved: dict[int, ColumnLineage], outer_names: list[str]) -> _Shape:
         fields: list[ColumnLineage] = []
         complete = bool(select.expressions)
         limited = False
@@ -1151,16 +1478,12 @@ class _Projection:
                 field = self.field(projection, resolved, fallback)
                 if field is not None:
                     fields.append(field)
-                    if isinstance(projection, exp.Alias):
-                        self.hover(_span(projection.args["alias"]), _column_text(field.column))
                 else:
                     complete = False
             if len(fields) > _MAX_FIELDS:
                 if self.rewrite is not None:
                     return self.unsupported()
                 return _Shape(tuple(fields[:_MAX_FIELDS]), False, limited=True)
-        if self.rewrite is not None:
-            self.rewrite_select(scope, select, joins, relations, merged, columns, resolved, fields)
         return _Shape(tuple(fields), complete, limited=limited)
 
     def warn(self, span: tuple[int, int] | None, message: str) -> None:
@@ -1291,7 +1614,7 @@ class _Projection:
 
     def rewrite_select(self, scope: Scope, select: exp.Select, joins: tuple[exp.Join, ...],
                        relations: tuple[_Relation, ...], merged: bool, columns: list[exp.Column],
-                       resolved: dict[int, ColumnLineage], fields: list[ColumnLineage]) -> None:
+                       resolved: dict[int, ColumnLineage], fields: tuple[ColumnLineage, ...]) -> None:
         rewrite = self.rewrite
         assert rewrite is not None
         key = self.analysis.key
@@ -1388,7 +1711,7 @@ class _Projection:
                 replacement = self.star_replacement(relations, projection, start, end) if complete else ""
                 self.stars.append(StarExpansion(start, end, tuple(_column_text(f.column) for f in fields), replacement))
                 title = "Star projection" if complete else "Star projection — known columns only (partial schema)"
-                self.relation_hover((first[0], span[1]), title, _Shape(fields, complete, limited=limited))
+                self.relation_hover(span, title, _Shape(fields, complete, limited=limited))
         return _Shape(fields, complete, limited=limited)
 
     def star_replacement(self, relations: tuple[_Relation, ...], projection: exp.Star | exp.Column,
@@ -1499,6 +1822,266 @@ class _Projection:
         return _Shape(fields, True)
 
 
+class _FieldProjection(_Projection):
+    """Inspect the parsed scopes using only proven identities. No edits, lint, or navigation."""
+
+    field_only = True
+    insights: list[Insight] | None = None
+
+    def project_scopes(self, scopes: list[Scope]) -> None:
+        self.outer_views = {}
+        super().project_scopes(scopes)
+        if self.insights is not None:
+            for scope in scopes:
+                parent = scope.expression.parent
+                alias = parent.args.get('alias') if isinstance(parent, (exp.Subquery, exp.CTE)) else None
+                if isinstance(alias, exp.TableAlias) and alias.columns:
+                    shape = self.outputs[id(scope.expression)]
+                    if shape.complete:
+                        for token, field in zip(alias.columns, shape.fields):
+                            self.publish(token, field, 'Named output of ' + parent.alias)
+
+    def physical(self, parts: tuple[str, ...], qualifier: str, label: str) -> tuple[_Shape, str, TableDef | None]:
+        table = self.analysis.alias_table(parts)
+        if table is None:
+            matches = (self.analysis.physical_resources or {}).get(parts, ())
+            if len(parts) > 1 and len(matches) == 1 and (proof := self.analysis.field_resources.get(matches[0].key)):
+                return proof, f'Project relation {matches[0].relation} ({matches[0].label})', None
+            return _Shape(), label, None
+        if (self.analysis.dialect != 'postgres' and not table.name.isascii()
+                and table.name.lower() != table.name.translate(_ASCII_FOLD)):
+            return _Shape(), label, None
+        if table.name not in self.analysis.field_tables:
+            self.analysis.field_tables[table.name] = _shape(table.columns, table.name, complete=bool(table.columns))
+        return self.analysis.field_tables[table.name], table.name, table
+
+    def resource(self, resource: DbtResource) -> _Shape:
+        return self.analysis.field_resources.get(resource.key, _Shape())
+
+    def cte_shape(self, source: Scope | exp.Expr, relation: exp.Table) -> _Shape | None:
+        if len(relation.parts) != 1:
+            return None  # Qualified physical names cannot bind to a CTE.
+        body = source.expression if isinstance(source, Scope) else None
+        if body is not None and isinstance(body.parent, exp.CTE):
+            siblings = body.parent.parent
+            if not isinstance(siblings, exp.With) or sum(c.alias == relation.name for c in siblings.expressions) != 1:
+                return _Shape()
+        if self.analysis.dialect == 'sqlite':
+            # SQLite can see later CTEs; SQLGlot's source map is declaration-ordered.
+            node = relation.parent
+            while node is not None:
+                if isinstance(node, exp.With):
+                    matches = [cte for cte in node.expressions if cte.alias == relation.name]
+                    if matches:
+                        if len(matches) != 1 or matches[0].this is not body:
+                            return _Shape()
+                        break
+                node = node.parent
+        return super().cte_shape(source, relation)
+
+    def token(self, node: exp.Expr) -> tuple[int, int] | None:
+        span = _span(node)
+        if span is None or not 0 <= span[0] < span[1] <= self.shadow.length:
+            return None
+        first = bisect_right(self.shadow.starts, span[0]) - 1
+        if self.shadow.pieces[first].synthetic or first != bisect_right(self.shadow.starts, span[1] - 1) - 1:
+            return None
+        return self.shadow.span(*span)
+
+    def publish(self, node: exp.Expr, field: ColumnLineage | None, detail: str) -> None:
+        if self.insights is None or len(self.insights) >= _MAX_TOKENS:
+            return
+        identifier = node.this if isinstance(node, exp.Column) else node
+        if not isinstance(identifier, exp.Identifier) or (span := self.token(identifier)) is None:
+            return
+        first = self.token(node.parts[0]) if isinstance(node, exp.Column) else span
+        if first is None or first[0] > span[0]:
+            return
+        title = self.shadow.original[slice(*span)][:256]
+        lines = [detail[:512]] if detail else []
+        if field is not None:
+            if field.column.type:
+                title += ': ' + field.column.type
+            kind = getattr(field, 'kind', 'Field')
+            if kind != 'Field':
+                lines.append(kind)
+            if field.origins:
+                sources = ', '.join(f'{o.relation[:256]}.{o.column[:256]}' for o in field.origins[:8])
+                if len(field.origins) > 8:
+                    sources += f' (+{len(field.origins) - 8} more)'
+                lines.append(('From: ' if kind == 'Field' else 'Known inputs: ') + sources)
+            if getattr(field, 'partial', False):
+                lines.append('Not all source columns could be verified offline.')
+            elif not field.origins and kind not in {'Constant expression', 'UNION output'}:
+                lines.append('No individual source column verified offline.')
+            if field.column.doc:
+                lines.append(field.column.doc[:1024])
+        note = '\n'.join(lines)
+        self.insights.append(Insight(*span, title + '\n' + note, title, note=note, column_reference_start=first[0]))
+
+    def views(self, select: exp.Select, relations: tuple[_Relation, ...]
+              ) -> dict[int, tuple[tuple[_Relation, ...], bool] | None]:
+        start = 0
+        merged = group_merged = False
+        # FROM expressions and LIMIT/OFFSET do not share the SELECT-list namespace.
+        views = {id(select.args[k]): None for k in ('from_', 'limit', 'offset') if select.args.get(k) is not None}
+        for i, join in enumerate(select.args.get('joins') or (), 1):
+            views[id(join)] = None
+            if set(join.args) == {'this'} and self.analysis.dialect != 'sqlite':
+                start, group_merged = i, False  # Comma joins bind more loosely than JOIN ... ON.
+            if (on := join.args.get('on')) is not None:
+                views[id(on)] = relations[start:i + 1], group_merged
+            using = bool(join.args.get('using') or join.method == 'NATURAL')
+            merged |= using
+            group_merged |= using
+        views[id(select)] = relations, merged
+        return views
+
+    @staticmethod
+    def visible(node: exp.Expr, views: dict[int, tuple[tuple[_Relation, ...], bool] | None]
+                ) -> tuple[tuple[_Relation, ...], bool] | None:
+        while node is not None:
+            if id(node) in views:
+                return views[id(node)]
+            node = node.parent
+        return None
+
+    def bind(self, node: exp.Column, relations: tuple[_Relation, ...], merged: bool,
+             outer: list[tuple[tuple[_Relation, ...], bool]]) -> tuple[ColumnLineage | None, str]:
+        key = self.analysis.key(node.name)
+        qualifier = tuple(part.name for part in node.parts[:-1])
+        for visible, merged in ((relations, merged), *outer):
+            owners = self.qualified(visible, qualifier) if qualifier else visible
+            if qualifier and len(owners) > 1:
+                return None, 'Ambiguous relation qualifier.'
+            if qualifier and not owners and self.analysis.dialect == 'duckdb' and any(
+                qualifier[0] in r.bindings or not r.shape.complete for r in visible
+            ):
+                return None, 'Source unverified: the qualifier could name a struct field.'
+            hits = [r for r in owners if key in r.bindings]
+            if not qualifier and merged and len(hits) > 1:
+                return None, 'Source unverified: this join may merge matching input fields.'
+            if len(hits) > 1 or any(r.bindings[key] is None for r in hits):
+                return None, 'Ambiguous field in the visible inputs.'
+            if not qualifier and len(owners) > 1 and (merged or any(not r.shape.complete for r in owners)):
+                return None, 'Source unverified: the visible inputs overlap or have incomplete metadata.'
+            if hits:
+                field = hits[0].bindings[key]
+                if field is not None and self.analysis.dialect != 'postgres' and (
+                    field.column.name.translate(_ASCII_FOLD) != self.name(node.this).translate(_ASCII_FOLD)
+                ):
+                    break
+                return field, 'Input: ' + hits[0].label
+            if qualifier and len(owners) == 1:
+                return None, 'Field unverified in ' + owners[0].label
+            if not qualifier and any(not r.shape.complete for r in owners):
+                break  # A local binding or incomplete namespace can mask an outer field.
+        return None, 'Source unverified: no matching field in the known visible inputs.'
+
+    def select(self, scope: Scope, select: exp.Select, outer_names: list[str]) -> _Shape:
+        relations = self.sources(scope, select)
+        if relations is None:
+            if self.insights is not None:
+                for node in scope.walk():
+                    if isinstance(node, exp.Column) and not node.is_star:
+                        self.publish(node, None, 'Source unverified: ambiguous or unsupported relation bindings.')
+            return _Shape()
+        views = self.views(select, relations)
+        outer = []
+        child = scope
+        while child.is_subquery and child.can_be_correlated and (parent := child.parent) is not None:
+            if not isinstance(parent.expression, exp.Select):
+                break
+            if id(parent) not in self.outer_views:
+                inputs = self.sources(parent, parent.expression)
+                self.outer_views[id(parent)] = self.views(parent.expression, inputs) if inputs is not None else None
+            parent_views = self.outer_views[id(parent)]
+            if parent_views is None or (view := self.visible(child.expression, parent_views)) is None:
+                break
+            outer.append(view)
+            child = parent
+        aliases = {self.analysis.key(p.alias) for p in select.expressions if isinstance(p, exp.Alias)}
+        deferred = []
+        resolved: dict[int, ColumnLineage] = {}
+        immediate: dict[int, str] = {}
+        for node in scope.walk():
+            if not isinstance(node, exp.Column) or not all(isinstance(p, exp.Identifier) for p in node.parts):
+                continue
+            if (view := self.visible(node, views)) is None:
+                continue
+            if not node.table and self.analysis.key(node.name) in aliases and self.alias_sensitive(node, select):
+                deferred.append(node)
+                continue
+            field, detail = self.bind(node, *view, outer)
+            if field is not None:
+                resolved[id(node)] = field
+                immediate[id(node)] = detail
+            self.publish(node, field, detail)
+        full = views[id(select)]
+        assert full is not None
+        shape = self.projections(select, relations, full[1], resolved, outer_names)
+        # An unknown star or dialect-generated output name could also contribute a
+        # duplicate. Only a complete projection proves uniqueness to its consumer.
+        outputs: dict[str, ColumnLineage | None] = {}
+        for field in shape.fields:
+            key = self.analysis.key(field.column.name)
+            outputs[key] = field if key not in outputs else None
+        for node in deferred:
+            order = (isinstance(node.parent, exp.Ordered) and node.parent.this is node
+                     and node.parent.parent is select.args.get('order'))
+            key = self.analysis.key(node.name)
+            field = outputs.get(key) if shape.complete and order else None
+            self.publish(node, field, 'Output alias' if field is not None else 'Output alias or input field: binding unverified.')
+        if self.insights is not None:
+            definitions = {(f.definition.start, f.definition.end): f for f in shape.fields if f.definition is not None}
+            for p in select.expressions:
+                if isinstance(p, exp.Alias) and isinstance(alias := p.args.get('alias'), exp.Identifier):
+                    field = definitions.get(self.token(alias))
+                    if field is not None:
+                        inputs = dict.fromkeys(immediate[id(n)] for n in walk_in_scope(p.this) if id(n) in immediate)
+                        self.publish(alias, field, '\n'.join(('Output alias', *islice(inputs, 8))))
+        return shape if shape.complete else _Shape()
+
+    def field(self, projection: exp.Expr, resolved: dict[int, ColumnLineage], fallback: str) -> ColumnLineage | None:
+        field = super().field(projection, resolved, fallback)
+        if field is None:
+            return None
+        value = (projection.this if isinstance(projection, exp.Alias) else projection).unnest()
+        if isinstance(value, exp.Column) and id(value) in resolved:
+            return field
+        constant = self.constant(value)
+        kind = 'Constant expression' if constant else 'Field' if isinstance(value, exp.Column) else 'Computed expression'
+        partial = any(isinstance(node, exp.Query) or isinstance(node, exp.Column) and (
+            id(node) not in resolved or getattr(resolved[id(node)], 'partial', False)) for node in walk_in_scope(value))
+        return _FieldEvidence(field.column, field.origins, definition=field.definition, kind=kind, partial=partial)
+
+    @staticmethod
+    def constant(value: exp.Expr) -> bool:
+        if isinstance(value, (exp.Paren, exp.Neg, exp.Not, exp.Cast)):
+            return _FieldProjection.constant(value.this)
+        if isinstance(value, exp.Binary):
+            return _FieldProjection.constant(value.this) and _FieldProjection.constant(value.expression)
+        return isinstance(value, (exp.Literal, exp.Null, exp.Boolean))
+
+    def union(self, scope: Scope) -> _Shape:
+        shape = super().union(scope)
+        if not shape.complete:
+            return shape
+        left, right = (self.outputs[id(branch.expression)] for branch in scope.set_operation_scopes)
+        fields = tuple(_FieldEvidence(f.column, f.origins, kind='UNION output',
+                                      partial=getattr(a, 'partial', False) or getattr(b, 'partial', False))
+                       for f, a, b in zip(shape.fields, left.fields, right.fields))
+        order = scope.expression.args.get('order')
+        if self.insights is not None and order is not None:
+            for term in order.expressions:
+                column = term.this
+                if isinstance(column, exp.Column) and not column.table and isinstance(column.this, exp.Identifier):
+                    matches = [f for f in fields if self.analysis.key(f.column.name) == self.analysis.key(column.name)]
+                    self.publish(column, matches[0] if len(matches) == 1 else None,
+                                 'UNION output name' if len(matches) == 1 else 'UNION output name unverified.')
+        return replace(shape, fields=fields)
+
+
 def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, schema: SchemaContext) -> DbtAnalysis:
     """Analyze this exact draft, with offline graph and catalog metadata only."""
     suffix = PurePosixPath(path).suffix.lower()
@@ -1544,7 +2127,8 @@ def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index:
         lines = [0, *(m.end() for m in _NEWLINE.finditer(text))]
         start = lines[min(exc.line - 1, len(lines) - 1)]
         end = next((m.start() for m in _NEWLINE.finditer(text, start)), len(text))
-        return DbtAnalysis(diagnostics=(_problem(text, start, end, f"Offline syntax check: {exc}", "SQL"),))
+        return DbtAnalysis(diagnostics=(_problem(text, start, end, f"Offline syntax check: {exc}", "SQL"),),
+                           hovers=analysis.finished_hovers(text, text, exc))
     warnings = _Warnings(text)
     shape, result = analysis.sql(text, warnings=warnings)
     if not result.diagnostics:
@@ -1559,6 +2143,7 @@ def column_rename_sql(index: DbtIndex, path: str, text: str, changes: Mapping[tu
     if len(text) > _MAX_CHARS:
         raise DbtError('SQL exceeds the column analysis limit.')
     analysis = _Analysis(index, index.dialect, SchemaContext())
+    analysis.collect_fields = False
     analysis.active.update(resource.key for resource in index.for_path(path) if resource.path == path)
     rewrite = _ColumnRewrite(changes, target)
     shape, _ = analysis.sql(text, package=index.package, rewrite=rewrite)

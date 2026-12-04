@@ -1,11 +1,19 @@
 """PostgreSQL catalog edges: conflict arbiters and overload identity."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
+from textual.widgets import TabbedContent, Tree
 
 from d8r.completion.engine import complete
 from d8r.engine import EngineError, postgres_definition, refresh_source_schema, transaction_open
-from d8r.sql import IndexDef, SchemaContext, TableDef
+from d8r.sql import IndexDef, SchemaContext, TableDef, relation_parts
+from d8r.tui.app import D8RApp
+from d8r.tui.query_editor import RelationHover
+from d8r.tui.session import Session
+from tests.test_dbt_analysis import feedback_ready
+from tests.test_native_engine import postgres_source
 from tests.test_routine_metadata import named, postgres_routine_source
 
 
@@ -53,3 +61,41 @@ def test_definition_uses_pinned_overload_and_leaves_user_transaction_open(postgr
         assert source.con.execute("SELECT label FROM pg_temp.completion_result").fetchone() == ("keep",)
     finally:
         source.con.execute("ROLLBACK")
+
+
+@pytest.mark.intellisense
+def test_alias_jump_reveals_the_exact_postgres_partition(postgres_source):
+    source = postgres_source
+    source.con.execute("CREATE TEMP TABLE alias_root(item_id int) PARTITION BY RANGE(item_id)")
+    source.con.execute("CREATE TEMP TABLE alias_child PARTITION OF alias_root FOR VALUES FROM (0) TO (10)")
+    refresh_source_schema(source)
+    child, = (name for name in source.datasets if relation_parts(name)[-1] == "alias_child")
+    parent = source.datasets[child]["partition_parent"]
+    session = Session({source.id: source})
+    session.update_settings(panes={"schema": False})
+    query = f"SELECT a.item_id FROM {child} AS a"
+
+    async def scenario():
+        app = D8RApp(session)
+        async with app.run_test(size=(140, 48)) as pilot:
+            app.editor.load_text(query)
+            app.editor.move_cursor((0, query.index('item_id')))
+            app.editor.focus()
+            await feedback_ready(app, pilot)
+            await pilot.press(*(['shift+right'] * len('item_id')))
+            popup = app.editor.parent.query_one(RelationHover)
+            assert popup.display and app.editor.selected_text == 'item_id'
+            origin = popup._body.content.plain
+            assert 'alias_child' in origin and 'item_id' in origin and 'alias_root' not in origin
+            assert not popup._title.has_class('definition-link') and app.editor.has_focus
+            app.editor.move_cursor((0, len('SELECT ')))
+            await pilot.press("f12")
+            await pilot.pause()
+            tree = app.query_one("#schema-tree", Tree)
+            assert app.query_one("#explorer-tabs", TabbedContent).active == "tab-schema" and tree.has_focus
+            node = tree.cursor_node
+            assert node is not None and node.data["name"] == child and node.is_expanded
+            assert node.parent.data["name"] == "Partitions" and node.parent.parent.data["name"] == parent
+            assert app.editor.text == query and not session.history
+
+    asyncio.run(scenario())

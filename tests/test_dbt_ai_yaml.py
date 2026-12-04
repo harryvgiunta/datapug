@@ -352,3 +352,34 @@ def test_binding_review_sees_late_unpublished_drafts(tmp_path):
     live[path] = DbtFile('sources: [{name: other, schema: raw, tables: [{name: staff}]}]', '')
     assert ctx.validate_replacement(proposal) is not None
     assert properties.read_bytes() == original.encode() and not (home / path).exists()
+
+
+@pytest.mark.parametrize('changed', ['disabled', 'other_project'])
+def test_previously_read_yaml_is_withheld_on_revoked_dispatch(tmp_path, changed):
+    home = project(tmp_path)
+    put(home, 'models/private.yml', 'note: original-project-text\n')
+    ctx = scratch(tmp_path, home)
+    result = asyncio.run(ctx.call_tool('read_dbt_yaml', {'path': 'models/private.yml'}))
+    assert 'original-project-text' in result
+    state = ctx.session.workspace['source_workspaces'][ctx.session.source_key()]
+    if changed == 'disabled':
+        state['dbt_enabled'] = False
+    else:
+        state['dbt_project_dir'] = str(tmp_path / 'another')
+    withheld = ctx.guard_result('read_dbt_yaml', result)
+    assert 'error' in json.loads(withheld) and 'original-project-text' not in withheld
+    state['dbt_enabled'] = True
+    state['dbt_project_dir'] = str(home)
+    assert ctx.guard_result('read_dbt_yaml', result) == withheld
+
+
+def test_project_change_after_review_blocks_existing_bundle(tmp_path):
+    home = project(tmp_path)
+    ctx = scratch(tmp_path, home)
+    staged = asyncio.run(invoke(ctx, 'stage_dbt_source', schema='raw', table='orders'))
+    proposal = ctx.read_proposal(f"```sql\nselect * from {staged['source_expression']}\n```")
+    assert proposal is not None and ctx.validate_replacement(proposal) is None
+    state = ctx.session.workspace['source_workspaces'][ctx.session.source_key()]
+    state['dbt_project_dir'] = str(tmp_path / 'other')
+    assert 'workspace changed' in ctx.validate_replacement(proposal)
+    assert not list((home / 'models').iterdir())

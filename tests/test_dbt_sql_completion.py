@@ -14,6 +14,8 @@ from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import manifest, node, project, put
 from tests.test_dbt_workspace import open_home, workspace
 
+pytestmark = pytest.mark.intellisense
+
 
 @pytest.fixture
 def index(tmp_path):
@@ -267,3 +269,34 @@ def test_completed_equality_with_literal_ref_qualifier(index):
     result = at(index, sql, schema)
     assert applied(sql, result, result.items[0]) == sql[:-1] + '::text'
     assert '_d0_' not in repr(result)
+
+
+@pytest.mark.parametrize('tail', [
+    ' /* existing */ on true', ' -- existing\n UsInG (model_key)',
+    ' {% if flag %} ON true {% endif %}', ' {% if flag %} WHERE true {% else %} USING (model_key) {% endif %}',
+    ' {% if flag %}{% endif %} ON true', ' {% if flag', ' {% if flag %} WHERE true',
+    " {{ 'ON ' ~ condition }}", '(renamed_key) ON true',
+])
+def test_predicate_cannot_conflict_with_an_authored_tail(index, tail):
+    sql = "SELECT * FROM local_input a JOIN {{ ref('model') }} AS m|" + tail
+    result = at(index, sql, SchemaContext((table('local_input', 'model_key'),)))
+    assert result is None or not any(i.label in {'ON', 'USING'} or i.kind == 'join' for i in result.items)
+
+
+def test_alternative_branch_does_not_supply_a_join_operand(index):
+    sql = "{% if first %} SELECT * FROM local_input a {% else %} JOIN {{ ref('model') }} AS m| {% endif %}"
+    result = at(index, sql, SchemaContext((table('local_input', 'model_key'),)))
+    assert result is None or not result.items
+
+
+def test_completed_alias_column_list_is_used_in_next_key_edit(index):
+    sql = "SELECT * FROM local_input a JOIN {{ ref('model') }} AS m(renamed_key)|"
+    result = at(index, sql, SchemaContext((table('local_input', 'renamed_key'),)))
+    assert applied(sql, result, result.items[0]) == sql[:-1] + ' ON a.renamed_key = m.renamed_key'
+
+
+def test_using_after_unaliased_tag_separates_keyword(index):
+    sql = "SELECT * FROM local_input a JOIN {{ ref('model') }}|"
+    result = at(index, sql, SchemaContext())
+    using = next(item for item in result.items if item.label == 'USING')
+    assert applied(sql, result, using).startswith(sql[:-1] + ' USING (')

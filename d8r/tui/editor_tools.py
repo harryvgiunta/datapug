@@ -11,8 +11,10 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static, TextArea
 from textual.widgets.text_area import Location, Selection
 
+from d8r.dbt import has_query_jinja
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 
+from .dbt_layout import DbtFormatError, dbt_layout_edits
 from .sql_layout import LayoutEdit, layout_edits
 
 
@@ -27,15 +29,19 @@ def _mapped(index: int, edits: list[LayoutEdit]) -> int:
     return index + delta
 
 
-def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = DEFAULT_FORMATTING) -> bool:
+def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = DEFAULT_FORMATTING,
+                  *, dbt_template: bool = False) -> bool:
     """Format the selection (or document) in one undo step, retaining caret/selection."""
     if editor.read_only:
         return False
     doc = editor.document
     anchor, caret = (doc.get_index_from_location(loc) for loc in editor.selection)
     text = editor.text
+    if not dbt_template and has_query_jinja(text, dialect=dialect):
+        raise DbtFormatError("Jinja formatting is available on query pages with dbt enabled.")
     start, end = sorted((anchor, caret)) if anchor != caret else (0, len(text))
-    edits = list(layout_edits(text, dialect, start, end, profile))
+    plan = dbt_layout_edits if dbt_template else layout_edits
+    edits = list(plan(text, dialect, start, end, profile))
     if not edits:
         return False
     pos = edits[0].start

@@ -144,10 +144,18 @@ independent draft with the current SQL, page name, description, and cursor posit
 You stay in the original workspace. Copying never connects to the destination,
 executes SQL, or overwrites an existing page.
 
-SQL failures include actionable hints for syntax, ambiguous references, missing
-objects, grouping, and type/function mismatches. PostgreSQL diagnostics retain a
-validated SQLSTATE and character position when available. Hints explain repairs
-without displaying raw driver messages, server DETAIL/HINT, or secret-bearing SQL.
+After a failed **Run SQL**, the failed result tab opens. It shows the statement
+number, the reason and a suggested correction when known. When the database or
+lexer locates the error, the editor reveals and underlines the token, or marks
+the reported point. **Shift+F8** or **Go to query error** returns to it. Earlier
+successful results remain available. Editing the draft clears the marker.
+
+If the database supplies no reliable position, only the failing statement is
+marked. Locations inside generated SQL are labeled separately from editor locations.
+For a highlighted CTE, an error in its copied `WITH` prefix points back to the
+original token, even if it is in an earlier CTE rather than the selected name.
+PostgreSQL retains its validated SQLSTATE. Raw driver messages, server DETAIL/HINT,
+and SQL literals are not copied into status messages.
 
 **Ctrl+K** previews SQL after expanding local saved functions, without connecting
 or executing. Offline checks cover lexical boundaries and template expansion only;
@@ -472,9 +480,13 @@ project macros; it does not run or build the models or change the native connect
   Jinja. In `source()`, typing the first argument suggests source names declared
   in the project; typing the second suggests only that source’s tables. Neither
   requires accepting the `source()` suggestion first. **Ctrl+Space** requests
-  suggestions; **Tab** accepts the selection.
-  Completing a model name in a `FROM` or `JOIN` ref closes the Jinja expression and
-  supplies a SQL alias unless you already wrote one.
+  suggestions; **Tab** or **Enter** accepts the selection. Type a word or a
+  substring, such as `attain` for `sales_attainment`. Choosing a source group
+  stays in the table argument. Choosing a model or source table in `FROM` or
+  `JOIN` finishes `) }}` and supplies a nonconflicting alias, preserving any
+  alias already there. If you typed the closing parenthesis yourself, you can
+  still accept the finish for a known literal call. After a joined alias the
+  popup immediately offers `ON`; no extra space or shortcut is needed.
 - In SQL around literal `source()` or `ref()` calls, type a relation alias and a
   dot (for example, `ON x.`) to see its known columns. This works while the join
   predicate is incomplete, even before an existing `WHERE`. Suggestions use the
@@ -488,6 +500,14 @@ project macros; it does not run or build the models or change the native connect
   current theme; move the pointer into the preview and scroll to inspect the other
   fields. The preview remains bounded and indicates when its 512-field limit is
   reached. Click its linked heading to open the indexed model SQL or source YAML.
+  Hover over or select a relation alias, including the `o` in `o.order_id`, to
+  see its source and known columns. Click the linked heading, **Ctrl+click** the
+  alias, or press **F12** to jump to its CTE or derived query, a local dbt model
+  or source declaration, or the exact table/view in **Schema**. Native SQL does
+  not need dbt enabled. Unresolved bindings do not get a guessed destination.
+  Select the field itself (`order_id`) or its full reference (`o.order_id`) to
+  see where its value comes from. For a calculated output, select its `AS` name
+  to see its known input columns. Ambiguous or unavailable origins aren't guessed.
   **Shift+F9** expands `*` in the draft only when the complete projection is known.
   YAML can document a partial schema; unknown columns and types are not invented.
 
@@ -533,6 +553,9 @@ connect to the warehouse and evaluate project code; use trusted projects.
 On a linked model, open **dbt Run…** beside **Run SQL** and choose **Model only**
 or **Model + upstream**. Review the profile, target, and selection, then choose
 **Run model** to materialize it. Run SQL still executes SQL on the native connection.
+Changing `profiles.yml` or `dbt_project.yml` after review requires a fresh Run,
+even when the profile and target names stay the same. PGTUI rechecks those files
+before launch; it does not lock project files while dbt runs.
 The editor also supports these commands:
 
 | Backslash command | Selection |
@@ -631,11 +654,13 @@ SQL and YAML are applied together. On an ordinary query page, converting SQL
 updates the page without creating an unrequested model file.
 Private profiles and ignored or generated files are not available to the YAML tools.
 
-To create a model file, ask **“Create a new dbt model named `daily_orders` from
-this query and add its sources.”** The model SQL and requested YAML use the same
-Apply setting. Chat reports the paths it created or updated; the new model appears
-in **Pages** and the file explorer without replacing the original page. If neither
-you nor the reply supplies a name, a standalone SQL draft uses `new_model.sql` in
+With a dbt project open, **“make a model”** asks chat to create a new model from
+the current SQL. No filename or open model is required. For an explicit name and
+companion changes, ask **“Create a new dbt model named `daily_orders` from this
+query and add its sources.”** Apply writes the new file (automatically only if
+Auto-Apply is enabled) without replacing the original page or running dbt.
+The model appears in **Pages** and the file explorer. If no name is supplied by
+the user, the assistant, or companion properties, the file is `new_model.sql` in
 the configured model directory. An occupied model name or a file changed since
 review blocks the proposal.
 
@@ -712,6 +737,9 @@ aliases and shadowing, nested queries, CTE projections and explicit CTE column l
 derived tables, local query-function outputs, and legal correlated outer references.
 Incomplete quoted identifiers and unrelated unfinished SQL no longer disable the
 whole list. Unknown derived names/types stay unknown rather than being invented.
+When adding another field to a `SELECT` list, keep typing to filter the
+suggestions. If a comma is missing, accepting a field supplies it; typing alone
+does not change your preceding field or prevent you from writing an alias.
 
 The last successful catalog snapshot is saved per connection identity in
 `schema_cache.json`. After disconnect or restart, table-first completion, columns,
@@ -734,8 +762,9 @@ older builds did not write a durable snapshot that could be recovered retroactiv
 
 - After a table or alias, `WHERE`, `JOIN` and `LEFT JOIN` lead the list. After a
   joined table, expect `ON`/`USING` instead (except for cross and natural joins).
-  Table and column slots still prioritize matching names; typo/subsequence matches
-  are fallbacks. `WITH` declarations offer `AS (` after the name and `SELECT` at
+  Table and column slots prioritize exact names, prefixes, word starts and
+  contiguous interior matches (at least three characters). Typos and subsequences
+  remain fallbacks. `WITH` declarations offer `AS (` after the name and `SELECT` at
   the start of the body or main query.
   Accepting an unfinished keyword such as `SELECT`, `WHERE` or `JOIN` places the
   caret after its separator and opens suggestions for the next slot. Native table
@@ -898,6 +927,9 @@ In a multiline draft editor, **click once** to place the cursor. **Double-click*
 to select the word between whitespace boundaries (`orders.order_id` stays together).
 **Triple-click** to select the whole logical line, including indentation but not its
 newline, even if the line wraps on screen. Click and drag to select a custom range.
+In the SQL query pane, **Shift+Tab** moves the current line or selected lines to
+the previous indent stop using the active dialect's **Indent size**. One undo
+restores the indentation and selection. Forms keep their usual Shift+Tab navigation.
 
 **Format SQL** (**Ctrl+Shift+F**) formats the selection or whole SQL draft in one
 undo step, in both the query and function editors. Open **Settings → Code
@@ -912,12 +944,19 @@ your draft.
 function SQL after a brief typing pause with that dialect's profile. Each format
 is undoable; opening or restoring a draft does not format it.
 
-The default keeps existing case, uses four spaces, and wraps SELECT lists at
-five items, including inside CTEs and subqueries. Formatting does not execute or
-translate SQL. Casing leaves quoted names, literals, comments, and parameters
-alone. **Always use AS for aliases** makes existing aliases explicit; it does
-not invent new names. Unrecognized syntax is left alone when a change cannot be
-made safely.
+By default, **Collapse extra spaces** reduces runs of spaces or tabs between SQL
+tokens to one. It leaves existing compact expressions compact: choose **One
+space** under **Around operators** to turn `emp=123` into `emp = 123` as well.
+Operators, commas, and parentheses each have an override; **Preserve** keeps
+their existing horizontal spacing. **Break before predicates** controls whether
+`AND` and `OR` start a new line, including in a standalone `WHERE` clause.
+
+The default keeps existing case, uses four-space indentation, and wraps SELECT
+lists at five items. Formatting leaves literal text, quoted names, and comment
+contents intact. In an enabled dbt workspace, format the authored SQL directly:
+Jinja expressions keep their exact spelling, and formatting never renders a
+template, runs dbt, or executes SQL. **Always use AS for aliases** makes existing
+aliases explicit; it does not invent new names.
 
 Table names have a separate syntax color. **Find** selects literal matches;
 Enter / Shift+Enter moves forward / back and wraps.
@@ -932,10 +971,13 @@ folds that hide a match.
 |---|---|
 | Ctrl+Enter / F5 | Run SQL; reads are paged by default |
 | F8 | Cancel the pending connection or interrupt the running query |
+| Shift+F8 | Return to the most recent query error in the unchanged draft |
 | Ctrl+F in SQL | Find in the current draft; Esc closes Find |
 | Ctrl+Shift+F in SQL | Format the selection or whole draft |
+| Shift+Tab in a SQL query | Dedent the current line or selection |
 | F7 in SQL | Collapse or expand all sections |
 | Shift+F7 in SQL | Toggle the section at the caret's line |
+| F9 / F12 in SQL | Inspect a field or relation / jump to a known relation definition |
 | Shift+F5 | Run one guarded read-only statement |
 | Ctrl+Shift+F5 | Explicit native execution instead of guarded paging |
 | Ctrl+Right / Ctrl+Left in a result grid | Fetch next / previous page |
@@ -943,7 +985,7 @@ folds that hide a match.
 | Ctrl+N | New query; new conversation when conversation tabs have focus |
 | Ctrl+O | Add PostgreSQL, Cloudflare D1 or local Parquet |
 | Ctrl+, | Settings |
-| Ctrl+J | Focus recent conversation tabs |
+| Ctrl+J | Open conversations and focus recent tabs |
 | Ctrl+R in function mode | Save and run function preview |
 | Ctrl+Space | Open local SQL completion |
 | F4 / Ctrl+Shift+Space | Request AI completion |
@@ -1073,6 +1115,11 @@ neither path executes SQL. To authorize one immediate workspace function save, s
 `Save function NAME` as its own message. Other function proposals remain available
 for review and manual saving without opening the function form.
 
+For generated queries, dbt models, and SQL edits, the assistant is instructed to
+use short, distinct relation aliases, qualify columns, and give computed outputs
+concise names. Inline proposals reuse aliases already in scope. These are
+generation instructions, not a rewrite of your SQL or your model's output names.
+
 Schema discovery returns table names and column counts, not the full catalog of
 columns. The `schema` tool takes `query` to find tables or `table` to retrieve
 typed columns. With `table` set, `query` filters column names. A `next_offset`
@@ -1136,12 +1183,15 @@ Streaming, questions, steering, cancellation, source/definition guards and saved
 chat history remain available. No app HTTP server or browser is involved.
 
 Recent conversations appear as closable tabs with status-colored dots. Hover over a
-tab to read its full title, target, and status. Ctrl+J focuses the strip; arrows
-navigate, Enter selects, and Delete/Ctrl+W closes a tab. Closing or switching tabs retains its draft, history and background request.
-You can also open or create another page while a chat uses tools. Its reply and proposal
-stay with the originating chat; another page is never edited. Select the conversation to
-return to its page and review the proposal. History reopens closed chats. Permanent
-deletion cancels the request. Conversations remain source-scoped.
+tab to read its full title, target, and status. Ctrl+J opens conversations and
+focuses the strip; arrows navigate, Enter selects, and Delete/Ctrl+W closes a
+tab. Closing the last open chat for the current target leaves a fresh composer
+ready to type. Closed chats retain their drafts, history, and background requests.
+You can open another page while a chat reads context and prepares its proposal.
+Auto-Apply and an immediately requested function save require that chat to be
+selected, visible, and still on its unchanged target. Returning to the chat does
+not auto-apply a pending proposal. History reopens closed chats; permanent deletion
+cancels the request. Conversations remain source-scoped.
 
 Choose **Usage** in the assistant, or view **Settings → AI providers**, for the
 current workspace's cumulative chat, inline completion and utility statistics.

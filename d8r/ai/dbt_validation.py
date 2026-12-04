@@ -14,9 +14,10 @@ from d8r.dbt_index import _tags
 _TEXT_LITERAL = "'{{ dbt.escape_single_quotes(var(\"name\") | string) }}'"
 JINJA_GUIDANCE = (
     "In dbt SQL, use standalone relation expressions such as {{ ref('model') }} and "
-    "{{ source('schema', 'table') }} without SQL quotes around the braces. Single or double "
-    "quotes inside a Jinja call are both valid. Use {{ var('name') }} directly for a trusted "
-    "SQL expression or numeric value. For a text literal, explicitly escape its contents: "
+    "{{ source('schema', 'table') }} without SQL quotes around the braces. Put the short SQL alias "
+    "after the closing braces (FROM {{ ref('orders') }} AS o); never abbreviate the ref or source name. "
+    "Single or double quotes inside a Jinja call are both valid. Use {{ var('name') }} directly for "
+    "a trusted SQL expression or numeric value. For a text literal, explicitly escape its contents: "
     + _TEXT_LITERAL + ". Preserve intentional interpolation, filters and raw blocks."
 )
 _CALL = re.compile(r"\{\{[-+]?\s*(?:ref|source|var)\s*\(")
@@ -85,7 +86,7 @@ def _check_query_literals(sql: str, dialect: str) -> None:
         fragment = sql[start:stop]
         tag = next(_tags(fragment), None)
         if tag is None:
-            continue
+            raise DbtJinjaError("The dbt Jinja is too complex to validate offline. Simplify the expression.")
         closing = openings[start]
         try:
             _DbtParser(_JINJA, fragment[:tag.end]).parse()

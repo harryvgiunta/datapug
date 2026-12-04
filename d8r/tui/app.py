@@ -63,7 +63,7 @@ from d8r.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_cur
                          discover_dbt_project, prepare_dbt_run)
 from d8r.dbt_vars import PROJECT_YAML
 from d8r.engine import POSTGRES_VERSION, DataSource, postgres_definition
-from d8r.sql import ColumnDef, SqlError, format_parameters
+from d8r.sql import ColumnDef, SqlError, format_parameters, line_column
 from d8r.themes import COZY_PASTEL
 from d8r.yaml_form import YamlFormError
 
@@ -75,6 +75,7 @@ from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, D
                   DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring
 from .dbt_setup import DbtSetupScreen
+from .editing import dedent_lines
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
@@ -94,6 +95,15 @@ from . import splash
 
 KEY_HINTS = "ctrl+enter run · F8 cancel · ctrl+f find · ctrl+k SQL preview · ctrl+space complete · F4 AI complete · ctrl+comma settings · \\ actions · ctrl+q quit"
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryInput:
+    sql: str
+    dbt_path: str
+    start: int
+    end: int
+    cte_prefix: tuple[int, int] | None = None
 
 
 @dataclass
@@ -328,6 +338,7 @@ class D8RApp(App):
         Binding("shift+f5", "run(True)", "Read-only page", priority=True),
         Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True),
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False),
+        Binding("shift+f8", "go_to_run_error", "Go to query error", show=False),
         Binding("ctrl+f", "find_sql", "Find in SQL", priority=True, show=False),
         Binding("ctrl+shift+f", "format_sql", "Format SQL", priority=True, show=False),
         Binding("f7", "query_sections", "Collapse or expand all SQL sections", priority=True, show=False),
@@ -347,11 +358,11 @@ class D8RApp(App):
         Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
-        Binding("f12", "dbt_definition", "Open dbt definition", show=False),
+        Binding("f12", "dbt_definition", "Open relation definition", show=False),
         Binding("shift+f12", "dbt_references", "Find dbt references", show=False),
         Binding("f2", "dbt_rename", "Rename dbt model", show=False),
         Binding("shift+f2", "dbt_rename_column", "Rename dbt output column", show=False),
-        Binding("f9", "dbt_inspect", "Inspect schema or CTE", show=False),
+        Binding("f9", "dbt_inspect", "Inspect SQL at caret", show=False),
         Binding("shift+f9", "dbt_expand_star", "Expand dbt SELECT *", show=False),
         Binding("ctrl+comma", "settings", "Settings", priority=True),
     ]
@@ -499,6 +510,8 @@ class D8RApp(App):
                             yield Button("Show Page Details", id="page-details-toggle", compact=True)
                             yield Button("Reconnect", id="reconnect-source", compact=True)
                         yield PageDetails(self, id="page-details")
+                        yield Button("Go to query error", id="go-to-run-error", compact=True,
+                                     tooltip=binding_tooltip(self.BINDINGS, "go_to_run_error"))
                         with Horizontal(id="dbt-file-bar"):
                             badge = Static("dbt project file", id="dbt-file-badge", markup=False)
                             badge.tooltip = "This page is linked to a dbt project file in both editor views."
@@ -788,7 +801,7 @@ class D8RApp(App):
             self._workspace_write_pending = True
             if not self._workspace_writer_running:
                 self._workspace_writer_running = True
-                self.run_worker(self._write_idle_workspace(), group="workspace-autosave", exit_on_error=False)
+                self.run_worker(self._write_idle_workspace, group="workspace-autosave", exit_on_error=False)
 
     async def _write_idle_workspace(self) -> None:
         try:
@@ -1209,18 +1222,20 @@ class D8RApp(App):
         editor.parent.query_one(CommandPalette).close()
         self.query_one(FindBar).open(editor, from_toolbar=from_toolbar)
 
+    def action_dedent_sql(self) -> None:
+        editor = self.editor
+        dedent_lines(editor, self.session.formatting_profile(editor.dialect).indent_size)
+
     @on(Button.Pressed, "#format-query")
     def action_format_sql(self) -> None:
         editor = self.active_sql_editor()
         if editor.file_format != "sql" or editor.read_only:
             return
-        if editor.dbt_template:
-            self._set_status("Switch to SQL before using the SQL formatter on a dbt template")
-            return
         self.query_one(FindBar).close(restore_focus=False)
         editor.parent.query_one(CommandPalette).close()
         try:
-            changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect))
+            changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect),
+                                    dbt_template=editor.dbt_template)
         except ValueError as exc:
             self._set_status(str(exc))
         else:
@@ -1337,6 +1352,8 @@ class D8RApp(App):
     @on(TextArea.Changed, "#editor")
     def _ai_document_changed(self) -> None:
         if self._workspace_ready and self.is_running and not self._closing:
+            if not self.editor.has_run_highlight:
+                self.query_one("#go-to-run-error").remove_class("located")
             self._sync_dbt_controls()
             if self.inline_git:
                 self.inline_git.changed()
@@ -1641,8 +1658,10 @@ class D8RApp(App):
         if action == "toggle_yaml_form":
             return self._workspace_ready and not self._modal_open() and self._can_edit_yaml()
         if action == "dbt_definition":
-            return (self._workspace_ready and not self.function_mode and not self._modal_open()
-                    and self.screen.focused is self.editor and self.editor.dbt_navigation)
+            if not self._workspace_ready or self._modal_open():
+                return False
+            editor = self.active_sql_editor()
+            return self.screen.focused is editor and (editor.file_format == "sql" or bool(self._dbt_home))
         if action == "dbt_references":
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_home)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
@@ -1655,8 +1674,14 @@ class D8RApp(App):
         if action in {"dbt_rename", "dbt_rename_column", "dbt_expand_star"}:
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_file)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
+        if action == "go_to_run_error":
+            return (self._workspace_ready and not self._modal_open() and not self.function_mode
+                    and self.editor.has_run_highlight)
         if action == "cancel_operation":
             return (self._connection_progress is not None or self._query_runner.running) and not self._modal_open()
+        if action == "dedent_sql":
+            return (self._workspace_ready and not self._modal_open() and not self.function_mode
+                    and self.focused is self.editor and self.editor.file_format == "sql" and not self.editor.read_only)
         if action in {"find_sql", "format_sql", "query_sections"}:
             if not self._workspace_ready or self._modal_open():
                 return False
@@ -1728,17 +1753,18 @@ class D8RApp(App):
     def _run_query_clicked(self) -> None:
         self.action_run()
 
-    def _selected_query(self) -> tuple[str, str, bool]:
+    def _selected_query(self) -> _QueryInput:
         editor = self.editor
         document = editor.text
         if editor.selection.is_empty:
-            return document, self._dbt_query_path, False
+            return _QueryInput(document, self._dbt_query_path, 0, len(document))
         start, end = sorted(editor.document.get_index_from_location(loc) for loc in editor.selection)
         cte = selected_cte_query(document, start, end, dialect=self.session.dialect, dbt=editor.dbt_template)
         if cte is not None:
-            return cte, "", True
+            return _QueryInput(cte.sql, "", start, end, cte.prefix)
         # A fragment cannot borrow a complete model's compiled artifact.
-        return document[start:end], self._dbt_query_path if start == 0 and end == len(document) else "", False
+        path = self._dbt_query_path if start == 0 and end == len(document) else ""
+        return _QueryInput(document[start:end], path, start, end)
 
     def action_run(self, paged_read: bool | None = None) -> None:
         """Capture this submission and reserve the session before dispatching it."""
@@ -1758,17 +1784,18 @@ class D8RApp(App):
         dbt_home = self._dbt_home
         dbt_preview = self._dbt_preview_key()
         try:
-            document, dbt_path, cte = self._selected_query()
+            query = self._selected_query()
         except SqlError as exc:
             self._set_status(f"Not executed · {exc}")
             return
-        if cte:
+        if query.cte_prefix is not None:
             paged_read = True
+        page, revision = self._document_identity, self.editor.draft_revision
         self.submit_sql(self.session.source, "Query",
-                        lambda source, stop: self.session.run_all(document, paged_read=paged_read, cancel_event=stop,
-                                                                  source=source, dbt_home=dbt_home, dbt_path=dbt_path,
+                        lambda source, stop: self.session.run_all(query.sql, paged_read=paged_read, cancel_event=stop,
+                                                                  source=source, dbt_home=dbt_home, dbt_path=query.dbt_path,
                                                                   dbt_preview=dbt_preview),
-                        self._publish_run)
+                        lambda source, outcomes: self._publish_run(source, outcomes, query, page, revision))
 
     def submit_sql(self, source: DataSource, label: str, work: Callable[[DataSource, Event], T],
                    publish: Callable[[DataSource, T], None], *, reconnect: bool = True) -> None:
@@ -1844,13 +1871,63 @@ class D8RApp(App):
         self.submit_sql(self.session.source, "Schema refresh", lambda source, stop: self.session.reload_schema(source),
                         refreshed)
 
-    def _publish_run(self, source: DataSource, outcomes: list[RunOutcome]) -> None:
+    @on(Button.Pressed, "#go-to-run-error")
+    def action_go_to_run_error(self) -> None:
+        if not self.function_mode:
+            self.editor.reveal_run_error(move_caret=True)
+
+    def _clear_run_error(self) -> None:
+        self.editor.clear_run_highlight()
+        self.query_one("#go-to-run-error").remove_class("located")
+
+    def _locate_run_error(self, outcome: RunOutcome, query: _QueryInput, page: str, revision: int) -> str:
+        diagnostic = outcome.diagnostic
+        if diagnostic is None:
+            return ""
+        generated = ""
+        mapped = None
+        if query.cte_prefix is not None and diagnostic.exact and diagnostic.start is not None and diagnostic.end is not None:
+            lo, hi = query.cte_prefix
+            if 0 <= diagnostic.start < hi - lo and diagnostic.start <= diagnostic.end <= hi - lo:
+                mapped = (lo + diagnostic.start, lo + diagnostic.end)
+            else:
+                row, column = line_column(query.sql, diagnostic.start)
+                generated = f"Generated CTE SQL line {row}, column {column}. "
+        if (self._document_identity != page or self.editor.draft_revision != revision or self.function_mode):
+            return generated + "Editor changed since Run; location not shown."
+        if mapped is not None:
+            start, end = mapped
+            exact, target = True, "error"
+        elif query.cte_prefix is not None:
+            # The appended SELECT and errors without a position only identify the chosen CTE.
+            start, end, exact = query.start, query.end, False
+            target = "selected CTE (generated SQL)"
+        elif diagnostic.start is not None and diagnostic.end is not None:
+            start, end = query.start + diagnostic.start, query.start + diagnostic.end
+            exact = diagnostic.exact
+            target = "error" if exact else "failed statement"
+        else:
+            return "Editor location unavailable."
+        row, column = self.editor.mark_run_error(start, end, exact=exact)
+        location = f"{target} · editor line {row + 1}, column {column + 1}"
+        button = self.query_one("#go-to-run-error", Button)
+        button.label = f"Go to {location}"
+        button.add_class("located")
+        return f"{generated}At Run: {location}"
+
+    def _publish_run(self, source: DataSource, outcomes: list[RunOutcome], query: _QueryInput,
+                     page: str, revision: int) -> None:
         if self.session.source is not source:
             return
+        self._clear_run_error()
+        failed = outcomes[-1]
+        if failed.error and (location := self._locate_run_error(failed, query, page, revision)):
+            # Keep the coordinates with the historical result, not a live link into a later draft.
+            outcomes[-1] = replace(failed, error=f"{failed.error}\n{location}")
         outcome = outcomes[0]
         self._render_results(outcome)
         # Closing a single result is not a preference to hide future runs.
-        if self.session.pane_visibility["results"]:
+        if self.session.pane_visibility["results"] or failed.error:
             self.set_pane("results", True)
         self._refresh_history()
         # Rollback or a partially successful document may also change tables.
@@ -1866,6 +1943,9 @@ class D8RApp(App):
         if self.session.workspace_error:
             self.notify(self.session.workspace_error, title="History could not be saved", severity="error", timeout=15)
         self._open_data_tabs(outcomes[1:])
+        if self.editor.has_run_highlight:
+            # Opening Results and the navigation button can shrink the editor viewport.
+            self.call_after_refresh(self.editor.reveal_run_error)
 
     @on(Button.Pressed, "#explain-query")
     def action_explain(self) -> None:
@@ -1879,7 +1959,7 @@ class D8RApp(App):
             self._set_status("Connect to PostgreSQL to inspect query plans.")
             return
         try:
-            document, dbt_path, _ = self._selected_query()
+            query = self._selected_query()
         except SqlError as exc:
             self._set_status(f"Not explained · {exc}")
             return
@@ -1887,7 +1967,7 @@ class D8RApp(App):
         dbt_preview = self._dbt_preview_key()
         self.palette.close()
         self.submit_sql(source, "Explain query", lambda target, stop: self.session.explain_query(
-            target, document, dbt_home=dbt_home, dbt_path=dbt_path, dbt_preview=dbt_preview, cancel_event=stop),
+            target, query.sql, dbt_home=dbt_home, dbt_path=query.dbt_path, dbt_preview=dbt_preview, cancel_event=stop),
             lambda target, result: self._publish_query_plan(target, page, result), reconnect=False)
 
     def _publish_query_plan(self, source: DataSource, page: str, result: dict) -> None:
@@ -2138,7 +2218,6 @@ class D8RApp(App):
         self._sync_yaml_view()
         home = self._dbt_home
         self.git_badge.set_project(home, self._workspace_key)
-        editor.dbt_navigation = bool(home)
         dbt_template = enabled and sql and not preview and has_query_jinja(
             editor.text, dialect=self.session.dialect, dbt_file=link is not None)
         if dbt_template and not editor.dbt_template:
@@ -3188,12 +3267,16 @@ class D8RApp(App):
             self._set_status(str(exc))
 
     def action_dbt_definition(self, offset: int | None = None) -> None:
-        if self._modal_open() or self.function_mode or not self._dbt_home:
+        if self._modal_open() or not self._workspace_ready:
+            return
+        if self.dbt_authoring.open_definition(offset):
+            return
+        editor = self.active_sql_editor()
+        if (self.function_mode or not self._dbt_home or editor.file_format != "sql"
+                or offset is None and not editor.selection.is_empty):
             return
         if offset is None:
-            offset = self.editor.document.get_index_from_location(self.editor.cursor_location)
-        if self.dbt_authoring.open_definition(offset) or self.editor.file_format != "sql":
-            return
+            offset = editor.document.get_index_from_location(editor.cursor_location)
         document = self.editor.text
         home = self._dbt_home
         try:
@@ -3339,12 +3422,10 @@ class D8RApp(App):
         """Reveal recent conversations without changing the query document."""
         if self._modal_open():
             return
-        if not self.update_settings(panes={"ai": True}):
-            return
         self.palette.close()
-        self._refresh_splitters()
-        self.ai_chats.refresh_conversations()
-        self.query_one(ConversationTabs).focus()
+        self.ai_panel.open()
+        if self.ai_panel.display:
+            self.query_one(ConversationTabs).focus()
 
     @on(ConversationTabs.Selected)
     def _conversation_selected(self, event: ConversationTabs.Selected) -> None:
@@ -3509,7 +3590,9 @@ class D8RApp(App):
                        if tab["source"] == self._workspace_key and not tab["pinned"]]:
             self._remove_data_tab(tab_id)
         for outcome in outcomes:
-            self._append_data_tab(outcome)
+            tab_id = self._append_data_tab(outcome)
+            if outcome.error:
+                self.query_one("#result-tabs", TabbedContent).active = tab_id
         self._sync_data_tabs()
         self._fit_result_tabs()
 
@@ -3520,6 +3603,7 @@ class D8RApp(App):
         table = ResultsTable(id=f"data-{tab_id}", classes="data-table", session=self.session, zebra_stripes=True, cursor_type="cell")
         pane = TabPane(
             "Results",
+            *([Static(outcome.error, classes="data-error", markup=False)] if outcome.error else []),
             table,
             Static(outcome.status, classes="data-status", markup=False),
             id=tab_id,
@@ -3712,6 +3796,8 @@ class D8RApp(App):
         self._set_status(f"Connection updated · {source.display}")
 
     def _show_registered_source(self, source: DataSource, function_key: str, *, activate: bool) -> None:
+        if self.session.source is source:
+            self._clear_run_error()
         self.function_editor.retarget(source, function_key)
         with self.prevent(Select.Changed):
             self.query_one("#source-select", Select).set_options(self._source_options())
@@ -3770,6 +3856,58 @@ class D8RApp(App):
             self._cancel_connection()
         return True
 
+    def reveal_catalog_relation(self, name: str) -> bool:
+        """Reveal a bound table in the cached tree without selecting/inserting it or reading rows."""
+        source = self.session.source
+        if (self._closing or self._modal_open() or name not in source.datasets
+                or self.function_mode and self.function_editor.source_id != self.session.active_id):
+            return False
+        parents = []
+        seen = {name}
+        relation = name
+        while (parent := source.datasets[relation].get("partition_parent")) in source.datasets:
+            if parent in seen:
+                return False
+            parents.append(parent)
+            seen.add(parent)
+            relation = parent
+
+        tree = self.query_one("#schema-tree", Tree)
+        root = tree.root
+        branch = root
+        for relation in (*reversed(parents), name):
+            node = next((n for n in branch.children if n.data and n.data.get("kind") == "dataset"
+                         and n.data["name"] == relation), None)
+            if node is None:
+                return False
+            self._populate_dataset(node)
+            if not node.is_expanded:
+                node.expand()
+            if relation != name:
+                branch = next((n for n in node.children if n.data and n.data.get("kind") == "schema_group"
+                               and n.data["name"] == "Partitions"), None)
+                if branch is None:
+                    return False
+                branch.expand()
+        if not self.pane_visible("schema"):
+            if not self.update_settings(panes={"schema": True}):
+                return False
+            self.set_pane("schema", True)
+        tabs = self.query_one(ExplorerTabs)
+        tabs.active = "tab-schema"
+        root.expand()
+        editor = self.active_sql_editor()
+        revision = editor.draft_revision
+
+        def focus_relation() -> None:
+            if (not self._closing and not self._modal_open() and tabs.active == "tab-schema" and tree.root is root
+                    and self.session.source is source and self.active_sql_editor() is editor and editor.draft_revision == revision):
+                tree.move_cursor(node)
+                tree.focus()
+
+        self.call_after_refresh(focus_relation)
+        return True
+
     @on(Tree.NodeExpanded, "#schema-tree")
     def _dataset_expanded(self, event: Tree.NodeExpanded) -> None:
         """Populate expanded catalog branches without database I/O."""
@@ -3778,9 +3916,15 @@ class D8RApp(App):
         if data.get("kind") == "catalog_group":
             expand_catalog_group(node)
             return
-        if data.get("kind") != "dataset" or data.get("loaded"):
+        if data.get("kind") != "dataset":
             if data.get("kind") == "column" and not data.get("loaded"):
                 self._inspect_column(node)
+            return
+        self._populate_dataset(node)
+
+    def _populate_dataset(self, node) -> None:
+        data = node.data
+        if data.get("loaded"):
             return
         node.remove_children()
         table = self.session.schema.table_by_name(data["name"])
@@ -4032,7 +4176,7 @@ class D8RApp(App):
         self._dbt_autosave_text = ""
         self.editor.load_text(document)
         self._sync_dbt_controls()
-        self.palette.close()
+        self.palette.page_restored(self.editor)
         self.editor.focus()
         self.ai_panel.target_changed()
         self._set_status("Query page opened · nothing executed")

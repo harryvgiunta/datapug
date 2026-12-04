@@ -206,6 +206,7 @@ class _CompletionTarget:
     ai_completion: bool
     allow_schema: bool
     dbt_project: str | None
+    dbt_file: str
     document_load: int
     dismissal: int
     provider_revision: int
@@ -320,6 +321,8 @@ class CommandPalette(OptionList):
         with self.session.target_source(self.source_id):
             source = self.session.source
             schema = self.session.schema
+            dbt_project = (self.session.dbt_project_dir if self.workspace_actions and self.session.dbt_enabled
+                           and not getattr(self.app, "function_mode", False) else None)
             target = _CompletionTarget(
                 source=source, schema=schema, source_identity=id(source), schema_identity=id(schema),
                 parameters=self._parameters(), provider=self.session.ai_config,
@@ -328,8 +331,7 @@ class CommandPalette(OptionList):
                 function_mode=getattr(self.app, "function_mode", False),
                 intellisense=self.session.intellisense, ai_completion=self.session.ai_completion,
                 allow_schema=self.session.ai_allow_schema_refreshes,
-                dbt_project=(self.session.dbt_project_dir if self.workspace_actions and self.session.dbt_enabled
-                             and not getattr(self.app, "function_mode", False) else None),
+                dbt_project=dbt_project, dbt_file=getattr(self.app, "_dbt_query_path", "") if dbt_project else "",
                 document_load=getattr(editor, "document_load_serial", 0), dismissal=self._close_generation,
                 provider_revision=self.session.ai_provider_revision,
             )
@@ -554,7 +556,8 @@ class CommandPalette(OptionList):
                     dialect=source.dialect, server_version=source.server_version,
                     schema=self.session.schema, parameters=self._parameters(),
                     allow_schema=self.session.ai_allow_schema_refreshes,
-                    metadata_cache_info=self.session.schema_cache_info(), dbt_enabled=bool(snapshot.target.dbt_project))
+                    metadata_cache_info=self.session.schema_cache_info(), dbt_enabled=bool(snapshot.target.dbt_project),
+                    dbt_file=bool(snapshot.target.dbt_file))
                 config = self.session.ai_config
             keys = self.session.completion_keys
             toggle = key_label(keys["completion_toggle"])
@@ -838,6 +841,7 @@ class EditorPane(Vertical):
             )
         ),
         Binding("tab", "palette_tab", "Accept suggestion (alternate)", show=False, priority=True),
+        Binding("shift+tab", "app.dedent_sql", "Dedent SQL lines", show=False),
         Binding("ctrl+space", "complete_local", "SQL completion", show=False, priority=True),
         Binding("ctrl+shift+space,f4", "complete_ai", "AI completion", show=False, priority=True),
         Binding("alt+up", "scroll_details(-3)", "Scroll completion details up", show=False, priority=True),

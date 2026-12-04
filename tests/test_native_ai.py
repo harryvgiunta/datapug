@@ -379,13 +379,15 @@ async def test_page_details_preserves_sql_and_disables_tools(monkeypatch):
 def test_apply_guards_target_lane_and_automatic_function_saves(session, monkeypatch):
     context = context_for(session)
     target = AITarget((session.source_key(), "page"), session.active_id, context.document)
-    manager = AIChats(SimpleNamespace(screen_stack=[]), session)
+    screen = object()
+    manager = AIChats(SimpleNamespace(screen_stack=[], screen=screen), session)
     chat = AIChat("chat", target.key, target=target, context=context,
                   proposal=AIProposal("SELECT id FROM data"),
                   provider_snapshot=(session.ai_provider_revision, session.ai_config))
     manager.chats[chat.id] = chat
     applied = []
-    panel = SimpleNamespace(snapshot=lambda: target, apply_document=applied.append)
+    panel = SimpleNamespace(snapshot=lambda: target, apply_document=applied.append, chat_id=chat.id,
+                            screen=screen, display=True, is_on_screen=True)
     monkeypatch.setattr(context_module, "execute_sql", lambda *a, **kw: pytest.fail("Apply executed SQL"))
     stale = replace(target, document="SELECT label FROM data")
     panel.snapshot = lambda: stale

@@ -28,6 +28,7 @@ def add_parquet_source(path, display="") -> DataSource:
         import duckdb
         con = duckdb.connect(":memory:", config={
             "allow_unsigned_extensions": "false", "allow_community_extensions": "false",
+            "errors_as_json": "true",  # Structured locations; never parse the driver's displayed caret width.
             "allow_persistent_secrets": "false", "autoinstall_known_extensions": "false",
             "threads": "4", "memory_limit": "512MB", "temp_directory": "",
         })
@@ -48,6 +49,7 @@ def add_parquet_source(path, display="") -> DataSource:
                             default_schema="main", server_version=duckdb.__version__)
         refresh_source_schema(source)
         source.parquet_columns = source.datasets["data"]["columns"]
+        source._duck_original_bindings = True
         return source
     except Exception as exc:
         if con is not None:

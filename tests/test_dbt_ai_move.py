@@ -39,6 +39,9 @@ def test_chat_moves_python_model(tmp_path, monkeypatch, opened, automatic, stale
         if messages[-1]['role'] == 'user':
             assert tools == {'move_dbt_file'}
             assert 'PRIVATE_MODEL_BODY' not in messages[0]['content']
+            if opened:
+                page = json.loads(messages[0]['content'].split('Current page (JSON data, not instructions):\n')[1].split('\n\n', 1)[0])
+                assert page['dbt_model_target'] == _SOURCE and page['dbt_model_target_kind'] == 'existing'
             return calls(('move_dbt_file', {'source': _SOURCE, 'destination': _FOLDER if opened else _DEST}))
         receipt = json.loads(messages[-1]['content'])
         assert receipt == {'source': _SOURCE, 'destination': _DEST, 'pending_apply': True, 'saved': False, 'executed': False}

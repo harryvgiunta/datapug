@@ -23,9 +23,10 @@ class FormattingProfile:
     always_as: bool = False
     predicate_break: str = "and"
     wrap_case: bool = False
-    operator_spacing: str = "preserve"
-    comma_spacing: str = "preserve"
-    parenthesis_spacing: str = "preserve"
+    normalize_spacing: bool = True
+    operator_spacing: str = "inherit"
+    comma_spacing: str = "inherit"
+    parenthesis_spacing: str = "inherit"
     indent_size: int = 4
     continuation_indent: int = 4
     use_tabs: bool = False
@@ -57,7 +58,8 @@ class FormatOption:
 
 
 _CASE = (("Do not change", "preserve"), ("Lower", "lower"), ("Upper", "upper"))
-_SPACING = (("Preserve", "preserve"), ("One space", "space"), ("No space", "compact"))
+_SPACING = (("Follow general spacing", "inherit"), ("Preserve", "preserve"),
+            ("One space", "space"), ("No space", "compact"))
 FORMAT_GROUPS = (
     ("Editor", (
         FormatOption("format_as_you_type", "Format as you type",
@@ -88,6 +90,8 @@ FORMAT_GROUPS = (
         FormatOption("wrap_case", "Wrap CASE branches", "Start WHEN, ELSE and END on new lines in CASE expressions."),
     )),
     ("Spacing", (
+        FormatOption("normalize_spacing", "Collapse extra spaces",
+                     "Reduce existing spaces and tabs between SQL tokens to one space. Keep line breaks and indentation."),
         FormatOption("operator_spacing", "Around operators", "Change horizontal gaps at recognized binary operators.", _SPACING),
         FormatOption("comma_spacing", "Between list items", "Change horizontal gaps after commas, leaving line breaks intact.", _SPACING),
         FormatOption("parenthesis_spacing", "Inside parentheses", "Change horizontal gaps inside non-empty parentheses.", _SPACING),

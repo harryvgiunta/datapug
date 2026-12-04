@@ -11,6 +11,8 @@ from d8r.sql import ColumnDef, FnDef, SchemaContext, TableDef
 from d8r.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
 from d8r.tui.session import Session
 
+pytestmark = pytest.mark.intellisense
+
 
 @pytest.fixture
 def schema():
@@ -351,7 +353,7 @@ def value_publication(schema, *, eligible=True, **target_change):
     target = _CompletionTarget(source=source, schema=schema, source_identity=id(source), schema_identity=id(schema),
                                parameters=(), provider=AIConfig(), page="page", function_draft="draft",
                                function_mode=False, intellisense=True, ai_completion=False, allow_schema=False,
-                               document_load=1, dismissal=0, provider_revision=0)
+                               dbt_project=None, dbt_file="", document_load=1, dismissal=0, provider_revision=0)
     snapshot = _CompletionSnapshot(target=target, document=original, caret=(0, len(original)), user_edit=1, selection=1)
     current = replace(snapshot, target=replace(target, **target_change), document=updated,
                       caret=(0, len(updated)), user_edit=2, selection=2)
@@ -369,7 +371,8 @@ def test_value_publication_survives_typing_same_physical_predicate(schema):
 
 @pytest.mark.parametrize("change", [{"source_identity": -1}, {"schema_identity": -1}, {"page": "next"},
                                     {"function_draft": "next"}, {"function_mode": True}, {"intellisense": False},
-                                    {"document_load": 2}, {"dismissal": 1}, {"provider_revision": 1}])
+                                    {"document_load": 2}, {"dismissal": 1}, {"provider_revision": 1},
+                                    {"dbt_project": "another"}, {"dbt_file": "models/another.sql"}])
 def test_value_publication_rejects_identity_load_and_dismissal_changes(schema, change):
     palette, snapshot, source, published = value_publication(schema, **change)
     assert not CommandPalette.values_ready(palette, snapshot, source, "public.dataset_symbol", "display_name")

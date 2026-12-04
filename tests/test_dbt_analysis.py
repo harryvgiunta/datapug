@@ -163,6 +163,7 @@ async def feedback_ready(app, pilot):
     assert app.dbt_authoring.current
 
 
+@pytest.mark.intellisense
 def test_typing_source_arguments_shows_project_names_without_accepting_macro(tmp_path, parquet_source):
     home = project(tmp_path)
     source(home)  # landing.orders
@@ -193,6 +194,7 @@ def test_typing_source_arguments_shows_project_names_without_accepting_macro(tmp
     asyncio.run(scenario())
 
 
+@pytest.mark.intellisense
 @pytest.mark.parametrize('source_fixture, fields', [
     ('parquet_source', ('id', 'label')),  # Cached main.data; no columns in sources.yml.
     ('d1_source', ('order_id', 'amount')),  # Declared dbt fields, not in the native catalog.
@@ -242,13 +244,14 @@ def test_jinja_left_join_completes_each_alias_before_where(tmp_path, request, so
     asyncio.run(scenario())
 
 
+@pytest.mark.intellisense
 @pytest.mark.parametrize(('marked', 'label', 'expected'), [
     ('''{{ source ("la|) }} join {{ ref("model") }}''', 'landing',
      '''{{ source ("landing", ) }} join {{ ref("model") }}'''),
     ("{{ source('landing', 'or|\nwhere status = 'active'", 'orders',
-     "{{ source('landing', 'orders')\nwhere status = 'active'"),
+     "{{ source('landing', 'orders') }}\nwhere status = 'active'"),
     ("{{ source('landing', 'or|; -- finish here", 'orders',
-     "{{ source('landing', 'orders'); -- finish here"),
+     "{{ source('landing', 'orders') }}; -- finish here"),
     ("{{ source('la|', 'old_table') }}", 'landing', "{{ source('landing', 'old_table') }}"),
 ])
 def test_source_completion_edits_only_the_authored_slot(tmp_path, marked, label, expected):
@@ -261,9 +264,12 @@ def test_source_completion_edits_only_the_authored_slot(tmp_path, marked, label,
     result = complete_dbt(index, text, len(before), manual=False)
     item, = result.items
     assert item.label == label
-    assert text[:result.context.start] + item.insert + text[result.context.end:] == expected
+    start = result.context.start if item.start is None else item.start
+    end = result.context.end if item.end is None else item.end
+    assert text[:start] + item.insert + text[end:] == expected
 
 
+@pytest.mark.intellisense
 @pytest.mark.parametrize(('marked', 'label', 'expected'), [
     ("SELECT * FROM {{ ref('sa^", 'sales_orders', "SELECT * FROM {{ ref('sales_orders') }} AS so^"),
     ("SELECT * FROM {{ ref(\"sa^\"  )\t-}} -- keep", 'sales_orders',
@@ -314,6 +320,7 @@ def test_ref_completion_replacement_and_caret(tmp_path, marked, label, expected)
     assert output[:caret] + '^' + output[caret:] == expected
 
 
+@pytest.mark.intellisense
 def test_ref_popup_accept_is_one_edit_and_leaves_caret_ready_to_join(tmp_path, parquet_source):
     home = project(tmp_path)
     put(home, 'models/sales_orders.sql', 'select 1 as id')
@@ -498,6 +505,7 @@ def test_cte_inspection_uses_the_bound_definition_and_output_names(dialect):
         ('outer_ref', outer, [('Key', 'integer'), ('details', '')]),
         ('"same name"', inner, [('other', 'integer')]),
         ('"same name"', inner, [('other', 'integer')]),
+        ('nested', f'(WITH {inner} SELECT * FROM "same name")', [('other', 'integer')]),
     ]
 
 

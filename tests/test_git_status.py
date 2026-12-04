@@ -189,6 +189,41 @@ def test_rename_from_profile_never_previews_either_side(repo):
     assert "Metadata only" in git_change_diff(root, status, row)
 
 
+def test_missing_project_file_never_exposes_profiles_or_former_artifacts(repo):
+    root, git = repo
+    config = put(root, 'dbt_project.yml', 'name: sample\ntarget-path: generated\n')
+    profile = put(root, 'profiles.yaml', 'old password\n')
+    artifact = put(root, 'generated/private.sql', 'sensitive SQL\n')
+    git('add', '.')
+    git('commit', '-qm', 'initial')
+    artifact.write_bytes(b'new sensitive SQL\n')
+    status = snapshot(root)
+    config.unlink()  # Disappeared after status was captured, before the preview.
+    change = next(row for row in status.changes if row.path == 'generated/private.sql')
+    assert 'exclusions' in git_change_diff(root, status, change)
+    git('add', '-u')
+    git('commit', '-qm', 'remove dbt project')
+    profile.write_bytes(b'new password\n')
+    status = snapshot(root)
+    assert 'Metadata only' in git_change_diff(root, status, status.changes[0])
+
+
+def test_saved_diff_accepts_joined_emoji_but_refuses_binary_and_cr_line_flood(repo):
+    root, git = repo
+    path = put(root, 'model.sql', 'select 1\n')
+    git('add', '.')
+    git('commit', '-qm', 'initial')
+    for contents in ('select \'\U0001f469\u200d\U0001f4bb\'', 'private\0bytes', 'a\r' * 2001):
+        path.write_bytes(contents.encode())
+        status = snapshot(root)
+        if contents.endswith('\r'):
+            with pytest.raises(DbtError, match='line limit'):
+                git_change_diff(root, status, status.changes[0])
+        else:
+            preview = git_change_diff(root, status, status.changes[0])
+            assert 'Metadata only' in preview if '\0' in contents else contents in preview
+
+
 def test_new_symlink_cannot_redirect_an_open_preview(repo, tmp_path):
     root, git = repo
     put(root, "model.sql", "baseline\n")

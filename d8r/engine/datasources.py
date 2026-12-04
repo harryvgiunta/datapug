@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import re
 import threading
 from time import perf_counter
 
 import psycopg
 
-from d8r.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, RoutineDef, quote_identifier, relation_name
+from d8r.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, RoutineDef, SqlError, lex_sql, quote_identifier, relation_name
 
 POSTGRES_VERSION = "18.7"
 _RUN_PROBE_SECONDS = 2.0
@@ -40,11 +41,12 @@ class _PostgresConnection(psycopg.Connection):
 
 
 class EngineError(ValueError):
-    """A safe, public execution or connection error."""
+    """Safe public failure; position is a one-based character in the submitted SQL (EOF allowed)."""
 
-    def __init__(self, message: str, *, sqlstate: str = "") -> None:
+    def __init__(self, message: str, *, sqlstate: str = "", position: int | None = None) -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
+        self.position = position
 
 
 @dataclass
@@ -72,6 +74,7 @@ class DataSource:
     workspace_id: str = ""  # Independent scope for an explicitly cloned connection.
     workspace_key: str = ""  # Original durable identity after an in-place edit.
     parquet_columns: tuple[ColumnDef, ...] | None = None  # Original file view at connect, never a session replacement.
+    _duck_original_bindings: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 def load() -> dict[str, DataSource]:
@@ -98,9 +101,24 @@ _SQL_ERRORS = {
     "42501": ("Permission denied", "Check privileges for the requested operation."),
     "25006": ("Read-only execution rejected a write", "Choose Run native SQL only if the write is intended."),
     "57014": ("Query cancelled or deadline exceeded", ""),
-    "25P02": ("Transaction is aborted; issue ROLLBACK", ""),
+    "25P02": ("Transaction is aborted; issue ROLLBACK", "An earlier statement failed. Roll back the transaction before submitting more commands."),
     "23505": ("Unique constraint violation", "Check for duplicate values in a unique or primary key."),
     "23503": ("Foreign key constraint violation", "Check that referenced rows exist and are not still referenced when deleting or updating them."),
+    "23502": ("Required column is null", "Supply a non-null value for every required column or use its declared default."),
+    "23514": ("Check constraint violation", "Review the table's CHECK conditions and the values supplied by this statement."),
+    "23P01": ("Exclusion constraint violation", "Check for conflicting values or overlapping ranges in the constrained columns."),
+    "21000": ("Unexpected number of values or rows", "Match the number of expressions to the target columns; scalar subqueries must return at most one row."),
+    "22001": ("Value too long", "Check the length of the input against the destination column's limit."),
+    "55P03": ("Database resource is locked", "Check competing transactions and release the conflicting lock before running the statement again."),
+    "40001": ("Transaction conflict", "Review concurrent changes and roll back an open failed transaction before deciding whether to rerun it."),
+    "40P01": ("Deadlock detected", "Roll back the failed transaction and check the order in which concurrent transactions acquire locks."),
+    "58P01": ("Source file unavailable", "Check that the source file still exists and is readable."),
+    "53300": ("Connection limit reached", "Close unused sessions or ask the database administrator to check available connections."),
+    "57P03": ("Source is not accepting connections", "Check the database service status and the selected connection settings."),
+    "08001": ("Source unavailable", "Check the selected source, database service status and connection settings."),
+    "3F000": ("Schema does not exist", "Check the schema name, quoted case and selected database."),
+    "42P02": ("Parameter is not defined", "Check each parameter reference and the values supplied to the statement."),
+    "42712": ("Relation name or alias used more than once", "Give each relation occurrence a distinct alias, including in self joins."),
     "28P01": ("Authentication failed", "Check the selected source credentials."),
 }
 
@@ -113,16 +131,152 @@ def _sql_error_message(state: str, suffix: str = "") -> str:
 _DUCK_ERROR_PATTERNS = tuple((re.compile(pattern), state) for pattern, state in (
     (r'Binder Error: Ambiguous reference to column name ', "42702"),
     (r'Binder Error: (?:column .{1,512} must appear in the GROUP BY clause|GROUP BY clause cannot contain aggregates|Aggregates cannot be present in a GROUP BY clause|Cannot mix aggregates with non-aggregated columns|aggregate function calls cannot be nested)', "42803"),
-    (r'Binder Error: (?:Referenced column .{1,512} not found in FROM clause|Values list .{1,512} does not have a column named)', "42703"),
+    (r'Binder Error: (?:Referenced column .{1,512} (?:not found in FROM clause|was not found because the FROM clause is missing)|(?:Table|Values list) .{1,512} does not have a column named)', "42703"),
     (r'(?:Catalog Error: Table with name .{1,512} does not exist|Binder Error: Referenced table .{1,512} not found)', "42P01"),
     (r'(?:Catalog Error: (?:Scalar|Aggregate|Table) Function with name .{1,512} does not exist|Binder Error: No function matches the given name and argument types)', "42883"),
     (r'Binder Error: (?:Cannot mix values of type|Cannot compare values of type|Cannot combine types|Cannot concatenate types)', "42804"),
+    (r'Binder Error: (?:table .{1,512} has [0-9]+ columns? but [0-9]+ values? were supplied|Set operations can only apply to expressions with the same number of result columns)', "21000"),
+    (r'Constraint Error: (?:Duplicate key .{1,512} violates (?:primary key|unique) constraint|PRIMARY KEY or UNIQUE constraint violation: duplicate key)', "23505"),
+    (r'Constraint Error: NOT NULL constraint failed:', "23502"),
+    (r'Constraint Error: CHECK constraint failed', "23514"),
+    (r'Constraint Error: Violates foreign key constraint', "23503"),
+    (r'TransactionContext Error: Current transaction is aborted', "25P02"),
+    (r'TransactionContext Error: Conflict on ', "40001"),
+    (r'IO Error: Could not set lock on file ', "55P03"),
+    (r'IO Error: (?:No files found that match the pattern|Cannot open file .{1,512}: No such file)', "58P01"),
 ))
 
 
-def _safe_error(exc: Exception, operation: str = "SQL execution", *, position_offset: int = 0) -> EngineError:
-    # Only real driver diagnostics qualify. Arbitrary exceptions are never read
-    # or stringified; DuckDB has no SQLSTATE, so classify bounded known formats.
+def _byte_position(sql: str, offset) -> int | None:
+    """Convert a zero-based native UTF-8 byte offset, rejecting split code points."""
+    if not isinstance(offset, str) or re.fullmatch(r'[0-9]{1,10}', offset) is None:
+        return None
+    index = int(offset)
+    if sql.isascii():
+        return index + 1 if index <= len(sql) else None
+    try:
+        data = sql.encode('utf-8')
+        if index <= len(data):
+            return len(data[:index].decode('utf-8')) + 1
+    except UnicodeError:
+        pass
+    return None
+
+
+def _duck_fields(raw: str) -> dict:
+    # Never parse large diagnostic payloads (which can include an entire query).
+    if len(raw) <= 16384:
+        _, sep, payload = raw.partition(' Error: ')
+        if sep and payload.startswith('{'):
+            try:
+                fields = json.loads(payload)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if isinstance(fields, dict) and isinstance(fields.get('exception_message'), str):
+                    return fields
+    return {}
+
+
+def _projection_position(fields, name):
+    # A flat list of bare identifiers and literals has no alias, expression,
+    # subquery or routine that could own a differently positioned error.
+    if (len(fields) % 2 == 0 or any(t.text != ',' for t in fields[1::2])
+            or any(t.kind not in {'word', 'string', 'number'} for t in fields[::2])):
+        return None
+    hits = [t for t in fields[::2] if t.kind == 'word' and t.text.casefold() == name.casefold()]
+    return hits[0].start + 1 if len(hits) == 1 and hits[0].text == name else None
+
+
+def _duck_projection_position(sql: str, message: str, datasets: dict) -> int | None:
+    """The relation API omits offsets. Corroborate a simple missing field with the native catalog."""
+    missing_from = re.fullmatch(r'Binder Error: Referenced column "(\w{1,128})" was not found because the FROM clause is missing', message)
+    match = re.fullmatch(r'Binder Error: Referenced column "(\w{1,128})" not found in FROM clause!\n'
+                         r'Candidate bindings: ("\w+"(?:, "\w+")*)', message)
+    if missing_from is None and match is None:
+        return None
+    tokens = [t for t in lex_sql(sql, dialect="duckdb") if t.kind not in {"comment", "whitespace"}]
+    if tokens and tokens[-1].text == ";":
+        tokens.pop()
+    if not tokens or tokens[0].text.upper() != 'SELECT':
+        return None
+    if missing_from is not None:
+        fields = tokens[1:]
+        name = missing_from[1]
+    else:
+        if (len(tokens) < 4 or tokens[-2].text.upper() != 'FROM' or tokens[-1].text.lower() != 'data'
+                or not (entry := datasets.get('data'))):
+            return None
+        columns = {column.name for column in entry['columns']}
+        name = match[1]
+        if name in columns or not all(candidate in columns for candidate in re.findall(r'"(\w+)"', match[2])):
+            return None
+        fields = tokens[1:-2]
+    return _projection_position(fields, name)
+
+
+def _duck_position(sql, fields, state, *, parsing):
+    if state == '42601':
+        # extract_statements' PostgreSQL-derived parser counts characters. The
+        # DuckDB binder and SQLite offsets below count UTF-8 bytes instead.
+        offset = fields.get('position')
+        if not parsing or not isinstance(offset, str) or not re.fullmatch(r'[0-9]{1,10}', offset):
+            return None
+        point = int(offset)
+        reason = fields['exception_message']
+        if reason == 'syntax error at end of input':
+            return point + 1 if point == len(sql) else None
+        token = re.fullmatch(r'syntax error at or near "(.{1,512})"', reason)
+        return point + 1 if token and sql.startswith(token[1], point) else None
+    position = _byte_position(sql, fields.get('position'))
+    if position is None:
+        return None
+    # A stored view or macro can report coordinates in its own definition. For
+    # binding errors corroborate the named token at the native offset; never
+    # search the caller's text for a plausible replacement location.
+    if state == '22P02':
+        # Confirm the rejected literal and cast in this SQL, not in a stored expression.
+        try:
+            tokens = [t for t in lex_sql(sql, dialect='duckdb') if t.kind not in {'comment', 'whitespace'}]
+        except SqlError:
+            return None
+        for i, token in enumerate(tokens):
+            if token.start != position - 1:
+                continue
+            if token.text.upper() == 'CAST' and i + 2 < len(tokens) and tokens[i + 1].text == '(':
+                literal = tokens[i + 2]
+            elif sql.startswith('::', token.start) and i:
+                literal = tokens[i - 1]
+            else:
+                return None
+            if literal.kind == 'string' and literal.text.startswith("'"):
+                value = literal.text[1:-1].replace("''", "'")
+                if fields['exception_message'].startswith(f"Could not convert string '{value}' to "):
+                    return position
+            break
+        return None
+    name = fields.get('name')
+    if not name and state in {'42702', '42703', '42P01', '42803', '42883'}:
+        match = re.match(r'(?:Ambiguous reference to column name |Referenced table |Table |column )"([^"\r\n]{1,512})"|No function matches the given name and argument types \'([\w$]+)\(', fields.get('exception_message', ''))
+        name = next((part for part in match.groups() if part is not None), None) if match else None
+    if not isinstance(name, str) or not name or len(name) > 512:
+        return None
+    try:
+        for token in lex_sql(sql, dialect='duckdb'):
+            if token.start >= position - 1:
+                if token.start == position - 1 and token.kind in {'word', 'quoted_identifier'}:
+                    actual = token.text if token.kind == 'word' else token.text[1:-1].replace('""', '"')
+                    if actual == name or (actual.isascii() and name.isascii() and actual.lower() == name.lower()):
+                        return position
+                break
+    except SqlError:
+        pass
+    return None
+
+
+def _safe_error(exc: Exception, operation: str = "SQL execution", *, sql: str | None = None,
+                position_offset: int = 0, source_start: int = 0, parsing=False, datasets: dict | None = None) -> EngineError:
+    # sql is the exact native command, and only supplied for caller-owned text.
     import duckdb
     import psycopg
 
@@ -130,15 +284,27 @@ def _safe_error(exc: Exception, operation: str = "SQL execution", *, position_of
         state = exc.sqlstate
         valid_state = isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) is not None
         suffix = f" [SQLSTATE {state}]" if valid_state else ""
-        position = exc.diag.statement_position
-        if (isinstance(position, str) and re.fullmatch(r"[0-9]{1,10}", position)
-                and position_offset < int(position) <= 2147483647):
-            suffix += f" at character {int(position) - position_offset}"
-        if valid_state and state in _SQL_ERRORS:
-            return EngineError(_sql_error_message(state, suffix), sqlstate=state)
-        return EngineError(f"{operation} failed" + suffix, sqlstate=state if valid_state else "")
+        raw_position = exc.diag.statement_position
+        position = None
+        if (sql is not None and isinstance(raw_position, str) and re.fullmatch(r'[0-9]{1,10}', raw_position)
+                and position_offset < int(raw_position) <= min(len(sql) + 1, 2147483647)):
+            position = source_start + int(raw_position) - position_offset
+            suffix += f" at character {position} of the executed SQL"
+        reason = state
+        if state == '42601':
+            primary = exc.diag.message_primary
+            if isinstance(primary, str) and len(primary) <= 128 and primary in {
+                'INSERT has more expressions than target columns', 'INSERT has more target columns than expressions',
+                'each UNION query must have the same number of columns', 'VALUES lists must all be the same length',
+            }:
+                reason = '21000'
+        message = _sql_error_message(reason, suffix) if valid_state and reason in _SQL_ERRORS else f"{operation} failed" + suffix
+        return EngineError(message, sqlstate=state if valid_state else "", position=position)
     if isinstance(exc, duckdb.Error):
         state = None
+        message = ''
+        raw = str(exc)
+        fields = _duck_fields(raw)
         if isinstance(exc, duckdb.ParserException):
             state = "42601"
         elif isinstance(exc, duckdb.ConversionException):
@@ -147,11 +313,22 @@ def _safe_error(exc: Exception, operation: str = "SQL execution", *, position_of
             state = "22003"
         elif isinstance(exc, duckdb.InterruptException):
             state = "57014"
-        elif isinstance(exc, (duckdb.BinderException, duckdb.CatalogException)):
-            message = str(exc)[:2048].split("\n", 1)[0]
+        elif isinstance(exc, (duckdb.BinderException, duckdb.CatalogException, duckdb.ConstraintException,
+                              duckdb.IOException, duckdb.TransactionException)):
+            message = raw[:2048] if not fields else raw.partition(' Error: ')[0] + ' Error: ' + fields['exception_message'][:2048]
             state = next((code for pattern, code in _DUCK_ERROR_PATTERNS if pattern.match(message)), None)
         if state is not None:
-            return EngineError(_sql_error_message(state), sqlstate=state)
+            position = (_duck_position(sql, fields, state, parsing=parsing)
+                        if sql is not None and fields and (parsing or datasets is not None) else None)
+            if (position is None and state == '42703' and sql is not None and len(raw) <= 2048
+                    and (not fields or datasets is None)):
+                # Even after DDL, a relation-free bare projection cannot have
+                # reached stored SQL. Never infer across a contradictory offset.
+                position = _duck_projection_position(sql, message, datasets or {})
+                if fields and position != _byte_position(sql, fields.get('position')):
+                    position = None
+            position = source_start + position - position_offset if position is not None and position > position_offset else None
+            return EngineError(_sql_error_message(state), sqlstate=state, position=position)
     return EngineError(f"{operation} failed")
 
 

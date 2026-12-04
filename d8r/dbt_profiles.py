@@ -4,7 +4,8 @@ from __future__ import annotations
 import ntpath
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Mapping
 
@@ -14,6 +15,19 @@ _PROFILE_LIMIT = 1024 * 1024
 _TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 
 
+def _profile_bytes(path: Path) -> bytes:
+    try:
+        if not path.is_file():
+            raise DbtError("Choose a directory containing profiles.yml, or the profiles.yml file itself.")
+        with path.open("rb") as handle:
+            content = handle.read(_PROFILE_LIMIT + 1)
+    except (OSError, RuntimeError):
+        raise DbtError("Cannot read profiles.yml. Check the Path to dbt Profiles setting.") from None
+    if len(content) > _PROFILE_LIMIT:
+        raise DbtError("profiles.yml exceeds the profile size limit.")
+    return content
+
+
 @dataclass(frozen=True)
 class DbtTarget:
     profile: str
@@ -21,6 +35,11 @@ class DbtTarget:
     name: str
     adapter: str
     database: str
+    profile_revision: bytes = field(repr=False)
+
+    def verify_profile(self) -> None:
+        if sha256(_profile_bytes(self.profiles_dir / "profiles.yml")).digest() != self.profile_revision:
+            raise DbtError("The dbt profile changed before launch. Reopen dbt Run and review its target.")
 
     def compile_hint(self, directory: Path) -> str:
         return (f"Choose dbt → Actions → Compile Project to refresh {directory.as_posix()} "
@@ -41,6 +60,7 @@ class DbtProfile:
     directory: Path
     default: str
     outputs: Mapping[str, _Output]
+    revision: bytes = field(repr=False)
 
     def select(self, override: str) -> DbtTarget:
         name = override or self.default
@@ -51,7 +71,7 @@ class DbtProfile:
         if not _TARGET_NAME.fullmatch(name) or name.endswith(".") or ntpath.isreserved(name):
             raise DbtError(f"Target {name!r} cannot be used as a local artifact directory name.")
         output = self.outputs[name]
-        return DbtTarget(self.name, self.directory, name, output.adapter, output.database)
+        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision)
 
     def suggest(self, source: Mapping) -> str:
         matches = [name for name, output in self.outputs.items()
@@ -91,12 +111,7 @@ class DbtTargetSettings:
             path = directory / "profiles.yml"
             if not path.exists() and not (required or os.environ.get("DBT_PROFILES_DIR")):
                 return None
-            if not path.is_file():
-                raise DbtError("Choose a directory containing profiles.yml, or the profiles.yml file itself.")
-            with path.open("rb") as handle:
-                content = handle.read(_PROFILE_LIMIT + 1)
-            if len(content) > _PROFILE_LIMIT:
-                raise DbtError("profiles.yml exceeds the profile size limit.")
+            content = _profile_bytes(path)
         except (OSError, RuntimeError):
             raise DbtError("Cannot read profiles.yml. Check the Path to dbt Profiles setting.") from None
         try:
@@ -125,7 +140,8 @@ class DbtTargetSettings:
         if not outputs:
             raise DbtError(f"Profile {name!r} has no valid outputs in profiles.yml.")
         default = profile.get("target", "default")
-        return DbtProfile(name, directory, default if _literal(default) and default.isprintable() else "", outputs)
+        return DbtProfile(name, directory, default if _literal(default) and default.isprintable() else "", outputs,
+                          sha256(content).digest())
 
     def resolve(self, root: Path, config: dict, *, for_artifacts: bool = False) -> DbtTarget | None:
         profile = self.profile(root, config)

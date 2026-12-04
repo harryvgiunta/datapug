@@ -21,6 +21,7 @@ from d8r.sql import FnDef, RoutineDef, SchemaContext
 from .catalog import continuations_for, dialect_name, keywords_for, types_for
 from .context import analyze
 from .index import completion_table, parts as _parts, routine_index, table_index
+from .matching import name_match
 from .models import Completion, Context, Field, Relation, Signature, Suggestion
 
 _LIMIT = 80
@@ -63,26 +64,22 @@ def _near(left: str, right: str) -> bool:
     return shorter[index:] == longer[index + 1:]
 
 
-def _match(token: str, name: str) -> tuple[int, int] | None:
+def _match(token: str, name: str, *, interior: bool = True) -> tuple[int, int] | None:
+    literal = name_match(token, name)
+    if literal is not None and (interior or literal[0] < 3):
+        return literal
     token, folded = token.casefold(), name.casefold()
-    if not token:
-        return (1, 0)
-    if folded == token:
-        return (0, 0)
-    if folded.startswith(token):
-        return (1, 0)
+    # Initials are deliberate abbreviations; typos and subsequences are fallback only.
     words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+", name)
     words = [word.casefold() for word in words] or folded.split("_")
-    if any(word.startswith(token) for word in words[1:]):
-        return (2, 0)
     initials = "".join(word[0] for word in words if word)
     if len(token) >= 2 and initials.startswith(token):
-        return (3, len(initials) - len(token))
+        return (4, len(initials) - len(token))
     if len(token) >= 3:
         # A typo in a partial identifier may still be a prefix of its full name.
         for length in (len(token), len(token) + 1, len(token) - 1):
             if length > 0 and _near(token, folded[:length]):
-                return (4, abs(length - len(token)))
+                return (5, abs(length - len(token)))
         position = -1
         gaps = 0
         for char in token:
@@ -92,23 +89,37 @@ def _match(token: str, name: str) -> tuple[int, int] | None:
             gaps += following - position - 1
             position = following
         if gaps <= max(3, len(token)):
-            return (5, gaps)
+            return (6, gaps)
     return None
 
 
 class _Offers:
     """Keep only the best 80 rows while streaming even very large catalogs."""
 
-    def __init__(self, token: str, usage: Usage) -> None:
-        self.token = token
+    def __init__(self, context: Context, usage: Usage) -> None:
+        self.token = context.token
+        self.append = context.projection_append is not None
+        self.list_columns = self.append or context.projection_after_comma
         self.usage = usage
         self.rows: list[tuple[tuple, int, Suggestion]] = []
         self.identities: set[tuple] = set()
         self.serial = 0
 
+    def column_match(self, name: str) -> tuple[int, int] | None:
+        if self.list_columns:
+            match = name_match(self.token, name, min_interior=1)
+            if match is not None or self.append:
+                return match  # Don't reinterpret an unrelated implicit alias on a typo match.
+        return _match(self.token, name)
+
     def add(self, item: Suggestion, *, name: str = "", relevance: int = 2,
             category: str = "", table: str = "", usage_name: str = "", force: bool = False) -> None:
-        match = (0, 0) if force else _match(self.token, name or item.label)
+        if force:
+            match = (0, 0)
+        elif item.kind == "column":
+            match = self.column_match(name or item.label)
+        else:
+            match = _match(self.token, name or item.label, interior=item.kind not in {"keyword", "snippet", "value"})
         if match is None:
             return
         identity = (item.label, item.insert, item.start, item.end)
@@ -127,9 +138,9 @@ class _Offers:
 
     def result(self) -> tuple[Suggestion, ...]:
         # Typo/subsequence candidates are a fallback, never noise alongside a
-        # literal prefix, word-boundary, or deliberate abbreviation match.
-        strong = any(row[0][0] < 4 for row in self.rows)
-        return tuple(row[2] for row in self.rows if not strong or row[0][0] < 4)
+        # literal identifier match or deliberate abbreviation.
+        strong = any(row[0][0] < 5 for row in self.rows)
+        return tuple(row[2] for row in self.rows if not strong or row[0][0] < 5)
 
 
 def _call_routines(context: Context, schema: SchemaContext, dialect: str) -> tuple[RoutineDef, ...]:
@@ -276,8 +287,8 @@ def _alias(name: str, context: Context) -> str:
     stem = "".join(word[0] for word in words).lower() or "t"
     if not stem[0].isalpha():
         stem = "t" + stem
-    occupied = {name.strip('"`[]').casefold() for name in context.identifiers}
-    occupied.update(relation.reference.strip('"`[]').casefold() for relation in context.relations)
+    occupied = {name.strip("\"'`[]").casefold() for name in context.identifiers}
+    occupied.update(relation.reference.strip("\"'`[]").casefold() for relation in context.relations)
     candidate = stem
     suffix = 2
     while candidate in occupied:
@@ -659,9 +670,6 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
     if context.qualifier and not any(_same_name(relation.reference, context.qualifier, dialect)
                                      for relation in (*context.join_left, context.join_target)):
         return
-    if infer_keys and context.clause == "after_join" and (
-            re.match(r"(?:ON|USING)\b", _following(document, context.end), re.I) or _has_following_alias(document, context.end)):
-        return
     conditions = ((condition, "foreign-key join") for left in context.join_left
                   for source, target in ((left, context.join_target), (context.join_target, left))
                   for condition in _fk_conditions(source, target, schema, dialect, casts=infer_keys))
@@ -895,7 +903,9 @@ def _cte_projections(document: str, context: Context, offers: _Offers, dialect: 
                 label = field.name
                 kind, relevance, doc = "column", 0, field.doc
                 detail = " · ".join(filter(None, (field.type, relation.reference)))
-            if _match(context.token, match_name) is None:
+            if field is not None and field.name in context.used_columns:
+                continue
+            if offers.column_match(match_name) is None:
                 continue
             qualified = bool(qualifier or alias_match or qualify_columns or field is None)
             insert = component if qualifier or not qualified else reference + "." + component
@@ -915,8 +925,9 @@ def _pool_columns(document: str, context: Context, schema: SchemaContext, offers
     """Keep one ranked physical origin per pool name, with that origin visible in the offer."""
     add_source = auto_from and context.projection_source_start is not None
     shadowed = {_binding(relation.name, dialect) for relation in context.ctes} if add_source else set()
+    used = set(context.used_columns)
     for field in schema.pool:
-        if _match(context.token, field.name) is None:
+        if field.name in used or offers.column_match(field.name) is None:
             continue
         origins = (table for table in field.tables if not shadowed or _binding(table, dialect) not in shadowed)
         table = min(origins, key=lambda name: offers.usage.get(("column", name, field.name), 1 << 60), default="")
@@ -944,13 +955,15 @@ def _pool_columns(document: str, context: Context, schema: SchemaContext, offers
 
 
 def _projection_edit(document: str, context: Context, item: Suggestion) -> Suggestion:
-    if item.kind != "column" or not context.projection_tail:
+    if item.kind != "column" or not (context.projection_tail or context.projection_append is not None):
         return item
     start, insert = item.start, item.insert
     if context.projection_append is not None:
         start = context.projection_append
         gap = document[start:context.start]
         insert = "," + (gap or " ") + insert
+    if not context.projection_tail:
+        return replace(item, insert=insert, start=start)
     end, back = context.end, 0
     # Preserve existing formatting, placing the caret between two separators.
     if document[end:end + 1] in {" ", "\t"} and document[end + 1:end + 2].isspace():
@@ -1140,7 +1153,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
             and context.projection_source_start is not None):
         context = replace(context, start=context.end, token="", qualifier="", clause="after_select",
                           projection_unbound=False, projection_source_start=None)
-    offers = _Offers(context.token, usage or {})
+    offers = _Offers(context, usage or {})
     if context.blocked and not context.literal:
         return Completion(context)
     if infer_join_keys and context.join_equality is not None and context.join_target is not None:
@@ -1172,7 +1185,27 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         return Completion(context, offers.result())
     if context.clause == "cte_first_name" and not context.token and not manual:
         return Completion(context)  # The user is naming the CTE, not choosing a catalog item.
+    if context.projection_append is not None:
+        # Keep clause/alias keywords ahead of ambiguous column interpretations.
+        # The existing empty menu before FROM offers just the remaining fields.
+        syntax = ()
+        if context.token or not context.projection_tail:
+            _continuations(document, context, continuations_for("after_select", dialect) or (), offers)
+            syntax = offers.result()
+            offers = _Offers(context, usage or {})
+        if context.relations:
+            _columns(context, offers, dialect, "", qualify_columns=qualify_columns)
+        else:
+            if context.projection_unbound and context.ctes:
+                _cte_projections(document, context, offers, dialect, auto_from=False, qualify_columns=qualify_columns)
+            if not context.qualifier:
+                _pool_columns(document, context, schema, offers, dialect, auto_from=False, qualify_columns=qualify_columns)
+        columns = tuple(_projection_edit(document, context, item) for item in offers.result() if item.kind == "column")
+        return Completion(context, (syntax + columns)[:_LIMIT])
     if phrases is not None:
+        if context.clause == "after_join" and (re.match(r"(?:ON|USING)\b", _following(document, context.end), re.I)
+                                                or _has_following_alias(document, context.end)):
+            return Completion(context)  # Predicates are mutually exclusive and belong after the alias.
         _continuations(document, context, phrases, offers)
         if context.clause == "after_join":
             _joins(document, context, offers, schema, dialect, infer_join_keys)
@@ -1260,9 +1293,6 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
             _functions(document, context, schema, offers, dialect, relation_only)
     _joins(document, context, offers, schema, dialect, infer_join_keys)
     _values(context, offers, dialect, values)
-    if context.projection_append is not None:
-        return Completion(context, tuple(_projection_edit(document, context, item) for item in offers.result()
-                                         if item.kind == "column"))
     if (context.call or context.value_field) and not context.token and not context.qualifier:
         _operand(context, offers, dialect, expected)
         return Completion(context, offers.result(), signature)

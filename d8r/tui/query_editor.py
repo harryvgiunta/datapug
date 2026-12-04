@@ -16,7 +16,7 @@ from textual import events
 from textual.binding import Binding
 from textual.color import Color
 from textual.containers import VerticalScroll
-from textual.geometry import Offset, Size
+from textual.geometry import Offset, Region, Size, Spacing
 from textual.message import Message
 from textual.reactive import reactive
 from textual.strip import Strip
@@ -28,6 +28,7 @@ from d8r.formatting import FormattingProfile
 from d8r.sql import SqlError, Token, _relation_end, _relation_sites, cte_declarations, lex_sql
 
 from d8r.completion.catalog import KEYWORDS
+from .dbt_layout import DbtFormatError
 from .editor_tools import format_editor
 from .editing import DraftTextArea
 from .query_folds import FoldedDocument, LineFold, ProjectedNavigator, hidden_lines, line_folds
@@ -132,7 +133,7 @@ def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
 
 
 class RelationHover(VerticalScroll):
-    """A non-focusable overlay, with a clickable indexed definition header."""
+    """Non-focusable field or relation details, with a link for known destinations."""
 
     can_focus = False
     can_focus_children = False
@@ -174,7 +175,7 @@ class RelationHover(VerticalScroll):
         available = max(below, above)
         if available < 3:
             return False
-        link = bool(insight.resource_key and self.editor._feedback_navigate)
+        link = self.editor._feedback_can_open is not None and self.editor._feedback_can_open(insight)
         title = ('↗ ' if link else '') + insight.title
         body = Text()
         if insight.definition is not None:
@@ -230,7 +231,7 @@ class RelationHover(VerticalScroll):
 
     def on_click(self, event: events.Click) -> None:
         event.stop()
-        if event.widget is self._title and self.insight is not None and self.insight.resource_key:
+        if event.widget is self._title and self.insight is not None and self._title.has_class('definition-link'):
             self.editor._open_hover_definition(self.insight)
 
 
@@ -248,7 +249,6 @@ class QueryTextArea(DraftTextArea):
             self.offset = offset
 
     file_format = reactive("sql")
-    dbt_navigation = False
     dbt_template = False
     dialect = reactive("postgres")
     _FORMAT_DELAY = 0.4
@@ -266,6 +266,7 @@ class QueryTextArea(DraftTextArea):
         self._syntax_revision = 0
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
+        self._run_span: tuple[Location, Location, bool] | None = None
         self._collapsed: set[int] = set()
         self._dbt_feedback_revision = -1
         self._dbt_marks: dict[int, list[tuple[int, int, str]]] = {}
@@ -273,6 +274,7 @@ class QueryTextArea(DraftTextArea):
         self._dbt_diagnostics: tuple[Diagnostic, ...] = ()
         self._dbt_insights: tuple[Insight, ...] = ()
         self._feedback_hover: RelationHover | None = None
+        self._feedback_can_open: Callable[[Insight], bool] | None = None
         self._feedback_navigate: Callable[[Insight], None] | None = None
         self._feedback_pinned = False
         self._hover_leave_timer = None
@@ -336,6 +338,16 @@ class QueryTextArea(DraftTextArea):
             self.dismiss_feedback_hover()
             navigate(insight)
 
+    def reveal_relation_definition(self, definition: tuple[int, int]) -> None:
+        start, end = definition
+        location = self.document.get_location_from_index(start)
+        if self._collapsed:
+            last_row = self.document.get_location_from_index(end - 1)[0]
+            self._set_collapsed({row for row in self._collapsed
+                                 if row > last_row or self._sections()[row].stop <= location[0]})
+        self.focus(scroll_visible=False)
+        self.move_cursor(location, center=True)
+
     def load_text(self, text: str) -> None:
         self.document_load_serial += 1
         super().load_text(text)
@@ -392,6 +404,40 @@ class QueryTextArea(DraftTextArea):
     @property
     def draft_revision(self) -> int:
         return self._syntax_revision
+
+    @property
+    def has_run_highlight(self) -> bool:
+        return self._run_span is not None
+
+    def clear_run_highlight(self) -> None:
+        if self._run_span is not None:
+            self._run_span = None
+            self._line_cache.clear()
+            self.refresh()
+
+    def mark_run_error(self, start: int, end: int, *, exact: bool) -> Location:
+        location = self.document.get_location_from_index(start)
+        self._run_span = (location, self.document.get_location_from_index(end), exact)
+        self._line_cache.clear()
+        self.refresh()
+        return location
+
+    def reveal_run_error(self, *, move_caret: bool = False) -> None:
+        if self._run_span is None:
+            return
+        start, end, exact = self._run_span
+        if self._collapsed:
+            # Expand only folds hiding the reported token (or the statement start).
+            last = end[0] if exact else start[0]
+            self._set_collapsed({row for row in self._collapsed
+                                 if last <= row or start[0] >= self._sections()[row].stop})
+        if move_caret:
+            self.focus(scroll_visible=False)
+            self.move_cursor(start)
+        # Auto-reveal must not change a selection: it is the next Run's input.
+        x, y = self.wrapped_document.location_to_offset(start)
+        self.scroll_to_region(Region(x, y, 1, 1), spacing=Spacing(right=self.gutter_width),
+                              animate=False, center=True, force=True, immediate=True)
 
     def set_inline_diff(self, changes: InlineChanges | None) -> None:
         if changes == self._inline_diff:
@@ -457,8 +503,10 @@ class QueryTextArea(DraftTextArea):
 
     def set_dbt_feedback(self, diagnostics: tuple[Diagnostic, ...] = (),
                          insights: tuple[Insight, ...] = (), *,
+                         can_open: Callable[[Insight], bool] | None = None,
                          navigate: Callable[[Insight], None] | None = None) -> None:
         self.dismiss_feedback_hover()
+        self._feedback_can_open = can_open
         self._feedback_navigate = navigate
         self._dbt_feedback_revision = self._syntax_revision
         self._dbt_diagnostics = diagnostics
@@ -484,33 +532,68 @@ class QueryTextArea(DraftTextArea):
         self._line_cache.clear()
         self.refresh()
         if insights and not self.selection.is_empty:
-            self.call_after_refresh(self._show_selected_cte, self.selection_revision)
+            self.call_after_refresh(self._show_selected_relation, self.selection_revision)
 
     def dbt_diagnostic_location(self, offset: int) -> Location:
         row = bisect_right(self._dbt_line_starts, offset) - 1
         return row, offset - self._dbt_line_starts[row]
 
+    def _caret_points(self, offset: int) -> tuple[int, ...]:
+        # An insertion point after a token can inspect it, but never reach back
+        # through a punctuation cell (notably the dot following a qualifier).
+        row, col = self.cursor_location
+        line = self.document[row]
+        return (offset, offset - 1) if col and (col == len(line) or line[col].isspace()) else (offset,)
+
     def dbt_detail(self, offset: int, *, at_caret: bool = False) -> str:
         if self._dbt_feedback_revision != self._syntax_revision:
             return ""
-        points = (offset, offset - 1) if at_caret else (offset,)
+        points = self._caret_points(offset) if at_caret else (offset,)
         for point in points:
             problem = next((item for item in self._dbt_diagnostics if item.start <= point < max(item.start + 1, item.end)), None)
             if problem:
                 return f"{problem.source}: {problem.message}"
+            if self.file_format != 'sql':
+                continue
             matches = (item for item in self._dbt_insights if item.start <= point < item.end)
             detail = min(matches, key=lambda item: item.end - item.start, default=None)
             if detail:
                 return detail.text
         return ""
 
-    def _cte_insight(self, start: int, end: int) -> Insight | None:
-        if self._dbt_feedback_revision != self._syntax_revision:
+    def _insight_at(self, start: int, end: int, *, field_end: int | None = None) -> Insight | None:
+        if self.file_format != 'sql' or self._dbt_feedback_revision != self._syntax_revision:
             return None
-        return next((item for item in self._dbt_insights
-                     if item.definition is not None and item.start <= start < item.end and end <= item.end), None)
 
-    def _pin_cte(self, insight: Insight) -> bool:
+        def matches(item: Insight) -> bool:
+            if field_end is not None and item.column_reference_start is not None:
+                return field_end == item.end and start in (item.start, item.column_reference_start)
+            return (item.start <= start < item.end and end <= item.end
+                    and (field_end is None or bool(item.alias) or item.definition is not None))
+
+        return min(filter(matches, self._dbt_insights), default=None, key=lambda item: (
+            item.end - item.start, item.column_reference_start is None, not item.alias))
+
+    def relation_insight(self, offset: int | None = None) -> Insight | None:
+        """An explicit mouse cell is exact; keyboard lookup respects a nonempty selection."""
+        if offset is not None:
+            return self._insight_at(offset, offset)
+        start, end = sorted(self.selection)
+        offset = self.document.get_index_from_location(start)
+        if start != end:
+            stop = offset + end[1] - start[1] if start[0] == end[0] else self.document.get_index_from_location(end)
+            # Double-click selects a whitespace-delimited word, often including a
+            # projection comma or statement terminator. Keep the authored selection.
+            field_end = stop
+            if end[1] and self.document[end[0]][end[1] - 1] in ',;':
+                field_end -= 1
+            return self._insight_at(offset, stop, field_end=field_end)
+        for point in self._caret_points(offset):
+            if (insight := self._insight_at(point, point)) is not None:
+                return insight
+        return None
+
+    def _pin_relation(self, insight: Insight) -> bool:
         popup = self._feedback_hover
         if popup is None or not self.has_focus or not popup.show(insight, *self.cursor_screen_offset):
             return False
@@ -519,18 +602,13 @@ class QueryTextArea(DraftTextArea):
         self.tooltip = None
         return True
 
-    def show_cte_at_caret(self) -> bool:
-        offset = self.document.get_index_from_location(self.cursor_location)
-        insight = self._cte_insight(offset, offset) or self._cte_insight(offset - 1, offset)
-        return insight is not None and self._pin_cte(insight)
+    def show_relation_at_caret(self) -> bool:
+        insight = self.relation_insight()
+        return bool(insight and insight.title and self._pin_relation(insight))
 
-    def _show_selected_cte(self, revision: int) -> None:
-        start, end = sorted(self.selection)
-        if revision != self.selection_revision or self._selecting or start == end or start[0] != end[0]:
-            return
-        offset = self.document.get_index_from_location(start)
-        if (insight := self._cte_insight(offset, offset + end[1] - start[1])) is not None:
-            self._pin_cte(insight)
+    def _show_selected_relation(self, revision: int) -> None:
+        if revision == self.selection_revision and not self._selecting and not self.selection.is_empty:
+            self.show_relation_at_caret()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if self._feedback_pinned or not (self._dbt_diagnostics or self._dbt_insights):
@@ -538,11 +616,10 @@ class QueryTextArea(DraftTextArea):
         detail = ''
         if (self.has_focus and self._dbt_feedback_revision == self._syntax_revision
                 and event.x - self.gutter.left >= self.gutter_width and not self._selecting
-                and self.wrapped_document.ghost(event.y - self.gutter.top + self.scroll_offset.y) is None):
+                and self.wrapped_document.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
             location = self.get_target_document_location(event)
             offset = self.document.get_index_from_location(location)
-            matches = (item for item in self._dbt_insights if item.start <= offset < item.end)
-            insight = min(matches, key=lambda item: item.end - item.start, default=None)
+            insight = self.relation_insight(offset)
             popup = self._feedback_hover
             if insight is not None and insight.title and popup is not None:
                 self._cancel_hover_leave()
@@ -567,10 +644,9 @@ class QueryTextArea(DraftTextArea):
                     self._line_cache.clear()  # Plain TextArea caches by raw, not folded, row.
         super()._watch_selection(previous_selection, selection)
         if previous_selection != selection and self.is_mounted:
-            if self._feedback_pinned:
-                self.dismiss_feedback_hover()
+            self.dismiss_feedback_hover()
             if not self._selecting and not selection.is_empty and self._dbt_insights:
-                self.call_after_refresh(self._show_selected_cte, self.selection_revision)
+                self.call_after_refresh(self._show_selected_relation, self.selection_revision)
 
     def _vertical_target(self, target: Location, delta: int) -> Location:
         wrapped = self.wrapped_document
@@ -645,8 +721,9 @@ class QueryTextArea(DraftTextArea):
         self.dismiss_feedback_hover()
         if self._block_ghost_click(event):
             return
-        if self.dbt_navigation and self.file_format == "sql" and event.button == 1 and event.ctrl:
-            if event.x - self.gutter.left >= self.gutter_width:
+        if self._feedback_navigate is not None and self.file_format == "sql" and event.button == 1 and event.ctrl:
+            if (event.x - self.gutter.left >= self.gutter_width
+                    and self.wrapped_document.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
                 location = self.get_target_document_location(event)
                 self.post_message(self.DefinitionRequested(self.document.get_index_from_location(location)))
                 event.prevent_default()
@@ -673,7 +750,7 @@ class QueryTextArea(DraftTextArea):
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if event.button == 1 and self._selecting and not self.selection.is_empty and self._dbt_insights:
-            self.call_after_refresh(self._show_selected_cte, self.selection_revision)
+            self.call_after_refresh(self._show_selected_relation, self.selection_revision)
 
     def on_key(self, event: events.Key) -> None:
         self.dismiss_feedback_hover()
@@ -709,7 +786,7 @@ class QueryTextArea(DraftTextArea):
         return result
 
     def _typing_profile(self) -> FormattingProfile | None:
-        if (self._formatting_profile is None or self.file_format != "sql" or self.dbt_template
+        if (self._formatting_profile is None or self.file_format != "sql"
                 or self.read_only or not self.has_focus or self.screen is not self.app.screen):
             return None
         profile = self._formatting_profile(self.dialect)
@@ -727,12 +804,17 @@ class QueryTextArea(DraftTextArea):
     def _auto_format(self) -> None:
         self._auto_format_timer = None
         if self.selection.is_empty and (profile := self._typing_profile()) is not None:
-            format_editor(self, self.dialect, profile)
+            try:
+                format_editor(self, self.dialect, profile, dbt_template=self.dbt_template)
+            except DbtFormatError:
+                # A partially typed template stays untouched; manual Format reports its location.
+                pass
 
     COMPONENT_CLASSES = {
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
         "query--table", "query--error", "query--warning", "query--datatype", "query--added", "query--removed",
+        "query--failed-statement",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -750,6 +832,7 @@ class QueryTextArea(DraftTextArea):
         & .query--punctuation { color: $text-muted; }
         & .query--datatype { color: $text-accent; text-style: italic; }
         & .query--error { color: $error; text-style: underline; }
+        & .query--failed-statement { background: $warning 18%; text-style: italic; }
         & .query--warning { color: $warning; text-style: underline; }
         & .query--added { color: $success; }
         & .query--removed { color: $text-error; }
@@ -773,6 +856,7 @@ class QueryTextArea(DraftTextArea):
         # TextArea invokes this after loads, edits, undo and redo. A revision
         # avoids joining the entire document again for every visible line.
         self._syntax_revision += 1
+        self.clear_run_highlight()
         self.dismiss_feedback_hover()
         had_diff = self._inline_diff is not None
         self._inline_diff = None  # Coordinates belong only to the preceding document revision.
@@ -799,6 +883,19 @@ class QueryTextArea(DraftTextArea):
         if self._dbt_feedback_revision == self._syntax_revision:
             for start, end, severity in self._dbt_marks.get(line_index, ()):
                 line.stylize(self.get_component_rich_style(f"query--{severity}", partial=True), start, end)
+        if self._run_span is not None:
+            start, end, exact = self._run_span
+            if start[0] <= line_index <= end[0]:
+                first = start[1] if line_index == start[0] else 0
+                stop = end[1] if line_index == end[0] else len(line)
+                style = self.get_component_rich_style(
+                    "query--error" if exact else "query--failed-statement", partial=True)
+                if start == end and first >= len(line):
+                    line.append("▏", style)  # Point at EOL/EOF, never blame the preceding token.
+                elif start == end:
+                    line.stylize(style, first, first + 1)
+                else:
+                    line.stylize(style, first, stop)
         return line
 
     def _color_sql_line(self, line: Text, line_index: int) -> None:

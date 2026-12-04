@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher, unified_diff
 from pathlib import Path
@@ -12,7 +13,7 @@ from threading import Timer
 from time import monotonic
 
 from d8r.dbt import DbtError, _linked, _relative, _safe_root
-from d8r.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _FILE_LIMIT
+from d8r.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,11 @@ class GitStatus:
 
 _STATUS_LIMIT = 1024 * 1024
 _PATCH_LIMIT = 128 * 1024
+
+
+def _displayable(text: str) -> bool:
+    # Spaces and script/emoji joiners are authored text, not terminal or bidi controls.
+    return all(c.isprintable() or c in "\r\n\t\u200c\u200d" or unicodedata.category(c) == "Zs" for c in text)
 
 
 class _Git:
@@ -254,6 +260,8 @@ def _preview_path(directory: Path, root: Path, path: str, project: DbtFiles | No
         if project is not None:
             project.editable_path(relative.as_posix())
             return True
+        if file.name.casefold() in _EXCLUDED:
+            return False
         return (file.name in _CONTROL_FILES or not file.name.startswith(".") and file.suffix.lower() in _EDITABLE) and not (
             any(part.startswith(".") or part.casefold() in {"target", "logs", "dbt_packages", "dbt_modules",
                                                             "node_modules", "__pycache__"} for part in relative.parts[:-1])
@@ -280,6 +288,10 @@ def git_change_diff(home: str | Path, status: GitStatus, change: GitChange) -> s
     if "U" in change.xy or change.xy in {"DD", "AA"}:
         return "Unmerged file. A two-way patch is unavailable."
     current = _snapshot(git, directory, root)
+    if project is None:
+        config = (directory / "dbt_project.yml").relative_to(root).as_posix()
+        if any(config in (item.path, item.original) for item in current.changes):
+            return "Preview unavailable: the project's file exclusions could not be read."
     if (current.ref, current.head) != (status.ref, status.head) or change not in current.changes:
         raise DbtError("Git HEAD or the selected file's status changed. Refresh before opening the diff.")
     limit = _PATCH_LIMIT // 4
@@ -319,9 +331,9 @@ def git_change_diff(home: str | Path, status: GitStatus, change: GitChange) -> s
         patches.append(("Working tree", index, disk, "index/" + index_path, "disk/" + change.path))
     sections = []
     for title, before, after, left, right in patches:
-        if any(not c.isprintable() and c not in "\r\n\t" for text in (before, after) for c in text):
+        if not (_displayable(before) and _displayable(after)):
             return "Metadata only: this file contains non-displayable text."
-        if max(before.count("\n"), after.count("\n")) > 2000:
+        if max(len(before.splitlines()), len(after.splitlines())) > 2000:
             raise DbtError("This file exceeds the Git preview line limit.")
         sections.append(title + "\n" + (file_diff(before, after, left, right) or "No text changes.\n"))
     return "\n\n".join(sections)
@@ -335,6 +347,8 @@ def file_diff(before: str, after: str, left: str, right: str) -> str:
 
 def git_diff(project: DbtFiles, relative: str, draft: str) -> str:
     disk = project.read(relative, missing=True)
+    if not (_displayable(disk.text) and _displayable(draft)):
+        raise DbtError("Git Diff requires displayable text.")
     git = shutil.which("git")
     command = _Git(git) if git is not None else None
 
@@ -347,6 +361,8 @@ def git_diff(project: DbtFiles, relative: str, draft: str) -> str:
     if command is not None and prefix is not None:
         path = prefix + relative
         head, staged = (command.blob(project.root, rev + path, _FILE_LIMIT) for rev in ("HEAD:", ":"))
+        if not (_displayable(head or "") and _displayable(staged or "")):
+            raise DbtError("The Git baseline contains non-displayable text.")
         if head is None and staged is None:
             sections.append("Untracked in Git: " + relative)
         for title, before, after, left, right in (
@@ -407,10 +423,12 @@ class InlineChanges:
 def inline_changes(before: str | None, draft: str) -> InlineChanges:
     """Compare physical lines, including their terminators; do not normalize the draft."""
     def lines(text: str) -> list[str]:
-        if len(text) > _PATCH_LIMIT or len(text.encode('utf-8')) > _PATCH_LIMIT:
+        if len(text) > _PATCH_LIMIT:
             raise DbtError("This file exceeds the 128 KiB inline diff limit.")
-        if any(not c.isprintable() and c not in '\r\n\t' for c in text):
+        if not _displayable(text):
             raise DbtError("This file contains non-displayable text.")
+        if not text.isascii() and len(text.encode('utf-8')) > _PATCH_LIMIT:
+            raise DbtError("This file exceeds the 128 KiB inline diff limit.")
         result = text.splitlines(keepends=True)
         if len(result) > 2000:
             raise DbtError("This file exceeds the 2,000-line inline diff limit.")
@@ -419,7 +437,11 @@ def inline_changes(before: str | None, draft: str) -> InlineChanges:
     old, new = lines(before or ''), lines(draft)
     added: set[int] = set()
     removed: dict[int, tuple[str, ...]] = {}
-    for tag, a, b, c, d in SequenceMatcher(None, old, new).get_opcodes():
+    # Repeated SQL/CSV lines still match. The popularity heuristic can otherwise
+    # paint an unchanged suffix as entirely replaced after one edit near the top.
+    if old == new:
+        return InlineChanges(frozenset(), {})
+    for tag, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
         if tag != 'equal':
             added.update(range(c, d))
             if a < b:

@@ -28,6 +28,7 @@ from textual.timer import Timer
 from d8r.ai import client
 from d8r.ai.context import AIContext, AIProposal, AIQuestion, negative_receipt
 from d8r.ai.dbt import DbtAIContext
+from d8r.ai.dbt_create import requested_model_destination
 from d8r.ai.diagnostics import AIDiagnostics
 from d8r.credentials import CredentialError
 from d8r.dbt import DbtError
@@ -256,6 +257,8 @@ class AIChat:
     question_choice: int = 0
     question_other: str = ""
     stage: str = ""
+    # An automatically opened empty tab only enters durable history once used.
+    placeholder: bool = False
 
     @property
     def saves_function(self) -> bool:
@@ -330,11 +333,12 @@ class AIChats:
                 if panel.is_mounted and panel._ready and panel._composer is not None and panel._composer.is_mounted:
                     yield panel
 
+    def _foreground(self, chat: AIChat, panel: AIPanel) -> bool:
+        return (panel.chat_id == chat.id and panel.display and panel.is_on_screen
+                and panel.screen is self.app.screen and chat.source_key == self.session.source_key())
+
     def is_read(self, chat: AIChat) -> bool:
-        return (chat.source_key == self.session.source_key()
-                and any(panel.chat_id == chat.id and panel.display and panel.is_on_screen
-                        and panel.screen is self.app.screen
-                        for panel in self.panels()))
+        return any(self._foreground(chat, panel) for panel in self.panels())
 
     def changed(self, chat: AIChat, *, conversations: bool = True) -> None:
         if self.closing or self.chats.get(chat.id) is not chat:
@@ -354,6 +358,11 @@ class AIChats:
     def persist(self, chat: AIChat) -> None:
         if self.chats.get(chat.id) is not chat:
             return
+        if chat.placeholder:
+            if (not chat.input and not chat.turns and not chat.messages and not chat.transcript
+                    and chat.title == "New chat" and chat.thinking_level is None and chat.reasoning_effort is None):
+                return
+            chat.placeholder = False
         try:
             record = chat.saved()
             client.reject_credentials(record, client.credential_values(self.session.ai_config))
@@ -365,8 +374,8 @@ class AIChats:
         else:
             chat.save_error = ""
 
-    def create(self, target: AITarget, *, visible: bool = False, draft: str = "") -> AIChat:
-        chat = AIChat(str(uuid4()), target.key, visible=visible, input=draft)
+    def create(self, target: AITarget, *, visible: bool = False, draft: str = "", placeholder: bool = False) -> AIChat:
+        chat = AIChat(str(uuid4()), target.key, visible=visible, input=draft, placeholder=placeholder)
         self.chats[chat.id] = chat
         self.select(chat)
         return chat
@@ -388,18 +397,22 @@ class AIChats:
     def close_tab(self, chat_id: str) -> None:
         """Close a tab, retaining its history and independently running request."""
         chat = self.chats.get(chat_id)
-        if chat is None or chat.source_key != self.session.source_key():
+        if self.closing or chat is None or chat.closed or chat.source_key != self.session.source_key():
             return
-        for panel in self.panels():
-            if panel.chat_id == chat_id:
-                panel._flush_chat()
-                panel.detach_chat()
-                panel._set_visible(False)
-                panel.return_focus()
+        views = [panel for panel in self.panels() if panel.chat_id == chat_id]
+        for panel in views:
+            panel._flush_chat()
+            panel.detach_chat()
         chat.closed = True
         chat.visible = False
         chat.selected = False
-        self.persist(chat)
+        if chat.placeholder:
+            del self.chats[chat_id]
+        else:
+            self.persist(chat)
+        for panel in views:
+            if panel.display:
+                panel.open()
         self.refresh_conversations()
 
     def set_stage(self, chat: AIChat, stage: str, generation: int) -> None:
@@ -488,6 +501,12 @@ class AIChats:
             chat.status_text = target.unavailable
             self.changed(chat)
             return False
+        if not target.dbt_home and target.parameters is None:
+            source = self.session.sources.get(target.source_id)
+            if source is not None and requested_model_destination(prompt, source.dialect) is not None:
+                chat.status_text = "Enable dbt and select a Project Home for this workspace before creating a model file."
+                self.changed(chat)
+                return False
         if not target.dbt_home and not self.session.source_connected(target.source_id):
             chat.status_text = "This source is disconnected. Reconnect it before sending an AI request."
             self.changed(chat)
@@ -510,6 +529,7 @@ class AIChats:
                         "linked_file": target.dbt_file[1] if target.dbt_file else None}
                 if isinstance(context, DbtAIContext):
                     page["dbt_model_target"] = context.model_target_label
+                    page["dbt_model_target_kind"] = context.model_target_kind
                     system = ("Do not infer an existing model from the conversation or project. When no model is "
                               "targeted, an edit to this page only changes this query draft. For an existing model "
                               "ask the user to open its page; a requested new file is a separate destination.\n" + system)
@@ -613,7 +633,8 @@ class AIChats:
             return "The AI provider changed; send a fresh request before changing the document."
         if chat.context is not None and self.session.sources.get(chat.context.source_id) is not chat.context.source:
             return "The source changed; send a fresh request before changing it."
-        if any(panel.snapshot() == chat.target for panel in self.panels()):
+        if any((background or self._foreground(chat, panel)) and panel.snapshot() == chat.target
+               for panel in self.panels()):
             return None
         if background and chat.target is not None and self._page_current and self._page_current(chat.target):
             return None
@@ -991,7 +1012,7 @@ class AIChats:
                 self._recover_prompt(chat)
                 if chat.status == "idle" and chat.proposal is not None and self.session.ai_auto_accept:
                     for panel in self.panels():
-                        if panel.snapshot() == chat.target:
+                        if self._foreground(chat, panel) and panel.snapshot() == chat.target:
                             self.apply(chat, panel, automatic=True)
                             break
                 if saved := self._mutation_status(chat):
@@ -1022,6 +1043,8 @@ class AIChats:
             self.changed(chat)
             return False
         if automatic and (chat.saves_function or chat.query_warning):
+            return False
+        if not self._foreground(chat, panel):
             return False
         if panel.snapshot() != chat.target:
             chat.status_text = "Target changed. History is preserved, but this proposal cannot be applied."
@@ -1269,7 +1292,6 @@ class ConversationTabs(Horizontal, can_focus=True):
         tab = self._focused_tab()
         if tab is not None:
             self.app.ai_chats.close_tab(tab.chat_id)
-            self.focus()
 
     def action_new_chat(self) -> None:
         self.post_message(self.NewChatRequested())
@@ -1634,12 +1656,16 @@ class AIPanel(Vertical):
         if not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        self.chat_id = chat.id
-        self._draft_target = self.snapshot()
-        self._target_key = self._draft_target.key
+        self._show_chat(chat, self.snapshot())
+
+    def _show_chat(self, chat: AIChat, target: AITarget) -> None:
+        if self.chat_id != chat.id:
+            self.chat_id = chat.id
+            self._set_input(chat.input)
+        self._draft_target = target
+        self._target_key = target.key
         chat.visible = True
         chat.unread = False
-        self._set_input(chat.input)
         self.manager.select(chat)
         self._draw_chat()
         if self.reveal is not None:
@@ -1647,17 +1673,15 @@ class AIPanel(Vertical):
         self.query_one("#ai-input", TextArea).focus()
 
     def open(self) -> None:
+        if self.manager.closing:
+            return
         self.target_changed()
         if not self._set_visible(True, persist=True):
             return
-        if self.chat is not None:
-            self.chat.visible = True
-            self.chat.unread = False
-            self.manager.persist(self.chat)
-            self.manager.changed(self.chat)
-        if self.reveal is not None:
-            self.reveal()
-        self.query_one("#ai-input", TextArea).focus()
+        self._flush_chat()
+        target = self.snapshot()
+        chat = self.manager.for_target(target) or self.manager.create(target, visible=True, placeholder=True)
+        self._show_chat(chat, target)
 
     def _status(self, text: str) -> None:
         if self.chat is not None:
@@ -1769,6 +1793,8 @@ class AIPanel(Vertical):
                     model = chat.context.model_target_label
                     if chat.proposal:
                         model = next((d.path for d in chat.proposal.dbt_drafts if d.new_model), model)
+                    if chat.context.model_target_kind == "new":
+                        model += " (new file)"
                 lines.append(f"dbt model: {model}")
         summary = "\n".join(lines)
         header = self.query_one("#ai-target", Static)

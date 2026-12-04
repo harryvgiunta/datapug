@@ -762,7 +762,8 @@ class _Model:
             body_end, alias = i, None
             if self.upper(i) == "AS":
                 i += 1
-            if i < hi and self.tokens[i].kind in _IDS and self.upper(i) not in _STOP:
+            if i < hi and ((self.tokens[i].kind in _IDS and self.upper(i) not in _STOP)
+                           or self.dialect == "sqlite" and self.tokens[i].kind == "string"):
                 alias = i
                 reference = self.tokens[i].text
                 relation = replace(relation, name=relation.name or reference, reference=reference)
@@ -1079,6 +1080,13 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     root.start, root.end = statement_start, statement_end
     scope = _active(root, offset)
     clause, anchor = model.clause(scope, start)
+    if (literal and dialect == "sqlite" and clause in {"from", "join"} and current.end == offset
+            and _closed_identifier(current.text) and any(s.alias is not None and tokens[s.alias] == current for s in scope.sources)):
+        # SQLite accepts a quoted string in a table-alias slot. This is not a value edit.
+        start = end = offset
+        token = quote = ""
+        literal = blocked = False
+        current = None
     from_keyword = (current is not None and current.kind == "word" and current.text.upper() == "FROM"
                     and model.clause(scope, current.end)[0] in {"from", "table"})
     from_committed = from_keyword and current.end == offset
@@ -1238,6 +1246,10 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                     and (finish == scope.hi or model.upper(finish) not in {"FROM", "INTO"})
                     and model.split(begin, finish)[-1][0] == previous + 1):
                 clause, start, end, token, qualifier = "after_select", offset, offset, "", ""
+        elif clause == "select" and model.upper(previous) == "AS":
+            clause = "alias_name"  # Quoted aliases are naming slots too.
+        elif clause == "select" and quote and not qualifier and model.expression_slot(clause, anchor, last) == "after_select":
+            clause = "alias_name"  # A quoted implicit alias isn't a partial next field.
         elif not qualifier and not quote and token != "*":
             clause = model.expression_slot(clause, anchor, last)
     # A complete field is the left operand of a comparison only when no
@@ -1347,25 +1359,42 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     projection_tail, projection_append = False, None
     if (raw_clause == "select" and not containing and not blocked and scope.projection_span is not None):
         projection_begin, projection_end = scope.projection_span
-        # The active slot is excluded from the used-field set so mid-token edits
-        # can replace it. Resolve actual source occurrences, not output aliases.
-        for a, b, alias in model.projection_parts(projection_begin, projection_end):
+        before_from = projection_end < scope.hi and model.upper(projection_end) == "FROM"
+        last_projection = tokens[projection_end - 1] if projection_end > projection_begin else None
+        # A final word after a complete field can be an implicit alias OR the
+        # next projection. Only an explicit column pick commits the separator.
+        at_tail = last_projection is not None and last_projection.end <= end
+        if (at_tail and projection_begin <= previous < projection_end
+                and (clause == "after_select" or qualifier and clause == "select"
+                     and model.expression_slot(clause, anchor, previous) == "after_select")
+                and (current is None or current == last_projection and current.kind == "word" and token
+                     and current.text.upper() not in keywords_for(dialect))
+                and document[tokens[previous].end:qualifier_start].isspace()):
+            projection_append = tokens[previous].end
+        # For a pending append, the previous field (including its own alias)
+        # is committed. Don't parse the partial word as that field's alias.
+        committed_end = previous + 1 if projection_append is not None else projection_end
+        for a, b, alias in model.projection_parts(projection_begin, committed_end):
             if a >= b:
                 continue
             field = model.resolve(a, b, relations)
             if field is not None and not (tokens[a].start <= start < tokens[b - 1].end):
                 projected.append(field)
-        if (projection_end < scope.hi and model.upper(projection_end) == "FROM"
-                and end <= tokens[projection_end].start):
-            last_projection = tokens[projection_end - 1] if projection_end > projection_begin else None
-            if (last_projection is not None and start == end and token == ""
-                    and last_projection.end < offset and document[last_projection.end:offset].isspace()
-                    and clause == "after_select"):
-                projection_append = last_projection.end
-                clause = "select"
-            projection_tail = ((last_projection is None or last_projection.end <= end)
-                               and clause == "select" and (start == end or current is not None and current.end == offset))
-    if clause != "select":
+            if projection_unbound and not (tokens[a].start <= start < tokens[b - 1].end):
+                name, after = model.identifier(a, b)
+                if name and after == b:
+                    used.append(_key(name, dialect)[-1])
+            if projection_append is not None and b == committed_end and alias is None:
+                # Expressions such as `count(*) total` normally name an output.
+                # Retain the existing empty-slot menu before FROM, but don't
+                # reinterpret a typed alias of an expression as a missing comma.
+                if (current is not None or not before_from) and model.identifier(a, b)[1] != b:
+                    projection_append = None
+        if before_from and end <= tokens[projection_end].start:
+            projection_tail = ((last_projection is None or at_tail)
+                               and (clause == "select" or projection_append is not None)
+                               and (start == end or current is not None and current.end == offset))
+    if clause != "select" and projection_append is None:
         projection_unbound, projection_source_start = False, None
     identifiers = tuple(dict.fromkeys([r.reference for r in relations] + [r.reference for r in scope.ctes] + list(parameters)))
     group_expressions, group_outputs, group_prefix, group_slot = (), None, "", False
@@ -1383,4 +1412,6 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    tuple(used), statement_start, statement_end, identifiers,
                    group_outputs, group_expressions, group_prefix, group_slot, statement_relation_start, conflict_table,
                    tuple(projected), projection_tail, projection_append, predicate_field, value_operator,
-                   projection_unbound, projection_source_start, join_equality, start in scope.editable_stars)
+                   projection_unbound, projection_source_start, join_equality, start in scope.editable_stars,
+                   projection_after_comma=(clause == "select" and not containing and previous > anchor
+                                           and tokens[previous].text == ","))

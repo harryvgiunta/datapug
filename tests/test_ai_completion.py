@@ -250,3 +250,27 @@ async def test_inline_dbt_rejects_partial_bundles_and_keeps_valid_calls(request_
         await complete_sql(CONFIG, request)
     provider(stream_response(completed(json.dumps({'suggestions': [{'insert': good}]}))))
     assert await complete_sql(CONFIG, request) == (AICompletion(good),)
+
+
+@pytest.mark.parametrize('linked', [True, False], ids=['model', 'scratch'])
+@run_async
+async def test_inline_comment_template_follows_file_ownership(request_context, provider, linked):
+    doc = 'select 1'
+    request = replace(request_context, document=doc, cursor=len(doc), start=len(doc), end=len(doc),
+                      dbt_enabled=True, dbt_file=linked)
+    insert = ' -- {% if missing %}'
+    provider(stream_response(completed(json.dumps({'suggestions': [{'insert': ' + 1'}, {'insert': insert}]}))))
+    if linked:
+        with pytest.raises(AIError, match='Invalid dbt Jinja'):
+            await complete_sql(CONFIG, request)
+    else:
+        assert await complete_sql(CONFIG, request) == (AICompletion(' + 1'), AICompletion(insert))
+
+
+@run_async
+async def test_inline_credentials_in_editor_context_never_reach_transport(request_context, provider):
+    requests = provider(stream_response(completed('{"suggestions":[]}')))
+    request = replace(request_context, document=request_context.document + ' -- ' + CONFIG.api_key)
+    with pytest.raises(AIError, match='credential'):
+        await complete_sql(CONFIG, request)
+    assert not requests

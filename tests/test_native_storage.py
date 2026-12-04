@@ -295,12 +295,14 @@ def test_formatting_profiles_accept_older_settings_and_reject_invalid_or_stale_s
     store, stale = SettingsStore(tmp_path), SettingsStore(tmp_path)
     assert store.document["formatting"] == {} and path.read_bytes() == before
     for invalid in ({"sqlite": {"indent_size": True}}, {"postgres": {"keyword_case": "title"}},
+                    {"postgres": {"normalize_spacing": "false"}}, {"duckdb": {"operator_spacing": "align"}},
                     {"duckdb": {"missing": "value"}}, {"mysql": {}}):
         with pytest.raises(ValueError):
             store.save({**store.document, "formatting": invalid})
         assert path.read_bytes() == before
 
-    overrides = {"postgres": {"keyword_case": "upper"}, "duckdb": {"use_tabs": True}}
+    overrides = {"postgres": {"keyword_case": "upper", "normalize_spacing": False, "comma_spacing": "preserve"},
+                 "duckdb": {"use_tabs": True}}
     store.save({**store.document, "formatting": overrides})
     with pytest.raises(ValueError, match="changed outside"):
         stale.save({**stale.document, "formatting": {"sqlite": {"alias_case": "lower"}}})

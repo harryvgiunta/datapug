@@ -167,7 +167,7 @@ class DbtRunScreen(DbtDialog):
             self._show_command(run)
             self._show_result(self._outcome(run, result))
         elif self._model_guard is not None:
-            self.run_worker(self._review_model(), exit_on_error=False)
+            self.run_worker(self._review_model, exit_on_error=False)
         elif not self._run_label:
             self._start()
 
@@ -235,7 +235,8 @@ class DbtRunScreen(DbtDialog):
                 reviewed = self._reviewed
                 if (not self._model_guard() or reviewed is None or run.target != reviewed.target
                         or run.selector != reviewed.selector or run.runtime != reviewed.runtime
-                        or run.model_path != reviewed.model_path or run.root != reviewed.root):
+                        or run.model_path != reviewed.model_path or run.root != reviewed.root
+                        or run.project_revision != reviewed.project_revision or run.include_parents != reviewed.include_parents):
                     raise DbtError("The dbt target or selection changed. Reopen dbt Run; nothing was executed.")
             self._prepared = run
             self._show_command(run)

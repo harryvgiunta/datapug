@@ -197,6 +197,7 @@ class DbtRun:
     include_parents: bool = False
     package: str = ""
     version_id: str = ""
+    project_revision: str = field(default="", repr=False)
 
     @property
     def project_compile(self) -> bool:
@@ -404,7 +405,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
                   vars_override=vars_override, include_parents=command == "run-with-deps", package=project.name,
-                  version_id=version_id)
+                  version_id=version_id, project_revision=project.config_revision)
 
 
 def _selector_literal(value: str) -> bool:
@@ -789,6 +790,11 @@ def _check_execution_project(run: DbtRun) -> None:
     project = DbtFiles(run.root)
     if project.config_error or project.name != run.package:
         raise DbtError("The linked dbt project changed before launch. Open the project and try again.")
+    if run.verb == "run" or run.include_parents:
+        if project.config_revision != run.project_revision:
+            raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
+        if run.target is not None:
+            run.target.verify_profile()
 
 
 async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:

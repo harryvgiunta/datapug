@@ -6,9 +6,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import re
 
-from rich.cells import cell_len, chop_cells
+from rich.cells import cell_len, chop_cells, split_graphemes
 from textual.document._document_navigator import DocumentNavigator
 from textual.document._wrapped_document import WrappedDocument
+from textual.expand_tabs import expand_tabs_inline
 from textual.geometry import Offset
 from textual.widgets.text_area import Location
 
@@ -157,10 +158,11 @@ class FoldedDocument(WrappedDocument):
             # its insertion boundary. The ghost itself is never a cursor stop.
             anchor = source[first] if first < len(source) else source[-1]
             for line in lines:
-                line = line.expandtabs(self._tab_width)
+                if "\t" in line:
+                    line = expand_tabs_inline(line, self._tab_width)
                 if not self._width:
                     self.ghost_width = max(self.ghost_width, cell_len(line))
-                parts = (chop_cells(line, self._width) or ['']) if self._width else (line,)
+                parts = chop_cells(line, self._width) if self._width and cell_len(line) > self._width else (line,)
                 for part in parts:
                     self._ghosts[len(visible)] = part
                     visible.append(anchor)
@@ -210,17 +212,39 @@ class FoldedDocument(WrappedDocument):
         return self.offset_to_location(Offset(offset.x, y))
 
     def offset_to_location(self, offset: Offset) -> Location:
-        if self._ghosts:
-            y = max(0, min(offset.y, self.height - 1))
-            if y in self._ghosts:
-                row = self._offset_to_line_info[y][0]
-                # An EOF ghost has no next editable line.
-                end = (row, len(self.document[row]))
-                return end if y > self.location_to_offset(end).y else (row, 0)
+        y = max(0, min(offset.y, self.height - 1))
+        row, section = self._offset_to_line_info[y]
+        if self._ghosts and y in self._ghosts:
+            # An EOF ghost has no next editable line.
+            end = (row, len(self.document[row]))
+            return end if y > self.location_to_offset(end).y else (row, 0)
+        line = self.document[row]
+        if not line.isascii():
+            # Textual 8 measures each code point separately for mouse targeting.
+            # Match Rich's rendered graphemes and the document's actual tab stops.
+            stops = self.get_offsets(row)
+            start = stops[section - 1] if section else 0
+            stop = stops[section] if section < len(stops) else len(line)
+            x = max(0, offset.x)
+            pos = last = start
+            tabs = self.get_tab_widths(row)
+            tab_index = line.count('\t', 0, start)
+            for part in line[start:stop].split('\t'):
+                for left, _, width in split_graphemes(part)[0]:
+                    last = pos + left
+                    if x < width:
+                        return row, last
+                    x -= width
+                pos += len(part)
+                if pos < stop:
+                    last = pos
+                    if x < tabs[tab_index]:
+                        return row, pos
+                    x -= tabs[tab_index]
+                    tab_index += 1
+                    pos += 1
+            return row, last if section < len(stops) else stop
         if self.folded and not self._width:
-            # Textual's no-wrap fast path treats y as a source row rather than
-            # looking it up. Correct y before delegating its column math.
-            row, _ = self._offset_to_line_info[max(0, min(offset.y, self.height - 1))]
             offset = Offset(offset.x, row)
         return super().offset_to_location(offset)
 

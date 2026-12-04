@@ -19,8 +19,8 @@ from uuid import UUID
 
 import httpx
 
-from d8r.sql import ColumnDef, ForeignKey, cte_declarations, relation_name
-from .datasources import DataSource, EngineError, _sql_error_message
+from d8r.sql import ColumnDef, ForeignKey, SqlError, cte_declarations, lex_sql, relation_name
+from .datasources import DataSource, EngineError, _byte_position, _projection_position, _sql_error_message
 from .execute import _observable_insert_returning, _observable_native_read
 
 _API = "https://api.cloudflare.com/client/v4"
@@ -55,10 +55,69 @@ _D1_ERROR_PATTERNS = tuple((re.compile(pattern), state) for pattern, state in (
     (r'(?:datatype mismatch|cannot store .{1,512} value in .{1,512} column)', "42804"),
     (r'UNIQUE constraint failed:', "23505"),
     (r'FOREIGN KEY constraint failed', "23503"),
+    (r'NOT NULL constraint failed:', "23502"),
+    (r'CHECK constraint failed:', "23514"),
+    (r'(?:table .{1,512} has [0-9]+ columns? but [0-9]+ values? were supplied|[0-9]+ values? for [0-9]+ columns?|SELECTs to the left and right of .{1,48} do not have the same number of result columns)', "21000"),
+    (r'(?:database (?:table |schema )?is locked|database is busy)', "55P03"),
+    (r'unable to open database file', "08001"),
 ))
 
 
-def _d1_error(payload, fallback):
+_SQLITE_OFFSET = re.compile(r' at offset ([0-9]{1,10})(?:: SQLITE_ERROR(?: \(extended: SQLITE_ERROR_[A-Z_]+\))?)?\Z')
+_SQLITE_TOKEN = re.compile(r'near "([^"\r\n]{1,512})": syntax error|(?:no such (?:column|table|function)|ambiguous column name): ([\w$]+(?:\.[\w$]+)*)')
+
+
+def _d1_position(message, sql):
+    if sql is None or len(message) > 2048:
+        return None
+    offset = _SQLITE_OFFSET.search(message)
+    reason = message[:offset.start()] if offset else message.removesuffix(': SQLITE_ERROR')
+    position = _byte_position(sql, offset[1]) if offset else None
+    if offset and (position is None or reason == 'incomplete input'):
+        return position if reason == 'incomplete input' and position == len(sql) + 1 else None
+    diagnostic = _SQLITE_TOKEN.fullmatch(reason)
+    if diagnostic is None:
+        return None
+    name = diagnostic[1] or diagnostic[2]
+    try:
+        tokens = [t for t in lex_sql(sql, dialect='sqlite') if t.kind not in {'whitespace', 'comment'}]
+    except SqlError:
+        return None
+    if offset:
+        # Corroborate the offset with SQLite's token, not a matching substring
+        # elsewhere in this query (or in a view/trigger definition).
+        for i, token in enumerate(tokens):
+            if token.start + 1 != position:
+                continue
+            if diagnostic[1]:
+                return position if token.text == name else None
+            # A qualified name must corroborate every component, not just the alias.
+            for n, part in enumerate(name.split('.')):
+                j = i + n * 2
+                if j >= len(tokens) or (n and tokens[j - 1].text != '.'):
+                    return None
+                component = tokens[j]
+                if component.kind not in {'word', 'quoted_identifier'}:
+                    return None
+                text = component.text
+                if component.kind == 'quoted_identifier':
+                    text = text[1:-1].replace(text[-1] * 2, text[-1])
+                if text != part:
+                    return None
+            return position
+        return None
+    # SQLite doesn't always provide an offset. Only this simple projection has
+    # no relations, stored expressions, aliases or second candidate to confuse.
+    if tokens and tokens[0].text.upper() == 'EXPLAIN':
+        tokens = tokens[1:]
+    if tokens and tokens[-1].text == ';':
+        tokens = tokens[:-1]
+    if reason.startswith('no such column: ') and tokens and tokens[0].text.upper() == 'SELECT':
+        return _projection_position(tokens[1:], name)
+    return None
+
+
+def _d1_error(payload, fallback, sql=None):
     errors = payload.get("errors", [])
     messages = [payload.get("error")]
     if isinstance(errors, list):
@@ -66,10 +125,14 @@ def _d1_error(payload, fallback):
     for message in messages:
         if not isinstance(message, str):
             continue
+        bounded = len(message) <= 2048
         message = message[:2048].removeprefix("D1_ERROR: ")
         for pattern, state in _D1_ERROR_PATTERNS:
             if pattern.match(message):
-                return EngineError("Cloudflare D1: " + _sql_error_message(state) + " " + _UNCERTAIN, sqlstate=state)
+                only_error = not errors or (len(errors) == 1 and not payload.get('error'))
+                position = _d1_position(message, sql) if bounded and only_error else None
+                return EngineError("Cloudflare D1: " + _sql_error_message(state) + " " + _UNCERTAIN,
+                                   sqlstate=state, position=position)
     return EngineError(fallback + " " + _UNCERTAIN)
 
 
@@ -150,7 +213,7 @@ class CloudflareD1:
         finally:
             self.api_token = ""
 
-    def _request(self, operation, method, suffix="", *, params=None, body=None):
+    def _request(self, operation, method, suffix="", *, params=None, body=None, diagnostic_sql=None):
         url = f"{_API}/accounts/{self.account_id}/d1/database{suffix}"
         try:
             remaining = operation.remaining()
@@ -162,7 +225,13 @@ class CloudflareD1:
                 http_failed = response.status_code < 200 or response.status_code >= 300
                 sql_request = method == "POST" and suffix.endswith("/raw")
                 if http_failed and not (sql_request and response.status_code == 400):
-                    raise EngineError(f"Cloudflare D1 request failed (HTTP {response.status_code}). " + _UNCERTAIN)
+                    hint = {401: " Check the selected D1 API token.",
+                            403: " Check the token's permissions on the selected D1 database.",
+                            404: " Check the selected account and database.",
+                            429: " Check the account's request limits."}.get(response.status_code, '')
+                    if response.status_code >= 500:
+                        hint = " Check the Cloudflare D1 service status."
+                    raise EngineError(f"Cloudflare D1 request failed (HTTP {response.status_code})." + hint + " " + _UNCERTAIN)
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise EngineError("Cloudflare D1 returned an unsupported compressed response")
                 length = response.headers.get("content-length")
@@ -183,11 +252,11 @@ class CloudflareD1:
             if "errors" in payload and not isinstance(payload["errors"], list):
                 raise _malformed()
             if http_failed:
-                raise _d1_error(payload, f"Cloudflare D1 request failed (HTTP {response.status_code}).")
+                raise _d1_error(payload, f"Cloudflare D1 request failed (HTTP {response.status_code}).", diagnostic_sql)
             if payload.get("success") is not True or payload.get("errors"):
                 fallback = "Cloudflare D1 rejected the request."
                 if sql_request:
-                    raise _d1_error(payload, fallback)
+                    raise _d1_error(payload, fallback, diagnostic_sql)
                 raise EngineError(fallback + " " + _UNCERTAIN)
             if not isinstance(payload.get("result"), list):
                 raise _malformed()
@@ -237,10 +306,11 @@ class CloudflareD1:
             raise EngineError("Cloudflare D1 database name is missing or ambiguous; use the exact database UUID")
         self.database = matches.pop()
 
-    def raw(self, sql, operation):
+    def raw(self, sql, operation, *, submitted=False):
         if len(sql.encode("utf-8")) > 100_000:
             raise EngineError("Cloudflare D1 SQL exceeds the 100 KB statement limit")
-        payload = self._request(operation, "POST", f"/{self.database}/raw", body={"sql": sql})
+        diagnostic_sql = sql if submitted else None
+        payload = self._request(operation, "POST", f"/{self.database}/raw", body={"sql": sql}, diagnostic_sql=diagnostic_sql)
         results = payload["result"]
         if len(results) != 1 or not isinstance(results[0], dict):
             raise _malformed()
@@ -248,7 +318,7 @@ class CloudflareD1:
         if "errors" in result and not isinstance(result["errors"], list):
             raise _malformed()
         if result.get("success") is not True or result.get("error") or result.get("errors"):
-            raise _d1_error(result, "Cloudflare D1 statement failed.")
+            raise _d1_error(result, "Cloudflare D1 statement failed.", diagnostic_sql)
         raw = result.get("results")
         if not isinstance(raw, dict):
             raise _malformed()
@@ -371,7 +441,20 @@ def _unsafe_function(name):
     return name in _UNSAFE_FUNCTIONS or name.startswith(_UNSAFE_PREFIXES)
 
 
-def _guard_readonly(con, sql, tokens, operation):
+def _submitted_raw(con, operation, text, *, start=0, prefix='', suffix=''):
+    native = prefix + text + suffix if prefix or suffix else text
+    try:
+        return con.raw(native, operation, submitted=True)
+    except EngineError as exc:
+        if exc.position is not None:
+            index = exc.position - 1 - len(prefix)
+            # With an appended wrapper, its first character is not user EOF.
+            inside = 0 <= index < len(text) or (not suffix and index == len(text))
+            exc.position = start + index + 1 if inside else None
+        raise
+
+
+def _guard_readonly(con, sql, start, tokens, operation):
     declarations = {name for name, _ in cte_declarations(tokens)}
     for index, token in enumerate(tokens[:-1]):
         if (token.kind in {"word", "quoted_identifier"} and tokens[index + 1].text == "("
@@ -382,7 +465,7 @@ def _guard_readonly(con, sql, tokens, operation):
                     and tokens[index - 1].text.upper() == "FROM"):
                 continue
             raise EngineError("Read-only D1 tools cannot call file, network, extension or mutation functions")
-    names, rows, _ = con.raw("EXPLAIN " + sql, operation)
+    names, rows, _ = _submitted_raw(con, operation, sql, start=start, prefix="EXPLAIN ")
     required = {"addr", "opcode", "p1", "p2", "p3", "p4", "p5"}
     if not required.issubset(names) or len(set(names)) != len(names) or not rows:
         raise EngineError("Cloudflare D1 did not return a usable EXPLAIN program")
@@ -438,7 +521,7 @@ def _command_status(first, tokens, changes):
     return first or "OK"
 
 
-def execute_d1(source, sql, statement, *, tokens, words, cap, readonly, timeout, prepare_only=False, offset=0):
+def execute_d1(source, sql, start, end, *, tokens, words, cap, readonly, timeout, prepare_only=False, offset=0):
     first = words[0] if words else ""
     if first in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "ABORT", "START"}:
         raise EngineError("Cloudflare D1 does not support session transactions across HTTP requests")
@@ -454,16 +537,19 @@ def execute_d1(source, sql, statement, *, tokens, words, cap, readonly, timeout,
             raise EngineError("Source is disconnected")
         started = perf_counter()
         with con.operation(timeout) as operation:
-            native = sql
             if readonly:
-                _guard_readonly(con, statement, tokens, operation)
+                statement = sql[start:end]
+                _guard_readonly(con, statement, start, tokens, operation)
                 if prepare_only:
                     return {}  # The guarded EXPLAIN already prepared the exact statement.
                 # The newline protects the closing wrapper from a trailing line comment.
-                native = f"SELECT * FROM (\n{statement}\n) AS _pgtui_read LIMIT {cap + 1}"
+                suffix = f"\n) AS _pgtui_read LIMIT {cap + 1}"
                 if offset:
-                    native += f" OFFSET {offset}"
-            columns, rows, changes = con.raw(native, operation)
+                    suffix += f" OFFSET {offset}"
+                columns, rows, changes = _submitted_raw(con, operation, statement, start=start,
+                                                        prefix="SELECT * FROM (\n", suffix=suffix)
+            else:
+                columns, rows, changes = _submitted_raw(con, operation, sql)
             total = min(len(rows), cap + 1) if columns else (changes or 0)
             guarded = bool(readonly)
             can_observe_values = bool(columns) and (

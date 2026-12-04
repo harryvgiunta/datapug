@@ -17,6 +17,11 @@ _MAX_CHARS = 64_000
 _MAX_TOKENS = 4_096
 _MAX_DEPTH = 48
 _HEADS = frozenset({"SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "CREATE"})
+# Provide parser context for fragments; only original native token positions can receive edits.
+_FRAGMENT_CONTEXT = {
+    "WHERE": "SELECT 1 ", "HAVING": "SELECT 1 ", "QUALIFY": "SELECT 1 ",
+    "ON": "SELECT 1 FROM t JOIN u ", "AND": "SELECT 1 WHERE TRUE ", "OR": "SELECT 1 WHERE TRUE ",
+}
 _CREATE_PREFIX = frozenset({"OR", "REPLACE", "TEMP", "TEMPORARY", "UNLOGGED", "TABLE"})
 _TYPE_SPAN = "d8r_type_span"
 _TYPE_SUFFIX = frozenset({"WITH", "WITHOUT", "TIME", "ZONE", "VARYING", "PRECISION", "UNSIGNED"})
@@ -32,7 +37,7 @@ _GRAMMAR_WORDS = frozenset("""
 # following words can introduce a parenthesized grammatical construct.
 _PAREN_KEYWORDS = frozenset("""
     ALL AND ANY AS BY CASE CAST CHECK CROSS DISTINCT ELSE EXISTS FILTER FROM
-    GROUP GROUPING HAVING IN JOIN KEY LATERAL LIMIT NOT ON OR ORDER OVER
+    GROUP GROUPING HAVING IN JOIN KEY LATERAL LIMIT NOT ON OR ORDER OVER QUALIFY
     PARTITION PRIMARY REFERENCES RETURNING ROW SELECT SOME THEN TRY_CAST
     UNIQUE USING VALUES WHEN WHERE WITH
 """.split())
@@ -74,29 +79,37 @@ class _SQLitePositions(_TypePositions, SQLiteParser):
 _PARSERS = {"postgres": _PostgresPositions, "duckdb": _DuckDBPositions, "sqlite": _SQLitePositions}
 
 
-def _supported(tokens: list[Token], dialect: str) -> bool:
-    if not tokens or len(tokens) > _MAX_TOKENS or tokens[-1].end - tokens[0].start > _MAX_CHARS:
-        return False
+def formatting_head(tokens: list[Token], dialect: str) -> int | None:
+    """Recognize statements and fragments for which local formatting is safe."""
     first = 0
     while dialect != "sqlite" and first < len(tokens) and tokens[first].text == "(":
         first += 1
     if first == len(tokens) or tokens[first].kind != "word":
-        return False
+        return None
     head = tokens[first].text.upper()
-    if (head not in _HEADS and not (head == "FROM" and dialect == "duckdb")) or (
+    fragment = not first and head in _FRAGMENT_CONTEXT and (head != "QUALIFY" or dialect == "duckdb")
+    native_head = (head == "FROM" and dialect == "duckdb" or head == "MERGE" and dialect != "sqlite"
+                   or head == "REPLACE" and dialect == "sqlite" and len(tokens) > 1 and tokens[1].text.upper() == "INTO")
+    if (not fragment and head not in _HEADS and not native_head) or (
         first and head not in {"SELECT", "WITH", "VALUES", "FROM"}
     ):
-        return False
+        return None
     if head == "CREATE":
         # Don't hand routines, triggers or other native compound statements to
         # the advisory parser, even when they contain recognizable queries.
         for token in tokens[1:]:
             if token.kind != "word" or token.text.upper() not in _CREATE_PREFIX:
-                return False
+                return None
             if token.text.upper() == "TABLE":
                 break
         else:
-            return False
+            return None
+    return first
+
+
+def _supported(tokens: list[Token]) -> bool:
+    if not tokens or len(tokens) > _MAX_TOKENS or tokens[-1].end - tokens[0].start > _MAX_CHARS:
+        return False
     stack: list[str] = []
     pairs = {"(": ")", "[": "]", "{": "}"}
     for i, token in enumerate(tokens):
@@ -208,10 +221,14 @@ def style_tokens(sql: str, tokens: list[Token], dialect: str, profile: Formattin
     }
     if not profile.always_as and all(mode == "preserve" for mode in modes.values()):
         return {}, {}
-    if dialect not in _PARSERS or not _supported(tokens, dialect):
+    if dialect not in _PARSERS or not _supported(tokens):
         return {}, {}
     origin = tokens[0].start
-    source = sql[origin:tokens[-1].end]
+    # SQLite REPLACE INTO is its short spelling of INSERT OR REPLACE INTO.
+    context = ("INSERT OR " if tokens[0].text.upper() == "REPLACE" else
+               _FRAGMENT_CONTEXT.get(tokens[0].text.upper(), ""))
+    source = context + sql[origin:tokens[-1].end]
+    origin -= len(context)
     native = {(token.start - origin, token.end - origin): i for i, token in enumerate(tokens)}
     starts = {token.start - origin: i for i, token in enumerate(tokens)}
     parser_dialect = Dialect.get_or_raise(dialect)
@@ -224,7 +241,7 @@ def style_tokens(sql: str, tokens: list[Token], dialect: str, profile: Formattin
         if len(statements) != 1:
             return {}, {}
         statement = statements[0]
-        if not isinstance(statement, (exp.Query, exp.Values, exp.Insert, exp.Update, exp.Delete, exp.Create)):
+        if not isinstance(statement, (exp.Query, exp.Values, exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create)):
             return {}, {}
         if isinstance(statement, exp.Create) and statement.args.get("kind") != "TABLE":
             return {}, {}

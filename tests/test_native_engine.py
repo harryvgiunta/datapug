@@ -667,7 +667,9 @@ def test_postgres_structured_error_hints_never_expose_driver_fields(state, hint)
         DiagnosticField.COLUMN_NAME: secret,
         DiagnosticField.TABLE_NAME: secret,
     })
-    message = str(_safe_error(exc))
+    diagnostic = _safe_error(exc, sql="SELECT 1234567890")
+    assert diagnostic.position == 17
+    message = str(diagnostic)
     assert f"SQLSTATE {state}" in message
     assert "at character 17" in message
     assert hint in message
@@ -684,7 +686,9 @@ def test_postgres_error_positions_require_bounded_positive_diagnostics(position)
     from d8r.engine.datasources import _safe_error
 
     exc = psycopg.errors.SyntaxError("secret", info={DiagnosticField.STATEMENT_POSITION: position})
-    message = str(_safe_error(exc))
+    diagnostic = _safe_error(exc, sql="SELECT 1234567890")
+    assert diagnostic.position is None
+    message = str(diagnostic)
     assert "at character" not in message
     assert "secret" not in message
 

@@ -24,7 +24,7 @@ _PREVIEW_SQL = (
     "case when a.Total>10 then 'High' else 'Low' end Band, "
     "coalesce( c.Name,'Guest') Customer,a.Total + 1 Adjusted "
     "from (select Id,Total from Active) a left join Customers c on a.Id=c.Id "
-    "where a.Total>=1 and a.Total<100 or c.Id=1 ORDER BY OrderId;"
+    "where a.Total>=1 and      a.Total<100 or c.Id=1 ORDER BY OrderId;"
 )
 
 

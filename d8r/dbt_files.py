@@ -78,6 +78,7 @@ class DbtFiles:
             project = self.read("dbt_project.yml")
         except DbtError as exc:
             raise DbtError("Open the directory containing dbt_project.yml. " + str(exc)) from exc
+        self.config_revision = project.revision
         self.config_error = ""
         try:
             self.config = _yaml(project.text, self.root / "dbt_project.yml")

@@ -133,7 +133,7 @@ def test_select_all_resets_on_new_result_and_resize_still_works():
     run_grid(scenario)
 
 
-def test_long_text_starts_compact_but_resize_copy_and_export_keep_full_value():
+def test_long_text_starts_compact_but_resize_copy_and_export_keep_full_value(tmp_path):
     value = "界" * 400
     result = RunOutcome(ok=True, columns=["notes", "id"], rows=[[value, 7]], total=1)
 
@@ -147,7 +147,10 @@ def test_long_text_starts_compact_but_resize_copy_and_export_keep_full_value():
         assert app.clipboard == value
         table.action_export()
         await pilot.pause()
-        assert app.screen.snapshot.rows == ((value, 7),)
+        destination = tmp_path / "long-text.csv"
+        app.screen.query_one("#export-path", Input).value = str(destination)
+        await save(pilot, app)
+        assert read_csv(destination) == [["notes", "id"], [value, "7"]]
 
     run_grid(scenario, result)
 

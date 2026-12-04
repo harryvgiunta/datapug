@@ -22,6 +22,7 @@ from d8r.tui.ai import (
     AIChats, AIPanel, AITarget, ConversationHistory, ConversationTab,
     ConversationTabs, DeleteOptionList, stage_saying,
 )
+from d8r.tui.app import D8RApp
 from d8r.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 
@@ -262,6 +263,85 @@ async def test_hover_conversation_tab_paints_literal_details(session):
 
 
 @async_test
+async def test_last_conversation_replaced_without_adding_empty_history(session, monkeypatch):
+    monkeypatch.setattr(client, "run_turn", lambda *a, **kw: pytest.fail("Chat navigation sent a request"))
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        app.panel.open()
+        composer = app.query_one("#ai-input", TextArea)
+        original = app.panel.chat
+        # Even an otherwise blank chat can have an intentional reasoning override.
+        app.panel.action_reasoning()
+        await pilot.pause()
+        app.screen.query_one("#chat-thinking-level", Select).value = ""
+        app.screen.query_one("#chat-reasoning-save", Button).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert await pilot.click(f"#conversation-{original.id} .conversation-close")
+        await pilot.pause()
+        assert original.closed and session.load_chat(original.id)["thinking_level"] == ""
+        for key in ("ctrl+w", "delete"):
+            blank = app.panel.chat
+            assert blank is not original and not blank.input and blank.thinking_level is None
+            assert composer.has_focus and not app.panel.query_one("#ai-send", Button).disabled
+            app.query_one(f"#conversation-{blank.id} .conversation-select", Button).focus()
+            await pilot.press(key)
+            await pilot.pause()
+            assert app.panel.chat.id != blank.id and len(app.query(ConversationTab)) == 1
+            assert set(session.load_chats()) == {original.id}
+        assert composer.has_focus
+        await pilot.press("n", "e", "w")
+        drafted = app.panel.chat
+        assert drafted.input == composer.text == "new"
+        assert await pilot.click("#conversation-history")
+        options = app.screen.query_one(DeleteOptionList)
+        options.highlighted = options.get_option_index(original.id)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.panel.chat is original and not original.closed and composer.has_focus
+        assert composer.text == "" and session.load_chat(drafted.id)["input"] == "new"
+        assert not app.applied and not session.history
+
+
+@async_test
+async def test_last_function_tab_stays_on_function_and_pane_reopens_for_query(session, monkeypatch):
+    monkeypatch.setattr(client, "run_turn", lambda *a, **kw: pytest.fail("Chat navigation sent a request"))
+    app = D8RApp(session)
+    async with app.run_test(size=(150, 55)) as pilot:
+        app.editor.load_text("SELECT 17")
+        identity = app._document_identity
+        app.action_ai()
+        await pilot.press("q")
+        query_chat = app.ai_panel.chat
+        app.action_query_to_fn()
+        app.action_ai()
+        await pilot.press("f")
+        function_chat = app.ai_panel.chat
+        assert function_chat.target_key != query_chat.target_key
+        assert await pilot.click(f"#conversation-{function_chat.id} .conversation-close")
+        await pilot.pause()
+        fresh = app.ai_panel.chat
+        composer = app.query_one("#ai-input", TextArea)
+        assert fresh.id != function_chat.id and fresh.target_key == function_chat.target_key
+        assert app.function_mode and composer.has_focus and not composer.text
+        assert app.query_one("#fn-body", TextArea).text == "SELECT 17"
+        assert session.load_chat(function_chat.id)["input"] == "f" and query_chat.input == "q"
+        await pilot.press("g")
+        app.action_workspace()
+        assert app.ai_panel.chat is query_chat and composer.text == "q"
+        await pilot.pause()
+        assert await pilot.click("#assistant-close")
+        await pilot.pause()
+        assert not app.query_one("#assistant-slot").display and app.editor.has_focus
+        await pilot.press("ctrl+j")
+        await pilot.pause()
+        assert app.ai_panel.display and app.ai_panel.chat is query_chat and composer.text == "q"
+        assert app.query_one(ConversationTabs).has_focus
+        assert not fresh.closed and session.load_chat(fresh.id)["input"] == "g"
+        assert app._document_identity == identity and app.editor.text == "SELECT 17" and not session.history
+
+
+@async_test
 async def test_switch_close_reopen_preserves_running_request_and_drafts(session, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -283,7 +363,8 @@ async def test_switch_close_reopen_preserves_running_request_and_drafts(session,
         await pilot.pause(app.query_one("#conversation-new", Button).active_effect_duration)
         await pilot.click("#conversation-new")
         await pilot.pause()
-        assert app.panel.chat.id != first.id
+        second = app.panel.chat
+        assert second.id != first.id
         assert first.input == "Keep this follow-up draft"
         await pilot.click(f"#conversation-{first.id} .conversation-select")
         assert app.panel.chat_id == first.id and composer.text == first.input
@@ -292,6 +373,8 @@ async def test_switch_close_reopen_preserves_running_request_and_drafts(session,
         assert first.closed and first.id in app.ai_chats.chats
         assert first.worker is worker and first.generation == generation
         assert not app.query(f"#conversation-{first.id}")
+        assert app.panel.chat is second and app.panel.display and composer.has_focus
+        assert len(app.ai_chats.chats) == 2
         release.set()
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -767,3 +850,46 @@ async def test_draft_containing_configured_credential_is_not_persisted_or_sent(s
         app.panel._flush_chat()
         assert not chat.worker and not chat.transcript and "credential" in chat.status_text
         assert "credential" in chat.save_error and secret not in json.dumps(session.load_chats())
+
+
+@pytest.mark.parametrize("away", ["modal", "closed", "other_chat"])
+@async_test
+async def test_background_chat_stages_but_cannot_save_or_auto_apply(session, monkeypatch, away):
+    session.update_settings(ai_auto_accept=True, ai_test_queries=False)
+    started, release = asyncio.Event(), asyncio.Event()
+    receipts = []
+
+    async def provider(config, messages, tools, callback, **kwargs):
+        started.set()
+        await release.wait()
+        receipts.append(json.loads(await callback("save_function", {
+            "name": "saved", "original_name": None, "parameters": [], "description": "", "body": "SELECT 7"})))
+        answer = "```sql\nSELECT 7\n```"
+        messages.append({"role": "assistant", "content": answer})
+        yield AIEvent("text", answer)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        panel = app.panel
+        chat = await send(app, pilot, "Save function saved")
+        await asyncio.wait_for(started.wait(), 2)
+        if away == "modal":
+            panel.action_logs()
+        elif away == "closed":
+            assert await pilot.click(f"#conversation-{chat.id} .conversation-close")
+            assert panel.chat is not chat and panel.display and panel.query_one("#ai-input").has_focus
+        else:
+            panel.action_clear()
+        await pilot.pause()
+        release.set()
+        await app.workers.wait_for_complete()
+        assert receipts and not receipts[0]["saved"] and "saved" not in session.functions_for()
+        assert chat.proposal is not None and not app.applied and not session.history
+        assert not app.ai_chats.apply(chat, panel)
+        if away == "modal":
+            await pilot.press("escape")
+        panel.select_chat(chat.id)
+        await pilot.pause()
+        assert app.ai_chats.apply(chat, panel)
+        assert app.applied[0].body == "SELECT 7"

@@ -7,7 +7,7 @@ import re
 
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 from d8r.sql import SqlError, Token, cte_declarations, lex_sql, statement_spans
-from d8r.tui.sql_style import style_tokens
+from d8r.tui.sql_style import formatting_head, style_tokens
 
 
 @dataclass
@@ -23,6 +23,7 @@ class _Scope:
     cte_commas: list[int] | None = None
     distinct_on: bool = False
     clause_col: int = 0
+    dml: str = ""
 
     def continuation(self, profile: FormattingProfile) -> int:
         return self.clause_col + profile.continuation_indent + (
@@ -57,7 +58,8 @@ _CLAUSES = frozenset({"WHERE", "HAVING", "WINDOW", "QUALIFY", "LIMIT", "OFFSET"}
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
 _CLAUSE_WIDTH = 10  # Fixed first-word width, including POSITIONAL and INTERSECT.
 _MAX_QUERY_DEPTH = 64
-_QUERY_HEADS = frozenset({"SELECT", "WITH"})
+_QUERY_HEADS = frozenset({"SELECT", "WITH", "VALUES"})
+_DML = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"})
 _DIALECT_LAYOUTS = {
     "postgres": (_QUERY_HEADS, _CLAUSES - {"QUALIFY"}),
     "duckdb": (_QUERY_HEADS | {"FROM"}, _CLAUSES),
@@ -77,7 +79,7 @@ def _clause_column(indent: int, word: str, profile: FormattingProfile) -> int:
 
 
 def _breaks(
-    tokens: list[Token], dialect: str, line_starts: set[int], profile: FormattingProfile,
+    tokens: list[Token], head: int, dialect: str, line_starts: set[int], profile: FormattingProfile,
 ) -> tuple[dict[int, int], dict[int, int], list[tuple[list[int], int]]] | None:
     """Clause and projection breaks keyed by token index, plus local comma lists."""
     # Qualified names and prefixed parameters can contain clause keywords.
@@ -89,10 +91,7 @@ def _breaks(
         for i, t in enumerate(tokens)
     ]
     heads, clauses = _DIALECT_LAYOUTS[dialect]
-    head = 0
-    while dialect != "sqlite" and head < len(tokens) and tokens[head].text == "(":
-        head += 1
-    if head == len(words) or words[head] not in heads:
+    if words[head] == "CREATE":  # Table definitions have no query clauses at their root.
         return {}, {}, []
     ctes = dict(cte_declarations(tokens))
     bodies = set(ctes.values())
@@ -101,6 +100,7 @@ def _breaks(
     continuations: dict[int, int] = {}
     projections: dict[int, int] = {}
     groups: list[tuple[list[int], int]] = []
+    range_separator = -2
     for i, (word, token) in enumerate(zip(words, tokens)):
         scope = scopes[-1]
         text = token.text
@@ -117,7 +117,12 @@ def _breaks(
             query = text == "(" and (following in heads or i in bodies)
             depth = scope.indent + (profile.indent_size if query else 0)
             wrap = query and (profile.wrap_ctes if i in bodies else profile.wrap_subqueries)
-            scopes.append(_Scope(_PAIRS[text], depth, query, wrap_query=wrap, clause_col=depth))
+            grouped = (text == "(" and not query and not scope.cases and not scope.between
+                       and i - 1 != range_separator and scope.clause in _AND_CLAUSES
+                       and (prev in {"WHERE", "HAVING", "QUALIFY", "ON", "AND", "OR", "NOT"}
+                            or i and tokens[i - 1].text == "("))
+            scopes.append(_Scope(_PAIRS[text], depth, query, scope.clause if grouped else "",
+                                 wrap_query=wrap, clause_col=scope.clause_col if grouped else depth))
             if query:
                 # Don't turn pathological nesting into quadratically more whitespace.
                 if depth > _MAX_QUERY_DEPTH * profile.indent_size:
@@ -147,6 +152,20 @@ def _breaks(
                     scope.cases + (word != "END"))
             if word == "END":
                 scope.cases -= 1
+        elif i == head and word in {"AND", "OR", "ON"}:
+            scope.clause = "ON" if word == "ON" else "WHERE"
+            lines[i] = _clause_column(scope.indent, word, profile)
+        elif scope.clause in _AND_CLAUSES and word == "BETWEEN":
+            scope.between = True
+        elif scope.clause in _AND_CLAUSES and word in {"AND", "OR"}:
+            if not scope.between and (profile.predicate_break == "and_or" or
+                    word == "AND" and profile.predicate_break == "and" or
+                    profile.predicate_break == "preserve" and i in line_starts):
+                column = scope.clause_col if scope.clause == "ON" else scope.clause_col + profile.continuation_indent
+                lines[i] = column + (_CLAUSE_WIDTH if profile.clause_alignment == "right" else 0)
+            if word == "AND" and scope.between:
+                range_separator = i
+                scope.between = False
         elif not scope.query:
             continue
         elif i in ctes and i and tokens[i - 1].text == ",":
@@ -156,6 +175,24 @@ def _breaks(
                 if scope.cte_commas is None:
                     scope.cte_commas = []
                 scope.cte_commas.append(i - 1)
+        elif (word in _DML or word == "VALUES") and (
+            i == head or scope.clause == "WITH" or not scope.clause and i and tokens[i - 1].text == "("
+        ):
+            scope.finish_ctes(groups)
+            scope.clause = word
+            scope.dml = word if word in _DML else ""
+            if i == head or tokens[i - 1].text != "(":
+                lines[i] = _clause_column(scope.indent, word, profile)
+        elif word == "FROM" and prev == "DELETE" and scope.clause == "DELETE":
+            scope.clause = word
+        elif word == "ON" and scope.dml == "MERGE" and scope.clause == "MERGE":
+            scope.clause = word
+        elif word == "WHEN" and scope.dml == "MERGE":
+            scope.clause = word
+        elif scope.dml and (word == "RETURNING" or word == "ON" and following == "CONFLICT"
+                            or word == "DO" and following in {"UPDATE", "NOTHING"}):
+            scope.finish_projection(i, projections, groups, profile)
+            scope.clause = word if word != "ON" else "CONFLICT"
         elif word == "SELECT" or (word == "WITH" and (i == head or tokens[i - 1].text == "(")):
             scope.finish_projection(i, projections, groups, profile)
             scope.finish_ctes(groups)
@@ -210,18 +247,6 @@ def _breaks(
             scope.finish_projection(i, projections, groups, profile)
         elif text == "," and scope.projection is not None:
             scope.projection.append(i + 1)
-        elif word == "BETWEEN":
-            scope.between = True
-            continue
-        elif word in {"AND", "OR"}:
-            if (not scope.between and scope.clause in _AND_CLAUSES and
-                    (profile.predicate_break == "and_or" or
-                     word == "AND" and profile.predicate_break == "and" or
-                     profile.predicate_break == "preserve" and i in line_starts)):
-                column = scope.clause_col if scope.clause == "ON" else scope.clause_col + profile.continuation_indent
-                lines[i] = column + (_CLAUSE_WIDTH if profile.clause_alignment == "right" else 0)
-            if word == "AND":
-                scope.between = False
         else:
             continue
         if i in lines and word != "AND":
@@ -304,39 +329,56 @@ def _comma_gaps(
 
 
 _BINARY_OPERATORS = frozenset({"+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "<>", "!=", "||"})
+_OPERATOR_CHARS = frozenset("+-*/<>=~!@#%^&|`?")
+_OPERANDS = frozenset({"word", "number", "string", "quoted_identifier", "dollar_string", "parameter"})
 _EXPR_BOUNDARIES = (_CONTINUATIONS | _JOIN_PREFIX | _SET | _CLAUSES | frozenset({
     "WITH", "CASE", "WHEN", "THEN", "ELSE", "NOT", "BETWEEN", "IS", "IN", "LIKE",
     "ILIKE", "AS", "ALL", "GROUP", "ORDER", "INTO", "RETURNING", "SET", "VALUES",
 }))
 
 
-def _binary_operator(tokens: list[Token], i: int) -> bool:
+def _binary_operator(tokens: list[Token], i: int, dialect: str) -> bool:
     if not 0 < i < len(tokens) - 1 or tokens[i].text not in _BINARY_OPERATORS:
         return False
     left, right = tokens[i - 1], tokens[i + 1]
-    # A comparison or arithmetic operator between recognizable operands. Leave
-    # prefix/postfix, custom operators, wildcard stars and parameters alone.
-    # In particular never remove gaps between two operator tokens (--, /*, ...).
-    return ((left.kind in {"word", "number", "string", "quoted_identifier", "dollar_string"}
-             and left.text.upper() not in _EXPR_BOUNDARIES or left.text in {")", "]", "}"})
-            and (right.kind in {"word", "number", "string", "quoted_identifier", "dollar_string"}
-                 and right.text.upper() not in _EXPR_BOUNDARIES or right.text == "("))
+    # Compacting a sign after the lexer split 1e or 1.e must not create a new numeric token.
+    if (left.text.upper() == "E" and i >= 2 and tokens[i - 2].kind == "number"
+            and tokens[i - 2].end == left.start and tokens[i].text in {"+", "-"}):
+        return False
+    # $1, :name and ?1 can span multiple native tokens. Recognize the operand
+    # boundary without changing any whitespace inside the parameter.
+    parameter = (right.text in {"$", ":"} and i + 2 < len(tokens) and
+                 right.end == tokens[i + 2].start and tokens[i + 2].kind in {"word", "number"})
+    question = dialect != "postgres"  # PostgreSQL uses ? as an operator, not a positional parameter.
+    return ((left.kind in _OPERANDS and left.text.upper() not in _EXPR_BOUNDARIES
+             or left.text in {")", "]", "}"} or question and left.text == "?")
+            and (right.kind in _OPERANDS and right.text.upper() not in _EXPR_BOUNDARIES
+                 or right.text == "(" or question and right.text == "?" or parameter))
 
 
-def _spacing(tokens: list[Token], i: int, profile: FormattingProfile) -> str | None:
+def _spacing(tokens: list[Token], i: int, gap: str, dialect: str, profile: FormattingProfile) -> str:
     left, right = tokens[i - 1].text, tokens[i].text
-    if profile.comma_spacing != "preserve":
-        if right == ",":
-            return ""
-        if left == ",":
-            return " " if profile.comma_spacing == "space" else ""
-    if profile.parenthesis_spacing != "preserve" and (left == "(" or right == ")"):
+    if profile.comma_spacing != "inherit" and (left == "," or right == ","):
+        if profile.comma_spacing == "preserve":
+            return gap
+        return " " if left == "," and profile.comma_spacing == "space" else ""
+    if profile.parenthesis_spacing != "inherit" and (left == "(" or right == ")"):
+        if profile.parenthesis_spacing == "preserve":
+            return gap
         return " " if profile.parenthesis_spacing == "space" and (left, right) != ("(", ")") else ""
-    if profile.operator_spacing != "preserve" and (
-        _binary_operator(tokens, i - 1) or _binary_operator(tokens, i)
+    if profile.operator_spacing == "preserve" and (
+        tokens[i - 1].kind == "symbol" and left[0] in _OPERATOR_CHARS
+        or tokens[i].kind == "symbol" and right[0] in _OPERATOR_CHARS
     ):
+        return gap
+    if profile.operator_spacing in {"space", "compact"} and (
+        _binary_operator(tokens, i - 1, dialect) or _binary_operator(tokens, i, dialect)
+    ):
+        if (tokens[i - 1].kind == "symbol" and left[-1] in _OPERATOR_CHARS and
+                tokens[i].kind in {"symbol", "parameter"} and right[0] in _OPERATOR_CHARS):
+            return " " if gap else ""  # Keep --, /*, <@, =?, etc. lexically distinct.
         return " " if profile.operator_spacing == "space" else ""
-    return None
+    return " " if gap and profile.normalize_spacing else gap
 
 
 def layout_edits(
@@ -349,7 +391,7 @@ def layout_edits(
     newline = newline_match[0] if newline_match else "\n"
     semantic = profile.always_as or any(case != "preserve" for case in (
         profile.keyword_case, profile.alias_case, profile.identifier_case, profile.type_case))
-    spacing = any(mode != "preserve" for mode in (
+    spacing = profile.normalize_spacing or any(mode in {"compact", "space"} for mode in (
         profile.operator_spacing, profile.comma_spacing, profile.parenthesis_spacing))
     for raw in _statements(sql, dialect):
         if raw[0].start >= end:
@@ -373,21 +415,16 @@ def layout_edits(
         # statements. Never interpret their contents as the outer query.
         if any(t.text == ";" for t in tokens):
             continue
-        if tokens[0].text.upper() == "CREATE" and any(
-            t.text.upper() in {"FUNCTION", "PROCEDURE", "TRIGGER", "RULE"} for t in tokens[1:5]
-        ):
+        head = formatting_head(tokens, dialect)
+        if head is None:
             continue
         line_starts = {i for i, j in enumerate(significant) if j and raw[j - 1].kind == "whitespace"
                        and _line_end(raw[j - 1].text)}
-        plan = _breaks(tokens, dialect, line_starts, profile)
+        plan = _breaks(tokens, head, dialect, line_starts, profile)
         if plan is None:
             continue
         breaks, projections, groups = plan
         breaks.update(projections)
-        head = 0
-        while dialect != "sqlite" and head < len(tokens) and tokens[head].text == "(":
-            head += 1
-        query = head < len(tokens) and tokens[head].text.upper() in _DIALECT_LAYOUTS[dialect][0]
         comma_gaps = _comma_gaps(sql, tokens, groups, breaks, profile, newline, start, end)
         replacements, prefixes = style_tokens(sql, tokens, dialect, profile) if semantic else ({}, {})
         for i, raw_index in enumerate(significant):
@@ -400,7 +437,7 @@ def layout_edits(
             if i == 0:
                 # A right-aligned head has horizontal padding even at the start
                 # of a document. Leave a same-line statement separator untouched.
-                if query and i in breaks and profile.clause_alignment == "right":
+                if i in breaks and profile.clause_alignment == "right":
                     head_before = at
                     while head_before and sql[head_before - 1] in " \t":
                         head_before -= 1
@@ -418,13 +455,11 @@ def layout_edits(
                             or token.text == ")" or i in projections and token.text != "@"):
                         after_break = _line_end(gap)
                         replacement = (gap[:after_break] if after_break else newline) + _indent(breaks[i], profile)
-                elif (query and spacing and not _line_end(gap) and previous is not None and
+                elif (spacing and not _line_end(gap) and previous is not None and
                       (previous == tokens[i - 1] or previous.kind == "whitespace" and
                        raw_index >= 2 and raw[raw_index - 2] == tokens[i - 1])):
                     # Spacing never crosses a comment or an existing line ending.
-                    adjusted = _spacing(tokens, i, profile)
-                    if adjusted is not None:
-                        replacement = adjusted
+                    replacement = _spacing(tokens, i, gap, dialect, profile)
             if replacement != gap:
                 yield LayoutEdit(before, at, replacement)
             if start <= at and token.end <= end:
