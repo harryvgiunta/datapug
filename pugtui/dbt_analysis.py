@@ -19,9 +19,11 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 import yaml
 
-from pugtui.dbt import DbtError, _UniqueLoader
+from pugtui.dbt import DbtError, _UniqueLoader, yaml_error_hint
 from pugtui.dbt_index import DbtIndex, DbtResource, template_calls
+from pugtui.dbt_jinja import syntax_span
 from pugtui.dbt_lint import call_warnings, projection_problems, select_warnings, types_incompatible
+from pugtui.dbt_source_edits import MissingSource
 from pugtui.dml_diagnostics import dml_binding_problems
 from pugtui.sql import (
     ColumnDef, SchemaContext, SqlError, TableDef, Token as NativeToken, cte_declarations, lex_sql,
@@ -36,6 +38,7 @@ class Diagnostic:
     message: str
     source: str
     severity: str = "error"
+    line_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class Insight:
     alias: str = ""  # Exact token spelling at the relation alias declaration.
     catalog_name: str = ""  # Exact TableDef.name, never an inferred project path.
     column_reference_start: int | None = None  # Full authored reference; start/end identify the field token.
+    missing_source: MissingSource | None = None
 
 
 @dataclass(frozen=True)
@@ -222,11 +226,6 @@ class _MarkedUniqueLoader(_UniqueLoader):
 def _problem(text: str, start: int, end: int, message: str, source: str, severity: str = 'error') -> Diagnostic:
     end = max(0, min(len(text), end))
     start = max(0, min(start, end))
-    if start == end and text:
-        if start == len(text):
-            start -= 1
-        else:
-            end += 1
     return Diagnostic(start, end, message, source, severity)
 
 
@@ -262,8 +261,10 @@ def _yaml_analysis(text: str) -> DbtAnalysis:
         value = loader.construct_document(node) if node is not None else None
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
-        offset = mark.index if mark else getattr(exc, "position", 0)
-        message = getattr(exc, "problem", None) or "Invalid YAML syntax."
+        offset = mark.index if mark else getattr(exc, "position", None)
+        if type(offset) is not int or not 0 <= offset <= len(text):
+            return DbtAnalysis()  # No parser mark to publish against this draft.
+        message = f"Invalid YAML. {yaml_error_hint(exc)}"
     except RecursionError:
         return DbtAnalysis()
     else:
@@ -395,24 +396,17 @@ def _crlf_offsets(text: str) -> list[int]:
     return [m.start() - i for i, m in enumerate(re.finditer(r"\r\n", text))]
 
 
-def _jinja_problem(text: str, exc: TemplateSyntaxError) -> Diagnostic:
-    if (precise := re.fullmatch(r"unexpected char .* at (\d+)", exc.message, re.DOTALL)) is not None:
-        normalized = int(precise[1])
-        pos = normalized + bisect_right(_crlf_offsets(text), normalized - 1)
-        return _problem(text, pos, pos + 1, exc.message, "Jinja")
-    starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
-    line = min(max(0, exc.lineno - 1), len(starts) - 1)
-    start = starts[line]
-    end = starts[line + 1] if line + 1 < len(starts) else len(text)
-    line_text = text[start:end].rstrip("\r\n")
-    # Jinja's parser exposes a line, but not a token offset. Prefer a tag on
-    # that line over an unrelated part of the SQL when it is unambiguous.
-    tags = list(re.finditer(r"\{[{%#]", line_text))
-    if len(tags) == 1:
-        start += tags[0].start()
+def _jinja_problem(text: str, exc: TemplateSyntaxError) -> Diagnostic | None:
+    span, exact = syntax_span(text, exc)
+    if span is None:
+        return None
+    if exact:
+        message = "Unexpected character in Jinja expression."
+    elif exc.message.startswith('Unexpected end of template'):
+        message = "Unclosed Jinja block. Check its closing tag."
     else:
-        start += len(line_text) - len(line_text.lstrip())
-    return _problem(text, start, starts[line] + len(line_text), exc.message, "Jinja")
+        message = "Invalid Jinja syntax. Check delimiters, arguments and block tags."
+    return Diagnostic(*span, message, "Jinja", line_only=not exact)
 
 
 def _shadow_sql(
@@ -450,6 +444,10 @@ def _shadow_sql(
             if index is not None and warnings is not None:
                 warnings.add(call.start, call.end, f'Cannot resolve this literal {call.kind}() offline.', 'dbt')
             insight = Insight(call.start, call.end, detail)
+            if (index is not None and call.kind == 'source' and len(call.args) == 2 and not call.kwargs
+                    and index.missing_source(*call.args)):
+                insight = replace(insight, title=authored, note='Not resolved in the local dbt project',
+                                  missing_source=MissingSource(*call.args))
         hovers.append(insight)
         if call.standalone and not call.dynamic:
             calls[call.tag_start] = (resource, insight)
@@ -619,18 +617,21 @@ class _Analysis:
     def alias_table(self, parts: tuple[str, ...]) -> TableDef | None:
         return self.schema.visible_table(parts, self.dialect)
 
-    def physical(self, sql_name: str, parts: tuple[str, ...], label: str) -> tuple[_Shape, str, TableDef | None]:
-        if parts in self.physical_shapes:
-            return self.physical_shapes[parts]
-        table = self.schema.table_by_name(sql_name, dialect=self.dialect)
-        canonical = self.relation_parts(table.name) if table is not None else parts
+    def resources_at(self, parts: tuple[str, ...]):
         if self.physical_resources is None:
             self.physical_resources = {}
             if self.index is not None:
                 for resource in self.index.resources.values():
                     if resource.relation and (identity := self.relation_parts(resource.relation)):
                         self.physical_resources.setdefault(identity, []).append(resource)
-        matches = self.physical_resources.get(canonical or (), ())
+        return self.physical_resources.get(parts, ())
+
+    def physical(self, sql_name: str, parts: tuple[str, ...], label: str) -> tuple[_Shape, str, TableDef | None]:
+        if parts in self.physical_shapes:
+            return self.physical_shapes[parts]
+        table = self.schema.table_by_name(sql_name, dialect=self.dialect)
+        canonical = self.relation_parts(table.name) if table is not None else parts
+        matches = self.resources_at(canonical or ())
         active_match = len(matches) == 1 and matches[0].key in self.active
         if len(matches) == 1 and not active_match:
             resource = matches[0]
@@ -642,6 +643,18 @@ class _Analysis:
         if not active_match:
             self.physical_shapes[parts] = result
         return result
+
+    def missing_physical_source(self, table: TableDef | None, parts: tuple[str, ...]) -> MissingSource | None:
+        if self.index is None or table is None or self.alias_table(parts) is not table:
+            return None
+        identity = relation_parts(table.name, dialect=self.dialect)
+        if identity and len(identity) == 1 and self.schema.default_schema:
+            identity = (self.schema.default_schema, identity[0])
+        if not identity or len(identity) != 2 or identity[0] == 'pg_temp' or re.fullmatch(r'pg_temp_\d+', identity[0]):
+            return None
+        if self.resources_at(tuple(map(self.key, identity))) or not self.index.missing_source(*identity):
+            return None
+        return MissingSource(*identity, physical=True)
 
     def enrich(self, shape: _Shape, declarations: tuple[ColumnDef, ...]) -> _Shape:
         by_name = {self.key(col.name): col for col in declarations}
@@ -694,10 +707,10 @@ class _Analysis:
             # Value evidence crosses the model boundary; the rename edge above
             # still stops at the referenced model's own output column.
             proof = self.enrich(inspected[0], declared) if len(inspected) == 1 else _Shape()
-            if catalog and resource.relation and not proof.fields:
+            if resource.relation and not proof.fields:
                 identity = self.relation_parts(resource.relation)
-                if identity and self.alias_table(identity) is catalog:
-                    proof = self.enrich(_shape(catalog.columns, catalog.name, complete=bool(catalog.columns)), declared)
+                if identity and (exact := self.alias_table(identity)) is not None:
+                    proof = self.enrich(_shape(exact.columns, exact.name, complete=bool(exact.columns)), declared)
             proven = list(proof.fields)
             if not proof.complete:
                 names = {self.key(f.column.name) for f in proven}
@@ -717,7 +730,7 @@ class _Analysis:
 
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
             rewrite: _ColumnRewrite | None = None, project: bool = False,
-            inspected: list[_Shape] | None = None) -> tuple[_Shape, DbtAnalysis]:
+            inspected: list[_Shape] | None = None, partial_root: bool = False) -> tuple[_Shape, DbtAnalysis]:
         present = warnings is not None
         if self.native and not project:
             shadow = _Shadow(text)
@@ -825,7 +838,7 @@ class _Analysis:
                     raise DbtError('Cannot verify column bindings in invalid SQL.') from None
                 invalid_sql = True
                 if present:
-                    problems.extend(_sql_problems(text, shadow, sql, chunk, exc, native=self.native))
+                    problems.extend(_sql_problems(text, shadow, chunk, exc, native=self.native))
                     if (preview := _unfinished_preview(parser, chunk, sql, exc)) is not None:
                         commands.append((preview, chunk, False))
             except (TokenError, _OpaqueCommand, RecursionError):
@@ -870,6 +883,7 @@ class _Analysis:
             binding_problems: list[Diagnostic] = []
             if self.collect_fields and not dml and (present or inspected is not None):
                 field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
+                field_query.partial_root = partial_root
                 field_query.insights = hovers if present else None
                 if present and original:
                     field_query.binding_problems = binding_problems
@@ -1078,31 +1092,35 @@ def _unfinished_preview(parser: SqlParser, tokens: list[Token], sql: str, error:
     return None
 
 
-def _sql_problems(text: str, shadow: _Shadow, sql: str, tokens: list[Token],
-                  error: ParseError, *, native: bool) -> tuple[Diagnostic, ...]:
+def _sql_problems(text: str, shadow: _Shadow, tokens: list[Token],
+                  error: ParseError, *, native: bool = False) -> tuple[Diagnostic, ...]:
     positions = {(token.line, token.col): i for i, token in enumerate(tokens)}
     problems: list[Diagnostic] = []
-    names = {symbol: text[call.start:call.end] for symbol, (_, call) in shadow.refs.items()}
-    synthetic = re.compile(re.escape(shadow.synthetic_prefix) + r'\d+') if names else None
     for entry in error.errors:
-        start, end = tokens[-1].start, tokens[-1].end + 1
         description = entry.get("description") or "Invalid SQL syntax."
         at = positions.get((entry.get("line"), entry.get("col")))
-        if at is not None:
-            start, end = tokens[at].start, tokens[at].end + 1
-            if unfinished := _unfinished_qualifier(tokens, at, description):
-                name, dot = unfinished
-                start, end = dot.start, dot.end + 1
-                description = f"Expected a column name after {sql[name.start:name.end + 1]}."
-            elif issue := _operand_problem(tokens, at):
-                token, description = issue
-                start, end = token.start, token.end + 1
-            elif native:
-                continue  # A grammar coverage gap is not evidence of a native error.
-        elif native:
+        if at is None:
+            if tokens and not native:
+                span = shadow.span(tokens[0].start, tokens[-1].end + 1)
+                problems.append(Diagnostic(*span, 'Invalid SQL statement. No exact token was reported.',
+                                           'SQL', line_only=True))
             continue
-        if synthetic is not None:
-            description = synthetic.sub(lambda match: names.get(match[0], match[0]), description)
+        start, end = tokens[at].start, tokens[at].end + 1
+        if unfinished := _unfinished_qualifier(tokens, at, description):
+            name, dot = unfinished
+            start, end = dot.start, dot.end + 1
+            # This identifier is from the authored document, not a library message.
+            low, high = shadow.span(name.start, name.end + 1)
+            description = f"Expected a column name after {text[low:high]}."
+        elif issue := _operand_problem(tokens, at):
+            token, description = issue
+            start, end = token.start, token.end + 1
+        elif native:
+            continue  # A grammar coverage gap is not evidence of a native error.
+        elif description.startswith("Required keyword:"):
+            description = "An expression or clause is missing a required argument."
+        elif description not in {"Expecting )", "Expecting ]", "Expecting }", "Invalid expression / Unexpected token"}:
+            description = "Invalid SQL syntax. Check clause order, commas and matching delimiters."
         problems.append(_problem(text, *shadow.span(start, end), ('Offline syntax check: ' if native else '') + description, 'SQL'))
     return tuple(dict.fromkeys(problems))
 
@@ -1322,6 +1340,7 @@ class _Projection:
         spelling = self.shadow.original[start:end]
         label, note, resource_key, catalog_name = 'Unresolved relation', '', '', ''
         definition = None
+        missing_source = None
         fields: tuple[ColumnDef, ...] = ()
         complete = limited = False
         body = relation.this if isinstance(relation, exp.Lateral) else relation
@@ -1376,6 +1395,7 @@ class _Projection:
                 else:
                     label, catalog_name = f'{table.kind.capitalize()} {table.name}', table.name
                     fields, complete = table.columns, bool(table.columns)
+                    missing_source = self.analysis.missing_physical_source(table, parts)
         if alias.columns and all(isinstance(p, exp.Identifier) for p in alias.columns):
             names = [self.name(p) for p in alias.columns]
             if complete and len(names) <= len(fields):
@@ -1392,7 +1412,7 @@ class _Projection:
         if availability and availability not in note:
             note = f'{note}\n{availability}'.strip()
         preview = _relation_insight(start, end, f'{spelling} → {label}', fields[:_MAX_FIELDS], resource_key, note)
-        return replace(preview, alias=spelling, definition=definition, catalog_name=catalog_name)
+        return replace(preview, alias=spelling, definition=definition, catalog_name=catalog_name, missing_source=missing_source)
 
     def alias_hovers(self, scopes: list[Scope], ctes: dict[int, Insight],
                      sites: dict[tuple[int, int], Insight]) -> None:
@@ -1458,12 +1478,14 @@ class _Projection:
             return node.name
         return self.original_names.get(id(node), node.name)
 
-    def relation_hover(self, span: tuple[int, int] | None, label: str, shape: _Shape, note: str = "") -> None:
+    def relation_hover(self, span: tuple[int, int] | None, label: str, shape: _Shape, note: str = '',
+                       missing_source: MissingSource | None = None) -> None:
         if span is not None and self.hovers is not None and len(self.hovers) < _MAX_TOKENS:
             if shape.limited:
                 note = f"Preview limited to {_MAX_FIELDS} fields." + (f"\n{note}" if note else "")
-            self.hovers.append(_relation_insight(*self.shadow.span(*span), label,
-                                                  tuple(f.column for f in shape.fields), shape.resource_key, note))
+            insight = _relation_insight(*self.shadow.span(*span), label, tuple(f.column for f in shape.fields),
+                                        shape.resource_key, note)
+            self.hovers.append(replace(insight, missing_source=missing_source) if missing_source else insight)
 
     def use(self, span: tuple[int, int] | None, field: ColumnLineage, *, implicit: bool = False) -> None:
         if self.uses is not None and len(self.uses) < _MAX_TOKENS and span is not None and field.name_from:
@@ -1552,7 +1574,8 @@ class _Projection:
                         note = "Indexes: " + "\n".join(f"{idx.name} · {idx.detail}"[:240] for idx in table.indexes[:6])
                         if len(table.indexes) > 6:
                             note += f"\n… (+{len(table.indexes) - 6} indexes)"
-                    self.relation_hover(table_span, label, shape, note)
+                    self.relation_hover(table_span, label, shape, note,
+                                        self.analysis.missing_physical_source(table, parts) if not shape.resource_key else None)
             elif isinstance(source, Scope) and isinstance(relation, exp.Subquery):
                 shape = self.outputs.get(id(source.expression), _Shape())
             if isinstance(alias_id, exp.Identifier):
@@ -1991,6 +2014,7 @@ class _FieldProjection(_Projection):
     """Inspect authored scopes without expanding the authority used for edits."""
 
     field_only = True
+    partial_root = False
     insights: list[Insight] | None = None
     binding_problems: list[Diagnostic] | None = None
 
@@ -2211,6 +2235,10 @@ class _FieldProjection(_Projection):
                     if field is not None:
                         inputs = dict.fromkeys(immediate[id(n)] for n in walk_in_scope(p.this) if id(n) in immediate)
                         self.publish(alias, field, '\n'.join(('Output alias', *islice(inputs, 8))))
+        if self.partial_root and scope.is_root and not shape.complete:
+            # An unclosed star can contain speculative YAML fields. Return only
+            # separately named outputs; the caller never treats this as complete.
+            return replace(shape, fields=tuple(f for f in shape.fields if f.definition is not None))
         return shape if shape.complete else _Shape()
 
     def field(self, projection: exp.Expr, resolved: dict[int, ColumnLineage], fallback: str) -> ColumnLineage | None:
@@ -2445,6 +2473,25 @@ class _SelectBindings:
             (span := self.fields.token(node.this)) and self.fields.shadow.original.startswith('"', span[0])
         ):
             self.report(node.this, f'Column {name!r} is not in the known input schema.')
+
+
+def documentation_projection(index: DbtIndex, resource: DbtResource, dialect: str,
+                             schema: SchemaContext) -> tuple[tuple[ColumnLineage, ...], bool]:
+    """Use editor field inspection on one authored query, never a compiled or YAML output list."""
+    if not resource.path.lower().endswith('.sql'):
+        return (), False
+    text = index.read(resource.path)
+    if len(text) > _MAX_CHARS:
+        return (), False
+    analysis = _Analysis(index, dialect, schema)
+    analysis.active.add(resource.key)
+    inspected: list[_Shape] = []
+    analysis.sql(text, package=resource.package, inspected=inspected, partial_root=True)
+    if not inspected:
+        return (), False
+    shape = inspected[0]
+    return shape.fields, (shape.complete and not shape.limited and not index.unresolved.get(resource.key)
+                          and not any(getattr(field, 'partial', False) for field in shape.fields))
 
 
 def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, schema: SchemaContext) -> DbtAnalysis:

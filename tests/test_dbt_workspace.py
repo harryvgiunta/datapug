@@ -25,6 +25,7 @@ from pugtui.tui.app import PugTUIApp
 from pugtui.tui.dbt import DbtExplorer, DbtRunScreen
 from pugtui.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
+from tests.toolbar_support import choose_action
 
 
 def workspace(tmp_path):
@@ -44,10 +45,14 @@ async def open_home(app, pilot, root):
     tabs = app.query_one("#explorer-tabs", TabbedContent)
     await pilot.click(tabs.get_tab("tab-dbt"))
     await pilot.click("#dbt-home")
-    app.screen.query_one("#dbt-project-dir", Input).value = str(root)
-    await pilot.click("#dbt-open")
+    field = app.screen.query_one("#dbt-project-dir", Input)
+    field.value = str(root)
+    field.focus()
+    await pilot.press("enter")
+    assert app.session.dbt_project_dir == str(root)
     await pilot.pause()
     await app.workers.wait_for_complete()
+    await pilot.pause()
     return app.query_one("#dbt-tree", Tree)
 
 
@@ -105,12 +110,12 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
             model_page = app._document_identity
             await follow(app, pilot, 0, sql.index("landing"))
             assert app.editor.file_format == "yaml" and app._dbt_file["path"].endswith("sources.yml")
-            assert await pilot.click("#dbt-close-file")
+            await choose_action(app, pilot, "dbt-close-file")
             assert app._document_identity == model_page and app.editor.text == sql and app.editor.has_focus
             await follow(app, pilot, 1, sql.splitlines()[1].index("upstream"))
             assert app.editor.text == upstream.read_text(), str(app.query_one("#status").content)
             app.open_page(model_page)
-            await pilot.click("#page-details-toggle")
+            await choose_action(app, pilot, "page-details-toggle")
             assert app._dbt_file["path"] == "transform/core/properties.yaml"
             assert app.editor.cursor_location[0] == 3
             app.editor.move_cursor((app.editor.document.line_count - 1, 0))
@@ -153,9 +158,11 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             await select(files, pilot, ("file", "models/sources.yml"))
             page = app._document_identity
             app.delete_page(query_page)  # No query left to return to when the file closes.
-            toggle = app.query_one("#yaml-toggle", Switch)
-            await pilot.click(toggle)
+            form = app.query_one("#yaml-form")
+            await choose_action(app, pilot, "yaml-toggle")
+            assert form.is_on_screen and app.query_one("#yaml-tree", Tree).has_focus
             await pilot.press("alt+y")
+            assert not form.is_on_screen and app.editor.has_focus
             assert app.editor.text == original and file.read_bytes() == original.encode()
 
             external = original + "# Edited on disk\r\n"
@@ -183,7 +190,7 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             assert name.has_focus and not name.text and not details.text and tree.cursor_node.data == tables
             await pilot.press(*"discard_me", "escape")
             assert tree.has_focus and tree.cursor_node.data == tables
-            assert await pilot.click("#dbt-close-file")
+            await choose_action(app, pilot, "dbt-close-file")
             assert app.editor.has_focus and app.editor.file_format == "sql" and app.editor.text == ""
             assert app._document_identity not in {query_page, page}
             edited = next(p["document"] for p in app.session.workspace["pages"] if p["id"] == page)
@@ -200,8 +207,8 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
 
             # An incomplete YAML file outside model-paths still opens for repair in RAW.
             await select(files, pilot, ("file", "config/checks.yaml"))
-            await pilot.click(toggle)
-            assert not toggle.value and app.editor.has_focus and app.editor.text == "checks: [\n"
+            await choose_action(app, pilot, "yaml-toggle")
+            assert not form.is_on_screen and app.editor.has_focus and app.editor.text == "checks: [\n"
             app.open_page(page)
             assert app.editor.text == edited and file.read_bytes() == external.encode()
 
@@ -228,11 +235,12 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
             assert details.has_focus
             await pilot.press(*"config: [", "ctrl+s")
             assert app.query_one("#yaml-error").display and details.text == "config: ["
-            await pilot.click("#yaml-toggle")  # Leaving the field and switching mode must not discard it.
-            assert app.query_one("#yaml-toggle", Switch).value and name.text == "events"
+            await choose_action(app, pilot, "yaml-toggle")
+            assert app.query_one("#yaml-form").is_on_screen and name.text == "events"
             assert details.has_focus and details.text == "config: ["
             details.load_text("identifier: incoming_events")
-            await pilot.click("#dbt-close-file")  # A valid draft isn't a confirmation, either.
+            await choose_action(app, pilot, "dbt-close-file")  # A valid draft isn't confirmation, either.
+            assert app.query_one("#yaml-form").is_on_screen and details.has_focus
             assert details.text == "identifier: incoming_events" and app.editor.text == original
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert file.read_bytes() == original.encode()
@@ -286,7 +294,7 @@ def test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace(tmp_p
         async with app.run_test(size=(120, 40)) as pilot:
             files = await open_home(app, pilot, root)
             await select(files, pilot, ("file", "models/sources.yml"))
-            await pilot.click("#yaml-toggle")
+            await choose_action(app, pilot, "yaml-toggle")
             tree = app.query_one("#yaml-tree", Tree)
             workspace_screen = app.screen
 
@@ -320,7 +328,7 @@ def test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace(tmp_p
             alias = tree_node(tree.root, ("sources", 0, "alias"))
             await click_node(alias, "value")
             await pilot.press("s", "r", "c")
-            await pilot.click("#yaml-toggle")  # Leave directly; no Apply click or dialog to dismiss.
+            await choose_action(app, pilot, "yaml-toggle")  # No Apply click or dialog to dismiss.
             assert app.editor.has_focus and app.editor.text == original.replace("name: landing", "alias: src", 1)
 
     asyncio.run(scenario())
@@ -339,20 +347,19 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             await select(tree, pilot, ("file", "models/current.sql"))
             switch = app.query_one("#dbt-toggle", Switch)
             badge = app.query_one("#dbt-file-badge", Static)
-            bar = app.query_one("#dbt-file-bar")
             path = app.query_one("#dbt-file-path", Static)
             page = app._document_identity
-            assert bar.display and str(badge.content) == "dbt project file"
-            assert str(path.content).endswith("· saved")
+            assert badge.is_on_screen and str(badge.content) == "dbt project file"
+            assert path.is_on_screen and str(path.content) == "models/current.sql · saved"
             assert switch.value
             await pilot.click(switch)
             assert not switch.value and "{{" not in app.editor.text
-            assert bar.display and badge.is_on_screen and "SQL preview" in str(path.content)
+            assert badge.is_on_screen and path.is_on_screen and "SQL preview" in str(path.content)
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == sql
             await pilot.click(switch)
             assert switch.value and app.editor.text.count("{{ source('landing', 'orders') }}") == 2
-            assert bar.display and "SQL preview" not in str(path.content)
+            assert path.is_on_screen and "SQL preview" not in str(path.content)
             assert app.editor.text.startswith("{{ config(materialized='table') }}")
             assert model.read_text() == sql
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
@@ -384,10 +391,12 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             assert "SQL preview" in str(restored.query_one("#dbt-file-path", Static).content)
             assert model.read_bytes() == saved
             assert restored.set_dbt_enabled(False)
-            assert restored.query_one("#dbt-file-bar").display and restored.editor.read_only
-            assert "read-only draft" in str(restored.query_one("#dbt-file-path", Static).content)
+            await pilot.pause()
+            file_path = restored.query_one("#dbt-file-path", Static)
+            assert file_path.is_on_screen and restored.editor.read_only
+            assert "read-only draft" in str(file_path.content)
             await pilot.press("ctrl+n")
-            assert not restored.query_one("#dbt-file-bar").display
+            assert not file_path.is_on_screen and not restored.query_one("#dbt-file-badge").is_on_screen
             assert model.read_bytes() == saved
 
     asyncio.run(scenario())
@@ -597,7 +606,7 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkey
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == "select 5\n"
             assert app.editor.text == "select 4\n"
-            await pilot.click("#dbt-file-diff")
+            await choose_action(app, pilot, "dbt-file-diff")
             await app.workers.wait_for_complete()
             await pilot.pause()
             diff = app.screen.query_one("#dbt-diff-text", TextArea).text
@@ -662,8 +671,7 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
             await select(tree, pilot, ("file", "checks/orders_nonnegative.sql"))
             assert app.editor.text == manual_test.read_text()
             app.open_page(model_page)
-            await pilot.click("#open-ai")
-            await pilot.pause()
+            await choose_action(app, pilot, "open-ai")
             app.query_one("#ai-input", TextArea).load_text("Make me 10 tests for this model, describe it, and add a review comment")
             await pilot.click("#ai-send")
             await app.workers.wait_for_complete()

@@ -19,9 +19,13 @@ from textual.screen import ModalScreen
 from textual.suggester import SuggestFromList
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree
 from textual.widgets.option_list import Option
+from textual.widgets.tree import TreeNode
 
+from pugtui.ai.client import AIError
+from pugtui.ai.dbt_artifact import generate_dbt_artifact
 from pugtui.dbt import DbtError
 from pugtui.dbt_column_rename import plan_column_rename
+from pugtui.dbt_create import ARTIFACT_ROOTS, ArtifactFolder, project_file_destination
 from pugtui.dbt_docs import DbtDocs
 from pugtui.dbt_edits import DbtDraft, model_ref, singular_test
 from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
@@ -32,7 +36,7 @@ from pugtui.dbt_profiles import DbtTargetSettings
 from pugtui.dbt_references import DbtReferences
 from pugtui.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from pugtui.dbt_run import (
-    DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
+    MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
 )
 from pugtui.dbt_vars import read_project_vars, save_project_vars, validate_run_vars
 from .dbt_authoring import DbtLineage, DbtProblems
@@ -87,6 +91,27 @@ class DbtRunSelection:
     vars_override: str = field(default="", repr=False)
 
 
+class DbtModelScopeScreen(DbtDialog):
+    DEFAULT_CSS = """
+    DbtModelScopeScreen .model-scope { width: 100%; }
+    """
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static(f"Run dbt · {self.path}", markup=False)
+            for command, label in MODEL_RUN_SCOPES.items():
+                yield Button(label, name=command, id=f"dbt-scope-{command}", classes="model-scope", compact=True)
+            yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, ".model-scope")
+    def _choose_scope(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.name)
+
+
 class DbtRunScreen(DbtDialog):
     """Run dbt on saved files, or inspect results from a previous run."""
 
@@ -98,7 +123,7 @@ class DbtRunScreen(DbtDialog):
     ]
     DEFAULT_CSS = """
     DbtRunScreen #dbt-run-nodes { max-height: 14; }
-    DbtRunScreen #dbt-run-actions { margin-bottom: 1; }
+    DbtRunScreen #dbt-run-actions { dock: bottom; height: 1; background: $surface; }
     DbtRunScreen #dbt-run-actions Button { width: 1fr; min-width: 0; }
     DbtRunScreen .dbt-run-vars { height: auto; }
     DbtRunScreen #dbt-run-vars { height: 6; margin: 0; }
@@ -220,8 +245,10 @@ class DbtRunScreen(DbtDialog):
         target = (f"{run.target.profile} / {run.target.name}" if run.target
                   else "Not resolved from project profiles")
         selection = f"\nSelection: {run.selector}" if run.selector else ""
-        if run.include_parents:
-            selection += " (including upstream models)"
+        if run.verb == "run" and run.model_path:
+            selection += f"\nScope: {MODEL_RUN_SCOPES[run.model_scope]}"
+        if run.target:
+            target += f" · {run.target.destination}"
         variables = "\nPer-run variable overrides applied" if run.vars_override else ""
         artifacts = f"\nArtifacts: {run.artifact_dir}" if run.verb == "compile" else ""
         logs = "Temporary for this preview" if run.verb == "show" else str(run.log_dir / "dbt.log")
@@ -243,7 +270,7 @@ class DbtRunScreen(DbtDialog):
                 if (not self._model_guard() or reviewed is None or run.target != reviewed.target
                         or run.selector != reviewed.selector or run.runtime != reviewed.runtime
                         or run.model_path != reviewed.model_path or run.root != reviewed.root
-                        or run.project_revision != reviewed.project_revision or run.include_parents != reviewed.include_parents):
+                        or run.project_revision != reviewed.project_revision or run.model_scope != reviewed.model_scope):
                     raise DbtError("The dbt target or selection changed. Reopen dbt Run; nothing was executed.")
             self._prepared = run
             self._show_command(run)
@@ -415,6 +442,9 @@ class DBTScreen(DbtDialog):
         with VerticalScroll(classes="dbt-dialog"):
             yield Static("Workspace project home (directory containing dbt_project.yml)")
             yield Input(self.ide.session.dbt_project_dir, placeholder="Local project directory", id="dbt-project-dir")
+            yield Static("Default sources YAML (project-relative)")
+            yield Input(self.ide.session.dbt_sources_path, placeholder="Blank: sources.yml in the first model path",
+                        id="dbt-sources-path")
             yield Static("Path to dbt Profiles (directory or profiles.yml)")
             yield Input(settings.profiles_path, placeholder="Discover profiles.yml", id="dbt-profiles-path")
             yield Static("Workspace Default Target Override")
@@ -503,6 +533,7 @@ class DBTScreen(DbtDialog):
     @on(Input.Submitted, "#dbt-profiles-path")
     @on(Input.Submitted, "#dbt-target-override")
     @on(Input.Submitted, "#dbt-runtime-path")
+    @on(Input.Submitted, "#dbt-sources-path")
     def _open_project(self) -> None:
         try:
             project = self._project()
@@ -513,7 +544,8 @@ class DBTScreen(DbtDialog):
             runtime_path = self._runtime_path()
             if runtime_path:
                 find_dbt_runtime(project.root, runtime_path)
-            if not self.ide.set_dbt_project_dir(str(project.root), target_settings=settings, runtime_path=runtime_path):
+            if not self.ide.set_dbt_project_dir(str(project.root), target_settings=settings, runtime_path=runtime_path,
+                                                sources_path=self.query_one("#dbt-sources-path", Input).value.strip()):
                 raise DbtError("Project home could not be saved. Check workspace storage permissions.")
         except (DbtError, OSError) as exc:
             self._message(str(exc))
@@ -526,31 +558,53 @@ class DbtCreateScreen(DbtDialog):
 
     BINDINGS = [Binding("ctrl+s", "create", "Create", show=False)]
 
-    def __init__(self, ide: PugTUIApp, home: str, *, model: bool) -> None:
+    def __init__(self, ide: PugTUIApp, home: str, *, model: bool, folder: ArtifactFolder | None) -> None:
         super().__init__()
         self.ide = ide
         self.home = home
         self.model = model
+        self.folder = folder
+        self.ai_kind = folder.ai_kind if folder is not None else "model" if model else None
+        self.mode = "manual"
+        self._manual_body = ""
+        self._generation = 0
+        self._worker = None
+        self._review = None
         self._source = ide.session.source
         self._workspace = ide.session.source_key()
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
             title = "New Model" if self.model else "New File"
+            if self.folder is not None:
+                title = f"New {self.folder.kind} in {self.folder.path.as_posix()}/"
             yield Static(f"{title} · {self.home}", markup=False)
             placeholder = "Model name or subfolder/name.sql" if self.model else "Project-relative file path"
+            if self.folder is not None:
+                placeholder = "Filename relative to this folder"
             yield Input(placeholder=placeholder, id="dbt-create-path")
             if self.model:
                 yield Static("", id="dbt-create-model-dir", markup=False)
-            yield Static("Contents (optional)")
+            yield Static("Contents (optional)", id="dbt-create-label")
             yield DraftTextArea(show_line_numbers=True, id="dbt-create-body")
+            if self.ai_kind is not None:
+                yield DraftTextArea(id="dbt-create-prompt")
             yield Static("", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
                 yield Button("Create (Ctrl+S)", id="dbt-create-submit", variant="primary", compact=True)
+                if self.ai_kind is not None:
+                    yield Button("Add with AI", id="dbt-create-ai", compact=True)
+                    yield Button("Generate", id="dbt-create-generate", variant="primary", compact=True)
                 yield Button("Cancel", id="dbt-close", compact=True)
 
     def on_mount(self) -> None:
         self.query_one("#dbt-create-path", Input).focus()
+        self.query_one("#dbt-create-submit", Button).active_effect_duration = 0
+        if self.ai_kind is not None:
+            # A failed request or a mode switch can make the same button usable immediately.
+            self.query_one("#dbt-create-ai", Button).active_effect_duration = 0
+            self.query_one("#dbt-create-generate", Button).active_effect_duration = 0
+            self._show_mode("manual")
         if self.model:
             try:
                 project = DbtFiles(self.home)
@@ -560,22 +614,161 @@ class DbtCreateScreen(DbtDialog):
             else:
                 self.query_one("#dbt-create-model-dir", Static).update(f"Default model directory: {directory.as_posix()}/")
 
+    def _workspace_current(self) -> bool:
+        session = self.ide.session
+        return (not self.ide._closing and session.dbt_enabled and session.source is self._source
+                and self.ide._workspace_key == self._workspace == session.source_key()
+                and session.dbt_project_dir == self.home)
+
+    def _show_mode(self, mode: str) -> None:
+        self.mode = mode
+        prompt = mode == "prompt"
+        self.query_one("#dbt-create-label", Static).update(
+            {"manual": "Contents (optional)", "prompt": "Prompt", "review": "Review and edit generated SQL"}[mode])
+        self.query_one("#dbt-create-body").display = not prompt
+        self.query_one("#dbt-create-prompt").display = prompt
+        self.query_one("#dbt-create-submit").display = not prompt
+        self.query_one("#dbt-create-generate").display = prompt
+        button = self.query_one("#dbt-create-ai", Button)
+        button.label = {"manual": "Add with AI", "prompt": "Back to manual", "review": "Edit prompt"}[mode]
+
+    @on(Button.Pressed, "#dbt-create-ai")
+    def _edit_prompt(self) -> None:
+        editor = self.query_one("#dbt-create-body", TextArea)
+        if self.mode == "prompt":
+            self._cancel_request()
+            self.query_one("#dbt-create-generate", Button).disabled = False
+            self._show_mode("manual")
+            if editor.text != self._manual_body:
+                editor.load_text(self._manual_body)
+            editor.focus()
+            self._message("")
+            return
+        if self.mode == "manual":
+            self._manual_body = editor.text
+        self._review = None
+        self._show_mode("prompt")
+        self._message("")
+        self.query_one("#dbt-create-prompt").focus()
+
+    def _inputs(self) -> tuple:
+        session = self.ide.session
+        return (self.query_one("#dbt-create-path", Input).value, self.query_one("#dbt-create-prompt", TextArea).text,
+                session.ai_config, session.ai_provider_revision, session.dbt_preferences)
+
+    def _cancel_request(self) -> None:
+        self._generation += 1
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker = None
+
+    def on_unmount(self) -> None:
+        self._cancel_request()
+
+    @on(Input.Changed, "#dbt-create-path")
+    @on(TextArea.Changed, "#dbt-create-prompt")
+    def _inputs_changed(self) -> None:
+        if self._worker is not None or self._review is not None:
+            self._cancel_request()
+            self._review = None
+            self._show_mode("prompt")
+            self.query_one("#dbt-create-generate", Button).disabled = False
+            self._message("Filename or prompt changed. Generate a new draft.")
+
+    @on(Button.Pressed, "#dbt-create-generate")
+    def _generate(self) -> None:
+        folder = self.folder
+        kind = self.ai_kind
+        if kind is None or self.mode != "prompt" or self._worker is not None:
+            return
+        if not self._workspace_current():
+            self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
+            return
+        snapshot = self._inputs()
+        filename, prompt, config, _, preferences = snapshot
+        if not prompt.strip():
+            self._message("Enter a prompt before generating.")
+            return
+        try:
+            config.validate()
+        except ValueError:
+            self._message("Configure an AI provider in Settings before generating.")
+            return
+        session = self.ide.session
+        occupied = tuple(self.ide._dbt_open_paths(self.home))
+        generation = self._generation
+        button = self.query_one("#dbt-create-generate", Button)
+        button.disabled = True
+        self._message("Generating a draft…")
+
+        def current() -> bool:
+            return (self.is_mounted and self.app.screen is self and generation == self._generation
+                    and self._workspace_current() and snapshot == self._inputs())
+
+        async def request() -> None:
+            try:
+                try:
+                    path = await asyncio.to_thread(lambda: project_file_destination(
+                        DbtFiles(self.home), filename, model=self.model, occupied=occupied,
+                        model_subfolders=self.model, folder=folder))
+                except (DbtError, OSError) as exc:
+                    if current():
+                        self._message(str(exc))
+                    return
+                if current():
+                    sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
+                                                      preferences=preferences,
+                                                      on_usage=session.ai_usage_recorder(self._workspace, "utility"))
+                    if current():
+                        self._review = (snapshot, path)
+                        self._show_mode("review")
+                        editor = self.query_one("#dbt-create-body", TextArea)
+                        editor.load_text(sql)
+                        editor.focus()
+                        self._message("")
+            except AIError as exc:
+                if current():
+                    self._message(str(exc))
+            except Exception:  # Do not display arbitrary provider exceptions or credentials.
+                if current():
+                    self._message("Could not generate a draft. Check AI settings or revise the prompt.")
+            finally:
+                if self.is_mounted and self.app.screen is self and generation == self._generation:
+                    self._worker = None
+                    button.disabled = False
+                    if not current():
+                        self._message("The project, source, provider or inputs changed. Draft discarded.")
+
+        self._worker = self.run_worker(request, name="dbt artifact draft", exit_on_error=False)
+
     @on(Input.Submitted, "#dbt-create-path")
+    def _path_submitted(self) -> None:
+        if self.mode == "manual":
+            self.action_create()
+        else:
+            self.query_one("#dbt-create-prompt" if self.mode == "prompt" else "#dbt-create-body").focus()
+
     @on(Button.Pressed, "#dbt-create-submit")
     def action_create(self) -> None:
-        session = self.ide.session
-        if (not session.dbt_enabled or session.source is not self._source
-                or not (self.ide._workspace_key == self._workspace == session.source_key())
-                or session.dbt_project_dir != self.home):
+        if self.mode == "prompt":
+            return
+        if not self._workspace_current():
             self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
+            return
+        if self.mode == "review" and (self._review is None or self._review[0] != self._inputs()):
+            self._edit_prompt()
+            self._message("The provider or inputs changed. Generate a new draft.")
             return
         destination = self.query_one("#dbt-create-path", Input).value
         body = self.query_one("#dbt-create-body", DraftTextArea).text
         try:
-            path = self.ide.create_dbt_file(self.home, destination, body, model=self.model)
+            path = self.ide.create_dbt_file(self.home, destination, body, model=self.model, folder=self.folder,
+                                            reviewed_path=self._review[1] if self._review is not None else None)
         except (DbtError, OSError) as exc:
             self._message(str(exc))
         else:
+            if self.mode == "review":
+                self.ide.session.record_ai_accept(self._workspace, "utility")
             self.dismiss(path)
 
 
@@ -750,6 +943,8 @@ class DbtRunOptionsScreen(DbtDialog):
     DbtRunOptionsScreen #dbt-run-options-fields { height: auto; }
     DbtRunOptionsScreen #dbt-run-options-vars { height: 4; margin: 0; }
     DbtRunOptionsScreen #dbt-run-options-nodes { height: 12; }
+    DbtRunOptionsScreen .dbt-buttons { dock: bottom; height: 1; background: $surface; }
+    DbtRunOptionsScreen #dbt-run-options-fields Static { margin-bottom: 0; }
     DbtRunOptionsScreen .dbt-buttons Button { width: 1fr; min-width: 0; }
     """
     _COMMANDS: tuple[DbtModelCommand, ...] = ("run", "build", "test")
@@ -757,7 +952,6 @@ class DbtRunOptionsScreen(DbtDialog):
     def __init__(self, home: str, prepare: Callable[[DbtRunOptions], DbtRun], guard: Callable[[DbtRun], None]) -> None:
         super().__init__()
         self.home = home
-        self._selectors: tuple[str, ...] = ()
         self.prepare = prepare
         self.guard = guard
         self.reviewed: DbtRun | None = None
@@ -766,11 +960,12 @@ class DbtRunOptionsScreen(DbtDialog):
         with VerticalScroll(classes="dbt-dialog"):
             yield Static("dbt selection")
             with Vertical(id="dbt-run-options-fields"):
+                yield Static("Command")
                 yield Select(((c.title(), c) for c in self._COMMANDS), value="build",
                              allow_blank=False, id="dbt-run-options-command")
-                yield Select([], prompt="Ad hoc selection (or choose a named selector)",
-                             id="dbt-run-options-selector", disabled=True)
-                yield Static("Select · space = union, comma = intersection")
+                yield Static("Named selector (--selector) or use the expressions below")
+                yield Input(placeholder="Name from selectors.yml", max_length=256, id="dbt-run-options-selector")
+                yield Static("Select (--select) · space = union, comma = intersection")
                 yield Input(placeholder="state:modified+ tag:daily", max_length=4096, id="dbt-run-options-select")
                 yield Static("Exclude")
                 yield Input(placeholder="tag:slow", max_length=4096, id="dbt-run-options-exclude")
@@ -780,6 +975,7 @@ class DbtRunOptionsScreen(DbtDialog):
                 yield Switch(animate=False, id="dbt-run-options-defer")
                 yield Static("--vars · optional YAML mapping; omitted from copied commands", markup=False)
                 yield DraftTextArea(id="dbt-run-options-vars")
+                yield Static("", id="dbt-run-options-plan", markup=False)
             yield Static("", id="dbt-run-options-summary", markup=False)
             yield OptionList(id="dbt-run-options-nodes", markup=False)
             yield Static("", id="dbt-message", markup=False)
@@ -795,17 +991,32 @@ class DbtRunOptionsScreen(DbtDialog):
         self.query_one("#dbt-run-options-preview", Button).active_effect_duration = 0
         self._set_review(False)
         try:
-            self._selectors = dbt_named_selectors(self.home)
+            names = dbt_named_selectors(self.home)
         except DbtError as exc:
             self._message(str(exc))
             return
         except OSError:
             self._message("Cannot read selectors.yml. Check the project and file permissions.")
             return
-        if self._selectors:
-            selector = self.query_one("#dbt-run-options-selector", Select)
-            selector.set_options((Text(name), name) for name in self._selectors)
-            selector.disabled = False
+        if names:
+            self.query_one("#dbt-run-options-selector", Input).suggester = SuggestFromList(names)
+
+    @on(Input.Changed, "#dbt-run-options-selector, #dbt-run-options-select, #dbt-run-options-exclude")
+    @on(Select.Changed, "#dbt-run-options-command")
+    def _update_plan(self) -> None:
+        command = self.query_one("#dbt-run-options-command", Select).value
+        named = self.query_one("#dbt-run-options-selector", Input).value.strip()
+        select = self.query_one("#dbt-run-options-select", Input).value.strip()
+        exclude = self.query_one("#dbt-run-options-exclude", Input).value.strip()
+        flags = "".join(f" {flag} {value}" for flag, value in
+                        (("--selector", named), ("--select", select), ("--exclude", exclude)) if value)
+        if named and (select or exclude):
+            plan = "Use either a named selector or select/exclude expressions, not both."
+        elif flags:
+            plan = f"Selection to preview: dbt {command}{flags}"
+        else:
+            plan = "No selection entered."
+        self.query_one("#dbt-run-options-plan", Static).update(plan)
 
     def _set_review(self, review: bool) -> None:
         for name in ("summary", "nodes", "edit", "copy", "run"):
@@ -816,12 +1027,11 @@ class DbtRunOptionsScreen(DbtDialog):
     @on(Button.Pressed, "#dbt-run-options-preview")
     def _preview(self) -> None:
         command = self.query_one("#dbt-run-options-command", Select).value
-        selector = self.query_one("#dbt-run-options-selector", Select).value
+        named = self.query_one("#dbt-run-options-selector", Input).value.strip()
         select = self.query_one("#dbt-run-options-select", Input).value
         exclude = self.query_one("#dbt-run-options-exclude", Input).value
-        named = selector if isinstance(selector, str) else ""
         if not (named or select.strip() or exclude.strip()):
-            self._message("Enter a selection or exclusion, or choose a named selector.")
+            self._message("Enter a named selector, selection expression or exclusion.")
             return
         if command not in self._COMMANDS:
             return
@@ -1168,6 +1378,8 @@ class DbtExplorer(Vertical):
         self.home: str | None = None
         self.workspace: str | None = None
         self.model_paths: frozenset[str] = frozenset()
+        self._folder_nodes: dict[ArtifactFolder, TreeNode] = {}
+        self._files_worker = None
         self.docs = DbtDocs()
 
     def compose(self) -> ComposeResult:
@@ -1198,11 +1410,12 @@ class DbtExplorer(Vertical):
         self.home, self.workspace = home, workspace
         if not same:
             self.model_paths = frozenset()
+            self._folder_nodes.clear()
             self._reset_tree(tree, home)
         self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
         if home:
-            self.run_worker(partial(self._populate, home, workspace, refresh=same), group="dbt-files",
-                            exclusive=True, exit_on_error=False)
+            self._files_worker = self.run_worker(partial(self._populate, home, workspace, refresh=same),
+                                                 group="dbt-files", exclusive=True, exit_on_error=False)
 
     @staticmethod
     def _reset_tree(tree: Tree, home: str, *, actions_open: bool = False) -> None:
@@ -1214,6 +1427,7 @@ class DbtExplorer(Vertical):
             ("new-file", "New File"), ("new-model", "New Model"),
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
             ("dbt-move-model", "Move Model"), ("rename", "Rename Open Model"),
+            ("format-project", "Format Project"), ("document-project", "Document Project"),
             ("compile-project", "Compile Project"),
             ("debug", "Debug dbt Connection"), ("selection", "Preview & Run dbt Selection"),
             ("deps", "Install dbt Packages (deps)"),
@@ -1231,22 +1445,68 @@ class DbtExplorer(Vertical):
                 yield child
                 yield from DbtExplorer._expanded(child)
 
+    def _add_folder_action(self, node: TreeNode, folder: ArtifactFolder) -> None:
+        self._folder_nodes[folder] = node
+        node.add_leaf(f"Add new {folder.kind}", data=folder)
+
+    def file_created(self, folder: ArtifactFolder, path: str) -> None:
+        """Publish the new leaf in place, without moving focus out of its editor."""
+        parent = self._folder_nodes.get(folder)
+        if parent is None or self._files_worker is not None and not self._files_worker.is_finished:
+            # An older in-flight directory listing must not erase the newly published file.
+            self.refresh_project(force=True)
+            return
+        self.ide.git_badge.request_status()
+        relative = Path(path)
+        key = folder.path
+        for part in relative.parent.relative_to(key).parts:
+            key /= part
+            child = ArtifactFolder(folder.kind, key)
+            if child not in self._folder_nodes:
+                node = next((item for item in parent.children if item.data == key.as_posix()), None)
+                self._add_folder_action(node or parent.add(Text(part), data=key.as_posix()), child)
+            parent = self._folder_nodes[child]
+        data = ("file", path)
+        leaf = next((item for item in parent.children if item.data == data), None)
+        if leaf is None:
+            leaf = parent.add_leaf(Text(relative.name), data=data)
+        while parent is not None:
+            parent.expand()
+            parent = parent.parent
+        tree = self.query_one("#dbt-tree", Tree)
+        tree.call_after_refresh(tree.move_cursor, leaf)
+        if folder.kind == "model":
+            self.model_paths |= {path}
+        self.ide._sync_dbt_controls()
+
     async def _populate(self, home: str, workspace: str, *, refresh: bool) -> None:
         def read_project():
             project = DbtFiles(home)
             roots = {}
             warning = project.config_error
             if not warning:
-                for key, kind in (("test-paths", "tests"), ("model-paths", "models")):
+                for kind, setting in ARTIFACT_ROOTS.items():
                     try:
-                        roots[kind] = tuple(path.relative_to(project.root) for path in project.directories(key, kind))
+                        configured = []
+                        for directory in project.directories(*setting):
+                            relative = directory.relative_to(project.root)
+                            can_be_missing = ArtifactFolder(kind, relative).ai_kind is not None
+                            if project._visible(directory / "_") and (directory.is_dir() or can_be_missing and not directory.exists()):
+                                configured.append(relative)
+                        roots[kind] = tuple(dict.fromkeys(configured))
                     except DbtError as exc:
                         warning = warning or str(exc)
-            return project.paths(), roots, warning
+            folders: set[Path] = set()
+            paths = project.paths(folders_out=folders)
+            targets = {}
+            for kind, directories in roots.items():
+                configured = set(directories)
+                targets[kind] = configured | {folder for folder in folders if not configured.isdisjoint(folder.parents)}
+            return paths, roots, targets, warning
 
         status = self.query_one("#dbt-explorer-status", Static)
         try:
-            paths, roots, warning = await asyncio.to_thread(read_project)
+            paths, roots, targets, warning = await asyncio.to_thread(read_project)
         except (DbtError, OSError) as exc:
             if (home, workspace) == (self.home, self.workspace):
                 status.update(str(exc))
@@ -1267,41 +1527,52 @@ class DbtExplorer(Vertical):
             if not root_open:
                 tree.root.collapse()
 
-        def add_files(root, paths: list[str], prefix: Path = Path()) -> None:
+        self._folder_nodes.clear()
+
+        def add_files(root, paths: list[str], kinds, prefix: Path = Path()) -> None:
             folders = {prefix: root}
-            for path in paths:
-                relative = Path(path)
+
+            def directory_node(directory: Path) -> TreeNode:
+                if directory in folders:
+                    return folders[directory]
                 parent = root
                 key = prefix
-                for folder in relative.relative_to(prefix).parts[:-1]:
+                for folder in directory.relative_to(prefix).parts:
                     key /= folder
                     if key not in folders:
                         folders[key] = parent.add(Text(folder), data=key.as_posix(), expand=key.as_posix() in expanded)
                     parent = folders[key]
-                parent.add_leaf(Text(relative.name), data=("file", path))
+                return parent
 
-        test_roots = roots.get("tests", ())
+            for kind in kinds:
+                for directory in sorted(targets.get(kind, ())):
+                    self._add_folder_action(directory_node(directory), ArtifactFolder(kind, directory))
+            for path in paths:
+                relative = Path(path)
+                directory_node(relative.parent).add_leaf(Text(relative.name), data=("file", path))
+
+        test_roots = roots.get("test", ())
         files, tests = [], []
         models = set()
         for path in paths:
             relative = Path(path)
-            if relative.suffix.lower() in {".sql", ".py"} and any(relative.is_relative_to(root) for root in roots.get("models", ())):
+            if relative.suffix.lower() in {".sql", ".py"} and relative.parent in targets.get("model", ()):
                 models.add(path)
-            if any(relative.is_relative_to(root) for root in test_roots) and (
+            if relative.parent in targets.get("test", ()) and (
                 relative.suffix.lower() == ".sql" or relative.parts[0] == "tests"
             ):
                 tests.append(path)
             else:
                 files.append(path)
-        add_files(tree.root, files)
+        add_files(tree.root, files, ("model", "macro", "analysis", "snapshot", "seed"))
         if test_roots:
-            model_folders = {path.parts[0] for path in roots.get("models", ()) if path.parts}
+            model_folders = {path.parts[0] for path in roots.get("model", ()) if path.parts}
             after = next((node for node in reversed(tree.root.children) if isinstance(node.data, str)
                           and node.data in model_folders), None)
             node = tree.root.add("tests", data=self._TESTS_NODE, expand=tests_expanded, after=after)
             # With one test root, show its contents directly. With multiple
             # roots, keep project-relative folders to distinguish same-name tests.
-            add_files(node, tests, test_roots[0] if len(test_roots) == 1 else Path())
+            add_files(node, tests, ("test",), test_roots[0] if len(test_roots) == 1 else Path())
         if cursor is not None:
             for line in range(tree.last_line + 1):
                 node = tree.get_node_at_line(line)
@@ -1334,10 +1605,16 @@ class DbtExplorer(Vertical):
 
     @on(Tree.NodeSelected, "#dbt-tree")
     def _select(self, event: Tree.NodeSelected) -> None:
-        if not self.ide.session.dbt_enabled or not isinstance(event.node.data, tuple):
+        if (not self.ide.session.dbt_enabled or self.home != self.ide.session.dbt_project_dir
+                or self.workspace != self.ide.session.source_key()):
+            return
+        if isinstance(event.node.data, ArtifactFolder):
+            self.ide.action_new_dbt_file(folder=event.node.data)
+            return
+        if not isinstance(event.node.data, tuple):
             return
         kind, value = event.node.data
-        if kind == "file" and self.home == self.ide.session.dbt_project_dir:
+        if kind == "file":
             self.ide.open_dbt_file(self.home, value)
         elif kind == "action":
             self._select_action(value)
@@ -1357,6 +1634,8 @@ class DbtExplorer(Vertical):
             self.ide._dispatch_command(value)
         elif value == "rename":
             self.ide.action_dbt_rename()
+        elif value in {"format-project", "document-project"}:
+            self.ide.review_project_maintenance(document=value == "document-project")
         elif value == "compile-project":
             self.ide.action_dbt_compile_project()
         elif value == "debug":

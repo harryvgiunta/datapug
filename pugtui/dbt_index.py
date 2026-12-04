@@ -15,7 +15,7 @@ from types import MappingProxyType
 
 import yaml
 
-from pugtui.dbt import DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader
+from pugtui.dbt import DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader, yaml_error_hint
 from pugtui.dbt_files import DbtFiles
 from pugtui.dbt_ignore import DbtIgnore
 from pugtui.dbt_profiles import DbtTargetSettings
@@ -330,6 +330,34 @@ def _resource_name(value: object) -> bool:
             not any(ord(char) < 32 for char in value))
 
 
+def _variable_calls(text: str) -> Iterator[str]:
+    """Recognize a literal first argument in a direct Jinja var(name[, default]) call."""
+    if 'var' not in text or '{' not in text:
+        return
+    for tag in _tags(text):
+        if not tag.closed or tag.broken or not tag.tokens:
+            continue
+        tokens = tag.tokens
+        # Track commas at this call's depth only: defaults can be lists, mappings or calls.
+        stack: list[tuple[int, int]] = []
+        for i, token in enumerate(tokens):
+            if token.text in _OPEN_TO_CLOSE:
+                stack.append((i, 0))
+            elif token.text == ',' and stack:
+                start, commas = stack[-1]
+                stack[-1] = start, commas + 1
+            elif token.text in _CLOSERS:
+                start, commas = stack.pop()
+                if (token.text != ')' or not start or tokens[start - 1].text != 'var'
+                        or start >= 2 and tokens[start - 2].text in {'.', '|', 'is', 'macro'}):
+                    continue
+                if not (i == start + 2 or commas == 1 and i >= start + 3 and tokens[start + 2].text == ','):
+                    continue
+                name = _string(tokens[start + 1])
+                if name is not None:
+                    yield name
+
+
 _REF_KINDS = {"model", "seed", "snapshot"}
 _NODE_KINDS = _REF_KINDS | {"test", "analysis"}
 _PATH_DEFAULTS = {
@@ -389,18 +417,28 @@ def _latest(versions: Iterable[str]) -> str:
     return max(versions, key=order, default="")
 
 
-def _yaml_document(text: str, path: str) -> tuple[dict, yaml.Node]:
+def _yaml_value(text: str, path: str) -> tuple[object, yaml.Node | None]:
     # Retain marks from the same bounded parse that constructed these values.
-    loader = _UniqueLoader(text)
+    loader = None
     try:
+        loader = _UniqueLoader(text)
         node = loader.get_single_node()
-        if not isinstance(node, yaml.MappingNode):
-            raise DbtError(f"{path} must contain a YAML mapping.")
-        return loader.construct_document(node), node
-    except (yaml.YAMLError, RecursionError, ValueError, TypeError) as exc:
-        raise DbtError(f"Invalid YAML in {path}: {str(exc)[:240]}") from exc
+        return (loader.construct_document(node) if node is not None else None), node
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError, LookupError, AttributeError) as exc:
+        # PyYAML diagnostics (including invalid explicit scalar tags) may contain the full secret-bearing line.
+        mark = getattr(exc, 'problem_mark', None)
+        where = f' at line {mark.line + 1}, column {mark.column + 1}' if mark is not None else ''
+        raise DbtError(f'Invalid YAML in {path}{where}. {yaml_error_hint(exc)}') from None
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
+
+
+def _yaml_document(text: str, path: str) -> tuple[dict, yaml.Node]:
+    data, node = _yaml_value(text, path)
+    if not isinstance(data, dict) or not isinstance(node, yaml.MappingNode):
+        raise DbtError(f'{path} must contain a YAML mapping.')
+    return data, node
 
 
 def _child(node: yaml.Node | None, name: str) -> yaml.Node | None:
@@ -449,8 +487,10 @@ class DbtIndex:
         self.dialect = dialect
         self.package = builder.package
         self.resources = MappingProxyType(builder.resources)
+        self.variables: Mapping[str, str] = MappingProxyType({name: origin for name, (_, origin) in builder.variables.items()})
         self.macros = tuple(sorted(builder.macros.values(), key=lambda item: (item.package, item.name)))
         self._texts = MappingProxyType(builder.texts)
+        self.properties_paths = builder.properties_paths
         by_path = defaultdict(list)
         refs, sources = defaultdict(lambda: defaultdict(list)), defaultdict(dict)
         for item in self.resources.values():
@@ -504,6 +544,10 @@ class DbtIndex:
 
     def sql_files(self) -> Iterator[tuple[str, str]]:
         return ((path, text) for path, text in self._texts.items() if path.lower().endswith('.sql'))
+
+    def missing_source(self, group: str, table: str) -> bool:
+        return (_resource_name(group) and _resource_name(table) and bool(group.strip() and table.strip())
+                and (group, table) not in self._sources)
 
     def resolve(self, kind: str, args: list | tuple, kwargs: dict, *, package: str | None = None) -> DbtResource | None:
         """Resolve literal names in project scope; return None for missing/ambiguous calls."""
@@ -569,8 +613,10 @@ class _IndexBuilder:
         self.warnings: dict[str, None] = {}
         self.resources: dict[str, DbtResource] = {}
         self.macros: dict[tuple[str, str], DbtMacro] = {}
+        self.variables: dict[str, tuple[int, str]] = {}
         self.texts: dict[str, str] = {}
         self.calls: dict[str, tuple[DbtCall, ...]] = {}
+        self.properties_paths: tuple[str, ...] = ()
         self.total_text = self.total_calls = 0
         self.config: dict = {}
         if (text := self.read("dbt_project.yml")) is not None:
@@ -704,6 +750,66 @@ class _IndexBuilder:
             self.total_calls += len(recorded)
             self.calls[key] = tuple(recorded)
 
+    def variable(self, name: object, path: str, priority: int) -> None:
+        if not isinstance(name, str) or not _resource_name(name) or not name.isprintable() or not name.strip():
+            return
+        origin = priority, path
+        previous = self.variables.get(name)
+        if previous is None and len(self.variables) >= _MAX_RESOURCES:
+            self.warn('dbt variable limit exceeded; some variables were omitted.')
+        elif previous is None or origin < previous:
+            self.variables[name] = origin
+
+    def yaml_variables(self, path: str, data: object) -> None:
+        # The loader bounded the graph. Visit aliases once per context; a dictionary-valued
+        # variable may itself contain a key named "vars" without declaring more variables.
+        seen: set[tuple[int, bool]] = set()
+
+        def visit(value: object, declarations: bool) -> None:
+            key = id(value), declarations
+            if key in seen:
+                return
+            seen.add(key)
+            if isinstance(value, str):
+                for name in _variable_calls(value):
+                    self.variable(name, path, 2)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item, declarations)
+            elif isinstance(value, dict):
+                for name, item in value.items():
+                    visit(name, False)
+                    if declarations and name == 'vars' and isinstance(item, dict):
+                        for declared in item:
+                            self.variable(declared, path, 1)
+                    visit(item, declarations and name != 'vars')
+
+        # A standalone vars.yml can be passed directly to dbt's --vars option.
+        flat_vars = isinstance(data, dict) and 'vars' not in data and Path(path).stem.casefold() in {'vars', 'variables'}
+        if flat_vars:
+            for name in data:
+                self.variable(name, path, 1)
+        visit(data, not flat_vars and path != 'dbt_project.yml')
+
+    @staticmethod
+    def dependency_scopes(data: object, locals_: set[Path]) -> Iterator[str]:
+        if not isinstance(data, dict):
+            return
+        for group in ('projects', 'packages'):
+            entries = data.get(group)
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get('name')
+                if name is None and isinstance(registry := item.get('package'), str):
+                    name = registry.rsplit('/', 1)[-1]
+                if name is None and isinstance(local := item.get('local'), str):
+                    locals_.add(Path(local))
+                if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
+                    yield name
+
     def discover(self) -> None:
         roots = {kind: self.roots(*settings) for kind, settings in _PATH_DEFAULTS.items()}
         root_kinds: dict[Path, set[str]] = defaultdict(set)
@@ -720,6 +826,9 @@ class _IndexBuilder:
             self.warn("Too many dbt drafts; new draft-only files were omitted.")
         else:
             paths.update(self.drafts)
+        nested = {Path(p).parent for p in paths if p.endswith('/dbt_project.yml') and Path(p).as_posix() == p
+                  and not Path(p).is_absolute() and '..' not in Path(p).parts}
+        other_yaml = []
         files: dict[str, list[str]] = defaultdict(list)
         props = []
         order = ("snapshot", "seed", "macro", "test", "analysis", "model")
@@ -732,7 +841,9 @@ class _IndexBuilder:
                     path.is_relative_to(ignore) for ignore in self.excluded):
                 continue
             kinds = {kind: len(parent.parts) for parent in reversed(path.parents) for kind in root_kinds.get(parent, ())}
-            if not kinds:
+            if not kinds and suffix not in {'.yml', '.yaml'}:
+                continue
+            if any(parent in nested for parent in path.parents):
                 continue
             try:
                 if value != self.project.editable_path(value).relative_to(self.project.root).as_posix():
@@ -743,7 +854,7 @@ class _IndexBuilder:
             if ignored.match_file(value):
                 continue
             if suffix in {".yml", ".yaml"}:
-                props.append(value)
+                (props if kinds else other_yaml).append(value)
             elif suffix == ".csv" and "seed" in kinds:
                 files["seed"].append(value)
             elif suffix == ".py" and "model" in kinds:
@@ -753,6 +864,10 @@ class _IndexBuilder:
                 if kind:
                     files[kind].append(value)
 
+        self.properties_paths = tuple(props)
+        scopes = {self.package}
+        local_dependencies: set[Path] = set()
+        dependency_files = {'packages.yml', 'dependencies.yml', 'package-lock.yml'}
         model_stems: dict[str, list[str]] = defaultdict(list)
         for path in files["model"]:
             model_stems[Path(path).stem].append(path)
@@ -763,9 +878,15 @@ class _IndexBuilder:
             if (text := self.read(path)) is None:
                 continue
             try:
-                data, node = _yaml_document(text, path)
+                data, node = _yaml_value(text, path)
             except DbtError as exc:
                 self.warn(str(exc))
+                continue
+            self.yaml_variables(path, data)
+            if path in dependency_files:
+                scopes.update(self.dependency_scopes(data, local_dependencies))
+            if not isinstance(data, dict) or not isinstance(node, yaml.MappingNode):
+                self.warn(f'{path} must contain a YAML mapping.')
                 continue
             self.add_sources(path, data, node)
             for item, mark in self.entries(data, node, "models", path):
@@ -862,6 +983,42 @@ class _IndexBuilder:
         for kind in ("macro", "snapshot", "test", "analysis"):
             for path in files[kind]:
                 self.add_sql(kind, path, properties)
+
+        # Index standalone YAML after resources so an unrelated large file cannot displace model text.
+        for path in other_yaml:
+            if (text := self.read(path)) is None:
+                continue
+            try:
+                data, _ = _yaml_value(text, path)
+            except DbtError as exc:
+                self.warn(str(exc))
+                continue
+            self.yaml_variables(path, data)
+            if path in dependency_files:
+                scopes.update(self.dependency_scopes(data, local_dependencies))
+        # Only a confined, declared local dependency's project name identifies a package scope.
+        for directory in sorted(local_dependencies & nested):
+            path = (directory / 'dbt_project.yml').as_posix()
+            if (any(directory.is_relative_to(excluded) for excluded in self.excluded) or ignored.match_file(path)
+                    or (text := self.read(path)) is None):
+                continue
+            try:
+                name = _yaml_document(text, path)[0].get('name')
+            except DbtError as exc:
+                self.warn(str(exc))
+                continue
+            if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
+                scopes.add(name)
+        if not ignored.match_file('dbt_project.yml'):
+            self.yaml_variables('dbt_project.yml', self.config)
+            variables = self.config.get('vars')
+            if isinstance(variables, dict):
+                for name, value in variables.items():
+                    if name in scopes and isinstance(value, dict):
+                        for declared in value:
+                            self.variable(declared, 'dbt_project.yml', 0)
+                    else:
+                        self.variable(name, 'dbt_project.yml', 0)
 
     def find_model(self, value: object, props: str, stems: Mapping[str, list[str]]) -> str | None:
         try:

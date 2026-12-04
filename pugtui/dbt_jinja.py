@@ -1,12 +1,35 @@
 """Explicit, offline Jinja rendering without a dbt adapter or template loader."""
 from __future__ import annotations
 
-from jinja2 import StrictUndefined, TemplateRuntimeError, nodes, pass_context
+import re
+
+from jinja2 import StrictUndefined, TemplateRuntimeError, TemplateSyntaxError, nodes, pass_context
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 _MAX_TEMPLATE = 128_000
 _MAX_SQL = 2 * 1024 * 1024
 _MAX_ITERATIONS = 20_000
+
+
+def syntax_span(text: str, error: TemplateSyntaxError) -> tuple[tuple[int, int] | None, bool]:
+    """Jinja lexes normalized newlines; its parser reports only a line."""
+    start = normalized_start = 0
+    if type(error.lineno) is not int or error.lineno < 1:
+        return None, False
+    endings = iter(re.finditer(r'\r\n?|\n', text))
+    for _ in range(error.lineno - 1):
+        ending = next(endings, None)
+        if ending is None:
+            return None, False
+        normalized_start += ending.start() - start + 1
+        start = ending.end()
+    ending = next(endings, None)
+    end = ending.start() if ending else len(text)
+    if match := re.fullmatch(r'unexpected char .* at ([0-9]{1,10})', error.message, re.DOTALL):
+        point = start + int(match[1]) - normalized_start
+        if start <= point < end:
+            return (point, point + 1), True
+    return (start, end), False
 
 
 class _RenderLimit(TemplateRuntimeError):

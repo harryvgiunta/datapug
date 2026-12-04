@@ -1,0 +1,118 @@
+"""Compact workspace controls; a mode change is never a command invocation."""
+from __future__ import annotations
+
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import HorizontalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, OptionList, Select
+from textual.widgets._select import SelectCurrent, SelectOverlay
+from textual.widgets.option_list import Option
+
+
+class WorkspaceSelectOverlay(SelectOverlay):
+    def suppress_click(self) -> None:
+        # Suppress only a click back on the trigger. A click elsewhere must reach
+        # the intended command or editor even when it dismisses the open menu.
+        if self.screen.focused is self.parent:
+            super().suppress_click()
+
+
+class _ModeCurrent(SelectCurrent):
+    # Keep the resting label legible beside the explorer; the menu uses full names.
+    def update(self, label) -> None:
+        short = {"Run SQL": "SQL", "Explain": "Explain", "dbt Compile": "Compile", "Run dbt model": "Model",
+                 "Preview Model": "Preview", "Preview CTE": "CTE"}
+        super().update(short.get(label, label))
+
+
+class RunMode(Select[str]):
+    LABELS = {"sql": "Run SQL", "explain": "Explain", "dbt-compile": "dbt Compile", "dbt-run": "Run dbt model",
+              "dbt-preview": "Preview Model", "dbt-preview-cte": "Preview CTE"}
+
+    def __init__(self) -> None:
+        self.modes = ("sql",)
+        self.context: tuple[str, str] | None = None
+        super().__init__([("Run SQL", "sql")], value="sql", allow_blank=False, compact=True,
+                         id="run-mode", tooltip="Choose what Run does")
+
+    def compose(self) -> ComposeResult:
+        yield _ModeCurrent(self.prompt)
+        yield WorkspaceSelectOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
+
+    def sync(self, modes: tuple[str, ...], context: tuple[str, str]) -> None:
+        if modes == self.modes and context == self.context:
+            return
+        previous = self.selection if context == self.context else None
+        self.context = context
+        self.expanded = False
+        with self.prevent(Select.Changed):
+            if modes != self.modes:
+                self.modes = modes
+                self.set_options([(self.LABELS[key], key) for key in modes])
+            self.value = previous if previous in modes else modes[0]
+
+
+class QueryToolbar(HorizontalScroll):
+    can_focus = False
+
+    def on_resize(self, event: events.Resize) -> None:
+        narrow = event.size.width < 43
+        self.set_class(narrow, "narrow")
+        self.query_one("#query-actions", Button).label = "⋯" if narrow else "Actions…"
+        self.query_one("#format-query", Button).label = "Fmt" if narrow else "Format"
+
+
+class QueryActions(ModalScreen[str | None]):
+    BINDINGS = [Binding("escape", "cancel", "Close")]
+    DEFAULT_CSS = """
+    QueryActions { align: left top; }
+    QueryActions > OptionList {
+        position: absolute;
+        border: round $primary; background: $surface;
+    }
+    """
+
+    def __init__(self, options: list[Option], anchor: Button) -> None:
+        super().__init__()
+        self._choices = options
+        self._anchor = anchor
+
+    def compose(self) -> ComposeResult:
+        listing = OptionList(*self._choices, id="query-action-list", markup=False)
+        listing.border_title = "Actions"
+        yield listing
+
+    def on_resize(self) -> None:
+        self._place_menu()
+
+    def _place_menu(self) -> None:
+        menu = self.query_one(OptionList)
+        anchor = self._anchor.region
+        width = min(38, self.app.size.width)
+        above = max(0, min(anchor.y, self.app.size.height))
+        below = max(0, self.app.size.height - anchor.bottom)
+        wanted = menu.option_count + 2  # One row per command plus the border.
+        opens_down = wanted <= below or below >= above
+        height = min(wanted, below if opens_down else above)
+        menu.styles.width = width
+        menu.styles.height = max(1, height)
+        menu.styles.offset = (max(0, min(anchor.x, self.app.size.width - width)),
+                              anchor.bottom if opens_down else above - height)
+
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is self:
+            self.dismiss(None)
+
+    def on_mount(self) -> None:
+        self._place_menu()
+        self.query_one(OptionList).focus()
+
+    @on(OptionList.OptionSelected, "#query-action-list")
+    def _choose(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.dismiss(event.option_id)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

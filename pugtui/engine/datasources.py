@@ -137,7 +137,7 @@ def _sql_error_message(state: str, suffix: str = "") -> str:
 
 _DUCK_ERROR_PATTERNS = tuple((re.compile(pattern), state) for pattern, state in (
     (r'Binder Error: Ambiguous reference to column name ', "42702"),
-    (r'Binder Error: (?:column .{1,512} must appear in the GROUP BY clause|GROUP BY clause cannot contain aggregates|Aggregates cannot be present in a GROUP BY clause|Cannot mix aggregates with non-aggregated columns|aggregate function calls cannot be nested)', "42803"),
+    (r'Binder Error: (?:column .{1,512} must appear in the GROUP BY clause|(?:GROUP BY|WHERE) clause cannot contain aggregates|Aggregates cannot be present in a GROUP BY clause|Cannot mix aggregates with non-aggregated columns|aggregate function calls cannot be nested)', "42803"),
     (r'Binder Error: (?:Referenced column .{1,512} (?:not found in FROM clause|was not found because the FROM clause is missing)|(?:Table|Values list) .{1,512} does not have a column named)', "42703"),
     (r'(?:Catalog Error: Table with name .{1,512} does not exist|Binder Error: Referenced table .{1,512} not found)', "42P01"),
     (r'(?:Catalog Error: (?:Scalar|Aggregate|Table) Function with name .{1,512} does not exist|Binder Error: No function matches the given name and argument types)', "42883"),
@@ -262,23 +262,75 @@ def _duck_position(sql, fields, state, *, parsing):
                     return position
             break
         return None
+    message = fields['exception_message']
+    qualified = (re.match(r'(?:Table|Values list) "([^"\r\n]{1,512})" does not have a column named "([^"\r\n]{1,512})"(?:\n|$)', message)
+                 if state == '42703' else None)
     name = fields.get('name')
-    if not name and state in {'42702', '42703', '42P01', '42803', '42883'}:
-        match = re.match(r'(?:Ambiguous reference to column name |Referenced table |Table |column )"([^"\r\n]{1,512})"|No function matches the given name and argument types \'([\w$]+)\(', fields.get('exception_message', ''))
+    if qualified:
+        name = qualified[2]
+    elif not name and state in {'42702', '42703', '42P01', '42803', '42883'}:
+        match = re.match(r'(?:Ambiguous reference to column name |Referenced table |column )"([^"\r\n]{1,512})"|No function matches the given name and argument types \'([\w$]+)\(', message)
         name = next((part for part in match.groups() if part is not None), None) if match else None
     if not isinstance(name, str) or not name or len(name) > 512:
         return None
     try:
-        for token in lex_sql(sql, dialect='duckdb'):
-            if token.start >= position - 1:
-                if token.start == position - 1 and token.kind in {'word', 'quoted_identifier'}:
-                    actual = token.text if token.kind == 'word' else token.text[1:-1].replace('""', '"')
-                    if actual == name or (actual.isascii() and name.isascii() and actual.lower() == name.lower()):
-                        return position
-                break
+        tokens = iter(t for t in lex_sql(sql, dialect='duckdb') if t.kind not in {'comment', 'whitespace'})
+        token = next((t for t in tokens if t.start >= position - 1), None)
     except SqlError:
-        pass
+        return None
+    if token is None or token.start != position - 1:
+        return None
+    if token.kind == 'symbol' and state == '42883' and token.text == name:
+        return position
+    # The native offset can name the beginning of schema.table.column.
+    # Walk only this identifier, never search another reference for the name.
+    components = []
+    while token and token.kind in {'word', 'quoted_identifier'}:
+        spelling = token.text if token.kind == 'word' else token.text[1:-1].replace('""', '"')
+        components.append((spelling, token.start + 1))
+        dot = next(tokens, None)
+        if not dot or dot.text != '.':
+            break
+        token = next(tokens, None)
+    def matches(actual, reported):
+        return actual == reported or (actual.isascii() and reported.isascii() and actual.lower() == reported.lower())
+    if qualified:
+        if len(components) >= 2 and matches(components[-2][0], qualified[1]) and matches(components[-1][0], name):
+            return components[-1][1]
+    elif components:
+        if state in {'42P01', '42883'} and matches(components[-1][0], name):
+            return components[-1][1]
+        if matches(components[0][0], name):
+            return position
     return None
+
+
+def _pg_column_position(sql: str, position: int, primary: str | None) -> int:
+    # PostgreSQL points at the start of the ColumnRef, including its qualifier.
+    # Only refine the native point for this bounded, unambiguous message form.
+    if not isinstance(primary, str) or len(primary) > 512:
+        return position
+    match = re.fullmatch(r'column ([\w$]+)\.([\w$]+) does not exist', primary)
+    if match is None:
+        return position
+    try:
+        tokens = iter(t for t in lex_sql(sql, dialect='postgres') if t.start >= position - 1
+                      and t.kind not in {'whitespace', 'comment'})
+    except SqlError:
+        return position
+    qualifier, dot, field = (next(tokens, None) for _ in range(3))
+    if not qualifier or qualifier.start != position - 1 or not dot or dot.text != '.' or not field:
+        return position
+    for token, expected in ((qualifier, match[1]), (field, match[2])):
+        if token.kind == 'quoted_identifier':
+            spelling = token.text[1:-1].replace('""', '"')
+        elif token.kind == 'word':
+            spelling = token.text.lower() if token.text.isascii() else token.text
+        else:
+            return position
+        if spelling != expected:
+            return position
+    return field.start + 1
 
 
 def _safe_error(exc: Exception, operation: str = "SQL execution", *, sql: str | None = None,
@@ -295,7 +347,10 @@ def _safe_error(exc: Exception, operation: str = "SQL execution", *, sql: str | 
         position = None
         if (sql is not None and isinstance(raw_position, str) and re.fullmatch(r'[0-9]{1,10}', raw_position)
                 and position_offset < int(raw_position) <= min(len(sql) + 1, 2147483647)):
-            position = source_start + int(raw_position) - position_offset
+            native = int(raw_position)
+            if state == '42703':
+                native = _pg_column_position(sql, native, exc.diag.message_primary)
+            position = source_start + native - position_offset
             suffix += f" at character {position} of the executed SQL"
         reason = state
         if state == '42601':

@@ -22,6 +22,7 @@ from pugtui.tui.query_editor import RelationHover
 from pugtui.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.test_dbt_workspace import open_home
+from tests.toolbar_support import choose_action
 
 
 def lint(text, dialect, schema=SchemaContext()):
@@ -382,9 +383,10 @@ def test_later_diagnostics_are_reachable_in_lineage_and_problems(tmp_path, d1_so
             await pilot.pause()
             assert app.editor.cursor_location == expected
 
-            app.action_dbt_problems()
+            await choose_action(app, pilot, 'dbt-problems-button')
             await feedback_ready(app, pilot)
             listing = app.query_one('#dbt-problems-list', OptionList)
+            assert listing.has_focus
             listing.highlighted = listing.option_count - 1
             assert listing.get_option_at_index(listing.highlighted).id == 'next'
             await pilot.press('enter')
@@ -454,7 +456,7 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
             await pilot.pause()
             assert app.editor.cursor_location == app.editor.document.get_location_from_index(join.data.start)
 
-            app.action_dbt_problems()
+            await choose_action(app, pilot, 'dbt-problems-button')
             await feedback_ready(app, pilot)
             listing = app.query_one('#dbt-problems-list', OptionList)
             prompts = [str(listing.get_option_at_index(i).prompt) for i in range(listing.option_count)]
@@ -614,7 +616,7 @@ def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parq
             assert not popup.display
 
             await reveal('source(')
-            await pilot.hover('#query-new')
+            await pilot.hover('#query-actions')
             await pilot.pause(0.3)
             assert not popup.display
             await reveal('source(')

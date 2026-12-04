@@ -17,6 +17,7 @@ from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_ai_create import creation_context
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, scratch, send
 from tests.test_dbt_exchange import project, put
+from tests.toolbar_support import choose_action
 
 
 _SOURCE = 'models/file.py'
@@ -216,8 +217,7 @@ def test_unrelated_move_from_unpublished_properties_draft(tmp_path, monkeypatch)
         async with app.run_test(size=(150, 58)) as pilot:
             app.open_dbt_file(str(home), 'models/report.sql')
             await pilot.pause()
-            assert await pilot.click('#page-details-toggle')
-            await pilot.pause()
+            await choose_action(app, pilot, 'page-details-toggle')
             origin, text = app._dbt_file['path'], app.editor.text
             assert 'report' in text and not (home / origin).exists()
             await send(app, pilot, f'Move from {_SOURCE} to {_DEST}')

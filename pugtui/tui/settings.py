@@ -343,6 +343,8 @@ class SettingsScreen(ModalScreen[None]):
                 Row("Path to dbt Profiles", options.profiles_path or "dbt profile discovery", "dbt", "dbt-profiles-path"),
                 Row("Workspace Default Target Override", options.override or "use profile default", "dbt", "dbt-target-override"),
                 Row("dbt Runtime Override", self.session.dbt_runtime_path or "auto-detect dbt Core", "dbt", "dbt-runtime-path"),
+                Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
+                    "dbt", "dbt-sources-path"),
             ] if self.session.dbt_enabled else []
             return [*existing, Row("New dbt Project with AI", "interview, preview and link a new project", "dbt-setup")]
         if self.menu == "ai":

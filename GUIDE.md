@@ -57,8 +57,8 @@ installed builds can reject workspace fields written by a newer checkout; update
 the launcher before treating `workspace.json` as corrupt or moving it aside.
 
 An ordinary interactive `pugtui` launch briefly shows the winking black pug drawn
-from SQL. Its grin follows [Luna's portrait](assets/luna.png), with two close-set
-rows of silver teeth. None of the SQL is executed. Start typing to enter
+from SQL. Its grin follows [Luna's photo](assets/luna.png): two close-set rows
+of diamonds in gold settings. None of the SQL is executed. Start typing to enter
 the editor, or press Escape to skip without editing. The animation is on by default.
 Turn it off under
 **Settings → General → Entry screen** to go straight to the workspace on future
@@ -105,9 +105,14 @@ DuckDB, standalone table writes autocommit. Use `BEGIN` to group writes, includi
 finish the transaction in a later Run on the same connection. A rollback cannot
 undo an earlier commit. D1 does not support session transactions across HTTP requests.
 
-Click the database name at the top left of the query workspace to switch sources.
-The list lines up with the database field's left edge, below the query toolbar.
-Clicking **Run SQL** or visible SQL outside the list dismisses it and acts on the same click.
+Click the database name to switch sources. The query toolbar below it has one
+command row: **Run**, the run-mode dropdown, **Actions**, the SQL/dbt switch (when
+available), **Find**, and **Format**. Page pins stay directly underneath.
+
+Choose **Run SQL**, **Explain** (PostgreSQL), **dbt Compile**, or the model run
+option where available, then press **Run**. Picking a mode never runs it. The
+SQL shortcuts **Ctrl+Enter** and **F5** still run native SQL. Use **Actions**
+for page commands, query cancellation, and tools for the current file.
 
 Choose **Edit connection…** from the database menu or **Settings → Data source** to
 update a PostgreSQL, Cloudflare D1, or local Parquet connection. Pick the workspace,
@@ -127,20 +132,23 @@ Passwords and D1 tokens start blank; check **Remember** to save the new credenti
 with a blank query page, even if you keep the same target. The original connection,
 pages, and history stay intact. Cloning a Parquet connection does not copy the file.
 
-To reuse a query in another environment, click **Copy Page To WS** next to the
-database selector and choose the destination. Its **Pages** list gets a new,
+To reuse a query in another environment, choose **Actions → Copy Page To Workspace…**
+and select the destination. Its **Pages** list gets a new,
 independent draft with the current SQL, page name, description, and cursor position.
 You stay in the original workspace. Copying never connects to the destination,
 executes SQL, or overwrites an existing page.
 
 After a failed **Run SQL**, the failed result tab opens. It shows the statement
 number, the reason and a suggested correction when known. When the database or
-lexer locates the error, the editor reveals and underlines the token, or marks
-the reported point. **Shift+F8** or **Go to query error** returns to it. Earlier
-successful results remain available. Editing the draft clears the marker.
+lexer locates the error, the editor underlines the token against a theme-colored
+background, or marks an exact insertion point. **Shift+F8** or **Actions → Go to
+query error** returns to it. Editing the draft clears the marker.
+The footer shows the caret's **Char** position, the character at that position,
+and its line and column. All three positions start at 1. A tab or line ending is
+escaped; `EOF` means the caret is just past the last character.
 
-If the database supplies no reliable position, only the failing statement is
-marked. Locations inside generated SQL are labeled separately from editor locations.
+If the database supplies no reliable position, only the failing statement's lines
+are identified; no column is guessed. Locations inside generated SQL are labeled separately.
 For a highlighted CTE, an error in a copied definition points back to its original
 token, even when unrelated definitions between it and the selected CTE were skipped.
 PostgreSQL retains its validated SQLSTATE. Raw driver messages, server DETAIL/HINT,
@@ -409,7 +417,7 @@ project macros; it does not run or build the models or change the native connect
   and any unsaved drafts. Removing a page never deletes its project file.
 - Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
 - Open `sources.yml` or another project `.yml` or `.yaml` file under **dbt → Files**.
-  Use **RAW / UI** (**Alt+Y**) to switch views of the same draft. UI opens with all
+  Use the YAML view option in **Actions** (**Alt+Y**) to switch between RAW and UI. UI opens with all
   groups expanded. List items show their contents: for example, `- name: orders`
   rather than `[0] Mapping`. Click the name or value on that row to edit it inline.
   **Enter** applies, **Esc** cancels, and **Shift+Enter**
@@ -428,10 +436,10 @@ project macros; it does not run or build the models or change the native connect
   clears and stays focused on the same source for the next table. **Esc** exits
   without adding the pending row. You can still select an existing table and use
   **A** to add a field or **C** to add a named column.
-- **Close File**, beside the YAML filename, returns to the query or SQL model you
+- **Actions → Close File** returns to the query or SQL model you
   were editing. **Alt+W** does the same with the file editor focused. If no query
   remains in the workspace, a blank one opens. The YAML draft stays in **Pages**.
-- On a SQL model, **Show Page Details** opens its properties YAML at the model's
+- On a SQL model, **Actions → Show Page Details** opens its properties YAML at the model's
   entry. If no properties file exists, it opens a new YAML draft alongside the model.
 - **Ctrl+click** a literal `source()` or `ref()` in the editor to open the local
   source YAML or model. **F12** follows the reference at the caret when a terminal
@@ -448,8 +456,8 @@ project macros; it does not run or build the models or change the native connect
 - In that dialog, enter a new branch name and choose **Create and switch**.
   The new branch starts at the current HEAD and keeps staged changes, edits,
   and untracked files. PUGTUI does not stage, commit, or contact a remote.
-- The file editor's **Git Diff** shows staged, working-tree, and unsaved changes.
-  Toggle **Inline ±** (**Alt+Shift+G**) to compare the editable draft with HEAD:
+- **Actions → Git Diff** shows staged, working-tree, and unsaved changes.
+  Toggle inline diff in **Actions** (**Alt+Shift+G**) to compare the editable draft with HEAD:
   removed lines appear in red above green additions. Removed text is visual only;
   selection, copy, undo, and saved files contain only your draft. The inline view
   supports files up to 128 KiB and 2,000 lines; the full Git Diff is still available.
@@ -495,6 +503,11 @@ project macros; it does not run or build the models or change the native connect
   popup immediately offers `ON`; no extra space or shortcut is needed.
   At an empty `LEFT JOIN`, the model editor also offers indexed models and sources
   before you type `{{`. Accepting one inserts its literal `ref()` or `source()` call.
+- Type `{{var` to see project variables, or start a name inside `var('...')`.
+  Suggestions include YAML `vars:` declarations, top-level names in a standalone
+  `vars.yml` or `vars.yaml`, and names used in literal `var()` calls in project YAML.
+  They show names and file paths, never values. Accepting a name preserves an
+  existing default argument or Jinja filter.
 - In SQL around literal `source()` or `ref()` calls, type a relation alias and a
   dot (for example, `ON x.`) to see its known columns. This works while the join
   predicate is incomplete, even before an existing `WHERE`. Suggestions use the
@@ -518,6 +531,13 @@ project macros; it does not run or build the models or change the native connect
   to see its known input columns. Ambiguous or unavailable origins aren't guessed.
   **Shift+F9** expands `*` in the draft only when the complete projection is known.
   YAML can document a partial schema; unknown columns and types are not invented.
+- In a dbt SQL file, hover over an undeclared `source('raw', 'orders')` or press
+  **F9** on it, then choose **Add missing source** (**Alt+Enter**). The action is
+  also available for a known physical table with no dbt source declaration. If
+  the source group exists, its own YAML file gets the new table. For new groups,
+  choose a project-relative `.yml` or `.yaml` file under **Settings → Workspace
+  Settings → Default sources YAML**. The default is `sources.yml` under the first
+  model directory. The file is created if needed; the SQL does not change.
 
 ### Rename a model or output column
 
@@ -542,14 +562,15 @@ inventory before writing.
 
 ### Compile and preview with dbt
 
-Open a saved SQL model, choose **dbt Compile** (`\dbt-compile`), then confirm
-**Compile**. PUGTUI runs the workspace's `dbt compile` and opens read-only compiled SQL next to the
+Open a saved SQL model, select **dbt Compile** in the Run dropdown, and press
+**Run** (or use `\dbt-compile`). Confirm **Compile** to run the workspace's `dbt compile` and open read-only compiled SQL next to the
 editable model. It verifies the output belongs to that invocation, target and
 saved model; changes to the draft, project config, profile or artifact files can
 mark the view **stale**. Recompile to refresh the view without replacing Jinja.
 
-**Preview Model** (`\dbt-preview`) and **Preview CTE** (`\dbt-preview-cte`)
-use `dbt show` against the dbt target, not PUGTUI's native SQL connection.
+In the Run dropdown, **Preview Model** (`\dbt-preview`) and **Preview CTE** (`\dbt-preview-cte`)
+use `dbt show` against the dbt target, not PUGTUI's native SQL connection. Use
+**Actions → Close compiled SQL** to dismiss the compiled pane.
 For a CTE, place the caret inside its declaration in the source model. Preview
 requires an unambiguous top-level CTE and compiles first if there is no current
 compiled view. Results are bounded to at most 100 rows and do not enter native
@@ -558,9 +579,10 @@ connect to the warehouse and evaluate project code; use trusted projects.
 
 ### Run a model with dbt
 
-On a linked model, open **dbt Run…** beside **Run SQL** and choose **Model only**
-or **Model + upstream**. Review the profile, target, and selection, then choose
-**Run model** to materialize it. Run SQL still executes SQL on the native connection.
+On an open model, choose the dbt model run option from the Run dropdown and press
+**Run**. Choose the model alone, its predecessors (ancestors), successors (descendants), or both.
+Review the profile, target and scope, then choose **Run model** to materialize
+the selection. **Run SQL** still executes SQL on the native connection.
 Changing `profiles.yml` or `dbt_project.yml` after review requires a fresh Run,
 even when the profile and target names stay the same. PUGTUI rechecks those files
 before launch; it does not lock project files while dbt runs.
@@ -586,9 +608,10 @@ stays in dbt's local log. **F8** or **Esc** cancels the process; already committ
 changes may remain. Artifacts are written to `<target-path>/<target>` (default
 `target/<target>`).
 
-Use `\dbt-selection` to run, build, or test a named selector from `selectors.yml`,
-or enter a one-off **Select** and **Exclude** (for example `state:modified+` and
-`tag:slow`). Supply a separate state directory containing `manifest.json` for
+Use `\dbt-selection` to run, build, or test a selection. Keep the desired
+**Command** and type a name from `selectors.yml` into **Named selector**, or
+leave it empty and enter a one-off **Select** and **Exclude** (for example
+`state:modified+` and `tag:slow`). Supply a separate state directory containing `manifest.json` for
 state selection or deferral. **Preview nodes** asks the selected runtime to list
 the selection without building models. Review the target and nodes, then **Run
 selection** or **Copy CLI**. The copied command omits `--vars` values; supply them
@@ -719,6 +742,28 @@ In **New Model**, `survey/model_name` and `survey/model_name.sql` both create
 Bare names and subfolders use the first configured model directory. To use another,
 include its full project-relative path. **Create** opens the file for editing without
 running SQL or dbt. The actions are also available as `\dbt-new-file` and `\dbt-new-model`.
+
+Expand a folder and choose **Add new model**, **Add new test**, or **Add new
+macro** to create a `.sql` file there. Custom paths and subfolders work the same
+way. Existing analysis, snapshot, and seed folders also offer manual creation.
+For a generated model, singular test, or macro, enter a filename, choose **Add
+with AI**, describe what it should do, and choose **Generate**. Review or edit
+the draft before choosing **Create**. Generation alone does not write or run it.
+
+**Format Project** previews formatting changes for all local SQL models under the
+configured model paths. It uses the workspace's SQL formatting preferences and
+leaves Python models, macros and tests alone.
+
+**Document Project** synchronizes source and model columns in dbt properties YAML.
+It uses source catalog metadata and the same model column lineage shown in the
+editor. It fills in missing descriptions and preserves descriptions, tests and
+settings on retained columns. A column is removed only when complete metadata
+or a complete model projection shows it is gone. When the source catalog is
+unavailable, the preview explains what could not be synchronized.
+
+For either action, use **Previous** and **Next** to review the files, then
+**Apply** to write them. **Close** leaves the project unchanged. Neither action
+runs SQL or dbt.
 
 **Move Model** (`\dbt-move-model`) lets you select a SQL or Python model. Enter a
 project-relative destination folder, such as `models/survey`, then choose **Preview
@@ -1015,8 +1060,8 @@ aliases explicit; it does not invent new names.
 Table names have a separate syntax color. **Find** selects literal matches;
 Enter / Shift+Enter moves forward / back and wraps.
 Fold arrows appear alongside line numbers for multiline sections. Click an arrow
-or press **Shift+F7** on its line to collapse or expand that section. **Fold/Expand
-All** (**F7**) expands any folds, or collapses the sections when all are expanded.
+or press **Shift+F7** on its line to collapse or expand that section. **Actions →
+Fold/Expand All** (**F7**) expands any folds, or collapses all when none are folded.
 Folds never leave the editor or change the SQL. Selection endpoints stay visible;
 copying or running a selection still includes any folded lines it spans. Find opens
 folds that hide a match.
@@ -1296,17 +1341,27 @@ pugtui --migrate-from-pgtui
 pugtui --migrate-from-pgtui --apply
 ```
 
-Preview counts connections, Parquet bookmarks and AI provider profiles without
-opening the keyring. Apply imports missing records. Remembered PostgreSQL
+Preview counts connections, Parquet bookmarks, dbt workspace configurations,
+project-only bookmarks, protected dbt targets and AI providers without opening
+the keyring. Apply imports missing records. Remembered PostgreSQL
 passwords, D1 tokens, AI keys and custom headers are copied directly to new OS
 keyring entries. Existing PugTUI records win; the original files and keyring
 entries are unchanged. Re-enter session-only or deleted connection credentials.
-No SQL runs, no file source is opened, and the active workspace does not change.
-Drafts, history, functions, chats and dbt project files are not imported.
+dbt settings follow the workspace, including cloned connections and project-only
+workspaces. The import preserves the enabled switch (even for a disabled project),
+project home, profiles path, target override, runtime override, default sources
+YAML path, model preferences and linked PostgreSQL workspace. You can rerun it
+after an earlier connection import. A workspace with only default dbt settings
+receives the old configuration; an already configured one keeps its settings as
+a unit. Protected dbt targets are added without removing existing protections.
+
+No SQL or dbt command runs, and the active workspace does not change. Only paths
+are imported: neither project files nor `profiles.yml` are opened or copied.
+Drafts, history, functions and chats stay put.
 
 For a custom old data home, pass `--migrate-from-pgtui "path/to/old/data"`, or
-set `PGTUI_DATA_DIR`. The destination uses `PUGTUI_DATA_DIR`. To leave AI
-settings and credentials untouched, add `--connections-only` to both commands.
+set `PGTUI_DATA_DIR`. The destination uses `PUGTUI_DATA_DIR`. To import connections
+and Parquet bookmarks but skip dbt and AI settings, add `--connections-only` to both commands.
 Providers with a missing referenced secret are skipped. Existing PugTUI AI
 permissions and the selected provider are preserved.
 Each destination file is saved atomically; if a later file fails, the command

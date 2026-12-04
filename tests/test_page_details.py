@@ -12,6 +12,7 @@ from pugtui.ai.page_details import generate_details
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
 from tests.test_ai_client import CONFIG, completed, stream_response
+from tests.toolbar_support import choose_action
 
 
 def test_details_generation_saves_metadata_without_changing_or_running_query(tmp_path, monkeypatch):
@@ -30,7 +31,7 @@ def test_details_generation_saves_metadata_without_changing_or_running_query(tmp
         async with app.run_test(size=(150, 48)) as pilot:
             await pilot.pause()
             app.editor.load_text("SELECT * FROM events LIMIT 3")
-            await pilot.click("#page-details-toggle")
+            await choose_action(app, pilot, "page-details-toggle")
             await pilot.click("#page-details-generate")
             await app.workers.wait_for_complete()
             await pilot.pause()
@@ -73,14 +74,14 @@ def test_inflight_metadata_never_overwrites_changed_or_cancelled_target(tmp_path
         async with app.run_test(size=(150, 48)) as pilot:
             await pilot.pause()
             app.editor.load_text("SELECT * FROM events LIMIT 3")
-            await pilot.click("#page-details-toggle")
+            await choose_action(app, pilot, "page-details-toggle")
             app.query_one("#page-name", Input).value = "Keep this"
             await pilot.click("#page-details-generate")
             await asyncio.wait_for(started.wait(), 3)
             if interrupt == "edit":
                 app.query_one("#page-name", Input).value = "My edit"
             elif interrupt == "switch":
-                app.action_new_query()
+                await choose_action(app, pilot, "query-new")
             elif interrupt == "provider-roundtrip":
                 first = session.save_ai_provider("First", CONFIG, remember=False)
                 session.save_ai_provider("Second", CONFIG, remember=False)
@@ -125,7 +126,7 @@ def test_decoded_credential_in_metadata_does_not_change_fields_or_workspace(tmp_
         async with app.run_test(size=(150, 48)) as pilot:
             await pilot.pause()
             app.editor.load_text("SELECT 1")
-            assert await pilot.click("#page-details-toggle")
+            await choose_action(app, pilot, "page-details-toggle")
             app.query_one("#page-name", Input).value = "Keep this"
             app.query_one("#page-description", TextArea).load_text("Keep both fields")
             app.query_one("#page-details-generate").focus()

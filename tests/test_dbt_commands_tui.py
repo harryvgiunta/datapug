@@ -68,12 +68,27 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         await pilot.press("escape")
         await select(tree, pilot, ("action", "selection"))
         screen = app.screen
-        screen.query_one("#dbt-run-options-selector", Select).value = "nightly"
+        named = screen.query_one("#dbt-run-options-selector", Input)
+        assert named.value == "" and not named.disabled
+        assert await pilot.click(named)
+        await pilot.press(*"nightly")
+        assert "dbt build --selector nightly" in str(screen.query_one("#dbt-run-options-plan", Static).content)
         assert await pilot.click("#dbt-run-options-preview")
         await app.workers.wait_for_complete()
-        assert "--selector" in calls[-1][1] and calls[-1][0] == "list"
+        args = calls[-1][1]
+        assert args[args.index("--selector") + 1] == "nightly" and "--select" not in args and calls[-1][0] == "list"
+        assert await pilot.click("#dbt-run-options-edit")
+        assert screen.reviewed is None and not screen.query_one("#dbt-run-options-run", Button).display
+        named.value = ""
+        screen.query_one("#dbt-run-options-select", Input).value = "+tag:daily"
+        await pilot.pause()
+        assert "dbt build --select +tag:daily" in str(screen.query_one("#dbt-run-options-plan", Static).content)
+        assert await pilot.click("#dbt-run-options-preview")
+        await app.workers.wait_for_complete()
+        args = calls[-1][1]
+        assert args[args.index("--select") + 1] == "+tag:daily" and "--selector" not in args
         await pilot.press("escape")
-        assert len(calls) == 4 and not app.session.history
+        assert len(calls) == 5 and not app.session.history
 
 
 @async_test

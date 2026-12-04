@@ -18,6 +18,7 @@ from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 from tests.test_dbt_exchange import project, put
+from tests.toolbar_support import choose_action
 
 
 def calls(*requests):
@@ -41,9 +42,10 @@ def project_app(tmp_path, home):
 
 async def send(app, pilot, prompt):
     await pilot.pause()  # Let the project toolbar finish its initial layout before clicking.
-    assert await pilot.click("#open-ai")
-    await pilot.pause()
-    app.query_one("#ai-input", TextArea).load_text(prompt)
+    await choose_action(app, pilot, "open-ai")
+    field = app.query_one("#ai-input", TextArea)
+    assert field.has_focus
+    field.load_text(prompt)
     assert await pilot.click("#ai-send")
     await app.workers.wait_for_complete()
     await pilot.pause()

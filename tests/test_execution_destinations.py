@@ -42,6 +42,9 @@ async def settle(app, pilot):
 
 
 async def choose_project_database(app, pilot):
+    assert app.query_one("#run-mode", Select).value == "sql"
+    native = app.query_one("#native-destination", Static)
+    assert native.display and "project-only workspace" in str(native.content)
     assert await pilot.click("#run-query")
     picker = app.screen.query_one("#project-postgres", Select)
     picker.focus()
@@ -145,7 +148,9 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         assert not app.screen.query_one("#protect-dbt", Checkbox).value
         assert await pilot.click("#dest-save")
         await pilot.pause()
-        assert "PROTECTED" in str(app.query_one("#native-destination").content)
+        native = app.query_one("#native-destination", Static)
+        assert native.display and "PROTECTED" in str(native.content) and "READ ONLY" in str(native.content)
+        assert app.query_one("#run-mode", Select).value == "sql"
         assert "PROTECTED" not in str(app.query_one("#dbt-destination").content)
         app.editor.load_text("delete from orders")
         assert await pilot.click("#run-query")
@@ -162,7 +167,7 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         assert not session.native_protected() and "PROTECTED" in str(app.query_one("#dbt-destination").content)
         app.open_dbt_file(str(home), "models/orders.sql")
         await settle(app, pilot)
-        screen = await choose_run(app, pilot, parents=False)
+        screen = await choose_run(app, pilot, "run-with-descendants")
         assert "PROTECTED" in str(screen.query_one("#dbt-message", Static).content)
         assert screen.query_one("#dbt-run-start", Button).disabled
         await pilot.press("escape")
@@ -176,7 +181,7 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         assert "analytics / dev · database scratch · schema unknown" in desc
         assert "PROTECTED" not in desc and "PRIVATE_SCHEMA" not in desc and "private.dev" not in desc
         assert "native_dev" in str(app.query_one("#native-destination").content)
-        screen = await choose_run(app, pilot, parents=False)
+        screen = await choose_run(app, pilot, "run")
         assert not screen.query_one("#dbt-run-start", Button).disabled
         await pilot.press("escape")
         exec_dbt.assert_not_called()

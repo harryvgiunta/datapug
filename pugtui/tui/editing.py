@@ -4,7 +4,7 @@ import re
 
 from textual import events
 from textual.binding import Binding
-from textual.widgets import TextArea
+from textual.widgets import Static, TextArea
 from textual.widgets.text_area import Edit, EditResult, Location, Selection
 
 from pugtui.formatting import FormattingProfile
@@ -86,6 +86,23 @@ def adjust_sql_indent(editor: TextArea, profile: FormattingProfile, *, dedent: b
         editor.history.checkpoint()
         editor.edit(_IndentEdit(''.join(chunks), start, end, False, Selection(anchor, caret)))
         editor.history.checkpoint()
+
+
+class CursorPosition(Static):
+    _line_key: tuple[object, int] | None = None
+    _line_start = 0
+
+    def show_editor(self, editor: TextArea, *, edited: bool) -> None:
+        row, column = editor.cursor_location
+        doc = editor.document
+        # Moving within a long line need not rescan every preceding line.
+        if edited or self._line_key != (doc, row):
+            self._line_start = doc.get_index_from_location((row, 0))
+            self._line_key = (doc, row)
+        line = doc.get_line(row)
+        char = repr(line[column]) if column < len(line) else (
+            repr(doc.newline) if row + 1 < doc.line_count else "EOF")
+        self.update(f"Char {self._line_start + column + 1} {char} · Ln {row + 1} Col {column + 1}")
 
 
 class DraftTextArea(TextArea):

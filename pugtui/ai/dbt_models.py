@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import asdict
 
 from pugtui.dbt import DbtError
 from pugtui.dbt_index import _tags
 from pugtui.dbt_preferences import DbtPreferences
 from pugtui.sql import SqlError, lex_sql
+
+SQL_BLOCK = re.compile(r"^```sql[^\S\r\n]*\r?\n((?:(?!```)[^\r\n]*\r?\n)*)^```[^\S\r\n]*\r?$", re.M | re.I)
 
 
 def model_guidance(preferences: DbtPreferences) -> str:
@@ -66,14 +68,14 @@ def _headers(text: str, dialect: str) -> Iterator[tuple[int, int, tuple[str, ...
 _BLANK_LINES = re.compile(r"(?:[ \t]*(?:\r\n|[\r\n]))+")
 
 
-def project_default_model(sql: str, document: str, pasted: Iterable[str], dialect: str) -> str:
+def project_default_model(sql: str, document: str, request: str, dialect: str) -> str:
     """Discard generated headers, but never let this policy remove an authored configuration."""
     authored = Counter(words for _, _, words in _headers(document, dialect))
     generated = tuple(_headers(sql, dialect))
     if not generated and not authored:
         return sql
     allowed = authored.copy()
-    for fragment in pasted:
+    for fragment in SQL_BLOCK.findall(request) or (request,):
         allowed |= Counter(words for _, _, words in _headers(fragment, dialect))
     retained: Counter[tuple[str, ...]] = Counter()
     parts: list[str] = []

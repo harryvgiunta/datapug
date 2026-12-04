@@ -7,7 +7,8 @@ import yaml
 from pugtui.dbt import DbtError
 from pugtui.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel
-from pugtui.dbt_source_edits import plan_source_table
+from pugtui.dbt_index import DbtIndex
+from pugtui.dbt_source_edits import MissingSource, plan_source_table, scan_missing_sources
 from tests.test_dbt_exchange import project, put
 
 
@@ -119,6 +120,31 @@ def test_exact_yaml_target_respects_model_paths_and_ignore_rules(tmp_path):
         with pytest.raises(DbtError):
             plan_source_table(files, read, 'people', 'staff', path=bad)
     assert seen == [path]
+
+
+def test_missing_source_requires_unique_writable_owner(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/first.yml', 'sources: [{name: people}, {name: disabled, config: {enabled: false}}]\n')
+    put(root, 'models/second.yaml', 'sources: [{name: people, schema: backoffice}]\n')
+    put(root, 'tests/properties.yml', 'sources: [{name: other, tables: []}]\n')
+    put(root, 'models/third.yml', '''sources:
+  - name: landing
+    schema: "{{ var('landing_schema') }}"
+    tables: [{name: previous}]
+''')
+    files = DbtFiles(root)
+    requests = [MissingSource(group, 'staff') for group in ('people', 'disabled', 'other', 'landing', 'new')]
+    physical = MissingSource('warehouse', 'staff', physical=True)
+    scan = scan_missing_sources(DbtIndex(files, {}), lambda p: files.read(p, missing=True), [*requests, physical], ())
+    for blocked in (*requests[:3], physical):
+        assert scan.destination(blocked) is None
+        with pytest.raises(DbtError):
+            scan.draft(blocked)
+    draft = scan.draft(requests[3])
+    assert draft.path == 'models/third.yml'
+    assert yaml.safe_load(draft.text)['sources'] == [{'name': 'landing', 'schema': "{{ var('landing_schema') }}",
+                                                     'tables': [{'name': 'previous'}, {'name': 'staff'}]}]
+    assert scan.draft(requests[4]).path == 'models/sources.yml'
 
 
 def test_comment_only_conventional_yaml_is_preserved(tmp_path):

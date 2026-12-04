@@ -36,6 +36,10 @@ def memory(*postgres, d1=()):
     return {"version": 2, "postgres_profiles": list(postgres), "d1_profiles": list(d1), "functions": {}}
 
 
+def workspace_state(**fields):
+    return {"document_id": "", "function_draft": None, "active_view": "workspace", **fields}
+
+
 def provider(name, key=None, headers=None):
     return {"name": name, "id": str(uuid4()), "remember": True,
             "config": {"model": "sample", "base_url": "https://example.test/v1", "api_key_ref": key, "headers_ref": headers}}
@@ -56,6 +60,10 @@ def test_preview_never_opens_vault_changes_files_or_launches_session(homes, monk
     write_json(old, "memory", {"version": 2, "functions": {}, "postgres_profiles": [saved_pg("sensitive-label", ref)]})
     ai = provider("private provider", uuid4().hex, uuid4().hex)
     write_json(old, "settings", {"version": 3, "ai_providers": [ai], "ai_active_provider": ai["id"]})
+    workspace = WorkspaceStore(old).document
+    workspace["source_workspaces"]["postgres"] = workspace_state(dbt_project_dir="private project path")
+    workspace["protected_dbt_outputs"] = {"a" * 64: True}
+    write_json(old, "workspace", workspace)
     stale = old / ".memory-orphan.tmp"
     stale.write_bytes(b"legacy staging")
     os.utime(stale, (1, 1))
@@ -65,8 +73,9 @@ def test_preview_never_opens_vault_changes_files_or_launches_session(homes, monk
     main(["--migrate-from-pgtui"])
     preview = capsys.readouterr().out
     assert "1 PostgreSQL" in preview and "1 AI provider" in preview and "--apply" in preview
+    assert "1 dbt workspace configuration" in preview and "1 protected dbt target" in preview
     assert all(private not in preview for private in (ref, "sensitive-label", ai["name"], ai["config"]["api_key_ref"],
-                                                     ai["config"]["headers_ref"]))
+                                                     ai["config"]["headers_ref"], "private project path", "a" * 64))
     assert not new.exists() and {p.name: p.read_bytes() for p in old.iterdir()} == before
 
 
@@ -114,6 +123,77 @@ def test_merge_preserves_current_logins_and_imports_only_missing_profiles(homes,
     monkeypatch.setattr(credentials, "_secure_backend", lambda: pytest.fail("repeated import touched a credential"))
     main(["--migrate-from-pgtui", "--connections-only", "--apply"])
     assert "Nothing to import" in capsys.readouterr().out and before == {p.name: p.read_bytes() for p in new.glob("*.json")}
+
+
+def test_rerun_after_connection_import_restores_dbt_settings_and_project_bookmark(homes, monkeypatch, capsys):
+    old, new = homes
+    home = old.parent / "offline project"
+    pg = saved_pg("analytics", workspace_id="1" * 32)
+    pg_key = profile_key(pg)
+    write_json(old, "memory", memory(pg))
+    source = Session(data_dir=old, dbt_root=home)
+    project_key = source.source_key()
+    options = {"dbt_project_dir": str(home), "dbt_profiles_path": str(home / "private" / "profiles.yml"),
+               "dbt_target_override": "staging", "dbt_runtime_path": str(home / "venv"),
+               "dbt_sources_path": "models/sources.yml", "dbt_preferences": {"final_cte": True}}
+    workspaces = source.workspace["source_workspaces"]
+    workspaces[pg_key] = workspace_state(**options, dbt_enabled=False)
+    workspaces[project_key].update(linked_postgres=pg_key, document_id="old-page", active_view="function")
+    source.workspace.update(document="old private draft", protected_dbt_outputs={"a" * 64: True})
+    write_json(old, "workspace", source.workspace)
+    original = (old / "workspace.json").read_bytes()
+    monkeypatch.setattr(credentials, "_secure_backend", lambda: pytest.fail("no credentials to migrate"))
+
+    main(["--migrate-from-pgtui", "--connections-only", "--apply"])
+    assert not (new / "workspace.json").exists()
+    existing = WorkspaceStore(new).document
+    existing.update(source=pg_key, dialect="postgres", document="keep my draft", document_id="my-page")
+    existing["source_workspaces"][pg_key] = workspace_state(document_id="my-page", native_protected=True)
+    write_json(new, "workspace", existing)
+    login = (new / "memory.json").read_bytes()
+
+    main(["--migrate-from-pgtui", "--apply"])
+    result = capsys.readouterr().out
+    assert "2 dbt workspace configurations" in result and "1 dbt project bookmark" in result
+    restored = Session(data_dir=new)
+    assert restored.source_key() == pg_key and restored.workspace["document"] == "keep my draft"
+    assert restored.workspace["source_workspaces"][pg_key]["document_id"] == "my-page" and restored.native_protected()
+    assert not restored.dbt_enabled and restored.dbt_project_dir == str(home)
+    target = restored.dbt_target_settings(str(home))
+    assert (target.profiles_path, target.override) == (options["dbt_profiles_path"], "staging")
+    assert restored.dbt_runtime_path == options["dbt_runtime_path"] and restored.dbt_sources_path == "models/sources.yml"
+    assert restored.dbt_preferences.final_cte and project_key in dict((key, label) for label, key in restored.source_options())
+    restored.restore_source(project_key)
+    assert restored.dbt_enabled and restored.dbt_project_dir == str(home)
+    state = restored.workspace["source_workspaces"][project_key]
+    assert state["linked_postgres"] == pg_key and not state["document_id"] and state["active_view"] == "workspace"
+    assert restored.workspace["protected_dbt_outputs"] == {"a" * 64: True}
+    assert "old private draft" not in (new / "workspace.json").read_text() and not home.exists()
+    assert (old / "workspace.json").read_bytes() == original and (new / "memory.json").read_bytes() == login
+
+    before = (new / "workspace.json").read_bytes()
+    main(["--migrate-from-pgtui", "--apply"])
+    assert "Nothing to import" in capsys.readouterr().out and (new / "workspace.json").read_bytes() == before
+
+
+def test_configured_destination_wins_but_missing_dbt_protection_is_added(homes, capsys):
+    old, new = homes
+    new.mkdir()
+    for directory, state, protected in (
+        (old, workspace_state(dbt_project_dir="old home", dbt_target_override="prod"), ("a", "b")),
+        (new, workspace_state(dbt_project_dir="local home", dbt_enabled=False), ("b", "c")),
+    ):
+        workspace = WorkspaceStore(directory).document
+        workspace["source_workspaces"]["postgres"] = state
+        workspace["protected_dbt_outputs"] = {key * 64: True for key in protected}
+        write_json(directory, "workspace", workspace)
+    main(["--migrate-from-pgtui", "--apply"])
+    assert "1 protected dbt target" in capsys.readouterr().out
+    restored = Session(data_dir=new)
+    assert not restored.dbt_enabled and restored.dbt_project_dir == "local home"
+    assert not restored.dbt_target_settings("local home").override
+    assert restored.workspace["protected_dbt_outputs"] == {key * 64: True for key in "abc"}
+    assert not (new / "memory.json").exists() and not (new / "settings.json").exists()
 
 
 def test_default_import_rekeys_provider_key_and_headers_without_changing_sharing(homes, credential_backend, capsys):

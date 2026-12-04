@@ -20,6 +20,7 @@ from pugtui.sql import relation_name
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
+from tests.toolbar_support import choose_action
 
 
 def async_test(function):
@@ -159,7 +160,7 @@ async def test_failed_reconnect_keeps_cached_relation_popup(parquet_source):
         assert app.editor.text == prefix + "da"
         assert not session.history
         # A second explicit failed reconnect must not erase the hydrated catalog.
-        assert await pilot.click("#reconnect-source")
+        await choose_action(app, pilot, "reconnect-source")
         await app.workers.wait_for_complete()
         await pilot.pause()
         app.editor.focus()

@@ -163,7 +163,8 @@ class RelationHover(VerticalScroll):
         self.problem: Diagnostic | None = None
         self._title = Static('', markup=False)
         self._body = Static('', markup=False)
-        super().__init__(self._title, self._body, classes='relation-hover')
+        self._add_source = Static('Add missing source (Alt+Enter)', classes='definition-link', markup=False)
+        super().__init__(self._title, self._add_source, self._body, classes='relation-hover')
         self.display = False
 
     def show(self, insight: Insight | None, x: int, y: int, problem: Diagnostic | None = None) -> bool:
@@ -218,8 +219,11 @@ class RelationHover(VerticalScroll):
                 reason.append('\n\n')
                 reason.append_text(body)
             body = reason
-        width = min(78, visible.width, max(24, max(map(cell_len, (title + '\n' + body.plain).splitlines()), default=0) + 5))
-        lines = len(Text(title + '\n' + body.plain).wrap(self.app.console, max(1, width - 5)))
+        self._add_source.display = (insight is not None and insight.missing_source is not None
+                                    and self.editor._feedback_add_source is not None)
+        contents = '\n'.join([title, *([str(self._add_source.content)] if self._add_source.display else []), body.plain])
+        width = min(78, visible.width, max(24, max(map(cell_len, contents.splitlines()), default=0) + 5))
+        lines = len(Text(contents).wrap(self.app.console, max(1, width - 5)))
         height = min(18, available, max(3, lines + 2))
         left = max(visible.x, min(x, visible.right - width))
         top = y + 1 if below >= height else y - height
@@ -249,12 +253,24 @@ class RelationHover(VerticalScroll):
         event.stop()
         if event.widget is self._title and self.insight is not None and self._title.has_class('definition-link'):
             self.editor._open_hover_definition(self.insight)
+        elif event.widget is self._add_source and self._add_source.display:
+            self.editor.action_add_missing_source()
+
+
+def _mark_span(line: Text, start: int, end: int, style: Style) -> None:
+    if start == end:
+        if start == len(line):
+            line.append("▏", style)  # EOF/EOL is an insertion point, not the preceding token.
+            return
+        end += 1
+    line.stylize(style, start, end)
 
 
 class QueryTextArea(DraftTextArea):
     """SQL editor; caret, selection, wrapping and undo remain TextArea's."""
 
-    BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False)]
+    BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False),
+                Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True)]
 
     class FoldsChanged(Message):
         """Visual positions changed without an edit to SQL."""
@@ -293,6 +309,7 @@ class QueryTextArea(DraftTextArea):
         self._feedback_hover: RelationHover | None = None
         self._feedback_can_open: Callable[[Insight], bool] | None = None
         self._feedback_navigate: Callable[[Insight], None] | None = None
+        self._feedback_add_source: Callable[[Insight], None] | None = None
         self._feedback_pinned = False
         self._hover_leave_timer = None
         super().__init__(*args, **kwargs)
@@ -356,6 +373,20 @@ class QueryTextArea(DraftTextArea):
                 and self._dbt_feedback_revision == self._syntax_revision):
             self.dismiss_feedback_hover()
             navigate(insight)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == 'add_missing_source':
+            popup = self._feedback_hover
+            return bool(popup is not None and popup.display and popup._add_source.display)
+        return super().check_action(action, parameters)
+
+    def action_add_missing_source(self) -> None:
+        popup = self._feedback_hover
+        if (popup is not None and popup.display and popup._add_source.display and popup.insight is not None
+                and self._feedback_add_source is not None and self._dbt_feedback_revision == self._syntax_revision):
+            insight = popup.insight
+            self.dismiss_feedback_hover()
+            self._feedback_add_source(insight)
 
     def reveal_relation_definition(self, definition: tuple[int, int]) -> None:
         start, end = definition
@@ -523,10 +554,12 @@ class QueryTextArea(DraftTextArea):
     def set_dbt_feedback(self, diagnostics: tuple[Diagnostic, ...] = (),
                          insights: tuple[Insight, ...] = (), *,
                          can_open: Callable[[Insight], bool] | None = None,
-                         navigate: Callable[[Insight], None] | None = None) -> None:
+                         navigate: Callable[[Insight], None] | None = None,
+                         add_source: Callable[[Insight], None] | None = None) -> None:
         self.dismiss_feedback_hover()
         self._feedback_can_open = can_open
         self._feedback_navigate = navigate
+        self._feedback_add_source = add_source
         self._dbt_feedback_revision = self._syntax_revision
         self._dbt_diagnostics = diagnostics
         self._dbt_insights = insights
@@ -536,18 +569,20 @@ class QueryTextArea(DraftTextArea):
             lines, newline = self.document.lines, len(self.document.newline)
             for row in range(len(lines) - 1):
                 self._dbt_line_starts.append(self._dbt_line_starts[-1] + len(lines[row]) + newline)
-            # Diagnostic endpoints are half-open authored character offsets, not cells.
-            # At EOF retain a gutter mark; do not underline the previous character.
+            # Offsets are half-open authored character ranges; paint errors over warnings.
+            limit = self._dbt_line_starts[-1] + len(lines[-1])
             for problem in sorted(diagnostics, key=lambda item: item.severity != 'warning'):
+                if not 0 <= problem.start <= problem.end <= limit:
+                    continue
                 row, col = self.dbt_diagnostic_location(problem.start)
-                stop = max(problem.start + 1, problem.end)
-                last, _ = self.dbt_diagnostic_location(stop - 1)
-                kind = 'warning' if problem.severity == 'warning' else 'error'
+                last, end = self.dbt_diagnostic_location(problem.end)
+                severity = "warning" if problem.severity == "warning" else "error"
                 for line in range(row, last + 1):
                     length = len(lines[line])
                     start = min(col, length) if line == row else 0
-                    end = min(length, stop - self._dbt_line_starts[line])
-                    self._dbt_marks.setdefault(line, []).append((start, end, kind))
+                    stop = min(end, length) if line == last else length
+                    if start < stop or line == row:
+                        self._dbt_marks.setdefault(line, []).append((start, stop, severity))
         if self.tooltip is not None:
             self.tooltip = None
         self._line_cache.clear()
@@ -606,7 +641,7 @@ class QueryTextArea(DraftTextArea):
             if field_end is not None and item.column_reference_start is not None:
                 return field_end == item.end and start in (item.start, item.column_reference_start)
             return (item.start <= start < item.end and end <= item.end
-                    and (field_end is None or bool(item.alias) or item.definition is not None))
+                    and (field_end is None or bool(item.alias) or item.definition is not None or item.missing_source is not None))
 
         return min(filter(matches, self._dbt_insights), default=None, key=lambda item: (
             item.end - item.start, item.column_reference_start is None, not item.alias))
@@ -856,7 +891,7 @@ class QueryTextArea(DraftTextArea):
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
         "query--table", "query--error", "query--warning", "query--datatype", "query--added", "query--removed",
-        "query--failed-statement",
+        "query--run-error", "query--failed-statement",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -873,9 +908,11 @@ class QueryTextArea(DraftTextArea):
         & .query--operator { color: $text-accent; }
         & .query--punctuation { color: $text-muted; }
         & .query--datatype { color: $text-accent; text-style: italic; }
-        & .query--error { color: $error; text-style: underline; }
-        & .query--failed-statement { background: $warning 18%; text-style: italic; }
-        & .query--warning { color: $warning; text-style: underline; }
+        & .query--error { background: $error-muted; color: $text-error; text-style: bold underline; }
+        & .query--run-error { background: $error-muted; color: auto; text-style: bold underline; }
+        & .query--failed-statement { background: $warning 14%; color: auto; text-style: italic; }
+        & .query--warning { background: $warning-muted; color: $text-warning; text-style: underline; }
+        & .text-area--selection { color: auto; }
         & .query--added { color: $success; }
         & .query--removed { color: $text-error; }
     }
@@ -884,11 +921,12 @@ class QueryTextArea(DraftTextArea):
     def get_component_rich_style(
         self, *names: str, partial: bool = False, default: Style | None = None,
     ) -> Style:
-        # TextArea applies the cursor-line style after get_line. Inheriting the
-        # editor's foreground there would paint over every syntax token.
-        return super().get_component_rich_style(
-            *names, partial=partial or names == ("text-area--cursor-line",), default=default,
-        )
+        style = super().get_component_rich_style(*names, partial=partial, default=default)
+        if names == ("text-area--cursor-line",) and not partial:
+            # Keep syntax ink, but blend the translucent cursor line with the editor surface.
+            # A partial Rich style would paint the tint at full opacity.
+            return Style.from_color(bgcolor=style.bgcolor)
+        return style
 
     def _build_highlight_map(self) -> None:
         self._cancel_auto_format()  # Loads, programmatic edits and undo revoke pending formatting.
@@ -930,21 +968,16 @@ class QueryTextArea(DraftTextArea):
             for start, end, severity in self._dbt_marks.get(line_index, ()):
                 style = (error_span(self.get_component_styles('query--error').color)
                          if severity == 'error' and self._undercurl else
-                         self.get_component_rich_style(f'query--{severity}', partial=True))
-                line.stylize(style, start, end)
+                         self.get_component_rich_style(f'query--{severity}'))
+                _mark_span(line, start, end, style)
         if self._run_span is not None:
             start, end, exact = self._run_span
             if start[0] <= line_index <= end[0]:
                 first = start[1] if line_index == start[0] else 0
                 stop = end[1] if line_index == end[0] else len(line)
-                style = self.get_component_rich_style(
-                    "query--error" if exact else "query--failed-statement", partial=True)
-                if start == end and first >= len(line):
-                    line.append("▏", style)  # Point at EOL/EOF, never blame the preceding token.
-                elif start == end:
-                    line.stylize(style, first, first + 1)
-                else:
-                    line.stylize(style, first, stop)
+                if first < stop or start == end:
+                    style = self.get_component_rich_style("query--run-error" if exact else "query--failed-statement")
+                    _mark_span(line, first, stop, style)
         return line
 
     def _color_sql_line(self, line: Text, line_index: int) -> None:

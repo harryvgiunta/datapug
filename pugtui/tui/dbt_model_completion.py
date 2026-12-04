@@ -84,9 +84,12 @@ def _arguments(tag: _Tag, document: str, offset: int) -> _Arguments | None:
     if not stack:
         return None
     i = stack[-1]
-    if not i or tokens[i].text != "(" or tokens[i - 1].text not in {"ref", "source"}:
+    if not i or tokens[i].text != "(" or tokens[i - 1].text not in {"ref", "source", "var"}:
         return None
     start = tokens[i - 1].start
+    if tokens[i - 1].text == "var" and i >= 2 and (tokens[i - 2].text in {".", "|", "is"}
+            or i >= 3 and tokens[i - 2].text == "not" and tokens[i - 3].text == "is"):
+        return None  # Attribute, filter and test names are not calls to dbt's var.
     if i >= 2 and tokens[i - 2].text == ".":
         if i < 3 or tokens[i - 3].text != "builtins" or i >= 4 and tokens[i - 4].text == ".":
             return None
@@ -420,7 +423,7 @@ class _RelationTail:
                        end=self.end, cursor_back=len(self.separator))
 
 
-def _relation_tail(document: str, tag: _Tag, call_end: int, index: DbtIndex) -> _RelationTail | None:
+def _expression_tail(document: str, tag: _Tag, call_end: int) -> tuple[int, str] | None:
     braces = _BRACES.match(document, call_end)
     if braces:
         tag_end = braces.end()
@@ -436,6 +439,14 @@ def _relation_tail(document: str, tag: _Tag, call_end: int, index: DbtIndex) -> 
         tag_end, delimiter = call_end, " }}"
         if not suffix and document[call_end:] and not re.search(r"[\r\n]", document[call_end:]):
             tag_end, delimiter = len(document), document[call_end:] + "}}"
+    return tag_end, delimiter
+
+
+def _relation_tail(document: str, tag: _Tag, call_end: int, index: DbtIndex) -> _RelationTail | None:
+    tail = _expression_tail(document, tag, call_end)
+    if tail is None:
+        return None
+    tag_end, delimiter = tail
     end, alias_prefix, scope = _relation_alias_edit(document, tag.start, tag_end, index)
     if end > tag_end and document[tag_end] not in " \t\r\n/-":
         delimiter += " "  # An existing alias or AS was flush against the braces.
@@ -496,6 +507,28 @@ def _after_call(index: DbtIndex, document: str, offset: int, tag: _Tag) -> Compl
     return _result(_Slot(call.end, tail.end, ""), (item,))
 
 
+def _complete_var(index: DbtIndex, document: str, offset: int, tag: _Tag, args: _Arguments,
+                  *, opening: str = "") -> Completion:
+    slot = _slot(document, offset, args.spans[args.index]) if args.index == 0 else None
+    if slot is None:
+        return _result(_Slot(offset, offset, ""), (), args)
+    # A default is its own expression: leave the comma and everything after it alone.
+    end, after = slot.end, ""
+    if len(args.spans) == 1:
+        after = "" if args.closing else ")"
+        if tag.kind == "{" and tag.tokens[0].start == args.start:
+            call_end = end
+            if args.closing:
+                call_end = _SPACE.match(document, end).end() + 1
+            if tail := _expression_tail(document, tag, call_end):
+                end, delimiter = tail
+                after += document[slot.end:call_end] + delimiter
+    items = (Suggestion(name, opening + quote_literal(name, slot.quote or "'") + after,
+                        index.variables[name], "variable", start=slot.start, end=end)
+             for name in _matching(slot.prefix, index.variables))
+    return _result(slot, items, args)
+
+
 def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Tag, manual: bool) -> Completion:
     left, right = offset, offset
     while left > tag.body_start and (document[left - 1].isalnum() or document[left - 1] in "_."):
@@ -525,8 +558,22 @@ def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Ta
                 names[f"{macro.package}.{macro.name}"] = macro.package
             if macro.path:
                 names[macro.name] = macro.package or "local macro"
-    return _result(slot, (Suggestion(name, name + tail, names[name], "macro", cursor_back=back)
-                          for name in _matching(slot.prefix, names)))
+    macros = [Suggestion(name, name + tail, names[name], "macro", cursor_back=back)
+              for name in _matching(slot.prefix, names)]
+    if (index is not None and tag.kind == "{" and not before and slot.prefix == "var"
+            and right == offset and index.variables):
+        # Keep the regular var() function first. Variable rows can instead finish the call in one edit.
+        pos = _SPACE.match(document, right).end()
+        if document.startswith("(", pos):
+            argument_offset = pos + 1
+            args = _arguments(tag, document, argument_offset)
+            if args is not None:
+                args = _draft_arguments(tag, document, argument_offset, args)
+                macros[1:1] = _complete_var(index, document, argument_offset, tag, args).items
+        else:
+            args = _Arguments("var", left, 0, ((right, right),), document.startswith(")", pos))
+            macros[1:1] = _complete_var(index, document, right, tag, args, opening="(").items
+    return _result(slot, macros)
 
 
 def complete_dbt(index: DbtIndex | None, document: str, offset: int, manual: bool) -> Completion | None:
@@ -543,6 +590,8 @@ def complete_dbt(index: DbtIndex | None, document: str, offset: int, manual: boo
         if index is None:
             return _result(_Slot(offset, offset, ""), (), args)
         args = _draft_arguments(tag, document, offset, args)
+        if args.name == "var":
+            return _complete_var(index, document, offset, tag, args)
         result = (_complete_source(index, document, offset, args) if args.name == "source"
                   else _complete_ref(index, document, offset, args))
         return _finish_relation(result, document, tag, args, index)

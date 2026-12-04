@@ -901,7 +901,7 @@ def _workspace_document(value: object) -> dict:
     for key, workspace in document["source_workspaces"].items():
         _text(key, "workspace source key", nonempty=True)
         workspace_fields = {"document_id", "function_draft", "active_view", "dbt_project_dir", "dbt_enabled",
-                            "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path"}
+                            "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path", "dbt_sources_path"}
         if isinstance(workspace, dict):
             workspace.setdefault("dbt_project_dir", "")
             # Keep existing configured projects enabled on upgrade; new workspaces opt in.
@@ -909,6 +909,7 @@ def _workspace_document(value: object) -> dict:
             workspace.setdefault("dbt_profiles_path", "")
             workspace.setdefault("dbt_target_override", "")
             workspace.setdefault("dbt_runtime_path", "")
+            workspace.setdefault("dbt_sources_path", "")
             if "query_timeout_seconds" in workspace:
                 workspace_fields.add("query_timeout_seconds")
                 validate_query_timeout(workspace["query_timeout_seconds"])
@@ -930,6 +931,7 @@ def _workspace_document(value: object) -> dict:
         _text(workspace["dbt_profiles_path"], "dbt profiles path")
         _text(workspace["dbt_target_override"], "dbt target override")
         _text(workspace["dbt_runtime_path"], "dbt runtime path")
+        _text(workspace["dbt_sources_path"], "dbt default sources YAML path")
         if type(workspace["dbt_enabled"]) is not bool:
             raise ValueError("invalid workspace dbt setting")
         _text(workspace["document_id"], "source workspace document_id")
@@ -1060,7 +1062,7 @@ def _merge_page(base, local, remote, label):
 def _merge_state(base, local, remote, label):
     # Navigation is a bookmark, not a competing draft. The last change wins.
     before = {"function_draft": None, "dbt_project_dir": "", "dbt_profiles_path": "", "dbt_enabled": False,
-              "dbt_target_override": "", "dbt_runtime_path": ""} if base is _ABSENT else base
+              "dbt_target_override": "", "dbt_runtime_path": "", "dbt_sources_path": ""} if base is _ABSENT else base
     navigation = ("active_view", "document_id")
     def work(record):
         return {k: v for k, v in record.items() if k not in navigation}

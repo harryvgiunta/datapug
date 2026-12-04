@@ -1,4 +1,4 @@
-"""Explicit local import of PGTUI connections. Never invoked by normal startup."""
+"""Explicit local import of PGTUI configuration. Never invoked by normal startup."""
 from __future__ import annotations
 
 import os
@@ -20,22 +20,35 @@ class MigrationError(ValueError):
 
 _GROUPS = {"postgres-live": "postgres_profiles", "d1-live": "d1_profiles"}
 _AI_REFS = ("api_key_ref", "headers_ref")
+_DBT_FIELDS = ("dbt_enabled", "dbt_project_dir", "dbt_profiles_path", "dbt_target_override",
+               "dbt_runtime_path", "dbt_sources_path", "dbt_preferences", "linked_postgres")
 
 
 @dataclass(repr=False)
 class _Plan:
     connections: list[tuple[str, dict]] = field(default_factory=list)
     bookmarks: dict[str, dict] = field(default_factory=dict)
+    dbt_settings: dict[str, dict] = field(default_factory=dict)
+    protected_dbt_outputs: dict[str, bool] = field(default_factory=dict)
     providers: list[dict] = field(default_factory=list)
     skipped: int = 0
     reenter: int = 0
     unavailable_ai: int = 0
 
-    def summary(self, include_ai: bool) -> str:
+    @property
+    def changes_workspace(self) -> bool:
+        return bool(self.bookmarks or self.dbt_settings or self.protected_dbt_outputs)
+
+    def summary(self, connections_only: bool) -> str:
         counts = Counter(group for group, _ in self.connections)
-        return (f"{counts['postgres_profiles']} PostgreSQL connections, {counts['d1_profiles']} D1 connections, "
-                f"{len(self.bookmarks)} Parquet bookmarks" +
-                (f", {len(self.providers) - self.unavailable_ai} AI providers" if include_ai else ""))
+        bookmarks = Counter(record["kind"] for record in self.bookmarks.values())
+        summary = (f"{counts['postgres_profiles']} PostgreSQL connections, {counts['d1_profiles']} D1 connections, "
+                   f"{bookmarks['parquet']} Parquet bookmarks")
+        if not connections_only:
+            summary += (f", {len(self.dbt_settings)} dbt workspace configurations, "
+                        f"{bookmarks['disconnected']} dbt project bookmarks, {len(self.protected_dbt_outputs)} protected dbt targets, "
+                        f"{len(self.providers) - self.unavailable_ai} AI providers")
+        return summary
 
 
 def _snapshot(directory: Path, name: str) -> _JSONStore:
@@ -66,7 +79,22 @@ def _check_ref(reference: str | None) -> None:
         raise MigrationError("Invalid PGTUI credential reference. Nothing imported.")
 
 
-def _plan(old: dict[str, _JSONStore], new: dict[str, _JSONStore]) -> _Plan:
+def _plan_dbt(plan: _Plan, old: dict, new: dict) -> None:
+    for key, state in old["source_workspaces"].items():
+        settings = {name: state[name] for name in _DBT_FIELDS if name in state}
+        if not any(settings.values()):
+            continue  # Storage fills even an untouched workspace with disabled/empty defaults.
+        current = new["source_workspaces"].get(key, {})
+        if any(current.get(name) for name in _DBT_FIELDS):
+            plan.skipped += 1  # Never mix one project's paths, runtime or target with another's.
+        else:
+            plan.dbt_settings[key] = settings
+    protected = old["protected_dbt_outputs"]
+    plan.protected_dbt_outputs = {key: True for key in protected if key not in new["protected_dbt_outputs"]}
+    plan.skipped += len(protected) - len(plan.protected_dbt_outputs)
+
+
+def _plan(old: dict[str, _JSONStore], new: dict[str, _JSONStore], *, connections_only: bool) -> _Plan:
     plan = _Plan()
     existing = set(new["workspace"].document["sources"])
     existing.update(profile_key(p) for group in _GROUPS.values() for p in new["memory"].document[group])
@@ -85,11 +113,12 @@ def _plan(old: dict[str, _JSONStore], new: dict[str, _JSONStore]) -> _Plan:
             continue  # A profile and its workspace bookmark are one connection.
         kind = saved["kind"]
         template = connection_template(key, kind, saved["display"], saved["path"])
-        if template is None:
+        project_only = not connections_only and kind == "disconnected" and key.startswith("dbt:")
+        if template is None and not project_only:
             continue
         if key in existing:
             plan.skipped += 1
-        elif kind == "parquet":
+        elif template is None or kind == "parquet":
             plan.bookmarks[key] = saved
         else:
             template.pop("kind")
@@ -97,7 +126,8 @@ def _plan(old: dict[str, _JSONStore], new: dict[str, _JSONStore]) -> _Plan:
             if copy_id:
                 template["workspace_id"] = copy_id
             plan.connections.append((_GROUPS[kind], {**template, "remember": False, "credential_ref": None}))
-    if "settings" in old:
+    if not connections_only:
+        _plan_dbt(plan, old["workspace"].document, new["workspace"].document)
         current = new["settings"].document["ai_providers"]
         ids, names = {p["id"] for p in current}, {p["name"].casefold() for p in current}
         for profile in old["settings"].document["ai_providers"]:
@@ -153,8 +183,15 @@ def _apply(plan: _Plan, old: dict[str, _JSONStore], new: dict[str, _JSONStore]) 
                 new["memory"].document[group].append(record)
             if plan.connections:
                 changed.append("memory")
-            if plan.bookmarks:
-                new["workspace"].document["sources"].update(plan.bookmarks)
+            if plan.changes_workspace:
+                workspace = new["workspace"].document
+                workspace["sources"].update(plan.bookmarks)
+                for key, settings in plan.dbt_settings.items():
+                    state = workspace["source_workspaces"].setdefault(key, {
+                        "document_id": "", "function_draft": None, "active_view": "workspace",
+                    })
+                    state.update(settings)
+                workspace["protected_dbt_outputs"].update(plan.protected_dbt_outputs)
                 changed.append("workspace")
             if plan.providers:
                 settings = new["settings"].document
@@ -192,12 +229,12 @@ def _apply(plan: _Plan, old: dict[str, _JSONStore], new: dict[str, _JSONStore]) 
         else:
             reason = "Cannot publish the import. Check directory permissions and close both apps before retrying."
         progress = (" Already imported: " + ", ".join(published) + ". Rerunning skips existing records."
-                    if published else " No profiles were imported.")
+                    if published else " No records were imported.")
         raise MigrationError(reason + progress + (" Some unused new keyring entries could not be removed." if cleanup_failed else "")) from None
 
 
-def migrate_from_pgtui(directory: str = "", *, apply: bool = False, include_ai: bool = True) -> str:
-    """Import missing connections and AI providers without changing drafts or sharing permissions."""
+def migrate_from_pgtui(directory: str = "", *, apply: bool = False, connections_only: bool = False) -> str:
+    """Import missing configuration without changing drafts, active workspace or AI permissions."""
     try:
         source = Path(directory or os.environ.get("PGTUI_DATA_DIR") or Path.home() / ".pgtui").expanduser().resolve()
         dest = data_directory().expanduser().resolve()
@@ -205,21 +242,21 @@ def migrate_from_pgtui(directory: str = "", *, apply: bool = False, include_ai: 
             raise MigrationError("Use separate, non-overlapping directories for PGTUI and PugTUI.")
         if source.name.casefold() in {".anyql", ".d8r"} or not source.is_dir():
             raise MigrationError("No PGTUI data directory found. Supply the original data directory after --migrate-from-pgtui.")
-        names = ("memory", "workspace", "settings") if include_ai else ("memory", "workspace")
+        names = ("memory", "workspace") if connections_only else ("memory", "workspace", "settings")
         old = {name: _snapshot(source, name) for name in names}
         if all(s._snapshot is None for s in old.values()):
             raise MigrationError("No saved PGTUI data found for this import. Use the original data directory, not the Git checkout.")
         new = {name: _snapshot(dest, name) for name in names}
-        plan = _plan(old, new)
+        plan = _plan(old, new, connections_only=connections_only)
         if not apply:
-            return (f"Preview: {plan.summary(include_ai)}. Existing records skipped: {plan.skipped}.\n"
+            return (f"Preview: {plan.summary(connections_only)}. Existing records skipped: {plan.skipped}.\n"
                     "No changes or keyring access. To import, repeat this command with --apply.")
-        if not (plan.connections or plan.bookmarks or plan.providers):
+        if not (plan.connections or plan.changes_workspace or plan.providers):
             return f"Nothing to import. Existing records skipped: {plan.skipped}."
         _apply(plan, old, new)
-        return (f"Imported: {plan.summary(include_ai)}. Existing records skipped: {plan.skipped}.\n"
+        return (f"Imported: {plan.summary(connections_only)}. Existing records skipped: {plan.skipped}.\n"
                 f"Connections needing credential re-entry: {plan.reenter}."
-                + (f" AI providers skipped for missing credentials: {plan.unavailable_ai}." if include_ai else "")
+                + ("" if connections_only else f" AI providers skipped for missing credentials: {plan.unavailable_ai}.")
                 + " Original PGTUI data is unchanged.")
     except MigrationError:
         raise

@@ -737,11 +737,11 @@ async def test_bound_button_hover_displays_real_shortcuts():
     app.TOOLTIP_DELAY = 0.01
     async with app.run_test(size=(160, 60), tooltips=True) as pilot:
         await pilot.pause()
-        await pilot.hover("#query-new")
+        await pilot.hover("#open-find")
         await pilot.pause(0.1)
         tooltip = app.screen.query_one(Tooltip)
         assert tooltip.display
-        assert "Ctrl+N" in str(tooltip.content)
+        assert "Ctrl+F" in str(tooltip.content)
         app.action_query_to_fn()
         await pilot.pause()
         await pilot.hover("#fn-preview")

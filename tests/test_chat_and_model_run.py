@@ -12,11 +12,13 @@ from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
 from pugtui.ai import client
 from pugtui.ai.dbt_yaml import DbtYamlTools
+from pugtui.dbt_run import DbtRun
 from pugtui.dbt_setup import _profile
-from pugtui.tui.dbt import DbtModelScreen, DbtRunScreen
+from pugtui.tui.dbt import DbtModelScopeScreen, DbtModelScreen, DbtRunScreen
 from tests.test_dbt_ai_yaml import project_app
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
+from tests.toolbar_support import choose_action, choose_run_mode
 
 
 @async_test
@@ -52,7 +54,7 @@ async def test_chat_finishes_on_original_model_during_page_navigation(tmp_path, 
         app.editor.load_text("select 'scratch only'")
         app.query_one("#page-name", Input).value = "Investigation"
         await pilot.pause()
-        app.action_ai()
+        await choose_action(app, pilot, "open-ai")
         header = app.query_one("#ai-target", Static)
         assert "AI model: test" in str(header.content) and "Investigation" in str(header.content)
         assert "dbt model: none" in str(header.content)
@@ -96,40 +98,55 @@ async def test_chat_finishes_on_original_model_during_page_navigation(tmp_path, 
         assert not app.session.history
 
 
-async def choose_run(app, pilot, *, parents):
-    picker = app.query_one("#dbt-model-run", Select)
-    await pilot.click(picker)
-    assert picker.expanded
-    await pilot.press("end")
-    if not parents:
-        await pilot.press("up")
-    await pilot.press("enter")
+async def choose_run(app, pilot, scope):
+    workspace, previous, history = app.screen, app._main_outcome, list(app.session.history)
+    await choose_run_mode(app, pilot, "dbt-run")
+    assert app.screen is workspace and app._main_outcome is previous and app.session.history == history
+    run = app.query_one("#run-query", Button)
+    assert str(run.label) == "Run" and await pilot.click(run)
+    assert isinstance(app.screen, DbtModelScopeScreen)
+    assert await pilot.click(f"#dbt-scope-{scope}")
     await app.workers.wait_for_complete()
     await pilot.pause()
     assert isinstance(app.screen, DbtRunScreen)
     return app.screen
 
 
-@pytest.mark.parametrize(("before", "after"), [("target: dev", "target: stage"), ("warehouse_dev", "warehouse_ops"),
-                                            ("schema: scratch", "schema: public_"), ("project", "staging")])
+@pytest.mark.parametrize(("before", "after", "scope", "label"), [
+    ("target: dev", "target: stage", "run", "This model only"),
+    ("warehouse_dev", "warehouse_ops", "run-with-descendants", "descendants"),
+    ("schema: scratch", "schema: public_", "run-with-both", "ancestors and descendants"),
+    ("project", "staging", "run-with-deps", "ancestors"),
+])
 @async_test
-async def test_model_run_reviews_target_and_refuses_changed_config(tmp_path, monkeypatch, before, after):
+async def test_model_run_reviews_target_and_refuses_changed_config(tmp_path, monkeypatch, before, after, scope, label):
     home = project(tmp_path, extra={"profile": "demo"})
     monkeypatch.setenv("DBT_PROFILES_DIR", str(home))
-    profile = ("demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: warehouse_dev, schema: scratch}\n"
+    profile = ("demo:\n  target: dev\n  outputs:\n"
+               "    dev: {type: postgres, host: warehouse_dev, dbname: analytics, schema: scratch}\n"
                "    stage: {type: postgres}\n")
     put(home, "profiles.yml", profile)
     path = "models/orders.sql"
     put(home, path, "select 1 as x\n")
     app = project_app(tmp_path, home)
-    async with app.run_test(size=(152, 54)) as pilot:
-        assert not app.query_one("#dbt-model-run", Select).display
+    async with app.run_test(size=(80, 36)) as pilot:
+        await pilot.pause()
+        modes = app.query_one("#run-mode", Select)
+        if modes.is_on_screen and not modes.disabled:
+            await pilot.click(modes)
+            assert modes.expanded
+            choices = modes.query_one(OptionList)
+            assert all(value != "dbt-run" or choices.get_option_at_index(i).disabled
+                       for i, (_, value) in enumerate(modes._options))
+            await pilot.press("escape")
         app.open_dbt_file(str(home), path)
         await app.workers.wait_for_complete()
         await pilot.pause()
-        screen = await choose_run(app, pilot, parents=True)
+        destination = app.query_one("#dbt-destination", Static)
+        assert destination.is_on_screen and "demo / dev · database analytics · schema scratch" in str(destination.content)
+        screen = await choose_run(app, pilot, scope)
         summary = str(screen.query_one("#dbt-run-target", Static).content)
-        assert "demo / dev" in summary and path in summary and "upstream" in summary
+        assert "demo / dev · database analytics · schema scratch" in summary and path in summary and label in summary
         assert not (home / "target").exists() and not (home / "logs").exists()
         if before == "project":
             config = home / "dbt_project.yml"
@@ -142,6 +159,48 @@ async def test_model_run_reviews_target_and_refuses_changed_config(tmp_path, mon
                 await pilot.pause(0.02)
         assert "nothing was executed" in str(screen.query_one("#dbt-message", Static).content)
         assert not (home / "target").exists() and not (home / "logs").exists()
+
+
+@async_test
+async def test_model_run_keeps_scope_and_vars_after_cancellation(tmp_path, monkeypatch):
+    home = project(tmp_path, extra={"profile": "demo"})
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(home))
+    put(home, "profiles.yml", "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, schema: scratch}\n")
+    path = "models/nested/orders.sql"
+    put(home, path, "select 1\n")
+    app = project_app(tmp_path, home)
+    started = asyncio.Event()
+    plans = []
+
+    async def execute(run, progress):
+        plans.append(run)
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(DbtRun, "execute", execute)
+    async with app.run_test(size=(96, 40)) as pilot:
+        app.open_dbt_file(str(home), path)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        screen = await choose_run(app, pilot, "run-with-descendants")
+        variables = "{lookback_days: 7}"
+        screen.query_one("#dbt-run-vars", TextArea).load_text(variables)
+        assert await pilot.click("#dbt-run-start")
+        await asyncio.wait_for(started.wait(), 5)
+        assert plans[0].model_scope == "run-with-descendants" and plans[0].model_path == path
+        assert plans[0].args[plans[0].args.index("--vars") + 1] == variables
+        await pilot.press("f8")
+        async with asyncio.timeout(5):
+            while not screen.query_one("#dbt-run-rerun", Button).display:
+                await pilot.pause(0.02)
+        assert "cancelled" in str(screen.query_one("#dbt-message", Static).content)
+        assert await pilot.click("#dbt-run-rerun")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, DbtRunScreen) and app.screen is not screen
+        assert "descendants" in str(app.screen.query_one("#dbt-run-target", Static).content)
+        assert app.screen.query_one("#dbt-run-vars", TextArea).text == variables
+        assert len(plans) == 1 and not app.session.history and app._main_outcome is None
 
 
 @pytest.mark.postgres
@@ -178,8 +237,8 @@ async def test_dbt_run_menu_materializes_exact_requested_scope(tmp_path, monkeyp
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 for parents, expected in ((False, 12), (True, 23)):
-                    screen = await choose_run(app, pilot, parents=parents)
-                    assert ("including upstream" in str(screen.query_one("#dbt-run-target", Static).content)) == parents
+                    screen = await choose_run(app, pilot, "run-with-deps" if parents else "run")
+                    assert ("ancestors" in str(screen.query_one("#dbt-run-target", Static).content)) == parents
                     assert await pilot.click("#dbt-run-start")
                     async with asyncio.timeout(60):
                         while str(screen.query_one("#dbt-run-dismiss", Button).label) != "Close":

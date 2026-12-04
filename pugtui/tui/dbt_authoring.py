@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,6 +21,7 @@ from pugtui.dbt_files import DbtFiles, file_revision
 from pugtui.dbt_index import DbtIndex
 from pugtui.dbt_profiles import DbtTargetSettings
 from pugtui.dbt_references import DbtReference, find_references
+from pugtui.dbt_source_edits import _SourceScan, scan_missing_sources
 from .dbt_completion import complete_dbt_sql
 from .dbt_model_completion import complete_dbt
 
@@ -55,6 +56,7 @@ class _Site:
     revision: int
     source_id: str
     source_identity: int
+    sources_path: str
 
 
 @dataclass
@@ -63,6 +65,7 @@ class _Feedback:
     related: dict[str, DbtAnalysis]
     trace_limited: bool = False
     index_notes: tuple[str, ...] = ()
+    source_scan: _SourceScan | None = None
 
 
 def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Feedback:
@@ -152,7 +155,7 @@ class DbtAuthoring:
         target = ide.session.dbt_target_settings(home, source_id)
         return _Site(ide._workspace_key, page, home, target, path, editor.text if path else '',
                      editor.dialect, schema_id, bool(link), trace, self._epoch, native, id(editor),
-                     editor._syntax_revision, source_id, id(source))
+                     editor._syntax_revision, source_id, id(source), ide.session.dbt_sources_path if enabled else '')
 
     def _schema(self, source_id: str) -> SchemaContext:
         session = self.ide.session
@@ -172,7 +175,9 @@ class DbtAuthoring:
         try:
             previous = self._index.read(path)
         except DbtError:
-            return  # Not an indexed source file.
+            if Path(path).suffix.lower() in {'.yml', '.yaml'}:
+                self.invalidate()  # A newly created YAML file can introduce project variable names.
+            return
         if previous != text:
             self.invalidate()
 
@@ -222,6 +227,11 @@ class DbtAuthoring:
                             group="dbt-authoring", exit_on_error=False)
 
     async def _work(self, site: _Site, key: tuple, drafts: dict[str, str], schema: SchemaContext) -> None:
+        ide = self.ide
+        allow_fixes = (site.home and site.home == ide.session.dbt_project_dir and (site.linked or not site.native)
+                       and not self._unsafe_source_drafts(site.home))
+        reader = ide._dbt_draft_reader(site.home) if allow_fixes else None
+
         def build() -> tuple[DbtIndex | None, _Feedback]:
             index = cached
             index_error = ""
@@ -231,6 +241,20 @@ class DbtAuthoring:
                 except (DbtError, OSError, RecursionError) as exc:
                     index_error = str(exc)
             feedback = _analyze(index, site, schema)
+            requests = {h.missing_source for h in feedback.analysis.hovers if h.missing_source is not None}
+            if index is not None and requests and reader is not None:
+                read_file, paths = reader
+                try:
+                    feedback.source_scan = scan_missing_sources(index, lambda p: read_file(index.project, p),
+                                                                requests, paths, site.sources_path)
+                except (DbtError, OSError, RecursionError):
+                    pass  # Incomplete declarations must not authorize a write.
+            if requests:
+                scan = feedback.source_scan
+                available = {r for r in requests if scan is not None and scan.destination(r) is not None}
+                feedback.analysis = replace(feedback.analysis, hovers=tuple(
+                    replace(h, missing_source=None) if h.missing_source is not None and h.missing_source not in available else h
+                    for h in feedback.analysis.hovers))
             if index_error:
                 feedback.index_notes = (index_error,)
             return index, feedback
@@ -248,7 +272,7 @@ class DbtAuthoring:
             self._published = site
             editor = self.ide.active_sql_editor()
             editor.set_dbt_feedback(feedback.analysis.diagnostics, feedback.analysis.hovers,
-                                    can_open=self._can_open, navigate=self._navigate_hover)
+                                    can_open=self._can_open, navigate=self._navigate_hover, add_source=self._add_missing_source)
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
@@ -346,6 +370,69 @@ class DbtAuthoring:
                 and ide._dbt_file['project_dir'] == site.home and ide._dbt_file['path'] == path
                 and file_revision(ide.editor.text) == revision):
             ide.editor.move_cursor((min(row, ide.editor.document.line_count - 1), 0))
+
+    def _unsafe_source_drafts(self, home: str) -> bool:
+        # A single YAML document cannot represent two different pages' edits. A dirty
+        # project/ignore file could also change which declarations are authoritative.
+        seen = set()
+        for page, link, state in self.ide._dbt_page_drafts(home, all_sources=True):
+            path = link['path']
+            if (path == 'dbt_project.yml' or Path(path).name in {'.dbtignore', '.gitignore'}) and state.authored_dirty:
+                return True
+            if Path(path).suffix.lower() not in {'.yml', '.yaml'}:
+                continue
+            key = page['source'], path.casefold()
+            if key in seen or page['source'] != self.ide._workspace_key and state.dirty:
+                return True
+            seen.add(key)
+        return False
+
+    def _add_missing_source(self, insight: Insight) -> None:
+        ide, site, index = self.ide, self._published, self._index
+        request, scan = insight.missing_source, self._feedback.source_scan
+        if (site is None or index is None or scan is None or request is None or not self.current
+                or site.home != ide.session.dbt_project_dir or not ide._dbt_action_allowed('Add missing source')
+                or insight not in self._feedback.analysis.hovers):
+            return
+        if self._unsafe_source_drafts(site.home):
+            ide._set_status('Review conflicting project drafts before adding a source.')
+            self.invalidate()
+            return
+        read_file, paths = ide._dbt_draft_reader(site.home)
+        drafts = ide._dbt_project_drafts(site.home)
+        model_revision = ide._dbt_file['revision'] if site.linked else None
+        schema = self._schema(site.source_id)
+
+        def plan():
+            project = DbtFiles(site.home)
+            if (project.config_revision != index.project.config_revision or model_revision is not None
+                    and project.read(site.path, missing=True).revision != model_revision):
+                raise DbtError('The project or model changed on disk. Refresh before adding a source.')
+            # Recheck package/manifest resolution as well as local, possibly dirty YAML.
+            fresh = DbtIndex(project, drafts, dialect=site.dialect, target_settings=site.target)
+            if not any(h.start == insight.start and h.end == insight.end and h.missing_source == request
+                       for h in _analyze(fresh, replace(site, trace=False), schema).analysis.hovers):
+                raise DbtError('The relation changed since inspection. Inspect it again.')
+            checked = scan_missing_sources(fresh, lambda p: read_file(project, p), {request}, paths, site.sources_path)
+            if scan.snapshots != checked.snapshots or scan.destination(request) != checked.destination(request):
+                raise DbtError('Source declarations changed since inspection. Inspect the relation again.')
+            return project, checked.draft(request)
+
+        async def apply() -> None:
+            try:
+                project, draft = await asyncio.to_thread(plan)
+                if (not self.current or self._published != site or self._index is not index
+                        or ide.session.dbt_project_dir != site.home or not ide._dbt_action_allowed('Add missing source')):
+                    return
+                if self._unsafe_source_drafts(site.home) or drafts != ide._dbt_project_drafts(site.home):
+                    raise DbtError('Project drafts changed since inspection. Inspect the relation again.')
+                ide._publish_dbt_edits(project, [draft])
+            except (DbtError, OSError, RecursionError) as exc:
+                if self._site() == site:
+                    ide._set_status(str(exc) or 'Unable to safely add this source declaration.')
+                    self.invalidate()
+
+        ide.run_worker(apply(), group='dbt-add-source', exclusive=True, exit_on_error=False)
 
     def jump_to_diagnostic(self, problem: Diagnostic) -> None:
         if self.current:
@@ -461,7 +548,12 @@ class DbtAuthoring:
 
 def _diagnostic_label(ide: PugTUIApp, problem: Diagnostic) -> Text:
     row, col = ide.active_sql_editor().dbt_diagnostic_location(problem.start)
-    prefix = f"{row + 1}:{col + 1} {problem.source} {problem.severity}"
+    if problem.line_only:
+        last, _ = ide.active_sql_editor().dbt_diagnostic_location(max(problem.start, problem.end - 1))
+        location = f"line {row + 1}" if last == row else f"lines {row + 1}–{last + 1}"
+    else:
+        location = f"{row + 1}:{col + 1}"
+    prefix = f"{location} {problem.source} {problem.severity}"
     return Text.assemble((prefix, 'bold'), f"  {problem.message}")
 
 

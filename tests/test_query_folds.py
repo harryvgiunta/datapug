@@ -9,6 +9,7 @@ from pugtui.tui.app import PugTUIApp
 from pugtui.tui.query_editor import _table_offsets
 from pugtui.tui.query_folds import sections
 from pugtui.tui.session import Session
+from tests.toolbar_support import choose_action
 
 
 @pytest.mark.parametrize("dialect, sql, names", [
@@ -98,7 +99,7 @@ def test_gutter_folds_keep_mouse_selection_and_run_in_the_editor(parquet_source)
             assert app._main_outcome.ok and app._main_outcome.rows == [[33]]
             assert editor.text == sql and editor.selected_text == "SELECT 33;"
 
-            assert await pilot.click("#query-sections")
+            await choose_action(app, pilot, "query-sections")
             assert editor.has_focus and editor.selected_text == "SELECT 33;" and len(lines()) == 9
             await pilot.press("f7")
             assert editor.has_focus and editor.selected_text == "SELECT 33;"

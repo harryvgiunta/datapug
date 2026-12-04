@@ -278,3 +278,36 @@ def test_d1_offsetless_stored_view_does_not_blame_matching_projection(d1_source,
         execute_sql(d1_source, 'SELECT private_missing FROM broken', readonly=True)
     assert caught.value.position is None and caught.value.sqlstate == '42703'
     assert len(d1_harness.requests) == 1 and 'private' not in str(caught.value)
+
+
+@pytest.mark.parametrize(('projection', 'source', 'marker'), [
+    ('d /* missing */ . "private field"', 'data AS d', '"private field"'),
+    ('main.data.private_missing', 'data', 'private_missing'),
+    ('id', 'main.private_table', 'private_table'),
+])
+def test_duckdb_qualified_error_points_at_failing_identifier(parquet_source, projection, source, marker):
+    sql = f"-- {marker}\r\nSELECT '界',\r\n{projection}\r\nFROM {source}"
+    with pytest.raises(EngineError) as caught:
+        execute_sql(parquet_source, sql)
+    assert caught.value.position == sql.rindex(marker) + 1
+    assert 'private' not in str(caught.value)
+
+
+@pytest.mark.parametrize('unique', [False, True])
+def test_d1_syntax_without_offset_requires_unique_malformed_clause(d1_source, unique):
+    sql = "SELECT 'FROM', id, -- FROM\r\nFROM records"
+    if not unique:
+        sql += ' WHERE id IN (SELECT id FROM records)'
+    with pytest.raises(EngineError) as caught:
+        execute_sql(d1_source, sql, readonly=True)
+    assert caught.value.sqlstate == '42601'
+    assert caught.value.position == (sql.index('FROM records') + 1 if unique else None)
+
+
+def test_postgres_binds_qualified_missing_field_at_reported_reference(postgres_source):
+    sql = "-- missing from preceding comment\r\nSELECT '界',\r\n   d /* missing */ . missing FROM (VALUES (1)) d(id)"
+    with pytest.raises(EngineError) as caught:
+        prepare_sql(postgres_source, sql)
+    assert caught.value.sqlstate == '42703'
+    assert caught.value.position == sql.rindex('missing') + 1
+    assert 'missing' not in str(caught.value)

@@ -12,7 +12,7 @@ from pugtui.dbt import DbtError
 from pugtui.dbt_edits import DbtDraft, _append_yaml
 from pugtui.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT
 from pugtui.dbt_ignore import DbtIgnore
-from pugtui.dbt_index import _child, _resource_name, _yaml_document
+from pugtui.dbt_index import DbtIndex, _child, _resource_name, _yaml_document
 
 _MAX_FILES = 512
 _SCAN_LIMIT = 16 * 1024 * 1024
@@ -81,6 +81,31 @@ def _updated(before: DbtFile, path: str, index: int | None, source: str, table: 
     return result
 
 
+@dataclass(frozen=True)
+class MissingSource:
+    group: str
+    table: str
+    physical: bool = False  # A catalog schema, rather than the logical name in source().
+
+
+def _eligible(project: DbtFiles, relative: str, roots: tuple[Path, ...]) -> bool:
+    name = Path(relative)
+    return (name.suffix.lower() in _YAML and relative.casefold() not in _PROJECT_METADATA
+            and any(root in (project.root / name).parents for root in roots))
+
+
+def _validate(project: DbtFiles, relative: str, roots: tuple[Path, ...], ignored: DbtIgnore) -> str:
+    path = project.editable_path(relative)
+    if (path.relative_to(project.root).as_posix() != relative or not _eligible(project, relative, roots)
+            or ignored.match_file(relative) or path.exists() and not path.is_file()):
+        raise DbtError('Choose a non-ignored, project-relative YAML file under a configured model-path.')
+    return relative
+
+
+def validate_source_path(project: DbtFiles, relative: str) -> str:
+    return _validate(project, relative, project.directories('model-paths', 'models'), DbtIgnore(project))
+
+
 @dataclass
 class _SourceScan:
     default: str
@@ -88,8 +113,10 @@ class _SourceScan:
     declaration_files: set[str] = field(default_factory=set)
     names: set[str] = field(default_factory=set)
     groups: dict[str, list[tuple[str, int, str, bool]]] = field(default_factory=lambda: defaultdict(list))
+    logical_groups: dict[str, list[tuple[str, int, str, bool]]] = field(default_factory=lambda: defaultdict(list))
     matches: dict[tuple[str, str], list[tuple[str, str, str, bool]]] = field(default_factory=lambda: defaultdict(list))
     bindings: Counter[tuple[str, str]] = field(default_factory=Counter)
+    unknown_physical_schema: bool = False
 
     def binding(self, schema: str, table: str, path: str | None) -> tuple[str, str, str] | None:
         matches = self.matches.get((schema, table))
@@ -102,35 +129,57 @@ class _SourceScan:
             raise DbtError(f'Conflicting or disabled declaration for {schema}.{table} in {relative}.')
         return relative, name, logical
 
+    def destination(self, request: MissingSource) -> tuple[str, int | None, str] | None:
+        group, table = request.group, request.table
+        candidates = (self.groups if request.physical else self.logical_groups).get(group, ())
+        if (request.physical and (self.unknown_physical_schema or self.matches.get((group, table)))) or self.bindings[group, table]:
+            return None
+        if not candidates:
+            if group in self.names or self.matches.get((group, table)) or self.default not in self.snapshots:
+                return None
+            return self.default, None, group
+        if len(candidates) != 1:
+            return None
+        path, index, other, enabled = candidates[0]
+        schema, name = (group, other) if request.physical else (other, group)
+        if (not enabled or self.bindings[name, table] or self.matches.get((schema, table))
+                or len(self.logical_groups.get(name, ())) > 1):
+            return None
+        return path, index, name
+
+    def draft(self, request: MissingSource) -> DbtDraft:
+        destination = self.destination(request)
+        if destination is None:
+            raise DbtError('The source is already declared, disabled or ambiguous. Refresh the dbt project.')
+        path, index, name = destination
+        before = self.snapshots[path]
+        return DbtDraft(path, before, _updated(before, path, index, name, request.table))
+
 
 def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Collection[tuple[str, str]],
-          draft_paths: Collection[str], *, target: str | None = None) -> _SourceScan:
+          draft_paths: Collection[str], *, target: str | None = None,
+          logical_requests: Collection[tuple[str, str]] = (), index_snapshot: DbtIndex | None = None) -> _SourceScan:
     roots = project.directories('model-paths', 'models')
     ignored = DbtIgnore(project)
 
-    def eligible(relative: str) -> bool:
-        name = Path(relative)
-        return (name.suffix.lower() in _YAML and relative.casefold() not in _PROJECT_METADATA
-                and any((project.root / name).is_relative_to(root) for root in roots))
-
-    def validate(relative: str) -> str:
-        canonical = project.editable_path(relative).relative_to(project.root).as_posix()
-        if canonical != relative or not eligible(relative) or ignored.match_file(relative):
-            raise DbtError('Choose a non-ignored, project-relative YAML file under a configured model-path.')
-        return relative
-
     if target is not None:
-        validate(target)
+        _validate(project, target, roots, ignored)
     if len(draft_paths) > 20_000:
         raise DbtError('Too many open project drafts to check source declarations safely.')
-    paths = {p for p in (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths) if eligible(p)}
+    paths = {p for p in (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths) if _eligible(project, p, roots)}
     default = (roots[0] / 'sources.yml').relative_to(project.root).as_posix()
     paths.add(target or default)  # The conventional file might only exist as an editor draft.
-    paths = {validate(p) for p in paths if not ignored.match_file(p)}
+    paths = {_validate(project, p, roots, ignored) for p in paths if not ignored.match_file(p)}
+    writable = paths
+    if index_snapshot is not None:
+        # Indexed declarations outside model-paths prevent duplicates, but must not become write destinations.
+        paths = writable.union(index_snapshot.properties_paths)
+        if len({p.casefold() for p in paths}) != len(paths):
+            raise DbtError('Conflicting case variants of a properties path; use a unique YAML destination.')
     if len(paths) > _MAX_FILES:
-        raise DbtError('Too many model-path YAML files to check source declarations safely.')
+        raise DbtError('Too many YAML files to check source declarations safely.')
 
-    scan = _SourceScan(default)
+    scan = _SourceScan(target or default)
     schemas = {schema for schema, _ in relations}
     total = 0
     for relative in sorted(paths):
@@ -146,18 +195,37 @@ def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Col
             scan.declaration_files.add(relative)
         for index, group in enumerate(_entries(data, 'sources', relative)):
             name = _name(group.get('name'), f'{relative}: source name')
-            physical = _name(group.get('schema', name), f'{relative}: source schema')
+            physical = group.get('schema', name)
+            if index_snapshot is not None and not _resource_name(physical):
+                scan.unknown_physical_schema = True
+                physical = ''  # Logical source() names bind independently of a templated schema.
+            else:
+                physical = _name(physical, f'{relative}: source schema')
             scan.names.add(name)
-            enabled = _enabled(group, relative) and 'overrides' not in group
+            enabled = _enabled(group, relative) and 'overrides' not in group and relative in writable
+            scan.logical_groups[name].append((relative, index, physical, enabled))
             if physical in schemas:
-                scan.groups[physical].append((relative, index, name, enabled))
+                same_database = index_snapshot is None or not group.get('database')
+                scan.groups[physical].append((relative, index, name, enabled and same_database))
             for item in _entries(group, 'tables', relative):
                 logical = _name(item.get('name'), f'{relative}: source table name')
                 scan.bindings[name, logical] += 1
-                if physical in schemas:
-                    relation = (physical, _name(item.get('identifier', logical), f'{relative}: identifier'))
-                    if relation in relations:
+                if physical in schemas or logical_requests:
+                    identifier = _name(item.get('identifier', logical), f'{relative}: identifier')
+                    relation = (physical, identifier)
+                    if relation in relations or (name, identifier) in logical_requests:
                         scan.matches[relation].append((relative, name, logical, enabled and _enabled(item, relative)))
+    return scan
+
+
+def scan_missing_sources(index: DbtIndex, read_file: Callable[[str], DbtFile], requests: Collection[MissingSource],
+                         draft_paths: Collection[str], default: str = '') -> _SourceScan:
+    names = {(r.group, r.table) for r in requests}
+    scan = _scan(index.project, read_file, names, draft_paths, target=default or None, index_snapshot=index,
+                 logical_requests={(r.group, r.table) for r in requests if not r.physical})
+    for resource in index.resources.values():
+        if resource.kind == 'source' and not resource.path:
+            scan.names.add(resource.source)  # Never create a local group for an installed package's source.
     return scan
 
 

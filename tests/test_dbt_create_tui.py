@@ -1,12 +1,16 @@
 """Manual dbt creation through the Files explorer, with no SQL or dbt run."""
 import asyncio
 from copy import copy
+from pathlib import Path
 
 import pytest
 from textual.widgets import Input, Static, TextArea
 
+from pugtui.ai.client import AIConfig, AIError
+from pugtui.dbt_create import ArtifactFolder
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.dbt import DbtCreateScreen
+from pugtui.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
@@ -30,6 +34,7 @@ async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, m
         await select(tree, pilot, node.data)
         form = app.screen
         assert isinstance(form, DbtCreateScreen)
+        assert bool(form.query("#dbt-create-ai")) == (action == "new-model")
         if action == "new-model":
             assert f"{model_dir}/" in str(form.query_one("#dbt-create-model-dir", Static).content)
         path = form.query_one("#dbt-create-path", Input)
@@ -111,3 +116,304 @@ async def test_stale_create_dialog_cannot_write(tmp_path, monkeypatch, change):
         await pilot.press("escape")
         assert app.screen is not form
         assert not any((home / "models/stale.sql").exists() for home in (root, other_root))
+
+
+async def open_folder(app, pilot, tree, kind, path):
+    node = tree_node(tree.root, ArtifactFolder(kind, Path(path)))
+    assert node is not None and "Add new" in node.label.plain
+    parent = node.parent
+    while parent is not None:
+        parent.expand()
+        parent = parent.parent
+    await pilot.pause()
+    tree.focus()
+    tree.move_cursor(node)
+    await pilot.press("enter")
+    assert isinstance(app.screen, DbtCreateScreen)
+    return app.screen
+
+
+@async_test
+async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, parquet_source):
+    roots = {"model-paths": ["warehouse/core", "warehouse/marts"], "macro-paths": ["lib/sql", "lib/extra"],
+             "test-paths": ["quality/integration", "quality/checks"], "analysis-paths": ["ad_hoc"],
+             "snapshot-paths": ["history", "future"], "seed-paths": ["inputs"]}
+    root = project(tmp_path, extra=roots)
+    for path in ("warehouse/marts/daily/empty", "lib/extra/util", "quality/checks/daily", "warehouse/core/.hidden",
+                 "ad_hoc", "history/week", "inputs/raw"):
+        (root / path).mkdir(parents=True)
+    note = put(root, "quality/checks/daily/note.md", "notes")
+    test_file = put(root, "quality/checks/daily/prior.sql", "select 0")
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
+    app = PugTUIApp(session)
+    async with app.run_test(size=(145, 55)) as pilot:
+        tree = await open_home(app, pilot, root)
+        actions = tree_node(tree.root, "actions")
+        tests = tree_node(tree.root, ("group", "tests"))
+        assert tree_node(tests, ("file", test_file.relative_to(root).as_posix())) is not None
+        assert tree_node(tests, ("file", note.relative_to(root).as_posix())) is None
+        assert tree_node(tree.root, ("file", note.relative_to(root).as_posix())) is not None
+        for kind in ("model", "test", "macro"):
+            for path in roots[f"{kind}-paths"]:
+                assert tree_node(tests if kind == "test" else tree.root, ArtifactFolder(kind, Path(path))) is not None
+        assert tree_node(tree.root, ArtifactFolder("model", Path("warehouse"))) is None
+        assert tree_node(tree.root, ArtifactFolder("model", Path("warehouse/core/.hidden"))) is None
+        assert tree_node(tree.root, ArtifactFolder("snapshot", Path("future"))) is None
+        for kind, directory, suffix, body in (
+            ("model", "warehouse/marts/daily/empty", "sql", "select 1"),
+            ("test", "quality/integration", "sql", "select 1 where false"),
+            ("macro", "lib/extra/util", "sql", "{% macro authored() %}1{% endmacro %}"),
+            ("analysis", "ad_hoc", "sql", "select current_date"),
+            ("snapshot", "history/week", "yml", "snapshots: []\n"),
+            ("seed", "inputs/raw", "csv", "value\n1\n"),
+        ):
+            before = set(root.rglob("*"))
+            form = await open_folder(app, pilot, tree, kind, directory)
+            assert bool(form.query("#dbt-create-ai")) == (kind in {"model", "test", "macro"})
+            assert set(root.rglob("*")) == before
+            form.query_one("#dbt-create-path", Input).value = f"subfolder/authored.{suffix.upper()}"
+            editor = form.query_one("#dbt-create-body", TextArea)
+            editor.load_text(body)
+            editor.focus()
+            await pilot.press("ctrl+s")
+            path = f"{directory}/subfolder/authored.{suffix}"
+            assert app._dbt_file["path"] == path and app.editor.text == (root / path).read_text() == body
+            assert tree_node(tree.root, "actions") is actions  # Unrelated branches weren't rebuilt.
+            assert tree_node(tests if kind == "test" else tree.root, ("file", path)) is not None
+            assert tree_node(tree.root, ArtifactFolder(kind, Path(directory, "subfolder"))) is not None
+        assert not session.history
+
+
+def configure_ai(session):
+    session.update_settings(ai=AIConfig(base_url="http://127.0.0.1:9999/v1", model="synthetic"),
+                            remember_ai_key=False, ai_auto_accept=True)
+
+
+@async_test
+async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parquet_source, monkeypatch):
+    root = project(tmp_path, extra={"model-paths": ["warehouse/core"], "macro-paths": ["helpers/templates"],
+                                   "test-paths": ["checks/sql"]})
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
+    configure_ai(session)
+    calls = []
+
+    async def generate(config, kind, path, prompt, dialect, *, preferences, on_usage):
+        calls.append((config, kind, path, prompt, dialect, preferences))
+        on_usage("request", None)
+        return "{% macro proposed() %}1{% endmacro %}" if kind == "macro" else "select 1 as proposed"
+
+    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(145, 55)) as pilot:
+        tree = await open_home(app, pilot, root)
+        for index, (kind, folder) in enumerate((("model", "warehouse/core"), ("test", "checks/sql"),
+                                                ("macro", "helpers/templates"))):
+            form = await open_folder(app, pilot, tree, kind, folder)
+            form.query_one("#dbt-create-path", Input).value = "sample.SQL"
+            assert await pilot.click("#dbt-create-ai")
+            prompt = f"Author the requested {kind}"
+            form.query_one("#dbt-create-prompt", TextArea).load_text(prompt)
+            await pilot.press("ctrl+s")
+            assert len(calls) == index and not (root / folder).exists()
+            assert not form.query_one("#dbt-create-body").display and not form.query_one("#dbt-create-submit").display
+            assert await pilot.click("#dbt-create-generate")
+            await app.workers.wait_for_complete()
+            path = folder + "/sample.sql"
+            assert calls[-1] == (session.ai_config, kind, path, prompt, parquet_source.dialect, session.dbt_preferences)
+            body = form.query_one("#dbt-create-body", TextArea)
+            assert body.display and "proposed" in body.text and not (root / folder).exists()
+            assert session.ai_usage()["utility"]["accepts"] == index
+            edited = body.text.replace("proposed", "reviewed") + "\n"
+            body.load_text(edited)
+            assert await pilot.click("#dbt-create-submit")
+            await pilot.pause()
+            assert app._dbt_file["path"] == path and app.editor.text == edited == (root / path).read_text()
+            assert session.ai_usage()["utility"]["accepts"] == session.ai_usage()["utility"]["requests"] == index + 1
+            assert prompt not in app.editor.text and not session.history
+
+
+@pytest.mark.parametrize("change", ["cancel", "filename", "prompt", "provider", "source", "project"])
+@async_test
+async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, change):
+    root = project(tmp_path)
+    session = workspace(tmp_path)
+    configure_ai(session)
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass  # An already dispatched provider may ignore cancellation.
+        finished.set()
+        return "select 'obsolete'"
+
+    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(125, 45)) as pilot:
+        tree = await open_home(app, pilot, root)
+        before = set(root.rglob("*"))
+        form = await open_folder(app, pilot, tree, "macro", "macros")
+        filename = form.query_one("#dbt-create-path", Input)
+        filename.value = "first"
+        assert await pilot.click("#dbt-create-ai")
+        prompt = form.query_one("#dbt-create-prompt", TextArea)
+        prompt.load_text("original")
+        assert await pilot.click("#dbt-create-generate")
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            with monkeypatch.context() as changed:
+                if change == "cancel":
+                    await pilot.press("escape")
+                    form = await open_folder(app, pilot, tree, "model", "models")
+                    form.query_one("#dbt-create-path", Input).value = "different"
+                elif change == "filename":
+                    filename.value = "other"
+                    await pilot.pause()
+                    filename.value = "first"
+                elif change == "prompt":
+                    prompt.load_text("different")
+                    await pilot.pause()
+                    prompt.load_text("original")
+                elif change == "provider":
+                    changed.setattr(session, "ai_provider_revision", session.ai_provider_revision + 1)
+                elif change == "source":
+                    changed.setitem(session.sources, session.active_id, copy(session.source))
+                else:
+                    state = session.workspace["source_workspaces"][session.source_key()]
+                    changed.setitem(state, "dbt_project_dir", str(tmp_path / "other"))
+                release.set()
+                await asyncio.wait_for(finished.wait(), 3)
+                await pilot.pause()
+                assert not form.query_one("#dbt-create-body", TextArea).text
+                if change != "cancel":
+                    assert not form.query_one("#dbt-create-submit").display
+                    await pilot.press("ctrl+s")
+            await pilot.press("escape")
+        finally:
+            release.set()
+        assert set(root.rglob("*")) == before and not session.ai_usage()["utility"]["accepts"]
+
+
+@async_test
+async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_path, monkeypatch):
+    root = project(tmp_path, extra={"macro-paths": ["helpers", "lib/macros"]})
+    existing = put(root, "lib/macros/existing.sql", "-- existing\r\n")
+    session = workspace(tmp_path)
+    configure_ai(session)
+    calls = []
+
+    async def generate(config, kind, path, prompt, dialect, **kwargs):
+        calls.append(path)
+        return "{% macro picked() %}1{% endmacro %}"
+
+    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(125, 45)) as pilot:
+        tree = await open_home(app, pilot, root)
+        form = await open_folder(app, pilot, tree, "macro", "lib/macros")
+        filename = form.query_one("#dbt-create-path", Input)
+        assert await pilot.click("#dbt-create-ai")
+        form.query_one("#dbt-create-prompt", TextArea).load_text("Return an expression")
+        for invalid in ("../outside", "bad.csv", "existing.SQL"):
+            filename.value = invalid
+            assert await pilot.click("#dbt-create-generate")
+            await app.workers.wait_for_complete()
+            assert not calls and form.query_one("#dbt-message", Static).content
+            assert existing.read_bytes() == b"-- existing\r\n"
+        filename.value = "picked"
+        assert await pilot.click("#dbt-create-generate")
+        await app.workers.wait_for_complete()
+        assert calls == ["lib/macros/picked.sql"] and form.query_one("#dbt-create-submit").display
+        raced = put(root, calls[0], "-- another writer\r\n")
+        assert await pilot.click("#dbt-create-submit")
+        assert app.screen is form and raced.read_bytes() == b"-- another writer\r\n"
+        filename.value = "elsewhere"
+        await pilot.pause()
+        assert not form.query_one("#dbt-create-submit").display
+        await pilot.press("ctrl+s", "escape")
+        assert not (root / "lib/macros/elsewhere.sql").exists() and not session.ai_usage()["utility"]["accepts"]
+        form = await open_folder(app, pilot, tree, "macro", "lib/macros")
+        form.query_one("#dbt-create-path", Input).value = "stranded"
+        put(root, "dbt_project.yml", "name: demo\nmacro-paths: [helpers]\n")
+        assert await pilot.click("#dbt-create-submit")
+        assert app.screen is form and not (root / "lib/macros/stranded.sql").exists()
+        assert "configured macro path" in str(form.query_one("#dbt-message", Static).content)
+
+
+@async_test
+async def test_folder_ai_errors_preserve_manual_draft(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    session = workspace(tmp_path)
+    app = PugTUIApp(session)
+    errors = [AIError("The generated file does not define a dbt macro."), RuntimeError("private provider details")]
+
+    async def generate(*args, **kwargs):
+        raise errors.pop(0)
+
+    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    async with app.run_test(size=(125, 45)) as pilot:
+        tree = await open_home(app, pilot, root)
+        form = await open_folder(app, pilot, tree, "macro", "macros")
+        name = form.query_one("#dbt-create-path", Input)
+        name.value = "keep"
+        body = form.query_one("#dbt-create-body", TextArea)
+        body.load_text("{% macro keep() %}1{% endmacro %}")
+        assert await pilot.click("#dbt-create-ai")
+        form.query_one("#dbt-create-prompt", TextArea).load_text("Revise the macro")
+        assert await pilot.click("#dbt-create-generate")
+        status = form.query_one("#dbt-message", Static)
+        assert "provider" in str(status.content) and len(errors) == 2
+        assert await pilot.click("#dbt-create-ai")
+        assert name.value == "keep" and body.display and body.text == "{% macro keep() %}1{% endmacro %}"
+        assert await pilot.click("#dbt-create-ai")
+        configure_ai(session)
+        assert await pilot.click("#dbt-create-generate")
+        await app.workers.wait_for_complete()
+        assert "does not define a dbt macro" in str(status.content)
+        assert await pilot.click("#dbt-create-generate")
+        await app.workers.wait_for_complete()
+        assert not errors and status.content and "private provider details" not in str(status.content)
+        assert await pilot.click("#dbt-create-ai")
+        assert not (root / "macros").exists()
+        assert await pilot.click("#dbt-create-submit")
+        assert (root / "macros/keep.sql").read_text() == "{% macro keep() %}1{% endmacro %}"
+        assert session.ai_usage()["utility"]["accepts"] == 0
+
+
+@async_test
+async def test_actions_new_model_ai_uses_manual_root_resolution(tmp_path, monkeypatch):
+    root = project(tmp_path, extra={"model-paths": ["warehouse/core", "warehouse/marts"]})
+    session = workspace(tmp_path)
+    configure_ai(session)
+    calls = []
+
+    async def generate(config, kind, path, prompt, dialect, **kwargs):
+        calls.append((kind, path))
+        return "select 1 as nightly"
+
+    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(125, 45)) as pilot:
+        tree = await open_home(app, pilot, root)
+        for filename, expected in (("warehouse/marts/nightly", "warehouse/marts/nightly.sql"),
+                                   ("daily/orders", "warehouse/core/daily/orders.sql")):
+            await select(tree, pilot, ("action", "new-model"))
+            form = app.screen
+            form.query_one("#dbt-create-path", Input).value = filename
+            assert await pilot.click("#dbt-create-ai")
+            form.query_one("#dbt-create-prompt", TextArea).load_text("Build a report")
+            assert await pilot.click("#dbt-create-generate")
+            await app.workers.wait_for_complete()
+            assert calls[-1] == ("model", expected) and not (root / expected).exists()
+            if filename == "daily/orders":
+                put(root, "dbt_project.yml", "name: demo\nmodel-paths: [warehouse/marts, warehouse/core]\n")
+            assert await pilot.click("#dbt-create-submit")
+            await pilot.pause()
+            if filename == "daily/orders":
+                assert app.screen is form and "destination changed" in str(form.query_one("#dbt-message", Static).content)
+                assert not (root / expected).exists() and not (root / "warehouse/marts/daily/orders.sql").exists()
+            else:
+                assert app._dbt_file["path"] == expected and (root / expected).read_text() == "select 1 as nightly"

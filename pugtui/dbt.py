@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING, Any, Callable
 import yaml
 from jinja2 import TemplateError, TemplateSyntaxError
 
-from pugtui.dbt_jinja import render_template
+from pugtui.dbt_jinja import render_template, syntax_span
 from pugtui.sql import (
-    SqlError, Token, _relation_end, _relation_sites, copied_span, lex_sql, relation_parts,
+    SqlError, Token, _relation_end, _relation_sites, copied_span, lex_sql, line_column, relation_parts,
     quote_identifier, split_statements,
 )
 
@@ -47,6 +47,8 @@ class DbtError(ValueError):
         # Unlike a project form, a Run status must not echo file paths, literals, or variable values.
         self.run_message = run_message
         self.run_span = run_span
+        self.line_only = False
+        self.expanded_location: tuple[int, int] | None = None
 
 
 class DbtCompileRequired(DbtError):
@@ -85,6 +87,15 @@ def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool 
 
 
 class _UniqueLoader(yaml.SafeLoader):
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (LookupError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+            if not isinstance(node, yaml.ScalarNode):
+                raise
+            # SafeLoader's explicit tags can raise plain Python errors without a YAML mark.
+            raise yaml.MarkedYAMLError(problem="Invalid YAML scalar value.", problem_mark=node.start_mark) from exc
+
     def get_single_node(self):
         node = super().get_single_node()
         # Charge each alias occurrence: SafeLoader expands merge keys before
@@ -127,15 +138,33 @@ _UniqueLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
 def _yaml(text: str, path: Path) -> dict:
     if len(text) > _MAX_PROJECT_FILE:
         raise DbtError(f"{path.name} exceeds the project YAML size limit.")
+    # Loader diagnostics may quote an entire secret-bearing source line.
     try:
         value = yaml.load(text, Loader=_UniqueLoader)
     except DbtError:
         raise
-    except (yaml.YAMLError, RecursionError, TypeError, ValueError, OverflowError) as exc:
-        raise DbtError(f"Invalid YAML in {path.name}: {exc}") from exc
+    except (yaml.YAMLError, RecursionError, TypeError, ValueError, OverflowError, LookupError, AttributeError) as exc:
+        mark = getattr(exc, 'problem_mark', None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        hint = yaml_error_hint(exc)
+        raise DbtError(f"Invalid YAML in {path.name}{where}. {hint}",
+                       run_message=f"Invalid dbt project YAML{where}. {hint}") from None
     if not isinstance(value, dict):
         raise DbtError(f"{path.name} must contain a YAML mapping.")
     return value
+
+
+def yaml_error_hint(exc: Exception) -> str:
+    reason = getattr(exc, 'problem', '') or ''
+    if reason in {'Document exceeds the YAML analysis limit.', 'Invalid YAML scalar value.'}:
+        return reason
+    if isinstance(exc.__cause__, DbtError):
+        return str(exc.__cause__)  # Fixed duplicate/non-scalar mapping key errors from our loader.
+    if reason.startswith('expected') and '<stream end>' in reason:
+        return 'Unexpected end of YAML. Check for an unclosed sequence, mapping or quote.'
+    if 'mapping values are not allowed' in reason:
+        return 'Check mapping indentation and quote values that contain a colon.'
+    return 'Check indentation, delimiters and mapping keys.'
 
 
 def _literal(value: Any) -> bool:
@@ -648,6 +677,7 @@ class DbtProject:
 
         run_message = ""
         run_span = None
+        line_only = False
         try:
             return render_template(
                 jinja, var=var, config=config, execute=True,
@@ -655,11 +685,14 @@ class DbtProject:
                 source=lambda *args, **kwargs: self._resolve("source", args, kwargs, database=database),
             )
         except TemplateSyntaxError as exc:
-            reason = f"Jinja syntax at line {exc.lineno}: {exc.message}"
+            reason = f"Invalid Jinja syntax at template line {exc.lineno}."
             run_message = (f"Invalid dbt Jinja syntax at template line {exc.lineno}. "
                            "Check expression delimiters, arguments and closing block tags.")
             if isinstance(first_error, _UnclosedExpression):
                 run_message, run_span = first_error.run_message, first_error.run_span
+            else:
+                run_span, exact = syntax_span(jinja, exc)
+                line_only = run_span is not None and not exact
         except _NeedsCompiled as exc:
             reason, run_message = str(exc), exc.run_message
             if run_message and exc.args == first_error.args:
@@ -673,7 +706,9 @@ class DbtProject:
         compiled = self._compiled_for_model(path, jinja, database)
         if compiled is not None:
             return compiled
-        raise DbtCompileRequired(reason, self._artifact_help(), run_message=run_message, run_span=run_span)
+        error = DbtCompileRequired(reason, self._artifact_help(), run_message=run_message, run_span=run_span)
+        error.line_only = line_only
+        raise error
 
     def _compiled_for_model(self, path: str, raw: str, database: str) -> str | None:
         if not path:
@@ -704,7 +739,10 @@ class DbtProject:
             statements = split_statements(sql, dialect=self.dialect)
         except SqlError as exc:
             span = copied_span(exc.span, edits) if edits is not None and exc.span is not None else None
-            raise DbtError(str(exc), run_message=str(exc), run_span=span) from exc
+            error = DbtError(str(exc), run_message=str(exc), run_span=span)
+            if span is None and exc.span is not None and edits is not None:
+                error.expanded_location = line_column(sql, exc.span[0])
+            raise error from None
         if len(statements) != 1 or not tokens or tokens[0].text.upper() not in {"SELECT", "WITH", "VALUES", "TABLE"}:
             message = "Use one native SELECT/WITH/VALUES/TABLE query, not a script or DDL statement."
             raise DbtError(message, run_message=message)

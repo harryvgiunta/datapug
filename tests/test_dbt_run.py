@@ -86,13 +86,13 @@ def test_runtime_override_with_spaces_and_no_silent_fallback(project):
         runtime.find_dbt_runtime(project, "missing env/dbt")
 
 
-@pytest.mark.parametrize("command", ["run", "build", "compile", "test", "run-with-deps"])
+@pytest.mark.parametrize("command", [*runtime.MODEL_RUN_SCOPES, "build", "compile", "test"])
 def test_model_uses_exact_file_and_active_package(project, command):
     target = "models/demo.sql"  # Bare 'demo' also matches every model in this project.
     (project / target).write_bytes(_SQL.encode())
     run = runtime.prepare_dbt_run(str(project), target, file_revision(_SQL), DbtTargetSettings(), command)
     assert run.args[run.args.index("--select") + 1:] == ("package:demo,path:models/demo.sql",)
-    assert run.include_parents == (command == "run-with-deps")
+    assert run.model_scope == (command if command in runtime.MODEL_RUN_SCOPES else "run")
 
 
 def test_versioned_model_selects_defined_file_and_version(project):
@@ -112,10 +112,14 @@ def test_model_refuses_selector_syntax_in_file_path(project, folder):
         runtime.prepare_dbt_run(str(project), path, file_revision(_SQL), DbtTargetSettings(), "run")
 
 
-def test_upstream_selection_follows_only_exact_models_parents(project, monkeypatch):
-    run = _plan(project, "run-with-deps")
+@pytest.mark.parametrize("command,parents,children", [("run-with-deps", True, False),
+                                                      ("run-with-descendants", False, True),
+                                                      ("run-with-both", True, True)])
+def test_graph_selection_follows_only_exact_models_relatives(project, monkeypatch, command, parents, children):
+    run = _plan(project, command)
     root, foreign = "model.demo.report", "model.other.report"
     base, unused = "model.other.base", "model.demo.unused"
+    child = "model.demo.detail"
     calls = []
 
     async def execute(plan, args, events):
@@ -126,14 +130,20 @@ def test_upstream_selection_follows_only_exact_models_parents(project, monkeypat
             plan.artifact_dir.mkdir()
             nodes = {key: {"package_name": key.split(".")[1], "resource_type": "model", "original_file_path": path}
                      for key, path in ((root, _MODEL), (foreign, _MODEL), (base, "models/base.sql"),
-                                       (unused, "models/unused.sql"))}
+                                       (unused, "models/unused.sql"), (child, "models/detail.sql"))}
             manifest = {"metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA,
                                      "project_name": "demo"}, "nodes": nodes,
-                        "parent_map": {root: [base], foreign: [unused], unused: [], base: []}}
+                        "parent_map": {root: [base], foreign: [unused], unused: [base], base: [], child: [root]},
+                        "child_map": {root: [child], foreign: [], unused: [foreign], base: [root, unused], child: []}}
             (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             _event(events, "MainReportVersion", "A001")
         else:
-            assert args[args.index("--select") + 1:] == (f"package:demo,path:{_MODEL}", "package:other,file:base.sql")
+            expected = [f"package:demo,path:{_MODEL}"]
+            if parents:
+                expected.append("package:other,file:base.sql")
+            if children:
+                expected.append("package:demo,path:models/detail.sql")
+            assert args[args.index("--select") + 1:] == tuple(expected)
         return 0
 
     monkeypatch.setattr(runtime, "_execute", execute)
@@ -457,6 +467,36 @@ def test_adhoc_real_dbt_list_without_warehouse(project):
     (project / "models/slow.sql").write_text("{{ config(tags=['daily', 'slow']) }} select 2 as id")
     plan = _plan(project, "run", model=False, select="tag:daily", exclude="tag:slow")
     assert asyncio.run(plan.list_nodes()) == (("model.demo.report",), 1)
+    assert not plan.artifact_dir.exists() and not plan.log_dir.exists()
+
+
+def test_model_graph_both_real_dbt_parse_and_list_without_warehouse(project, monkeypatch):
+    (project / "dbt_project.yml").write_text("name: demo\nprofile: demo\nversion: '1.0.0'\nconfig-version: 2\n")
+    (project / "profiles.yml").write_text(
+        "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: 127.0.0.1, port: 9, user: dev, "
+        "password: local, dbname: offline, schema: analytics, threads: 1}\n")
+    for name, dependency in (("base", ""), ("report", "base"), ("child", "report"), ("sibling", "base")):
+        (project / "models" / f"{name}.sql").write_text(
+            "select 1 as x" if not dependency else f"select * from {{{{ ref('{dependency}') }}}}")
+    text = (project / _MODEL).read_text()
+    plan = runtime.prepare_dbt_run(str(project), _MODEL, file_revision(text), DbtTargetSettings(), "run-with-both")
+    execute = runtime._execute
+    listed = []
+
+    async def list_instead_of_materializing(run, args, events):
+        if "run" not in args:
+            assert "parse" in args or "list" in args
+            return await execute(run, args, events)
+        selectors = args[args.index("--select") + 1:]
+        preview = replace(run, model_scope="run", selector=" ".join(selectors))
+        nodes, total = await preview.list_nodes()
+        assert total == len(nodes)
+        listed.extend(nodes)
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", list_instead_of_materializing)
+    asyncio.run(plan.execute())
+    assert set(listed) == {"model.demo.base", "model.demo.report", "model.demo.child"}
     assert not plan.artifact_dir.exists() and not plan.log_dir.exists()
 
 

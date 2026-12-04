@@ -8,7 +8,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 
-# Mirror the coat and eyes, not the SQL or the individually cut teeth.
+# Mirror the coat and eyes, not the SQL or the individually set stones.
 _FULL = (
     (".................HHHHHHHHHHHHHHHH", "SELECT 'Luna';"),
     ("............HHHHHHHHLFLLLLLHHHHHH", "SELECT coat FROM portrait;"),
@@ -27,9 +27,9 @@ _FULL = (
     (".........FVVDDFMFKDFLFFFFLFHHMMLS", "SELECT whiskers FROM muzzle;"),
     (".........LDVDDJQQQQQKFFFHKLFMMMLS", "SELECT smile FROM expression;"),
     ("..........LFVDFJGQQQQ22a55ba5775ba5775ba77ba7b7bQGJFDVFL..........", "SELECT chrome FROM silverwork;"),
-    ("...........HFVDFGQa:|:s|:es|:e:es|e*e:s|e:s|:s|sQGFDVFH...........", "SELECT tooth FROM grille ORDER BY tooth;"),
+    ("...........HFVDFGQa:|:s|:es|:e:es|ese:s|e:s|*s|sQGFDVFH...........", "SELECT tooth FROM grille ORDER BY tooth;"),
     ("............HLFVFFG\\{-}{--}{----}{----}{-}//^^^GFFVFLH............", "SELECT shine FROM grille WHERE polished;"),
-    ("..............HLFDDJGv:|is|:s|ei:s|ies|isvwvrGJDDFLH..............", "SELECT jewels FROM teeth;"),
+    ("..............HLFDDJGv*|is|:s|ei:s|ies|isvwvrGJDDFLH..............", "SELECT jewels FROM teeth;"),
     (".................LDDDVVJGrlwrlwmmrlmwrlwvGJVVDDDL.................", "SELECT joy FROM pug;"),
     ("........................LVDDDDDDV", "SELECT 'grin';"),
 )
@@ -53,29 +53,29 @@ _MINI = (
     ("LFRCFNN", "folded_velvet;"),
     (".KRAFNB", "SELECT amber"),
     ("..KJQQS", "FROM eyes;"),
-    ("...a:|u|:_b...", "SELECT"),
+    ("...ae|u|*_b...", "SELECT"),
     ("....lwrlwr....", "shine;"),
 )
 
-# Partial-cell caps and shoulders shape each crown. The joins are drawn on
-# silver, not on the mouth shadow: two teeth share an edge, never a gap.
+# Partial cells trace the gold settings. Alternate light and dark diamond cuts
+# inside them so the pavé reads even in a still frame.
 _MOUTH = {
     "Q": (" ", "#a1929c on #20191f"), "J": (" ", "#a1999c on #3b3038"),
     "G": (" ", "#d3b9bd on #704d57"),
-    "2": ("\u2582", "#a7b4c0 on #30262d"), "5": ("\u2585", "#c4cfd9 on #30262d"),
-    "7": ("\u2587", "#e0e7ed on #30262d"), "|": ("\u258f", "#596674 on #b5c2ce"),
-    "a": ("\u25e2", "#bfccd7 on #30262d"), "b": ("\u25e3", "#a5b2bd on #30262d"),
-    "s": (" ", "on #abb8c5"), "e": (" ", "on #d7e0e7"),
-    ":": ("\u2234", "#eef5fa on #cdd8e2"), "*": ("+", "#f9fcff on #c4d1dd"),
-    "i": ("\u00b7", "#e1eaf2 on #b2bfca"),
-    "^": ("\u2594", "#493d46 on #aebcc8"), "u": ("\u2581", "#493d46 on #d3dde5"),
-    "_": ("\u2582", "#493d46 on #acbac7"),
-    "{": ("\u2570", "#697581 on #c3cfd9"), "}": ("\u256f", "#697581 on #b9c6d1"),
-    "-": ("\u2500", "#697581 on #d2dde5"),
-    "\\": ("\u2572", "#493d46 on #bcc9d4"), "/": ("\u2571", "#493d46 on #bcc9d4"),
-    "v": ("\u2586", "#3b2e36 on #a7b5c2"), "w": ("\u2584", "#3b2e36 on #b5c2cd"),
-    "m": ("\u2582", "#3b2e36 on #c6d1da"),
-    "l": ("\u25e5", "#aebcc8 on #3b2e36"), "r": ("\u25e4", "#bfccd6 on #3b2e36"),
+    "2": ("\u2582", "#ba904b on #30262d"), "5": ("\u2585", "#b3cad7 on #30262d"),
+    "7": ("\u2587", "#e0f0f5 on #30262d"), "|": ("\u258f", "#f1c674 on #798b9a"),
+    "a": ("\u25e2", "#efd398 on #30262d"), "b": ("\u25e3", "#c29d59 on #30262d"),
+    "s": ("\u25c7", "#6b8296 on #d9e6ee"), "e": ("\u25c8", "#effaff on #7a94a9"),
+    ":": ("\u2234", "#f5fdff on #7993a8"), "*": ("\u2726", "bold #ffffff on #56758a"),
+    "i": ("\u22c4", "#e5f8ff on #637989"),
+    "^": ("\u2594", "#493d46 on #d5af6d"), "u": ("\u2581", "#493d46 on #c1d7e4"),
+    "_": ("\u2582", "#493d46 on #c5a366"),
+    "{": ("\u2570", "#bd934f on #c3d2df"), "}": ("\u256f", "#b6904f on #b0c2cf"),
+    "-": ("\u2500", "#d3ac67 on #879eaf"),
+    "\\": ("\u2572", "#493d46 on #d7bd85"), "/": ("\u2571", "#493d46 on #d7bd85"),
+    "v": ("\u2586", "#3b2e36 on #cba566"), "w": ("\u2584", "#3b2e36 on #a7c1d2"),
+    "m": ("\u2582", "#3b2e36 on #d2e7ef"),
+    "l": ("\u25e5", "#dfc18b on #3b2e36"), "r": ("\u25e4", "#bda16e on #3b2e36"),
 }
 _INK = {key: Style.parse(colors) for key, colors in {
     "K": "#616b77 on #101216", "V": "#67717d on #17191f",
@@ -87,8 +87,8 @@ _INK = {key: Style.parse(colors) for key, colors in {
     "M": "#9ba4ab on #3f444a", "S": "#6b7680 on #24292d",
     **{key: colors for key, (_, colors) in _MOUTH.items()},
 }.items()}
-_FACETS = ":*i"
-_GLINT = Style.parse("bold #ffffff on #dbe7f0")
+_FACETS = "se:*i"
+_GLINT = Style.parse("bold #ffffff on #426e86")
 
 type _Plate = tuple[tuple[str, str], ...]
 
@@ -118,7 +118,7 @@ def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int
             if x >= width // 2 and key in "RAPC":
                 eye.append((offset, y - catchlight_row))
             elif key in _FACETS:
-                facets.append((offset, x))
+                facets.append((offset, x + (key in "si")))  # The darker cuts catch the light a cell later.
         face.append(letters[start:], _INK.get(mask[start]))
         face.append("\n")
     if plate is not _MINI:

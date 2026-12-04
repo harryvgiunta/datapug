@@ -104,7 +104,7 @@ def _d1_position(message, sql):
                     text = text[1:-1].replace(text[-1] * 2, text[-1])
                 if text != part:
                     return None
-            return position
+            return component.start + 1
         return None
     # SQLite doesn't always provide an offset. Only this simple projection has
     # no relations, stored expressions, aliases or second candidate to confuse.
@@ -112,6 +112,13 @@ def _d1_position(message, sql):
         tokens = tokens[1:]
     if tokens and tokens[-1].text == ';':
         tokens = tokens[:-1]
+    # A comma immediately followed by FROM proves the SELECT list is
+    # incomplete in this command, independently of any stored SQL. SQLite's
+    # parser names the unexpected keyword; require a unique executable token.
+    if diagnostic[1] and name.upper() == 'FROM' and tokens and tokens[0].text.upper() == 'SELECT':
+        hits = [i for i, t in enumerate(tokens) if t.kind == 'word' and t.text.upper() == 'FROM']
+        if len(hits) == 1 and tokens[hits[0]].text == name and tokens[hits[0] - 1].text == ',':
+            return tokens[hits[0]].start + 1
     if reason.startswith('no such column: ') and tokens and tokens[0].text.upper() == 'SELECT':
         return _projection_position(tokens[1:], name)
     return None

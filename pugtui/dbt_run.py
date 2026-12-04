@@ -28,7 +28,14 @@ from pugtui.dbt_investigation import FailureEvidence, failure_evidence
 from pugtui.dbt_profiles import DbtTarget, DbtTargetSettings
 from pugtui.dbt_vars import validate_run_vars
 
-DbtModelCommand = Literal["run", "run-with-deps", "build", "test", "compile", "compile-project", "debug", "show", "deps"]
+DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
+DbtModelCommand = Literal[DbtRunScope, "build", "test", "compile", "compile-project", "debug", "show", "deps"]
+MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
+    "run": "This model only",
+    "run-with-deps": "Model + predecessors (ancestors)",
+    "run-with-descendants": "Model + successors (descendants)",
+    "run-with-both": "Model + ancestors and descendants",
+}
 _CLI = (sys.executable, "-I", "-c", "from dbt.cli.main import cli; cli()")
 _SELECTOR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,511}")
@@ -201,7 +208,7 @@ class DbtRun:
     limit: int = 50
     profiles_dir: Path | None = None  # Fallback for debug without a resolved target.
     vars_override: str = field(default="", repr=False)
-    include_parents: bool = False
+    model_scope: DbtRunScope = "run"
     package: str = ""
     version_id: str = ""
     exclude: tuple[str, ...] = ()
@@ -255,7 +262,7 @@ class DbtRun:
 
     def selection_command(self) -> str:
         """Copy only reviewed selection args, never environment values or private vars."""
-        if self.verb not in _LIST_TYPES or self.include_parents:
+        if self.verb not in _LIST_TYPES or self.model_scope != "run":
             raise DbtError("Copy is available for reviewed dbt selections.")
         args = (*self.runtime.argv, *replace(self, vars_override="").args)
         if os.name == "nt":
@@ -264,7 +271,7 @@ class DbtRun:
         return shlex.join(args)
 
     async def list_nodes(self) -> tuple[tuple[str, ...], int]:
-        if self.verb not in _LIST_TYPES or self.include_parents:
+        if self.verb not in _LIST_TYPES or self.model_scope != "run":
             raise DbtError("Choose a dbt selection before previewing nodes.")
         await asyncio.to_thread(_check_state, self.root, self.artifact_dir,
                                 str(self.state_path) if self.state_path else "", self.defer)
@@ -329,9 +336,9 @@ class DbtRun:
                        if events.debug_passed and not events.conflict else "dbt returned no verified connection check.")
             return DbtRunResult(code, message=message)
 
-        if self.include_parents:
-            # Core expands '+' before intersecting selectors. Expanding path and package
-            # independently can run parents of an unrelated model with the same path.
+        if self.model_scope != "run":
+            # Core applies '+' before intersecting selectors, so adding it to a
+            # package/path intersection could also select another package's relatives.
             with tempfile.TemporaryDirectory(prefix="pugtui-dbt-graph-") as directory:
                 temp = Path(directory)
                 parse = replace(self, verb="parse", artifact_dir=temp / "target", log_dir=temp / "logs")
@@ -339,8 +346,8 @@ class DbtRun:
                 code = await _execute(parse, parse.args, parsed)
                 if code:
                     return DbtRunResult(code, message=parsed.failure())
-                selectors = await asyncio.to_thread(_upstream_selection, self, parse.artifact_dir, parsed)
-            args = (*self.args[:-1], *selectors)
+                selectors = await asyncio.to_thread(_model_graph_selection, self, parse.artifact_dir, parsed)
+            args = replace(self, selector=" ".join(selectors)).args
         else:
             args = self.args
         before = await asyncio.to_thread(_before_run, self)
@@ -500,10 +507,10 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                 raise DbtError("Compiled SQL is available only for SQL models.")
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
-    verb = "compile" if command == "compile-project" else "run" if command == "run-with-deps" else command
+    verb = "compile" if command == "compile-project" else "run" if command in MODEL_RUN_SCOPES else command
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
-                  vars_override=vars_override, include_parents=command == "run-with-deps", package=project.name,
+                  vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
                   version_id=version_id, project_revision=project.config_revision, exclude=omit)
 
 
@@ -512,7 +519,7 @@ def _selector_literal(value: str) -> bool:
     return bool(value) and not any(ch.isspace() or ch in ",*?[]" for ch in value) and not value.endswith("+")
 
 
-def _upstream_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[str, ...]:
+def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[str, ...]:
     try:
         artifact = _read_current(directory / "manifest.json", parse=True)
         if not artifact or not (manifest := artifact[1]) or not events.invocation or events.conflict:
@@ -520,8 +527,8 @@ def _upstream_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[
         header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
         if header.get("project_name") != run.package:
             raise ValueError
-        nodes, parents = manifest["nodes"], manifest["parent_map"]
-        if not isinstance(nodes, dict) or not isinstance(parents, dict):
+        nodes = manifest["nodes"]
+        if not isinstance(nodes, dict):
             raise ValueError
         # Core's path selector globs against the *active* project's filesystem, even
         # for dependencies. For package models verify a unique literal file selector.
@@ -541,36 +548,45 @@ def _upstream_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[
         if len(roots) != 1 or run.version_id and roots[0] != run.version_id:
             raise ValueError
         selected = [run.selector]
-        visited = {roots[0]}
-        pending = [roots[0]]
-        while pending:
-            upstream = parents[pending.pop()]
-            if not isinstance(upstream, list):
+        relatives: dict[str, None] = {}
+        directions = (("parent_map", "child_map") if run.model_scope == "run-with-both" else
+                      ("parent_map",) if run.model_scope == "run-with-deps" else ("child_map",))
+        # Walk each direction independently: a shared ancestor must not pull in siblings.
+        for direction in directions:
+            graph = manifest[direction]
+            if not isinstance(graph, dict):
                 raise ValueError
-            for key in upstream:
-                if key in visited:
-                    continue
-                visited.add(key)
-                pending.append(key)
-                node = nodes.get(key)
-                if node is None or node["resource_type"] != "model":
-                    continue  # dbt run executes models, not seeds, sources, or snapshots.
-                package, path = node["package_name"], _original_path(node)
-                if Path(path).suffix.lower() not in {".sql", ".py"}:
+            visited = {roots[0]}
+            pending = [roots[0]]
+            while pending:
+                adjacent = graph[pending.pop()]
+                if not isinstance(adjacent, list):
                     raise ValueError
-                if package == run.package:
-                    criterion = f"path:{path}"
-                else:
-                    name = Path(path).name
-                    if matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
-                        raise ValueError
-                    criterion = f"file:{name}"
-                if not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(criterion):
+                for key in adjacent:
+                    if key not in visited:
+                        visited.add(key)
+                        pending.append(key)
+                        relatives[key] = None
+        for key in relatives:
+            node = nodes.get(key)
+            if node is None or node["resource_type"] != "model":
+                continue  # Traverse all edges, but dbt run only materializes models.
+            package, path = node["package_name"], _original_path(node)
+            if Path(path).suffix.lower() not in {".sql", ".py"}:
+                raise ValueError
+            if package == run.package:
+                criterion = f"path:{path}"
+            else:
+                name = Path(path).name
+                if matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
                     raise ValueError
-                selected.append(f"package:{package},{criterion}")
+                criterion = f"file:{name}"
+            if not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(criterion):
+                raise ValueError
+            selected.append(f"package:{package},{criterion}")
         return tuple(selected)
     except (KeyError, TypeError, ValueError):
-        raise DbtError("Cannot identify the exact upstream models in this project's fresh dbt manifest; nothing was run.") from None
+        raise DbtError("Cannot identify the exact selected models in this project's fresh dbt manifest; nothing was run.") from None
 
 
 def _verify_show_source(run: DbtRun) -> None:
@@ -611,6 +627,10 @@ def _classification(value: object) -> str:
         return "Check the target role's privileges on the database objects used by this node."
     if "syntax error" in text:
         return "Check SQL syntax in the node and its macros."
+    if re.search(r'\bcolumn [^\r\n]{1,256} does not exist\b|\bno such column:', text):
+        return "Column not found. Check the columns and aliases in the node's compiled SQL."
+    if re.search(r'\brelation [^\r\n]{1,256} does not exist\b|\bno such table:', text):
+        return "Relation not found. Check the compiled database, schema and upstream models for this target."
     if "dbt deps" in text and ("packages" in text or "dependencies" in text):
         return "Install the project's dependencies with dbt deps in the selected runtime."
     return ""
@@ -915,7 +935,7 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if run.verb in _LIST_TYPES or run.include_parents:
+    if run.verb in _LIST_TYPES or run.model_scope != "run":
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
         if run.target is not None:

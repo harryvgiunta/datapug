@@ -1,0 +1,113 @@
+"""The actual editor hover writes only a current, unambiguous declaration."""
+from __future__ import annotations
+
+import asyncio
+
+import yaml
+from textual.widgets import Input
+
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.dbt import DBTScreen
+from pugtui.tui.query_editor import RelationHover
+from pugtui.tui.session import Session
+from tests.test_alias_navigation_tui import cell
+from tests.test_dbt_analysis import feedback_ready
+from tests.test_dbt_exchange import project, put
+from tests.test_dbt_workspace import workspace
+
+
+def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
+    home = project(tmp_path, model_path='transform')
+    default = 'transform/catalog/raw.yaml'
+    existing = 'transform/teams.yml'
+    original = '# owners\nversion: 2\nsources: [{name: people, schema: workforce, tables: [{name: staff}]}]\n'
+    file = put(home, existing, original)
+    sql = "select * from {{ source('new_group', 'orders') }}\nunion all select * from {{ source('people', 'teams') }}"
+    model = 'transform/report.sql'
+    put(home, model, sql)
+    app = PugTUIApp(workspace(tmp_path))
+
+    async def scenario():
+        async with app.run_test(size=(150, 54)) as pilot:
+            assert app.set_dbt_enabled(True)
+            form = DBTScreen(app, focus_field='dbt-sources-path')
+            app.push_screen(form)
+            await pilot.pause()
+            form.query_one('#dbt-project-dir', Input).value = str(home)
+            field = form.query_one('#dbt-sources-path', Input)
+            field.value = '../outside.yml'
+            await pilot.press('enter')
+            assert app.screen is form and not app.session.dbt_sources_path
+            field.value = default
+            await pilot.press('enter')
+            assert app.screen is not form and app.session.dbt_sources_path == default
+            assert not (home / default).exists()
+
+            app.open_dbt_file(str(home), existing)
+            app.open_dbt_file(str(home), model)
+            # Restore a pending Pages draft as on restart, without autosaving it first.
+            dirty = original.replace('# owners', '# owners: keep this unsaved note')
+            pages = [{**p, 'document': dirty} if p.get('dbt_file', {}).get('path') == existing else p
+                     for p in app.session.workspace['pages']]
+            assert app.save_workspace(pages=pages)
+            app.dbt_authoring.invalidate()
+            await feedback_ready(app, pilot)
+            assert len([d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]) == 2
+            popup = app.editor.parent.query_one(RelationHover)
+            await pilot.hover(app.editor, offset=cell(app.editor, sql.index('new_group')))
+            await pilot.pause()
+            assert popup.display and popup._add_source.display
+            assert await pilot.click(popup._add_source)
+            await feedback_ready(app, pilot)
+            assert yaml.safe_load((home / default).read_text())['sources'] == [{'name': 'new_group', 'tables': [{'name': 'orders'}]}]
+            assert len([d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]) == 1
+
+            app.editor.move_cursor(app.editor.document.get_location_from_index(sql.index('teams')))
+            await pilot.press('f9')
+            assert popup.display and popup._add_source.display and app.editor.has_focus
+            await pilot.press('alt+enter')
+            await feedback_ready(app, pilot)
+            text = file.read_text()
+            assert text.startswith('# owners: keep this unsaved note')
+            assert yaml.safe_load(text)['sources'] == [{'name': 'people', 'schema': 'workforce',
+                                                       'tables': [{'name': 'staff'}, {'name': 'teams'}]}]
+            assert app._dbt_page(str(home), existing)['document'] == text
+            assert not [d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]
+            await pilot.press('f9')
+            assert not popup._add_source.display and app.editor.text == sql
+        assert workspace(tmp_path).dbt_sources_path == default
+
+    asyncio.run(scenario())
+
+
+def test_physical_hover_rechecks_changed_project_before_writing(tmp_path, parquet_source):
+    home = project(tmp_path, model_path='transform')
+    model = 'transform/report.sql'
+    put(home, model, 'select * from data')
+    path = home / 'transform/sources.yml'
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(150, 54)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+            app.open_dbt_file(str(home), model)
+            await feedback_ready(app, pilot)
+            editor = app.editor
+            editor.move_cursor((0, editor.text.index('data')))
+            await pilot.press('f9')
+            popup = editor.parent.query_one(RelationHover)
+            assert popup.display and popup._add_source.display
+            path.write_text('# added by another editor\nversion: 2\n', encoding='utf-8')
+            await pilot.press('alt+enter')
+            await feedback_ready(app, pilot)
+            assert 'changed' in str(app.query_one('#status').content).lower()
+            assert 'sources:' not in path.read_text()
+            await pilot.press('f9', 'alt+enter')
+            await feedback_ready(app, pilot)
+            assert path.read_text().startswith('# added by another editor')
+            assert yaml.safe_load(path.read_text())['sources'] == [{'name': 'main', 'tables': [{'name': 'data'}]}]
+            await pilot.press('f9')
+            assert popup.display and not popup._add_source.display
+            assert editor.text == 'select * from data' and not app.session.history
+
+    asyncio.run(scenario())

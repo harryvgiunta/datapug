@@ -220,7 +220,8 @@ def test_rendered_lexical_error_only_highlights_a_copied_delimiter(parquet_sourc
     doc = tag + "\r\nselect 'unclosed-private"
     failure, = session.run_all(doc)
     at = doc.index("'unclosed")
-    assert failure.diagnostic == (None if advanced else RunDiagnostic(1, at, at + 1, True))
+    assert failure.diagnostic == (RunDiagnostic(1, 0, len(doc), False, 2, 8) if advanced else
+                                  RunDiagnostic(1, at, at + 1, True))
     assert 'Unterminated string' in failure.error and 'private' not in failure.status
 
 
@@ -236,3 +237,58 @@ def test_template_errors_are_private_in_compile_and_explain(parquet_source, tmp_
         session.explain_query(parquet_source, doc, cancel_event=Event())
     assert 'Unresolved dbt ref()' in compiled.status and 'Unresolved dbt ref()' in str(caught.value)
     assert 'private-argument' not in compiled.status + str(caught.value)
+
+
+@pytest.mark.parametrize('exact', [True, False])
+def test_run_and_preview_malformed_jinja_share_authored_range(parquet_source, tmp_path, exact):
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    prefix = "select '界'\r\n"
+    tag = "{{ private § 2 }}" if exact else "{% set private other = 1 %}"
+    doc = prefix + tag + '\r\n'
+    point = doc.find('§') if exact else len(prefix)
+    expected = RunDiagnostic(1, point, point + (1 if exact else len(tag)), exact, line_only=not exact)
+    for result in (session.compile(doc), session.run(doc)):
+        assert result.diagnostic == expected
+        assert 'private' not in result.status
+        assert ('column' in result.error) == exact
+
+
+def test_explain_restores_qualified_position_in_selected_render(postgres_source, tmp_path):
+    from threading import Event
+    from pugtui.tui.session import ExplainQueryError
+
+    session = session_for(postgres_source)
+    enable_dbt(session, tmp_path)
+    doc = "{{ config(alias='private') }}\r\nSELECT '界',\r\n    absent_field"
+    with pytest.raises(ExplainQueryError) as caught:
+        session.explain_query(postgres_source, doc, cancel_event=Event())
+    at = doc.index('absent_field')
+    assert caught.value.outcome.diagnostic == RunDiagnostic(1, at, at + len('absent_field'), True)
+    assert 'submitted SQL line 3, column 5' in str(caught.value)
+    assert 'private' not in str(caught.value) and 'absent_field' not in str(caught.value)
+
+
+def test_compiled_artifact_keeps_generated_position_despite_coincident_authored_text(parquet_source, tmp_path):
+    from tests.test_dbt_exchange import manifest, node, put
+
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    path = 'models/report.sql'
+    doc = "select 'private'\r\n-- absent_field\r\nfrom {{ custom_macro() }}"
+    compiled = "select '界',\r\n   absent_field from data"
+    put(tmp_path, path, doc)
+    manifest(tmp_path, {'model.demo.report': node('report', raw_code=doc, compiled_code=compiled)})
+    result, = session.run_all(doc, dbt_path=path)
+    assert result.diagnostic == RunDiagnostic(1, 0, len(doc), False, 2, 4)
+    assert 'expanded SQL line 2, column 4' in result.error and 'submitted SQL line' not in result.error
+    assert 'private' not in result.error and 'absent_field' not in result.error
+
+
+def test_bad_project_yaml_never_claims_an_sql_position(parquet_source, tmp_path):
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    (tmp_path / 'dbt_project.yml').write_text('name: demo\nvars: [private', encoding='utf-8')
+    result = session.run('select {{ var("private") }}')
+    assert result.diagnostic is None
+    assert 'project YAML at line 2' in result.error and 'private' not in result.error

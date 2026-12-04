@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pugtui.dbt import DbtError, _relative, _safe_root
 from pugtui.dbt_files import DbtFile, DbtFiles, _TREE_LIMIT
@@ -13,6 +15,36 @@ from pugtui.dbt_index import _yaml_document
 _MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,127}")
 _MODEL_SUFFIXES = {".sql", ".py"}
 _PROPERTIES_LIMIT = 16 * 1024 * 1024
+
+
+ArtifactKind = Literal["model", "test", "macro"]
+FolderKind = ArtifactKind | Literal["analysis", "snapshot", "seed"]
+ARTIFACT_ROOTS: dict[FolderKind, tuple[str, str]] = {
+    "model": ("model-paths", "models"), "test": ("test-paths", "tests"), "macro": ("macro-paths", "macros"),
+    "analysis": ("analysis-paths", "analyses"), "snapshot": ("snapshot-paths", "snapshots"),
+    "seed": ("seed-paths", "seeds"),
+}
+_ALTERNATE_SUFFIXES = {"seed": (".csv",), "snapshot": (".sql", ".yml", ".yaml")}
+
+
+@dataclass(frozen=True)
+class ArtifactFolder:
+    kind: FolderKind
+    path: Path  # Project-relative, never an absolute filesystem target.
+
+    @property
+    def ai_kind(self) -> ArtifactKind | None:
+        return self.kind if self.kind in ("model", "test", "macro") else None
+
+    def destination(self, project: DbtFiles, name: Path) -> Path:
+        suffixes = _ALTERNATE_SUFFIXES.get(self.kind, (".sql",))
+        suffix = name.suffix.lower() or suffixes[0]
+        if suffix not in suffixes:
+            raise DbtError(f"Choose a {' or '.join(suffixes)} filename for the new {self.kind}.")
+        roots = project.directories(*ARTIFACT_ROOTS[self.kind])
+        if not any(self.path.is_relative_to(root.relative_to(project.root)) for root in roots):
+            raise DbtError(f"The selected folder is no longer under a configured {self.kind} path.")
+        return self.path / name.with_suffix(suffix)
 
 
 def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored: DbtIgnore,
@@ -87,10 +119,13 @@ def _model_path(path: Path, project: DbtFiles, roots: tuple[Path, ...], subfolde
 
 
 def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
-                             model_subfolders: bool = False, requested_model: str | None = None) -> str:
+                             model_subfolders: bool = False, requested_model: str | None = None,
+                             folder: ArtifactFolder | None = None) -> str:
     """Resolve a create-only path; compare any named model request before checking for collisions."""
     _safe_root(project.root)
     path = _create_path(destination)
+    if folder is not None:
+        path = folder.destination(project, path)
 
     if project.config_error and (model or path.suffix.lower() in _MODEL_SUFFIXES):
         raise DbtError("Fix dbt_project.yml before creating a model or SQL file.")
@@ -118,7 +153,11 @@ def project_file_destination(project: DbtFiles, destination: str, *, model: bool
 
 
 def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,
-                        occupied: Iterable[str] = ()) -> tuple[str, DbtFile]:
+                        occupied: Iterable[str] = (), folder: ArtifactFolder | None = None,
+                        reviewed_path: str | None = None) -> tuple[str, DbtFile]:
     """Publish a new file and return its canonical editor path and saved revision."""
-    relative = project_file_destination(project, destination, model=model, occupied=occupied, model_subfolders=model)
+    relative = project_file_destination(project, destination, model=model, occupied=occupied,
+                                        model_subfolders=model, folder=folder)
+    if reviewed_path is not None and relative != reviewed_path:
+        raise DbtError("The project destination changed. Generate a new draft for the intended path.")
     return relative, project.save(relative, text, expected="")

@@ -116,7 +116,9 @@ class DbtFiles:
             raise DbtError(f"Not an editable dbt project file: {relative}")
         return path
 
-    def paths(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[str, ...]:
+    def paths(self, *, ignore_directory: Callable[[str], bool] | None = None,
+              folders_out: set[Path] | None = None) -> tuple[str, ...]:
+        """List editable paths, optionally collecting visible project-relative folders in the same walk."""
         paths = []
         visited = 0
         try:
@@ -128,6 +130,9 @@ class DbtFiles:
                                     not _linked(directory / name) and self._visible(directory / name / '_') and
                                     not (ignore_directory and ignore_directory(
                                         (directory / name).relative_to(self.root).as_posix() + '/')))
+                if folders_out is not None:
+                    parent = directory.relative_to(self.root)
+                    folders_out.update(parent / name for name in folders)
                 for name in files:
                     path = directory / name
                     relative = path.relative_to(self.root).as_posix()

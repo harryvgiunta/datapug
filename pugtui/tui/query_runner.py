@@ -52,6 +52,10 @@ class QueryRunner:
     def running(self) -> bool:
         return self._submission is not None
 
+    @property
+    def can_cancel(self) -> bool:
+        return self._submission is not None and not self._submission.stop.is_set()
+
     def start[T](self, source: DataSource, label: str, work: Callable[[DataSource, Event], T],
                  finished: Callable[[QueryResult[T]], None]) -> asyncio.Future[None]:
         if self._closed or self._session.busy:

@@ -193,8 +193,8 @@ class SchemaContext:
                     path = tuple(p.translate(_ASCII_FOLD) for p in path)
                 spellings = {path}
                 if local and len(path) == 1:
-                    # D1 and the original Parquet view publish unqualified names.
-                    spellings.add(('main', *path))
+                    # Local catalogs publish default-schema tables by leaf; main is the built-in default.
+                    spellings.add((default or 'main', *path))
                 if len(path) == 2 and path[0] == default:
                     spellings.add(path[-1:])
                 if dialect == 'postgres' and len(path) == 2 and re.fullmatch(r'pg_temp(?:_[0-9]+)?', path[0]):

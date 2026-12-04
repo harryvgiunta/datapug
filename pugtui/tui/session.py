@@ -231,12 +231,16 @@ class RunDiagnostic:
     exact: bool
     expanded_line: int | None = None
     expanded_column: int | None = None
+    line_only: bool = False
 
     def _describe(self, document: str, reason: str = "") -> str:
         parts = [f"statement {self.statement}"]
         if self.exact and self.start is not None:
             line, column = line_column(document, self.start)
             parts.append(f"submitted SQL line {line}, column {column}")
+        elif self.line_only and self.start is not None:
+            line, _ = line_column(document, self.start)
+            parts.append(f"submitted template line {line}")
         if self.expanded_line is not None:
             parts.append(f"expanded SQL line {self.expanded_line}, column {self.expanded_column}")
         if reason:
@@ -341,6 +345,12 @@ class RunOutcome:
     def capped(self) -> bool:
         """True when the preview buffer, not the document, decided the row count."""
         return bool(self.columns) and self.total > len(self.rows)
+
+
+class ExplainQueryError(EngineError):
+    def __init__(self, outcome: RunOutcome) -> None:
+        super().__init__(outcome.error)
+        self.outcome = outcome
 
 
 @dataclass
@@ -563,6 +573,11 @@ class Session:
         if state.get("dbt_project_dir") != home:
             return DbtTargetSettings()
         return DbtTargetSettings(state.get("dbt_profiles_path", ""), state.get("dbt_target_override", ""))
+
+    @property
+    def dbt_sources_path(self) -> str:
+        state = self.workspace["source_workspaces"].get(self.source_key(), {})
+        return state.get("dbt_sources_path", "")
 
     @property
     def dbt_runtime_path(self) -> str:
@@ -1875,18 +1890,10 @@ class Session:
         """Preview rendered SQL and expanded native functions, without execution."""
         source = self.source
         outcome = RunOutcome(source=source.id, dialect=source.dialect, doc=doc)
-        try:
-            native, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
-        except (DbtError, OSError) as exc:
-            outcome.error = _render_error(exc)
-            outcome.status = f"not executed · {outcome.error}"
-            return outcome
-        document = self.parse(native, source=source)
-        if document.errors:
-            first = document.errors[0]
-            outcome.error = f"line {first.line}: {first.message}"
-            outcome.status = f"not executed · {outcome.error}"
-            return outcome
+        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview)
+        if isinstance(prepared, RunOutcome):
+            return prepared
+        document, _, _ = prepared
         outcome.ok = True
         outcome.sql = document.sql
         outcome.status = (f"expanded SQL · {source.dialect} · {len(document.statements)} statements"
@@ -1915,19 +1922,22 @@ class Session:
     def explain_query(self, source: DataSource, doc: str, *, dbt_home: str = "", dbt_path: str = "",
                       dbt_preview: str | None = None, cancel_event: Event) -> dict:
         """Plan one query in the worker, without updating rows or Run history."""
-        try:
-            doc, _ = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview)
-        except (DbtError, OSError) as exc:
-            raise EngineError(_render_error(exc)) from None
-        document = self.parse(doc, source=source)
-        if document.errors:
-            first = document.errors[0]
-            raise EngineError(f"line {first.line}: {first.message}")
+        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview)
+        if isinstance(prepared, RunOutcome):
+            raise ExplainQueryError(prepared)
+        document, rendered, edits = prepared
         if len(document.statements) != 1:
             raise EngineError("Select one read-only query to explain.")
         if cancel_event.is_set():
             raise EngineError("Query planning cancelled")
-        result = explain_sql(source, document.statements[0], timeout=self.query_timeout(source))
+        sql, submission = next(self._submissions(doc, source, document, rendered, edits))
+        try:
+            result = explain_sql(source, sql, timeout=self.query_timeout(source))
+        except EngineError as exc:
+            diagnostic, location = submission.locate(sql, doc[submission.start:submission.end], source.dialect, exc.position)
+            message = f"{exc} · {location}"
+            raise ExplainQueryError(RunOutcome(error=message, status=message, doc=doc, sql=sql, source=source.id,
+                                               dialect=source.dialect, diagnostic=diagnostic)) from None
         if cancel_event.is_set():
             raise EngineError("Query planning cancelled")
         return result
@@ -1936,27 +1946,8 @@ class Session:
         """Execute the document and return its first outcome; use run_all for all."""
         return self.run_all(doc, record=record)[0]
 
-    def run_all(self, doc: str, record: bool = True, *, paged_read: bool | None = None,
-                cancel_event: Event | None = None, dbt_home: str = "", dbt_path: str = "",
-                dbt_preview: str | None = None, source: DataSource | None = None) -> list[RunOutcome]:
-        """Execute statements in order, stopping at the first server error.
-
-        dbt Jinja is rendered offline before parsing. Conversion,
-        lexical and expansion errors prevent execution. Native SQL transaction
-        boundaries are exactly those authored; successful earlier statements are
-        not silently rolled back when a later statement fails.
-
-        By default each read is paged and writes run once. True requires a
-        single guarded read; False explicitly requests driver-native execution.
-        A per-submission event stops queued statements; native interruption of
-        the in-flight statement is separate and does not release ownership.
-        """
-        source = self.source if source is None else source
-        if self.sources.get(source.id) is not source:
-            message = "Run target changed; nothing was executed"
-            return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
-        if self.native_protected(source):
-            paged_read = True  # Even an explicit driver-native Run must require one guarded read.
+    def _prepare_query(self, doc: str, source: DataSource, dbt_home: str, dbt_path: str,
+                       dbt_preview: str | None) -> tuple[SQLDocument, bool, list[SQLEdit]] | RunOutcome:
         dbt_edits: list[SQLEdit] = []
         try:
             native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview, edits=dbt_edits)
@@ -1966,14 +1957,17 @@ class Session:
             message = _render_error(exc)
             span = exc.run_span if isinstance(exc, DbtError) else None
             diagnostic = None
-            if (isinstance(span, tuple) and len(span) == 2 and all(type(i) is int for i in span)
+            if (isinstance(exc, DbtError) and isinstance(span, tuple) and len(span) == 2 and all(type(i) is int for i in span)
                     and 0 <= span[0] <= span[1] <= len(doc)):
-                diagnostic = RunDiagnostic(1, *span, True)
+                diagnostic = RunDiagnostic(1, *span, not exc.line_only, line_only=exc.line_only)
                 message += " · " + diagnostic._describe(doc)
+            elif isinstance(exc, DbtError) and exc.expanded_location is not None:
+                diagnostic = RunDiagnostic(1, 0, len(doc), False, *exc.expanded_location)
+                message += " · " + diagnostic._describe(doc, "the rendered SQL has no exact authored location")
             else:
                 message += " No exact submitted SQL span is available for this render failure."
-            return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
-                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)]
+            return RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
+                              dialect=source.dialect, doc=doc, diagnostic=diagnostic)
         document = self.parse(native, source=source)
         if document.errors:
             first = document.errors[0]
@@ -2007,8 +2001,47 @@ class Session:
                 diagnostic = RunDiagnostic(number, start, end, True)
                 location = diagnostic._describe(doc)
             message = f"{first.message} · {location}"
-            return [RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
-                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)]
+            return RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
+                              dialect=source.dialect, doc=doc, diagnostic=diagnostic)
+        return document, is_dbt, dbt_edits
+
+    @staticmethod
+    def _submissions(doc, source, document, is_dbt, dbt_edits):
+        if is_dbt:
+            ranges = ((0, len(doc)),)  # dbt render accepts one model, not a script.
+        elif document.edits:
+            ranges = statement_ranges(doc, dialect=source.dialect)
+        else:
+            ranges = document.ranges
+        for number, (sql, (start, end)) in enumerate(zip(document.statements, ranges, strict=True), 1):
+            yield sql, _Submission(doc, number, start, end, is_dbt, document.ranges[number - 1][0],
+                                   document.edits, dbt_edits)
+
+    def run_all(self, doc: str, record: bool = True, *, paged_read: bool | None = None,
+                cancel_event: Event | None = None, dbt_home: str = "", dbt_path: str = "",
+                dbt_preview: str | None = None, source: DataSource | None = None) -> list[RunOutcome]:
+        """Execute statements in order, stopping at the first server error.
+
+        dbt Jinja is rendered offline before parsing. Conversion,
+        lexical and expansion errors prevent execution. Native SQL transaction
+        boundaries are exactly those authored; successful earlier statements are
+        not silently rolled back when a later statement fails.
+
+        By default each read is paged and writes run once. True requires a
+        single guarded read; False explicitly requests driver-native execution.
+        A per-submission event stops queued statements; native interruption of
+        the in-flight statement is separate and does not release ownership.
+        """
+        source = self.source if source is None else source
+        if self.sources.get(source.id) is not source:
+            message = "Run target changed; nothing was executed"
+            return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
+        if self.native_protected(source):
+            paged_read = True  # Even an explicit driver-native Run must require one guarded read.
+        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview)
+        if isinstance(prepared, RunOutcome):
+            return [prepared]
+        document, is_dbt, dbt_edits = prepared
         if not document.statements:
             return [RunOutcome(ok=True, status="nothing to run", source=source.id,
                                dialect=source.dialect, doc=doc)]
@@ -2018,16 +2051,9 @@ class Session:
         if source.con is None or getattr(source.con, "closed", False):
             message = "The saved target is disconnected. Reconnect it or explicitly select another source before running."
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
-        # A rendered dbt query is one statement. History keeps its authored form.
-        if is_dbt:
-            ranges = ((0, len(doc)),)
-        elif document.edits:
-            ranges = statement_ranges(doc, dialect=source.dialect)
-        else:
-            ranges = document.ranges
         outcomes = []
-        for number, (sql, (start, end)) in enumerate(zip(document.statements, ranges), 1):
-            text = doc[start:end]
+        for sql, submission in self._submissions(doc, source, document, is_dbt, dbt_edits):
+            text = doc[submission.start:submission.end]
             if cancel_event is not None and cancel_event.is_set():
                 message = "Run cancelled; remaining statements were not executed"
                 outcomes.append(RunOutcome(status=message, error=message, source=source.id,
@@ -2035,8 +2061,7 @@ class Session:
                 break
             outcome = self._run_statement(sql, text, record=record, source=source,
                                           readonly=paged_read is True, page_reads=paged_read is None,
-                                          submission=_Submission(doc, number, start, end, is_dbt, document.ranges[number - 1][0],
-                                                                 document.edits, dbt_edits))
+                                          submission=submission)
             outcomes.append(outcome)
             if outcome.error:
                 break

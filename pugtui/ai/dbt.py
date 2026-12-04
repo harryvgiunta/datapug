@@ -10,7 +10,7 @@ from pathlib import Path
 
 from pugtui.ai.context import AIContext, AIProposal, _tool
 from pugtui.ai.dbt_create import creation_blocks, fence_echo, requested_model_destination
-from pugtui.ai.dbt_models import model_guidance, project_default_model
+from pugtui.ai.dbt_models import SQL_BLOCK, model_guidance, project_default_model
 from pugtui.ai.dbt_move import MoveRequest
 from pugtui.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_dbt_sql
 from pugtui.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, companion_model_names
@@ -88,7 +88,6 @@ required by those operations, with any model replacement first, then tests in me
 description text can total at most 64,000 characters.
 """
 
-_SQL_BLOCK = re.compile(r"^```sql[^\S\r\n]*\r?\n((?:(?!```)[^\r\n]*\r?\n)*)^```[^\S\r\n]*\r?$", re.M | re.I)
 _JSON_BLOCK = re.compile(r"^```json[^\S\r\n]*\r?\n((?:(?!```)[^\r\n]*\r?\n)*)^```[^\S\r\n]*\r?$", re.M | re.I)
 _YAML_OPEN = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:yaml|yml)\b", re.M | re.I)
 _YAML_BLOCK = re.compile(r"^```(?:yaml|yml)[^\S\r\n]*\r?\n((?:(?!```)[^\r\n]*\r?\n)*)^```[^\S\r\n]*\r?$", re.M | re.I)
@@ -247,8 +246,7 @@ class DbtAIContext(AIContext):
             raise DbtError("Supply complete SQL/Jinja without Markdown fences or control characters, at most 64,000 characters.")
         validate_dbt_sql(sql, self.source.dialect)
         if not self.preferences.config_header:
-            pasted = _SQL_BLOCK.findall(self._user_request) or (self._user_request,)
-            sql = project_default_model(sql, "", pasted, self.source.dialect)
+            sql = project_default_model(sql, "", self._user_request, self.source.dialect)
         if not sql.strip():
             raise DbtError("The new model needs a nonempty SQL body.")
         path = project_file_destination(project, destination, model=True, model_subfolders=True,
@@ -367,7 +365,7 @@ class DbtAIContext(AIContext):
             return self._creation_proposal(answer)
         blocks = _JSON_BLOCK.findall(answer)
         openings = re.findall(r"^```json\b", answer, re.M | re.I)
-        sql = _SQL_BLOCK.findall(answer)
+        sql = SQL_BLOCK.findall(answer)
         # A native SQL fallback must not discard a second file in a dbt-linked chat either.
         if sql or blocks or self.yaml.used_edit:
             echoes = _YAML_BLOCK.findall(answer)
@@ -424,8 +422,7 @@ class DbtAIContext(AIContext):
                 raise DbtError("Cannot replace SQL from a partial snapshot or a non-SQL target.")
             model_sql = sql[0]
             if not self.preferences.config_header:
-                pasted = _SQL_BLOCK.findall(self._user_request) or (self._user_request,)
-                model_sql = project_default_model(model_sql, self.document, pasted, self.source.dialect)
+                model_sql = project_default_model(model_sql, self.document, self._user_request, self.source.dialect)
             if not model_sql.strip() or "\0" in model_sql:
                 raise DbtError("Model SQL cannot be empty or contain NUL characters.")
             if self.path is None:

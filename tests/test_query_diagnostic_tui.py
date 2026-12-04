@@ -4,12 +4,13 @@ from functools import wraps
 from threading import Event
 
 import pytest
-from textual.widgets import Button, Input, Static, TabbedContent, TextArea
+from textual.widgets import Input, Static, TabbedContent, TextArea
 from textual.widgets.text_area import Selection
 
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
+from tests.toolbar_support import action_available, choose_action
 
 
 def pilot_test(function):
@@ -40,6 +41,36 @@ def rendered_at(editor, location):
 
 
 @pilot_test
+async def test_cursor_position_uses_document_characters_not_bytes_or_screen_cells(tmp_path):
+    app = PugTUIApp(Session(data_dir=tmp_path))
+    async with app.run_test(size=(80, 25)) as pilot:
+        readout = app.query_one("#cursor-position", Static)
+        editor = app.editor
+        editor.load_text("\u03bb\t\r\n\u754cX")
+        for caret, expected in [((0, 1), "Char 2 '\\t' · Ln 1 Col 2"),
+                                ((0, 2), "Char 3 '\\r\\n' · Ln 1 Col 3"),
+                                ((1, 1), "Char 6 'X' · Ln 2 Col 2"),
+                                ((1, 2), "Char 7 EOF · Ln 2 Col 3")]:
+            editor.move_cursor(caret)
+            await pilot.pause()
+            assert str(readout.content) == expected
+            assert readout.region.width >= len(expected) and readout.is_on_screen
+        editor.load_text("Y")
+        await pilot.pause()
+        assert str(readout.content) == "Char 1 'Y' · Ln 1 Col 1"
+        app.set_pane("sql", True)
+        preview = app.query_one("#sql-text", TextArea)
+        preview.load_text("preview")
+        preview.focus()
+        preview.move_cursor((0, 3))
+        await pilot.pause()
+        assert str(readout.content) == "Char 4 'v' · Ln 1 Col 4"
+        editor.focus()
+        await pilot.pause()
+        assert str(readout.content) == "Char 1 'Y' · Ln 1 Col 1"
+
+
+@pilot_test
 async def test_selection_second_failure_reveals_token_and_keeps_prior_result(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     app = PugTUIApp(session)
@@ -67,7 +98,7 @@ async def test_selection_second_failure_reveals_token_and_keeps_prior_result(par
         assert all(rendered_at(editor, loc(start + i)).style.underline for i in range(len("absent_col")))
         assert not rendered_at(editor, loc(start - 1)).style.underline
         editor.move_cursor((0, 0))
-        assert await pilot.click("#go-to-run-error")
+        await choose_action(app, pilot, "go-to-run-error")
         assert editor.cursor_location == token and rendered_at(editor, token).style.underline
         editor.move_cursor((0, 0))
         await pilot.press("shift+f8")
@@ -76,7 +107,7 @@ async def test_selection_second_failure_reveals_token_and_keeps_prior_result(par
         editor.selection = Selection(loc(len(prefix)), loc(len(prefix) + len("SELECT 7")))
         await submit(pilot)
         assert app._main_outcome.rows == [[7]] and not editor.has_run_highlight
-        assert not app.query_one("#go-to-run-error", Button).display
+        assert not await action_available(app, pilot, "go-to-run-error")
 
 
 @pilot_test
@@ -97,7 +128,7 @@ async def test_point_at_end_of_selection_is_not_preceding_token(parquet_source):
         assert editor.cursor_location == editor.document.end
         await pilot.press("2", "ctrl+z")
         assert editor.text.endswith("SELECT 1 +") and not editor.has_run_highlight
-        assert not app.query_one("#go-to-run-error").display
+        assert not await action_available(app, pilot, "go-to-run-error")
 
 
 @pilot_test
@@ -109,20 +140,20 @@ async def test_positionless_d1_error_marks_failed_statement_only_and_clears_on_n
         editor.load_text("SELECT 1;\nSELECT * FROM private_missing_table;")
         await submit(pilot)
         reason = error_line(app)
-        assert "failed statement · editor line 2, column 1" in reason
+        assert "failed statement · editor line 2" in reason and "line 2, column" not in reason
         assert "private_missing_table" not in reason + str(app.query_one("#status", Static).content)
         assert not rendered_at(editor, (1, 14)).style.underline
         assert rendered_at(editor, (1, 14)).style.bgcolor != rendered_at(editor, (0, 0)).style.bgcolor
         prior = app._document_identity
         app.action_new_query()
         await pilot.pause()
-        assert not editor.has_run_highlight and not app.query_one("#go-to-run-error").display
+        assert not editor.has_run_highlight and not await action_available(app, pilot, "go-to-run-error")
         app.open_page(prior)
         await submit(pilot)
         assert editor.has_run_highlight
         assert app.select_source(parquet_source.id)
         await pilot.pause()
-        assert not editor.has_run_highlight and not app.query_one("#go-to-run-error").display
+        assert not editor.has_run_highlight and not await action_available(app, pilot, "go-to-run-error")
 
 
 @pytest.mark.parametrize("mutation", ["edit-and-undo", "identical-reload"])
@@ -155,7 +186,7 @@ async def test_async_failure_never_marks_new_revision_even_with_identical_text(d
         await pilot.pause()
         assert "Editor changed since Run" in error_line(app)
         assert "fixture-private-value" not in error_line(app)
-        assert not editor.has_run_highlight and not app.query_one("#go-to-run-error").display
+        assert not editor.has_run_highlight and not await action_available(app, pilot, "go-to-run-error")
 
 
 @pilot_test
@@ -196,7 +227,9 @@ async def test_positionless_cte_failure_identifies_last_selected_definition(d1_s
         editor.focus()
         editor.selection = Selection((0, 0), (1, len(definition)))
         await submit(pilot, "ctrl+enter")
-        assert "selected CTE (generated SQL) · editor line 2, column 1" in error_line(app)
+        reason = error_line(app)
+        assert "selected CTE (generated SQL) · editor line 2" in reason
+        assert "editor line 2, column" not in reason
 
 
 @pilot_test
@@ -210,7 +243,8 @@ async def test_expanded_function_and_dbt_errors_separate_editor_and_generated_sq
         app.editor.load_text("SELECT * FROM bad_query()")
         await submit(pilot)
         reason = error_line(app)
-        assert "expanded SQL line" in reason and "failed statement · editor line 1, column 1" in reason
+        assert "expanded SQL line" in reason and "failed statement · editor line 1" in reason
+        assert "editor line 1, column" not in reason
         assert "private_function_column" not in reason + str(app.query_one("#status", Static).content)
         assert not rendered_at(app.editor, (0, 14)).style.underline
 
@@ -222,7 +256,7 @@ async def test_expanded_function_and_dbt_errors_separate_editor_and_generated_sq
         await submit(pilot)
         reason = error_line(app)
         assert "expanded SQL line 2, column 6" in reason
-        assert "failed statement · editor line 1, column 1" in reason
+        assert "failed statement · editor lines 1" in reason and "editor line 1, column" not in reason
         assert "private_missing_relation" not in reason
         assert not rendered_at(app.editor, (1, 5)).style.underline
 

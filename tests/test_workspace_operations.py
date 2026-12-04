@@ -19,6 +19,7 @@ from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
 from tests.test_native_engine import postgres_source
 from tests.test_native_tui import async_test
+from tests.toolbar_support import action_available, choose_action
 
 
 @async_test
@@ -33,10 +34,10 @@ async def test_pages_keep_creation_order_across_open_search_proposal_and_restore
 
         first = app._document_identity
         app.editor.load_text("SELECT 'match first'")
-        app.action_new_query()
+        await choose_action(app, pilot, "query-new")
         middle = app._document_identity
         app.editor.load_text("SELECT 'middle'")
-        app.action_new_query()
+        await choose_action(app, pilot, "query-new")
         last = app._document_identity
         app.editor.load_text("SELECT 'match last'")
         app.open_page(middle)
@@ -81,7 +82,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         await pilot.pause()
         tabs = list(app.query(".pinned-page"))
         assert [(tab.name, str(tab.label)) for tab in tabs] == [(raw_id, sql), (model_id, "check.sql")]
-        assert app.query_one("#page-pin-bar").region.y == app.query_one("#dbt-editor-tools").region.bottom
+        assert app.query_one("#page-pin-bar").region.y == app.query_one("#query-toolbar").region.bottom
         assert tabs[1].has_class("selected") and str(app.query_one("#page-pin", Button).label) == "Unpin Page"
         assert await pilot.click(tabs[0])
         assert app.editor.text == sql and app.editor.cursor_location == (0, 7)
@@ -150,17 +151,14 @@ async def test_copy_live_page_to_connected_and_saved_workspaces(parquet_source, 
         sql = "-- Keep the entire page\nSELECT 42 AS answer"
         app.editor.load_text(sql)
         app.editor.move_cursor((1, 8))
-        await pilot.pause()  # The toolbar relayouts for the restored source.
-        assert await pilot.click("#page-details-toggle")
+        await pilot.pause()
+        await choose_action(app, pilot, "page-details-toggle")
         app.query_one("#page-name", Input).value = "Answer"
         app.query_one("#page-description", TextArea).load_text("Deployment check")
 
         assert not session.history
-        button = app.query_one("#copy-page-to-ws", Button)
         for key in (stage_key, prod_key):
-            if button.has_class("-active"):
-                await pilot.pause(button.active_effect_duration)
-            assert await pilot.click(button)
+            await choose_action(app, pilot, "copy-page-to-ws")
             options = app.screen.query_one("#copy-page-targets", OptionList)
             assert {option.id for option in options.options} == {stage_key, prod_key}
             options.highlighted = options.get_option_index(key)
@@ -268,13 +266,13 @@ async def test_cancel_query_keeps_lane_and_does_not_dispatch_remaining_write(d1_
         await pilot.press("ctrl+shift+f5")
         try:
             assert await asyncio.to_thread(started.wait, 5)
-            await pilot.click("#cancel-query")
-            assert session.busy and app.query_one("#cancel-query").disabled
-            app.action_run()  # Still owned by the interrupted driver call.
+            await choose_action(app, pilot, "cancel-query")
+            assert session.busy and not await action_available(app, pilot, "cancel-query")
+            await pilot.press("f5")  # Still owned by the interrupted driver call.
         finally:
             release.set()
         await app.workers.wait_for_complete()
-        assert not session.busy and not app.query_one("#cancel-query").display
+        assert not session.busy and not await action_available(app, pilot, "cancel-query")
         assert con.execute("SELECT n FROM effects").fetchall() == [(1,)]
         app.editor.load_text("SELECT 42")
         await pilot.press("f5")
