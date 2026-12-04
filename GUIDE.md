@@ -56,10 +56,11 @@ The editable installation keeps the global command on the checkout's code. Older
 installed builds can reject workspace fields written by a newer checkout; update
 the launcher before treating `workspace.json` as corrupt or moving it aside.
 
-An ordinary interactive `pugtui` launch briefly shows a black pug drawn from SQL
-statements, with a shine moving across its chrome teeth. The lettering is art;
-none of the SQL is executed. Start typing to enter the editor, or press Escape
-to skip without editing. The animation is on by default. Turn it off under
+An ordinary interactive `pugtui` launch briefly shows the winking black pug drawn
+from SQL. Its grin follows [Luna's portrait](assets/luna.png), with two close-set
+rows of silver teeth. None of the SQL is executed. Start typing to enter
+the editor, or press Escape to skip without editing. The animation is on by default.
+Turn it off under
 **Settings → General → Entry screen** to go straight to the workspace on future
 launches. An explicit project launch (`pugtui .` or `pugtui <project-directory>`)
 always opens the project directly.

@@ -8,8 +8,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 
-# The full mask samples the outline and coat tones of Luna's photo. Mirror the
-# pigments, not the SQL, so each inscription reads across the face.
+# Mirror the coat and eyes, not the SQL or the individually cut teeth.
 _FULL = (
     (".................HHHHHHHHHHHHHHHH", "SELECT 'Luna';"),
     ("............HHHHHHHHLFLLLLLHHHHHH", "SELECT coat FROM portrait;"),
@@ -27,11 +26,11 @@ _FULL = (
     ("......F..LVDFDDFKRRRKFFLFDHMMNNNS", "SELECT x AS luna FROM pug;"),
     (".........FVVDDFMFKDFLFFFFLFHHMMLS", "SELECT whiskers FROM muzzle;"),
     (".........LDVDDJQQQQQKFFFHKLFMMMLS", "SELECT smile FROM expression;"),
-    ("..........LFVDFJGQQTQQQQQQQFVHMLS", "SELECT chrome FROM silverwork;"),
-    ("...........HFVDFGGGtTQQtTQtTQQQQQ", "SELECT tooth FROM grille ORDER BY tooth;"),
-    ("............HLFVFFGGGGGGGGGGtTGtT", "SELECT shine FROM chrome WHERE polished;"),
-    ("..............HLFDDDJJJJJJJGGGGGG", "SELECT silver FROM teeth;"),
-    (".................LDDDVVDFFFJJJJJJ", "SELECT joy FROM pug;"),
+    ("..........LFVDFJGQQQQ22a55ba5775ba5775ba77ba7b7bQGJFDVFL..........", "SELECT chrome FROM silverwork;"),
+    ("...........HFVDFGQa:|:s|:es|:e:es|e*e:s|e:s|:s|sQGFDVFH...........", "SELECT tooth FROM grille ORDER BY tooth;"),
+    ("............HLFVFFG\\{-}{--}{----}{----}{-}//^^^GFFVFLH............", "SELECT shine FROM grille WHERE polished;"),
+    ("..............HLFDDJGv:|is|:s|ei:s|ies|isvwvrGJDDFLH..............", "SELECT jewels FROM teeth;"),
+    (".................LDDDVVJGrlwrlwmmrlmwrlwvGJVVDDDL.................", "SELECT joy FROM pug;"),
     ("........................LVDDDDDDV", "SELECT 'grin';"),
 )
 _COMPACT = (
@@ -44,9 +43,9 @@ _COMPACT = (
     (".LF.KFRAAFMNBB", "/*    SELECT amber;     */"),
     ("..L..KFFLHMMMS", "SELECT flat_nose;"),
     (".....KJQQFHMMS", "SELECT broad_nose;"),
-    ("......JGTQQQQQ", "SELECT silver"),
-    (".......GGGGtGT", "FROM grille;"),
-    (".........LJGGG", "SELECT 1;"),
+    ("......Ja:|sa7ba*b|:5bJ......", "SELECT jewels"),
+    (".......G^\\_{-}{-}_/^G.......", "FROM grille;"),
+    ("........GlwrlmwrlwrG........", "SELECT 1;"),
 )
 _MINI = (
     ("...LFFF", "SELECT"),
@@ -54,12 +53,30 @@ _MINI = (
     ("LFRCFNN", "folded_velvet;"),
     (".KRAFNB", "SELECT amber"),
     ("..KJQQS", "FROM eyes;"),
-    ("...GTQt", "SELECT"),
-    ("....GGG", "shine;"),
+    ("...a:|u|:_b...", "SELECT"),
+    ("....lwrlwr....", "shine;"),
 )
 
-# Letter ink on underpaint. Cold reflected light picks out the folds of the
-# black coat; the only warm pigments belong to the eyes and the inner lip.
+# Partial-cell caps and shoulders shape each crown. The joins are drawn on
+# silver, not on the mouth shadow: two teeth share an edge, never a gap.
+_MOUTH = {
+    "Q": (" ", "#a1929c on #20191f"), "J": (" ", "#a1999c on #3b3038"),
+    "G": (" ", "#d3b9bd on #704d57"),
+    "2": ("\u2582", "#a7b4c0 on #30262d"), "5": ("\u2585", "#c4cfd9 on #30262d"),
+    "7": ("\u2587", "#e0e7ed on #30262d"), "|": ("\u258f", "#596674 on #b5c2ce"),
+    "a": ("\u25e2", "#bfccd7 on #30262d"), "b": ("\u25e3", "#a5b2bd on #30262d"),
+    "s": (" ", "on #abb8c5"), "e": (" ", "on #d7e0e7"),
+    ":": ("\u2234", "#eef5fa on #cdd8e2"), "*": ("+", "#f9fcff on #c4d1dd"),
+    "i": ("\u00b7", "#e1eaf2 on #b2bfca"),
+    "^": ("\u2594", "#493d46 on #aebcc8"), "u": ("\u2581", "#493d46 on #d3dde5"),
+    "_": ("\u2582", "#493d46 on #acbac7"),
+    "{": ("\u2570", "#697581 on #c3cfd9"), "}": ("\u256f", "#697581 on #b9c6d1"),
+    "-": ("\u2500", "#697581 on #d2dde5"),
+    "\\": ("\u2572", "#493d46 on #bcc9d4"), "/": ("\u2571", "#493d46 on #bcc9d4"),
+    "v": ("\u2586", "#3b2e36 on #a7b5c2"), "w": ("\u2584", "#3b2e36 on #b5c2cd"),
+    "m": ("\u2582", "#3b2e36 on #c6d1da"),
+    "l": ("\u25e5", "#aebcc8 on #3b2e36"), "r": ("\u25e4", "#bfccd6 on #3b2e36"),
+}
 _INK = {key: Style.parse(colors) for key, colors in {
     "K": "#616b77 on #101216", "V": "#67717d on #17191f",
     "D": "#74808c on #20232a", "F": "#85919d on #30363e",
@@ -68,26 +85,30 @@ _INK = {key: Style.parse(colors) for key, colors in {
     "P": "#87939e on #12161b", "C": "bold #35465b on #dfedfc",
     "N": "#818b97 on #21262e", "B": "#5f6875 on #090b10",
     "M": "#9ba4ab on #3f444a", "S": "#6b7680 on #24292d",
-    "Q": "#a1929c on #20191f", "J": "#a1999c on #3b3038",
-    "G": "#d3b9bd on #704d57",
-    "T": "bold #283946 on #a6b7c1", "t": "#e0e9ed on #627681",
-    "*": "bold #354754 on #d5e2e8", "+": "#263843 on #91a7b4",
+    **{key: colors for key, (_, colors) in _MOUTH.items()},
 }.items()}
+_FACETS = ":*i"
+_GLINT = Style.parse("bold #ffffff on #dbe7f0")
 
 type _Plate = tuple[tuple[str, str], ...]
 
 
 @cache
-def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int, int, str]]]:
+def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int, int]]]:
     """Set the fixed lettering; record only the cells the animator can touch."""
     width = len(plate[0][0]) * 2
     catchlight_row = next(y for y, (mask, _) in enumerate(plate) if 'C' in mask)
     face = Text(no_wrap=True, overflow="crop")
     eye = []
-    teeth = []
-    for y, (half, sql) in enumerate(plate):
-        mask = half + half[::-1]
+    facets = []
+    for y, (stencil, sql) in enumerate(plate):
         letters = sql.center(width)
+        if len(stencil) == width:
+            mask = stencil
+            letters = "".join(_MOUTH[key][0] if key in _MOUTH else char
+                              for key, char in zip(mask, letters, strict=True))
+        else:
+            mask = stencil + stencil[::-1]
         start = 0
         for x, key in enumerate(mask):
             if key != mask[start]:
@@ -96,21 +117,21 @@ def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int
             offset = y * (width + 1) + x
             if x >= width // 2 and key in "RAPC":
                 eye.append((offset, y - catchlight_row))
-            elif key in "Tt":
-                teeth.append((offset, x, key))
+            elif key in _FACETS:
+                facets.append((offset, x))
         face.append(letters[start:], _INK.get(mask[start]))
         face.append("\n")
     if plate is not _MINI:
         face.append("\n")
     face.append("PUGTUI".center(width), style="bold")
-    return face, eye, teeth
+    return face, eye, facets
 
 
 def _portrait(width: int, height: int, frame: int = 0) -> Text:
     plate = _FULL if width >= 66 and height >= 24 else (
         _COMPACT if width >= 28 and height >= 14 else _MINI
     )
-    face, eye, teeth = _engrave(plate)
+    face, eye, facets = _engrave(plate)
     image = face.copy()
     # Close one lid from the brow down, hold, then reopen. The dark lash
     # stays visible between the two planes of fur when the eye is shut.
@@ -122,10 +143,9 @@ def _portrait(width: int, height: int, frame: int = 0) -> Text:
                 image.stylize(_INK[key], offset, offset + 1)
     width = len(plate[0][0]) * 2
     glint = width // 4 + frame * width // 50
-    for offset, x, metal in teeth:
-        # A narrow reflection crosses the crown, then its darker bevel.
-        if x + (metal == "t") == glint:
-            image.stylize(_INK["*" if metal == "T" else "+"], offset, offset + 1)
+    for offset, x in facets:
+        if x == glint:
+            image.stylize(_GLINT, offset, offset + 1)
     return image
 
 
