@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from d8r.ai.client import AIConfig
-from d8r.completion.context import analyze, command_span
-from d8r.completion.engine import complete, function_insertion
-from d8r.sql import ColumnDef, FnDef, SchemaContext, TableDef
-from d8r.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
-from d8r.tui.session import Session
+from pugtui.ai.client import AIConfig
+from pugtui.completion.context import analyze, command_span
+from pugtui.completion.engine import complete, function_insertion
+from pugtui.sql import ColumnDef, FnDef, SchemaContext, TableDef
+from pugtui.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
+from pugtui.tui.session import Session
 
 pytestmark = pytest.mark.intellisense
 

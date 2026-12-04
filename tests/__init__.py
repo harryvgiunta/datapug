@@ -1,1 +1,1 @@
-"""Test package for the D8R engine."""
+"""Test package for the PUGTUI engine."""

@@ -10,10 +10,14 @@ from uuid import uuid4
 
 import pytest
 
-from d8r import credentials, storage
-from d8r.ai.client import AIConfig
-from d8r.credentials import CredentialError, CredentialVault
-from d8r.storage import MemoryStore, SettingsStore, WorkspaceStore
+from pugtui import credentials, storage
+from pugtui.ai.client import AIConfig
+from pugtui.credentials import CredentialError, CredentialVault
+from pugtui.storage import MemoryStore, SettingsStore, WorkspaceStore
+
+
+# Old app identities are negative controls, never aliases for this package.
+FOREIGN_NAMESPACES = ("d8r", "pgtui")
 
 
 def profile(password="postgres-secret", **changes):
@@ -37,27 +41,29 @@ def locked_backend(monkeypatch):
     monkeypatch.setattr(credentials, "_secure_backend", unavailable)
 
 
-def test_data_directory_is_independent(tmp_path, monkeypatch):
-    monkeypatch.delenv("PGTUI_DATA_DIR", raising=False)
-    monkeypatch.setenv("D8R_DATA_DIR", str(tmp_path / "original"))
+@pytest.mark.parametrize("foreign", FOREIGN_NAMESPACES)
+def test_data_directory_is_independent(tmp_path, monkeypatch, foreign):
+    monkeypatch.delenv("PUGTUI_DATA_DIR", raising=False)
+    monkeypatch.setenv(f"{foreign.upper()}_DATA_DIR", str(tmp_path / "original"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    assert storage.data_directory() == tmp_path / ".pgtui"
-    assert MemoryStore().path.parent == tmp_path / ".pgtui"
-    assert not (tmp_path / ".pgtui").exists()
-    monkeypatch.setenv("PGTUI_DATA_DIR", str(tmp_path / "isolated"))
+    assert storage.data_directory() == tmp_path / ".pugtui"
+    assert MemoryStore().path.parent == tmp_path / ".pugtui"
+    assert not (tmp_path / ".pugtui").exists()
+    monkeypatch.setenv("PUGTUI_DATA_DIR", str(tmp_path / "isolated"))
     assert storage.data_directory() == tmp_path / "isolated"
 
 
-def test_vault_namespace_never_reads_original_entries(tmp_path, credential_backend):
+@pytest.mark.parametrize("foreign", FOREIGN_NAMESPACES)
+def test_vault_namespace_never_reads_original_entries(tmp_path, credential_backend, foreign):
     reference = "a" * 32
     canonical = os.path.normcase(str(tmp_path.resolve()))
     digest = hashlib.sha256(os.fsencode(canonical)).hexdigest()
-    original = (f"d8r:{digest}:{reference}", "credential")
+    original = (f"{foreign}:{digest}:{reference}", "credential")
     credential_backend.values[original] = "original-secret"
     vault = CredentialVault(tmp_path)
     assert vault.get(reference) is None
     saved = vault.put("fork-secret")
-    assert (f"pgtui:{digest}:{saved}", "credential") in credential_backend.values
+    assert (f"pugtui:{digest}:{saved}", "credential") in credential_backend.values
     vault.delete(saved)
     assert credential_backend.values == {original: "original-secret"}
 
@@ -618,8 +624,8 @@ def test_workspace_rejects_invalid_chat_overrides(tmp_path, field, value):
 
 
 def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeypatch):
-    from d8r.ai.client import AIUsage
-    from d8r.tui.session import Session
+    from pugtui.ai.client import AIUsage
+    from pugtui.tui.session import Session
 
     session = Session(data_dir=tmp_path)
     key = session.source_key()

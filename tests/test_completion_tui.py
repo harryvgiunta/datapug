@@ -8,12 +8,12 @@ from functools import wraps
 import pytest
 from textual.widgets import Input, OptionList, Static, Tree
 
-from d8r.ai import sql_completion
-from d8r.ai.client import AIConfig, AIUsage
-from d8r.ai.sql_completion import AICompletion
-from d8r.tui.app import D8RApp
-from d8r.tui.palette import CommandPalette
-from d8r.tui.session import Session
+from pugtui.ai import sql_completion
+from pugtui.ai.client import AIConfig, AIUsage
+from pugtui.ai.sql_completion import AICompletion
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.palette import CommandPalette
+from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 pytestmark = pytest.mark.intellisense
@@ -51,7 +51,7 @@ async def load_editor(app, pilot, document, cursor):
 ])
 @async_test
 async def test_absolute_spans_suffixes_and_single_undo(parquet_source, document, cursor, insert, expected):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, cursor)
         await pilot.press("ctrl+space")
@@ -70,7 +70,7 @@ async def test_absolute_spans_suffixes_and_single_undo(parquet_source, document,
 
 @async_test
 async def test_typing_select_star_opens_from_completion(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(120, 35)) as pilot:
         await load_editor(app, pilot, "", (0, 0))
         await pilot.press(*"SELECT", "space", "*")
@@ -88,7 +88,7 @@ async def test_typing_select_star_opens_from_completion(parquet_source):
 @async_test
 async def test_column_first_completion_and_auto_complete_preferences(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 35)) as pilot:
         async def first_column():
             await load_editor(app, pilot, "SELECT ", (0, 7))
@@ -146,7 +146,7 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
 @async_test
 async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     prefix = ("WITH picked AS (SELECT d.label FROM data d),\n"
               "other AS (SELECT d.id FROM data d)\nSELECT ")
     async with app.run_test(size=(140, 45)) as pilot:
@@ -186,7 +186,7 @@ async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_
 
 @async_test
 async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "WITH picked ", (0, 12))
         await pilot.press("ctrl+space", "enter", "s", "e", "l", "enter")
@@ -205,7 +205,7 @@ async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_sour
 @pytest.mark.parametrize("body_first", [False, True])
 @async_test
 async def test_nested_with_opens_completion_in_next_cte_body(parquet_source, body_first):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     first = ("with\n(\n    SELECT d.id, d.label FROM data AS d\n) as prior" if body_first else
              "WITH prior AS (WITH nested AS (SELECT id, label FROM data) SELECT * FROM nested)")
     document = first + ",\nstuffy as "
@@ -238,7 +238,7 @@ async def test_local_only_signature_and_stable_highlight(parquet_source, monkeyp
         return ()
 
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SELECT l FROM data", (0, 8))
         await pilot.press("a")
@@ -265,9 +265,9 @@ async def test_local_only_signature_and_stable_highlight(parquet_source, monkeyp
 
 @async_test
 async def test_escape_from_closed_palette_keeps_commands_but_not_sql_completion(parquet_source):
-    from d8r.tui.settings import SettingsScreen
+    from pugtui.tui.settings import SettingsScreen
 
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SEL", (0, 3))
         app.palette.close()  # A hidden popup doesn't mean completion was muted.
@@ -297,7 +297,7 @@ async def test_escape_from_closed_palette_keeps_commands_but_not_sql_completion(
 async def test_escape_mutes_history_and_queued_sync_together(parquet_source):
     session = configured(parquet_source)
     assert session.run("SELECT 42").ok
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SEL", (0, 3))
         await pilot.press("ctrl+space")
@@ -314,9 +314,9 @@ async def test_escape_mutes_history_and_queued_sync_together(parquet_source):
 @pytest.mark.parametrize("action,delta", [("completion_accept", 0), ("completion_previous", -1), ("completion_next", 1)])
 @async_test
 async def test_space_binding_only_handles_visible_suggestions(parquet_source, action, delta):
-    from d8r.tui.settings import SettingsScreen
+    from pugtui.tui.settings import SettingsScreen
 
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.press("ctrl+comma", "end", "right")
         settings = app.screen
@@ -365,7 +365,7 @@ async def test_quality_function_table_then_column_completion(request, source_fix
     source = request.getfixturevalue(source_fixture)
     session = Session({source.id: source})
     session.install_quality_functions()
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     document = f"SELECT * FROM dq_missing_percent({table[:2]});"
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len(document) - 2))
@@ -403,7 +403,7 @@ async def test_query_tab_indents_even_with_a_visible_proposal(parquet_source, mo
         return (AICompletion("label", "Complete the column name"),)
 
     monkeypatch.setattr(sql_completion, "complete_sql", suggest)
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     original = "SELECT d.la FROM data d"
     caret = (0, len("SELECT d.la"))
     async with app.run_test(size=(120, 40)) as pilot:
@@ -432,7 +432,7 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
 
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
     session = configured(parquet_source, ai_allow_schema_refreshes=False, ai_auto_accept=True)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     original = "SELECT la FROM data"
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, original, (0, 9))
@@ -474,7 +474,7 @@ async def test_automatic_ai_only_after_real_typing_idle(parquet_source, monkeypa
                             dialect="duckdb", cursor=[0, 9])
     session = Session({parquet_source.id: parquet_source})
     assert session.ai_completion
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.pause(0.85)
         assert app.editor.text == "SELECT la FROM data"
@@ -530,7 +530,7 @@ async def test_late_ai_response_is_never_published(parquet_source, monkeypatch, 
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
     keys = {"completion_toggle": "f2"} if change == "escape-after-rebind" else {}
     session = configured(parquet_source, ai_completion=change == "automatic-off", completion_keys=keys)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SELECT la FROM data", (0, 9))
         await pilot.press("ctrl+shift+space")
@@ -600,7 +600,7 @@ async def test_function_parameters_invalidate_ai_and_keep_query_isolated(parquet
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
     session = configured(parquet_source)
     session.register(d1_source, activate=False)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SELECT id FROM data", (0, 7))
         app.action_query_to_fn()
@@ -637,7 +637,7 @@ async def test_provider_errors_are_sanitized_and_exit_cancels(parquet_source, mo
         raise RuntimeError("secret-api-key https://user:password@provider.invalid/private")
 
     monkeypatch.setattr(sql_completion, "complete_sql", failing)
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SELECT la FROM data", (0, 9))
         await pilot.press("ctrl+shift+space")
@@ -672,7 +672,7 @@ async def test_d1_forward_cte_never_requests_physical_distinct_values(d1_source,
         return [], False
 
     monkeypatch.setattr(session, "distinct_values", distinct)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         async def request(document):
             await load_editor(app, pilot, document, (0, len(document)))
@@ -694,7 +694,7 @@ async def test_cached_local_completion_remains_available_while_query_busy(parque
         raise AssertionError("Completion must not acquire a database connection")
 
     monkeypatch.setattr(session, "distinct_values", forbidden)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         session.busy = "Query running"
         await load_editor(app, pilot, "SEL", (0, 3))
@@ -715,7 +715,7 @@ async def test_cached_local_completion_remains_available_while_query_busy(parque
 ])
 @async_test
 async def test_accepting_existing_call_enters_arguments_without_duplication(parquet_source, document):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, 9))
         await pilot.press("ctrl+space")
@@ -738,7 +738,7 @@ async def test_long_ai_preview_scrolls_without_focus_or_hidden_acceptance(parque
     async def provider(*args, **kwargs):
         return (AICompletion(insertion, "Multiline SQL continuation"),)
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     document = "SELECT la FROM data\n" + "\n".join("-- remaining document" for _ in range(50))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, 9))
@@ -781,10 +781,10 @@ async def select_tree_node(app, pilot, node):
 @pytest.mark.parametrize("source_fixture", ["parquet_source", "d1_source"])
 @async_test
 async def test_explorer_table_acceptance_uses_identity_and_native_alias(request, source_fixture):
-    from d8r.sql import relation_parts
+    from pugtui.sql import relation_parts
     source = request.getfixturevalue(source_fixture)
     session = Session({source.id: source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     table = session.schema.tables[0]
     name = relation_parts(table.name, dialect=source.dialect)[-1]
     document = "SELECT * FROM " + name[:2]
@@ -803,7 +803,7 @@ async def test_explorer_table_acceptance_uses_identity_and_native_alias(request,
 @async_test
 async def test_explorer_column_uses_caret_statement_not_prior_alias(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     document = "SELECT a.id FROM data a;\nSELECT  FROM data b"
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (1, len("SELECT ")))
@@ -822,8 +822,8 @@ async def test_explorer_column_uses_caret_statement_not_prior_alias(parquet_sour
 
 @async_test
 async def test_explorer_qualified_postgres_table_keeps_schema_prefix(postgres_source):
-    from d8r.engine import execute_sql, refresh_source_schema
-    from d8r.sql import relation_parts, quote_identifier
+    from pugtui.engine import execute_sql, refresh_source_schema
+    from pugtui.sql import relation_parts, quote_identifier
     source = postgres_source
     execute_sql(source, "CREATE TEMP TABLE explorer_probe(id INTEGER)")
     execute_sql(source, "INSERT INTO explorer_probe VALUES (42)")
@@ -832,7 +832,7 @@ async def test_explorer_qualified_postgres_table_keeps_schema_prefix(postgres_so
     table = session.schema.table_by_name("explorer_probe")
     namespace = relation_parts(table.name)[0]
     document = "SELECT * FROM " + quote_identifier(namespace) + ".expl"
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len(document)))
         tree = app.query_one("#schema-tree", Tree)
@@ -845,7 +845,7 @@ async def test_explorer_qualified_postgres_table_keeps_schema_prefix(postgres_so
 
 @async_test
 async def test_typed_join_keyword_and_default_alias_acceptance(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     document = "SELECT * FROM data d "
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len(document)))
@@ -858,7 +858,7 @@ async def test_typed_join_keyword_and_default_alias_acceptance(parquet_source):
 
 @async_test
 async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     document = "SELECT c FROM data c"
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len("SELECT c")))
@@ -877,8 +877,8 @@ async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
 
 @async_test
 async def test_accept_table_projection_and_join_predicate_chain():
-    from d8r.engine import DataSource
-    from d8r.sql import ColumnDef, ForeignKey, RoutineDef, relation_name
+    from pugtui.engine import DataSource
+    from pugtui.sql import ColumnDef, ForeignKey, RoutineDef, relation_name
 
     history = relation_name("comp", "history")
     calendar = relation_name("core", "emp_calendar_latest")
@@ -890,7 +890,7 @@ async def test_accept_table_projection_and_join_predicate_chain():
                                                 ColumnDef("position", "text"))},
     }, routines=(RoutineDef("pg_catalog.aclexplode", ("aclitem[]",), "record", kind="table"),
                  RoutineDef("pg_catalog.count", ("any",), "bigint", kind="aggregate")))
-    app = D8RApp(Session({source.id: source}))
+    app = PugTUIApp(Session({source.id: source}))
 
     async def accept(pilot, predicate):
         assert app.palette.is_open and app.palette.suggestions_visible
@@ -943,7 +943,7 @@ async def test_accept_table_projection_and_join_predicate_chain():
 
 @async_test
 async def test_grouping_hint_and_full_qualified_star_group_acceptance(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     document = "SELECT d.*, count(*) AS n FROM data d"
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len(document)))
@@ -963,7 +963,7 @@ async def test_grouping_hint_and_full_qualified_star_group_acceptance(parquet_so
 
 @async_test
 async def test_sql_colors_refresh_on_edit_undo_redo_and_load(parquet_source):
-    app = D8RApp(configured(parquet_source))
+    app = PugTUIApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "SELECT 1", (0, 6))
 
@@ -987,15 +987,15 @@ async def test_sql_colors_refresh_on_edit_undo_redo_and_load(parquet_source):
 @pytest.mark.parametrize("lead", ["", "SELECT * FROM "])
 @async_test
 async def test_schema_prefix_enter_narrows_postgres_popup(lead):
-    from d8r.engine.datasources import DataSource
-    from d8r.sql import ColumnDef, relation_name
+    from pugtui.engine.datasources import DataSource
+    from pugtui.sql import ColumnDef, relation_name
 
     recruiter = relation_name("hrdw", "recruiter")
     in_schema = {relation_name("recruiting", name) for name in ("applications", "candidates")}
     source = DataSource("postgres", "PostgreSQL", "", "disconnected", "postgres",
                         datasets={name: {"rows": None, "columns": (ColumnDef("id", "integer"),)}
                                   for name in sorted(in_schema | {recruiter})})
-    app = D8RApp(Session({source.id: source}))
+    app = PugTUIApp(Session({source.id: source}))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, lead, (0, len(lead)))
         await pilot.press(*"recrui")
@@ -1021,8 +1021,8 @@ async def test_schema_prefix_enter_narrows_postgres_popup(lead):
 @async_test
 async def test_postgres_table_first_typing_needs_no_manual_completion(postgres_source, scenario):
     from uuid import uuid4
-    from d8r.engine import execute_sql, refresh_source_schema
-    from d8r.sql import relation_name
+    from pugtui.engine import execute_sql, refresh_source_schema
+    from pugtui.sql import relation_name
 
     namespace = "etl_" + uuid4().hex
     relation = relation_name(namespace, "dataset_symbol")
@@ -1031,7 +1031,7 @@ async def test_postgres_table_first_typing_needs_no_manual_completion(postgres_s
         execute_sql(postgres_source, f"CREATE TABLE {relation} (id integer)")
         refresh_source_schema(postgres_source)
         session = Session({postgres_source.id: postgres_source})
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(140, 45)) as pilot:
             await pilot.pause()
             prefix = "SELECT 1; " if scenario == "after_semicolon" else ""

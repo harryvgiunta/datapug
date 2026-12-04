@@ -6,11 +6,11 @@ import threading
 import httpx
 import pytest
 
-from d8r.engine import (EngineError, add_d1_source, cancel_source, close_source,
+from pugtui.engine import (EngineError, add_d1_source, cancel_source, close_source,
                         column_values, execute_sql, refresh_source_schema,
                         sample_rows, transaction_open)
-from d8r.engine import d1api
-from d8r.sql import relation_name
+from pugtui.engine import d1api
+from pugtui.sql import relation_name
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME
 
 

@@ -1,6 +1,6 @@
-# Contributing to PGTUI
+# Contributing to PUGTUI
 
-PGTUI is an early-alpha terminal SQL workspace, built with substantial AI help.
+PUGTUI is an early-alpha terminal SQL workspace, built with substantial AI help.
 It is free, MIT-licensed, and will stay free. Users, bug reports, documentation fixes,
 and focused code contributions are welcome. You do not need to contribute code to help.
 
@@ -24,25 +24,24 @@ Do not restore the old query DSL, generic database adapters, or a local SQLite-f
 Include:
 
 1. What you expected and what happened.
-2. Your OS, terminal/multiplexer, Python version, and PGTUI commit.
+2. Your OS, terminal/multiplexer, Python version, and PUGTUI commit.
 3. Source type and database version, if relevant.
 4. The smallest reproducible steps, including caret position for completion bugs.
 5. Synthetic SQL/schema or a redacted screenshot when useful.
 
 Never attach connection passwords, D1 tokens, AI API keys, connection strings with
-secrets, private query results, or your entire PGTUI state directory. SQL, page drafts,
+secrets, private query results, or your entire PUGTUI state directory. SQL, page drafts,
 history, and chats can contain sensitive information even when credentials are masked.
 Use a restricted database role: manual SQL can modify data and schema.
 
 ## Local setup
 
-Install Python 3.13+ and [uv](https://docs.astral.sh/uv/), then clone the repository:
+Install Python 3.13+ and [uv](https://docs.astral.sh/uv/). From the root of a
+checkout of the `PugTUI` branch, run:
 
 ```sh
-git clone https://github.com/harryvgiunta/pgtui.git
-cd pgtui
 uv sync --locked
-uv run pgtui
+uv run pugtui
 ```
 
 For a pull request, fork the repository on GitHub and push a branch to your fork.
@@ -63,7 +62,7 @@ This covers native scopes and ranking, dbt argument and suffix edits, and actual
 keystrokes in the Textual editor. The typing traces accept visible items with
 the configured accept key and check the resulting SQL, caret, next popup, and undo behavior.
 The default CI suite collects these same tests. Optional live PostgreSQL cases
-use `PGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
+use `PUGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
 
 On pushes and pull requests, CI uses Python 3.13 and `uv sync --locked`.
 It gates the default suite, including Textual Pilot, temporary Parquet, and the
@@ -74,7 +73,7 @@ credentials.
 CI also gates the AI stream contract with the locked Pyright checker:
 
 ```sh
-uv run --locked pyright d8r/ai/client.py d8r/ai/dbt_setup.py d8r/ai/page_details.py d8r/ai/sql_completion.py tests/test_ai_client.py
+uv run --locked pyright pugtui/ai/client.py pugtui/ai/dbt_setup.py pugtui/ai/page_details.py pugtui/ai/sql_completion.py tests/test_ai_client.py
 ```
 
 This checks the transport, dbt setup, page details, inline SQL completion, and
@@ -84,7 +83,7 @@ diagnostics remain enabled for the whole workspace.
 
 The separate PostgreSQL job starts the isolated Compose service, which builds
 the checksummed PostgreSQL 18.7 source using `postgres.Dockerfile` rather than
-depending on a published `postgres:18.7` tag. With `PGTUI_TEST_POSTGRES_DSN` set
+depending on a published `postgres:18.7` tag. With `PUGTUI_TEST_POSTGRES_DSN` set
 to your own **isolated test database**, run the same PostgreSQL-focused selection:
 
 ```sh
@@ -111,4 +110,4 @@ Keep regression tests deterministic and focused on behavior, not implementation 
   behavior, and report what you actually verified; generated code is not proof.
 - Preserve the original MIT copyright and license notices.
 
-The internal Python package is `d8r`; the public application and command are `pgtui`.
+The distribution, Python package, and installed command are all named `pugtui`.

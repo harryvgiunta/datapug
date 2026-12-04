@@ -2,9 +2,9 @@ from dataclasses import replace
 
 import pytest
 
-from d8r.formatting import DEFAULT_FORMATTING
-from d8r.sql import lex_sql
-from d8r.tui.sql_layout import format_sql, layout_edits
+from pugtui.formatting import DEFAULT_FORMATTING
+from pugtui.sql import lex_sql
+from pugtui.tui.sql_layout import format_sql, layout_edits
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "duckdb", "sqlite"])

@@ -6,8 +6,8 @@ import asyncio
 import pytest
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
 
@@ -28,7 +28,7 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
 
     async def scenario():
         session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(110, 36)) as pilot:
             badge = app.query_one("#git-status", Button)
             assert not badge.display
@@ -85,7 +85,7 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
     put(root, "models/current.sql", "select 2\n")
 
     async def scenario():
-        app = D8RApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
+        app = PugTUIApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
         async with app.run_test(size=(160, 55)) as pilot:
             app.open_dbt_file(str(root), "models/current.sql")
             await pilot.pause()
@@ -121,7 +121,7 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
     plain_project = project(tmp_path)
 
     async def scenario():
-        app = D8RApp(workspace(tmp_path))
+        app = PugTUIApp(workspace(tmp_path))
         async with app.run_test(size=(80, 24)) as pilot:
             assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
             await app.workers.wait_for_complete()

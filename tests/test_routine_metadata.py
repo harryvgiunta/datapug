@@ -6,12 +6,12 @@ import os
 
 import pytest
 
-from d8r.engine import execute_sql, refresh_source_schema, transaction_open
-from d8r.engine import datasources
-from d8r.engine.datasources import DataSource, EngineError
-from d8r.sql import ColumnDef, RoutineDef, SchemaContext, relation_name, relation_parts
-from d8r.tui import session as session_module
-from d8r.tui.session import Session
+from pugtui.engine import execute_sql, refresh_source_schema, transaction_open
+from pugtui.engine import datasources
+from pugtui.engine.datasources import DataSource, EngineError
+from pugtui.sql import ColumnDef, RoutineDef, SchemaContext, relation_name, relation_parts
+from pugtui.tui import session as session_module
+from pugtui.tui.session import Session
 
 
 def named(source, name):
@@ -149,9 +149,9 @@ def test_d1_and_disconnected_sources_publish_no_server_routines(d1_source):
 
 @pytest.fixture
 def postgres_routine_source():
-    dsn = os.environ.get("PGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PGTUI_TEST_POSTGRES_DSN for native PostgreSQL routine discovery")
+        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN for native PostgreSQL routine discovery")
     import psycopg
 
     with psycopg.connect(dsn, autocommit=True) as con:
@@ -238,7 +238,7 @@ def test_postgres_catalog_failure_preserves_user_transaction(postgres_routine_so
 
 
 def test_postgres_declared_enums_complete_without_reading_rows(postgres_routine_source):
-    from d8r.completion.engine import complete
+    from pugtui.completion.engine import complete
     source = postgres_routine_source
     source.con.execute("""
         CREATE TYPE pg_temp.completion_state AS ENUM ('ready', 'can''t');

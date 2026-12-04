@@ -9,13 +9,13 @@ import httpx
 import pytest
 from textual.widgets import Button, Static, TabbedContent, TextArea, Tree
 
-from d8r.ai import client
-from d8r.ai.dbt import DbtAIContext
-from d8r.ai.dbt_move import requested_file_move
-from d8r.dbt import DbtError
-from d8r.dbt_files import DbtFile
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.ai import client
+from pugtui.ai.dbt import DbtAIContext
+from pugtui.ai.dbt_move import requested_file_move
+from pugtui.dbt import DbtError
+from pugtui.dbt_files import DbtFile
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 from tests.test_dbt_exchange import project, put
 
@@ -36,7 +36,7 @@ def project_app(tmp_path, home):
     session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
     session.update_settings(ai=client.AIConfig(base_url="http://localhost:9999/v1", model="test"),
                             remember_ai_key=False, ai_auto_accept=True)
-    return D8RApp(session)
+    return PugTUIApp(session)
 
 
 async def send(app, pilot, prompt):

@@ -1,5 +1,5 @@
 [project]
-name = "pgtui"
+name = "pugtui"
 version = "0.1.0"
 description = "A keyboard-first PostgreSQL and Cloudflare D1 terminal IDE with DuckDB for local Parquet"
 requires-python = ">=3.13"
@@ -34,7 +34,7 @@ Issues = "https://github.com/harryvgiunta/pgtui/issues"
 Contributing = "https://github.com/harryvgiunta/pgtui/blob/main/CONTRIBUTING.md"
 
 [project.scripts]
-pgtui = "d8r.tui.app:main"
+pugtui = "pugtui.tui.app:main"
 
 [dependency-groups]
 dev = [
@@ -47,11 +47,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["d8r"]
+packages = ["pugtui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "postgres: requires an isolated PostgreSQL database (PGTUI_TEST_POSTGRES_DSN)",
+    "postgres: requires an isolated PostgreSQL database (PUGTUI_TEST_POSTGRES_DSN)",
     "intellisense: offline completion scopes, ranked edits, and real editor typing workflows",
 ]

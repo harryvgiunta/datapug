@@ -8,18 +8,18 @@ from rich.text import Text
 from textual import events
 from textual.widgets import OptionList, Tree
 
-from d8r.dbt_analysis import analyze_file, analyze_native_sql
-from d8r.dbt_column_rename import plan_column_rename
-from d8r.dbt_files import DbtFiles
-from d8r.dbt_index import DbtIndex
-from d8r.dbt_rename import apply_rename
-from d8r.engine import refresh_source_schema
-from d8r.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
-from d8r.tui.app import D8RApp
-from d8r.tui.dbt_authoring import DbtProblems
-from d8r.tui.dbt_model_completion import complete_dbt
-from d8r.tui.query_editor import RelationHover
-from d8r.tui.session import Session
+from pugtui.dbt_analysis import analyze_file, analyze_native_sql
+from pugtui.dbt_column_rename import plan_column_rename
+from pugtui.dbt_files import DbtFiles
+from pugtui.dbt_index import DbtIndex
+from pugtui.dbt_rename import apply_rename
+from pugtui.engine import refresh_source_schema
+from pugtui.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.dbt_authoring import DbtProblems
+from pugtui.tui.dbt_model_completion import complete_dbt
+from pugtui.tui.query_editor import RelationHover
+from pugtui.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.test_dbt_workspace import open_home
 
@@ -171,7 +171,7 @@ def test_typing_source_arguments_shows_project_names_without_accepting_macro(tmp
     head, tail = 'select * from ', ") }} as s\nwhere s.status = 'active'"
     path = 'models/report.sql'
     put(home, path, head + tail)
-    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:
@@ -210,7 +210,7 @@ def test_jinja_left_join_completes_each_alias_before_where(tmp_path, request, so
     source_call = "{{ source('landing','orders') }}"
     head = f'WITH joined AS (\r\nSELECT x.{field}\r\nFROM {source_call} x\r\nLEFT JOIN {source_call} y\r\nON '
     tail = f'\r\nWHERE x.{field} > 0\r\n) SELECT * FROM joined'
-    app = D8RApp(Session({native.id: native}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({native.id: native}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:
@@ -327,7 +327,7 @@ def test_ref_popup_accept_is_one_edit_and_leaves_caret_ready_to_join(tmp_path, p
     path = 'models/report.sql'
     head, tail = "select * from {{ ref('sa", ') }\nwhere true'
     put(home, path, head + tail)
-    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:
@@ -360,7 +360,7 @@ def test_later_diagnostics_are_reachable_in_lineage_and_problems(tmp_path, d1_so
     home = project(tmp_path)
     path = 'models/crowded.sql'
     put(home, path, sql)
-    app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(145, 55)) as pilot:
@@ -419,7 +419,7 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
     columns: [{name: declared_integer, data_type: INTEGER}]
 ''')
     orphan_file = put(home, 'models/orphans.yml', 'models: [{name: missing_one}, {name: missing_two}]\n')
-    app = D8RApp(Session({native.id: native}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({native.id: native}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(145, 55)) as pilot:
@@ -536,7 +536,7 @@ def test_with_prefixed_write_inspects_cte_without_replacing_query_output():
 
 
 def test_native_feedback_publishes_without_dbt_or_network(tmp_path, d1_source, d1_harness):
-    app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:
@@ -571,7 +571,7 @@ def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parq
     report = "SELECT * FROM {{ ref('upstream') }}\n"
     put(home, 'models/upstream.sql', model)
     put(home, 'models/report.sql', report)
-    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(150, 60)) as pilot:
@@ -643,8 +643,8 @@ def test_hover_f12_and_ctrl_click_share_indexed_local_definitions(tmp_path, parq
     sql = ("select * from {{ ref('colors') }}\nunion all select * from {{ ref('orders', v=1) }}\n"
            "union all select * from {{ ref('ignored') }}\n")
     put(home, report, sql)
-    monkeypatch.setattr('d8r.dbt.render_template', lambda *a, **k: pytest.fail('Navigation rendered project Jinja'))
-    app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    monkeypatch.setattr('pugtui.dbt.render_template', lambda *a, **k: pytest.fail('Navigation rendered project Jinja'))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(150, 60)) as pilot:
@@ -698,7 +698,7 @@ def test_hover_f12_and_ctrl_click_share_indexed_local_definitions(tmp_path, parq
 
 
 def test_native_cte_hover_and_selection_show_definition_without_querying_d1(tmp_path, d1_source, d1_harness):
-    app = D8RApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:

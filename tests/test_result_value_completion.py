@@ -5,10 +5,10 @@ from threading import Event
 
 import pytest
 
-from d8r.completion.engine import complete
-from d8r.sql import relation_name
-from d8r.tui import session as session_module
-from d8r.tui.session import Session
+from pugtui.completion.engine import complete
+from pugtui.sql import relation_name
+from pugtui.tui import session as session_module
+from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 

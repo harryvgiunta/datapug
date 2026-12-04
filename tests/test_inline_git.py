@@ -7,12 +7,12 @@ from textual.app import App, ComposeResult
 from rich.cells import cell_len
 from textual.geometry import Offset
 
-from d8r.dbt import DbtError
-from d8r.dbt_files import DbtFiles
-from d8r.dbt_git import git_diff, inline_changes, inline_git_baseline
-from d8r.tui import inline_git
-from d8r.tui.inline_git import InlineGit
-from d8r.tui.query_editor import QueryTextArea
+from pugtui.dbt import DbtError
+from pugtui.dbt_files import DbtFiles
+from pugtui.dbt_git import git_diff, inline_changes, inline_git_baseline
+from pugtui.tui import inline_git
+from pugtui.tui.inline_git import InlineGit
+from pugtui.tui.query_editor import QueryTextArea
 
 
 class EditorApp(App):

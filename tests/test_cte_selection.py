@@ -6,10 +6,10 @@ from contextlib import closing
 import pytest
 from textual.widgets.text_area import Selection
 
-from d8r.cte_selection import selected_cte_query
-from d8r.sql import SqlError
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.cte_selection import selected_cte_query
+from pugtui.sql import SqlError
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 
 
 def selected(text, highlight, dialect="postgres", *, last=False, dbt=False):
@@ -132,7 +132,7 @@ def test_run_selected_cte_preserves_editor_and_skips_unselected_writes(d1_source
                     "[picked](n) AS (\n  SELECT n+2 FROM seed),\n"
                     "ignored AS (VALUES(100)) INSERT INTO cte_effects SELECT * FROM ignored;\n"
                     "INSERT INTO cte_effects VALUES(2);")
-        app = D8RApp(Session({d1_source.id: d1_source}))
+        app = PugTUIApp(Session({d1_source.id: d1_source}))
         async with app.run_test(size=(120, 40)) as pilot:
             app.editor.load_text(document)
             selection = Selection((3, len("  SELECT n+2 FROM seed),")), (2, 0))
@@ -149,7 +149,7 @@ def test_run_selected_cte_preserves_editor_and_skips_unselected_writes(d1_source
 
 def test_unfinished_next_statement_cannot_turn_a_cte_body_into_a_native_write(d1_source, d1_harness):
     async def exercise():
-        app = D8RApp(Session({d1_source.id: d1_source}))
+        app = PugTUIApp(Session({d1_source.id: d1_source}))
         async with app.run_test(size=(120, 40)) as pilot:
             body = "DELETE FROM records RETURNING id"
             prefix = "WITH removed AS ("

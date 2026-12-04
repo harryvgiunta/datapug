@@ -1,0 +1,219 @@
+"""Collapsible metadata for the open query page; generation never executes it."""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, HorizontalScroll, Vertical
+from textual.content import Content
+from textual.reactive import reactive
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
+from textual.worker import Worker, get_current_worker
+
+from pugtui.ai.client import AIError
+from pugtui.ai.page_details import generate_details
+from .editing import DraftTextArea
+
+if TYPE_CHECKING:
+    from .app import PugTUIApp
+
+
+def page_title(page: dict) -> str:
+    if link := page.get("dbt_file"):
+        return link["path"]
+    return page["title"] or next((line.strip() for line in page["document"].splitlines() if line.strip()),
+                                 "Untitled query")
+
+
+class PinnedPageTabs(HorizontalScroll):
+    """Page buttons navigate only on activation, never when the saved pins refresh."""
+
+    entries = reactive[tuple[tuple[str, str, str], ...]]((), recompose=True)
+    active_page = reactive("")
+
+    def sync(self, pages: list[dict], active: str) -> None:
+        entries = []
+        for page in pages:
+            if page.get("pinned"):
+                title = " ".join(page_title(page).split())
+                label = Path(title).name if "dbt_file" in page else title
+                entries.append((page["id"], label, title))
+        self.entries = tuple(entries)
+        self.active_page = active
+
+    def compose(self) -> ComposeResult:
+        for page_id, label, title in self.entries:
+            button = Button(Content(label), name=page_id, classes="pinned-page", compact=True, tooltip=Content(title))
+            if page_id == self.active_page:
+                button.add_class("selected")
+                self.call_after_refresh(button.scroll_visible, animate=False)
+            yield button
+
+    def watch_active_page(self, active: str) -> None:
+        for button in self.query(Button):
+            button.set_class(button.name == active, "selected")
+            if button.name == active:
+                button.scroll_visible(animate=False)
+
+
+class CopyPageScreen(ModalScreen[str | None]):
+    """Choose a destination without activating or reconnecting its workspace."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    CopyPageScreen { align: center middle; }
+    CopyPageScreen > Vertical {
+        width: 64; max-width: 95%; height: auto; max-height: 95%;
+        border: round $primary; padding: 0 1; background: $surface;
+    }
+    #copy-page-targets { height: auto; max-height: 12; }
+    """
+
+    def __init__(self, choices: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self._choices = sorted(choices, key=lambda item: (item[0].casefold(), item[1]))
+
+    def compose(self) -> ComposeResult:
+        names = Counter(label.casefold() for label, _ in self._choices)
+        with Vertical():
+            yield Static("Copy page to workspace")
+            yield Static("Choose a destination. Your current workspace stays open.")
+            yield OptionList(*(Option(label if names[label.casefold()] == 1 else f"{label}\n  {key}", id=key)
+                               for label, key in self._choices), id="copy-page-targets", markup=False)
+            yield Button("Cancel", id="copy-page-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    @on(OptionList.OptionSelected, "#copy-page-targets")
+    def _choose(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id)
+
+    @on(Button.Pressed, "#copy-page-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class PageDetails(Vertical):
+    def __init__(self, ide: PugTUIApp, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.ide = ide
+        self.page_id = ""
+        self.worker: Worker | None = None
+        self._saved: dict[str, str] = {}
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="page-details-heading"):
+            yield Static("Page Details", classes="pane-title")
+            yield Button("Generate with AI", id="page-details-generate", compact=True,
+                         tooltip="Send this query to the configured AI provider to name and describe it; never runs it")
+            yield Button("Cancel", id="page-details-cancel", compact=True)
+        yield Input(placeholder="Page name", id="page-name")
+        yield DraftTextArea("", id="page-description", soft_wrap=True)
+        yield Static("Name and description autosave. AI receives only the query text.",
+                     id="page-details-status", markup=False)
+
+    def on_mount(self) -> None:
+        self.query_one("#page-description", TextArea).border_title = "Description"
+        self.query_one("#page-details-cancel", Button).display = False
+
+    def sync(self) -> None:
+        """Switch fields only with the open page, never a roster highlight."""
+        page_id = self.ide._document_identity
+        page = next((page for page in self.ide.session.workspace["pages"]
+                     if page["id"] == page_id), {})
+        saved = {"title": page.get("title", ""), "description": page.get("description", "")}
+        switched = self.page_id != page_id
+        if switched:
+            self.cancel_generation()
+            self.page_id = page_id
+            self._status("Name and description autosave. AI receives only the query text.")
+        if switched or saved != self._saved:
+            if self.values() != saved:
+                self._fill(saved["title"], saved["description"])
+            self._saved = saved
+
+    def _fill(self, title: str, description: str) -> None:
+        with self.prevent(Input.Changed, TextArea.Changed):
+            self.query_one("#page-name", Input).value = title
+            self.query_one("#page-description", TextArea).load_text(description)
+
+    def values(self) -> dict[str, str]:
+        return {"title": self.query_one("#page-name", Input).value,
+                "description": self.query_one("#page-description", TextArea).text}
+
+    @on(Input.Changed, "#page-name")
+    @on(TextArea.Changed, "#page-description")
+    def _changed(self) -> None:
+        self.ide._queue_workspace_save()
+        if self.ide._workspace_ready:
+            self.ide.ai_panel.target_changed()
+
+    def _status(self, message: str) -> None:
+        self.query_one("#page-details-status", Static).update(message)
+
+    def _target(self) -> tuple:
+        return (self.ide._document_identity, self.ide.session.source_key(),
+                self.ide.editor.text, self.values(), self.ide.session.ai_config, self.ide.session.ai_provider_revision)
+
+    @on(Button.Pressed, "#page-details-generate")
+    def generate(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            self.ide.session.ai_config.validate()
+        except ValueError:
+            self._status("Configure Settings → AI provider before generating details.")
+            return
+        self.ide._flush_workspace()
+        target = self._target()
+        self._status("Generating page details…")
+        self.query_one("#page-details-generate", Button).disabled = True
+        self.query_one("#page-details-cancel", Button).display = True
+        self.worker = self.run_worker(self._generate(target), exit_on_error=False)
+
+    async def _generate(self, target: tuple) -> None:
+        try:
+            title, description = await generate_details(
+                target[4], target[2], on_usage=self.ide.session.ai_usage_recorder(target[1], "utility"))
+            if self.ide._closing or not self.is_mounted:
+                return
+            if self.worker is not get_current_worker() or self.ide.function_mode or self._target() != target:
+                self._status("Page, query, details or AI provider changed; generated details discarded. Generate again.")
+                return
+            self._fill(title, description)
+            self.ide._flush_workspace()
+            if target[3] != self.values():
+                self.ide.session.record_ai_accept(target[1], "utility")
+            self._status("Details generated and saved; query unchanged." if not self.ide._autosave_error
+                         else "Details generated but not saved; resolve the workspace save error.")
+        except asyncio.CancelledError:
+            raise
+        except AIError as exc:
+            self._status(str(exc))
+        except Exception:
+            self._status("Unable to generate page details; existing details were kept.")
+        finally:
+            # A cancelled worker must not reset a newer request's controls.
+            if self.worker is get_current_worker():
+                self.worker = None
+                if self.is_mounted:
+                    self.query_one("#page-details-generate", Button).disabled = False
+                    self.query_one("#page-details-cancel", Button).display = False
+
+    @on(Button.Pressed, "#page-details-cancel")
+    def cancel_generation(self) -> None:
+        if self.worker is not None:
+            self.worker.cancel()
+            self.worker = None
+        if self.is_mounted:
+            self.query_one("#page-details-generate", Button).disabled = False
+            self.query_one("#page-details-cancel", Button).display = False
+            self._status("Generation cancelled; existing details kept.")

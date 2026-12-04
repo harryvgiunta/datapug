@@ -37,12 +37,12 @@ class MemoryKeyring:
 
 @pytest.fixture(autouse=True)
 def _isolated_memory(tmp_path, monkeypatch):
-    monkeypatch.setenv("PGTUI_DATA_DIR", str(tmp_path / "pgtui-state"))
+    monkeypatch.setenv("PUGTUI_DATA_DIR", str(tmp_path / "pugtui-state"))
 
 
 @pytest.fixture(autouse=True)
 def credential_backend(monkeypatch):
-    from d8r import credentials
+    from pugtui import credentials
 
     backend = MemoryKeyring()
     monkeypatch.setattr(credentials, "_secure_backend", lambda: backend)
@@ -52,7 +52,7 @@ def credential_backend(monkeypatch):
 @pytest.fixture
 def parquet_source(tmp_path):
     import duckdb
-    from d8r.engine import add_parquet_source, close_source
+    from pugtui.engine import add_parquet_source, close_source
 
     path = tmp_path / "records.parquet"
     connection = duckdb.connect()
@@ -77,7 +77,7 @@ def sources(parquet_source):
 
 @pytest.fixture
 def d1_harness(monkeypatch):
-    from d8r.engine import d1api
+    from pugtui.engine import d1api
     from tests.d1_support import D1Harness
 
     harness = D1Harness()
@@ -90,7 +90,7 @@ def d1_harness(monkeypatch):
 
 @pytest.fixture
 def d1_source(d1_harness):
-    from d8r.engine import add_d1_source, close_source
+    from pugtui.engine import add_d1_source, close_source
     from tests.d1_support import ACCOUNT_ID, DATABASE_ID, API_TOKEN
 
     source = add_d1_source("test-d1", account_id=ACCOUNT_ID, database=DATABASE_ID, api_token=API_TOKEN)

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import pytest
 
-from d8r.completion.engine import complete
-from d8r.engine import DataSource
-from d8r.sql import ColumnDef, SchemaContext, TableDef
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.completion.engine import complete
+from pugtui.engine import DataSource
+from pugtui.sql import ColumnDef, SchemaContext, TableDef
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_completion_tui import async_test, load_editor
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -29,7 +29,7 @@ def app():
         "metrics": columns("field1", "field2", "weekly_metric", "score"),
         "unrelated": columns("weekly_other"),
     })
-    return D8RApp(Session({source.id: source}))
+    return PugTUIApp(Session({source.id: source}))
 
 
 def fields(app):
@@ -119,7 +119,7 @@ async def test_typed_projection_in_indexed_dbt_model_never_emits_shadow_names(tm
     path = "models/report.sql"
     head, tail = "SELECT\nfield1,\nfield2,\n  ", "\nFROM {{ ref('upstream') }}"
     put(root, path, head + tail)
-    app = D8RApp(workspace(tmp_path))
+    app = PugTUIApp(workspace(tmp_path))
     async with app.run_test(size=(135, 42)) as pilot:
         await open_home(app, pilot, root)
         app.open_dbt_file(str(root), path)

@@ -14,16 +14,16 @@ from textual.app import App, ComposeResult
 from textual.widgets import Button, Select, Static, TextArea, Tooltip
 from textual.worker import WorkerCancelled
 
-from d8r.ai import client
-from d8r.ai.client import AIConfig, AIEvent
-from d8r.ai.context import AIContext
-from d8r.sql import ColumnDef
-from d8r.tui.ai import (
+from pugtui.ai import client
+from pugtui.ai.client import AIConfig, AIEvent
+from pugtui.ai.context import AIContext
+from pugtui.sql import ColumnDef
+from pugtui.tui.ai import (
     AIChats, AIPanel, AITarget, ConversationHistory, ConversationTab,
     ConversationTabs, DeleteOptionList, stage_saying,
 )
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 
 
@@ -37,7 +37,7 @@ def async_test(function):
 class ConversationHost(App):
     """Mount the shipped widgets/styles without the full workspace or live providers."""
 
-    CSS_PATH = Path(__file__).resolve().parents[1] / "d8r" / "tui" / "app.tcss"
+    CSS_PATH = Path(__file__).resolve().parents[1] / "pugtui" / "tui" / "app.tcss"
     CSS = "#editor { height: 4; } AIPanel { height: 1fr; }"
 
     def __init__(self, session):
@@ -306,7 +306,7 @@ async def test_last_conversation_replaced_without_adding_empty_history(session, 
 @async_test
 async def test_last_function_tab_stays_on_function_and_pane_reopens_for_query(session, monkeypatch):
     monkeypatch.setattr(client, "run_turn", lambda *a, **kw: pytest.fail("Chat navigation sent a request"))
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 17")
         identity = app._document_identity
@@ -694,7 +694,7 @@ async def test_streamed_dataset_batch_after_schema_and_clarification(session, mo
             assert "hidden-reasoning" not in chat.diagnostics.text
         else:
             assert chat.status == "error"
-            reason = "finish_reason=length" if finish == "length" else "PGTUI's response size limit"
+            reason = "finish_reason=length" if finish == "length" else "PUGTUI's response size limit"
             assert reason in chat.status_text and reason in chat.diagnostics.text
             assert chat.proposal is None and not app.applied and not app.ai_chats.apply(chat, app.panel)
             assert app.query_one("#editor", TextArea).text == "SELECT 1"
@@ -773,7 +773,7 @@ async def test_streamed_key_never_reaches_chat_widgets_proposal_or_storage(sessi
 
 @async_test
 async def test_rejected_move_steering_supersedes_delayed_response(session, monkeypatch):
-    from d8r.ai.dbt_move import requested_file_move
+    from pugtui.ai.dbt_move import requested_file_move
 
     session.update_settings(ai_auto_accept=True, ai_test_queries=False)
     started, release = asyncio.Event(), asyncio.Event()

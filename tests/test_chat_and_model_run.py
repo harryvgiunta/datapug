@@ -10,10 +10,10 @@ from uuid import uuid4
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
-from d8r.ai import client
-from d8r.ai.dbt_yaml import DbtYamlTools
-from d8r.dbt_setup import _profile
-from d8r.tui.dbt import DbtModelScreen, DbtRunScreen
+from pugtui.ai import client
+from pugtui.ai.dbt_yaml import DbtYamlTools
+from pugtui.dbt_setup import _profile
+from pugtui.tui.dbt import DbtModelScreen, DbtRunScreen
 from tests.test_dbt_ai_yaml import project_app
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
@@ -147,9 +147,9 @@ async def test_model_run_reviews_target_and_refuses_changed_config(tmp_path, mon
 @pytest.mark.postgres
 @async_test
 async def test_dbt_run_menu_materializes_exact_requested_scope(tmp_path, monkeypatch):
-    dsn = os.environ.get("PGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PGTUI_TEST_POSTGRES_DSN for an isolated materialization target")
+        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN for an isolated materialization target")
     import psycopg
     from psycopg import sql
 
@@ -160,7 +160,7 @@ async def test_dbt_run_menu_materializes_exact_requested_scope(tmp_path, monkeyp
     path = "models/report.sql"
     put(home, path, "select n + 1 as answer from {{ ref('upstream') }}\n")
     put(home, "models/unrelated.sql", "select 100\n")
-    schema = "pgtui_scope_" + uuid4().hex
+    schema = "pugtui_scope_" + uuid4().hex
     ident = sql.Identifier(schema)
     app = project_app(tmp_path, home)
     with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as db:

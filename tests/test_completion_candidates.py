@@ -4,10 +4,10 @@ from decimal import Decimal
 
 import pytest
 
-from d8r.completion import engine
-from d8r.completion.catalog import functions_for, keywords_for, types_for
-from d8r.completion.models import Call, Context, Field, Relation
-from d8r.sql import ColumnDef, FnDef, ForeignKey, RoutineDef, SchemaContext, TableDef
+from pugtui.completion import engine
+from pugtui.completion.catalog import functions_for, keywords_for, types_for
+from pugtui.completion.models import Call, Context, Field, Relation
+from pugtui.sql import ColumnDef, FnDef, ForeignKey, RoutineDef, SchemaContext, TableDef
 
 pytestmark = pytest.mark.intellisense
 

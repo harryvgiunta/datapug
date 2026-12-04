@@ -6,8 +6,8 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from d8r.completion.engine import complete
-from d8r.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
+from pugtui.completion.engine import complete
+from pugtui.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
 
 
 def catalog(size: int) -> SchemaContext:
@@ -47,16 +47,16 @@ def measure(prefixes: tuple[str, ...], schema: SchemaContext, samples: int, *, c
 
 
 async def measure_popup(schema: SchemaContext, samples: int) -> None:
-    from d8r.engine import DataSource
-    from d8r.tui.app import D8RApp
-    from d8r.tui.session import Session
+    from pugtui.engine import DataSource
+    from pugtui.tui.app import PugTUIApp
+    from pugtui.tui.session import Session
 
     source = DataSource("postgres", "PostgreSQL", "", "disconnected", "postgres",
                         datasets={t.name: {"rows": None, "columns": t.columns} for t in schema.tables},
                         default_schema=schema.default_schema, routines=schema.routines)
     with TemporaryDirectory() as data:
         session = Session({source.id: source}, data_dir=data)
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             palette = app.palette

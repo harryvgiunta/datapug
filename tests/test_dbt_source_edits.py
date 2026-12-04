@@ -4,10 +4,10 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from d8r.dbt import DbtError
-from d8r.dbt_edits import DbtDraft, add_description, save_dbt_drafts
-from d8r.dbt_files import DbtFile, DbtFiles, DbtModel
-from d8r.dbt_source_edits import plan_source_table
+from pugtui.dbt import DbtError
+from pugtui.dbt_edits import DbtDraft, add_description, save_dbt_drafts
+from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel
+from pugtui.dbt_source_edits import plan_source_table
 from tests.test_dbt_exchange import project, put
 
 

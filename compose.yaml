@@ -1,20 +1,20 @@
-name: pgtui
+name: pugtui
 services:
   postgres:
     build:
       context: .
       dockerfile: postgres.Dockerfile
-    image: pgtui-postgres:18.7
+    image: pugtui-postgres:18.7
     environment:
-      POSTGRES_USER: pgtui
-      POSTGRES_DB: pgtui
-      POSTGRES_PASSWORD: ${PGTUI_POSTGRES_PASSWORD:?Set PGTUI_POSTGRES_PASSWORD in .env.postgres}
+      POSTGRES_USER: pugtui
+      POSTGRES_DB: pugtui
+      POSTGRES_PASSWORD: ${PUGTUI_POSTGRES_PASSWORD:?Set PUGTUI_POSTGRES_PASSWORD in .env.postgres}
     ports:
       - "127.0.0.1:55434:5432"
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgtui", "-d", "pgtui"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pugtui", "-d", "pugtui"]
       interval: 2s
       timeout: 5s
       retries: 30

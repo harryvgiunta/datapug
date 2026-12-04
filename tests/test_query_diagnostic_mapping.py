@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from d8r.tui.session import RunDiagnostic, Session
+from pugtui.tui.session import RunDiagnostic, Session
 from tests.test_native_engine import postgres_source
 
 
@@ -176,7 +176,7 @@ def test_generated_dbt_relation_has_only_an_expanded_location(postgres_source, t
     models = tmp_path / "models"
     models.mkdir()
     (models / "sources.yml").write_text(
-        "sources: [{name: raw, schema: public, tables: [{name: rows, identifier: pgtui_absent_diag_relation}]}]\n",
+        "sources: [{name: raw, schema: public, tables: [{name: rows, identifier: pugtui_absent_diag_relation}]}]\n",
         encoding="utf-8",
     )
     doc = "select * from {{ source('raw', 'rows') }}"
@@ -226,7 +226,7 @@ def test_rendered_lexical_error_only_highlights_a_copied_delimiter(parquet_sourc
 
 def test_template_errors_are_private_in_compile_and_explain(parquet_source, tmp_path):
     from threading import Event
-    from d8r.engine import EngineError
+    from pugtui.engine import EngineError
 
     session = session_for(parquet_source)
     enable_dbt(session, tmp_path)

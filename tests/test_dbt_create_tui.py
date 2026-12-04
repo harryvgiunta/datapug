@@ -5,8 +5,8 @@ from copy import copy
 import pytest
 from textual.widgets import Input, Static, TextArea
 
-from d8r.tui.app import D8RApp
-from d8r.tui.dbt import DbtCreateScreen
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.dbt import DbtCreateScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
@@ -22,7 +22,7 @@ from tests.test_native_tui import async_test
 async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, model_dir, destination, relative, body):
     root = project(tmp_path, model_path=model_dir)
     session = workspace(tmp_path)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         node = tree_node(tree.root, ("action", action))
@@ -63,7 +63,7 @@ async def test_existing_file_survives_failed_create_and_cancel(tmp_path):
     root = project(tmp_path)
     existing = put(root, "models/payments.sql", "-- authored elsewhere\r\n")
     original = existing.read_bytes()
-    app = D8RApp(workspace(tmp_path))
+    app = PugTUIApp(workspace(tmp_path))
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         active = app._document_identity
@@ -92,7 +92,7 @@ async def test_stale_create_dialog_cannot_write(tmp_path, monkeypatch, change):
     other.mkdir()
     other_root = project(other)
     session = workspace(tmp_path)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "new-file"))

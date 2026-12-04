@@ -1,0 +1,204 @@
+"""Plan a literal dbt source declaration without rendering templates or saving files."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from pugtui.dbt import DbtError
+from pugtui.dbt_edits import DbtDraft, _append_yaml
+from pugtui.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT
+from pugtui.dbt_ignore import DbtIgnore
+from pugtui.dbt_index import _child, _resource_name, _yaml_document
+
+_MAX_FILES = 512
+_SCAN_LIMIT = 16 * 1024 * 1024
+_YAML = {'.yml', '.yaml'}
+_PROJECT_METADATA = {'dbt_project.yml', 'packages.yml', 'dependencies.yml', 'package-lock.yml', 'selectors.yml'}
+
+
+def _name(value: object, where: str) -> str:
+    if not _resource_name(value) or not value.strip():
+        raise DbtError(f'{where} must be a nonempty literal name of at most 256 characters.')
+    return value
+
+
+def _empty_document(text: str) -> bool:
+    return all(not line or line.startswith('#') for line in map(str.strip, text.splitlines()))
+
+
+def _document(text: str, path: str) -> tuple[dict, yaml.Node]:
+    try:
+        return _yaml_document(text, path)
+    except DbtError:
+        # Parser exceptions can quote content from an unrelated properties file.
+        raise DbtError(f'Invalid YAML in {path}. Resolve syntax, duplicate keys or analysis limits before staging sources.') from None
+
+
+def _entries(data: dict, key: str, path: str) -> list[dict]:
+    items = data.get(key, [])
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise DbtError(f'{path}: {key} must be a list of mappings.')
+    return items
+
+
+def _enabled(entry: dict, path: str, inherited: bool = True) -> bool:
+    config = entry.get('config', {})
+    if not isinstance(config, dict):
+        raise DbtError(f'{path}: source config must be a mapping.')
+    return config.get('enabled', entry.get('enabled', inherited)) is True
+
+
+def _updated(before: DbtFile, path: str, index: int | None, source: str, table: str) -> str:
+    text = before.text
+    newline = '\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
+    if _empty_document(text):
+        text += (newline if text and not text.endswith(('\n', '\r')) else '') + 'version: 2' + newline
+    data, root = _document(text, path)
+    sources = data.get('sources', [])
+    group_node = _child(root, 'sources')
+    addition = {'name': table}
+    if index is None:
+        group = {'name': source, 'tables': [addition]}
+        expected = {**data, 'sources': [*sources, group]}
+        target, fragment = (group_node, [group]) if group_node else (root, {'sources': [group]})
+    else:
+        group = sources[index]
+        updated = sources.copy()
+        updated[index] = {**group, 'tables': [*group.get('tables', []), addition]}
+        expected = {**data, 'sources': updated}
+        owner = group_node.value[index]
+        tables = _child(owner, 'tables')
+        target, fragment = (tables, [addition]) if tables else (owner, {'tables': [addition]})
+    result = _append_yaml(text, target, fragment, newline)
+    if len(result.encode('utf-8')) > _FILE_LIMIT:
+        raise DbtError(f'{path} would exceed the 2 MiB editor limit.')
+    if _document(result, path)[0] != expected:
+        raise DbtError(f'{path}: the declaration shares a YAML alias or would change unrelated data.')
+    return result
+
+
+@dataclass
+class _SourceScan:
+    default: str
+    snapshots: dict[str, DbtFile] = field(default_factory=dict)
+    declaration_files: set[str] = field(default_factory=set)
+    names: set[str] = field(default_factory=set)
+    groups: dict[str, list[tuple[str, int, str, bool]]] = field(default_factory=lambda: defaultdict(list))
+    matches: dict[tuple[str, str], list[tuple[str, str, str, bool]]] = field(default_factory=lambda: defaultdict(list))
+    bindings: Counter[tuple[str, str]] = field(default_factory=Counter)
+
+    def binding(self, schema: str, table: str, path: str | None) -> tuple[str, str, str] | None:
+        matches = self.matches.get((schema, table))
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise DbtError(f'Multiple source declarations bind {schema}.{table}; resolve the ambiguity first.')
+        relative, name, logical, enabled = matches[0]
+        if not enabled or self.bindings[name, logical] != 1 or path is not None and path != relative:
+            raise DbtError(f'Conflicting or disabled declaration for {schema}.{table} in {relative}.')
+        return relative, name, logical
+
+
+def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Collection[tuple[str, str]],
+          draft_paths: Collection[str], *, target: str | None = None) -> _SourceScan:
+    roots = project.directories('model-paths', 'models')
+    ignored = DbtIgnore(project)
+
+    def eligible(relative: str) -> bool:
+        name = Path(relative)
+        return (name.suffix.lower() in _YAML and relative.casefold() not in _PROJECT_METADATA
+                and any((project.root / name).is_relative_to(root) for root in roots))
+
+    def validate(relative: str) -> str:
+        canonical = project.editable_path(relative).relative_to(project.root).as_posix()
+        if canonical != relative or not eligible(relative) or ignored.match_file(relative):
+            raise DbtError('Choose a non-ignored, project-relative YAML file under a configured model-path.')
+        return relative
+
+    if target is not None:
+        validate(target)
+    if len(draft_paths) > 20_000:
+        raise DbtError('Too many open project drafts to check source declarations safely.')
+    paths = {p for p in (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths) if eligible(p)}
+    default = (roots[0] / 'sources.yml').relative_to(project.root).as_posix()
+    paths.add(target or default)  # The conventional file might only exist as an editor draft.
+    paths = {validate(p) for p in paths if not ignored.match_file(p)}
+    if len(paths) > _MAX_FILES:
+        raise DbtError('Too many model-path YAML files to check source declarations safely.')
+
+    scan = _SourceScan(default)
+    schemas = {schema for schema, _ in relations}
+    total = 0
+    for relative in sorted(paths):
+        before = scan.snapshots[relative] = read_file(relative)
+        size = len(before.text.encode('utf-8'))
+        total += size
+        if size > _FILE_LIMIT or total > _SCAN_LIMIT:
+            raise DbtError('Source declaration YAML exceeds the safe scan limit.')
+        if _empty_document(before.text):
+            continue
+        data, _ = _document(before.text, relative)
+        if 'sources' in data:
+            scan.declaration_files.add(relative)
+        for index, group in enumerate(_entries(data, 'sources', relative)):
+            name = _name(group.get('name'), f'{relative}: source name')
+            physical = _name(group.get('schema', name), f'{relative}: source schema')
+            scan.names.add(name)
+            enabled = _enabled(group, relative) and 'overrides' not in group
+            if physical in schemas:
+                scan.groups[physical].append((relative, index, name, enabled))
+            for item in _entries(group, 'tables', relative):
+                logical = _name(item.get('name'), f'{relative}: source table name')
+                scan.bindings[name, logical] += 1
+                if physical in schemas:
+                    relation = (physical, _name(item.get('identifier', logical), f'{relative}: identifier'))
+                    if relation in relations:
+                        scan.matches[relation].append((relative, name, logical, enabled and _enabled(item, relative)))
+    return scan
+
+
+def validate_source_bindings(project: DbtFiles, read_file: Callable[[str], DbtFile], draft_paths: Collection[str],
+                             bindings: dict[tuple[str, str], tuple[str, str, str]]) -> None:
+    """Resolve all tool-returned source() calls against the final proposed project in one scan."""
+    scan = _scan(project, read_file, bindings.keys(), draft_paths)
+    for (schema, table), expected in bindings.items():
+        if scan.binding(schema, table, expected[0]) != expected:
+            raise DbtError(f'The source binding for {schema}.{table} changed; request a new draft.')
+
+
+def plan_source_table(project: DbtFiles, read_file: Callable[[str], DbtFile], schema: str, table: str, *,
+                      path: str | None = None, draft_paths: Collection[str] = ()) -> tuple[DbtDraft, str, str]:
+    """Return a draft (unchanged if already declared) and the two literal source() names."""
+    _name(schema, 'Schema')
+    _name(table, 'Table')
+    scan = _scan(project, read_file, {(schema, table)}, draft_paths, target=path)
+    if match := scan.binding(schema, table, path):
+        relative, name, logical = match
+        before = scan.snapshots[relative]
+        return DbtDraft(relative, before, before.text), name, logical
+
+    candidates = scan.groups.get(schema)
+    if candidates:
+        selected = [item for item in candidates if path is None or item[0] == path]
+        if len(selected) != 1:
+            raise DbtError(f'Schema {schema!r} already has source groups; choose the exact YAML file of one group.')
+        relative, index, name, enabled = selected[0]
+        if not enabled or scan.bindings[name, table]:
+            raise DbtError(f'Conflicting or disabled source binding for {name}.{table} in {relative}.')
+    else:
+        if schema in scan.names:
+            raise DbtError(f'Source name {schema!r} already refers to a different physical schema.')
+        # A conventional file may be empty or may contain only model properties.
+        choices = scan.declaration_files or {p for p, snapshot in scan.snapshots.items() if Path(p).stem.casefold() == 'sources'
+                                             and (snapshot.revision or snapshot.text)}
+        if not path and len(choices) > 1:
+            raise DbtError('Multiple source declaration files; choose the exact YAML path for the new group.')
+        relative, index, name = path or next(iter(choices), scan.default), None, schema
+    if relative not in scan.snapshots:
+        raise DbtError('Choose a non-ignored YAML file under a configured model-path.')
+    before = scan.snapshots[relative]
+    return DbtDraft(relative, before, _updated(before, relative, index, name, table)), name, table

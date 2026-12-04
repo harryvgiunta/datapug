@@ -5,11 +5,11 @@ import asyncio
 
 import pytest
 
-from d8r.dbt_files import DbtFiles
-from d8r.dbt_index import DbtIndex
-from d8r.sql import ColumnDef, ForeignKey, SchemaContext, TableDef
-from d8r.tui.app import D8RApp
-from d8r.tui.dbt_completion import complete_dbt_sql
+from pugtui.dbt_files import DbtFiles
+from pugtui.dbt_index import DbtIndex
+from pugtui.sql import ColumnDef, ForeignKey, SchemaContext, TableDef
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.dbt_completion import complete_dbt_sql
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import manifest, node, project, put
 from tests.test_dbt_workspace import open_home, workspace
@@ -220,7 +220,7 @@ def test_accept_joined_ref_immediately_offers_on_before_where(tmp_path):
     source = "SELECT * FROM {{ ref('accounts') }} AS a LEFT JOIN "
     head, tail = source + "{{ ref('sa", "') }}\nWHERE a.account_id > 0"
     put(home, path, head + tail)
-    app = D8RApp(workspace(tmp_path))
+    app = PugTUIApp(workspace(tmp_path))
 
     async def scenario():
         async with app.run_test(size=(145, 50)) as pilot:
@@ -397,7 +397,7 @@ def test_relation_menu_uses_resolvable_qualified_versioned_calls(tmp_path):
 
 
 def test_literal_names_round_trip_through_the_index(tmp_path):
-    from d8r.dbt_index import template_calls
+    from pugtui.dbt_index import template_calls
 
     root = project(tmp_path)
     put(root, 'models/sources.yml', '''sources:

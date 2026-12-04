@@ -6,8 +6,8 @@ import psycopg
 from psycopg.pq import DiagnosticField
 import pytest
 
-from d8r.engine import EngineError, execute_sql, explain_sql, prepare_sql
-from d8r.engine.datasources import _safe_error
+from pugtui.engine import EngineError, execute_sql, explain_sql, prepare_sql
+from pugtui.engine.datasources import _safe_error
 from tests.d1_support import API_TOKEN
 from tests.test_d1_engine import _transport
 from tests.test_native_engine import postgres_source
@@ -126,7 +126,7 @@ def test_d1_cloudflare_byte_offsets_in_owned_requests(d1_source, d1_harness, sta
         calls.append(native)
         if stage in {'page', 'suffix'} and native.startswith('EXPLAIN '):
             return d1_harness.handle(request)
-        token = {'prefix': 'EXPLAIN', 'suffix': '_pgtui_read'}.get(stage, 'id')
+        token = {'prefix': 'EXPLAIN', 'suffix': '_pugtui_read'}.get(stage, 'id')
         index = len(native[:native.index(token)].encode('utf-8'))
         message = f'D1_ERROR: near "{token}": syntax error at offset {index}: SQLITE_ERROR'
         return httpx.Response(400, json={'success': False, 'errors': [{'code': 7500, 'message': message}]})
@@ -158,7 +158,7 @@ def test_d1_unverified_remote_locations_are_omitted(d1_source, message):
 
 
 def test_postgres_live_control_query_does_not_point_into_editor(postgres_source, monkeypatch):
-    from d8r.engine import execute
+    from pugtui.engine import execute
 
     def failing_control(con, words, tokens):
         con.execute('SELECT private_control_column')
@@ -234,10 +234,10 @@ def test_duckdb_relation_free_page_recovers_missing_projection(parquet_source, c
 
 
 def test_postgres_routine_internal_query_has_no_caller_span(postgres_source):
-    execute_sql(postgres_source, "CREATE FUNCTION pg_temp.pgtui_private() RETURNS int LANGUAGE plpgsql AS $$"
+    execute_sql(postgres_source, "CREATE FUNCTION pg_temp.pugtui_private() RETURNS int LANGUAGE plpgsql AS $$"
                 "BEGIN EXECUTE 'SELECT private_inner_name'; RETURN 1; END $$")
     with pytest.raises(EngineError) as caught:
-        execute_sql(postgres_source, 'SELECT pg_temp.pgtui_private() AS private_inner_name')
+        execute_sql(postgres_source, 'SELECT pg_temp.pugtui_private() AS private_inner_name')
     assert caught.value.sqlstate == '42703' and caught.value.position is None
     assert 'private' not in str(caught.value)
 

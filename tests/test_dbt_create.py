@@ -6,10 +6,10 @@ import subprocess
 
 import pytest
 
-from d8r.dbt import DbtError
-from d8r.dbt_create import create_project_file, project_file_destination
-from d8r.dbt_edits import DbtDraft, save_dbt_drafts
-from d8r.dbt_files import DbtFile, DbtFiles, file_revision
+from pugtui.dbt import DbtError
+from pugtui.dbt_create import create_project_file, project_file_destination
+from pugtui.dbt_edits import DbtDraft, save_dbt_drafts
+from pugtui.dbt_files import DbtFile, DbtFiles, file_revision
 from tests.test_dbt_exchange import project, put
 
 

@@ -21,8 +21,8 @@ jobs:
       - name: Check the AI stream contract
         run: >-
           uv run --locked pyright
-          d8r/ai/client.py d8r/ai/dbt_setup.py d8r/ai/page_details.py
-          d8r/ai/sql_completion.py tests/test_ai_client.py
+          pugtui/ai/client.py pugtui/ai/dbt_setup.py pugtui/ai/page_details.py
+          pugtui/ai/sql_completion.py tests/test_ai_client.py
       - name: Run the default test suite
         run: uv run --locked pytest -q
 
@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      PGTUI_POSTGRES_PASSWORD: ci-only-password
+      PUGTUI_POSTGRES_PASSWORD: ci-only-password
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +44,7 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 60
       - name: Run the PostgreSQL-focused tests
         env:
-          PGTUI_TEST_POSTGRES_DSN: postgresql://pgtui:ci-only-password@127.0.0.1:55434/pgtui?sslmode=disable
+          PUGTUI_TEST_POSTGRES_DSN: postgresql://pugtui:ci-only-password@127.0.0.1:55434/pugtui?sslmode=disable
         run: uv run --locked pytest -q -m postgres
       - name: Remove the isolated PostgreSQL service
         if: always()

@@ -9,11 +9,11 @@ import psycopg
 import pytest
 from textual.widgets import Button, Input, OptionList, Static, TabbedContent, TextArea, Tree
 
-from d8r.ai.context import AIProposal, AIQuery
-from d8r.engine import close_source
-from d8r.source_keys import profile_key
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.ai.context import AIProposal, AIQuery
+from pugtui.engine import close_source
+from pugtui.source_keys import profile_key
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_d1_session import postgres_profile
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
@@ -24,7 +24,7 @@ from tests.test_native_tui import async_test
 @async_test
 async def test_pages_keep_creation_order_across_open_search_proposal_and_restore(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 40)) as pilot:
         listing = app.query_one("#pages-list", OptionList)
 
@@ -66,7 +66,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
     model = put(root, model_path, "select 1 as id\n")
     sources = {src.id: src for src in (parquet_source, d1_source)}
     home = tmp_path / "workspace"
-    app = D8RApp(Session(sources, data_dir=home))
+    app = PugTUIApp(Session(sources, data_dir=home))
     async with app.run_test(size=(145, 50)) as pilot:
         await open_home(app, pilot, root)
         raw_id = app._document_identity
@@ -96,7 +96,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         assert app.select_source(parquet_source.id)
         assert not app.session.history
 
-    restored = D8RApp(Session(sources, data_dir=home))
+    restored = PugTUIApp(Session(sources, data_dir=home))
     async with restored.run_test(size=(145, 50)) as pilot:
         await pilot.pause()
         assert [tab.name for tab in restored.query(".pinned-page")] == [raw_id, model_id]
@@ -112,7 +112,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
 
 @async_test
 async def test_competing_autosave_exposes_both_drafts_in_pages(tmp_path):
-    app = D8RApp(Session(data_dir=tmp_path))
+    app = PugTUIApp(Session(data_dir=tmp_path))
     async with app.run_test(size=(110, 40)) as pilot:
         app.editor.load_text("SELECT 'original'")
         app._flush_workspace()
@@ -138,7 +138,7 @@ async def test_copy_live_page_to_connected_and_saved_workspaces(parquet_source, 
     session.remember_postgres(prod)
     prod_key = profile_key(prod)
     stage_key = session.source_key(d1_source.id)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     app._WORKSPACE_SAVE_INTERVAL = 60  # Copy before the idle save of SQL and Page Details.
     async with app.run_test(size=(110, 40)) as pilot:
         await pilot.pause()
@@ -193,7 +193,7 @@ async def test_copy_live_page_to_connected_and_saved_workspaces(parquet_source, 
 @async_test
 async def test_idle_save_coalesces_drafts_while_disk_is_busy_and_exit_flushes_latest(tmp_path, monkeypatch):
     session = Session(data_dir=tmp_path)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     app._WORKSPACE_SAVE_INTERVAL = 0.01
     started, release = Event(), Event()
     writes = []
@@ -234,7 +234,7 @@ async def test_idle_save_coalesces_drafts_while_disk_is_busy_and_exit_flushes_la
 @async_test
 async def test_refresh_button_discovers_external_changes_without_running_draft(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 40)) as pilot:
         app.editor.load_text("DROP TABLE external_change")
         parquet_source.con.execute("CREATE TABLE external_change (new_column INTEGER)")
@@ -262,7 +262,7 @@ async def test_cancel_query_keeps_lane_and_does_not_dispatch_remaining_write(d1_
     con.create_function("hold_query", 0, hold_query)
     con.execute("CREATE TABLE effects(n INTEGER)")
     session = Session({d1_source.id: d1_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 40)) as pilot:
         app.editor.load_text("INSERT INTO effects VALUES (1); SELECT hold_query(); INSERT INTO effects VALUES (2)")
         await pilot.press("ctrl+shift+f5")
@@ -305,8 +305,8 @@ async def test_submission_joins_pending_connection_and_can_be_cancelled(parquet_
         discarded.set()
 
     monkeypatch.setattr(session, "build_parquet_source", delayed)
-    monkeypatch.setattr("d8r.tui.connection.release_source", discard)
-    app = D8RApp(session)
+    monkeypatch.setattr("pugtui.tui.connection.release_source", discard)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 40)) as pilot:
         try:
             assert await asyncio.to_thread(started.wait, 5)
@@ -332,10 +332,10 @@ async def test_submission_joins_pending_connection_and_can_be_cancelled(parquet_
 @async_test
 async def test_one_run_after_postgres_idle_timeout_uses_new_connection(postgres_source):
     session = Session({postgres_source.id: postgres_source})
-    params = psycopg.conninfo.conninfo_to_dict(os.environ["PGTUI_TEST_POSTGRES_DSN"])
+    params = psycopg.conninfo.conninfo_to_dict(os.environ["PUGTUI_TEST_POSTGRES_DSN"])
     session.remember_postgres({**postgres_source.postgres, "display": "Idle target",
                                "password": params.get("password", os.environ.get("PGPASSWORD", ""))}, persist=False)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 40)) as pilot:
         old_pid = postgres_source.con.info.backend_pid
         app.editor.load_text("SELECT pg_backend_pid()")

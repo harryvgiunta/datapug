@@ -1,8 +1,8 @@
 """Behavioral contracts for completion-only scope and lineage discovery."""
 import pytest
 
-from d8r.completion.context import analyze
-from d8r.sql import ColumnDef, FnDef, RoutineDef, SchemaContext, TableDef
+from pugtui.completion.context import analyze
+from pugtui.sql import ColumnDef, FnDef, RoutineDef, SchemaContext, TableDef
 
 pytestmark = pytest.mark.intellisense
 
@@ -107,7 +107,7 @@ def test_join_operands_start_after_comma_but_keep_chained_joins(schema, tail):
 
 @pytest.mark.parametrize("limit", [16, 19])
 def test_field_budget_is_shared_across_wildcards_and_cte_references(schema, monkeypatch, limit):
-    from d8r.completion import context
+    from pugtui.completion import context
 
     # Six slots build seed; six bind its two occurrences. At 16 the second
     # wildcard fails; at 19 the outer reference to widened fails instead.
@@ -418,7 +418,7 @@ def test_call_signature_tracks_procedure_arguments(schema):
 @pytest.mark.parametrize("dialect,opener,closer", [("postgres", '"', '"'), ("sqlite", "`", "`"), ("sqlite", "[", "]")])
 @pytest.mark.parametrize("stale_tail", ["", "al_stale"])
 def test_unclosed_identifier_recovers_suffix_and_accepts_only_identifier(schema, dialect, opener, closer, stale_tail):
-    from d8r.completion.engine import complete
+    from pugtui.completion.engine import complete
 
     marked = f"SELECT o.{opener}tot|{stale_tail} FROM orders o"
     offset = marked.index("|")
@@ -465,7 +465,7 @@ def test_recovery_ignores_unfinished_identifier_away_from_caret(schema):
 
 
 def test_grouping_uses_active_subquery_projection_and_known_local_star(schema):
-    from d8r.completion.engine import complete
+    from pugtui.completion.engine import complete
 
     marked = "SELECT (SELECT o.*, count(*) FROM orders o GROUP BY |) FROM users u"
     offset = marked.index("|")
@@ -476,7 +476,7 @@ def test_grouping_uses_active_subquery_projection_and_known_local_star(schema):
 
 
 def test_grouping_can_group_aggregate_outputs_of_derived_relation(schema):
-    from d8r.completion.engine import complete
+    from pugtui.completion.engine import complete
 
     marked = ("SELECT d.*, count(*) FROM (SELECT user_id, sum(total) AS gross "
               "FROM orders GROUP BY user_id) d GROUP BY |")

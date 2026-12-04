@@ -7,10 +7,10 @@ import pytest
 from textual.widgets import Input, TextArea
 from textual.worker import WorkerCancelled
 
-from d8r.ai import client
-from d8r.ai.page_details import generate_details
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.ai import client
+from pugtui.ai.page_details import generate_details
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 from tests.test_ai_client import CONFIG, completed, stream_response
 
 
@@ -24,7 +24,7 @@ def test_details_generation_saves_metadata_without_changing_or_running_query(tmp
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     session = Session(data_dir=tmp_path)
     session.ai_config = CONFIG
-    app = D8RApp(session)
+    app = PugTUIApp(session)
 
     async def scenario():
         async with app.run_test(size=(150, 48)) as pilot:
@@ -69,7 +69,7 @@ def test_inflight_metadata_never_overwrites_changed_or_cancelled_target(tmp_path
         monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
         session = Session(data_dir=tmp_path)
         session.ai_config = CONFIG
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(150, 48)) as pilot:
             await pilot.pause()
             app.editor.load_text("SELECT * FROM events LIMIT 3")
@@ -119,7 +119,7 @@ def test_decoded_credential_in_metadata_does_not_change_fields_or_workspace(tmp_
         transport=httpx.MockTransport(lambda request: stream_response(completed(answer)))))
     session = Session(data_dir=tmp_path)
     session.save_ai_provider("Offline test", CONFIG, remember=False)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
 
     async def scenario():
         async with app.run_test(size=(150, 48)) as pilot:

@@ -2,8 +2,8 @@
 
 import pytest
 
-from d8r import storage
-from d8r.tui.session import Session
+from pugtui import storage
+from pugtui.tui.session import Session
 
 
 def test_sparse_pane_sizes_survive_partial_updates_without_load_rewrite(sources, tmp_path):

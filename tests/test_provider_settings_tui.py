@@ -10,13 +10,13 @@ import httpx
 import pytest
 from textual.widgets import Button, Checkbox, Input, Select, Static, TextArea
 
-from d8r import credentials
-from d8r.ai import client
-from d8r.ai.client import AIConfig
-from d8r.credentials import CredentialError
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
-from d8r.tui.settings import AIProviderScreen
+from pugtui import credentials
+from pugtui.ai import client
+from pugtui.ai.client import AIConfig
+from pugtui.credentials import CredentialError
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
+from pugtui.tui.settings import AIProviderScreen
 
 
 def async_test(function):
@@ -41,7 +41,7 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
                       max_attempts=4, timeout=75, max_tool_rounds=12, max_tool_calls=7, sample_rows=9,
                       headers="X-Device: synthetic-device-token", thinking_level="high", reasoning_effort="minimal", request_usage=True)
     session = Session()
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -79,7 +79,7 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
 @async_test
 async def test_limits_save_before_provider_is_configured():
     session = Session()
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
         await pilot.pause()
@@ -104,7 +104,7 @@ async def test_locked_keyring_keeps_reference_but_saves_provider_options(monkeyp
         context.setattr(credentials, "_secure_backend", locked)
         session = Session()
         assert session.ai_credentials_missing
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(120, 45)) as pilot:
             app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
             await pilot.pause()
@@ -127,7 +127,7 @@ async def test_session_key_saves_provider_without_accessing_unavailable_vault(mo
         raise CredentialError("Secure system keyring unavailable or locked.")
 
     monkeypatch.setattr(credentials, "_secure_backend", locked)
-    app = D8RApp(Session())
+    app = PugTUIApp(Session())
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -169,7 +169,7 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -246,7 +246,7 @@ async def test_discovery_discards_late_results_after_retarget_or_cancel(monkeypa
     first = session.save_ai_provider("First", AIConfig("https://first.invalid/v1", "keep-model"), remember=False)
     second = session.save_ai_provider("Second", AIConfig("https://second.invalid/v1", "keep-model"), remember=False)
     session.select_ai_provider(first)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -298,7 +298,7 @@ async def test_discovery_requires_missing_header_reentry(monkeypatch):
         return ("available",)
 
     monkeypatch.setattr(client, "discover_models", discover)
-    app = D8RApp(Session())
+    app = PugTUIApp(Session())
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -323,7 +323,7 @@ async def test_provider_delete_requires_confirmation_and_cancel_never_commits_dr
     session = Session()
     first = session.save_ai_provider("First", AIConfig("https://first.invalid/v1", "first"), remember=False)
     second = session.save_ai_provider("Second", AIConfig("https://second.invalid/v1", "second"), remember=False)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()

@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from d8r.dbt import DbtError
-from d8r.dbt_files import DbtFiles
-from d8r.dbt_ignore import DbtIgnore
-from d8r.dbt_move import apply_file_move, plan_file_move
+from pugtui.dbt import DbtError
+from pugtui.dbt_files import DbtFiles
+from pugtui.dbt_ignore import DbtIgnore
+from pugtui.dbt_move import apply_file_move, plan_file_move
 from tests.test_dbt_exchange import project, put
 
 
@@ -34,7 +34,7 @@ def test_model_move_preserves_bytes_mode_and_neighbors(tmp_path, suffix, full):
     dest = root / expected
     assert not src.exists() and saved == move.before == files.read(expected)
     assert dest.read_bytes() == data and stat.S_IMODE(dest.stat().st_mode) == mode
-    assert not list(src.parent.glob(".pgtui-move-*"))
+    assert not list(src.parent.glob(".pugtui-move-*"))
     assert consumer.read_bytes() == b"select * from {{ ref('orders') }}\n"
     assert props.read_bytes() == b"models: [{name: orders}]\r\n"
 
@@ -110,7 +110,7 @@ def test_models_prune_ignored_directory_before_walking_it(tmp_path, monkeypatch)
     for i in range(8):
         put(root, f"models/vendor/hidden_{i}.sql", "select 2")
     files = DbtFiles(root)
-    monkeypatch.setattr("d8r.dbt_files._TREE_LIMIT", 6)
+    monkeypatch.setattr("pugtui.dbt_files._TREE_LIMIT", 6)
     with pytest.raises(DbtError, match="entry limit"):
         files.models()
     assert files.models(ignore_directory=DbtIgnore(files).git_ignored) == ("models/visible.sql",)
@@ -309,11 +309,11 @@ def test_source_save_at_capture_boundary_is_restored_or_retained(tmp_path, monke
     assert (root / move.destination).read_bytes() == b"original\n"
     if recreated:
         assert src.read_bytes() == b"another edit"
-        saved, = src.parent.glob(".pgtui-move-*/source")
+        saved, = src.parent.glob(".pugtui-move-*/source")
         assert saved.relative_to(root).as_posix() in str(error.value)
     else:
         saved = src
-        assert not list(src.parent.glob(".pgtui-move-*"))
+        assert not list(src.parent.glob(".pugtui-move-*"))
     assert saved.read_bytes() == newer and stat.S_IMODE(saved.stat().st_mode) == mode
 
 
@@ -338,4 +338,4 @@ def test_rollback_restores_destination_saved_at_removal_boundary(tmp_path, monke
     with pytest.raises(DbtError, match="Rollback incomplete"):
         apply_file_move(files, move)
     assert src.read_bytes() == b"original\n" and dst.read_bytes() == b"new destination"
-    assert not list(src.parent.glob(".pgtui-move-*"))
+    assert not list(src.parent.glob(".pugtui-move-*"))

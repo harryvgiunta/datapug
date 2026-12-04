@@ -2,8 +2,8 @@
 
 import pytest
 
-from d8r.completion.lineage import projection_origins
-from d8r.sql import ColumnDef
+from pugtui.completion.lineage import projection_origins
+from pugtui.sql import ColumnDef
 
 
 def _datasets(*ids):

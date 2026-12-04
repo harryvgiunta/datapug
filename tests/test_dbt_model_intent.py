@@ -2,7 +2,7 @@
 
 import pytest
 
-from d8r.ai.dbt_create import requested_model_destination
+from pugtui.ai.dbt_create import requested_model_destination
 
 
 _CREATE = "Create me a new dbt model for this:"

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from d8r.tui.app import D8RApp
+from pugtui.tui.app import PugTUIApp
 from tests.test_completion_tui import async_test
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -59,7 +59,7 @@ async def test_bare_left_join_opens_a_dbt_relation_slot_after_long_model(tmp_pat
     before = preamble + LONG_MODEL
     path = 'models/report.sql'
     put(home, path, before)
-    app = D8RApp(workspace(tmp_path))
+    app = PugTUIApp(workspace(tmp_path))
     async with app.run_test(size=(150, 54)) as pilot:
         await open_home(app, pilot, home)
         app.open_dbt_file(str(home), path)
@@ -94,7 +94,7 @@ async def test_first_dbt_join_can_introduce_jinja_in_a_linked_model_only(tmp_pat
     path = 'models/report.sql'
     before = 'SELECT * FROM native_table AS n LEFT JOIN'
     put(home, path, before)
-    app = D8RApp(workspace(tmp_path))
+    app = PugTUIApp(workspace(tmp_path))
     async with app.run_test(size=(145, 50)) as pilot:
         await open_home(app, pilot, home)
         editor = app.editor

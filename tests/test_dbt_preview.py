@@ -5,8 +5,8 @@ from uuid import uuid4
 
 import pytest
 
-from d8r.dbt import DbtError
-from d8r.dbt_preview import dbt_preview_query
+from pugtui.dbt import DbtError
+from pugtui.dbt_preview import dbt_preview_query
 
 
 def test_preview_keeps_compiled_dependencies_and_quoted_cte_identity():
@@ -42,16 +42,16 @@ def test_preview_refuses_mutating_ctes_and_extra_statements(compiled):
 
 @pytest.mark.postgres
 def test_postgres_dbt_build_and_preview_exact_model(tmp_path, monkeypatch):
-    dsn = os.environ.get("PGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PGTUI_TEST_POSTGRES_DSN to exercise the PostgreSQL dbt adapter")
+        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to exercise the PostgreSQL dbt adapter")
     import psycopg
     from psycopg import sql
 
-    from d8r.dbt_files import file_revision
-    from d8r.dbt_profiles import DbtTargetSettings
-    from d8r.dbt_run import prepare_dbt_run
-    from d8r.dbt_setup import _profile
+    from pugtui.dbt_files import file_revision
+    from pugtui.dbt_profiles import DbtTargetSettings
+    from pugtui.dbt_run import prepare_dbt_run
+    from pugtui.dbt_setup import _profile
 
     root = tmp_path / "project"
     (root / "models").mkdir(parents=True)
@@ -63,7 +63,7 @@ def test_postgres_dbt_build_and_preview_exact_model(tmp_path, monkeypatch):
     (root / "models/unrelated.sql").write_text("select 99 as answer\n", encoding="utf-8")
     (tmp_path / "profiles.yml").write_text(_profile("postgres", "demo"), encoding="utf-8")
     settings = DbtTargetSettings(str(tmp_path))
-    schema = "pgtui_dbt_" + uuid4().hex
+    schema = "pugtui_dbt_" + uuid4().hex
     params = psycopg.conninfo.conninfo_to_dict(dsn)
 
     async def build_and_preview():

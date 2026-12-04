@@ -4,7 +4,7 @@ import keyring
 from keyring.backends import fail, null
 import pytest
 
-from d8r.credentials import CredentialError, CredentialVault, _secure_backend
+from pugtui.credentials import CredentialError, CredentialVault, _secure_backend
 
 
 def test_references_are_scoped_and_rotation_cannot_overwrite_old_snapshot(tmp_path):

@@ -6,11 +6,11 @@ import json
 import pytest
 from textual.widgets import Checkbox, Input, Select
 
-from d8r.engine import close_source
-from d8r.tui.add_source import AddSourceModal
-from d8r.tui.app import D8RApp
-from d8r.tui.connection import build_saved_source
-from d8r.tui.session import Session
+from pugtui.engine import close_source
+from pugtui.tui.add_source import AddSourceModal
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.connection import build_saved_source
+from pugtui.tui.session import Session
 from tests.d1_support import API_TOKEN, DATABASE_ID
 from tests.test_d1_session import postgres_profile, profile
 from tests.test_native_tui import async_test
@@ -24,7 +24,7 @@ async def test_copy_same_d1_target_has_independent_credentials_and_draft(d1_sour
     session.remember_postgres(postgres_profile(), persist=False)
     original_key = session.source_key()
     saved = json.loads(session.storage_path.read_text())["d1_profiles"]
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(110, 40)) as pilot:
         original_sql = "DELETE FROM records"
         app.editor.load_text(original_sql)
@@ -93,7 +93,7 @@ async def test_copy_same_d1_target_has_independent_credentials_and_draft(d1_sour
 async def test_copy_same_parquet_file_preserves_original_handle_and_reopens_copy(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     original_key = session.source_key()
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(100, 35)) as pilot:
         app.action_add_source(clone=True)
         await pilot.pause()

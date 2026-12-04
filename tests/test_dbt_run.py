@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from jinja2 import Environment
 
-from d8r import dbt_run as runtime
-from d8r.dbt import DbtError
-from d8r.dbt_files import file_revision
-from d8r.dbt_profiles import DbtTargetSettings
+from pugtui import dbt_run as runtime
+from pugtui.dbt import DbtError
+from pugtui.dbt_files import file_revision
+from pugtui.dbt_profiles import DbtTargetSettings
 
 
 _MODEL = "models/report.sql"

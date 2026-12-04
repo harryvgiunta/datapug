@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from d8r.dbt import DbtError, DbtProject
+from pugtui.dbt import DbtError, DbtProject
 
 
 def project(tmp_path: Path, *, model_path: str = "models", extra: dict | None = None) -> Path:
@@ -108,7 +108,7 @@ def test_query_conversion_resolves_active_database_and_preserves_cte_scope(tmp_p
 
 
 def test_target_artifacts_cannot_cross_workspaces_on_the_same_database(tmp_path):
-    from d8r.dbt_profiles import DbtTargetSettings
+    from pugtui.dbt_profiles import DbtTargetSettings
 
     root = project(tmp_path, extra={"profile": "demo"})
     profiles = put(tmp_path, "private/profiles.yml", """demo:
@@ -179,8 +179,8 @@ def test_query_conversion_uses_the_root_source_and_refuses_shadowed_relations(tm
 
 
 def test_authored_source_and_dependency_manifest_resolve_identically_in_editor_and_run(tmp_path):
-    from d8r.dbt_files import DbtFiles
-    from d8r.dbt_index import DbtIndex
+    from pugtui.dbt_files import DbtFiles
+    from pugtui.dbt_index import DbtIndex
 
     root = project(tmp_path)
     source(root)
@@ -210,8 +210,8 @@ def test_authored_source_and_dependency_manifest_resolve_identically_in_editor_a
 
 
 def test_source_with_database_metadata_never_implies_a_local_relation(tmp_path):
-    from d8r.dbt_files import DbtFiles
-    from d8r.dbt_index import DbtIndex
+    from pugtui.dbt_files import DbtFiles
+    from pugtui.dbt_index import DbtIndex
 
     root = project(tmp_path)
     entry = node("orders", "raw.orders", package_name="other", database="remote",
@@ -233,8 +233,8 @@ def test_source_with_database_metadata_never_implies_a_local_relation(tmp_path):
 
 @pytest.mark.parametrize("change", ["move", "retarget"])
 def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet_source, change):
-    from d8r.tui.app import D8RApp
-    from d8r.tui.session import Session
+    from pugtui.tui.app import PugTUIApp
+    from pugtui.tui.session import Session
 
     root = project(tmp_path)
     properties = put(root, "models/sources.yml", "sources: [{name: raw, schema: main, tables: [{name: rows, identifier: data}]}]\n")
@@ -242,7 +242,7 @@ def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet
     path = "models/report.sql"
     model = put(root, path, raw)
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
 
     async def scenario():
         async with app.run_test(size=(140, 50)) as pilot:
@@ -269,9 +269,9 @@ def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet
 
 
 def test_editor_toggle_preserves_crlf_and_is_undoable(tmp_path):
-    from d8r.engine import DataSource
-    from d8r.tui.app import D8RApp
-    from d8r.tui.session import Session
+    from pugtui.engine import DataSource
+    from pugtui.tui.app import PugTUIApp
+    from pugtui.tui.session import Session
 
     root = project(tmp_path)
     source(root)
@@ -279,7 +279,7 @@ def test_editor_toggle_preserves_crlf_and_is_undoable(tmp_path):
     target = DataSource("offline", "PostgreSQL", "", "disconnected", "postgres")
 
     async def scenario():
-        app = D8RApp(Session({target.id: target}, data_dir=tmp_path / "state"))
+        app = PugTUIApp(Session({target.id: target}, data_dir=tmp_path / "state"))
         async with app.run_test(size=(140, 50)) as pilot:
             assert app.set_dbt_enabled(True)
             assert app.set_dbt_project_dir(str(root))
@@ -399,9 +399,9 @@ def test_jinja_loop_budget_covers_iterations_that_emit_nothing(tmp_path):
     "{% macro capture() %}12345678{% endmacro %}{% set hidden = capture() %}",
 ])
 def test_intermediate_jinja_buffers_require_dbt_compilation(tmp_path, monkeypatch, block):
-    from d8r.dbt import DbtCompileRequired
+    from pugtui.dbt import DbtCompileRequired
 
-    monkeypatch.setattr("d8r.dbt_jinja._MAX_SQL", 32)
+    monkeypatch.setattr("pugtui.dbt_jinja._MAX_SQL", 32)
     dbt = DbtProject(project(tmp_path))
     with pytest.raises(DbtCompileRequired, match="Buffered Jinja blocks"):
         dbt.render_query(block + "select 1", database="")
@@ -510,13 +510,13 @@ def test_multiple_model_metadata_entries_refused(tmp_path):
 
 def test_modal_saves_project_home_without_editing_query(tmp_path, parquet_source):
     from textual.widgets import Button, Input
-    from d8r.tui.app import D8RApp
-    from d8r.tui.dbt import DBTScreen
-    from d8r.tui.session import Session
+    from pugtui.tui.app import PugTUIApp
+    from pugtui.tui.dbt import DBTScreen
+    from pugtui.tui.session import Session
     root = project(tmp_path)
     put(root, "models/simple.sql", "select 42 AS answer")
     async def scenario():
-        app = D8RApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state"))
+        app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state"))
         async with app.run_test(size=(140, 55)) as pilot:
             assert app.set_dbt_enabled(True)
             app.editor.load_text("select 1")

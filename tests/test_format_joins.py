@@ -6,11 +6,11 @@ from dataclasses import replace
 import pytest
 from textual.widgets.text_area import Selection
 
-from d8r.formatting import DEFAULT_FORMATTING
-from d8r.sql import lex_sql
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
-from d8r.tui.sql_layout import format_sql
+from pugtui.formatting import DEFAULT_FORMATTING
+from pugtui.sql import lex_sql
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
+from pugtui.tui.sql_layout import format_sql
 from tests.test_completion_tui import async_test
 from tests.test_dbt_formatting import formatted
 
@@ -94,7 +94,7 @@ def test_conditional_standalone_joins_format_each_arm_without_rendering():
 
 @async_test
 async def test_format_join_in_query_editor_and_reverse_selection_is_one_undo():
-    app = D8RApp(Session())
+    app = PugTUIApp(Session())
     async with app.run_test(size=(120, 40)) as pilot:
         editor = app.editor
         fragment = 'Left join audit AS a on a.id = b.id'

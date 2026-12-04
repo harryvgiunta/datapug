@@ -1012,55 +1012,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pgtui"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "dbt-core" },
-    { name = "dbt-postgres" },
-    { name = "duckdb" },
-    { name = "httpx" },
-    { name = "jinja2" },
-    { name = "keyring" },
-    { name = "pathspec" },
-    { name = "psycopg", extra = ["binary"] },
-    { name = "pyyaml" },
-    { name = "rich" },
-    { name = "ruamel-yaml" },
-    { name = "sqlglot" },
-    { name = "textual" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pyright" },
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "dbt-core", specifier = "==1.12.7" },
-    { name = "dbt-postgres", specifier = "==1.11.0" },
-    { name = "duckdb", specifier = "==1.5.5" },
-    { name = "httpx", specifier = "==0.28.1" },
-    { name = "jinja2", specifier = "==3.1.6" },
-    { name = "keyring", specifier = "==25.7.0" },
-    { name = "pathspec", specifier = "==1.0.4" },
-    { name = "psycopg", extras = ["binary"], specifier = "==3.3.6" },
-    { name = "pyyaml", specifier = "==6.0.3" },
-    { name = "rich", specifier = "==15.0.0" },
-    { name = "ruamel-yaml", specifier = "==0.19.1" },
-    { name = "sqlglot", specifier = "==30.33.0" },
-    { name = "textual", specifier = "==8.2.7" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pyright", specifier = "==1.1.414" },
-    { name = "pytest", specifier = "==9.0.3" },
-]
-
-[[package]]
 name = "platformdirs"
 version = "4.11.12"
 source = { registry = "https://pypi.org/simple" }
@@ -1189,6 +1140,55 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/36/fa/ed742cd4e5dbddcb44702f9c4a97f7f5b62d97e3d9d00907ecc8ac750ef4/psycopg2_binary-2.9.13-cp315-cp315-musllinux_1_2_riscv64.whl", hash = "sha256:6ede8595767e19d30a7e8a84a7d47bfde6176d45d194fed08dbb68d1584a780b", size = 3055143, upload-time = "2026-09-09T23:56:17.168Z" },
     { url = "https://files.pythonhosted.org/packages/d5/3a/5c2cb71a844ee236be2ce91b286d797e34a21489909357c7cfba0f5c0197/psycopg2_binary-2.9.13-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:0ebcf3c4266a695df9d0ef51296155f60c86ac51cf82f0d0dd2e827255a891c5", size = 3355374, upload-time = "2026-09-09T23:56:18.793Z" },
     { url = "https://files.pythonhosted.org/packages/e8/30/3991c9fdcca90a5a1e55435292f4d74d176da2be15f3998f6858da3658cc/psycopg2_binary-2.9.13-cp315-cp315-win_amd64.whl", hash = "sha256:1752b9821f1377404d65ac43af03d59a1eccc57fb2c1eb8305f9a3fe8eb7a8ba", size = 2867246, upload-time = "2026-09-09T23:56:20.501Z" },
+]
+
+[[package]]
+name = "pugtui"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "dbt-core" },
+    { name = "dbt-postgres" },
+    { name = "duckdb" },
+    { name = "httpx" },
+    { name = "jinja2" },
+    { name = "keyring" },
+    { name = "pathspec" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "pyyaml" },
+    { name = "rich" },
+    { name = "ruamel-yaml" },
+    { name = "sqlglot" },
+    { name = "textual" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pyright" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "dbt-core", specifier = "==1.12.7" },
+    { name = "dbt-postgres", specifier = "==1.11.0" },
+    { name = "duckdb", specifier = "==1.5.5" },
+    { name = "httpx", specifier = "==0.28.1" },
+    { name = "jinja2", specifier = "==3.1.6" },
+    { name = "keyring", specifier = "==25.7.0" },
+    { name = "pathspec", specifier = "==1.0.4" },
+    { name = "psycopg", extras = ["binary"], specifier = "==3.3.6" },
+    { name = "pyyaml", specifier = "==6.0.3" },
+    { name = "rich", specifier = "==15.0.0" },
+    { name = "ruamel-yaml", specifier = "==0.19.1" },
+    { name = "sqlglot", specifier = "==30.33.0" },
+    { name = "textual", specifier = "==8.2.7" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pyright", specifier = "==1.1.414" },
+    { name = "pytest", specifier = "==9.0.3" },
 ]
 
 [[package]]

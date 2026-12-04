@@ -11,8 +11,8 @@ from decimal import Decimal
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Input, Select, Static
 
-from d8r.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
-from d8r.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
+from pugtui.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
+from pugtui.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
 
 
 def outcome() -> RunOutcome:

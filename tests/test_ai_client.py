@@ -11,7 +11,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from d8r.ai import client as ai
+from pugtui.ai import client as ai
 
 SECRET = "never-echo-this-api-key"
 CONFIG = ai.AIConfig("https://provider.invalid/v1", "test-model", SECRET)
@@ -519,11 +519,11 @@ def test_keepalive_events_cannot_bypass_total_response_limit(transport, monkeypa
     partial = "```sql\nSELECT 1\n```"
     requests = transport(lambda request: stream_response(event(delta(partial)), *(b": ping\n\n" for _ in range(50))))
     events, messages = [], []
-    with pytest.raises(ai.AIError, match="PGTUI's response size limit"):
+    with pytest.raises(ai.AIError, match="PUGTUI's response size limit"):
         asyncio.run(collect(messages, events=events, max_output_tokens=ai.CHAT_OUTPUT_TOKENS if chat else None))
     assert len(requests) == 1 and not messages
     trace = "\n".join(item.text for item in events if item.kind == "diagnostic")
-    assert "PGTUI's response size limit" in trace and "finish_reason=length" not in trace
+    assert "PUGTUI's response size limit" in trace and "finish_reason=length" not in trace
     assert "Incomplete assistant response (not applicable)" in trace and partial in trace
 
 
@@ -783,8 +783,8 @@ def test_ambiguous_authorization_is_rejected_before_network(transport, discovery
 
 @pytest.mark.parametrize("custom_auth", [False, True])
 def test_chat_and_inline_share_custom_headers(transport, custom_auth):
-    from d8r.ai.sql_completion import CompletionRequest, complete_sql
-    from d8r.sql import SchemaContext
+    from pugtui.ai.sql_completion import CompletionRequest, complete_sql
+    from pugtui.sql import SchemaContext
 
     headers = f"X-Private-Token: {SECRET}\r\nX-Scope: team"
     if custom_auth:

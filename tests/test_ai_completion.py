@@ -9,11 +9,11 @@ import json
 import httpx
 import pytest
 
-from d8r.ai import client
-from d8r.ai.client import AIConfig, AIError
-from d8r.ai.sql_completion import AICompletion, CompletionRequest, complete_sql
-from d8r.sql import ColumnDef, FnDef, SchemaContext, TableDef
-from d8r.tui.session import Session
+from pugtui.ai import client
+from pugtui.ai.client import AIConfig, AIError
+from pugtui.ai.sql_completion import AICompletion, CompletionRequest, complete_sql
+from pugtui.sql import ColumnDef, FnDef, SchemaContext, TableDef
+from pugtui.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
 
 
@@ -197,7 +197,7 @@ def test_ai_completion_opt_in_persists_without_enabling_execution_or_autoapply()
 
 @run_async
 async def test_oversized_schema_drops_whole_records_without_inventing_names(request_context, provider):
-    from d8r.ai.sql_completion import MAX_REQUEST_BYTES
+    from pugtui.ai.sql_completion import MAX_REQUEST_BYTES
     schema = SchemaContext(tables=tuple(TableDef('table_' + str(index), columns=tuple(
         ColumnDef('field_' + str(column) + '_' + 'n' * 160, 'text') for column in range(80)))
         for index in range(24)))

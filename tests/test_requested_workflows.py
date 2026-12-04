@@ -7,8 +7,8 @@ from functools import wraps
 import pytest
 from textual.widgets import Input, OptionList, TabbedContent
 
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 
 
 def async_test(function):
@@ -27,7 +27,7 @@ async def load_sql(app, pilot, text, offset=None):
 
 @async_test
 async def test_alt_arrows_move_query_cursor_without_editing(parquet_source):
-    app = D8RApp(Session({parquet_source.id: parquet_source}))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     document = "\n".join(["SELECT label FROM data"] * 100)
     async with app.run_test(size=(130, 42)) as pilot:
         await load_sql(app, pilot, document, 12)
@@ -47,7 +47,7 @@ async def test_alt_arrows_move_query_cursor_without_editing(parquet_source):
 ])
 @async_test
 async def test_explorer_escape_hides_pane_and_restores_query_caret(parquet_source, tab, control):
-    app = D8RApp(Session({parquet_source.id: parquet_source}))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(130, 42)) as pilot:
         await load_sql(app, pilot, "SELECT 42", len("SELECT "))
         caret = app.editor.cursor_location
@@ -71,7 +71,7 @@ async def test_explorer_escape_hides_pane_and_restores_query_caret(parquet_sourc
 
 @async_test
 async def test_pages_tab_up_search_and_functions_escape():
-    app = D8RApp(Session())
+    app = PugTUIApp(Session())
     async with app.run_test(size=(130, 42)) as pilot:
         await pilot.press("ctrl+n")
         tabs = app.query_one("#explorer-tabs", TabbedContent)
@@ -109,7 +109,7 @@ async def test_inline_functions_search_inserts_at_original_caret(parquet_source)
     session = Session({parquet_source.id: parquet_source})
     session.save_fn("rows_above", "minimum", "SELECT * FROM data WHERE id > @minimum", "Filter rows")
     session.save_fn("all_rows", "", "SELECT * FROM data", "All records")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     text = "SELECT * FROM \\functions WHERE true"
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, text, len("SELECT * FROM \\functions"))
@@ -133,7 +133,7 @@ async def test_inline_functions_search_inserts_at_original_caret(parquet_source)
 @async_test
 async def test_inline_ai_preserves_prefix_suffix_and_never_executes(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         text = "SELECT id, \\AI label FROM data"
         await load_sql(app, pilot, text, len("SELECT id, \\AI"))
@@ -160,7 +160,7 @@ async def test_where_values_are_bounded_on_demand_and_undoable(request, source_f
         return original(source, dataset, column, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", tracked)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     sql = f"SELECT r.label FROM {table} AS r WHERE r.label = "
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, sql)
@@ -191,8 +191,8 @@ async def test_where_real_edit_is_offline_and_uses_executed_values(parquet_sourc
     def forbidden(*args, **kwargs):
         pytest.fail("Typing a predicate must not query distinct values")
 
-    monkeypatch.setattr("d8r.tui.session.column_values", forbidden)
-    app = D8RApp(session)
+    monkeypatch.setattr("pugtui.tui.session.column_values", forbidden)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         text = "SELECT * FROM data d WHERE d.label = "
         await load_sql(app, pilot, text)
@@ -224,7 +224,7 @@ async def test_accept_cte_join_with_real_catalog_key(d1_source):
     assert session.run("CREATE TABLE notes(record_id INTEGER REFERENCES records(id))", record=False).ok
     text = ("WITH q(record_key) AS (SELECT id FROM records) "
             "SELECT * FROM q r JOIN notes n ON ")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, text)
         await pilot.press("ctrl+space")
@@ -237,7 +237,7 @@ async def test_accept_cte_join_with_real_catalog_key(d1_source):
 
 
 def test_typed_functions_persist_and_quality_install_is_atomic(parquet_source, tmp_path, monkeypatch):
-    from d8r.quality import quality_functions
+    from pugtui.quality import quality_functions
 
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state")
     saved = session.save_fn("project_field", "table:relation, field:identifier", "SELECT @field FROM @table", "Projection")
@@ -263,7 +263,7 @@ def test_typed_functions_persist_and_quality_install_is_atomic(parquet_source, t
 async def test_project_home_is_source_scoped_and_restores(parquet_source, d1_source, tmp_path):
     sources = {parquet_source.id: parquet_source, d1_source.id: d1_source}
     session = Session(sources, data_dir=tmp_path / "state")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         assert app.set_dbt_enabled(True)
         assert app.set_dbt_project_dir(str(tmp_path / "project-one"))
@@ -302,7 +302,7 @@ async def test_distinct_read_uses_current_literal_but_respects_escape(parquet_so
         return original(*args, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", held)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT * FROM data d WHERE d.label = ")
         try:
@@ -327,9 +327,9 @@ async def test_distinct_read_uses_current_literal_but_respects_escape(parquet_so
 
 @async_test
 async def test_conversation_new_key_does_not_create_query_page(parquet_source):
-    from d8r.tui.ai import ConversationTabs
+    from pugtui.tui.ai import ConversationTabs
 
-    app = D8RApp(Session({parquet_source.id: parquet_source}))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT 17")
         identity = app._document_identity

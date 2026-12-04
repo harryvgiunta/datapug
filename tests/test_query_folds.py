@@ -4,11 +4,11 @@ import asyncio
 import pytest
 from textual.widgets import Input
 
-from d8r.sql import lex_sql
-from d8r.tui.app import D8RApp
-from d8r.tui.query_editor import _table_offsets
-from d8r.tui.query_folds import sections
-from d8r.tui.session import Session
+from pugtui.sql import lex_sql
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.query_editor import _table_offsets
+from pugtui.tui.query_folds import sections
+from pugtui.tui.session import Session
 
 
 @pytest.mark.parametrize("dialect, sql, names", [
@@ -54,7 +54,7 @@ def test_gutter_folds_keep_mouse_selection_and_run_in_the_editor(parquet_source)
     async def run():
         session = Session({parquet_source.id: parquet_source})
         session.update_settings(intellisense=False)
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(140, 45)) as pilot:
             editor = app.editor
             sql = ("WITH alpha AS (\r\n SELECT 1 AS id\r\n), beta AS (\r\n"
@@ -118,7 +118,7 @@ def test_fold_coordinates_survive_reflow_edits_and_undo(soft_wrap):
     async def run():
         session = Session()
         session.update_settings(intellisense=False)
-        app = D8RApp(session)
+        app = PugTUIApp(session)
         async with app.run_test(size=(140, 45)) as pilot:
             editor = app.editor
             editor.soft_wrap = soft_wrap

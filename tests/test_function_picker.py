@@ -7,10 +7,10 @@ from functools import wraps
 import pytest
 from textual.widgets import Button, DataTable, Input, OptionList, TextArea
 
-from d8r.tui.app import D8RApp
-from d8r.tui.fn import FnExplorer, FunctionPicker
-from d8r.tui.palette import CommandPalette
-from d8r.tui.session import Session
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.fn import FnExplorer, FunctionPicker
+from pugtui.tui.palette import CommandPalette
+from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -32,7 +32,7 @@ def library(parquet_source):
 @async_test
 async def test_search_down_enter_inserts_at_captured_caret_and_undo(parquet_source):
     session = library(parquet_source)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         original = "SELECT * FROM  WHERE true"
         app.editor.load_text(original)
@@ -63,7 +63,7 @@ async def test_search_down_enter_inserts_at_captured_caret_and_undo(parquet_sour
 @async_test
 async def test_inline_fn_first_selection_survives_startup_reconnect(parquet_source, monkeypatch, selection):
     from threading import Event
-    from d8r.engine import close_source
+    from pugtui.engine import close_source
 
     previous = library(parquet_source)
     previous.update_settings(source=parquet_source.id)
@@ -80,7 +80,7 @@ async def test_inline_fn_first_selection_survives_startup_reconnect(parquet_sour
         return build(*args)
 
     monkeypatch.setattr(session, "build_parquet_source", delayed_build)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     try:
         async with app.run_test(size=(150, 48)) as pilot:
             assert await asyncio.to_thread(started.wait, 5)
@@ -114,7 +114,7 @@ async def test_inline_fn_first_selection_survives_startup_reconnect(parquet_sour
 
 @async_test
 async def test_no_argument_call_caret_finishes_after_parentheses(parquet_source):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 48)) as pilot:
         app.editor.load_text("SELECT * FROM ")
         app.editor.move_cursor((0, 14))
@@ -129,7 +129,7 @@ async def test_no_argument_call_caret_finishes_after_parentheses(parquet_source)
 
 @async_test
 async def test_filter_searches_typed_signature_and_empty_results_are_safe(parquet_source):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 48)) as pilot:
         app.action_fn()
         await pilot.pause()
@@ -152,7 +152,7 @@ async def test_filter_searches_typed_signature_and_empty_results_are_safe(parque
 @async_test
 async def test_up_from_first_function_or_empty_list_returns_to_search(parquet_source, chat_picker):
     session = library(parquet_source)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
         if chat_picker:
@@ -197,7 +197,7 @@ async def test_up_from_first_function_or_empty_list_returns_to_search(parquet_so
 
 @async_test
 async def test_edit_new_and_query_conversion_are_explicit(parquet_source):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 48)) as pilot:
         app.editor.load_text("SELECT 42 AS answer")
         app.action_fn()
@@ -232,7 +232,7 @@ async def test_edit_new_and_query_conversion_are_explicit(parquet_source):
 
 @async_test
 async def test_picker_inserts_into_function_body_without_touching_query(parquet_source):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 48)) as pilot:
         app.editor.load_text("SELECT 99")
         app._open_fn(restore_draft=False)
@@ -256,7 +256,7 @@ async def test_picker_inserts_into_function_body_without_touching_query(parquet_
 @pytest.mark.parametrize("change", ["text", "reload", "caret", "page", "source"])
 @async_test
 async def test_stale_picker_cannot_modify_replaced_editor(parquet_source, d1_source, change):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 48)) as pilot:
         app.editor.load_text("SELECT * FROM ")
         app.editor.move_cursor((0, 14))
@@ -287,14 +287,14 @@ async def test_stale_picker_cannot_modify_replaced_editor(parquet_source, d1_sou
 
 @async_test
 async def test_quality_button_stores_only_and_collision_is_atomic(parquet_source, monkeypatch):
-    import d8r.tui.session as session_module
+    import pugtui.tui.session as session_module
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Quality installation must not run SQL")
 
     monkeypatch.setattr(session_module, "execute_sql", forbidden)
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         assert not session.fns
         app.action_fn()
@@ -322,7 +322,7 @@ async def test_quality_picker_starts_a_runnable_query(request, source_fixture):
         table = "pg_temp.quality_picker_actor"
     session = Session({source.id: source})
     session.install_quality_functions()
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         app.action_fn()
         await pilot.pause()
@@ -354,13 +354,13 @@ async def test_chat_function_command_replaces_only_command_and_preserves_editors
     parquet_source, monkeypatch, function_mode, name, search,
 ):
     session = library(parquet_source)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Choosing a chat function must not send a request or execute SQL")
 
     monkeypatch.setattr(app.ai_chats, "start", forbidden)
-    monkeypatch.setattr("d8r.tui.session.execute_sql", forbidden)
+    monkeypatch.setattr("pugtui.tui.session.execute_sql", forbidden)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
         if function_mode:
@@ -404,7 +404,7 @@ async def test_chat_function_command_replaces_only_command_and_preserves_editors
 @pytest.mark.parametrize("function_mode", [False, True])
 @async_test
 async def test_restored_chat_command_requires_explicit_activation_and_can_cancel(parquet_source, monkeypatch, key, function_mode):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     monkeypatch.setattr(app.ai_chats, "start", lambda *args: pytest.fail("The local command must not send"))
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
@@ -444,7 +444,7 @@ async def test_chat_function_selection_rejects_changed_target(parquet_source, d1
     session.register(d1_source, activate=False)
     with session.target_source(d1_source.id):
         session.save_fn("other_source_only", "", "SELECT 1", "Another library")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
         app.action_ai()
@@ -485,7 +485,7 @@ async def test_chat_function_selection_rejects_changed_target(parquet_source, d1
 @pytest.mark.parametrize("prefix", ["Use C:\\", "Use \\"])
 @async_test
 async def test_chat_function_command_does_not_hijack_paths_or_escaped_text(parquet_source, prefix):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 55)) as pilot:
         app.action_ai()
         await pilot.pause()
@@ -508,13 +508,13 @@ async def test_chat_function_command_does_not_hijack_paths_or_escaped_text(parqu
 async def test_escape_returns_to_query_without_losing_function_or_chat_drafts(parquet_source, monkeypatch, focus):
     session = library(parquet_source)
     functions = dict(session.fns)
-    app = D8RApp(session)
+    app = PugTUIApp(session)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Escape must not send a request or execute SQL")
 
     monkeypatch.setattr(app.ai_chats, "start", forbidden)
-    monkeypatch.setattr("d8r.tui.session.execute_sql", forbidden)
+    monkeypatch.setattr("pugtui.tui.session.execute_sql", forbidden)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
         page_id = app._document_identity
@@ -558,7 +558,7 @@ async def test_escape_returns_to_query_without_losing_function_or_chat_drafts(pa
 
 @async_test
 async def test_chat_escape_returns_focus_even_when_preferences_cannot_save(parquet_source, monkeypatch):
-    app = D8RApp(library(parquet_source))
+    app = PugTUIApp(library(parquet_source))
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT 99")
         app.action_ai()

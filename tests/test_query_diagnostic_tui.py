@@ -7,8 +7,8 @@ import pytest
 from textual.widgets import Button, Input, Static, TabbedContent, TextArea
 from textual.widgets.text_area import Selection
 
-from d8r.tui.app import D8RApp
-from d8r.tui.session import Session
+from pugtui.tui.app import PugTUIApp
+from pugtui.tui.session import Session
 
 
 def pilot_test(function):
@@ -41,7 +41,7 @@ def rendered_at(editor, location):
 @pilot_test
 async def test_selection_second_failure_reveals_token_and_keeps_prior_result(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(132, 42)) as pilot:
         editor = app.editor
         # Duplicate spelling before selection; an absolute offset cannot use str.find().
@@ -80,7 +80,7 @@ async def test_selection_second_failure_reveals_token_and_keeps_prior_result(par
 
 @pilot_test
 async def test_point_at_end_of_selection_is_not_preceding_token(parquet_source):
-    app = D8RApp(Session({parquet_source.id: parquet_source}))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(116, 42)) as pilot:
         editor = app.editor
         editor.load_text("-- context\r\nSELECT 1 +")
@@ -99,7 +99,7 @@ async def test_point_at_end_of_selection_is_not_preceding_token(parquet_source):
 @pilot_test
 async def test_positionless_d1_error_marks_failed_statement_only_and_clears_on_navigation(d1_source, parquet_source):
     session = Session({d1_source.id: d1_source, parquet_source.id: parquet_source})
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(120, 42)) as pilot:
         editor = app.editor
         editor.load_text("SELECT 1;\nSELECT * FROM private_missing_table;")
@@ -132,7 +132,7 @@ async def test_async_failure_never_marks_new_revision_even_with_identical_text(d
         raise ValueError("fixture-private-value")
 
     d1_harness.connection.create_function("fail_after_edit", 0, fail_after_edit)
-    app = D8RApp(Session({d1_source.id: d1_source}))
+    app = PugTUIApp(Session({d1_source.id: d1_source}))
     async with app.run_test(size=(120, 40)) as pilot:
         editor = app.editor
         sql = "SELECT fail_after_edit()"
@@ -156,7 +156,7 @@ async def test_async_failure_never_marks_new_revision_even_with_identical_text(d
 
 @pilot_test
 async def test_cte_errors_map_copied_sql_without_blaming_the_selected_name_or_function_preview(parquet_source):
-    app = D8RApp(Session({parquet_source.id: parquet_source}))
+    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(130, 43)) as pilot:
         editor = app.editor
         sql = "SELECT 'not run';\r\nWITH base AS (SELECT missing FROM data),\r\nchosen AS (SELECT * FROM base)\r\nSELECT * FROM chosen"
@@ -185,7 +185,7 @@ async def test_expanded_function_and_dbt_errors_separate_editor_and_generated_sq
 
     session = Session({parquet_source.id: parquet_source})
     session.save_fn("bad_query", "", "SELECT private_function_column FROM data", "")
-    app = D8RApp(session)
+    app = PugTUIApp(session)
     async with app.run_test(size=(132, 43)) as pilot:
         app.editor.load_text("SELECT * FROM bad_query()")
         await submit(pilot)

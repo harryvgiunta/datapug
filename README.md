@@ -1,4 +1,4 @@
-# PGTUI
+# PUGTUI
 
 A keyboard-first SQL workspace for people who already live in a terminal multiplexer.
 Keep your data-engineering work in a pane alongside tools such as **oh-my-pi** or
@@ -8,7 +8,7 @@ multiplexer is Herdr or something else, the goal is to stay in your terminal.
 This is an **early-alpha, AI-built project**—"AI slop," affectionately. It has rough
 edges, and people trying it, reporting bugs, and contributing are very welcome.
 
-**Free forever. Open source. MIT-licensed.** There is no paid PGTUI tier. AI is
+**Free forever. Open source. MIT-licensed.** There is no paid PUGTUI tier. AI is
 optional; ordinary SQL editing and execution do not require an AI provider.
 External AI providers and hosted database services may have their own charges.
 
@@ -21,33 +21,31 @@ Already available:
   GROUP BY proposals from known projections.
 - Schema browsing, source-scoped query pages and reusable SQL functions, results
   selection, and CSV export.
-- Open an existing dbt Core project with `pgtui .`; compile and preview models,
+- Open an existing dbt Core project with `pugtui .`; compile and preview models,
   then jump from failed build or test results to the source file.
 - Optional AI chat and inline SQL proposals, with explicit acceptance controls.
 
-Forked from anyql/D8R; original MIT attribution is retained.
+Forked from anyql; its original [MIT attribution](LICENSE) is retained.
 
 **Want to help?** Try it on your workflow, [report a bug](https://github.com/harryvgiunta/pgtui/issues),
 or read the [contributing guide](CONTRIBUTING.md). Small, focused improvements count.
 
 ## Run
 
-From a source checkout on **Linux**, run the installer as the user who will run
-PGTUI (not with `sudo`):
+The hosted repository still uses its original GitHub slug, `harryvgiunta/pgtui`.
+From the root of a `PugTUI` branch checkout on **Linux**, run the installer as the
+user who will run PUGTUI (not with `sudo`):
 
 ```sh
-git clone https://github.com/harryvgiunta/pgtui.git
-cd pgtui
 sh install.sh
-.venv/bin/pgtui
+.venv/bin/pugtui
 ```
 
 The installer reuses `uv` or bootstraps a checksum-pinned installer with `curl`
 into `~/.local/bin`. `uv sync --locked` gets the pinned Python version and missing
-project packages. The script then smoke-tests `pgtui --help` and checks native
+project packages. The script then smoke-tests `pugtui --help` and checks native
 keyring discovery without reading, writing or unlocking credentials.
-This path was tested in a clean Rocky Linux 8.10 container. Launching the installed
-`.venv/bin/pgtui` never invokes the installer or `sudo`.
+The installed `.venv/bin/pugtui` never invokes the installer or `sudo`.
 
 - `sh install.sh --check` runs the checks without downloading or installing anything.
   A missing keyring is a warning: uncheck **Remember** for session-only use.
@@ -58,15 +56,15 @@ This path was tested in a clean Rocky Linux 8.10 container. Launching the instal
   or native backend is missing. Discovery does not guarantee the vault is unlocked.
 
 On other platforms, or if Python 3.13+ and [uv](https://docs.astral.sh/uv/) are
-already set up, the manual commands from the checkout are unchanged:
+already set up, run these commands from the same checkout:
 
 ```sh
 uv sync --locked
-uv run pgtui
+uv run pugtui
 ```
 
-If the global `pgtui` command was installed with `uv tool`, close running instances
-before updating it from this checkout:
+To install or update the global `pugtui` command from this checkout with `uv tool`,
+close any running instances and run:
 
 ```sh
 uv tool install --force --editable .
@@ -75,6 +73,14 @@ uv tool install --force --editable .
 The editable installation keeps the global command on the checkout's code. Older
 installed builds can reject workspace fields written by a newer checkout; update
 the launcher before treating `workspace.json` as corrupt or moving it aside.
+
+An ordinary interactive `pugtui` launch briefly shows a black pug drawn from SQL
+statements, with a shine moving across its chrome teeth. The lettering is art;
+none of the SQL is executed. Start typing to enter the editor, or press Escape
+to skip without editing. The animation is on by default. Turn it off under
+**Settings → General → Entry screen** to go straight to the workspace on future
+launches. An explicit project launch (`pugtui .` or `pugtui <project-directory>`)
+always opens the project directly.
 
 A new workspace starts blank and disconnected. **Ctrl+O** opens the source form:
 
@@ -95,9 +101,9 @@ Missing credentials leave the target disconnected. Use **Cancel connection** or
 If Add reports “Secure system keyring unavailable or locked”, uncheck **Remember
 credentials in system keyring** and retry **Add**. For an AI provider, uncheck
 **Remember API key and headers in system keyring** before **Save & use**. Re-enter
-the required secrets next time you start PGTUI; there is no plaintext fallback.
+the required secrets next time you start PUGTUI; there is no plaintext fallback.
 If you do want persistence, a full desktop is not required: run an unlocked Secret
-Service provider such as GNOME Keyring in the same user D-Bus session as PGTUI.
+Service provider such as GNOME Keyring in the same user D-Bus session as PUGTUI.
 See [python-keyring’s headless Linux setup](https://keyring.readthedocs.io/en/latest/#using-keyring-on-headless-linux-systems).
 
 Run it with a restricted database role while trying the alpha. Manual Run sends
@@ -181,13 +187,13 @@ Highlight a top-level CTE name, declaration, or complete body and use **Run SQL*
 to read its rows, including earlier CTEs it depends on. The final statement and
 later statements do not run. Ordinary SQL selections still run as written.
 If the selection would retain a write or has ambiguous template boundaries,
-PGTUI refuses it. Use **Preview CTE** for a model that needs dbt compilation.
+PUGTUI refuses it. Use **Preview CTE** for a model that needs dbt compilation.
 
 Before sending SQL on an idle PostgreSQL connection, Run checks that the server
 still answers. If the connection has expired, the same Run reconnects to the saved
 target and submits the captured SQL once. A lost transaction is not resumed on a
 fresh connection. If the connection breaks *after* SQL was sent, check its outcome
-before retrying: PGTUI does not replay it.
+before retrying: PUGTUI does not replay it.
 
 **Cancel query** or **F8** requests a driver interrupt and stops the remaining
 statements in the batch. It does not undo earlier commits or guarantee rollback
@@ -363,9 +369,9 @@ SQLite database or `dbt-sqlite` is not a substitute.
 
 ### Open and edit an existing project
 
-With `pgtui` installed, run **`pgtui .`** from a dbt checkout or any of its
-subdirectories. From the PGTUI checkout use `uv run pgtui <project-directory>`.
-PGTUI finds the nearest `dbt_project.yml`, opens the dbt explorer, and restores
+With `pugtui` installed, run **`pugtui .`** from a dbt checkout or any of its
+subdirectories. From the PUGTUI checkout use `uv run pugtui <project-directory>`.
+PUGTUI finds the nearest `dbt_project.yml`, opens the dbt explorer, and restores
 that project's own workspace and drafts. It starts without a native SQL
 connection and does not run dbt at startup.
 
@@ -388,10 +394,10 @@ environment with dbt installed. Absolute paths and paths relative to the
 project are supported. Leave it blank to try the project's `.venv` or `venv`,
 then the active virtualenv or Conda environment, then `PATH`, and finally the
 bundled dbt Core environment. An invalid override does not fall back to another
-runtime. Commands inherit your shell environment; PGTUI does not source
+runtime. Commands inherit your shell environment; PUGTUI does not source
 activation scripts.
 
-If PGTUI reports a missing or mismatched `manifest.json`, open **dbt → Files →
+If PUGTUI reports a missing or mismatched `manifest.json`, open **dbt → Files →
 Actions → Compile Project** (`\dbt-compile-project`). No model needs to be open.
 Review the profile, target, and artifact directory, then confirm **Compile Project**.
 dbt compiles the saved project and writes `manifest.json` and `run_results.json`
@@ -442,7 +448,7 @@ project macros; it does not run or build the models or change the native connect
   every 15 seconds; **Refresh** in the dialog checks immediately.
 - In that dialog, enter a new branch name and choose **Create and switch**.
   The new branch starts at the current HEAD and keeps staged changes, edits,
-  and untracked files. PGTUI does not stage, commit, or contact a remote.
+  and untracked files. PUGTUI does not stage, commit, or contact a remote.
 - The file editor's **Git Diff** shows staged, working-tree, and unsaved changes.
   Toggle **Inline ±** (**Alt+Shift+G**) to compare the editable draft with HEAD:
   removed lines appear in red above green additions. Removed text is visual only;
@@ -537,13 +543,13 @@ inventory before writing.
 ### Compile and preview with dbt
 
 Open a saved SQL model, choose **dbt Compile** (`\dbt-compile`), then confirm
-**Compile**. PGTUI runs the workspace's `dbt compile` and opens read-only compiled SQL next to the
+**Compile**. PUGTUI runs the workspace's `dbt compile` and opens read-only compiled SQL next to the
 editable model. It verifies the output belongs to that invocation, target and
 saved model; changes to the draft, project config, profile or artifact files can
 mark the view **stale**. Recompile to refresh the view without replacing Jinja.
 
 **Preview Model** (`\dbt-preview`) and **Preview CTE** (`\dbt-preview-cte`)
-use `dbt show` against the dbt target, not PGTUI's native SQL connection.
+use `dbt show` against the dbt target, not PUGTUI's native SQL connection.
 For a CTE, place the caret inside its declaration in the source model. Preview
 requires an unambiguous top-level CTE and compiles first if there is no current
 compiled view. Results are bounded to at most 100 rows and do not enter native
@@ -556,7 +562,7 @@ On a linked model, open **dbt Run…** beside **Run SQL** and choose **Model onl
 or **Model + upstream**. Review the profile, target, and selection, then choose
 **Run model** to materialize it. Run SQL still executes SQL on the native connection.
 Changing `profiles.yml` or `dbt_project.yml` after review requires a fresh Run,
-even when the profile and target names stay the same. PGTUI rechecks those files
+even when the profile and target names stay the same. PUGTUI rechecks those files
 before launch; it does not lock project files while dbt runs.
 The editor also supports these commands:
 
@@ -567,9 +573,9 @@ The editor also supports these commands:
 | `\dbt-build` | Build the selected model, including its applicable tests. |
 | `\dbt-test` | Run the tests selected for this model. |
 
-PGTUI saves the open model before running dbt Core in the workspace's selected
+PUGTUI saves the open model before running dbt Core in the workspace's selected
 runtime. dbt uses the workspace target override, or the profile default, without
-switching PGTUI's native SQL connection. These actions can write to the target
+switching PUGTUI's native SQL connection. These actions can write to the target
 and execute hooks. Use `\dbt-debug` to check the project setup and connection.
 
 The dialog shows progress, the runtime and target, and per-node results from the
@@ -594,11 +600,11 @@ file unchanged. Saving variables does not run dbt.
 
 Model run, build, test, and compile dialogs and `\dbt-selection` accept an optional
 **Variable overrides** YAML mapping, for example `{lookback_days: 7}`. Leave it blank
-to use project defaults. PGTUI passes overrides as `--vars` without saving them to
+to use project defaults. PUGTUI passes overrides as `--vars` without saving them to
 the project or carrying them into a new run. **Ctrl+R** retains the overrides when
 rerunning a report. Do not enter secrets: dbt can record values in its logs and artifacts.
 
-Runs with overrides write artifacts under `<target-path>/<target>/.pgtui-vars` so
+Runs with overrides write artifacts under `<target-path>/<target>/.pugtui-vars` so
 they do not replace the default artifacts. Model and CTE previews use the same
 variables as their compiled SQL; recompile to change them. The offline SQL switch
 and native Run continue to use project defaults.
@@ -631,15 +637,15 @@ retain the linked file badge and show the read-only draft.
 ### Assistant skills
 
 With your AI provider configured, open a model and choose **Ask AI**. The assistant
-uses three bundled skills: [Edit Model](d8r/ai/skills/dbt-edit-model/SKILL.md),
-[Create Data Test](d8r/ai/skills/dbt-create-data-test/SKILL.md), and
-[Add Documentation](d8r/ai/skills/dbt-add-documentation/SKILL.md). For example, ask
+uses three bundled skills: [Edit Model](pugtui/ai/skills/dbt-edit-model/SKILL.md),
+[Create Data Test](pugtui/ai/skills/dbt-create-data-test/SKILL.md), and
+[Add Documentation](pugtui/ai/skills/dbt-add-documentation/SKILL.md). For example, ask
 “Make me 10 tests for this model.” The assistant groups the requested changes into
 one diff. With **Automatically Apply AI Edits** off, nothing is written until you
-choose **Apply all changes**. With it on, PGTUI saves the whole proposal without
+choose **Apply all changes**. With it on, PUGTUI saves the whole proposal without
 a click. Neither mode runs models, tests, or dbt.
 
-PGTUI parses proposed dbt SQL's Jinja before offering Apply. A standalone
+PUGTUI parses proposed dbt SQL's Jinja before offering Apply. A standalone
 `{{ ref('orders') }}` or `{{ var('days') }}` wrapped in SQL quotes is rejected;
 either quote style inside the call is valid. For an intentional SQL string,
 escape the variable explicitly. These checks do not run dbt or validate the warehouse SQL.
@@ -711,7 +717,7 @@ to build the documentation from saved files and serve it at `http://127.0.0.1:<p
 This uses an offline PostgreSQL profile: lineage, descriptions, and tests are
 included, but there is no warehouse catalog or query execution. Projects with dbt
 package dependencies need their packages already installed. **Stop Documentation
-Server** or exiting PGTUI stops the server. Only the documentation artifacts and
+Server** or exiting PUGTUI stops the server. Only the documentation artifacts and
 configured docs assets are served, not profiles, logs, or the project directory.
 
 
@@ -903,7 +909,7 @@ Enter in an indented draft carries its leading spaces or tabs to the new line.
 Query batches open **Results 1**, **Results 2**, and so on, one tab per statement.
 The next run replaces unpinned results. Pin on Results 1 keeps a separate snapshot;
 Pin on another result keeps that tab. Pinned tabs are marked ◆.
-In Ghostty on macOS and Linux, PGTUI uses row-and-column mouse coordinates rather
+In Ghostty on macOS and Linux, PUGTUI uses row-and-column mouse coordinates rather
 than pixel coordinates. Click a schema row to browse it or **[x]** to close
 Explorer. Type `\schema` in the editor to toggle it back on.
 Drag the vertical dividers to resize Explorer or Conversations. Drag the horizontal
@@ -1022,8 +1028,8 @@ PostgreSQL 19 RC2 is not selected. The workspace and AI context report the actua
 connected server version rather than assuming every remote server is 18.7.
 
 `compose.yaml` provides an optional, isolated development service on
-`127.0.0.1:55434`, with database/user `pgtui` and a dedicated named volume. Set
-`PGTUI_POSTGRES_PASSWORD` in a private `.env.postgres`, then run:
+`127.0.0.1:55434`, with database/user `pugtui` and a dedicated named volume. Set
+`PUGTUI_POSTGRES_PASSWORD` in a private `.env.postgres`, then run:
 
 ```powershell
 docker compose --env-file .env.postgres up -d --build
@@ -1048,23 +1054,23 @@ extensions; the server remains PostgreSQL 18.7. Seeding is explicit, never part 
 application startup or the default container image.
 
 On a fresh service, create a `postgres NOLOGIN` role for the dump's object ownership,
-then create `pagila` owned by `pgtui`. Download `pagila-schema.sql` and
+then create `pagila` owned by `pugtui`. Download `pagila-schema.sql` and
 `pagila-data.sql` from the pinned revision into a temporary directory outside the
 checkout. Copy them into the container's `/tmp` directory with
 `docker compose --env-file .env.postgres cp`, then import schema and data together:
 
 ```powershell
-docker compose --env-file .env.postgres exec -T postgres psql -X -U pgtui -d pagila -v ON_ERROR_STOP=1 --single-transaction -f /tmp/pagila-schema.sql -f /tmp/pagila-data.sql
+docker compose --env-file .env.postgres exec -T postgres psql -X -U pugtui -d pagila -v ON_ERROR_STOP=1 --single-transaction -f /tmp/pagila-schema.sql -f /tmp/pagila-data.sql
 ```
 
 Do not also import `pagila-insert-data.sql`; it contains the same data.
 Run `ANALYZE` after import.
 
-Connect from PGTUI with host `127.0.0.1`, port `55434`, database `pagila`, user
-`pgtui`, schema `public`, SSL mode `disable`, and the password from `.env.postgres`.
+Connect from PUGTUI with host `127.0.0.1`, port `55434`, database `pagila`, user
+`pugtui`, schema `public`, SSL mode `disable`, and the password from `.env.postgres`.
 The dataset includes 1,000 films, 200 actors, 599 customers, 16,044 rentals,
 16,049 payments, views, foreign keys and server routines. Data stays in the
-`pgtui_postgres-data` volume across container stops; removing that volume deletes it.
+`pugtui_postgres-data` volume across container stops; removing that volume deletes it.
 
 ## AI assistance and privacy
 
@@ -1134,7 +1140,7 @@ columns. The `schema` tool takes `query` to find tables or `table` to retrieve
 typed columns. With `table` set, `query` filters column names. A `next_offset`
 can be passed back as `offset` with the same filters to read the next page.
 Chat and SQL repair requests send `max_tokens: 8192`. Logs distinguish a provider
-stopping at its length limit from PGTUI stopping an oversized response stream.
+stopping at its length limit from PUGTUI stopping an oversized response stream.
 Neither can make an incomplete response applicable. Inline completion retains
 its separate, smaller response budget.
 
@@ -1148,11 +1154,11 @@ chat is instructed to write the query directly. No template installation is need
 for the fallback.
 
 **Test AI Queries is on by default.** Before a chat query draft can be applied,
-PGTUI checks the exact final SQL on its source, expanding saved functions first.
+PUGTUI checks the exact final SQL on its source, expanding saved functions first.
 It checks every page of a multi-page proposal, even if the model calls no tools.
 By default it uses native `EXPLAIN` without `ANALYZE`: a pass means the database
 could plan the query, not that it ran successfully. If SQL fails a lexical or
-database syntax/type check, PGTUI sends the model the check error and gives it
+database syntax/type check, PUGTUI sends the model the check error and gives it
 up to **two repair attempts**. Each corrected draft is checked again. Repairs
 cannot call tools or change pages that already passed. Connection and permission
 failures are not reasons to rewrite SQL.
@@ -1228,12 +1234,15 @@ are created or dropped automatically.
 
 ### Local state
 
-State is independent of the original application: `~/.pgtui`, overridden by
-`PGTUI_DATA_DIR`. PostgreSQL passwords, D1 tokens and AI keys use the native OS keyring;
+PUGTUI starts with its own state directory, `~/.pugtui`. Set `PUGTUI_DATA_DIR` to
+use a different directory. No state is migrated automatically, and PUGTUI does
+not look up credentials stored by earlier applications. Add your sources again
+and re-enter any previously remembered secrets. PostgreSQL passwords, D1 tokens
+and AI keys use the native OS keyring;
 JSON stores credential references only. Preferences, source metadata (including cached
 catalog names, types, documentation and enum labels), SQL drafts, functions, history
 and chats remain sensitive plaintext. Protect the data directory and
-backups. Old anyql configuration is not imported or rewritten. Separate PGTUI sessions can
+backups. Separate PUGTUI sessions can
 save different pages in the same workspace. If both change the same query draft, look in
 **Pages** for the recovered version. It is a separate page, not a second link that can
 overwrite a dbt file. Invalid files and conflicting credential or settings saves still block
@@ -1242,12 +1251,11 @@ unsafe writes.
 ## Development
 
 `uv run pytest -q` runs the suite with generated temporary Parquet data and an
-isolated credential backend. Set `PGTUI_TEST_POSTGRES_DSN` to an isolated PostgreSQL
+isolated credential backend. Set `PUGTUI_TEST_POSTGRES_DSN` to an isolated PostgreSQL
 database to include live engine checks. No bundled data fixtures or example databases ship.
 D1 tests exercise the native HTTP adapter against a Cloudflare-protocol harness
 backed by temporary SQLite, not a live Cloudflare account. No tokens are required.
-The internal Python package retains its historical `d8r` name; the installed
-application command and storage namespace are `pgtui`.
+The Python package, distribution, and installed command are all named `pugtui`.
 
 ## License
 

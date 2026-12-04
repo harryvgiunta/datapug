@@ -8,11 +8,11 @@ from dataclasses import replace
 import pytest
 from textual.widgets import Button, TextArea
 
-from d8r.ai.dbt import DbtAIContext
-from d8r.ai.dbt_move import requested_file_move
-from d8r.dbt import DbtError
-from d8r.dbt_files import DbtFiles
-from d8r.tui.session import Session
+from pugtui.ai.dbt import DbtAIContext
+from pugtui.ai.dbt_move import requested_file_move
+from pugtui.dbt import DbtError
+from pugtui.dbt_files import DbtFiles
+from pugtui.tui.session import Session
 from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_ai_create import creation_context
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, scratch, send

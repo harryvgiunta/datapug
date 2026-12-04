@@ -8,11 +8,11 @@ from uuid import uuid4
 import duckdb
 import pytest
 
-from d8r.completion.engine import complete
-from d8r.engine import add_parquet_source, close_source, execute_sql
-from d8r.schema_cache import SchemaCacheStore
-from d8r.sql import relation_name
-from d8r.tui.session import Session
+from pugtui.completion.engine import complete
+from pugtui.engine import add_parquet_source, close_source, execute_sql
+from pugtui.schema_cache import SchemaCacheStore
+from pugtui.sql import relation_name
+from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -88,7 +88,7 @@ def test_source_metadata_and_functions_restore_without_runtime_values(request, f
     def forbidden(*args, **kwargs):
         raise AssertionError("Restoring or consuming cached metadata must not perform database or file writes")
 
-    import d8r.tui.session as session_module
+    import pugtui.tui.session as session_module
     monkeypatch.setattr(session_module, "refresh_source_schema", forbidden)
     monkeypatch.setattr(session_module, "column_values", forbidden)
     restored = Session(data_dir=home)
@@ -120,7 +120,7 @@ def test_cached_values_survive_offline_source_copy_but_not_reconnect(request, fi
     def forbidden(*args, **kwargs):
         raise AssertionError("Existing offline values must not query the database")
 
-    import d8r.tui.session as session_module
+    import pugtui.tui.session as session_module
     monkeypatch.setattr(session_module, "column_values", forbidden)
     assert session.distinct_values(offline, table, "label") == cached
     sql = f"SELECT d.label FROM {table} d WHERE d.label = 'a"
