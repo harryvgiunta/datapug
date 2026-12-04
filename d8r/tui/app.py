@@ -2211,9 +2211,11 @@ class D8RApp(App):
         self.git_badge.set_project(home, self._workspace_key)
         dbt_template = enabled and sql and not preview and has_query_jinja(
             editor.text, dialect=self.session.dialect, dbt_file=link is not None)
-        if dbt_template and not editor.dbt_template:
+        if dbt_template != editor.dbt_template:
+            editor.dbt_template = dbt_template
             self.palette.close()
-        editor.dbt_template = dbt_template
+            # The accepted edit can be this page's first ref(). Recompute its continuation in the new mode.
+            self.palette.queue_sync()
         file_path = self.query_one("#dbt-file-path", Static)
         yaml_file = editor.file_format == "yaml"
         self.query_one("#dbt-file-bar").display = project_file is not None

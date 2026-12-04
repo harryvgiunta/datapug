@@ -81,7 +81,7 @@ FORMAT_GROUPS = (
         FormatOption("wrap_ctes", "Wrap CTE bodies", "Break inside CTE parentheses and start subsequent CTEs on new lines."),
         FormatOption("wrap_subqueries", "Wrap subqueries", "Put subquery bodies and closing parentheses on separate lines."),
         FormatOption("wrap_joins", "Wrap JOIN", "Start JOIN clauses on new lines."),
-        FormatOption("wrap_join_conditions", "Wrap JOIN conditions", "Start JOIN ON conditions on new lines."),
+        FormatOption("wrap_join_conditions", "Wrap JOIN conditions", "Start JOIN ON and USING conditions on separate continuation lines."),
         FormatOption("always_as", "Always use AS for aliases", "Add AS to existing implicit aliases without generating new aliases."),
     )),
     ("Expressions", (

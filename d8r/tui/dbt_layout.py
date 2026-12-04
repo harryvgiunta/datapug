@@ -14,6 +14,7 @@ from d8r.dbt_index import _Tag, _tags
 from d8r.formatting import FormattingProfile
 from d8r.sql import SqlError, Token, lex_sql, line_column
 from d8r.tui.sql_layout import LayoutEdit, _SQLITE_PARAMETER_SUFFIX, _statements, layout_edits
+from d8r.tui.sql_style import _JOIN_PREFIX
 
 _MAX_CHARS = 128_000
 _OPEN = re.compile(r"\{[{%#]")
@@ -163,9 +164,8 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
 # Supply context only for an explicit SQL clause after a template boundary.
 # Never infer that an arbitrary macro emits an expression, column, or alias.
 _CLAUSE_CONTEXT = {
-    **dict.fromkeys(("WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "QUALIFY", "WINDOW",
-                     "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS"), "SELECT 1 FROM t "),
-    "FROM": "SELECT 1 ", "AND": "SELECT 1 WHERE true ", "OR": "SELECT 1 WHERE true ",
+    **dict.fromkeys(('WHERE', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET', 'QUALIFY', 'WINDOW'), 'SELECT 1 FROM t '),
+    'AND': 'SELECT 1 WHERE true ', 'OR': 'SELECT 1 WHERE true ',
 }
 
 
@@ -189,7 +189,8 @@ def _regions(shadow: str, cuts: list[int], dialect: str) -> Iterator[tuple[int, 
         if not selected:
             yield lo, hi, ""
             continue
-        if head not in {"WITH", "SELECT", "FROM"} or any(t.text == ";" for t in tokens):
+        if (head not in {"WITH", "SELECT", "FROM", "JOIN"} and head not in _JOIN_PREFIX
+                or any(t.text == ";" for t in tokens)):
             continue
         if dialect == "sqlite" and any(_SQLITE_PARAMETER_SUFFIX.match(shadow, t.start) for t in tokens):
             continue

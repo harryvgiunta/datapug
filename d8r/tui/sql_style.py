@@ -17,8 +17,12 @@ _MAX_CHARS = 64_000
 _MAX_TOKENS = 4_096
 _MAX_DEPTH = 48
 _HEADS = frozenset({"SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "CREATE"})
+_STANDARD_JOIN_PREFIX = frozenset('NATURAL INNER LEFT RIGHT FULL OUTER CROSS'.split())
+_JOIN_PREFIX = _STANDARD_JOIN_PREFIX | {'ASOF', 'SEMI', 'ANTI', 'POSITIONAL'}
 # Provide parser context for fragments; only original native token positions can receive edits.
 _FRAGMENT_CONTEXT = {
+    **dict.fromkeys(_JOIN_PREFIX | {'JOIN'}, 'SELECT 1 FROM t '),
+    'FROM': 'SELECT 1 ',
     "CASE": "SELECT ",
     "WHERE": "SELECT 1 ", "HAVING": "SELECT 1 ", "QUALIFY": "SELECT 1 ",
     "ON": "SELECT 1 FROM t JOIN u ", "AND": "SELECT 1 WHERE TRUE ", "OR": "SELECT 1 WHERE TRUE ",
@@ -89,6 +93,16 @@ def formatting_head(tokens: list[Token], dialect: str) -> int | None:
         return None
     head = tokens[first].text.upper()
     fragment = not first and head in _FRAGMENT_CONTEXT and (head != "QUALIFY" or dialect == "duckdb")
+    if fragment and head in _JOIN_PREFIX:
+        # LEFT(...) and similar native expressions are not JOIN fragments.
+        modifiers = _JOIN_PREFIX if dialect == 'duckdb' else _STANDARD_JOIN_PREFIX
+        for token in tokens[:4]:  # e.g. NATURAL LEFT OUTER JOIN
+            word = token.text.upper() if token.kind == 'word' else ''
+            if word not in modifiers:
+                fragment = word == 'JOIN'
+                break
+        else:
+            fragment = False
     native_head = (head == "FROM" and dialect == "duckdb" or head == "MERGE" and dialect != "sqlite"
                    or head == "REPLACE" and dialect == "sqlite" and len(tokens) > 1 and tokens[1].text.upper() == "INTO")
     if (not fragment and head not in _HEADS and not native_head) or (
@@ -225,9 +239,9 @@ def style_tokens(sql: str, tokens: list[Token], dialect: str, profile: Formattin
     if dialect not in _PARSERS or not _supported(tokens):
         return {}, {}
     origin = tokens[0].start
-    # SQLite REPLACE INTO is its short spelling of INSERT OR REPLACE INTO.
-    context = ("INSERT OR " if tokens[0].text.upper() == "REPLACE" else
-               _FRAGMENT_CONTEXT.get(tokens[0].text.upper(), ""))
+    head = tokens[0].text.upper()
+    context = ('INSERT OR ' if head == 'REPLACE' else '' if head == 'FROM' and dialect == 'duckdb' else
+               _FRAGMENT_CONTEXT.get(head, ''))
     source = context + sql[origin:tokens[-1].end]
     origin -= len(context)
     native = {(token.start - origin, token.end - origin): i for i, token in enumerate(tokens)}

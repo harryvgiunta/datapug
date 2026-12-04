@@ -107,12 +107,16 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
             return settings, settings.query_one("#settings-menu", OptionList)
 
         await first_column()
-        assert app.editor.text == "SELECT d.id  FROM data AS d" and app.editor.cursor_location == (0, 12)
+        assert app.editor.text == "SELECT d.id FROM data AS d" and app.editor.cursor_location == (0, 11)
+        assert not app.palette.suggestions_visible
+        await pilot.press("comma")
         assert app.palette.suggestions_visible
         app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if item.label == "label")
         await pilot.press("enter")
-        assert app.editor.text == "SELECT d.id, d.label  FROM data AS d"
+        assert app.editor.text == "SELECT d.id,d.label FROM data AS d"
         assert session.run(app.editor.text, record=False).rows == [[1, "alpha"], [2, "beta"], [3, None]]
+        await pilot.press("ctrl+z")
+        assert app.editor.text == "SELECT d.id, FROM data AS d"
         await pilot.press("ctrl+z", "ctrl+z")
         assert app.editor.text == "SELECT " and not session.history
 
@@ -134,7 +138,7 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
         menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.action == "completion-auto-from")
         await pilot.press("enter", "escape", "escape")
         await first_column()
-        assert app.editor.text == "SELECT id  FROM data"
+        assert app.editor.text == "SELECT id FROM data"
         restored = Session()
         assert restored.completion_auto_from and not restored.completion_qualify_columns
 
@@ -153,8 +157,8 @@ async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_
         assert set(app.palette.view.labels) == {"picked.*", "picked.label"}
         app.palette.highlighted = app.palette.view.labels.index("picked.*")
         await pilot.press("enter")
-        assert app.editor.text == prefix + "p.*  FROM picked AS p"
-        assert app.editor.cursor_location == (2, len("SELECT p.* "))
+        assert app.editor.text == prefix + "p.* FROM picked AS p"
+        assert app.editor.cursor_location == (2, len("SELECT p.*"))
         outcome = session.run(app.editor.text, record=False)
         assert outcome.ok and outcome.rows == [["alpha"], ["beta"], [None]]
         app.palette.close()
@@ -336,15 +340,15 @@ async def test_space_binding_only_handles_visible_suggestions(parquet_source, ac
         palette = app.palette
         assert palette.suggestions_visible and palette.option_count > 1
         if not delta:
-            palette.highlighted = next(i for i, entry in enumerate(palette.view.entries) if entry.insert == "c.label ")
+            palette.highlighted = next(i for i, entry in enumerate(palette.view.entries) if entry.insert == "c.label")
         highlighted = palette.highlighted
         await pilot.press("space")
         if delta:
             assert palette.highlighted == (highlighted + delta) % palette.option_count
             assert app.editor.text == document and app.editor.cursor_location == caret
         else:
-            assert app.editor.text == document.replace(first_line, "SELECT c.label  FROM data c", 1)
-            assert app.editor.cursor_location == (0, len("SELECT c.label "))
+            assert app.editor.text == document.replace(first_line, "SELECT c.label FROM data c", 1)
+            assert app.editor.cursor_location == (0, len("SELECT c.label"))
 
         await load_editor(app, pilot, document, caret)
         await pilot.press("ctrl+space")
@@ -863,11 +867,9 @@ async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
         assert {"c.id", "c.label"} <= {entry.insert.rstrip() for entry in entries}
         app.palette.highlighted = next(i for i, entry in enumerate(entries) if entry.insert.rstrip() == "c.label")
         await pilot.press("enter")
-        assert app.editor.text == "SELECT c.label  FROM data c"
-        assert app.editor.cursor_location == (0, len("SELECT c.label "))
-        assert any(entry.kind == "column" and entry.label == "id" and entry.insert.startswith(", c.id")
-                   for entry in app.palette.view.entries)
-        assert not any(entry.kind == "column" and "c.label" in entry.insert for entry in app.palette.view.entries)
+        assert app.editor.text == "SELECT c.label FROM data c"
+        assert app.editor.cursor_location == (0, len("SELECT c.label"))
+        assert not app.palette.suggestions_visible
         assert app.session.run(app.editor.text, record=False).rows == [["alpha"], ["beta"], [None]]
         await pilot.press("ctrl+z")
         assert app.editor.text == document
@@ -903,14 +905,16 @@ async def test_accept_table_projection_and_join_predicate_chain():
         assert app.editor.text == "SELECT " + tail
         assert app.editor.cursor_location == (0, len("SELECT "))
         await accept(pilot, lambda item: item.kind == "column" and "employee_id" in item.insert)
-        first = "SELECT h.employee_id "
+        first = "SELECT h.employee_id"
         assert app.editor.text == first + tail and app.editor.cursor_location == (0, len(first))
+        assert not app.palette.suggestions_visible
+        await pilot.press("comma", "space")
         assert not any(item.kind == "column" and "employee_id" in item.insert for item in app.palette.view.entries)
         await accept(pilot, lambda item: item.kind == "column" and "bonus_percent" in item.insert)
-        second = "SELECT h.employee_id, h.bonus_percent "
+        second = "SELECT h.employee_id, h.bonus_percent"
         assert app.editor.text == second + tail and app.editor.cursor_location == (0, len(second))
         await pilot.press("ctrl+z")
-        assert app.editor.text == first + tail
+        assert app.editor.text == first + ", " + tail
 
         # FROM is a relation slot; accepting a default must never begin a
         # nested catalog-function call chain when actual tables are known.

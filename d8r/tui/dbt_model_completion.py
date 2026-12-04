@@ -14,7 +14,8 @@ from d8r.dbt_index import (
     DbtIndex, DbtResource, _OPEN_TO_CLOSE, _REF_KINDS, _Tag, _Token, _calls, _string, _tags,
 )
 from d8r.sql import SchemaContext, relation_parts
-from .dbt_completion import _shadow, _template_allows_tail, straight_sql_region
+from .dbt_completion import _capture_start, _shadow, _template_allows_tail, straight_sql_region
+from .dbt_join_completion import alias_end, quote_literal
 
 _LIMIT = 100
 _BARE_NAME = re.compile(r"[\w.-]+\Z")
@@ -29,10 +30,13 @@ _COMMON = ("config", "doc", "env_var", "is_incremental", "log", "ref", "return",
 
 def _active(document: str, offset: int, dialect: str) -> _Tag | None:
     chunks, previous = [], 0
+    captures = []
     for tag in _tags(document):
         if tag.start >= offset:
             break
         if offset < tag.end or offset == tag.end and not tag.closed:
+            if captures:
+                return None  # Captured text isn't emitted SQL or an editable relation call.
             if offset < tag.body_start and tag.kind != "raw":
                 return None
             chunks.append(document[previous:tag.start])
@@ -43,6 +47,10 @@ def _active(document: str, offset: int, dialect: str) -> _Tag | None:
             if not tokens or tokens[-1].kind != "symbol" or tokens[-1].start != len(host) - 1:
                 return None
             return tag
+        if opening := _capture_start(tag):
+            captures.append(opening)
+        elif captures and tag.kind == '%' and tag.tokens and tag.tokens[0].text == 'end' + captures[-1]:
+            captures.pop()
         chunks.append(document[previous:tag.start])
         if tag.kind == "raw":
             chunks.append(_MASK.sub(" ", document[tag.start:tag.body_start]))
@@ -209,10 +217,6 @@ def _draft_arguments(tag: _Tag, document: str, offset: int, args: _Arguments) ->
     return _Arguments(args.name, args.start, args.index, spans, following == ")")
 
 
-def _quote(name: str, quote: str = "'") -> str:
-    return quote + name.replace("\\", "\\\\").replace(quote, "\\" + quote) + quote
-
-
 def _matching(prefix: str, names: Iterable[str]) -> list[str]:
     ranked = ((match, name.casefold(), name) for name in names if (match := name_match(prefix, name)) is not None)
     return [name for _, _, name in nsmallest(_LIMIT, ranked)]
@@ -222,7 +226,7 @@ def _item(slot: _Slot, name: str, detail: str, kind: str, args: _Arguments, *,
           next_slot: bool = False, version: bool = False, key: str = "") -> Suggestion:
     # Numeric versions can be bare; non-numeric ones must stay literal strings.
     quote = slot.quote or "'"
-    literal = name if version and not slot.quote and re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", name) else _quote(name, quote)
+    literal = name if version and not slot.quote and re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", name) else quote_literal(name, quote)
     insert = key + literal
     cursor_back = 0
     if args.index == len(args.spans) - 1:
@@ -241,7 +245,7 @@ def _literalize_before(item: Suggestion, document: str, slot: _Slot,
         return item
     parts, pos = [], edits[0][1].start
     for name, value in edits:
-        parts.extend((document[pos:value.start], _quote(name)))
+        parts.extend((document[pos:value.start], quote_literal(name)))
         pos = value.end
     parts.extend((document[pos:slot.start], item.insert))
     return Suggestion(item.label, "".join(parts), item.detail, item.kind, cursor_back=item.cursor_back,
@@ -345,23 +349,6 @@ def _complete_ref(index: DbtIndex, document: str, offset: int, args: _Arguments)
     return _result(slot, options, args)
 
 
-def _alias_end(document: str, end: int, dialect: str) -> int:
-    """A PostgreSQL/DuckDB alias may include a list of renamed columns."""
-    suffix = _following(document, end)
-    if dialect not in {"postgres", "duckdb"} or not suffix.startswith("("):
-        return end
-    want_name = True
-    for token in _scan(suffix[1:], dialect):
-        if token.kind in {"whitespace", "comment"}:
-            continue
-        if not want_name and token.text == ")":
-            return len(document) - len(suffix) + 1 + token.end
-        if not (token.kind in {"word", "quoted_identifier"} if want_name else token.text == ","):
-            break
-        want_name = not want_name
-    return end
-
-
 def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -> tuple[int, str, Context | None]:
     """Find the authored alias or the insertion point for one in this SQL scope."""
     dialect = index.dialect
@@ -410,7 +397,7 @@ def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -
             return end, "", None
         end = as_end
     if relation.reference != marker and suffix.startswith(relation.reference):
-        return _alias_end(document, len(document) - len(suffix) + len(relation.reference), dialect), "", None
+        return alias_end(document, len(document) - len(suffix) + len(relation.reference), dialect), "", None
     if conditional:
         # Aliases outside this segment may be visible when dbt renders it.
         identifiers = tuple(t.text for t in _scan(host, dialect) if t.kind in {"word", "quoted_identifier"})

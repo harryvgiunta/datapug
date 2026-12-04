@@ -37,12 +37,27 @@ def fields(app):
     return {entry.label for entry in app.palette.view.entries if entry.kind == "column"}
 
 
+@pytest.mark.parametrize('manual', [False, True])
+def test_completed_window_before_alias_is_not_an_edit_slot(manual):
+    sql = 'Select x,y, row_number() over (partition by x order by y) | as calc, z\nFROM metrics'
+    result = complete(sql.replace('|', ''), sql.index('|'), metrics_schema('x', 'y', 'z'), manual=manual)
+    assert not result.items, [item.label for item in result.items]
+
+
+@pytest.mark.parametrize('tail', [' ', '\n  ', ' weekly', '\n  m.we'])
+def test_no_implicit_projection_without_a_typed_comma(tail):
+    head = 'SELECT m.field1,' + '\n  m.field2' + tail
+    result = complete(head + ' FROM metrics m', len(head), metrics_schema('field1', 'field2', 'weekly_metric'))
+    assert not any(item.kind == 'column' or item.insert.lstrip().startswith(',') for item in result.items), (
+        [(item.label, item.insert) for item in result.items])
+
+
 @pytest.mark.parametrize(("prologue", "gap", "source", "qualifier"), [
-    ("", " ", "metrics AS m", "m"),
-    ("", "\n    ", "(SELECT field1, field2, weekly_metric FROM metrics) d", "d"),
+    ("", ", ", "metrics AS m", "m"),
+    ("", ",\n    ", "(SELECT field1, field2, weekly_metric FROM metrics) d", "d"),
     ("WITH picked AS (SELECT field1, field2, weekly_metric FROM metrics)\n", ",\n  ", "picked p", "p"),
-    ("", "\n  ", "", "metrics"),
-], ids=["missing-comma", "derived-new-line", "cte-existing-comma", "cached-pool"])
+    ("", ",\n  ", "", "metrics"),
+], ids=["physical", "derived", "cte", "cached-pool"])
 @async_test
 async def test_projection_typing_filters_the_current_source_and_accepts_once(app, prologue, gap, source, qualifier):
     prior = prologue + "SELECT\nfield1,\nfield2"
@@ -66,7 +81,7 @@ async def test_projection_typing_filters_the_current_source_and_accepts_once(app
         assert "score" not in columns
         app.palette.highlighted = app.palette.view.labels.index("weekly_metric")
         await pilot.press("enter")
-        expected = prior + "," + gap.lstrip(",") + qualifier + ".weekly_metric" + (" " if source else "")
+        expected = prior + gap + qualifier + ".weekly_metric"
         assert app.editor.text == expected + tail
         assert app.editor.cursor_location == (expected.count("\n"), len(expected.rsplit("\n", 1)[-1]))
         await pilot.press("ctrl+z")
@@ -81,17 +96,19 @@ async def test_typing_after_prior_pick_recomputes_and_escape_leaves_alias_alone(
         await pilot.press("ctrl+space")
         app.palette.highlighted = app.palette.view.labels.index("field2")
         await pilot.press("enter")
-        picked = "SELECT\nfield1,\nm.field2 "
+        picked = "SELECT\nfield1,\nm.field2"
         assert app.editor.text == picked + tail
-        assert "score" in fields(app)
-        await pilot.press("s", "c")
+        assert not app.palette.suggestions_visible
+        await pilot.press("space", *"scalar", "ctrl+space")
+        assert not app.palette.suggestions_visible
+        assert app.editor.text == picked + " scalar" + tail
+        await load_editor(app, pilot, picked + tail, (2, len("m.field2")))
+        await pilot.press("comma", "s", "c")
         await pilot.pause()
         assert fields(app) == {"score"}
-        await pilot.press("escape", *"alar", "ctrl+space")
+        await pilot.press("escape")
         assert not app.palette.suggestions_visible
-        assert app.editor.text == picked + "scalar" + tail
-        await pilot.press("escape")  # Re-enable completion on the authored alias; no stale fields.
-        assert not app.palette.suggestions_visible
+        assert app.editor.text == picked + ",sc" + tail
         assert not app.session.history
 
 
@@ -100,7 +117,7 @@ async def test_typed_projection_in_indexed_dbt_model_never_emits_shadow_names(tm
     root = project(tmp_path)
     put(root, "models/upstream.sql", "select 1 as field1, 2 as field2, 3 as weekly_metric")
     path = "models/report.sql"
-    head, tail = "SELECT\nfield1,\nfield2\n  ", "\nFROM {{ ref('upstream') }}"
+    head, tail = "SELECT\nfield1,\nfield2,\n  ", "\nFROM {{ ref('upstream') }}"
     put(root, path, head + tail)
     app = D8RApp(workspace(tmp_path))
     async with app.run_test(size=(135, 42)) as pilot:
@@ -113,7 +130,7 @@ async def test_typed_projection_in_indexed_dbt_model_never_emits_shadow_names(tm
         await pilot.pause()
         assert fields(app) == {"weekly_metric"}
         await pilot.press("enter")
-        assert app.editor.text == "SELECT\nfield1,\nfield2,\n  weekly_metric " + tail
+        assert app.editor.text == "SELECT\nfield1,\nfield2,\n  weekly_metric" + tail
         await pilot.press("ctrl+z")
         assert app.editor.text == head + "ek" + tail and not app.session.history
 
@@ -132,14 +149,17 @@ def test_aliases_trivia_and_unknown_sources_do_not_offer_projection_fields(marke
     assert not any(item.kind == "column" for item in result.items)
 
 
-def test_missing_comma_edit_at_mid_token_keeps_qualified_prefix_and_statement_suffix():
+def test_missing_comma_at_mid_token_leaves_qualified_prefix_and_statement_suffix_alone():
     marked = "SELECT field1, field2\n  m.me|tr_old\nFROM metrics m; SELECT 2"
     document = marked.replace("|", "")
     schema = metrics_schema("field1", "field2", "metric")
     result = complete(document, marked.index("|"), schema)
+    assert not result.items
+    marked = marked.replace("field2\n", "field2,\n")
+    document = marked.replace("|", "")
+    result = complete(document, marked.index("|"), schema)
     item, = (item for item in result.items if item.kind == "column")
-    end = result.context.end if item.end is None else item.end
-    assert document[:item.start] + item.insert + document[end:] == (
+    assert document[:result.context.start] + item.insert + document[result.context.end:] == (
         "SELECT field1, field2,\n  m.metric\nFROM metrics m; SELECT 2"
     )
 
@@ -149,3 +169,29 @@ def test_short_substring_after_explicit_comma_does_not_require_resolved_prior_fi
     head = "SELECT 1, count(*), ek"
     result = complete(head + " FROM metrics", len(head), schema)
     assert any(item.label == "weekly_metric" for item in result.items)
+
+
+@pytest.mark.parametrize("projection", [
+    'field1|', 'm."field1"|', 'field1 /* done */ |', 'm.field1 -- done\n  |',
+    'field1 | AS label', 'm.field1 |implicit_alias', 'field1 |, field2',
+    'm.field1| + m.field2', 'field1 |::text', 'field1::integer| AS n',
+    'CAST(field1 AS integer) /* done */ | label, field2',
+    'coalesce(field1, field2) | AS n', 'field1 + field2 /* done */ |, field2',
+    'CASE WHEN field2 > 0 THEN field1 END | AS n',
+    'field1 m.we|ekly', 'field1 /* gap */ wee|kly, field2',
+])
+def test_authored_projection_and_its_suffix_are_not_edit_slots(projection):
+    marked = 'SELECT ' + projection + ' FROM metrics m JOIN other o ON true; SELECT 2'
+    schema = metrics_schema('field1', 'field2', 'weekly_metric')
+    result = complete(marked.replace('|', ''), marked.index('|'), schema, manual=True)
+    assert not result.items, [item.label for item in result.items]
+
+
+@pytest.mark.parametrize("projection", [
+    'we| AS n', 'DISTINCT ON (m.field1) we|', 'field1, m.we|', 'm."we|ek"',
+    'field1 + m.we|', 'field1 * we|', 'coalesce(field1, m.we|)', 'CAST(we| AS integer)',
+])
+def test_operand_slots_keep_partial_field_edits(projection):
+    marked = 'SELECT ' + projection + ' FROM metrics m'
+    result = complete(marked.replace('|', ''), marked.index('|'), metrics_schema('field1', 'weekly_metric'))
+    assert any(item.kind == 'column' and 'weekly_metric' in item.insert for item in result.items)

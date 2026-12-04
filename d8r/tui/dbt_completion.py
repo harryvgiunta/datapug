@@ -5,7 +5,7 @@ import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, fields, replace
 from functools import lru_cache
-from itertools import count
+from itertools import count, product
 from pathlib import Path
 
 from d8r.completion.catalog import dialect_name, keywords_for
@@ -18,6 +18,7 @@ from d8r.dbt_analysis import _Analysis
 from d8r.dbt_files import DbtFiles, DbtModel
 from d8r.dbt_index import DbtIndex, DbtResource, _Tag, _calls, _tags
 from d8r.sql import ColumnDef, SchemaContext, TableDef, relation_parts
+from .dbt_join_completion import JOIN_HINT, join_slot, relation_menu
 
 
 def _pad(tag: str, insertion: str) -> str | None:
@@ -144,31 +145,145 @@ def _template_allows_tail(suffix: str, *, predicate: bool) -> bool:
                              or not predicate and bool(re.match(r"(?:ON|USING)\b", tail, re.I)))
 
 
+def _capture_start(tag: _Tag) -> str:
+    if tag.kind != '%' or not tag.tokens:
+        return ''
+    word = tag.tokens[0].text
+    if word in {'macro', 'docs', 'test', 'snapshot', 'materialization'} or (
+            word == 'set' and not any(t.text == '=' for t in tag.tokens)):
+        return word
+    return ''
+
+
+def _join_paths(document: str, offset: int):
+    """Keep authored offsets on each reachable if arm; never concatenate alternatives."""
+    always, groups, stack = [], [], []
+    captures = []
+    last = 0
+    for tag in _tags(document):
+        last = tag.end
+        if not tag.closed or tag.broken or tag.start < offset < tag.end:
+            return
+        if tag.kind == 'raw':
+            if _JINJA_OPEN.search(document, tag.body_start, tag.body_end):
+                return  # Literal raw text must not be reinterpreted as a template later.
+            always.extend(((tag.start, tag.body_start), (tag.body_end, tag.end)))
+            continue
+        if tag.kind != '%':
+            continue
+        word = tag.tokens[0].text if tag.tokens else ''
+        if capture := _capture_start(tag):
+            captures.append((capture, tag.start))
+        elif captures:
+            if word == 'end' + captures[-1][0]:
+                _, start = captures.pop()
+                if start <= offset < tag.end:
+                    return
+                always.append((start, tag.end))
+        elif word == 'if':
+            stack.append(([], tag.end, False))
+        elif word in {'elif', 'else', 'endif'}:
+            if not stack:
+                return
+            arms, start, has_else = stack.pop()
+            arms.append((start, tag.start))
+            if word == 'endif':
+                if not has_else:
+                    arms.append((tag.start, tag.start))  # implicit empty else
+                groups.append(arms)
+            elif not has_else:
+                stack.append((arms, tag.end, word == 'else'))
+            else:
+                return
+        elif word not in {'set', 'do'}:
+            return  # Unknown output or loop iteration count.
+        always.append((tag.start, tag.end))
+    if stack or captures or _JINJA_OPEN.search(document, last):
+        return
+    choices, paths = [], 1
+    for arms in groups:
+        active = next((arm for arm in arms if arm[0] <= offset <= arm[1] and arm[0] != arm[1]), None)
+        options = (active,) if active is not None else arms
+        paths *= len(options)
+        if paths > 8:
+            return  # Never guess or expand an unbounded product on a keystroke.
+        choices.append(options)
+    for selected in product(*choices):
+        hidden = always + [arm for arms, kept in zip(groups, selected) for arm in arms if arm != kept]
+        if not hidden:
+            yield document
+            continue
+        chunks, position = [], 0
+        for start, end in sorted(hidden):
+            if end <= position:
+                continue
+            chunks.extend((document[position:start], _pad(document[max(position, start):end], '')))
+            position = end
+        yield ''.join(chunks) + document[position:]
+
+
+def _empty_config(document: str, tag: _Tag) -> bool:
+    if tag.tokens and tag.tokens[0].text == 'config':
+        try:
+            return _call(document[tag.body_start:tag.body_end])[0] == 'config'
+        except DbtError:
+            pass  # A compound expression starting with config need not emit empty SQL.
+    return False
+
+
+def _join_relations(index: DbtIndex, document: str, offset: int, schema: SchemaContext, dialect: str):
+    slots, reserved = [], set()
+    occupied = set(re.findall(r'_j([0-9a-f]+)_', document.casefold()))
+    marker = next(f'_j{i:x}_' for i in count() if f'{i:x}' not in occupied)
+
+    def bind(tag: _Tag) -> str:
+        if _empty_config(document, tag):
+            return ''
+        call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
+        if call and (resource := index.resolve(call.kind, call.args, call.kwargs)) is not None:
+            physical = relation_parts(resource.relation, dialect=dialect) if resource.relation else ()
+            reserved.add(physical[-1] if physical else resource.name)
+        return marker
+
+    for path in _join_paths(document, offset):
+        projected = _shadow(path, dialect, bind=bind)
+        if projected is None or (slot := join_slot(projected[0], document, offset, dialect, schema)) is None:
+            return None
+        if any(marker in r.name for r in slot.context.ctes):
+            return None  # A template-generated CTE name cannot be an authored candidate.
+        slots.append(slot)
+    return relation_menu(index, document, schema, dialect, slots, reserved) if slots else None
+
+
 def _branch_join(document: str, offset: int, dialect: str) -> Completion | None:
-    region = straight_sql_region(document, offset)
-    if region is None:
-        return None
-    start, stop = region
-    projected = _shadow(document[start:stop], dialect)
-    if projected is None:
-        return None
-    text, spans = projected
-    caret = offset - start
-    if any(a <= caret < b for a, b in spans):
-        return None
-    result = complete(text, caret, SchemaContext(), dialect=dialect, infer_join_keys=True)
-    context = result.context
-    if context.clause != "after_join" or not context.join_left or context.join_target is None:
-        return None
-    suffix = _following(document, start + context.end)
-    if suffix.startswith("(") or not _template_allows_tail(suffix, predicate=True):
-        return Completion(Context(offset, offset, blocked=True))
-    # Both operands are in this segment, but the omitted branches can change their schemas.
-    lead = " " if offset and document[offset - 1] == "}" else ""
-    items = tuple(replace(item, start=start + (context.start if item.start is None else item.start),
-                          end=start + (context.end if item.end is None else item.end), insert=lead + item.insert)
-                  for item in result.items if item.kind == "keyword" and item.label in {"ON", "USING"})
-    return Completion(Context(start + context.start, start + context.end, context.token, clause="after_join"), items)
+    agreed = None
+    for path in _join_paths(document, offset):
+        projected = _shadow(path, dialect, bind=lambda tag: '' if _empty_config(document, tag) else '_')
+        if projected is None or any(a <= offset < b for a, b in projected[1]):
+            return None
+        text = projected[0]
+        result = complete(text, offset, SchemaContext(), dialect=dialect, infer_join_keys=True)
+        context = result.context
+        if context.clause != 'after_join' or not context.join_left or context.join_target is None:
+            return None
+        suffix = _following(document, context.end)
+        if suffix.startswith('(') or not _template_allows_tail(suffix, predicate=True):
+            return Completion(Context(offset, offset, blocked=True))
+        # A branch can change operand schemas. Publish only mutually legal, identical keyword edits.
+        lead = ' ' if offset and document[offset - 1] == '}' else ''
+        items = []
+        for item in result.items:
+            if item.kind != 'keyword' or item.label not in {'ON', 'USING'}:
+                continue
+            start = context.start if item.start is None else item.start
+            end = context.end if item.end is None else item.end
+            if text[start:end] == document[start:end]:
+                items.append(replace(item, start=start, end=end, insert=lead + item.insert))
+        proposal = Completion(Context(context.start, context.end, context.token, clause='after_join'), tuple(items))
+        if agreed is not None and proposal != agreed:
+            return Completion(Context(offset, offset, blocked=True))
+        agreed = proposal
+    return agreed
 
 
 @lru_cache(maxsize=32)
@@ -257,12 +372,10 @@ def model_columns(project: DbtFiles, model: DbtModel, dialect: str,
 
 
 def _unqualify_shadow_column(insert: str, markers: Collection[str]) -> tuple[str, str]:
-    """Remove an unambiguous shadow qualifier, including in a projection append."""
-    start = re.match(r"\s*(?:,\s*)?", insert).end()
-    marker, dot, component = insert[start:].partition(".")
-    if dot and marker in markers:
-        return insert[:start] + component, marker
-    return insert, ""
+    """Remove an unambiguous shadow qualifier from a column insertion."""
+    start = len(insert) - len(insert.lstrip())
+    marker, dot, component = insert[start:].partition('.')
+    return (insert[:start] + component, marker) if dot and marker in markers else (insert, '')
 
 
 class DbtTestCompletion:
@@ -418,11 +531,18 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
                      *, dialect: str, manual: bool, qualify_columns: bool = True,
                      auto_cte_from: bool = False) -> Completion | None:
     """Complete the SQL outside template tags using only the two supplied snapshots."""
-    if not 0 <= offset <= len(document) or len(document) > _MAX_CHARS or not _JINJA_OPEN.search(document):
+    if not 0 <= offset <= len(document) or len(document) > _MAX_CHARS:
         return None
     dialect = dialect_name(dialect)
     if command_span(document, offset, dialect=dialect) is not None:
         return None
+    tagged = _JINJA_OPEN.search(document) is not None
+    join_hint = index is not None and JOIN_HINT.search(document, 0, offset)
+    if join_hint:
+        if (joined := _join_relations(index, document, offset, schema, dialect)) is not None:
+            return joined
+    if not tagged:
+        return None  # No template, no proven dbt edit: retain the ordinary native menu.
 
     # A fresh family absent from the authored SQL cannot collide with an alias
     # or CTE, even one deliberately named like one of our parser identifiers.
@@ -434,12 +554,8 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     qualifiers: dict[str, str] = {}
 
     def bind(tag: _Tag) -> str:
-        if tag.tokens and tag.tokens[0].text == "config":
-            try:
-                if _call(document[tag.body_start:tag.body_end])[0] == "config":
-                    return ""
-            except DbtError:
-                pass  # A compound/dynamic expression is not a known empty config tag.
+        if _empty_config(document, tag):
+            return ''
         resource = None
         if index is not None:
             call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
@@ -465,6 +581,8 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
                       manual=manual, auto_from=False, auto_cte_from=auto_cte_from, qualify_columns=qualify_columns,
                       infer_join_keys=True)
     context = result.context
+    if join_hint and context.clause not in {'after_join', 'after_from'}:
+        return blocked  # A filled or unproven JOIN is not a native table-name gap either.
     private_qualifier = prefix in context.qualifier.casefold()
     if (context.blocked or context.literal or private_qualifier and context.join_equality is None
             or any(context.start < b and a < context.end for a, b in spans)):

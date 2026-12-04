@@ -252,7 +252,7 @@ class DbtAuthoring:
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
-            if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and editor.dbt_template):
+            if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and not site.native):
                 self.ide.palette.queue_sync()
             if self._pending_definition is not None and self._pending_definition[0] == site:
                 _, offset, selection_revision = self._pending_definition
@@ -359,11 +359,12 @@ class DbtAuthoring:
     def complete(self, document: str, offset: int, manual: bool):
         if not self.ide.session.dbt_enabled or self.ide.function_mode:
             return None
-        if "{{" not in document and "{%" not in document and "{#" not in document:
-            return None
-        jinja = complete_dbt(self._index, document, offset, manual)
-        if jinja is not None or not self.ide.editor.dbt_template:
-            return jinja
+        if '{{' in document or '{%' in document or '{#' in document:
+            jinja = complete_dbt(self._index, document, offset, manual)
+            if jinja is not None:
+                return jinja
+        if not self.ide.editor.dbt_template and (not self.ide._dbt_file or self.ide._dbt_preview_key() is not None):
+            return None  # An ordinary query/converted SQL view keeps the native popup.
         return complete_dbt_sql(self._index, document, offset, self.ide.session.schema,
                                 dialect=self.ide.editor.dialect, manual=manual,
                                 auto_cte_from=(self.ide.session.completion_auto_from

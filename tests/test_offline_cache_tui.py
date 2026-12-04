@@ -113,11 +113,11 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
         assert app.palette.details.display
         assert cache_info in app.palette.details.content.plain
         entry = next(i for i, entry in enumerate(app.palette.view.entries)
-                     if entry.kind == "column" and entry.insert == "label ")
+                     if entry.kind == "column" and entry.insert == "label")
         app.palette.highlighted = entry
         await pilot.press("enter")
-        assert app.editor.text == "SELECT r.label  FROM records r"
-        assert app.editor.cursor_location == (0, len("SELECT r.label "))
+        assert app.editor.text == "SELECT r.label FROM records r"
+        assert app.editor.cursor_location == (0, len("SELECT r.label"))
         assert app._main_outcome is None and not session.history
         assert len(d1_harness.requests) == requests
         assert not provider_requests

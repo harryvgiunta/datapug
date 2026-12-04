@@ -98,8 +98,7 @@ class _Offers:
 
     def __init__(self, context: Context, usage: Usage) -> None:
         self.token = context.token
-        self.append = context.projection_append is not None
-        self.list_columns = self.append or context.projection_after_comma
+        self.list_columns = context.projection_after_comma
         self.usage = usage
         self.rows: list[tuple[tuple, int, Suggestion]] = []
         self.identities: set[tuple] = set()
@@ -108,8 +107,8 @@ class _Offers:
     def column_match(self, name: str) -> tuple[int, int] | None:
         if self.list_columns:
             match = name_match(self.token, name, min_interior=1)
-            if match is not None or self.append:
-                return match  # Don't reinterpret an unrelated implicit alias on a typo match.
+            if match is not None:
+                return match
         return _match(self.token, name)
 
     def add(self, item: Suggestion, *, name: str = "", relevance: int = 2,
@@ -468,7 +467,7 @@ def _conflict_targets(document: str, context: Context, schema: SchemaContext, of
 def _functions(document: str, context: Context, schema: SchemaContext,
                offers: _Offers, dialect: str, relation_only: bool) -> None:
     explicit = bool(context.token or context.qualifier)
-    if not explicit and (context.call or context.value_field or context.projection_append is not None):
+    if not explicit and (context.call or context.value_field):
         return  # Empty operand slots should not lead into recursive function chains.
     qualifier = _parts(context.qualifier, dialect) if context.qualifier else ()
     following = _following(document, context.end)
@@ -860,8 +859,7 @@ def _source_projection(document: str, start: int, end: int, projection: str, sou
     following = document[end:end + 1]
     if following and not following.isspace() and following not in ");,":
         tail += " "
-    # Land between the projection and FROM, ready for additional columns.
-    return _clause_separator(document, start) + projection + " " + tail, len(tail)
+    return _clause_separator(document, start) + projection + tail, len(tail)
 
 
 def _cte_projections(document: str, context: Context, offers: _Offers, dialect: str,
@@ -952,29 +950,6 @@ def _pool_columns(document: str, context: Context, schema: SchemaContext, offers
                               cursor_back=back, table=table or None),
                    name=field.name, relevance=1 if context.projection_source_start is not None else 3,
                    category="column", table=table)
-
-
-def _projection_edit(document: str, context: Context, item: Suggestion) -> Suggestion:
-    if item.kind != "column" or not (context.projection_tail or context.projection_append is not None):
-        return item
-    start, insert = item.start, item.insert
-    if context.projection_append is not None:
-        start = context.projection_append
-        gap = document[start:context.start]
-        insert = "," + (gap or " ") + insert
-    if not context.projection_tail:
-        return replace(item, insert=insert, start=start)
-    end, back = context.end, 0
-    # Preserve existing formatting, placing the caret between two separators.
-    if document[end:end + 1] in {" ", "\t"} and document[end + 1:end + 2].isspace():
-        insert += document[end]
-        end += 1
-    elif document[end:end + 1].isspace():
-        insert += " "
-    else:
-        insert += "  "
-        back = 1
-    return replace(item, insert=insert, start=start, end=end, cursor_back=back)
 
 
 def _compatible(left: Field, right: Field) -> bool:
@@ -1185,23 +1160,6 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         return Completion(context, offers.result())
     if context.clause == "cte_first_name" and not context.token and not manual:
         return Completion(context)  # The user is naming the CTE, not choosing a catalog item.
-    if context.projection_append is not None:
-        # Keep clause/alias keywords ahead of ambiguous column interpretations.
-        # The existing empty menu before FROM offers just the remaining fields.
-        syntax = ()
-        if context.token or not context.projection_tail:
-            _continuations(document, context, continuations_for("after_select", dialect) or (), offers)
-            syntax = offers.result()
-            offers = _Offers(context, usage or {})
-        if context.relations:
-            _columns(context, offers, dialect, "", qualify_columns=qualify_columns)
-        else:
-            if context.projection_unbound and context.ctes:
-                _cte_projections(document, context, offers, dialect, auto_from=False, qualify_columns=qualify_columns)
-            if not context.qualifier:
-                _pool_columns(document, context, schema, offers, dialect, auto_from=False, qualify_columns=qualify_columns)
-        columns = tuple(_projection_edit(document, context, item) for item in offers.result() if item.kind == "column")
-        return Completion(context, (syntax + columns)[:_LIMIT])
     if phrases is not None:
         if context.clause == "after_join" and (re.match(r"(?:ON|USING)\b", _following(document, context.end), re.I)
                                                 or _has_following_alias(document, context.end)):
@@ -1304,4 +1262,8 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     items = offers.result()
     if relation_only and context.start == context.end and context.start > 0 and document[context.start - 1:context.start].isalnum():
         items = tuple(replace(item, insert=" " + item.insert) for item in items)
-    return Completion(context, tuple(_projection_edit(document, context, item) for item in items), signature, hint)
+    elif context.clause == "select" and document[context.end:context.end + 1].isalnum() and context.start == context.end:
+        # A blank slot flush against FROM needs one separator, after the caret.
+        items = tuple(replace(item, insert=item.insert + " ", cursor_back=1) if item.kind == "column" else item
+                      for item in items)
+    return Completion(context, items, signature, hint)

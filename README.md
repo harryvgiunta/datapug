@@ -487,6 +487,8 @@ project macros; it does not run or build the models or change the native connect
   alias already there. If you typed the closing parenthesis yourself, you can
   still accept the finish for a known literal call. After a joined alias the
   popup immediately offers `ON`; no extra space or shortcut is needed.
+  At an empty `LEFT JOIN`, the model editor also offers indexed models and sources
+  before you type `{{`. Accepting one inserts its literal `ref()` or `source()` call.
 - In SQL around literal `source()` or `ref()` calls, type a relation alias and a
   dot (for example, `ON x.`) to see its known columns. This works while the join
   predicate is incomplete, even before an existing `WHERE`. Suggestions use the
@@ -740,9 +742,9 @@ aliases and shadowing, nested queries, CTE projections and explicit CTE column l
 derived tables, local query-function outputs, and legal correlated outer references.
 Incomplete quoted identifiers and unrelated unfinished SQL no longer disable the
 whole list. Unknown derived names/types stay unknown rather than being invented.
-When adding another field to a `SELECT` list, keep typing to filter the
-suggestions. If a comma is missing, accepting a field supplies it; typing alone
-does not change your preceding field or prevent you from writing an alias.
+To add another field to a `SELECT` list, type a comma, then type to filter the
+available columns. Completion does not insert missing projection commas. It can
+stay silent between a finished expression and its existing alias or `FROM` clause.
 
 The last successful catalog snapshot is saved per connection identity in
 `schema_cache.json`. After disconnect or restart, table-first completion, columns,
@@ -777,9 +779,8 @@ older builds did not write a durable snapshot that could be recovered retroactiv
   and narrow suggestions to that schema. Accepting a table at the start of a
   statement inserts `SELECT  FROM "schema"."table" AS alias` with the caret
   between SELECT and FROM.
-  Accept a field in that slot to keep a space on each side of the caret before
-  `FROM`. IntelliSense excludes fields already projected in that scope; accepting
-  another inserts its leading comma in the same undoable edit.
+  Accepting a field places the caret directly after its name. After a typed comma,
+  IntelliSense excludes fields already projected in that scope.
 - **Esc** in the query editor pauses SQL suggestions across typing, newlines and
   page changes. Backslash commands still work. Press **Esc** again to resume if
   IntelliSense is enabled in Settings. Neither keypress requests AI completion.
@@ -953,6 +954,8 @@ space** under **Around operators** to turn `emp=123` into `emp = 123` as well.
 Operators, commas, and parentheses each have an override; **Preserve** keeps
 their existing horizontal spacing. **Break before predicates** controls whether
 `AND` and `OR` start a new line, including in a standalone `WHERE` clause.
+**Wrap JOIN** and **Wrap JOIN conditions** are independent. By default, `ON` and
+`USING` start on indented lines, including in a standalone `LEFT JOIN` fragment.
 **Wrap CASE branches** is on by default. Each `WHEN ... THEN ...` and `ELSE`
 starts one indent level below `CASE`; `END AS fieldname` aligns with `CASE`.
 Formatting preserves branch expressions and does not add a missing `ELSE`.

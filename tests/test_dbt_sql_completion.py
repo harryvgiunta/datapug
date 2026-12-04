@@ -97,13 +97,13 @@ def test_cte_wildcard_adds_only_the_authored_source(index):
     assert item.label == 'picked.*'
     document = sql.replace('|', '')
     assert document[:item.start] + item.insert + document[result.context.end:] == (
-        "with picked as (select * from {{ ref('model') }}) select p.*  FROM picked AS p")
+        "with picked as (select * from {{ ref('model') }}) select p.* FROM picked AS p")
     result = at(index, sql, SchemaContext(), auto_cte_from=False)
     assert result.items[0].label == 'FROM'
 
 
-def test_unaliased_source_projection_append_preserves_template(index):
-    sql = "select id | from {{ source('logical', 'orders') }}"
+def test_unaliased_source_projection_requires_authored_comma(index):
+    sql = "select id, | from {{ source('logical', 'orders') }}"
     result = at(index, sql, SchemaContext((table('main.physical', 'id', 'label'),)))
     item = next(item for item in result.items if item.kind == 'column' and item.label == 'label')
     assert not any(item.kind == 'column' and item.label == 'id' for item in result.items)
@@ -111,8 +111,8 @@ def test_unaliased_source_projection_append_preserves_template(index):
     start = result.context.start if item.start is None else item.start
     end = result.context.end if item.end is None else item.end
     edited = document[:start] + item.insert + document[end:]
-    assert edited == "select id, label  from {{ source('logical', 'orders') }}"
-    assert start + len(item.insert) - item.cursor_back == len('select id, label ')
+    assert edited == "select id, label from {{ source('logical', 'orders') }}"
+    assert start + len(item.insert) - item.cursor_back == len('select id, label')
 
 
 def applied(sql, result, item):
@@ -300,3 +300,141 @@ def test_using_after_unaliased_tag_separates_keyword(index):
     result = at(index, sql, SchemaContext())
     using = next(item for item in result.items if item.label == 'USING')
     assert applied(sql, result, using).startswith(sql[:-1] + ' USING (')
+
+
+@pytest.mark.parametrize('join', ['JOIN', 'left join', 'LeFt OuTeR JoIn', 'right join', 'full outer join',
+                                  'Inner Join', 'cross join', 'natural left join'])
+@pytest.mark.parametrize('gap', ['', ' ', '\r\n'])
+def test_join_operand_without_any_prior_template(index, join, gap):
+    head = 'WITH picked AS (SELECT 1 AS id) SELECT * FROM picked m ' + join
+    marked = head + gap + '|'
+    result = at(index, marked, SchemaContext((table('public.lookup_table', 'id'),)))
+    choices = {(item.kind, item.label): applied(marked, result, item) for item in result.items}
+    prefix = head + (gap or ' ')
+    assert choices['model', "ref('model')"] == prefix + "{{ ref('model') }} AS m2"
+    assert choices['source', "source('logical', 'orders')"] == prefix + "{{ source('logical', 'orders') }} AS o"
+    assert choices['cte', 'picked'] == prefix + 'picked AS p'
+    assert choices['table', 'public.lookup_table'] == prefix + 'public.lookup_table AS lt'
+    assert {item.kind for item in result.items} <= {'model', 'seed', 'snapshot', 'source', 'table', 'cte'}
+
+
+@pytest.mark.parametrize(('marked', 'expected'), [
+    ('mo|del AS "Kept Alias"(id) ON true', '{{ ref(\'model\') }} AS "Kept Alias"(id)| ON true'),
+    ('mo| AS', "{{ ref('model') }} AS m|"),
+    ('mo| /* preserve */ chosen USING (id)', "{{ ref('model') }} /* preserve */ chosen| USING (id)"),
+    ('MO|\r\nWHERE true', "{{ ref('model') }} AS m|\r\nWHERE true"),
+    ('| AS unchanged ON true', " {{ ref('model') }} AS unchanged| ON true"),
+    ('|\nON true', " {{ ref('model') }} AS m|\nON true"),
+])
+def test_join_operand_edit_preserves_suffix_and_caret(index, marked, expected):
+    head = "SELECT x.model_key FROM {{ ref('model') }} x LEFT JOIN" + (' ' if marked[0] != '|' else '')
+    result = at(index, head + marked, SchemaContext())
+    item = next(s for s in result.items if s.kind == 'model')
+    text = applied(head + marked, result, item)
+    caret = result.context.start + len(item.insert) - item.cursor_back
+    assert text[:caret] + '|' + text[caret:] == head + expected
+    assert 'ref(' not in repr(result.context) and '_j0_' not in repr(result)
+
+
+@pytest.mark.parametrize('marked', [
+    "{% set mode = 'full' %}\nSELECT {{ var('metric') }} FROM {{ ref(var('input')) }} x LEFT JOIN|",
+    "SELECT * FROM t {% if flag %} LEFT JOIN u USING (id) {% else %} CROSS JOIN v {% endif %} LEFT JOIN |",
+    "SELECT * FROM t {% if flag %} LEFT JOIN | {% else %} WHERE true {% endif %}",
+    "SELECT * FROM t LEFT JOIN | {% if flag %} ON true {% else %} USING (id) {% endif %}",
+    "{% set captured %}SELECT * FROM nope{% endset %} SELECT * FROM t JOIN|",
+    "SELECT * FROM (SELECT * FROM t LEFT JOIN |) AS nested",
+])
+def test_safe_template_paths_offer_actual_resources(index, marked):
+    result = at(index, marked, SchemaContext())
+    assert {s.kind for s in result.items} >= {'model', 'source'}
+
+
+@pytest.mark.parametrize('marked', [
+    'SELECT * FROM t WHERE x LEFT JOIN|', 'SELECT * FROM t GROUP BY x JOIN |',
+    'SELECT left join| FROM t', 'SELECT * FROM t WHERE f(left join|)',
+    'SELECT * FROM t WHERE t.join|', 'SELECT * FROM t ORDER BY join|',
+    'SELECT * FROM t INNER OUTER JOIN |', 'SELECT * FROM t LEFT JOIN |accounts',
+    "SELECT * FROM t LEFT JOIN | {{ ref('model') }} on true", 'SELECT * FROM t JOIN | (SELECT 1) a',
+    'SELECT * FROM t JOIN | /* keep */ abc AS b', 'SELECT * FROM t JOIN |schema.existing AS b',
+    "SELECT 'FROM t LEFT JOIN|'", 'SELECT * FROM t -- LEFT JOIN|', 'SELECT * FROM t /* JOIN | */',
+    'SELECT $$FROM t LEFT JOIN |$$', '{# SELECT * FROM t JOIN | #}',
+    '{% raw %}SELECT * FROM t LEFT JOIN |{% endraw %}',
+    '{% set snippet %}SELECT * FROM t LEFT JOIN |{% endset %}',
+    '{% macro snippet() %}SELECT * FROM t LEFT JOIN |{% endmacro %}',
+    'SELECT * FROM t {% if bad %} WHERE true {% endif %} LEFT JOIN|',
+    '{% if flag %} SELECT * FROM t {% else %} JOIN | {% endif %}',
+    'SELECT * FROM t JOIN | {% if flag %} ready {% else %} ON true {% endif %}',
+    'SELECT * FROM t LEFT JOIN | {{ choose_relation() }}', 'SELECT * FROM t JOIN u AS |',
+    'SELECT * FROM t JOIN u ON u.|', 'SELECT * FROM t JOIN u|.name',
+])
+def test_dbts_do_not_fill_unproven_operand(index, marked):
+    result = at(index, marked, SchemaContext())
+    assert result is None or not any(s.kind in {'model', 'source'} for s in result.items)
+
+
+def test_paths_intersect_ctes_and_avoid_aliases_from_either_arm(index):
+    sql = ('WITH shared_cte AS (SELECT 1) {% if flag %}, conditional_cte AS (SELECT 1) {% endif %} '
+           'SELECT * FROM shared_cte {% if flag %} m {% else %} m2 {% endif %} JOIN|')
+    result = at(index, sql, SchemaContext())
+    assert [s.label for s in result.items if s.kind == 'cte'] == ['shared_cte']
+    assert next(s.insert for s in result.items if s.kind == 'model').endswith(' AS m3')
+
+
+def test_relation_menu_uses_resolvable_qualified_versioned_calls(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/anchor.sql', 'select 1')
+    nodes = {f'model.{pkg}.orders.v{v}': node('orders', package_name=pkg, version=v, latest_version=2)
+             for pkg in ('one', 'two') for v in (1, 2)}
+    nodes['model.demo.anchor'] = node('anchor')
+    sources = {f'source.{pkg}.shared.orders': dict(package_name=pkg, source_name='shared', name='orders')
+               for pkg in ('one', 'two')}
+    manifest(root, nodes, sources)
+    index = DbtIndex(DbtFiles(root), {})
+    result = at(index, 'SELECT * FROM base JOIN ord|', SchemaContext())
+    assert {s.label for s in result.items if s.kind == 'model'} == {
+        f"ref('{pkg}', 'orders', version={v})" for pkg in ('one', 'two') for v in (1, 2)}
+    assert not any(s.kind == 'source' for s in result.items)
+
+
+def test_literal_names_round_trip_through_the_index(tmp_path):
+    from d8r.dbt_index import template_calls
+
+    root = project(tmp_path)
+    put(root, 'models/sources.yml', '''sources:
+  - name: "raw's"
+    tables: [{name: 'line-items'}]
+''')
+    index = DbtIndex(DbtFiles(root), {}, include_artifact=False)
+    sql = 'SELECT * FROM base JOIN|'
+    result = at(index, sql, SchemaContext())
+    item = next(s for s in result.items if s.kind == 'source')
+    call, = template_calls(applied(sql, result, item))
+    assert not call.dynamic and call.args == ("raw's", 'line-items')
+    assert index.resolve(call.kind, call.args, call.kwargs).name == 'line-items'
+
+
+def test_accepted_join_in_reachable_arm_offers_only_legal_predicates(index):
+    sql = "SELECT * FROM t {% if flag %} LEFT JOIN | {% else %} WHERE true {% endif %}"
+    result = at(index, sql, SchemaContext())
+    model = next(s for s in result.items if s.kind == 'model')
+    edited = applied(sql, result, model)
+    caret = result.context.start + len(model.insert) - model.cursor_back
+    after = complete_dbt_sql(index, edited, caret, SchemaContext(), dialect='postgres', manual=False)
+    assert [s.label for s in after.items] == ['ON', 'USING']
+
+
+def test_branch_and_lexer_limits_do_not_offer_partial_catalogs(index):
+    variants = "{% if flag %} /* one */ {% else %} /* two */ {% endif %}\n" * 5
+    for sql in (variants + 'SELECT * FROM t LEFT JOIN|', 'SELECT ' + '0 + ' * 13000 + '1 FROM t LEFT JOIN|'):
+        result = at(index, sql, SchemaContext())
+        assert result is None or not result.items
+
+
+@pytest.mark.parametrize(('sql', 'ending'), [
+    ('SELECT * FROM t {% if flag %} LEFT JOIN|{% endif %}', "LEFT JOIN {{ ref('model') }} AS m{% endif %}"),
+    ('SELECT * FROM t JOIN | AS ON true', "JOIN {{ ref('model') }} AS m ON true"),
+])
+def test_zero_width_transition_at_control_or_unfinished_alias(index, sql, ending):
+    result = at(index, sql, SchemaContext())
+    item = next(s for s in result.items if s.kind == 'model')
+    assert applied(sql, result, item).endswith(ending)

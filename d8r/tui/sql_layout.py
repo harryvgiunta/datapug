@@ -9,7 +9,7 @@ from rich.cells import cell_len
 
 from d8r.formatting import DEFAULT_FORMATTING, FormattingProfile
 from d8r.sql import SqlError, Token, cte_declarations, lex_sql, statement_spans
-from d8r.tui.sql_style import formatting_head, style_tokens
+from d8r.tui.sql_style import _JOIN_PREFIX, formatting_head, style_tokens
 
 
 @dataclass
@@ -54,7 +54,6 @@ class _Scope:
         self.cte_commas = None
 
 
-_JOIN_PREFIX = frozenset("NATURAL INNER LEFT RIGHT FULL OUTER CROSS ASOF SEMI ANTI POSITIONAL".split())
 _SET = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 _CLAUSES = frozenset({"WHERE", "HAVING", "WINDOW", "QUALIFY", "LIMIT", "OFFSET"})
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -89,7 +88,7 @@ class _CaseLayout:
 
 def _breaks(
     tokens: list[Token], head: int, dialect: str, line_starts: set[int], profile: FormattingProfile,
-    cases: _CaseLayout | None,
+    cases: _CaseLayout | None, base_indent: int,
 ) -> tuple[dict[int, int], dict[int, int], list[tuple[list[int], int]]] | None:
     """Clause and projection breaks keyed by token index, plus local comma lists."""
     # Qualified names and prefixed parameters can contain clause keywords.
@@ -105,7 +104,8 @@ def _breaks(
         return {}, {}, []
     ctes = dict(cte_declarations(tokens))
     bodies = set(ctes.values())
-    scopes = [_Scope("", 0, True)]
+    root_clause = 'FROM' if words[head] in _JOIN_PREFIX or words[head] == 'JOIN' else ''
+    scopes = [_Scope('', base_indent, True, root_clause, clause_col=base_indent)]
     lines: dict[int, int] = {}
     continuations: dict[int, int] = {}
     projections: dict[int, int] = {}
@@ -126,18 +126,21 @@ def _breaks(
             continuations[i] = scope.continuation(profile)
         if text in _PAIRS:
             query = text == "(" and (following in heads or i in bodies)
-            depth = scope.indent + (profile.indent_size if query else 0)
+            table_group = (text == '(' and not query and i > 0 and not scope.cases
+                           and scope.clause in {'FROM', 'JOIN'}
+                           and (prev in {'FROM', 'JOIN', 'LATERAL', 'ONLY'} or tokens[i - 1].text in {'(', ','}))
+            depth = scope.indent + (profile.indent_size if query or table_group else 0)
+            if depth - base_indent > _MAX_QUERY_DEPTH * profile.indent_size:
+                return None
             wrap = query and (profile.wrap_ctes if i in bodies else profile.wrap_subqueries)
             grouped = (text == "(" and not query and not scope.cases and not scope.between
                        and i - 1 != range_separator and scope.clause in _AND_CLAUSES
                        and (prev in {"WHERE", "HAVING", "QUALIFY", "ON", "AND", "OR", "NOT"}
                             or i and tokens[i - 1].text == "("))
-            scopes.append(_Scope(_PAIRS[text], depth, query, scope.clause if grouped else "",
-                                 wrap_query=wrap, clause_col=scope.clause_col if grouped else depth))
+            clause = 'FROM' if table_group else scope.clause if grouped else ''
+            scopes.append(_Scope(_PAIRS[text], depth, query, clause, wrap_query=wrap,
+                                 clause_col=scope.clause_col if grouped else depth))
             if query:
-                # Don't turn pathological nesting into quadratically more whitespace.
-                if depth > _MAX_QUERY_DEPTH * profile.indent_size:
-                    return None
                 if wrap or i + 1 in line_starts:
                     lines[i + 1] = _clause_column(depth, following, profile) if following else depth
         elif text in (")", "]", "}"):
@@ -199,6 +202,22 @@ def _breaks(
             if word == "AND" and scope.between:
                 range_separator = i
                 scope.between = False
+        elif word == 'JOIN' and scope.clause in {'FROM', 'JOIN', 'ON', 'USING'}:
+            first = i
+            while first and words[first - 1] in _JOIN_PREFIX:
+                first -= 1
+            if profile.wrap_joins or first == head or first in line_starts:
+                lines[first] = _clause_column(scope.indent, words[first], profile)
+            scope.clause_col = scope.indent + (profile.indent_size if profile.clause_alignment == 'indented' else 0)
+            scope.clause = word
+        elif scope.clause == 'JOIN' and (
+            word == 'ON' and not (scope.dml and following == 'CONFLICT') or
+            word == 'USING' and i + 1 < len(tokens) and tokens[i + 1].text == '('
+        ):
+            scope.clause_col += profile.continuation_indent
+            if profile.wrap_join_conditions or i in line_starts:
+                lines[i] = scope.clause_col + (_CLAUSE_WIDTH - len(word) if profile.clause_alignment == 'right' else 0)
+            scope.clause = word
         elif not scope.query:
             continue
         elif i in ctes and i and tokens[i - 1].text == ",":
@@ -249,19 +268,6 @@ def _breaks(
             if i in lines or i in line_starts or not i or tokens[i - 1].text != "(":
                 lines[i] = column
             scope.clause_col = scope.indent + (profile.indent_size if profile.clause_alignment == "indented" else 0)
-            scope.clause = word
-        elif word == "JOIN" and scope.clause in {"FROM", "JOIN", "ON"}:
-            first = i
-            while first and words[first - 1] in _JOIN_PREFIX:
-                first -= 1
-            if profile.wrap_joins or first in line_starts:
-                lines[first] = _clause_column(scope.indent, words[first], profile)
-            scope.clause_col = scope.indent + (profile.indent_size if profile.clause_alignment == "indented" else 0)
-            scope.clause = word
-        elif word == "ON" and scope.clause == "JOIN":
-            scope.clause_col += profile.continuation_indent
-            if profile.wrap_join_conditions or i in line_starts:
-                lines[i] = scope.clause_col + (_CLAUSE_WIDTH - len(word) if profile.clause_alignment == "right" else 0)
             scope.clause = word
         elif (word in _SET or word in clauses or
               (word in {"ORDER", "GROUP"} and following == "BY") or
@@ -473,7 +479,16 @@ def layout_edits(
         line_starts = {i for i, j in enumerate(significant) if j and raw[j - 1].kind == "whitespace"
                        and _line_end(raw[j - 1].text)}
         cases = _CaseLayout() if wrap_cases else None
-        plan = _breaks(tokens, head, dialect, line_starts, profile, cases)
+        base_indent = 0
+        fragment = tokens[head].text.upper() in _JOIN_PREFIX or tokens[head].text.upper() in {'JOIN', 'FROM'}
+        if fragment:
+            at = tokens[head].start
+            first = at
+            while first and sql[first - 1] in ' \t':
+                first -= 1
+            if first < at and (not first or sql[first - 1] in '\r\n'):
+                base_indent = max(0, len(sql[first:at].expandtabs(4)) - _clause_column(0, tokens[head].text, profile))
+        plan = _breaks(tokens, head, dialect, line_starts, profile, cases, base_indent)
         if plan is None:
             continue
         breaks, projections, groups = plan
@@ -493,7 +508,7 @@ def layout_edits(
             if i == 0:
                 # A right-aligned head has horizontal padding even at the start
                 # of a document. Leave a same-line statement separator untouched.
-                if i in breaks and profile.clause_alignment == "right":
+                if i in breaks and (profile.clause_alignment == 'right' or fragment and profile.clause_alignment == 'indented'):
                     head_before = at
                     while head_before and sql[head_before - 1] in " \t":
                         head_before -= 1
