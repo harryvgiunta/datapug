@@ -4472,8 +4472,23 @@ def main(argv: list[str] | None = None) -> None:
     """Open one native SQL session or an explicitly selected local dbt project."""
     parser = argparse.ArgumentParser(prog="pugtui")
     parser.add_argument("--version", action="version", version=f"PugTUI {version('pugtui')}")
+    parser.add_argument("--migrate-from-pgtui", nargs="?", const="", metavar="DIR",
+                        help="Preview importing PGTUI connections and AI providers (default: PGTUI_DATA_DIR or ~/.pgtui)")
+    parser.add_argument("--apply", action="store_true", help="Import the requested profiles and their remembered credentials")
+    parser.add_argument("--connections-only", action="store_true", help="Skip AI provider profiles, keys and headers during migration")
     parser.add_argument("project", nargs="?", help="Open a dbt project directory (or a subdirectory)")
     args = parser.parse_args(argv)
+    if args.migrate_from_pgtui is not None:
+        from pugtui.migration import MigrationError, migrate_from_pgtui
+        if args.project is not None:
+            parser.error("Migration cannot be combined with opening a dbt project.")
+        try:
+            print(migrate_from_pgtui(args.migrate_from_pgtui, apply=args.apply, include_ai=not args.connections_only))
+        except MigrationError as exc:
+            parser.exit(1, f"pugtui: {exc}\n")
+        return
+    if args.apply or args.connections_only:
+        parser.error("--apply and --connections-only require --migrate-from-pgtui.")
     dbt_root = None
     if args.project is not None:
         try:
