@@ -1253,12 +1253,10 @@ are created or dropped automatically.
 
 ### Local state
 
-PUGTUI starts with its own state directory, `~/.pugtui`. Set `PUGTUI_DATA_DIR` to
-use a different directory. No state is migrated automatically, and PUGTUI does
-not look up credentials stored by earlier applications. Add your sources again
-and re-enter any previously remembered secrets. PostgreSQL passwords, D1 tokens
-and AI keys use the native OS keyring;
-JSON stores credential references only. Preferences, source metadata (including cached
+PugTUI uses `~/.pugtui` unless `PUGTUI_DATA_DIR` is set. Startup never imports
+an older application's files or credentials. PostgreSQL passwords, D1 tokens
+and remembered AI keys and headers use the native OS keyring. JSON stores
+credential references only. Preferences, source metadata (including cached
 catalog names, types, documentation and enum labels), SQL drafts, functions, history
 and chats remain sensitive plaintext. Protect the data directory and
 backups. Separate PUGTUI sessions can
@@ -1266,6 +1264,33 @@ save different pages in the same workspace. If both change the same query draft,
 **Pages** for the recovered version. It is a separate page, not a second link that can
 overwrite a dbt file. Invalid files and conflicting credential or settings saves still block
 unsafe writes.
+
+### Import connections from PGTUI
+
+Close both apps. On the original machine, sign in as the same OS user and unlock
+the keyring. Leave the old `~/.pgtui` directory in place: its original absolute
+path is part of the keyring identity. Preview, then apply explicitly:
+
+```sh
+pugtui --migrate-from-pgtui
+pugtui --migrate-from-pgtui --apply
+```
+
+Preview counts connections, Parquet bookmarks and AI provider profiles without
+opening the keyring. Apply imports missing records. Remembered PostgreSQL
+passwords, D1 tokens, AI keys and custom headers are copied directly to new OS
+keyring entries. Existing PugTUI records win; the original files and keyring
+entries are unchanged. Re-enter session-only or deleted connection credentials.
+No SQL runs, no file source is opened, and the active workspace does not change.
+Drafts, history, functions, chats and dbt project files are not imported.
+
+For a custom old data home, pass `--migrate-from-pgtui "path/to/old/data"`, or
+set `PGTUI_DATA_DIR`. The destination uses `PUGTUI_DATA_DIR`. To leave AI
+settings and credentials untouched, add `--connections-only` to both commands.
+Providers with a missing referenced secret are skipped. Existing PugTUI AI
+permissions and the selected provider are preserved.
+Each destination file is saved atomically; if a later file fails, the command
+reports earlier completed files. Rerun after correcting the problem.
 
 ## Development
 

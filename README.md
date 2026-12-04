@@ -13,4 +13,4 @@ pugtui .
 
 For a SQL session without dbt, run `pugtui`. Use a development target or restricted database role.
 
-[User guide](GUIDE.md) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[User guide](GUIDE.md) · [Migrate from PGTUI](GUIDE.md#import-connections-from-pgtui) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

@@ -361,7 +361,7 @@ class _JSONStore:
 
     _lock_timeout = 0.0
 
-    def __init__(self, data_dir: Path | None, name: str, default: dict, validate) -> None:
+    def __init__(self, data_dir: Path | None, name: str, default: dict, validate, *, sweep: bool = True) -> None:
         self.path = (data_directory() if data_dir is None else Path(data_dir)) / f"{name}.json"
         self._name = name
         self._validate = validate
@@ -379,7 +379,8 @@ class _JSONStore:
                 "The original file is unchanged; repair it or move it aside, then restart PUGTUI. "
                 "Local saves are disabled until restart."
             )
-        self._sweep()
+        if sweep:
+            self._sweep()
 
     def _decode(self, data: bytes) -> dict:
         return self._validate(json.loads(data.decode("utf-8"), object_pairs_hook=_object,

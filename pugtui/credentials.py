@@ -51,17 +51,14 @@ def _secure_backend() -> KeyringBackend:
         raise CredentialError(_UNAVAILABLE) from None
 
 
-class CredentialVault:
-    """Opaque, data-directory-scoped references to native keyring entries.
+class _CredentialReader:
+    """Read UUID references from one application and one canonical data directory."""
 
-    Each reference uses a distinct service name. In particular, this avoids the
-    Windows backend's overwrite/move behavior for multiple users of one service.
-    No keyring access occurs merely by constructing the adapter.
-    """
+    _application: str
 
     def __init__(self, data_dir: Path) -> None:
         canonical = os.path.normcase(str(Path(data_dir).expanduser().resolve()))
-        self._namespace = "pugtui:" + hashlib.sha256(os.fsencode(canonical)).hexdigest()
+        self._namespace = self._application + ":" + hashlib.sha256(os.fsencode(canonical)).hexdigest()
         self._backend: KeyringBackend | None = None
 
     def _store(self) -> KeyringBackend:
@@ -86,6 +83,18 @@ class CredentialVault:
             raise
         except Exception:
             raise CredentialError(_UNAVAILABLE) from None
+
+
+class LegacyPgtuiCredentials(_CredentialReader):
+    """Read-only source for an explicitly requested PGTUI import."""
+
+    _application = "pgtui"
+
+
+class CredentialVault(_CredentialReader):
+    """Immutable PugTUI entries. Each UUID is a separate service even on Windows."""
+
+    _application = "pugtui"
 
     def put(self, value: str) -> str:
         if not isinstance(value, str):
