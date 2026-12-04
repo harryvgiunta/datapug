@@ -70,7 +70,7 @@ def test_rename_preview_stales_when_nested_gitignore_changes(tmp_path):
     assert ignored.read_text() == kept.read_text() == nested
 
 
-def test_schema_warnings_only_for_complete_inputs(tmp_path):
+def test_missing_column_error_only_for_complete_inputs(tmp_path):
     home = project(tmp_path)
     put(home, 'models/base.sql', 'select 1 as id\n')
     put(home, 'models/sources.yml', '''sources:
@@ -84,9 +84,9 @@ def test_schema_warnings_only_for_complete_inputs(tmp_path):
     put(home, path, text)
     files = DbtFiles(home)
     result = analyze_file(DbtIndex(files, {}), path, files.read(path).text, 'postgres', SchemaContext())
-    warning, = result.diagnostics
-    assert warning.severity == 'warning'
-    assert files.read(path).text[warning.start:warning.end] == 'missing'
+    problem, = result.diagnostics
+    assert problem.severity == 'error'
+    assert files.read(path).text[problem.start:problem.end] == 'missing'
 
 
 @pytest.mark.parametrize(('dialect', 'alias', 'in_cte', 'clause'), [

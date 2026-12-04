@@ -18,12 +18,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time as clock_time
 from decimal import Decimal
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, islice
 from math import isfinite
 from os.path import normcase
 from pathlib import Path
 from sys import getsizeof
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from typing import TextIO
 from uuid import uuid4
 
@@ -41,6 +41,7 @@ from pugtui.engine import (
     cancel_source, close_source, column_values, execute_sql, explain_sql, export_query_csv, load,
     preflight_source, refresh_source_schema, transaction_open,
 )
+from pugtui.engine.result_schema import wildcard_schema_drift
 from pugtui.formatting import DEFAULT_FORMATTING, FormattingProfile
 from pugtui.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from pugtui.sql import (
@@ -62,6 +63,7 @@ _SAMPLE_CACHE_BYTES = 4 * 1024 * 1024
 _SAMPLE_COLUMN_BYTES = 256 * 1024
 _SAMPLE_CELL_BYTES = 4096
 _SAMPLE_COLUMNS = 256
+_SAMPLE_SCAN_CELLS = 64 * 1024
 _SAMPLE_TYPES = frozenset((type(None), bool, int, float, Decimal, str, bytes,
                            date, datetime, clock_time))
 _ValueKey = tuple[str, str, str]
@@ -87,25 +89,28 @@ def _sample_values(values: Iterable[object], limit: int, budget: int, capped: bo
     size = 0
     for value in values:
         kind = type(value)
+        if kind not in _SAMPLE_TYPES and kind not in (list, tuple):
+            continue
+        cost = getsizeof(value) + 8
+        if cost > _SAMPLE_CELL_BYTES:
+            capped = True
+            continue
         if kind in (list, tuple):
-            # Native one-dimensional arrays may carry useful predicate values.
-            # Retain only small immutable scalar tuples, never arbitrary row objects.
-            if getsizeof(value) + 8 > _SAMPLE_CELL_BYTES:
+            # Bound the entire native array before inspecting strings or hashing.
+            if not all(type(element) in _SAMPLE_TYPES for element in value):
+                continue
+            cost += sum(getsizeof(element) for element in value)
+            if cost > _SAMPLE_CELL_BYTES:
                 capped = True
                 continue
             if not all(_sample_scalar(element) for element in value):
                 continue
             value = tuple(value)
-            cost = getsizeof(value) + 8 + sum(getsizeof(element) for element in value)
             key = (tuple, tuple((type(element), element) for element in value))
         else:
             if not _sample_scalar(value):
                 continue
-            cost = getsizeof(value) + 8
             key = (kind, value)
-        if cost > _SAMPLE_CELL_BYTES:
-            capped = True
-            continue
         if key in seen:
             continue
         if len(retained) == limit or size + cost > budget:
@@ -115,6 +120,42 @@ def _sample_values(values: Iterable[object], limit: int, budget: int, capped: bo
         seen.add(key)
         size += cost
     return _ValueSample((retained, capped), size)
+
+
+def _same_value_owner(owner: DataSource, source: DataSource) -> bool:
+    # Offline copies of this target can reuse memory; another live connection
+    # (even to the same workspace) may have different visibility or credentials.
+    return owner is source or (
+        source.con is None and owner.dialect == source.dialect
+        and physical_target(owner) == physical_target(source)
+    )
+
+
+def _merge_result_samples(outcome: RunOutcome, slots: dict[_ValueKey, list[int]],
+                          previous: dict[_ValueKey, _ValueSample | _Values], limit: int) -> dict[_ValueKey, _ValueSample]:
+    samples = {}
+    budget = _SAMPLE_CACHE_BYTES
+    # Duplicate-heavy previews must not walk every cell of a wide result.
+    scan = max(1, _SAMPLE_SCAN_CELLS // len(slots))
+    for key, ordinals in slots.items():
+        prior = previous.get(key)
+        if isinstance(prior, _ValueSample):
+            retained, capped = prior.result  # Already inside the total sample byte budget.
+        else:
+            # Raw distinct reads may include thousands of unretainable cells.
+            values, capped = prior or ((), False)
+            retained = islice(values, scan)
+            capped = capped or len(values) > scan
+        observed = (row[i] for row in outcome.rows for i in ordinals)
+        incomplete = capped or outcome.capped or len(outcome.rows) * len(ordinals) > scan
+        sample = _sample_values(chain(islice(observed, scan), retained), limit,
+                                min(budget, _SAMPLE_COLUMN_BYTES), incomplete)
+        if sample.result[0]:
+            samples[key] = sample
+            budget -= sample.size
+            if not budget:
+                break
+    return samples
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +408,8 @@ class Session:
         self._value_samples: OrderedDict[_ValueKey, tuple[DataSource, _ValueSample]] = OrderedDict()
         self._value_sample_bytes = 0
         self._value_cache_lock = RLock()
+        # Serialize merges with other publishers, without blocking typing or clear.
+        self._value_sample_writer = Lock()
         self.value_cache_epoch = 0
         # Definitions load without parsing bodies or connecting to their source.
         self._memory = MemoryStore(data_dir)
@@ -1689,12 +1732,15 @@ class Session:
         with self._value_cache_lock:
             if not self.value_cache_enabled:
                 return None
-            key = (self._source_identity(source), dataset, column)
-            sample = self._value_samples.get(key)
-            if sample is not None and sample[0].dialect == source.dialect:
-                return sample[1].result
-            entry = self._value_cache.get(key)
-            return None if entry is None or entry[0].dialect != source.dialect else entry[1]
+            entry = self._completion_entry((self._source_identity(source), dataset, column), source)
+            return entry.result if isinstance(entry, _ValueSample) else entry
+
+    def _completion_entry(self, key: _ValueKey, source: DataSource) -> _ValueSample | _Values | None:
+        sample = self._value_samples.get(key)
+        if sample is not None and _same_value_owner(sample[0], source):
+            return sample[1]
+        entry = self._value_cache.get(key)
+        return entry[1] if entry is not None and _same_value_owner(entry[0], source) else None
 
     def cached_distinct_values(self, source: DataSource, dataset: str, column: str) -> _Values | None:
         """Only explicit distinct reads satisfy the explorer's column inspection."""
@@ -1702,7 +1748,7 @@ class Session:
             if not self.value_cache_enabled:
                 return None
             entry = self._value_cache.get((self._source_identity(source), dataset, column))
-            return None if entry is None or entry[0].dialect != source.dialect else entry[1]
+            return entry[1] if entry is not None and _same_value_owner(entry[0], source) else None
 
     def distinct_values(
         self, source: DataSource, dataset: str, column: str, *, epoch: int | None = None,
@@ -1718,7 +1764,7 @@ class Session:
             epoch = self.value_cache_epoch
             enabled = self.value_cache_enabled
         values = column_values(source, dataset, column, limit)
-        with self._value_cache_lock:
+        with self._value_sample_writer, self._value_cache_lock:
             if (enabled and self.value_cache_enabled and epoch == self.value_cache_epoch
                     and self.sources.get(source.id) is source):
                 key = (self._source_identity(source), dataset, column)
@@ -1735,39 +1781,34 @@ class Session:
         slots: dict[_ValueKey, list[int]] = {}
         for ordinal, origin in enumerate(origins):
             if origin is not None:
-                slots.setdefault((identity, *origin), []).append(ordinal)
-        with self._value_cache_lock:
-            if self.value_cache_epoch != epoch:
-                return
-            distinct = {key: self._value_cache[key] for key in slots if key in self._value_cache}
-
-        # Build from the buffered rows outside the lock, in row/ordinal order.
-        # Keep previous explicit reads available after the new observations.
-        budget = _SAMPLE_CACHE_BYTES
-        samples = {}
-        for key, ordinals in slots.items():
-            previous = distinct.get(key)
-            values, capped = previous[1] if previous and previous[0].dialect == source.dialect else ((), False)
-            observed = (row[i] for row in outcome.rows for i in ordinals)
-            sample = _sample_values(chain(observed, values), limit, min(budget, _SAMPLE_COLUMN_BYTES),
-                                    outcome.capped or capped)
-            if sample.result[0]:
-                samples[key] = sample
-                budget -= sample.size
-                if not budget or len(samples) == _SAMPLE_COLUMNS:
-                    break
-        with self._value_cache_lock:
-            if (not self.value_cache_enabled or self.value_cache_epoch != epoch
-                    or self.sources.get(source.id) is not source or source.datasets is not catalog):
-                return
-            for key, sample in samples.items():
-                self._forget_value_sample(key)
-                while (len(self._value_samples) >= _SAMPLE_COLUMNS
-                       or self._value_sample_bytes + sample.size > _SAMPLE_CACHE_BYTES):
-                    _, (_, evicted) = self._value_samples.popitem(last=False)
-                    self._value_sample_bytes -= evicted.size
-                self._value_samples[key] = (source, sample)
-                self._value_sample_bytes += sample.size
+                key = (identity, *origin)
+                if key in slots or len(slots) < _SAMPLE_COLUMNS:
+                    slots.setdefault(key, []).append(ordinal)
+        if not slots:
+            return
+        with self._value_sample_writer:
+            with self._value_cache_lock:
+                if (not self.value_cache_enabled or self.value_cache_epoch != epoch
+                        or self.sources.get(source.id) is not source or source.datasets is not catalog):
+                    return
+                previous = {}
+                for key in slots:
+                    entry = self._completion_entry(key, source)
+                    if entry is not None:
+                        previous[key] = entry
+            samples = _merge_result_samples(outcome, slots, previous, limit)
+            with self._value_cache_lock:
+                if (not self.value_cache_enabled or self.value_cache_epoch != epoch
+                        or self.sources.get(source.id) is not source or source.datasets is not catalog):
+                    return
+                for key, sample in samples.items():
+                    self._forget_value_sample(key)
+                    while (len(self._value_samples) >= _SAMPLE_COLUMNS
+                           or self._value_sample_bytes + sample.size > _SAMPLE_CACHE_BYTES):
+                        _, (_, evicted) = self._value_samples.popitem(last=False)
+                        self._value_sample_bytes -= evicted.size
+                    self._value_samples[key] = (source, sample)
+                    self._value_sample_bytes += sample.size
 
 
     # -- building sources (the add-source modal's engine edge) --------------
@@ -2068,7 +2109,11 @@ class Session:
             return RunOutcome(status=message, error=message, source=source.id,
                               dialect=source.dialect, sql=sql, doc=doc, diagnostic=diagnostic)
         publish_epoch = None
-        if not result["schema_changed"]:
+        drift = (not result["schema_changed"] and source.datasets is catalog
+                 and self.sources.get(source.id) is source
+                 and wildcard_schema_drift(sql, source.dialect, catalog, result))
+        schema_changed = result["schema_changed"] or drift
+        if not schema_changed:
             with self._value_cache_lock:
                 if self.sources.get(source.id) is source:
                     current = value_epoch == self.value_cache_epoch
@@ -2077,10 +2122,22 @@ class Session:
                     if current and source.datasets is catalog:
                         publish_epoch = self.value_cache_epoch
         schema_warning = ""
-        if result["schema_changed"]:
+        if schema_changed:
             try:
                 self.reload_schema(source)
                 schema_warning = self.metadata_cache_warning
+                if drift:
+                    # Discovery invalidates the old value pool once. A user-initiated
+                    # Clear or settings change at any point still revokes this result.
+                    catalog = source.datasets
+                    if fields := result.get("pg_fields"):
+                        result["origins"] = source.pg_field_origins(fields, len(result["columns"]))
+                    if (value_epoch is not None and result["rows"] and result.get("can_observe_values")
+                            and not wildcard_schema_drift(sql, source.dialect, catalog, result)):
+                        with self._value_cache_lock:
+                            if self.value_cache_epoch == value_epoch + 1:
+                                publish_epoch = self.value_cache_epoch
+                    schema_warning = " · ".join(filter(None, ("Catalog refreshed from query result", schema_warning)))
             except Exception as exc:
                 # The SQL already succeeded; a metadata failure must not invite
                 # retrying a write or conceal its successful result/history.
@@ -2093,7 +2150,7 @@ class Session:
             ok=True, source=source.id, dialect=source.dialect,
             columns=result["columns"], dtypes=result["dtypes"], rows=result["rows"],
             total=result["total"], ms=result["ms"], sql=result["sql"],
-            schema_changed=result["schema_changed"], doc=doc,
+            schema_changed=schema_changed, doc=doc,
             page=ResultPage(source, sql, size, offset) if result["pageable"] and (readonly or page_reads) else None,
         )
         outcome.status = " · ".join(part for part in (

@@ -5,6 +5,7 @@ from threading import Event
 
 import pytest
 
+from pugtui.ai.context import AIContext
 from pugtui.completion.engine import complete
 from pugtui.sql import relation_name
 from pugtui.tui import session as session_module
@@ -26,6 +27,7 @@ def test_executed_alias_seeds_a_later_cte_predicate(result_table, monkeypatch):
     session, source, dataset = result_table
     outcome = session.run(f"SELECT label AS s FROM {dataset} WHERE id = 2", record=False)
     assert outcome.ok and outcome.rows == [["beta"]]
+    assert session.run(f"SELECT label FROM {dataset} WHERE id = 1", record=False).ok
 
     def forbidden(*args, **kwargs):
         pytest.fail("A cached completion must not inspect the column")
@@ -37,6 +39,7 @@ def test_executed_alias_seeds_a_later_cte_predicate(result_table, monkeypatch):
     assert [item.insert for item in offers.items if item.kind == "value"] == ["'beta'"]
     assert session.cached_values(source, dataset, "s") is None
     assert session.cached_values(replace(source, connection_key="other"), dataset, "label") is None
+    assert session.cached_values(source, dataset, "label") == (["alpha", "beta"], False)
 
 
 @pytest.mark.parametrize("projection", ["upper(label) AS label", "CAST(id AS boolean) AS id"])
@@ -81,12 +84,15 @@ def test_samples_are_first_seen_typed_and_bounded(result_table):
     assert session.cached_values(source, dataset, "label") == ([None, "beta"], True)
 
     assert session.run(f"SELECT label FROM {dataset} WHERE id = 1", record=False).ok
-    assert session.cached_values(source, dataset, "label") == (["alpha"], False)
+    assert session.cached_values(source, dataset, "label") == (["alpha", None], True)
     assert session.cached_values(source, dataset, "id") == ([3, 2], True)
     assert not session.run(f"SELECT absent FROM {dataset}", record=False).ok
-    assert session.cached_values(source, dataset, "label") == (["alpha"], False)
+    assert session.cached_values(source, dataset, "label") == (["alpha", None], True)
+    assert session.run(f"SELECT label AS a, label AS b FROM {dataset} WHERE id = 3", record=False).ok
+    assert session.cached_values(source, dataset, "label") == ([None, "alpha"], True)
 
     session.update_settings(default_rows=10, value_cache_limit=1)
+    assert session.cached_value_columns == 0
     outcome = session.run(f"SELECT label FROM {dataset} WHERE id < 3 ORDER BY id DESC", record=False)
     assert outcome.ok and not outcome.capped
     assert session.cached_values(source, dataset, "label") == (["beta"], True)
@@ -101,6 +107,72 @@ def test_filtered_sample_does_not_replace_explicit_inspection(result_table):
     assert session.run(f"SELECT label FROM {dataset} WHERE id = 1", record=False).ok
     assert session.cached_values(source, dataset, "label")[0][0] == "alpha"
     assert set(session.cached_values(source, dataset, "label")[0]) == set(values)
+    assert session.cached_distinct_values(source, dataset, "label") == (values, capped)
+
+
+def test_samples_do_not_cross_live_connections_or_edited_workspace_targets(parquet_source):
+    source = parquet_source
+    source.workspace_key = "saved-workspace"
+    session = Session({source.id: source})
+    assert session.run("SELECT label FROM data WHERE id = 2", record=False).ok
+    assert session.cached_values(replace(source, con=None), "data", "label") == (["beta"], False)
+    assert session.cached_values(replace(source, con=None, connection_key="other"), "data", "label") is None
+    assert session.cached_values(replace(source), "data", "label") is None
+
+
+def test_sample_scan_budget_and_disabled_cache(parquet_source, monkeypatch):
+    source = parquet_source
+    session = Session({source.id: source})
+    monkeypatch.setattr(session_module, "_SAMPLE_SCAN_CELLS", 2)
+    outcome = session.run("SELECT id, label FROM data ORDER BY id", record=False)
+    assert outcome.ok and not outcome.capped
+    assert session.cached_values(source, "data", "id") == ([1], True)
+    assert session.cached_values(source, "data", "label") == (["alpha"], True)
+    session.update_settings(value_cache_enabled=False)
+    assert session.run("SELECT * FROM data", record=False).ok
+    session.update_settings(value_cache_enabled=True)
+    assert session.cached_value_columns == 0
+
+
+def test_column_budget_evicts_least_recent_observation(parquet_source, monkeypatch):
+    source = parquet_source
+    session = Session({source.id: source})
+    monkeypatch.setattr(session_module, "_SAMPLE_COLUMNS", 2)
+    assert session.run("CREATE TABLE extra AS SELECT 3 AS id", record=False).ok
+    extra = session.schema.table_by_name("extra").name
+    assert session.run("SELECT id, label FROM data WHERE id = 1", record=False).ok
+    assert session.run("SELECT id FROM data WHERE id = 2", record=False).ok
+    assert session.run(f"SELECT id FROM {extra}", record=False).ok
+    assert session.cached_values(source, extra, "id") == ([3], False)
+    assert session.cached_values(source, "data", "id") == ([2, 1], False)
+    assert session.cached_values(source, "data", "label") is None
+
+
+def test_sample_dedup_does_not_collapse_equal_values_of_different_types():
+    values = [True, 1, 1.0, [1], [True], True, 1.0, (True,)]
+    retained, capped = session_module._sample_values(values, 10, 4096, False).result
+    assert not capped
+    assert [type(value) for value in retained] == [bool, int, float, tuple, tuple]
+    assert [type(value[0]) for value in retained[3:]] == [int, bool]
+
+
+def test_held_samples_remain_out_of_saved_state_and_ai_prompt(parquet_source, tmp_path):
+    source = parquet_source
+    home = tmp_path / "workspace"
+    session = Session({source.id: source}, data_dir=home)
+    session.update_settings(ai_allow_sample_data=False)
+    assert session.run("SELECT label FROM data WHERE id = 1").ok
+    assert session.run("SELECT label FROM data WHERE id = 2").ok
+    assert session.cached_values(source, "data", "label") == (["beta", "alpha"], False)
+    prompt = AIContext(session, source.id, "SELECT label FROM data").system_prompt()
+    assert '"alpha"' not in prompt and '"beta"' not in prompt
+    saved = list(home.glob("*.json"))
+    assert saved
+    for path in saved:
+        text = path.read_text(encoding="utf-8")
+        assert '"alpha"' not in text and '"beta"' not in text
+    restored = Session({source.id: source}, data_dir=home)
+    assert restored.cached_values(source, "data", "label") is None
 
 
 def test_native_array_observations_supply_bounded_element_completion(parquet_source, monkeypatch):

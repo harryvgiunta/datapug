@@ -20,7 +20,7 @@ from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from pugtui.ai.client import AIConfig
-from pugtui.completion.engine import complete
+from pugtui.completion.engine import complete, distinct_choices, distinct_field
 from pugtui.completion.context import analyze, command_span
 from pugtui.completion.models import Completion, Field, Signature
 from pugtui.engine import DataSource
@@ -96,7 +96,7 @@ class View:
     start: int
     token: str
     entries: list[Entry] = field(default_factory=list)
-    phase: Literal["command", "argument", "ai"] = "argument"
+    phase: Literal["command", "argument", "distinct", "ai"] = "argument"
     end: int | None = None
     signature: Signature | None = None
     hint: str = ""
@@ -151,8 +151,13 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
                       auto_cte_from=session.completion_auto_from and session.completion_auto_cte_from,
                       qualify_columns=session.completion_qualify_columns)
     context = result.context
-    value_field = context.value_field if not context.blocked else None
+    value_field = None if context.blocked else context.value_field
     entries = _completion_entries(result)
+    if (inspect := distinct_field(context, source.dialect)) is not None and session.source_connected():
+        # Preserve the top cached suggestion while keeping inspection in reach
+        # even when this column has many samples or none match the typed prefix.
+        entries.insert(min(1, len(entries)), Entry(f"Select distinct {inspect.column}…",
+                       detail=inspect.table or "", kind="inspect"))
     if query_history and not context.blocked and (context.token or not doc.strip()):
         seen: set[str] = set()
         for item in session.history:
@@ -211,6 +216,7 @@ class _CompletionTarget:
     document_load: int
     dismissal: int
     provider_revision: int
+    value_epoch: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,13 +239,14 @@ class CommandPalette(OptionList):
 
     class ValuesRequested(Message):
         def __init__(self, palette: CommandPalette, source: DataSource, table: str, column: str,
-                     snapshot: _CompletionSnapshot) -> None:
+                     snapshot: _CompletionSnapshot, *, browse: bool = False) -> None:
             super().__init__()
             self.palette = palette
             self.source = source
             self.table = table
             self.column = column
             self.snapshot = snapshot
+            self.browse = browse
 
     class HistoryPreviewChanged(Message):
         def __init__(self, palette: CommandPalette, document: str | None) -> None:
@@ -277,6 +284,7 @@ class CommandPalette(OptionList):
         self._generation = 0
         self._ai_task: asyncio.Task | None = None
         self._ai_snapshot: _CompletionSnapshot | None = None
+        self._distinct_snapshot: _CompletionSnapshot | None = None
         self._ai_status = ""
         self._last_document = ""
         self._edit_serial = 0
@@ -304,7 +312,7 @@ class CommandPalette(OptionList):
             return
         with self.session.target_source(self.source_id):
             editor.dialect = self.session.source.dialect
-        self.set_interval(0.1, self._guard_ai)
+        self.set_interval(0.1, self._guard_popups)
 
     def on_unmount(self) -> None:
         self.cancel_ai()
@@ -334,7 +342,7 @@ class CommandPalette(OptionList):
                 allow_schema=self.session.ai_allow_schema_refreshes,
                 dbt_project=dbt_project, dbt_file=getattr(self.app, "_dbt_query_path", "") if dbt_project else "",
                 document_load=getattr(editor, "document_load_serial", 0), dismissal=self._close_generation,
-                provider_revision=self.session.ai_provider_revision,
+                provider_revision=self.session.ai_provider_revision, value_epoch=self.session.value_cache_epoch,
             )
         return _CompletionSnapshot(target, editor.text, editor.cursor_location,
                                    getattr(editor, "user_edit_serial", 0),
@@ -369,9 +377,11 @@ class CommandPalette(OptionList):
         self.close()
         return True
 
-    def _guard_ai(self) -> None:
+    def _guard_popups(self) -> None:
         if self._ai_snapshot is not None and (
                 not self._eligible(ai=True) or self._snapshot() != self._ai_snapshot):
+            self.close()
+        if self._distinct_snapshot is not None and not self.values_current(self._distinct_snapshot):
             self.close()
 
     def page_restored(self, editor: QueryTextArea) -> None:
@@ -380,7 +390,7 @@ class CommandPalette(OptionList):
         self._restored_edit = (editor.document_load_serial, editor.user_edit_serial)
 
     def document_changed(self) -> None:
-        self._guard_ai()
+        self._guard_popups()
         editor = self.editor
         if editor is None:
             return
@@ -397,7 +407,7 @@ class CommandPalette(OptionList):
             self.request_ai(automatic=True)
 
     def caret_changed(self) -> None:
-        self._guard_ai()
+        self._guard_popups()
         if self.is_open or self._sync_pending:
             self.queue_sync()
 
@@ -418,14 +428,14 @@ class CommandPalette(OptionList):
 
     def sync(self, *, manual: bool = False) -> None:
         self._sync_pending = False
-        self._guard_ai()
+        self._guard_popups()
         editor = self.editor
         if editor is None:
             return
         if not self._eligible(allow_commands=True):
             self.close()
             return
-        if self._view is not None and self._view.phase == "ai":
+        if self._view is not None and self._view.phase in {"ai", "distinct"}:
             return
         if self._restored_edit is not None:
             if not manual and self._restored_edit == (editor.document_load_serial, editor.user_edit_serial):
@@ -458,7 +468,7 @@ class CommandPalette(OptionList):
                     and not self.session.busy and self.session.value_cache_enabled):
                 value_field = view.value_field
                 source = self.session.source
-                if (value_field.table and value_field.column
+                if (value_field.table and value_field.column and self.session.source_connected()
                         and self.session.cached_values(source, value_field.table, value_field.column) is None):
                     self.post_message(self.ValuesRequested(self, source, value_field.table,
                                                            value_field.column, self._snapshot()))
@@ -496,7 +506,37 @@ class CommandPalette(OptionList):
 
     def values_current(self, snapshot: _CompletionSnapshot) -> bool:
         """Guard asynchronous cached-value publication without initiating a read."""
-        return self.local_completion is None and self._eligible() and self._snapshot() == snapshot
+        source = snapshot.target.source
+        return (self.local_completion is None and self.session.sources.get(source.id) is source
+                and self.session.source_connected(source.id) and self._eligible() and self._snapshot() == snapshot)
+
+    def _inspect_values(self, view: View) -> bool:
+        field = view.value_field
+        if field is None or not field.table or not field.column:
+            return False
+        self.close()
+        snapshot = self._snapshot()
+        if not self.values_current(snapshot):
+            return False
+        self._distinct_snapshot = snapshot
+        self._show(replace(view, phase="distinct", entries=[], hint="Loading distinct values…"))
+        self.post_message(self.ValuesRequested(self, snapshot.target.source, field.table, field.column,
+                                               snapshot, browse=True))
+        return True
+
+    def show_distinct(self, request: ValuesRequested, result: tuple[list[object], bool] | None) -> None:
+        """Explicit browsing is ephemeral and belongs to one exact literal edit."""
+        snapshot, view = request.snapshot, self._view
+        if snapshot != self._distinct_snapshot or view is None or not self.values_current(snapshot):
+            return
+        if result is None:
+            self._show(replace(view, entries=[Entry("Retry distinct lookup", kind="inspect")],
+                               hint="Could not load distinct values"))
+            return
+        context = analyze(snapshot.document, _offset(snapshot.document, snapshot.caret), snapshot.target.schema,
+                          dialect=request.source.dialect, parameters=snapshot.target.parameters)
+        choices = distinct_choices(context, *result, request.source.dialect)
+        self._show(replace(view, entries=_completion_entries(choices), hint=choices.hint))
 
     def values_ready(self, snapshot: _CompletionSnapshot, source: DataSource, table: str, column: str) -> bool:
         """Publish an explicit read even if typing continued, never after retarget/dismissal."""
@@ -717,6 +757,9 @@ class CommandPalette(OptionList):
 
     def close(self) -> None:
         self._close_generation += 1
+        if self._distinct_snapshot is not None:
+            self.clear_options()  # Drop transient inspected values even with caching disabled.
+        self._distinct_snapshot = None
         self.cancel_ai()
         self._hide()
 
@@ -758,7 +801,7 @@ class CommandPalette(OptionList):
         return None
 
     def accept_highlighted(self, *, visible_only: bool = False) -> bool:
-        self._guard_ai()
+        self._guard_popups()
         # A typing key must not accept an entry that was hidden or not yet shown.
         shown = self._visible_highlight() if visible_only else None
         if visible_only and shown is None:
@@ -770,7 +813,7 @@ class CommandPalette(OptionList):
         return self._accept(self.highlighted) if self.highlighted is not None else False
 
     def accept(self, index: int) -> bool:
-        self._guard_ai()
+        self._guard_popups()
         shown = self._view.entries[index] if self._view is not None and 0 <= index < len(self._view.entries) else None
         if self._sync_pending or (self._view is not None and self._view.phase != "ai"):
             self.sync()
@@ -787,6 +830,8 @@ class CommandPalette(OptionList):
         if view.phase == "ai" and (self.styles.visibility != "visible" or self.details is None or not self.details.display):
             return False
         entry = view.entries[index]
+        if entry.kind == "inspect":
+            return self._inspect_values(view)
         document = editor.text
         start = view.start if entry.start is None else entry.start
         end = view.end if entry.end is None else entry.end
@@ -797,6 +842,10 @@ class CommandPalette(OptionList):
         if not 0 <= start <= end <= len(document):
             return False
         if not entry.action and document[start:end] == insert:
+            if view.phase == "distinct":
+                editor.cursor_location = _location(document, end)
+                self.close()
+                return True
             landing = start + len(insert) - entry.cursor_back
             if view.phase == "argument" and landing != _offset(document, editor.cursor_location):
                 self.cancel_ai()
@@ -820,6 +869,8 @@ class CommandPalette(OptionList):
         if entry.action:
             self.close()
             self.post_message(self.ActionPerformed(entry.action))
+        elif view.phase == "distinct":
+            self.close()
         elif view.phase == "ai":
             self.close()
             if view.source_key is not None:

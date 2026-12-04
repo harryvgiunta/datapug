@@ -76,6 +76,13 @@ class DataSource:
     parquet_columns: tuple[ColumnDef, ...] | None = None  # Original file view at connect, never a session replacement.
     _duck_original_bindings: bool = field(default=False, init=False, repr=False, compare=False)
 
+    def pg_field_origins(self, fields: tuple, count: int) -> tuple[tuple[str, str] | None, ...]:
+        """Resolve wire fields only against this exact live discovery, including after a refresh."""
+        snapshot = self._pg_origin_catalog
+        if snapshot and snapshot[0] is self.con and snapshot[1] is self.datasets and len(fields) == count:
+            return tuple(snapshot[2].get((oid, attr)) for oid, attr, _, _ in fields)
+        return (None,) * count
+
 
 def load() -> dict[str, DataSource]:
     return {"postgres": DataSource("postgres", "PostgreSQL", "Connect to PostgreSQL or Cloudflare D1, or open a local Parquet file.", "disconnected", "postgres")}
@@ -431,7 +438,8 @@ SELECT c.oid, n.nspname, c.relname, pg_catalog.obj_description(c.oid, 'pg_class'
                                WHEN column_type.typcategory = 'A' THEN
                                    CASE WHEN array_element.typtype = 'd' THEN array_element.typbasetype
                                         ELSE array_element.oid END
-                               ELSE a.atttypid END), c.relkind, a.attnum
+                               ELSE a.atttypid END), c.relkind, a.attnum,
+       CASE WHEN column_type.typtype <> 'd' THEN a.atttypid END, a.atttypmod
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -646,14 +654,17 @@ def refresh_source_schema(source: DataSource) -> None:
                 # failures without committing or rolling back the user's work.
                 with source.con.transaction(), source.con.cursor() as cursor:
                     cursor.execute(_PG_COLUMNS)
-                    for oid, namespace, name, doc, column, dtype, column_doc, temporary, enum_values, kind, attnum in cursor:
+                    for (oid, namespace, name, doc, column, dtype, column_doc, temporary, enum_values,
+                         kind, attnum, type_oid, type_mod) in cursor:
                         key = relation_name(namespace, name)
                         item = datasets.setdefault(key, {"columns": [], "doc": doc or "", "rows": None,
                                                           "foreign_keys": [], "temp": bool(temporary),
-                                                          "kind": _PG_RELATION_KINDS[kind], "indexes": []})
+                                                          "kind": _PG_RELATION_KINDS[kind], "indexes": [], "pg_fields": []})
                         if column is not None:
                             item["columns"].append(ColumnDef(column, dtype, column_doc or "",
                                                              tuple(enum_values) if enum_values is not None else None))
+                            # RowDescription reports a domain's base type; compare its identity, not its wire type.
+                            item["pg_fields"].append((oid, attnum, type_oid, type_mod))
                             origin_index[oid, attnum] = (key, column)
                         by_oid[oid] = item
                         names_by_oid[oid] = key
@@ -707,6 +718,7 @@ def refresh_source_schema(source: DataSource) -> None:
                 item["foreign_keys"] = tuple(item["foreign_keys"])
                 if "indexes" in item:
                     item["indexes"] = tuple(item["indexes"])
+                    item["pg_fields"] = tuple(item["pg_fields"])
             source.datasets, source.routines, source.objects = datasets, routines, objects
             if origin_index is not None:
                 source._pg_origin_catalog = (source.con, datasets, origin_index)

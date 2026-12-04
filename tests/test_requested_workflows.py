@@ -145,6 +145,15 @@ async def test_inline_ai_preserves_prefix_suffix_and_never_executes(parquet_sour
         assert all(chat.status != "working" for chat in app.ai_chats.chats.values())
 
 
+async def choose_label(app, pilot, label):
+    palette = app.palette
+    assert palette.suggestions_visible
+    index = palette.view.labels.index(label)
+    moves = (index - palette.highlighted) % len(palette.view.entries)
+    await pilot.press(*(["down"] * moves), "enter")
+    await pilot.pause()
+
+
 @pytest.mark.parametrize("source_fixture,table", [("parquet_source", "data"), ("d1_source", "records")])
 @async_test
 async def test_where_values_are_bounded_on_demand_and_undoable(request, source_fixture, table, monkeypatch):
@@ -163,16 +172,17 @@ async def test_where_values_are_bounded_on_demand_and_undoable(request, source_f
     app = PugTUIApp(session)
     sql = f"SELECT r.label FROM {table} AS r WHERE r.label = "
     async with app.run_test(size=(150, 48)) as pilot:
-        await load_sql(app, pilot, sql)
-        await pilot.press("left", "right")
+        await load_sql(app, pilot, sql.rstrip())
+        await pilot.press("space")
         await pilot.pause()
         assert not reads
-        await pilot.press("ctrl+space")
+        await choose_label(app, pilot, "Select distinct label…")
         await app.workers.wait_for_complete()
         await pilot.pause()
         cached = session.cached_values(source, dataset, "label")
         assert cached == ([None, "alpha"] if source.dialect == "sqlite" else ["alpha", "beta"], True)
         assert reads == [(dataset, "label")]
+        assert app.editor.text == sql and app.palette.view.phase == "distinct"
         view = app.palette.view
         index = next(i for i, entry in enumerate(view.entries) if entry.kind == "value" and entry.insert == "'alpha'")
         app.palette.highlighted = index
@@ -181,6 +191,159 @@ async def test_where_values_are_bounded_on_demand_and_undoable(request, source_f
         app.palette.close()
         await pilot.press("ctrl+z")
         assert app.editor.text == sql
+        assert not session.history
+
+
+@async_test
+async def test_distinct_picker_browses_beyond_sample_and_reuses_read(parquet_source, monkeypatch):
+    session = Session({parquet_source.id: parquet_source})
+    assert session.run("CREATE TABLE people AS SELECT * FROM (VALUES ('alpha'), ('O''Brien')) p(name)",
+                       record=False).ok
+    assert session.run("SELECT name FROM people WHERE name = 'alpha'", record=False).ok
+    reads = []
+    original = session.distinct_values
+
+    def tracked(source, dataset, column, **kwargs):
+        reads.append((dataset, column))
+        return original(source, dataset, column, **kwargs)
+
+    monkeypatch.setattr(session, "distinct_values", tracked)
+    app = PugTUIApp(session)
+    sql = "WITH c AS (SELECT name AS label FROM people) SELECT * FROM c WHERE label IN ('x', 'old') ORDER BY label"
+    caret = sql.index("old")
+    async with app.run_test(size=(150, 48)) as pilot:
+        await load_sql(app, pilot, sql, caret)
+        await pilot.press("a")
+        await pilot.pause()
+        draft = sql[:caret] + "a" + sql[caret:]
+        assert "'alpha'" in app.palette.view.labels and not reads
+        for _ in range(2):
+            await choose_label(app, pilot, "Select distinct name…")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.palette.view.phase == "distinct" and app.editor.text == draft
+            assert not session.history
+            await choose_label(app, pilot, "'O''Brien'")
+            assert app.editor.text == sql.replace("'old'", "'O''Brien'")
+            await pilot.press("ctrl+z")
+            assert app.editor.text == draft
+            app.editor.move_cursor((0, caret + 1))
+            await pilot.pause()
+        assert len(reads) == 1 and reads[0][1] == "name"
+
+
+@pytest.mark.parametrize("array", [False, True], ids=["signed-number", "array-element"])
+@async_test
+async def test_distinct_picker_cache_disabled_is_transient(parquet_source, array):
+    session = Session({parquet_source.id: parquet_source})
+    session.update_settings(value_cache_enabled=False)
+    if array:
+        assert session.run("CREATE TABLE colors AS SELECT ['red', 'blue'] AS tags", record=False).ok
+        sql, old, new, column = "SELECT * FROM colors WHERE tags = ['green', 'ox']", "'ox'", "'blue'", "tags"
+        caret = sql.index("ox") + 1
+    else:
+        sql, old, new, column = "SELECT * FROM data WHERE id IN (1, -10) ORDER BY id", "-10", "2", "id"
+        caret = sql.index("-10") + 2
+    app = PugTUIApp(session)
+    async with app.run_test(size=(150, 48)) as pilot:
+        await load_sql(app, pilot, sql, caret)
+        await pilot.press("ctrl+space")
+        await choose_label(app, pilot, f"Select distinct {column}…")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert session.cached_value_columns == 0 and app.editor.text == sql
+        await choose_label(app, pilot, new)
+        assert app.editor.text == sql.replace(old, new)
+        await pilot.press("ctrl+z")
+        assert app.editor.text == sql and not session.history
+
+
+@async_test
+async def test_empty_distinct_and_retry_do_not_edit_sql(parquet_source, monkeypatch):
+    session = Session({parquet_source.id: parquet_source})
+    assert session.run("CREATE TABLE empty_names(label VARCHAR)", record=False).ok
+    original = session.distinct_values
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(session, "distinct_values", original)
+        raise RuntimeError("secret-driver-message")
+
+    monkeypatch.setattr(session, "distinct_values", fail_once)
+    app = PugTUIApp(session)
+    sql = "SELECT * FROM empty_names WHERE label = '"
+    async with app.run_test(size=(150, 48)) as pilot:
+        await load_sql(app, pilot, sql)
+        await pilot.press("x")
+        await pilot.pause()
+        await choose_label(app, pilot, "Select distinct label…")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "secret-driver-message" not in app.palette.details.content.plain
+        await choose_label(app, pilot, "Retry distinct lookup")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.palette.view.entries == [] and "No insertable distinct values" in app.palette.details.content.plain
+        assert app.editor.text == sql + "x" and not session.history
+
+
+@pytest.mark.parametrize("interrupt", ["edit", "escape", "clear"])
+@async_test
+async def test_distinct_picker_discards_late_results(parquet_source, monkeypatch, interrupt):
+    from threading import Event
+
+    session = Session({parquet_source.id: parquet_source})
+    session.update_settings(value_cache_enabled=False)
+    started, release = Event(), Event()
+    original = session.distinct_values
+
+    def held(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "distinct_values", held)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(150, 48)) as pilot:
+        await load_sql(app, pilot, "SELECT * FROM data WHERE label = '")
+        await pilot.press("x")
+        await pilot.pause()
+        try:
+            await choose_label(app, pilot, "Select distinct label…")
+            assert await asyncio.to_thread(started.wait, 2)
+            if interrupt == "clear":
+                session.clear_value_cache()
+            else:
+                await pilot.press("z" if interrupt == "edit" else "escape")
+        finally:
+            release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause(0.2)  # A cache invalidation also closes a sleeping picker.
+        view = app.palette.view
+        assert view is None or view.phase != "distinct" and not any(e.kind == "value" for e in view.entries)
+        assert session.cached_value_columns == 0 and not session.history
+
+
+@pytest.mark.parametrize("interrupt", ["source", "disconnect"])
+@async_test
+async def test_open_distinct_picker_is_source_bound(parquet_source, d1_source, interrupt):
+    from pugtui.engine import close_source
+
+    session = Session({s.id: s for s in (parquet_source, d1_source)})
+    app = PugTUIApp(session)
+    async with app.run_test(size=(150, 48)) as pilot:
+        await load_sql(app, pilot, "SELECT * FROM data WHERE label = '")
+        await pilot.press("x")
+        await pilot.pause()
+        await choose_label(app, pilot, "Select distinct label…")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.palette.view.phase == "distinct" and "'alpha'" in app.palette.view.labels
+        if interrupt == "source":
+            assert app.select_source(d1_source.id)
+        else:
+            close_source(parquet_source)
+        await pilot.pause(0.2)
+        assert app.palette.view is None or app.palette.view.phase != "distinct"
         assert not session.history
 
 

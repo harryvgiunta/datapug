@@ -60,14 +60,14 @@ def test_uses_exact_statement_and_dialect_and_can_drop_later_writes():
                                   "SELECT 1 INTO temp_table"])
 def test_retained_writes_fail_closed(body):
     sql = f"WITH first AS ({body}), picked AS (SELECT 2) SELECT 0;"
+    assert selected(sql, "picked") == "WITH picked AS (SELECT 2)\nSELECT * FROM picked"
     with pytest.raises(SqlError, match="read-only"):
-        selected(sql, "picked")
+        selected(sql.replace("picked AS (SELECT 2)", "picked AS (SELECT * FROM first)"), "picked")
     with pytest.raises(SqlError, match="read-only"):
         selected(sql, body)
 
 
 @pytest.mark.parametrize(("sql", "reason"), [
-    ("WITH RECURSIVE picked AS (TABLE later), later AS (SELECT 1) SELECT 0", "later CTE"),
     ("WITH picked AS (SELECT 1), picked AS (SELECT 2) SELECT 0", "unambiguously"),
     ("WITH RECURSIVE picked(n) AS (VALUES(1)) SEARCH DEPTH FIRST BY n SET ord SELECT 0", "boundary"),
 ])
@@ -129,15 +129,19 @@ def test_run_selected_cte_preserves_editor_and_skips_unselected_writes(d1_source
         con.execute("CREATE TABLE cte_effects(n INTEGER)")
         document = ("INSERT INTO cte_effects VALUES(1);\n"
                     "WITH seed(n) AS (VALUES(40)),\n"
-                    "[picked](n) AS (\n  SELECT n+2 FROM seed),\n"
+                    "unused AS (SELECT FROM missing),\n"
+                    "step(n) AS (SELECT n+1 FROM seed),\n"
+                    "removed AS (DELETE FROM cte_effects RETURNING n),\n"
+                    "[picked](n) AS (SELECT n+1 FROM step),\n"
                     "ignored AS (VALUES(100)) INSERT INTO cte_effects SELECT * FROM ignored;\n"
                     "INSERT INTO cte_effects VALUES(2);")
         app = PugTUIApp(Session({d1_source.id: d1_source}))
         async with app.run_test(size=(120, 40)) as pilot:
             app.editor.load_text(document)
-            selection = Selection((3, len("  SELECT n+2 FROM seed),")), (2, 0))
+            app.editor.focus()
+            selection = Selection((5, len("[picked](n) AS (SELECT n+1 FROM step),")), (2, 0))
             app.editor.selection = selection
-            await pilot.press("f5")
+            await pilot.press("ctrl+enter")
             await app.workers.wait_for_complete()
             assert app._main_outcome.rows == [[42]]
             assert app.editor.text == document and app.editor.selection == selection
@@ -194,3 +198,98 @@ def test_unrelated_literal_dbt_tag_does_not_block_later_cte():
 def test_cte_following_multiline_jinja_comment_keeps_sql_line_boundary():
     doc = "-- note {# first\nsecond #}\nWITH chosen AS (SELECT 7) SELECT 9"
     assert selected(doc, "chosen", dbt=True).endswith("WITH chosen AS (SELECT 7)\nSELECT * FROM chosen")
+
+
+@pytest.mark.parametrize("start", ["WITH", "RECURSIVE", "unused", ",\nnext_one", "next_one"])
+def test_multi_selection_reads_only_the_last_highlighted_declaration(start):
+    doc = ("WITH RECURSIVE unused AS (),\nnext_one AS (SELECT missing),\n"
+           "picked AS (VALUES(7)),\nafterwards AS (SELECT 3) SELECT * FROM afterwards")
+    highlight = doc[doc.index(start):doc.index("\nafterwards")]
+    assert selected(doc, highlight, "sqlite") == "WITH RECURSIVE picked AS (VALUES(7))\nSELECT * FROM picked"
+
+
+def test_forward_bindings_keep_original_order_and_name():
+    sql = 'WITH RECURSIVE picked AS (TABLE "Later"), unused AS (), "Later" AS (VALUES(3)) SELECT 1'
+    assert selected(sql, "picked") == ('WITH RECURSIVE picked AS (TABLE "Later"), "Later" AS (VALUES(3))'
+                                       '\nSELECT * FROM picked')
+    sql = "WITH picked AS (SELECT * FROM later), later AS (VALUES(8)) SELECT 1"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute(selected(sql, "picked", "sqlite")).fetchall() == [(8,)]
+    assert selected(sql, "picked", "postgres") == "WITH picked AS (SELECT * FROM later)\nSELECT * FROM picked"
+
+
+def test_local_ctes_shadow_only_in_their_own_query():
+    sql = ("WITH x(n) AS (VALUES(30)), unused AS (DELETE FROM t), picked AS ("
+           "SELECT n FROM (WITH x(n) AS (VALUES(12)) SELECT * FROM x) "
+           "UNION ALL SELECT * FROM x) SELECT 0")
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute(selected(sql, "picked", "sqlite")).fetchall() == [(12,), (30,)]
+        assert connection.execute(selected(sql, "x", "sqlite", last=True)).fetchall() == [(30,)]
+        shadowed = sql.replace("UNION ALL SELECT * FROM x", "")
+        assert "VALUES(30)" not in selected(shadowed, "picked", "sqlite")
+        assert connection.execute(selected(shadowed, "picked", "sqlite")).fetchall() == [(12,)]
+
+
+def test_nested_non_recursive_name_uses_outer_binding_until_its_body_closes():
+    sql = ("WITH x AS (VALUES(5)), picked AS (WITH x AS (SELECT * FROM x) SELECT * FROM x) "
+           "SELECT * FROM picked")
+    assert selected(sql, "picked").startswith("WITH x AS (VALUES(5)), picked")
+
+
+def test_qualified_table_alias_and_function_do_not_create_dependencies():
+    sql = ('WITH x AS (DELETE FROM t), db AS (), f AS (), picked AS '
+           '(SELECT x.id AS f FROM db.x AS x JOIN f(1) ON true) SELECT 0')
+    assert selected(sql, "picked") == ("WITH picked AS (SELECT x.id AS f FROM db.x AS x JOIN f(1) ON true)"
+                                       "\nSELECT * FROM picked")
+
+
+def test_sqlite_in_table_shorthand_is_a_dependency():
+    doc = "WITH allowed AS (VALUES(7)), chosen AS (SELECT 7 IN allowed) SELECT 0"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute(selected(doc, "chosen", "sqlite")).fetchall() == [(1,)]
+
+
+def test_dbt_edits_map_only_copied_characters_between_omissions():
+    sql = ("select 0;\n{{ config(materialized='view') }}\nWITH unused AS (), base AS "
+           "(SELECT * FROM {{ ref('base') }}), skipped AS (SELECT 4), "
+           "picked AS (SELECT * FROM base) SELECT 0")
+    start = sql.index("picked")
+    result = selected_cte_query(sql, start, start + len("picked"), dialect="postgres", dbt=True)
+    assert result is not None and "unused" not in result.sql and "skipped" not in result.sql
+    for marker in ("{{ config", "{{ ref", "picked AS", "FROM base"):
+        i = result.sql.index(marker)
+        assert result.editor_span(i, i + len(marker)) == (sql.index(marker), sql.index(marker) + len(marker))
+    boundary = result.sql.index("picked AS")
+    assert result.editor_span(boundary - 1, boundary + 1) is None
+    assert result.editor_span(result.sql.rindex("SELECT"), len(result.sql)) is None
+
+
+@pytest.mark.parametrize(("body", "highlight"), [
+    ("DELETE FROM records_archive RETURNING id", "DELETE FROM records"),
+    ("SELECT 1 /* DELETE FROM records */", "DELETE FROM records"),
+    ("SELECT 'DELETE FROM records'", "DELETE FROM records"),
+    ("SELECT 'DELETE FROM records", "DELETE FROM records"),
+    ("REPLACE INTO records VALUES(1)", "REPLACE INTO records"),
+])
+def test_partial_write_cannot_escape_through_native_selection(body, highlight):
+    with pytest.raises(SqlError, match="write"):
+        selected(f"WITH a AS ({body}) SELECT 1", highlight, "sqlite")
+
+
+def test_dynamic_duckdb_relation_refuses_instead_of_binding_a_physical_table():
+    doc = "WITH x AS (SELECT 8), chosen AS (SELECT * FROM query_table('x')) SELECT 0"
+    with pytest.raises(SqlError, match="bindings safely"):
+        selected(doc, "chosen", "duckdb")
+
+
+def test_sqlite_legacy_quoted_relation_names_keep_their_bindings():
+    doc = "WITH 'allowed' AS (VALUES(7)), chosen AS (SELECT * FROM 'allowed') SELECT 0"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        assert connection.execute(selected(doc, "chosen", "sqlite")).fetchall() == [(7,)]
+
+
+def test_complete_definition_at_a_draft_list_comma():
+    doc = "WITH ignored AS (), chosen AS (VALUES(4)),"
+    assert selected(doc, doc) == "WITH chosen AS (VALUES(4))\nSELECT * FROM chosen"
+    with pytest.raises(SqlError, match="boundary"):
+        selected(doc + " unfinished AS (", "chosen")

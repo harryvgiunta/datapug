@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from difflib import unified_diff
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1174,7 +1175,8 @@ class DbtExplorer(Vertical):
             with TabPane("Files", id="dbt-panel-files"):
                 with Horizontal(classes="dbt-explorer-actions"):
                     yield Button("Project Home", id="dbt-home", compact=True)
-                    yield Button("Refresh", id="dbt-refresh", compact=True)
+                    yield Button("Refresh", id="dbt-refresh", compact=True,
+                                 tooltip="Reload project files and the connected source's catalog metadata")
                 yield Tree("dbt", id="dbt-tree")
                 yield Static("", id="dbt-explorer-status", markup=False)
             with TabPane("Lineage", id="dbt-panel-lineage"):
@@ -1199,7 +1201,7 @@ class DbtExplorer(Vertical):
             self._reset_tree(tree, home)
         self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
         if home:
-            self.run_worker(self._populate(home, workspace, refresh=same), group="dbt-files",
+            self.run_worker(partial(self._populate, home, workspace, refresh=same), group="dbt-files",
                             exclusive=True, exit_on_error=False)
 
     @staticmethod
@@ -1323,6 +1325,8 @@ class DbtExplorer(Vertical):
             return
         self.refresh_project(force=True)
         self.ide.dbt_authoring.invalidate()
+        if self.ide.session.source_connected():
+            self.ide.action_refresh_schema()
 
     @on(TabbedContent.TabActivated, "#dbt-panels")
     def _panel_changed(self) -> None:

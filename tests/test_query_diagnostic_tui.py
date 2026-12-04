@@ -9,6 +9,7 @@ from textual.widgets.text_area import Selection
 
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
+from tests.test_dbt_analysis import feedback_ready
 
 
 def pilot_test(function):
@@ -85,10 +86,13 @@ async def test_point_at_end_of_selection_is_not_preceding_token(parquet_source):
         editor = app.editor
         editor.load_text("-- context\r\nSELECT 1 +")
         editor.selection = Selection((1, 0), editor.document.end)
+        await feedback_ready(app, pilot)
         await submit(pilot, "ctrl+shift+f5")
         assert "editor line 2, column 11" in error_line(app)
         assert rendered_at(editor, (1, 10)).text == "▏"
-        assert not rendered_at(editor, (1, 9)).style.underline
+        # Offline syntax feedback identifies the missing operand at '+'. The server's
+        # independent Run location above is the insertion point after it.
+        assert rendered_at(editor, (1, 9)).text == '+' and rendered_at(editor, (1, 9)).style.underline
         await pilot.press("shift+f8")
         assert editor.cursor_location == editor.document.end
         await pilot.press("2", "ctrl+z")
@@ -159,14 +163,17 @@ async def test_cte_errors_map_copied_sql_without_blaming_the_selected_name_or_fu
     app = PugTUIApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(130, 43)) as pilot:
         editor = app.editor
-        sql = "SELECT 'not run';\r\nWITH base AS (SELECT missing FROM data),\r\nchosen AS (SELECT * FROM base)\r\nSELECT * FROM chosen"
+        sql = ("SELECT 'not run';\r\nWITH skipped1 AS (SELECT no_such_field),\r\n"
+               "base AS (SELECT missing FROM data),\r\nskipped2 AS (),\r\n"
+               "chosen AS (SELECT * FROM base)\r\nSELECT * FROM chosen")
         editor.load_text(sql)
-        editor.selection = Selection((3, 14), (3, 20))
-        await submit(pilot)
+        editor.focus()
+        editor.selection = Selection((4, len("chosen AS (SELECT * FROM base)")), (3, 0))
+        await submit(pilot, "ctrl+enter")
         reason = error_line(app)
-        assert "error · editor line 2, column 22" in reason
-        assert rendered_at(editor, (1, 21)).style.underline
-        assert not rendered_at(editor, (3, 14)).style.underline
+        assert "error · editor line 3, column 17" in reason
+        assert rendered_at(editor, (2, 16)).style.underline
+        assert not rendered_at(editor, (4, 0)).style.underline
         editor.load_text("SELECT 1")
         app.action_query_to_fn()
         await pilot.pause()
@@ -177,6 +184,19 @@ async def test_cte_errors_map_copied_sql_without_blaming_the_selected_name_or_fu
         await submit(pilot, "ctrl+r")
         assert "preview failed" in str(form.query_one("#fn-status", Static).content)
         assert not editor.has_run_highlight
+
+
+@pilot_test
+async def test_positionless_cte_failure_identifies_last_selected_definition(d1_source):
+    app = PugTUIApp(Session({d1_source.id: d1_source}))
+    async with app.run_test(size=(120, 42)) as pilot:
+        editor = app.editor
+        definition = "chosen AS (SELECT * FROM missing_table)"
+        editor.load_text(f"WITH first AS (VALUES(1)),\n{definition}\nSELECT 0")
+        editor.focus()
+        editor.selection = Selection((0, 0), (1, len(definition)))
+        await submit(pilot, "ctrl+enter")
+        assert "selected CTE (generated SQL) · editor line 2, column 1" in error_line(app)
 
 
 @pilot_test

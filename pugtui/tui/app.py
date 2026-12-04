@@ -52,7 +52,7 @@ from pugtui.ai.context import AIProposal
 from pugtui.ai.dbt import DbtAIContext
 from pugtui.ai.dbt_move import requested_file_move
 from pugtui.completion.engine import function_insertion
-from pugtui.cte_selection import selected_cte_query
+from pugtui.cte_selection import SelectedCte, selected_cte_query
 from pugtui.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from pugtui.dbt_create import create_project_file
 from pugtui.dbt_edits import DbtDraft, add_description, save_dbt_drafts
@@ -107,7 +107,7 @@ class _QueryInput:
     dbt_path: str
     start: int
     end: int
-    cte_prefix: tuple[int, int] | None = None
+    cte: SelectedCte | None = None
 
 
 @dataclass
@@ -1789,7 +1789,10 @@ class PugTUIApp(App):
         start, end = sorted(editor.document.get_index_from_location(loc) for loc in editor.selection)
         cte = selected_cte_query(document, start, end, dialect=self.session.dialect, dbt=editor.dbt_template)
         if cte is not None:
-            return _QueryInput(cte.sql, "", start, end, cte.prefix)
+            # A positionless failure in a multi-CTE selection identifies only its target.
+            if start < cte.declaration[0] and cte.declaration[1] <= end:
+                start, end = cte.declaration
+            return _QueryInput(cte.sql, "", start, end, cte)
         # A fragment cannot borrow a complete model's compiled artifact.
         path = self._dbt_query_path if start == 0 and end == len(document) else ""
         return _QueryInput(document[start:end], path, start, end)
@@ -1819,7 +1822,7 @@ class PugTUIApp(App):
         except SqlError as exc:
             self._set_status(f"Not executed · {exc}")
             return
-        if query.cte_prefix is not None:
+        if query.cte is not None:
             paged_read = True
         page, revision = self._document_identity, self.editor.draft_revision
         self.submit_sql(self.session.source, "Query",
@@ -1895,6 +1898,8 @@ class PugTUIApp(App):
     @on(Button.Pressed, "#refresh-schema")
     def action_refresh_schema(self) -> None:
         def refreshed(source: DataSource, _: None) -> None:
+            if self.session.source is not source:
+                return
             self._schema_updated(source)
             self._set_status(f"Schema refreshed · {len(source.datasets)} tables"
                              + (f" · {self.session.metadata_cache_warning}" if self.session.metadata_cache_warning else ""))
@@ -1917,11 +1922,9 @@ class PugTUIApp(App):
             return ""
         generated = ""
         mapped = None
-        if query.cte_prefix is not None and diagnostic.exact and diagnostic.start is not None and diagnostic.end is not None:
-            lo, hi = query.cte_prefix
-            if 0 <= diagnostic.start < hi - lo and diagnostic.start <= diagnostic.end <= hi - lo:
-                mapped = (lo + diagnostic.start, lo + diagnostic.end)
-            else:
+        if query.cte is not None and diagnostic.exact and diagnostic.start is not None and diagnostic.end is not None:
+            mapped = query.cte.editor_span(diagnostic.start, diagnostic.end)
+            if mapped is None:
                 row, column = line_column(query.sql, diagnostic.start)
                 generated = f"Generated CTE SQL line {row}, column {column}. "
         if (self._document_identity != page or self.editor.draft_revision != revision or self.function_mode):
@@ -1929,7 +1932,7 @@ class PugTUIApp(App):
         if mapped is not None:
             start, end = mapped
             exact, target = True, "error"
-        elif query.cte_prefix is not None:
+        elif query.cte is not None:
             # The appended SELECT and errors without a position only identify the chosen CTE.
             start, end, exact = query.start, query.end, False
             target = "selected CTE (generated SQL)"
@@ -2354,7 +2357,7 @@ class PugTUIApp(App):
             if request == self._destination_request and not self._closing:
                 self._destination_target = target
                 self._show_destinations()
-        self.run_worker(read_profile(), group="destination", exclusive=True, exit_on_error=False)
+        self.run_worker(read_profile, group="destination", exclusive=True, exit_on_error=False)
 
     def _show_destinations(self) -> None:
         project_only = self._workspace_key.startswith("dbt:")
@@ -4223,6 +4226,8 @@ class PugTUIApp(App):
         cached = self.session.cached_distinct_values(source, dataset, column)
         if cached is not None:
             return cached
+        if not self.session.source_connected(source.id):
+            raise RuntimeError("Reconnect this source before inspecting values.")
         key = (id(source), dataset, column, self.session.value_cache_epoch)
         task = self._value_reads.get(key)
         if task is None:
@@ -4246,25 +4251,34 @@ class PugTUIApp(App):
     @on(CommandPalette.ValuesRequested)
     def _completion_values_requested(self, event: CommandPalette.ValuesRequested) -> None:
         event.stop()
-        if (self._closing or self.session.busy or event.source.con is None
-                or not self.session.value_cache_enabled or not event.palette.values_current(event.snapshot)):
+        if (self._closing or not event.palette.values_current(event.snapshot)
+                or not event.browse and (self.session.busy or not self.session.value_cache_enabled)):
             return
         self.run_worker(self._complete_values(event), group="completion-values", exit_on_error=False)
 
     async def _complete_values(self, request: CommandPalette.ValuesRequested) -> None:
-        epoch = self.session.value_cache_epoch
+        if not request.palette.values_current(request.snapshot):
+            return
+        epoch = request.snapshot.target.value_epoch
         try:
-            await self._column_values(request.source, request.table, request.column)
+            result = await self._column_values(request.source, request.table, request.column)
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Driver messages can include secrets. Explicit Ctrl+Space retries.
+            # Driver exceptions may contain connection credentials.
             if not self._closing and request.palette.values_current(request.snapshot):
-                self._set_status("Could not load column values; Ctrl+Space retries when the connection is available.")
+                if request.browse:
+                    request.palette.show_distinct(request, None)
+                else:
+                    self._set_status("Could not load column values; Ctrl+Space retries when the connection is available.")
             return
         if (not self._closing and epoch == self.session.value_cache_epoch
-                and self.session.sources.get(request.source.id) is request.source):
-            request.palette.values_ready(request.snapshot, request.source, request.table, request.column)
+                and self.session.sources.get(request.source.id) is request.source
+                and self.session.source_connected(request.source.id)):
+            if request.browse:
+                request.palette.show_distinct(request, result)
+            else:
+                request.palette.values_ready(request.snapshot, request.source, request.table, request.column)
 
     @on(CommandPalette.HistoryPreviewChanged)
     def _history_preview_changed(self, event: CommandPalette.HistoryPreviewChanged) -> None:

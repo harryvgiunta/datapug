@@ -29,6 +29,7 @@ from pugtui.sql import SqlError, Token, _relation_end, _relation_sites, cte_decl
 
 from pugtui.completion.catalog import KEYWORDS
 from .dbt_layout import DbtFormatError
+from .diagnostic_style import error_span, supports_undercurl, terminal_strip
 from .editor_tools import format_editor
 from .editing import DraftTextArea
 from .query_folds import FoldedDocument, LineFold, ProjectedNavigator, hidden_lines, line_folds
@@ -159,12 +160,13 @@ class RelationHover(VerticalScroll):
     def __init__(self, editor: QueryTextArea) -> None:
         self.editor = editor
         self.insight: Insight | None = None
+        self.problem: Diagnostic | None = None
         self._title = Static('', markup=False)
         self._body = Static('', markup=False)
         super().__init__(self._title, self._body, classes='relation-hover')
         self.display = False
 
-    def show(self, insight: Insight, x: int, y: int) -> bool:
+    def show(self, insight: Insight | None, x: int, y: int, problem: Diagnostic | None = None) -> bool:
         pane = self.parent
         if pane is None:
             return False
@@ -175,10 +177,16 @@ class RelationHover(VerticalScroll):
         available = max(below, above)
         if available < 3:
             return False
-        link = self.editor._feedback_can_open is not None and self.editor._feedback_can_open(insight)
-        title = ('↗ ' if link else '') + insight.title
+        link = (insight is not None and self.editor._feedback_can_open is not None
+                and self.editor._feedback_can_open(insight))
+        if insight is not None and insight.title:
+            title = ('↗ ' if link else '') + insight.title
+        elif problem is not None:
+            title = f'{problem.source} {problem.severity}'
+        else:
+            return False
         body = Text()
-        if insight.definition is not None:
+        if insight is not None and insight.definition is not None:
             start, end = insight.definition
             document = self.editor.document
             sql = document.get_text_range(document.get_location_from_index(start),
@@ -190,7 +198,7 @@ class RelationHover(VerticalScroll):
             if insight.fields:
                 body.append('\n\nInferred output columns', style='bold')
         datatype = self.editor.get_component_rich_style('query--datatype', partial=True)
-        for field in insight.fields:
+        for field in insight.fields if insight is not None else ():
             if body:
                 body.append('\n')
             body.append(field.name, style='bold')
@@ -199,10 +207,17 @@ class RelationHover(VerticalScroll):
                 body.append(field.type, style=datatype)
             elif insight.definition is not None:
                 body.append(': unknown type', style='dim')
-        if insight.note:
+        if insight is not None and insight.note:
             if body:
                 body.append('\n')
             body.append(insight.note, style='italic')
+        if problem is not None:
+            reason = Text(f'{problem.source} {problem.severity}: ' if insight and insight.title else '', style='bold')
+            reason.append(problem.message)
+            if body:
+                reason.append('\n\n')
+                reason.append_text(body)
+            body = reason
         width = min(78, visible.width, max(24, max(map(cell_len, (title + '\n' + body.plain).splitlines()), default=0) + 5))
         lines = len(Text(title + '\n' + body.plain).wrap(self.app.console, max(1, width - 5)))
         height = min(18, available, max(3, lines + 2))
@@ -213,6 +228,7 @@ class RelationHover(VerticalScroll):
         self.styles.height = height
         self._title.update(title)
         self._title.set_class(link, 'definition-link')
+        self.problem = problem
         self._body.update(body)
         self.insight = insight
         self.display = True
@@ -268,6 +284,7 @@ class QueryTextArea(DraftTextArea):
         self._inline_diff: InlineChanges | None = None
         self._run_span: tuple[Location, Location, bool] | None = None
         self._collapsed: set[int] = set()
+        self._undercurl = False
         self._dbt_feedback_revision = -1
         self._dbt_marks: dict[int, list[tuple[int, int, str]]] = {}
         self._dbt_line_starts = [0]
@@ -282,6 +299,7 @@ class QueryTextArea(DraftTextArea):
         self.dialect = dialect
 
     async def on_mount(self) -> None:
+        self._undercurl = supports_undercurl(self.app)
         if self.parent is not None:
             self._feedback_hover = RelationHover(self)
             await self.parent.mount(self._feedback_hover)
@@ -321,6 +339,7 @@ class QueryTextArea(DraftTextArea):
             return False
         popup.display = False
         popup.insight = None
+        popup.problem = None
         return True
 
     @property
@@ -517,16 +536,18 @@ class QueryTextArea(DraftTextArea):
             lines, newline = self.document.lines, len(self.document.newline)
             for row in range(len(lines) - 1):
                 self._dbt_line_starts.append(self._dbt_line_starts[-1] + len(lines[row]) + newline)
-            # Paint at least one cell when possible (e.g. an incomplete line at EOF).
-            for problem in diagnostics:
+            # Diagnostic endpoints are half-open authored character offsets, not cells.
+            # At EOF retain a gutter mark; do not underline the previous character.
+            for problem in sorted(diagnostics, key=lambda item: item.severity != 'warning'):
                 row, col = self.dbt_diagnostic_location(problem.start)
-                last, end = self.dbt_diagnostic_location(max(problem.start, problem.end))
-                for line in range(row, min(last, row + 2) + 1):
-                    length = len(self.document[line])
-                    start = min(col, max(0, length - 1)) if line == row else 0
-                    stop = max(start + 1, end) if line == last else length
-                    style = "warning" if problem.severity == "warning" else "error"
-                    self._dbt_marks.setdefault(line, []).append((start, min(stop, length), style))
+                stop = max(problem.start + 1, problem.end)
+                last, _ = self.dbt_diagnostic_location(stop - 1)
+                kind = 'warning' if problem.severity == 'warning' else 'error'
+                for line in range(row, last + 1):
+                    length = len(lines[line])
+                    start = min(col, length) if line == row else 0
+                    end = min(length, stop - self._dbt_line_starts[line])
+                    self._dbt_marks.setdefault(line, []).append((start, end, kind))
         if self.tooltip is not None:
             self.tooltip = None
         self._line_cache.clear()
@@ -545,13 +566,29 @@ class QueryTextArea(DraftTextArea):
         line = self.document[row]
         return (offset, offset - 1) if col and (col == len(line) or line[col].isspace()) else (offset,)
 
+    def _diagnostic_at(self, point: int, stop: int = 0) -> Diagnostic | None:
+        if self._dbt_feedback_revision != self._syntax_revision:
+            return None
+        return min((item for item in self._dbt_diagnostics
+                    if item.start <= point < max(item.start + 1, item.end) and stop <= item.end),
+                   key=lambda item: (item.severity == 'warning', item.end - item.start), default=None)
+
+    def diagnostic_at_caret(self) -> Diagnostic | None:
+        start, end = sorted(self.selection)
+        offset = self.document.get_index_from_location(start)
+        if start != end:
+            return self._diagnostic_at(offset, self.document.get_index_from_location(end))
+        for point in self._caret_points(offset):
+            if (problem := self._diagnostic_at(point)) is not None:
+                return problem
+        return None
+
     def dbt_detail(self, offset: int, *, at_caret: bool = False) -> str:
         if self._dbt_feedback_revision != self._syntax_revision:
             return ""
         points = self._caret_points(offset) if at_caret else (offset,)
         for point in points:
-            problem = next((item for item in self._dbt_diagnostics if item.start <= point < max(item.start + 1, item.end)), None)
-            if problem:
+            if (problem := self._diagnostic_at(point)) is not None:
                 return f"{problem.source}: {problem.message}"
             if self.file_format != 'sql':
                 continue
@@ -593,22 +630,20 @@ class QueryTextArea(DraftTextArea):
                 return insight
         return None
 
-    def _pin_relation(self, insight: Insight) -> bool:
+    def show_feedback_at_caret(self) -> bool:
+        insight = self.relation_insight()
         popup = self._feedback_hover
-        if popup is None or not self.has_focus or not popup.show(insight, *self.cursor_screen_offset):
+        if (popup is None or not self.has_focus
+                or not popup.show(insight, *self.cursor_screen_offset, self.diagnostic_at_caret())):
             return False
         self._cancel_hover_leave()
         self._feedback_pinned = True
         self.tooltip = None
         return True
 
-    def show_relation_at_caret(self) -> bool:
-        insight = self.relation_insight()
-        return bool(insight and insight.title and self._pin_relation(insight))
-
     def _show_selected_relation(self, revision: int) -> None:
         if revision == self.selection_revision and not self._selecting and not self.selection.is_empty:
-            self.show_relation_at_caret()
+            self.show_feedback_at_caret()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if self._feedback_pinned or not (self._dbt_diagnostics or self._dbt_insights):
@@ -621,12 +656,13 @@ class QueryTextArea(DraftTextArea):
             offset = self.document.get_index_from_location(location)
             insight = self.relation_insight(offset)
             popup = self._feedback_hover
-            if insight is not None and insight.title and popup is not None:
+            problem = self._diagnostic_at(offset)
+            if popup is not None and (problem is not None or insight is not None and insight.title):
                 self._cancel_hover_leave()
-                if not ((popup.display and popup.insight == insight)
-                        or popup.show(insight, event.screen_x, event.screen_y)):
+                if not ((popup.display and popup.insight == insight and popup.problem == problem)
+                        or popup.show(insight, event.screen_x, event.screen_y, problem)):
                     self.dismiss_feedback_hover()
-                self.tooltip = None  # Never fall back to an unbounded relation tooltip.
+                self.tooltip = Text(problem.message) if problem is not None and not popup.display else None
                 return
             detail = self.dbt_detail(offset)
         self._schedule_hover_leave()
@@ -663,6 +699,12 @@ class QueryTextArea(DraftTextArea):
 
     def get_cursor_down_location(self) -> Location:
         return self._vertical_target(super().get_cursor_down_location(), 1)
+
+    def render_lines(self, crop: Region) -> list[Strip]:
+        strips = super().render_lines(crop)
+        if self._undercurl and self._dbt_marks and self._dbt_feedback_revision == self._syntax_revision:
+            return [terminal_strip(strip) for strip in strips]
+        return strips
 
     def render_line(self, y: int) -> Strip:
         # TextArea's empty-document placeholder otherwise masks deletion-only diffs.
@@ -858,6 +900,10 @@ class QueryTextArea(DraftTextArea):
         self._syntax_revision += 1
         self.clear_run_highlight()
         self.dismiss_feedback_hover()
+        if self.tooltip is not None:
+            self.tooltip = None
+        if self._dbt_marks:
+            self._line_cache.clear()  # An edit on another row also revokes this revision's marks.
         had_diff = self._inline_diff is not None
         self._inline_diff = None  # Coordinates belong only to the preceding document revision.
         old, self._fold_regions = self._fold_regions, None
@@ -882,7 +928,10 @@ class QueryTextArea(DraftTextArea):
             self._color_sql_line(line, line_index)
         if self._dbt_feedback_revision == self._syntax_revision:
             for start, end, severity in self._dbt_marks.get(line_index, ()):
-                line.stylize(self.get_component_rich_style(f"query--{severity}", partial=True), start, end)
+                style = (error_span(self.get_component_styles('query--error').color)
+                         if severity == 'error' and self._undercurl else
+                         self.get_component_rich_style(f'query--{severity}', partial=True))
+                line.stylize(style, start, end)
         if self._run_span is not None:
             start, end, exact = self._run_span
             if start[0] <= line_index <= end[0]:

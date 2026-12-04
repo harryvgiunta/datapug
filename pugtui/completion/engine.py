@@ -770,6 +770,49 @@ def _literal(value: object, dialect: str) -> str | None:
     return None
 
 
+def distinct_field(context: Context, dialect: str) -> Field | None:
+    """A registered column whose scalar literal can be replaced at this caret."""
+    field = context.value_field
+    if (field is None or not field.table or not field.column or context.blocked or context.qualifier
+            or context.clause != "where" or context.quote and not context.literal
+            or not context.literal and context.token.startswith("@") or context.value_operator == "IN"
+            or context.value_operator == "IS" and dialect_name(dialect) != "sqlite"
+            or context.value_operator == "ILIKE" and dialect_name(dialect) == "sqlite"):
+        return None
+    if (_type_family(field.type) == "array") != (context.value_operator == "ARRAY_ELEMENT"):
+        return None
+    return field
+
+
+def _value_literals(available: Iterable[object], array_elements: bool, dialect: str):
+    if array_elements:
+        available = islice((element for value in available for element in (
+            value if type(value) in (tuple, list) else (value,))), 10_000)
+    for value in available:
+        # Never truncate a literal into a different value or render huge cells.
+        if isinstance(value, (str, bytes)) and len(value) > 4096:
+            continue
+        literal = _literal(value, dialect)
+        if literal is not None:
+            yield literal, str(value) if value is not None else "NULL"
+
+
+def distinct_choices(context: Context, values: list[object], capped: bool, dialect: str) -> Completion:
+    """Browse a bounded read, prioritizing matching literals without hiding alternatives."""
+    field = distinct_field(context, dialect)
+    if field is None:
+        return Completion(context)
+    offers = _Offers(context, {})
+    prefix = context.value_prefix.casefold()
+    for literal, name in _value_literals(values, context.value_operator == "ARRAY_ELEMENT", dialect):
+        offers.add(Suggestion(literal, literal, field.name + " · distinct value", "value", field.doc),
+                   force=True, relevance=int(not name.casefold().startswith(prefix)))
+    items = offers.result()
+    hint = ("No insertable distinct values" if not items else
+            "Bounded distinct values" if capped or len(items) == _LIMIT else "Distinct values")
+    return Completion(context, items, hint=hint)
+
+
 def _values(context: Context, offers: _Offers, dialect: str, values: Values | None) -> None:
     field = context.value_field
     if field is None:
@@ -782,18 +825,9 @@ def _values(context: Context, offers: _Offers, dialect: str, values: Values | No
         cached = values(field.table, field.column)
         if cached is not None:
             available = chain(available, cached[0])
-    if array_elements:
-        # Explicit distinct reads may include large arrays. Keep typing bounded
-        # by the same maximum candidate count as the scalar value cache.
-        available = islice((element for value in available for element in (
-            value if type(value) in (tuple, list) else (value,))), 10_000)
-    prefix = context.value_prefix if context.literal else context.token
-    for value in available:
-        literal = _literal(value, dialect)
-        if literal is None or _match(prefix, str(value) if value is not None else "NULL") is None:
-            continue
-        offers.add(Suggestion(literal, literal, field.name + " · cached value", "value", field.doc),
-                   name=str(value) if value is not None else "NULL", relevance=0)
+    for literal, name in _value_literals(available, array_elements, dialect):
+        offers.add(Suggestion(literal, literal, field.name + " · cached sample", "value", field.doc),
+                   name=name, relevance=0)
 
 
 _CLAUSE_KEYWORDS = {

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 import re
 from types import MappingProxyType
 
+_ASCII_FOLD = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+
 
 @dataclass(frozen=True)
 class FnDef:
@@ -151,6 +153,9 @@ class SchemaContext:
     pool: tuple[PoolColumn, ...] = field(init=False)
     _fns_by_name: Mapping[str, FnDef] = field(init=False, repr=False, compare=False)
     _fks_by_table: Mapping[str, tuple[ForeignKey, ...]] = field(init=False, repr=False, compare=False)
+    _visible_tables: dict[str, dict[tuple[str, ...], TableDef | None]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
@@ -173,6 +178,33 @@ class SchemaContext:
             table.name: table.foreign_keys for table in self.tables if table.foreign_keys
         }))
 
+    def visible_table(self, parts: tuple[str, ...], dialect: str) -> TableDef | None:
+        """Exact physical binding in this snapshot, never a unique-leaf search-path guess."""
+        local = dialect in {'sqlite', 'd1', 'duckdb'}
+        index = self._visible_tables.get(dialect)
+        if index is None:
+            result: dict[tuple[str, ...], TableDef | None] = {}
+            default = self.default_schema.translate(_ASCII_FOLD) if local and self.default_schema else self.default_schema
+            for table in self.tables:
+                path = relation_parts(table.name, dialect=dialect)
+                if not path:
+                    continue
+                if local:
+                    path = tuple(p.translate(_ASCII_FOLD) for p in path)
+                spellings = {path}
+                if local and len(path) == 1:
+                    # D1 and the original Parquet view publish unqualified names.
+                    spellings.add(('main', *path))
+                if len(path) == 2 and path[0] == default:
+                    spellings.add(path[-1:])
+                if dialect == 'postgres' and len(path) == 2 and re.fullmatch(r'pg_temp(?:_[0-9]+)?', path[0]):
+                    spellings.update((path[-1:], ('pg_temp', path[-1])))
+                for name in spellings:
+                    result[name] = None if name in result else table
+            # Do not expose a partial index to other readers of this immutable snapshot.
+            index = self._visible_tables.setdefault(dialect, result)
+        return index.get(tuple(p.translate(_ASCII_FOLD) for p in parts) if local else parts)
+
     def table_by_name(self, name: str, *, dialect: str = "postgres") -> TableDef | None:
         exact = next((table for table in self.tables if table.name == name), None)
         if exact is not None:
@@ -180,6 +212,8 @@ class SchemaContext:
         parts = relation_parts(name, dialect=dialect)
         if parts is None:
             return None
+        if table := self.visible_table(parts, dialect):
+            return table
         equivalent = next((table for table in self.tables if relation_parts(table.name, dialect=dialect) == parts), None)
         if equivalent is not None:
             return equivalent

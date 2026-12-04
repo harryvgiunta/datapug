@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import islice
 from pathlib import PurePosixPath
 import re
@@ -13,14 +14,19 @@ from jinja2.ext import Extension
 from jinja2.parser import Parser
 from sqlglot import Dialect, exp
 from sqlglot.errors import OptimizeError, ParseError, TokenError
+from sqlglot.parser import Parser as SqlParser
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 import yaml
 
 from pugtui.dbt import DbtError, _UniqueLoader
 from pugtui.dbt_index import DbtIndex, DbtResource, template_calls
-from pugtui.dbt_lint import call_warnings, select_warnings, types_incompatible
-from pugtui.sql import ColumnDef, SchemaContext, SqlError, TableDef, cte_declarations, lex_sql, quote_identifier, relation_parts
+from pugtui.dbt_lint import call_warnings, projection_problems, select_warnings, types_incompatible
+from pugtui.dml_diagnostics import dml_binding_problems
+from pugtui.sql import (
+    ColumnDef, SchemaContext, SqlError, TableDef, Token as NativeToken, cte_declarations, lex_sql,
+    quote_identifier, relation_parts, statement_spans,
+)
 
 
 @dataclass(frozen=True)
@@ -290,6 +296,7 @@ class _Shadow:
         self.length = 0
         self.refs: dict[str, tuple[DbtResource | None, Insight]] = {}
         self.configs: list[tuple[int, int]] = []
+        self.opaque: list[int] = []  # Shadow offsets of unrendered template fragments.
         self.synthetic_prefix = ""
 
     def append(self, start: int, end: int, substitute: str | None = None) -> None:
@@ -299,6 +306,10 @@ class _Shadow:
             self.starts.append(self.length)
             self.pieces.append(_Piece(self.length, start, end, substitute is not None))
             self.length += len(part)
+
+    def hide(self, start: int, end: int) -> None:
+        self.opaque.append(self.length + 1)
+        self.append(start, end, ' __dynamic__ ')
 
     @property
     def text(self) -> str:
@@ -333,12 +344,8 @@ def _relation_insight(start: int, end: int, title: str, fields: tuple[ColumnDef,
     return Insight(start, end, text + (f"\n{note}" if note else ""), title, fields, resource_key, note)
 
 
-def _cte_ends(sql: str, dialect: str) -> dict[int, int]:
-    """Match declared CTE names to their body's closing parenthesis, without rendering SQL."""
-    try:
-        tokens = tuple(t for t in lex_sql(sql, dialect=dialect) if t.kind not in {'whitespace', 'comment'})
-    except SqlError:
-        return {}
+def _cte_ends(tokens: tuple[NativeToken, ...]) -> dict[int, int]:
+    """Match declared CTE names to their body's closing parenthesis."""
     openings = {opening: tokens[name].start for name, opening in cte_declarations(tokens)}
     ends: dict[int, int] = {}
     stack: list[int] = []
@@ -412,14 +419,18 @@ def _shadow_sql(
     index: DbtIndex | None, text: str, package: str | None, warnings: _Warnings | None,
 ) -> tuple[_Shadow | None, list[Insight], Diagnostic | None]:
     shadow = _Shadow(text)
-    if not re.search(r"\{[{%#]", text):
+    first_tag = re.search(r"\{[{%#]", text)
+    if first_tag is None:
         shadow.append(0, len(text))
         return shadow, [], None
 
     try:
         _DbtParser(_JINJA, text).parse()
     except TemplateSyntaxError as exc:
-        return None, [], _jinja_problem(text, exc)
+        # Only complete SQL before the first template tag can still be trusted.
+        shadow.append(0, first_tag.start())
+        shadow.hide(first_tag.start(), len(text))
+        return shadow, [], _jinja_problem(text, exc)
     except (RecursionError, ValueError):
         return None, [], None
 
@@ -459,17 +470,34 @@ def _shadow_sql(
     shadow.synthetic_prefix = prefix
     cursor = start = 0
     words: list[str] = []
-    dynamic = False
+    blocks: list[str] = []
+    hidden_start = 0
     for _, kind, value in _JINJA.lex(normalized):
         offset = normalized.find(value, cursor)
         if offset < 0:
             return None, hovers, None
         cursor = offset + len(value)
         if kind == "data":
-            shadow.append(original(offset), original(cursor))
+            if not blocks:
+                shadow.append(original(offset), original(cursor))
         elif kind in {"variable_begin", "block_begin"}:
             start, words = original(offset), []
         elif kind in {"variable_end", "block_end"}:
+            if kind == 'block_end' and words:
+                tag = words[0]
+                if blocks and tag == 'end' + blocks[-1]:
+                    blocks.pop()
+                    if not blocks:
+                        shadow.hide(hidden_start, original(cursor))
+                    continue
+                if tag in {'if', 'for', 'macro', 'call', 'filter', 'block', 'with', 'autoescape',
+                           'test', 'materialization', 'docs'} or (tag == 'set' and '=' not in words):
+                    if not blocks:
+                        hidden_start = start
+                    blocks.append(tag)
+                    continue
+            if blocks:
+                continue
             if kind == "variable_end" and start in calls:
                 symbol = f"{prefix}{len(shadow.refs)}"
                 shadow.refs[symbol] = calls[start]
@@ -478,14 +506,18 @@ def _shadow_sql(
                 if _tag_call(words, 'config'):
                     shadow.configs.append((start, original(cursor)))
                 else:
-                    dynamic = True
-            else:
-                # A snapshot wrapper emits its body. Other blocks, macro calls
-                # and templated expressions can change the grammar or fields.
-                dynamic |= not words or words[0] not in {"snapshot", "endsnapshot"}
+                    shadow.hide(start, original(cursor))
+            elif not words or words[0] not in {'snapshot', 'endsnapshot'}:
+                shadow.hide(start, original(cursor))
+        elif kind == 'raw_begin' and not blocks:
+            hidden_start = original(offset)
+            blocks.append('raw')
+        elif kind == 'raw_end' and blocks == ['raw']:
+            blocks.pop()
+            shadow.hide(hidden_start, original(cursor))
         elif kind in {"name", "operator", "string", "integer", "float"}:
             words.append(value)
-    return (None if dynamic else shadow), hovers, None
+    return (None if blocks else shadow), hovers, None
 
 
 @dataclass(frozen=True)
@@ -575,7 +607,6 @@ class _Analysis:
         self.active: set[str] = set()
         self.physical_resources: dict[tuple[str, ...], list[DbtResource]] | None = None
         self.physical_shapes: dict[tuple[str, ...], tuple[_Shape, str, TableDef | None]] = {}
-        self.alias_catalog: dict[tuple[str, ...], TableDef | None] | None = None
         self.upstream_count = self.upstream_chars = 0
 
     def key(self, name: str) -> str:
@@ -586,27 +617,7 @@ class _Analysis:
         return tuple(map(self.key, parts)) if parts else None
 
     def alias_table(self, parts: tuple[str, ...]) -> TableDef | None:
-        # Completion's unique-leaf fallback is not proof of search_path visibility.
-        # Index only exact names and proven default/temporary spellings. Conflicts
-        # stay unresolved; the current search path cannot be queried from the editor.
-        if self.alias_catalog is None:
-            catalog: dict[tuple[str, ...], TableDef | None] = {}
-            default = self.key(self.schema.default_schema) if self.schema.default_schema else None
-            for table in self.schema.tables:
-                identity = self.relation_parts(table.name)
-                if not identity:
-                    continue
-                names = {identity}
-                if len(identity) == 2 and identity[0] == default:
-                    names.add(identity[-1:])
-                if self.dialect == 'postgres' and len(identity) == 2 and (
-                    identity[0] == 'pg_temp' or re.fullmatch(r'pg_temp_\d+', identity[0])
-                ):
-                    names.update((identity[-1:], ('pg_temp', identity[-1])))
-                for name in names:
-                    catalog[name] = None if name in catalog else table
-            self.alias_catalog = catalog
-        return self.alias_catalog.get(parts)
+        return self.schema.visible_table(parts, self.dialect)
 
     def physical(self, sql_name: str, parts: tuple[str, ...], label: str) -> tuple[_Shape, str, TableDef | None]:
         if parts in self.physical_shapes:
@@ -704,20 +715,6 @@ class _Analysis:
         self.resources[resource.key] = result
         return result
 
-    def finished_hovers(self, text: str, sql: str, exc: SqlError, *, shadow: _Shadow | None = None,
-                        package: str | None = None) -> tuple[Insight, ...]:
-        # Unterminated strings/comments swallow the rest of the draft. Only a
-        # lexer-confirmed terminator before their opening can end a safe prefix.
-        if exc.span is None or ';' not in sql[:exc.span[0]]:
-            return ()
-        tokens = lex_sql(sql[:exc.span[0]], dialect=self.dialect)
-        stop = next((t.end for t in reversed(tokens) if t.kind == 'symbol' and t.text == ';'), 0)
-        if not stop:
-            return ()
-        prefix = text[:shadow.span(stop - 1, stop)[1] if shadow else stop]
-        _, result = self.sql(prefix, package=package, warnings=_Warnings(prefix))
-        return tuple(h for h in result.hovers if h.column_reference_start is not None or h.alias or h.definition)
-
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
             rewrite: _ColumnRewrite | None = None, project: bool = False,
             inspected: list[_Shape] | None = None) -> tuple[_Shape, DbtAnalysis]:
@@ -728,7 +725,7 @@ class _Analysis:
             hovers, error = [], None
         else:
             shadow, hovers, error = _shadow_sql(self.index, text, package, warnings)
-        if error or shadow is None:
+        if shadow is None or (shadow.opaque and not present):
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in dynamic or invalid Jinja.')
             return _Shape(), DbtAnalysis(diagnostics=(error,) if error and present else (),
@@ -744,119 +741,274 @@ class _Analysis:
             if rewrite is not None:
                 raise DbtError('Expected one authored SELECT query.')
             return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else ())
+        problems: list[Diagnostic] = [error] if error and present else []
+        invalid_sql = bool(shadow.opaque)
+        unfinished = False
         try:
-            tokens = self.parser.tokenize(sql)
-            if not tokens or len(tokens) > _MAX_TOKENS:
-                if rewrite is not None:
-                    raise DbtError('SQL exceeds the column analysis limit.')
-                return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else ())
-            statements: list[exp.Expr | None] = []
-            invalid_sql = False
-            syntax: list[Diagnostic] = []
-            # Query analysis does not validate native DDL or routines. Keeping
-            # unsupported commands out also avoids SQLGlot logging their text.
-            for chunk in _query_chunks(tokens):
-                try:
-                    statements.extend(self.parser.parser().parse(chunk, sql))
-                except ParseError as exc:
-                    if rewrite is not None:
-                        raise DbtError('Cannot verify column bindings in invalid SQL.') from None
-                    if not present:
-                        return _Shape(), DbtAnalysis()
-                    invalid_sql = True
-                    problems = _sql_problems(text, shadow, sql, chunk, exc)
-                    if self.native:
-                        problems = tuple(replace(p, message=f'Offline syntax check: {p.message}')
-                                         for p in problems if _native_syntax_problem(p, chunk))
-                    syntax.extend(problems)
-                    if (preview := _unfinished_preview(self.parser, chunk, sql, exc)) is not None:
-                        statements.append(preview)
-            if rewrite is not None and (len(statements) != 1 or not isinstance(statements[0], exp.Query)
-                                        or any(token.token_type == TokenType.SEMICOLON for token in tokens[:-1])):
-                raise DbtError('Expected one authored SELECT query.')
-        except TokenError:
+            lexed = lex_sql(sql, dialect=self.dialect)
+        except SqlError as exc:
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in invalid SQL.') from None
-            if present:
-                try:
-                    lex_sql(sql, dialect=self.dialect)
-                except SqlError as exc:
-                    lines = [0, *(m.end() for m in _NEWLINE.finditer(sql))]
-                    start = lines[min(exc.line - 1, len(lines) - 1)]
-                    end = next((m.start() for m in _NEWLINE.finditer(sql, start)), len(sql))
-                    error = _problem(text, *shadow.span(start, end), str(exc), "SQL")
-                    hovers.extend(self.finished_hovers(text, sql, exc, shadow=shadow, package=package))
-            return _Shape(), DbtAnalysis(diagnostics=(error,) if error else (),
-                                         hovers=tuple(hovers) if present else ())
-        except RecursionError:
+            if not present or exc.span is None:
+                return _Shape(), DbtAnalysis()
+            start, end = exc.span
+            lexed = lex_sql(sql[:start], dialect=self.dialect)
+            last_boundary = 0
+            if shadow.opaque:
+                for span in statement_spans(lexed, dialect=self.dialect):
+                    if span.terminator is not None:
+                        last_boundary = lexed[span.terminator].end
+            if bisect_right(shadow.opaque, start) == bisect_right(shadow.opaque, last_boundary):
+                problems.append(_problem(text, *shadow.span(start, end),
+                                         ('Offline syntax check: ' if self.native else '') + str(exc), 'SQL'))
+            invalid_sql = unfinished = True
+        native = tuple(t for t in lexed if t.kind not in {'whitespace', 'comment'})
+        if len(native) > _MAX_TOKENS:
             if rewrite is not None:
-                raise DbtError('SQL exceeds the column analysis limit.') from None
-            return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else ())
+                raise DbtError('SQL exceeds the column analysis limit.')
+            return _Shape(), DbtAnalysis(diagnostics=tuple(problems), hovers=tuple(hovers) if present else ())
+        standalone = not invalid_sql and not any(t.text == ';' for t in native[:-1])
+        commands: list[tuple[exp.Expr, list[Token], bool]] = []
+        parser = _editor_parser(self.parser.parser_class)(dialect=self.parser)
+        for start, stop, terminated, mode in _command_chunks(native, self.dialect):
+            if mode != 'parse':
+                invalid_sql = True  # Never derive a model shape or edits from only part of a script.
+                if mode == 'opaque':
+                    continue
+            begin, end = native[start].start, native[stop - 1].end
+            if unfinished and not terminated:
+                continue
+            i = bisect_right(shadow.opaque, end - 1)
+            if i and shadow.opaque[i - 1] >= begin:
+                continue
+            if bad := _unmatched_parenthesis(native, start, stop):
+                if rewrite is not None:
+                    raise DbtError('Cannot verify column bindings in invalid SQL.')
+                if present:
+                    message = "Expected ')' to close this '('." if bad.text == '(' else "Unexpected closing ')'."
+                    problems.append(_problem(text, *shadow.span(bad.start, bad.end),
+                                             ('Offline syntax check: ' if self.native else '') + message, 'SQL'))
+                invalid_sql = True
+                continue
+            if mode != 'parse':
+                continue
+            if self.dialect == 'postgres' and any(
+                native[j].text.upper() == 'RETURNING' and native[j + 1].text.upper() == 'WITH'
+                and native[j + 2].text == '(' for j in range(start, stop - 2)
+            ):
+                invalid_sql = True
+                continue  # PostgreSQL 18 transition aliases are not in this parser's grammar.
+            try:
+                chunk = self.parser.tokenize(sql[begin:end])
+                if not chunk:
+                    continue
+                for token in chunk:
+                    token.start += begin
+                    token.end += begin
+                issue = _projection_syntax(chunk, self.dialect)
+                parsed = [] if issue else parser.parse(chunk, sql)
+                if len(parsed) == 1 and isinstance(update := parsed[0], exp.Update) and not update.expressions:
+                    issue = chunk[-1], 'Expected a SET assignment for UPDATE.'
+                if issue is not None:
+                    token, message = issue
+                    if rewrite is not None:
+                        raise DbtError('Cannot verify column bindings in invalid SQL.')
+                    if present:
+                        problems.append(_problem(text, *shadow.span(token.start, token.end + 1),
+                                                 ('Offline syntax check: ' if self.native else '') + message, 'SQL'))
+                    invalid_sql = True
+                    continue
+                if len(parsed) == 1 and parsed[0] is not None:
+                    commands.append((parsed[0], chunk, True))
+            except ParseError as exc:
+                if rewrite is not None:
+                    raise DbtError('Cannot verify column bindings in invalid SQL.') from None
+                invalid_sql = True
+                if present:
+                    problems.extend(_sql_problems(text, shadow, sql, chunk, exc, native=self.native))
+                    if (preview := _unfinished_preview(parser, chunk, sql, exc)) is not None:
+                        commands.append((preview, chunk, False))
+            except (TokenError, _OpaqueCommand, RecursionError):
+                # The native lexer accepted it, but this grammar cannot inspect it safely.
+                invalid_sql = True
+                if rewrite is not None:
+                    raise DbtError('Cannot verify column bindings in unsupported SQL.') from None
+        if rewrite is not None and (not standalone or len(commands) != 1 or not isinstance(commands[0][0], exp.Query)):
+            raise DbtError('Expected one authored SELECT query.')
 
         results: list[_Shape] = []
         stars: list[StarExpansion] = []
         uses: list[ColumnUse] = []
         call_details: dict[Insight, Insight] = {}
-        cte_ends = (_cte_ends(sql, self.dialect)
-                    if present and any(token.token_type == TokenType.WITH for token in tokens) else {})
-        derived_spans = _derived_spans(tokens) if present else {}
+        cte_ends = _cte_ends(native) if present and any(t.kind == 'word' and t.text.upper() == 'WITH' for t in native) else {}
         call_sites = {(h.start, h.end) for h in hovers} if invalid_sql else set()
-        if warnings is not None and not self.native and not invalid_sql:
-            for warning in call_warnings(statements, tokens, dialect=self.dialect, routines=self.schema.routines):
-                warnings.add(*shadow.span(warning.start, warning.end), warning.message)
-        for statement in statements:
-            dml = isinstance(statement, exp.DML) and bool(cte_ends)
-            if not isinstance(statement, exp.Query) and not dml:
+        for statement, tokens, original in commands:
+            if present and original:
+                for start, end, message in projection_problems(statement, self.dialect):
+                    problems.append(_problem(text, *shadow.span(start, end), message, 'SQL'))
+            wrapped = isinstance(statement, exp.Create)
+            if wrapped:
+                body = statement.args.get('expression')
+                if not isinstance(body, exp.Query):
+                    continue
+                statement = body
+            dml = isinstance(statement, exp.DML)
+            if dml and original and present:
+                for start, end, message in dml_binding_problems(statement, self.dialect, self.schema):
+                    problems.append(_problem(text, *shadow.span(start, end), message, 'SQL'))
+            if not isinstance(statement, exp.Query) and not (dml and cte_ends):
                 continue
-            feedback = present and not dml and not invalid_sql
+            feedback = present and not (dml or wrapped or invalid_sql)
+            if warnings is not None and not self.native and original and not dml:
+                for warning in call_warnings([statement], tokens, dialect=self.dialect, routines=self.schema.routines):
+                    warnings.add(*shadow.span(warning.start, warning.end), warning.message)
+            derived_spans = _derived_spans(tokens) if present else {}
             query = _Projection(self, shadow, hovers if present else None, stars if feedback else None,
                                 call_details, uses if feedback else None, rewrite,
-                                warnings if feedback else None, cte_ends, derived_spans)
+                                warnings if present and original and not dml else None, cte_ends, derived_spans)
             field_query = None
+            binding_problems: list[Diagnostic] = []
             if self.collect_fields and not dml and (present or inspected is not None):
                 field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
                 field_query.insights = hovers if present else None
+                if present and original:
+                    field_query.binding_problems = binding_problems
             try:
                 result = query.analyze(statement, field_query)
-                if inspected is not None and field_query is not None and len(statements) == 1 and not any(
-                    token.token_type == TokenType.SEMICOLON for token in tokens[:-1]
-                ):
+                problems.extend(binding_problems)
+                if inspected is not None and field_query is not None and standalone and not wrapped and original:
                     inspected.append(field_query.outputs.get(id(statement.unnest()), _Shape()))
             except (OptimizeError, RecursionError):
                 if rewrite is not None:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
                 result = _Shape()
-            if not dml and not invalid_sql:
+            if not dml and not wrapped and not invalid_sql:
                 results.append(result)
         if call_details:
             hovers = [call_details.get(hover, hover) for hover in hovers]
         if invalid_sql:
-            # Even with a recovered binding, publish no inferred columns, edits or
-            # new lint findings. Keep actual Jinja call hovers and inspection sites.
+            # Recovery is for inspection, never for lineage or edits.
             hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition
                       or (h.start, h.end) in call_sites]
         return (results[0] if len(results) == 1 else _Shape(),
-                DbtAnalysis(diagnostics=tuple(syntax),
+                DbtAnalysis(diagnostics=tuple(problems),
                             hovers=tuple(sorted(set(hovers), key=lambda item: (item.start, item.end, item.text)))
                             if present else (), stars=tuple(sorted(stars, key=lambda item: item.start)),
                             uses=tuple(sorted(set(uses), key=lambda item: (item.start, item.end, item.source.key,
                                                                          item.source.column)))))
 
 
-def _query_chunks(tokens: list[Token]) -> Iterator[list[Token]]:
-    starts = {TokenType.SELECT, TokenType.WITH, TokenType.VALUES, TokenType.L_PAREN, TokenType.TABLE}
-    start = 0
+class _OpaqueCommand(Exception):
+    pass
+
+
+@cache
+def _editor_parser(parser_class: type[SqlParser]) -> type[SqlParser]:
+    # SQLGlot's generic Command fallback logs authored text. Decline it locally;
+    # do not change the process-wide logger or other users of this dialect.
+    def reject_command(self: SqlParser) -> None:
+        raise _OpaqueCommand
+
+    return type('EditorParser', (parser_class,), {'_warn_unsupported': reject_command})
+
+
+def _query_head(tokens: tuple[NativeToken, ...], start: int, stop: int, dialect: str) -> bool:
+    head = tokens[start].text.upper()
+    if head in {'SELECT', 'WITH', 'VALUES', '(', 'TABLE', 'INSERT', 'UPDATE', 'DELETE', 'MERGE'}:
+        return True
+    if dialect == 'duckdb' and head == 'FROM':
+        return True
+    if head != 'CREATE':
+        return False
+    i = start + 1
+    if i + 1 < stop and tokens[i].text.upper() == 'OR' and tokens[i + 1].text.upper() == 'REPLACE':
+        i += 2
+    if i < stop and tokens[i].text.upper() in {'TEMP', 'TEMPORARY', 'UNLOGGED', 'MATERIALIZED'}:
+        i += 1
+    if i >= stop or tokens[i].text.upper() not in {'VIEW', 'TABLE'}:
+        return False
+    depth = 0
+    for j in range(i + 1, stop - 1):
+        word = tokens[j].text.upper()
+        if word == 'AS' and not depth:
+            return tokens[j + 1].text.upper() in {'SELECT', 'WITH', 'VALUES', '(', 'TABLE', 'FROM'}
+        depth += (word == '(') - (word == ')')
+    return False
+
+
+def _command_chunks(tokens: tuple[NativeToken, ...], dialect: str) -> Iterator[tuple[int, int, bool, str]]:
+    """Token range, terminated flag, and inspection mode (parse, delimiters, opaque)."""
+    for span in statement_spans(tokens, dialect=dialect):
+        start = span.head
+        while start < span.stop:
+            if tokens[start].text == ';':
+                start += 1
+                continue
+            inspectable = _query_head(tokens, start, span.stop, dialect)
+            head = tokens[start].text.upper()
+            simple_ddl = (head in {'ALTER', 'CREATE', 'DROP'} and start + 1 < span.stop
+                          and tokens[start + 1].text.upper() in {'TABLE', 'VIEW', 'INDEX'})
+            if not inspectable and not simple_ddl:
+                if start == span.head:
+                    yield start, span.stop, span.terminator is not None, 'opaque'
+                    break  # Native routine/rule/trigger bodies are indivisible.
+                tail = next(statement_spans(tokens[start:span.stop], dialect=dialect), None)
+                if tail is None or tail.terminator is None:
+                    yield start, span.stop, span.terminator is not None, 'opaque'
+                    break
+                yield start, start + tail.stop, True, 'opaque'
+                start += tail.terminator + 1
+                continue
+            # Neither a query nor an ordinary table definition can contain a bare
+            # semicolon. Recover subsequent commands after an unmatched '('.
+            stop = next((i for i in range(start, span.stop) if tokens[i].text == ';'), span.stop)
+            if stop > start:
+                yield start, stop, stop < span.stop or span.terminator is not None, 'parse' if inspectable else 'delimiters'
+            start = stop + 1
+
+
+def _unmatched_parenthesis(tokens: tuple[NativeToken, ...], start: int, stop: int) -> NativeToken | None:
+    openings: list[NativeToken] = []
+    for i in range(start, stop):
+        token = tokens[i]
+        if token.text == '(':
+            openings.append(token)
+        elif token.text == ')':
+            if not openings:
+                return token
+            openings.pop()
+    return openings[-1] if openings else None
+
+
+def _projection_syntax(tokens: list[Token], dialect: str) -> tuple[Token, str] | None:
+    depth = 0
+    targets: set[int] = set()
     for i, token in enumerate(tokens):
-        # In the supported query grammar a literal/comment is a single token;
-        # a real semicolon ends the statement even if its parentheses are broken.
-        if token.token_type == TokenType.SEMICOLON:
-            if start < i:
-                if tokens[start].token_type not in starts:
-                    return
-                yield tokens[start:i]
-            start = i + 1
-    if start < len(tokens) and tokens[start].token_type in starts:
-        yield tokens[start:]
+        kind = token.token_type
+        if kind == TokenType.L_PAREN:
+            depth += 1
+        elif kind == TokenType.R_PAREN:
+            targets.discard(depth)
+            depth -= 1
+        if kind == TokenType.COMMA and depth in targets:
+            following = tokens[i + 1].token_type if i + 1 < len(tokens) else None
+            if following == TokenType.COMMA:
+                return tokens[i + 1], 'Expected a select-list expression between the commas.'
+            if dialect != 'duckdb' and following in {None, TokenType.FROM, TokenType.R_PAREN}:
+                return token, 'Expected a select-list expression after the comma.'
+        if kind in _CLAUSE_AFTER_DOT and (not i or tokens[i - 1].token_type != TokenType.DOT):
+            targets.discard(depth)
+        if kind != TokenType.SELECT or (i and tokens[i - 1].token_type in {TokenType.DOT, TokenType.ALIAS}):
+            continue
+        targets.add(depth)
+        j = i + 1
+        if j < len(tokens) and tokens[j].token_type in {TokenType.DISTINCT, TokenType.ALL}:
+            j += 1
+        if j < len(tokens) and tokens[j].token_type == TokenType.COMMA:
+            return tokens[j], 'Expected a select-list expression before the comma.'
+        if dialect != 'postgres' and (j == len(tokens) or tokens[j].token_type in {TokenType.FROM, TokenType.R_PAREN}):
+            return token, 'Expected a select-list expression after SELECT.'
+    return None
 
 
 _CLAUSE_AFTER_DOT = {
@@ -898,7 +1050,7 @@ def _unfinished_qualifier(tokens: list[Token], at: int, description: str) -> tup
     return tokens[dot - 1], tokens[dot]
 
 
-def _unfinished_preview(parser: Dialect, tokens: list[Token], sql: str, error: ParseError) -> exp.Query | None:
+def _unfinished_preview(parser: SqlParser, tokens: list[Token], sql: str, error: ParseError) -> exp.Query | None:
     """Recover one missing field for inspection, without changing authored offsets."""
     if len(error.errors) != 1:
         return None
@@ -911,8 +1063,8 @@ def _unfinished_preview(parser: Dialect, tokens: list[Token], sql: str, error: P
     pos = tokens.index(dot) + 1
     missing = Token(TokenType.IDENTIFIER, '__missing_field', dot.line, dot.col, dot.end + 1, dot.end)
     try:
-        parsed = parser.parser().parse([*tokens[:pos], missing, *tokens[pos:]], sql)
-    except ParseError:
+        parsed = parser.parse([*tokens[:pos], missing, *tokens[pos:]], sql)
+    except (ParseError, _OpaqueCommand, RecursionError):
         return None
     if len(parsed) != 1 or not isinstance(query := parsed[0], exp.Query):
         return None
@@ -927,17 +1079,13 @@ def _unfinished_preview(parser: Dialect, tokens: list[Token], sql: str, error: P
 
 
 def _sql_problems(text: str, shadow: _Shadow, sql: str, tokens: list[Token],
-                  error: ParseError) -> tuple[Diagnostic, ...]:
+                  error: ParseError, *, native: bool) -> tuple[Diagnostic, ...]:
     positions = {(token.line, token.col): i for i, token in enumerate(tokens)}
-    lines = [0, *(m.end() for m in _NEWLINE.finditer(sql))]
     problems: list[Diagnostic] = []
     names = {symbol: text[call.start:call.end] for symbol, (_, call) in shadow.refs.items()}
     synthetic = re.compile(re.escape(shadow.synthetic_prefix) + r'\d+') if names else None
     for entry in error.errors:
-        line = min(max(0, (entry.get("line") or 1) - 1), len(lines) - 1)
-        end = min(len(sql), lines[line] + (entry.get("col") or 0))
-        highlight = entry.get("highlight") or ""
-        start = max(0, end - len(highlight))
+        start, end = tokens[-1].start, tokens[-1].end + 1
         description = entry.get("description") or "Invalid SQL syntax."
         at = positions.get((entry.get("line"), entry.get("col")))
         if at is not None:
@@ -946,32 +1094,47 @@ def _sql_problems(text: str, shadow: _Shadow, sql: str, tokens: list[Token],
                 name, dot = unfinished
                 start, end = dot.start, dot.end + 1
                 description = f"Expected a column name after {sql[name.start:name.end + 1]}."
+            elif issue := _operand_problem(tokens, at):
+                token, description = issue
+                start, end = token.start, token.end + 1
+            elif native:
+                continue  # A grammar coverage gap is not evidence of a native error.
+        elif native:
+            continue
         if synthetic is not None:
             description = synthetic.sub(lambda match: names.get(match[0], match[0]), description)
-        problems.append(_problem(text, *shadow.span(start, end), description, "SQL"))
+        problems.append(_problem(text, *shadow.span(start, end), ('Offline syntax check: ' if native else '') + description, 'SQL'))
     return tuple(dict.fromkeys(problems))
 
 
-def _native_syntax_problem(problem: Diagnostic, tokens: list[Token]) -> bool:
-    """Report only clear structural mistakes, not SQLGlot grammar coverage gaps."""
-    if problem.message.startswith("Expected a column name after "):
-        return True
-    clauses = {TokenType.FROM, TokenType.JOIN, TokenType.WHERE, TokenType.ON, TokenType.AND,
-               TokenType.OR, TokenType.ORDER_BY, TokenType.GROUP_BY, TokenType.HAVING,
-               TokenType.LIMIT, TokenType.OFFSET}
-    operators = {TokenType.EQ, TokenType.NEQ, TokenType.GT, TokenType.GTE, TokenType.LT, TokenType.LTE}
-    last = tokens[-1]
-    if problem.end >= last.start and last.token_type in clauses | operators | {TokenType.DOT}:
-        return True
-    # Missing operands in the middle of a known query, e.g. WHERE id = ORDER BY.
-    for left, right in zip(tokens, tokens[1:]):
-        if (left.token_type in clauses | operators and right.token_type in clauses
-                and problem.start <= right.end and problem.end > left.start):
-            return True
-    balance = sum((t.token_type == TokenType.L_PAREN) - (t.token_type == TokenType.R_PAREN) for t in tokens)
-    if balance < 0 or problem.message == "Expecting )" and balance > 0:
-        return True
-    return False
+_OPERAND_CLAUSES = frozenset({'FROM', 'JOIN', 'WHERE', 'ON', 'AND', 'OR', 'ORDER BY', 'GROUP BY', 'HAVING',
+                              'LIMIT', 'OFFSET', 'SET', 'INTO', 'RETURNING', 'BETWEEN', 'IS', 'IN', 'WHEN',
+                              'THEN', 'ELSE', 'AS'})
+_BINARY_OPERATORS = frozenset({'=', '!=', '<>', '<', '>', '>=', '<=', '+', '-', '/', '%', '*', '||', '::'})
+_MISSING_OPERAND_TOKENS = _OPERAND_CLAUSES | _BINARY_OPERATORS
+
+
+def _operand_problem(tokens: list[Token], at: int) -> tuple[Token, str] | None:
+    def spelling(token: Token) -> str:
+        return '' if token.token_type in {TokenType.IDENTIFIER, TokenType.STRING} else token.text.upper()
+
+    token = tokens[at]
+    value = spelling(token)
+    if at and (value in _OPERAND_CLAUSES or token.token_type in {TokenType.COMMA, TokenType.R_PAREN}):
+        previous = tokens[at - 1]
+        if spelling(previous) in _MISSING_OPERAND_TOKENS and not (
+            previous.token_type == TokenType.STAR and value == 'FROM'
+            and (at < 3 or tokens[at - 2].token_type in {TokenType.SELECT, TokenType.COMMA, TokenType.DOT})
+        ):
+            token, value = previous, spelling(previous)
+        else:
+            if at < len(tokens) - 1:
+                return None
+    elif at != len(tokens) - 1:
+        return None
+    if value in _MISSING_OPERAND_TOKENS:
+        return token, f'Expected {"a relation" if value in {"FROM", "JOIN", "INTO"} else "an expression"} after {token.text}.'
+    return None
 
 
 def _span(node: exp.Expr) -> tuple[int, int] | None:
@@ -1050,6 +1213,8 @@ class _Projection:
             return self.unsupported()
         if recursive:
             self.binding_hovers(ctes, scopes)
+            if field_query is not None and field_query.binding_problems is not None:
+                _SelectBindings(field_query, field_query.binding_problems).check(scopes, {})
             return _Shape()  # Do not use recursive output guesses for lineage, lint or star edits.
         self.project_scopes(scopes)
         self.binding_hovers(ctes, scopes)
@@ -1823,14 +1988,18 @@ class _Projection:
 
 
 class _FieldProjection(_Projection):
-    """Inspect the parsed scopes using only proven identities. No edits, lint, or navigation."""
+    """Inspect authored scopes without expanding the authority used for edits."""
 
     field_only = True
     insights: list[Insight] | None = None
+    binding_problems: list[Diagnostic] | None = None
 
     def project_scopes(self, scopes: list[Scope]) -> None:
         self.outer_views = {}
+        self.binding_inputs: dict[int, tuple[_Relation, ...]] = {}
         super().project_scopes(scopes)
+        if self.binding_problems is not None:
+            _SelectBindings(self, self.binding_problems).check(scopes, self.binding_inputs)
         if self.insights is not None:
             for scope in scopes:
                 parent = scope.expression.parent
@@ -1980,6 +2149,8 @@ class _FieldProjection(_Projection):
 
     def select(self, scope: Scope, select: exp.Select, outer_names: list[str]) -> _Shape:
         relations = self.sources(scope, select)
+        if self.binding_problems is not None and relations is not None:
+            self.binding_inputs[id(select)] = relations
         if relations is None:
             if self.insights is not None:
                 for node in scope.walk():
@@ -2082,6 +2253,200 @@ class _FieldProjection(_Projection):
         return replace(shape, fields=fields)
 
 
+# Nearest SELECT first. None marks a namespace whose names we cannot enumerate.
+_BindingLevels = tuple[tuple[tuple[_Relation, ...], bool] | None, ...]
+
+
+class _SelectBindings:
+    def __init__(self, fields: _FieldProjection, problems: list[Diagnostic]) -> None:
+        self.fields, self.problems = fields, problems
+        self.dialect = fields.analysis.dialect
+        self.contexts: dict[int, _BindingLevels] = {}
+        self.seen: set[tuple[int, int]] = set()
+
+    def report(self, node: exp.Expr, message: str) -> None:
+        if len(self.problems) < 128 and (span := self.fields.token(node)) is not None and span not in self.seen:
+            self.seen.add(span)
+            self.problems.append(Diagnostic(*span, message, 'SQL'))
+
+    def visible(self, node: exp.Expr) -> _BindingLevels:
+        while node is not None:
+            if (levels := self.contexts.get(id(node))) is not None:
+                return levels
+            if isinstance(node, exp.With) and isinstance(node.parent, exp.DML):
+                return ()  # A statement's WITH definitions do not see its write target.
+            if isinstance(node, (exp.Update, exp.Delete, exp.Merge)) or (
+                isinstance(node, exp.Create) and node.kind not in {'VIEW', 'TABLE'}
+            ):
+                return (None,)  # Write targets and routine parameters are not SELECT inputs.
+            node = node.parent
+        return ()
+
+    def check(self, scopes: list[Scope], inputs: dict[int, tuple[_Relation, ...]]) -> None:
+        # Shapes are projected bottom-up. Install namespaces top-down so a nested
+        # SELECT inherits precisely the context at its use, not all parent inputs.
+        for scope in reversed(scopes):
+            select = scope.expression
+            if not isinstance(select, exp.Select):
+                continue
+            outer = self.visible(select)
+            if (with_ := select.args.get('with_')) is not None:
+                self.contexts[id(with_)] = outer
+                declared: set[str] = set()
+                for cte in with_.expressions:
+                    alias = cte.args.get('alias')
+                    if isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier):
+                        if alias.name in declared:
+                            self.report(alias.this, f'Duplicate CTE name {alias.name!r} in this WITH clause.')
+                        declared.add(alias.name)
+            joins = select.args.get('joins') or ()
+            from_ = select.args.get('from_')
+            sources = ([from_.this] if from_ else []) + [j.this for j in joins]
+            if (len(sources) > _MAX_RELATIONS or select.args.get('laterals') or any(
+                j.side in {'SEMI', 'ANTI'} or j.kind in {'SEMI', 'ANTI'} or j.args.get('pivots') for j in joins
+            ) or any(r.args.get('joins') or r.args.get('pivots') or r.args.get('rows_from') or
+                     isinstance(r, exp.Subquery) and not isinstance(r.unnest(), exp.Query) for r in sources)):
+                self.contexts[id(select)] = (None,)
+                continue
+            relations = inputs.get(id(select))
+            if relations is None:
+                # Some sources (e.g. LATERAL, VALUES, duplicate aliases) cannot
+                # provide lineage. Their explicitly authored range names still bind.
+                relations = tuple(self.range_only(r) for r in sources)
+            views = self.fields.views(select, relations)
+            for site, view in views.items():
+                self.contexts[site] = (view, *outer) if view is not None else outer
+            prior: dict[str, exp.Expr] = {}
+            merged_left = False
+            for i, source in enumerate(sources):
+                join = joins[i - 1] if i else None
+                relation = relations[i]
+                lateral = (isinstance(source, (exp.Lateral, exp.Unnest)) or
+                           isinstance(source, exp.Table) and isinstance(source.this, exp.Func) or
+                           self.dialect == 'duckdb')
+                self.contexts[id(source)] = (((relations[:i], merged_left), *outer) if lateral and i and
+                                             join.side not in {'RIGHT', 'FULL'} else outer)
+                if (self.fields.analysis.schema.fns and isinstance(source, (exp.Table, exp.Lateral)) and
+                        isinstance(source.this, exp.Func) and (call := self.fields.token(source.this)) is not None and
+                        self.fields.analysis.schema.fn_by_name(self.fields.shadow.original[slice(*call)].strip('"'))):
+                    self.contexts[id(source)] = (None,)  # Local calls accept relation/identifier arguments.
+                if relation.parts:
+                    name = relation.parts[-1]
+                    other = prior.get(name)
+                    if (other is not None and self.dialect == 'postgres' and
+                            (source.alias or other.alias or source.parts == other.parts)):
+                        alias = source.args.get('alias')
+                        self.report(alias.this if isinstance(alias, exp.TableAlias) else source.this,
+                                    f'Duplicate relation name {name!r} in this SELECT.')
+                    prior[name] = source
+                if join is not None:
+                    for key in join.args.get('using') or ():
+                        if not isinstance(key, exp.Identifier):
+                            continue
+                        for side, group in (('left', relations[:i]), ('right', (relation,))):
+                            if (key.name not in _IMPLICIT_COLUMNS.get(self.dialect, ()) and group and
+                                    all(r.shape.complete and key.name not in r.bindings for r in group)):
+                                self.report(key, f'JOIN USING column {key.name!r} is not in the known {side} input schema.')
+                    merged_left |= bool(join.args.get('using') or join.method == 'NATURAL')
+            aliases = {p.alias for p in select.expressions if isinstance(p, exp.Alias)}
+            shape = self.fields.outputs.get(id(select), _Shape())
+            outputs = {self.fields.analysis.key(f.column.name) for f in shape.fields} | aliases
+            for node in scope.walk():
+                if isinstance(node, exp.Column) and isinstance(node.this, (exp.Identifier, exp.Star)) and all(
+                    isinstance(p, exp.Identifier) for p in node.parts[:-1]
+                ):
+                    self.column(node, select, aliases, outputs, shape.complete)
+
+    def range_only(self, source: exp.Expr) -> _Relation:
+        if source.alias:
+            parts = (source.alias,)
+        elif isinstance(source, exp.Table) and all(isinstance(p, exp.Identifier) for p in source.parts):
+            parts = tuple(p.name for p in source.parts)
+            if parts and parts[-1] in self.fields.shadow.refs:
+                parts = ()
+        else:
+            parts = ()  # An implicit function or derived-table name may be dialect-generated.
+        return _Relation(parts, '', _Shape(), {})
+
+    def column(self, node: exp.Column, select: exp.Select, aliases: set[str], outputs: set[str], complete: bool) -> None:
+        name = node.name
+        qualifier = tuple(p.name for p in node.parts[:-1])
+        if not qualifier and name in _IMPLICIT_COLUMNS.get(self.dialect, ()):
+            return
+        if isinstance(node.parent, exp.Abs) and (span := self.fields.token(node.parts[0])) and (
+            span[0] > 0 and self.fields.shadow.original[span[0] - 1] == '@'
+        ):
+            return  # DuckDB parses a saved-function @parameter as its prefix absolute-value operator.
+        if not qualifier and not node.this.quoted and self.dialect in {'postgres', 'duckdb'} and name in {
+            'user', 'current_role', 'system_user', 'current_catalog', 'current_schema', 'current_user', 'session_user',
+        }:
+            return
+        parent = node
+        while parent is not select and parent.parent is not None:
+            if isinstance(parent.parent, (exp.Lambda, exp.Comprehension, exp.Star)) or (
+                isinstance(parent.parent, exp.Collate) and parent.arg_key == 'expression'
+            ):
+                return  # The node is not necessarily an input-column reference.
+            parent = parent.parent
+        if not qualifier:
+            if name in aliases and self.dialect != 'postgres' and self.fields.alias_sensitive(node, select):
+                return
+            # PostgreSQL resolves a stand-alone sort/group name to an output,
+            # not arbitrary expressions or references in WHERE/HAVING.
+            base = node
+            while isinstance(base.parent, exp.Paren):
+                base = base.parent
+            clause = base.parent
+            output_clause = (isinstance(clause, exp.Ordered) and clause.parent is select.args.get('order') or
+                             clause is select.args.get('group') or parent.arg_key == 'distinct')
+            if output_clause and (name in outputs or not complete):
+                return  # A dialect-generated label (e.g. SELECT count(*) ORDER BY count) can bind.
+        levels = self.visible(node)
+        for view in levels:
+            if view is None:
+                return
+            visible, merged = view
+            owners = self.fields.qualified(visible, qualifier) if qualifier else visible
+            if qualifier:
+                if len(owners) > 1:
+                    if self.dialect == 'postgres':
+                        self.report(node.parts[-2], f'Ambiguous relation qualifier {qualifier[-1]!r}.')
+                    return
+                if self.dialect == 'duckdb' and (qualifier[0] in aliases or any(
+                    not r.shape.complete or qualifier[0] in r.bindings or
+                    len(qualifier) > 1 and r.parts[-1:] == qualifier[:1] for r in visible
+                )):
+                    return  # The first identifier can be a STRUCT instead of a relation.
+                if not owners:
+                    if any(not r.parts or len(qualifier) > 1 and r.parts[-1] == qualifier[-1] for r in visible):
+                        return  # A schema-qualified spelling of an unqualified physical input may be legal.
+                    continue
+                if node.is_star or name in _IMPLICIT_COLUMNS.get(self.dialect, ()):
+                    return
+            elif any(r.parts[-1:] == (name,) for r in owners):
+                return  # Whole-row reference.
+            hits = [r for r in owners if name in r.bindings]
+            if hits:
+                if ((qualifier or not merged) and (len(hits) > 1 or any(r.bindings[name] is None for r in hits)) and
+                        (self.dialect == 'postgres' or len(hits) > 1)):
+                    self.report(node.this, f'Column {name!r} is ambiguous in the visible inputs.')
+                return
+            if any(not r.shape.complete or self.dialect != 'postgres' and len(r.bindings) != len(r.shape.fields)
+                   for r in owners):
+                return  # SQLite/DuckDB can auto-rename duplicate derived output names.
+            if qualifier:
+                self.report(node.this, f'Column {name!r} is not in the known input schema for {qualifier[-1]!r}.')
+                return
+        if qualifier:
+            names = dict.fromkeys(r.parts[-1] for level in levels if level for r in level[0] if r.parts)
+            hint = ' Visible inputs: ' + ', '.join(islice(names, 8)) + '.' if names else ''
+            self.report(node.parts[-2], f'Unknown relation qualifier {qualifier[-1]!r} in this scope.' + hint)
+        elif self.dialect != 'sqlite' or not node.this.quoted or not (
+            (span := self.fields.token(node.this)) and self.fields.shadow.original.startswith('"', span[0])
+        ):
+            self.report(node.this, f'Column {name!r} is not in the known input schema.')
+
+
 def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, schema: SchemaContext) -> DbtAnalysis:
     """Analyze this exact draft, with offline graph and catalog metadata only."""
     suffix = PurePosixPath(path).suffix.lower()
@@ -2108,9 +2473,16 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
                                  f'Output {column.name!r} has known type {column.type}; properties declare {declared}.',
                                  'dbt')
         shape = analysis.enrich(shape, own[0].columns)
-    if not result.diagnostics:
-        result = replace(result, diagnostics=tuple(sorted(warnings.items, key=lambda d: (d.start, d.end, d.message))))
-    return replace(result, columns=shape.fields, complete=shape.complete)
+    return _with_feedback(result, shape, warnings)
+
+
+def _with_feedback(result: DbtAnalysis, shape: _Shape, warnings: _Warnings) -> DbtAnalysis:
+    errors = {(p.start, p.end) for p in result.diagnostics if p.severity == 'error'}
+    problems = set(result.diagnostics)
+    problems.update(p for p in warnings.items if (p.start, p.end) not in errors or not (
+        p.message.startswith('Column ') and p.message.endswith('in the known input schema.')))
+    return replace(result, columns=shape.fields, complete=shape.complete,
+                   diagnostics=tuple(sorted(problems, key=lambda d: (d.start, d.end, d.message))))
 
 
 def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index: DbtIndex | None = None,
@@ -2121,19 +2493,9 @@ def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index:
     analysis = _Analysis(index, dialect, schema, native=True)
     if index is not None and path:
         analysis.active.update(resource.key for resource in index.for_path(path))
-    try:
-        lex_sql(text, dialect=analysis.dialect)
-    except SqlError as exc:
-        lines = [0, *(m.end() for m in _NEWLINE.finditer(text))]
-        start = lines[min(exc.line - 1, len(lines) - 1)]
-        end = next((m.start() for m in _NEWLINE.finditer(text, start)), len(text))
-        return DbtAnalysis(diagnostics=(_problem(text, start, end, f"Offline syntax check: {exc}", "SQL"),),
-                           hovers=analysis.finished_hovers(text, text, exc))
     warnings = _Warnings(text)
     shape, result = analysis.sql(text, warnings=warnings)
-    if not result.diagnostics:
-        result = replace(result, diagnostics=tuple(sorted(warnings.items, key=lambda d: (d.start, d.end, d.message))))
-    return replace(result, columns=shape.fields, complete=shape.complete)
+    return _with_feedback(result, shape, warnings)
 
 
 

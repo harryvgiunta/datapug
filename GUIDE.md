@@ -141,8 +141,8 @@ successful results remain available. Editing the draft clears the marker.
 
 If the database supplies no reliable position, only the failing statement is
 marked. Locations inside generated SQL are labeled separately from editor locations.
-For a highlighted CTE, an error in its copied `WITH` prefix points back to the
-original token, even if it is in an earlier CTE rather than the selected name.
+For a highlighted CTE, an error in a copied definition points back to its original
+token, even when unrelated definitions between it and the selected CTE were skipped.
 PostgreSQL retains its validated SQLSTATE. Raw driver messages, server DETAIL/HINT,
 and SQL literals are not copied into status messages.
 
@@ -166,11 +166,13 @@ PostgreSQL finishes native reads even if a view updates rows beyond the preview.
 **Ctrl+Shift+F5** for an explicit native run, e.g. for a side-effecting function;
 a rejected paged read is never automatically retried as a native command.
 
-Highlight a top-level CTE name, declaration, or complete body and use **Run SQL**
-to read its rows, including earlier CTEs it depends on. The final statement and
-later statements do not run. Ordinary SQL selections still run as written.
-If the selection would retain a write or has ambiguous template boundaries,
-PUGTUI refuses it. Use **Preview CTE** for a model that needs dbt compilation.
+Highlight a top-level CTE name, declaration, complete body, or several consecutive
+declarations, then press **Ctrl+Enter**. PUGTUI reads the **last highlighted CTE**
+and includes only the definitions it depends on, directly or indirectly. An
+unrelated earlier CTE is skipped even if you highlighted it too. The final
+statement does not run, and your draft stays unchanged. A dependency containing a
+write or an ambiguous template is refused. Ordinary SQL selections run as written;
+use **Preview CTE** for models that need dbt compilation.
 
 Before sending SQL on an idle PostgreSQL connection, Run checks that the server
 still answers. If the connection has expired, the same Run reconnects to the saved
@@ -462,7 +464,8 @@ project macros; it does not run or build the models or change the native connect
   branches to trace indirect dependencies; **Enter** opens a local resource.
   The graph uses current project files and drafts. An existing manifest can
   supply package metadata and dependencies that static analysis cannot recover.
-  Use **Refresh** in the Files tab to pick up external project edits.
+  **Refresh** in the Files tab rereads project files and, if this workspace has a
+  live connection, refreshes its catalog too. It does not run dbt or your draft.
 - **Problems** lists positioned syntax errors and warnings for the open file.
   The **Lineage** tree also lists them in a **File diagnostics** branch. Both
   panels show project index notes separately from file diagnostics. **Enter**
@@ -780,8 +783,11 @@ database. The source header, completion details and permitted
 AI schema context mark it **cached, with its capture time; it may be stale**.
 Reconnect replaces the snapshot with freshly discovered metadata, including an
 empty catalog if permissions or objects changed. No SQL is executed to restore it.
-Use **Schema → Refresh schema** to reload catalog metadata after an external
-change. This updates the explorer and completion without running the draft.
+Use **Schema → Refresh schema** to reload the live catalog without running the
+draft. A successful `SELECT *` or `SELECT alias.*` from an identifiable table
+also checks its returned columns against the catalog, even when it returns no
+rows. A mismatch triggers fresh discovery for the explorer, completion and hover;
+the query is not rerun. An alias or computed result never becomes a table column.
 
 Only committed catalog metadata is saved. Temporary PostgreSQL objects and routines,
 transactions, result rows, distinct-value pools and credentials are excluded.
@@ -865,12 +871,16 @@ older builds did not write a durable snapshot that could be recovered retroactiv
   catalog metadata without reading rows. Other predicate values can come from rows
   already returned by Run; small native array cells supply element suggestions
   inside a PostgreSQL `ARRAY[]` or DuckDB list. Only proven source columns contribute
-  samples; aliases keep the source column identity. Samples are bounded,
-  source-scoped observations, not complete column domains.
-  On a cache miss, **Ctrl+Space** can request a bounded, read-only `SELECT DISTINCT`
-  in the background. Explorer expansion always uses an explicit distinct read,
-  never a filtered result sample. Typing, caret movement, tab switches and restore
-  never fetch values. Busy connections do not block cached suggestions.
+  samples; aliases keep the source column identity. Samples accumulate across
+  runs within the column and memory limits, newest observations first.
+  When entering a text, numeric or list predicate, choose **Select distinct
+  ‹column›…** to browse more values, even if the editor already suggests samples.
+  The lookup is read-only and does not run or edit your draft. Choose a value to
+  replace just the current literal; undo restores it. With the value cache off,
+  browsing still works on a connected source and the choices are not retained.
+  **Ctrl+Space** can also fetch distinct values on a cache miss. Expanding an
+  explorer column uses an explicit distinct read, never a filtered result sample.
+  Typing, caret movement, tab switches and restore never fetch values.
   Values stay in memory and are cleared at exit, on reconnect, on schema refresh,
   after writes, and when the value cache settings change. **Clear cache** also
   revokes in-flight value publications. Limits bound retained values, not scan cost.
@@ -882,10 +892,19 @@ catalog-name decoding, source snapshots and popup layout are reused. Accepting a
 suggestion flushes pending local work first. These are editor suggestions, not server
 grammar validation or a guarantee that a query will run.
 
-Native SQL drafts also receive debounced local syntax annotations and advisory JOIN
-key type warnings, even with dbt disabled. Hover over an underlined error or warning
-for its message. Analysis uses the active dialect and cached schema, skips uncertain
-or unsupported constructs, and never connects, executes, or blocks native Run.
+While you type, a red underline marks the exact token in a syntax or binding error.
+For example, in `SELECT * FROM orders AS o WHERE x.id = 5`, the editor marks `x`
+and tells you which aliases are visible. Hover or press **F9** for the explanation.
+Checks use complete statements, including CTEs, nested queries and supported
+write commands. They can distinguish a missing alias from a field that cannot be
+verified, and flag invalid output positions and mismatched column counts in fixed
+`UNION` branches. Warnings about possible type mismatches remain separate.
+The analysis runs offline, with or without dbt, and never blocks Run. The database
+is still authoritative for dynamic SQL, extensions, and uncached metadata.
+
+Direct kitty, Ghostty and WezTerm sessions show a wavy underline. Other terminals
+use a straight underline. Set `PUGTUI_UNDERCURL=1` for another terminal that supports
+curved underlines, or `=0` to force the straight fallback.
 
 In native SQL and dbt drafts, hover over or select a CTE name at its declaration
 or a relation reference, or press **F9** there. The popup shows the authored SQL

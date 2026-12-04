@@ -157,10 +157,11 @@ def test_crowded_file_keeps_late_grouping_warnings():
 
 
 async def feedback_ready(app, pilot):
-    await pilot.pause(0.4)
-    await app.workers.wait_for_complete()
-    await pilot.pause()
-    assert app.dbt_authoring.current
+    async with asyncio.timeout(5):
+        await pilot.pause()
+        while not app.dbt_authoring.current:
+            await pilot.pause(0.03)
+        await app.workers.wait_for_complete()
 
 
 @pytest.mark.intellisense

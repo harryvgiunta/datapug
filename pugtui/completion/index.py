@@ -88,8 +88,12 @@ def completion_table(schema: SchemaContext, name: str, dialect: str) -> TableDef
     parsed = _parsed(name, dialect)
     if parsed is None:
         return None
-    if (table := index.by_parts.get(parsed)) is not None or len(parsed) != 1:
+    if (table := index.by_parts.get(parsed)) is not None:
         return table
+    if dialect in {"sqlite", "duckdb"} and (table := schema.visible_table(parsed, dialect)) is not None:
+        return table
+    if len(parsed) != 1:
+        return None
     if schema.default_schema is not None:
         if (table := index.by_parts.get((schema.default_schema, parsed[0]))) is not None:
             return table

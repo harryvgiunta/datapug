@@ -287,3 +287,66 @@ def select_warnings(select: exp.Select, *, dialect: str, column_type: Callable[[
                     message = 'This logical operand has a known non-boolean type.'
             if message and (warning := _warning(operand, message)) is not None:
                 yield warning
+
+
+def _fixed_projection(items: list[exp.Expr], dialect: str) -> bool:
+    for item in items:
+        # A scalar subquery contributes one slot regardless of its inner SELECT.
+        for node in item.walk(prune=lambda n: isinstance(n, exp.Query)):
+            if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+                return False
+            if dialect == 'duckdb' and isinstance(node, exp.Func) and not isinstance(node, exp.AggFunc):
+                # A macro or UNNEST can expand a single expression into several fields.
+                return False
+    return True
+
+
+def projection_problems(statement: exp.Expr, dialect: str) -> Iterator[tuple[int, int, str]]:
+    """Check positional operations only where the authored result width is known."""
+    outputs: dict[int, list[exp.Expr]] = {}
+    for query in reversed(list(statement.find_all(exp.Select, exp.Values, exp.SetOperation))):
+        order, group = query.args.get('order'), query.args.get('group')
+        if not (order or group or isinstance(query, (exp.Values, exp.SetOperation))
+                or isinstance(query.parent, (exp.SetOperation, exp.Subquery))):
+            continue
+        if isinstance(query, exp.SetOperation):
+            if query.args.get('by_name') or query.args.get('on'):
+                continue
+            left, right = (outputs.get(id(branch.unnest())) for branch in (query.this, query.expression))
+            if left is None or not right:
+                continue
+            if len(left) != len(right):
+                # Point at the first excess item, or the end of the short branch.
+                item = right[min(len(left), len(right) - 1)]
+                if site := _warning(item, ''):
+                    yield site.start, site.end, f'{query.key.upper()} branches return {len(left)} and {len(right)} columns; their counts must match.'
+                continue
+            items = left
+        elif isinstance(query, exp.Values):
+            rows = query.expressions
+            if not rows or not all(isinstance(row, exp.Tuple) for row in rows):
+                continue
+            items = rows[0].expressions
+            uniform = True
+            for row in rows[1:]:
+                cells = row.expressions
+                if cells and len(cells) != len(items):
+                    uniform = False
+                    if site := _warning(cells[min(len(items), len(cells) - 1)], ''):
+                        yield site.start, site.end, f'This VALUES row has {len(cells)} columns; the first row has {len(items)}.'
+            if not uniform:
+                continue
+        else:
+            items = query.expressions
+            if not _fixed_projection(items, dialect):
+                continue
+        outputs[id(query)] = items
+        for clause, label in ((order, 'ORDER BY'), (group, 'GROUP BY')):
+            if clause is None:
+                continue
+            for term in clause.expressions:
+                position = term.this if isinstance(term, exp.Ordered) else term
+                if not isinstance(position, exp.Literal) or not position.is_int or len(position.this) > 9:
+                    continue
+                if not 1 <= int(position.this) <= len(items) and (site := _warning(position, '')):
+                    yield site.start, site.end, f'{label} position {position.this} is outside the {len(items)} output columns; positions start at 1.'

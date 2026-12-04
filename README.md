@@ -1,6 +1,6 @@
 # PugTUI
 
-![A black pug wearing a diamond-studded gold grill](assets/luna.png)
+![Luna, the SQL-text pug from the PugTUI opening screen](assets/intro-pug.svg)
 
 A keyboard-first terminal workspace for dbt and PostgreSQL. Build a model, trace a failed test to the rows that caused it, and check the fix. Also supports Cloudflare D1 and local Parquet.
 

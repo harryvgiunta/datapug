@@ -23,6 +23,7 @@ _STOP = frozenset("SELECT FROM WHERE JOIN LEFT RIGHT FULL INNER OUTER CROSS NATU
 _WORD = re.compile(r"(?:[^\W\d]|_)[\w$]*", re.UNICODE)
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _DOLLAR = re.compile(r"\$(?:[A-Za-z_][\w]*)?\$")
+_COMPARISONS = frozenset({"=", "<", ">", "<=", ">=", "<>", "!="})
 
 
 def _scan(text: str, dialect: str) -> tuple[Token, ...]:
@@ -89,7 +90,7 @@ def _scan(text: str, dialect: str) -> tuple[Token, ...]:
             i, kind = match.end(), "number"
         else:
             i, kind = i + 1, "symbol"
-            if text[start:i + 1] in {"::", ">=", "<=", "!=", "<>", "||", "->"}:
+            if text[start:i + 1] in {"::", ">=", "<=", "!=", "<>", "||", "->", "@>", "<@", "&&"}:
                 i += 1
         result.append(Token(kind, text[start:i], start, i))
     return tuple(result)
@@ -1039,7 +1040,8 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     current = next((t for t in scanned if t.start < offset <= t.end and (
         t.kind in _IDS or t.kind in {"number", "string", "dollar_string", "comment"} or t.text == "*")), None)
     if current is None:
-        current = next((t for t in scanned if t.start == offset and (t.kind in _IDS or t.text == "*")), None)
+        current = next((t for t in scanned if t.start == offset and (
+            t.kind in _IDS or t.kind in {"number", "string"} or t.text == "*")), None)
     if (current is not None and current.start == offset and current.kind == "word"
             and current.text.upper() in _STOP):
         current = None  # A following clause belongs to the suffix, not the replacement.
@@ -1316,6 +1318,15 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     value_field = None
     value_operator = ""
     rhs = before[-1] if before else -1
+    # Include a unary sign in the replaceable literal, never leave `-` in
+    # front of a newly selected positive value. Recognize a just-typed sign too.
+    sign_start = None
+    if rhs >= scope.lo and tokens[rhs].end == start and (current is None or current.kind == "number"):
+        op = tokens[rhs].text
+        if op in {"-", "+"}:
+            sign_start, rhs = tokens[rhs].start, rhs - 1
+        elif op[-1:] in {"-", "+"} and op[:-1] in _COMPARISONS:
+            sign_start = tokens[rhs].end - 1  # The lexer groups the operator in `id=-1`.
     # IN lists retain their field across commas; nested calls retain their own context.
     in_open = next((i for i in reversed(containing) if model.upper(i - 1) == "IN"), None)
     if (in_open is not None and containing[-1] == in_open
@@ -1325,11 +1336,15 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                        if tokens[i].text == "[" and tokens[i].end <= offset
                        and (model.pairs.get(i, scope.hi) >= len(tokens)
                             or tokens[model.pairs[i]].start >= offset)), None)
-    if array_open is not None and call is None and rhs >= 0 and (rhs == array_open or tokens[rhs].text == ","):
+    if (array_open is not None and call is None and rhs >= 0 and (rhs == array_open or tokens[rhs].text == ",")
+            and (dialect == "duckdb" or dialect == "postgres" and model.upper(array_open - 1) == "ARRAY")):
         rhs = array_open - (2 if model.upper(array_open - 1) == "ARRAY" else 1)
     if rhs >= scope.lo and model.upper(rhs) == "NOT" and model.upper(rhs - 1) == "IS":
         rhs -= 1
     field_end = None
+    operator = model.upper(rhs) or (tokens[rhs].text if rhs >= scope.lo else "")
+    if sign_start is not None and rhs >= scope.lo and sign_start < tokens[rhs].end:
+        operator = operator[:-1]
     if rhs >= scope.lo and model.upper(rhs) == "FROM" and model.upper(rhs - 1) == "DISTINCT":
         field_end = rhs - 2
         if model.upper(field_end) == "NOT":
@@ -1344,10 +1359,11 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                 break
             if model.upper(i) in {"AND", "OR", "WHERE", "ON", "HAVING"}:
                 break
-    elif rhs >= scope.lo and (tokens[rhs].text in {"=", "<", ">", "<=", ">=", "<>", "!="} or model.upper(rhs) in {"LIKE", "ILIKE", "IN", "IS", "BETWEEN"}):
+    elif rhs >= scope.lo and (operator in _COMPARISONS or operator in {"LIKE", "ILIKE", "IN", "IS", "BETWEEN"}
+                              or array_open is not None and operator in {"@>", "<@", "&&"}):
         field_end = rhs
     if field_end is not None:
-        value_operator = model.upper(rhs) or tokens[rhs].text
+        value_operator = operator
         if in_open is not None and rhs == in_open - 1:
             value_operator = "IN_LIST"
         elif array_open is not None and rhs == array_open - (2 if model.upper(array_open - 1) == "ARRAY" else 1):
@@ -1357,8 +1373,17 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         field_start = field_end - 1
         while field_start >= scope.lo + 2 and tokens[field_start - 1].text == "." and tokens[field_start - 2].kind in _IDS:
             field_start -= 2
-        if field_start >= scope.lo:
+        # An expression ending in a column is not that physical column's
+        # value (e.g. `price * quantity = ...`). Preserve ordinary predicates
+        # in grouped boolean expressions and CASE WHEN clauses.
+        direct_left = (raw_clause != "where" or model.upper(field_start - 1) in {
+            "WHERE", "QUALIFY", "WHEN", "AND", "OR", "NOT"} or
+            field_start > scope.lo and tokens[field_start - 1].text == "(")
+        if field_start >= scope.lo and direct_left:
             value_field = model.resolve(field_start, field_end, relations)
+            if value_field is not None and sign_start is not None:
+                start = sign_start
+                token = document[start:offset]
     if value_field is not None and raw_clause == "on":
         join_target = on_target
     if literal and value_field is not None:

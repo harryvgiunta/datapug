@@ -183,7 +183,7 @@ def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust, submit):
                 control.execute(f"CLOSE {name}")
 
 
-def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index, submit):
+def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, submit):
     with con.cursor() as cursor:
         if server_cursor:
             _pg_fetch_page(cursor, sql, cap, offset, exhaust=not readonly, submit=submit)
@@ -193,13 +193,8 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index, 
         if cursor.description:
             columns = [column.name for column in cursor.description]
             result = cursor.pgresult
-            if result is not None and origin_index:
-                # Only positive relation/attribute pairs from discovery are in
-                # the index. Zero, system columns and unknown pairs miss it.
-                origins = tuple(origin_index.get((result.ftable(i), result.ftablecol(i)))
-                                for i in range(len(columns)))
-            else:
-                origins = (None,) * len(columns)
+            fields = tuple((result.ftable(i), result.ftablecol(i), result.ftype(i), result.fmod(i))
+                           for i in range(len(columns))) if result is not None else ()
             dtypes = []
             for column in cursor.description:
                 info = con.adapters.types.get(column.type_code)
@@ -217,9 +212,9 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, origin_index, 
             rows = [list(row) for row in buffered[:cap]]
         else:
             columns, dtypes, rows = [], [], []
-            origins = ()
+            fields = ()
             total = max(0, cursor.rowcount)
-        return columns, dtypes, rows, total, status, origins, ""
+        return columns, dtypes, rows, total, status, fields, ""
 
 
 def _pg_explain(con, sql, submit):
@@ -479,11 +474,6 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 # pair before the next catalog discovery, even outside Session.
                 if catalog_change:
                     source._pg_origin_catalog = None
-                origin_index = None
-                if source._pg_origin_catalog is not None:
-                    con, datasets, index = source._pg_origin_catalog
-                    if con is source.con and datasets is source.datasets:
-                        origin_index = index
                 # A session with legacy backslash quoting may disagree with
                 # the lexer about what is SQL versus string text. No lookup:
                 # libpq already tracks the setting at the start of execution.
@@ -494,11 +484,12 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 # nor a savepoint that would mask an error in the user's transaction.
                 transaction = source.con.transaction() if server_cursor and not (readonly or user_transaction) else nullcontext()
                 with transaction:
-                    columns, dtypes, rows, total, status, origins, preview_warning = _pg_result(
+                    columns, dtypes, rows, total, status, fields, preview_warning = _pg_result(
                         source.con, sql, cap, server_cursor=server_cursor, readonly=readonly,
-                        offset=offset, origin_index=origin_index, submit=submit)
+                        offset=offset, submit=submit)
                 pageable = server_cursor and not user_transaction
-                backend_result["origins"] = origins
+                backend_result["pg_fields"] = fields
+                backend_result["origins"] = source.pg_field_origins(fields, len(columns))
                 if preview_warning:
                     backend_result["preview_warning"] = preview_warning
                 native_result = native_syntax and not transaction_open(source)

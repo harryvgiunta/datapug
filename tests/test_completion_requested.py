@@ -6,7 +6,7 @@ import pytest
 
 from pugtui.ai.client import AIConfig
 from pugtui.completion.context import analyze, command_span
-from pugtui.completion.engine import complete, function_insertion
+from pugtui.completion.engine import complete, distinct_choices, distinct_field, function_insertion
 from pugtui.sql import ColumnDef, FnDef, SchemaContext, TableDef
 from pugtui.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
 from pugtui.tui.session import Session
@@ -223,16 +223,57 @@ def test_commands_never_hijack_opaque_sql(marked):
     assert command_span(marked.replace("|", ""), offset) is None
 
 
-def test_empty_uncached_predicate_retains_request_metadata(schema):
+def test_empty_uncached_predicate_offers_distinct_read(schema):
     session = SimpleNamespace(source=SimpleNamespace(dialect="postgres"), schema=schema, history=(),
                               completion_auto_from=True, completion_auto_cte_from=True, completion_qualify_columns=False,
                               completion_usage=lambda: {}, cached_values=lambda *args: None,
-                              schema_cache_info=lambda: "")
+                              schema_cache_info=lambda: "", source_connected=lambda: True)
     document = "SELECT * FROM public.dataset_symbol WHERE display_name = 'zz"
     view = view_for(session, document, document, len(document))
-    assert view.entries == []
+    assert [entry.label for entry in view.entries] == ["Select distinct display_name…"]
     assert view.value_field.table == "public.dataset_symbol"
     assert view.value_field.column == "display_name"
+
+
+@pytest.mark.parametrize("marked", [
+    "SELECT * FROM public.dataset_symbol d, public.other o WHERE id = 1|",
+    "SELECT * FROM public.dataset_symbol WHERE 2 * id = 1|",
+    "SELECT * FROM public.dataset_symbol WHERE id IN |",
+    'SELECT * FROM public.dataset_symbol WHERE id = "pr|ivate"',
+    "SELECT * FROM public.dataset_symbol WHERE id IN (abs(1|))",
+    "SELECT * FROM public.dataset_symbol WHERE id IS |",
+    "WITH q AS (SELECT upper(display_name) AS label FROM public.dataset_symbol) SELECT * FROM q WHERE label = 'x|",
+    "SELECT id = 1| FROM public.dataset_symbol",
+])
+def test_inspection_needs_a_replaceable_physical_predicate(schema, marked):
+    _, result = completion(marked, schema)
+    assert distinct_field(result.context, "postgres") is None
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "d1", "duckdb"])
+@pytest.mark.parametrize("slot,span", [("-1|0", "-10"), ("|16", "16"), ("-|", "-")])
+def test_inspection_replaces_signed_or_existing_number(schema, dialect, slot, span):
+    doc, result = completion("SELECT * FROM public.dataset_symbol WHERE id IN (2, " + slot + ")", schema, dialect=dialect)
+    choices = distinct_choices(result.context, [12, -1], False, dialect)
+    assert doc[choices.context.start:choices.context.end] == span
+    assert {item.insert for item in choices.items} == {"12", "-1"}
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "d1"])
+def test_compact_comparison_preserves_operator_when_replacing_sign(schema, dialect):
+    doc, result = completion("SELECT * FROM public.dataset_symbol WHERE id>=-1|2", schema, dialect=dialect)
+    choices = distinct_choices(result.context, [3], False, dialect)
+    assert accepted(doc, choices, choices.items[0])[0].endswith("id>=3")
+
+
+@pytest.mark.parametrize("dialect,array", [("postgres", "ARRAY[]"), ("duckdb", "[]")])
+@pytest.mark.parametrize("op", ["=", "@>"])
+def test_array_inspection_flattens_and_quotes_real_elements(dialect, array, op):
+    schema = SchemaContext((TableDef("items", columns=(ColumnDef("tags", "text[]"),)),))
+    doc, result = completion(f"SELECT * FROM items WHERE tags {op} " + array[:-1] + "'no|pe']", schema, dialect=dialect)
+    choices = distinct_choices(result.context, [["O'Reilly", "red"], ["red"]], False, dialect)
+    assert [item.insert for item in choices.items] == ["'O''Reilly'", "'red'"]
+    assert accepted(doc, choices, choices.items[0])[0].endswith(array[:-1] + "'O''Reilly']")
 
 
 def test_opaque_predicate_does_not_expose_value_request(schema):

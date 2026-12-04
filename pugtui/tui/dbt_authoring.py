@@ -421,7 +421,10 @@ class DbtAuthoring:
         if not self.current:
             ide._set_status("Wait for offline analysis to finish")
             return
-        if editor.show_relation_at_caret():
+        if editor.show_feedback_at_caret():
+            return
+        if (problem := editor.diagnostic_at_caret()) is not None:
+            ide.notify(problem.message, title=f'{problem.source} {problem.severity}', timeout=12, markup=False)
             return
         if not editor.selection.is_empty:
             ide._set_status('No field or relation at the selection')
