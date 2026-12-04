@@ -32,6 +32,15 @@ _STALE_SECONDS = 60.0
 
 _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 
+DEFAULT_QUERY_TIMEOUT = 30
+MAX_QUERY_TIMEOUT = 3600
+
+
+def validate_query_timeout(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_QUERY_TIMEOUT:
+        raise ValueError(f"Enter a whole number from 1 to {MAX_QUERY_TIMEOUT:,} seconds.")
+    return value
+
 
 def data_directory() -> Path:
     """Resolve the user data directory without creating it."""
@@ -808,14 +817,20 @@ def _ai_usage(value: object) -> None:
 
 def _workspace_document(value: object) -> dict:
     if isinstance(value, dict):
-        value = {"pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {}, **value}
+        value = {"pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
+                 "protected_dbt_outputs": {}, **value}
     document = _record(value, {
         "version", "document", "document_id", "cursor", "source", "dialect", "sources",
         "active_view", "function_draft", "chats", "history", "pages", "explorer_tab", "source_workspaces", "ai_usage",
+        "protected_dbt_outputs",
     }, "workspace")
     if type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("unsupported workspace version (expected 1)")
     _ai_usage(document["ai_usage"])
+    protected = document["protected_dbt_outputs"]
+    if not isinstance(protected, dict) or any(not re.fullmatch(r"[0-9a-f]{64}", key) or enabled is not True
+                                              for key, enabled in protected.items()):
+        raise ValueError("invalid protected dbt outputs")
     if document["document"] is not None:
         _text(document["document"], "workspace document")
     for name in ("document_id", "source", "dialect"):
@@ -893,6 +908,16 @@ def _workspace_document(value: object) -> dict:
             workspace.setdefault("dbt_profiles_path", "")
             workspace.setdefault("dbt_target_override", "")
             workspace.setdefault("dbt_runtime_path", "")
+            if "query_timeout_seconds" in workspace:
+                workspace_fields.add("query_timeout_seconds")
+                validate_query_timeout(workspace["query_timeout_seconds"])
+            if "native_protected" in workspace:
+                workspace_fields.add("native_protected")
+                if type(workspace["native_protected"]) is not bool:
+                    raise ValueError("invalid native connection protection")
+            if "linked_postgres" in workspace:
+                workspace_fields.add("linked_postgres")
+                _text(workspace["linked_postgres"], "linked PostgreSQL workspace")
             if "dbt_preferences" in workspace:
                 workspace_fields.add("dbt_preferences")
                 prefs = workspace["dbt_preferences"]
@@ -1109,7 +1134,7 @@ def _merge_workspace(base, local, remote, recovered):
     result = dict(remote)
     result["pages"] = list(merged_pages.values())
     for field, combine in (("sources", None), ("chats", None), ("source_workspaces", _merge_state),
-                           ("ai_usage", _merge_counts)):
+                           ("ai_usage", _merge_counts), ("protected_dbt_outputs", None)):
         result[field] = _merge_records(base[field], local[field], remote[field], field, combine)
     result["history"] = _merge_history(base["history"], local["history"], remote["history"])
 
@@ -1160,6 +1185,7 @@ def _empty_workspace() -> dict:
         "source": "", "dialect": "", "sources": {}, "active_view": "workspace",
         "function_draft": None, "chats": {}, "history": [],
         "pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
+        "protected_dbt_outputs": {},
     }
 
 

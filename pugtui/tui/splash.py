@@ -26,11 +26,11 @@ _FULL = (
     ("....LFD..LKVDDKRAAAARKFFFMMNBBBNL", "WITH pug AS (SELECT 1 AS x)"),
     ("......F..LVDFDDFKRRRKFFLFDHMMNNNS", "SELECT x AS luna FROM pug;"),
     (".........FVVDDFMFKDFLFFFFLFHHMMLS", "SELECT whiskers FROM muzzle;"),
-    (".........LDVDDQVMQQQKFFFHKLFMMMLS", "SELECT smile FROM expression;"),
-    ("..........LFVDFQQTTQQQQQQQQFVHMLS", "SELECT chrome FROM silverwork;"),
-    ("...........HFVDFQttQTTTQTTTQQQQQQ", "SELECT tooth FROM grille ORDER BY tooth;"),
-    ("............HLFVFJJJtttQtttQTTQTT", "SELECT shine FROM chrome WHERE polished;"),
-    ("..............HLFDDDJJJJJJJQttQtt", "SELECT silver FROM teeth;"),
+    (".........LDVDDJQQQQQKFFFHKLFMMMLS", "SELECT smile FROM expression;"),
+    ("..........LFVDFJGQQTQQQQQQQFVHMLS", "SELECT chrome FROM silverwork;"),
+    ("...........HFVDFGGGtTQQtTQtTQQQQQ", "SELECT tooth FROM grille ORDER BY tooth;"),
+    ("............HLFVFFGGGGGGGGGGtTGtT", "SELECT shine FROM chrome WHERE polished;"),
+    ("..............HLFDDDJJJJJJJGGGGGG", "SELECT silver FROM teeth;"),
     (".................LDDDVVDFFFJJJJJJ", "SELECT joy FROM pug;"),
     ("........................LVDDDDDDV", "SELECT 'grin';"),
 )
@@ -43,19 +43,19 @@ _COMPACT = (
     ("LFVDKFRCPAMNBN", "SELECT glint FROM amber_eye;"),
     (".LF.KFRAAFMNBB", "/*    SELECT amber;     */"),
     ("..L..KFFLHMMMS", "SELECT flat_nose;"),
-    (".....KFQFHMHMS", "SELECT broad_nose;"),
-    ("......KtQTTQTQ", "SELECT silver"),
-    (".......KFttQtQ", "FROM grille;"),
-    (".........LFFJJ", "SELECT 1;"),
+    (".....KJQQFHMMS", "SELECT broad_nose;"),
+    ("......JGTQQQQQ", "SELECT silver"),
+    (".......GGGGtGT", "FROM grille;"),
+    (".........LJGGG", "SELECT 1;"),
 )
 _MINI = (
     ("...LFFF", "SELECT"),
     (".LDFLFD", "ink FROM"),
     ("LFRCFNN", "folded_velvet;"),
     (".KRAFNB", "SELECT amber"),
-    ("..KQMMS", "FROM eyes;"),
-    ("...TQtQ", "SELECT"),
-    ("....FJJ", "shine;"),
+    ("..KJQQS", "FROM eyes;"),
+    ("...GTQt", "SELECT"),
+    ("....GGG", "shine;"),
 )
 
 # Letter ink on underpaint. Cold reflected light picks out the folds of the
@@ -68,9 +68,10 @@ _INK = {key: Style.parse(colors) for key, colors in {
     "P": "#87939e on #12161b", "C": "bold #35465b on #dfedfc",
     "N": "#818b97 on #21262e", "B": "#5f6875 on #090b10",
     "M": "#9ba4ab on #3f444a", "S": "#6b7680 on #24292d",
-    "Q": "#957f86 on #241c22", "J": "#9a9294 on #383236",
-    "T": "bold #304353 on #c4d1d8", "t": "#dfebf0 on #566979",
-    "*": "bold #435766 on #ffffff", "+": "#475a69 on #e1eff4",
+    "Q": "#a1929c on #20191f", "J": "#a1999c on #3b3038",
+    "G": "#d3b9bd on #704d57",
+    "T": "bold #283946 on #a6b7c1", "t": "#e0e9ed on #627681",
+    "*": "bold #354754 on #d5e2e8", "+": "#263843 on #91a7b4",
 }.items()}
 
 type _Plate = tuple[tuple[str, str], ...]
@@ -122,10 +123,9 @@ def _portrait(width: int, height: int, frame: int = 0) -> Text:
     width = len(plate[0][0]) * 2
     glint = width // 4 + frame * width // 50
     for offset, x, metal in teeth:
-        # The bevel catches the moving reflection one column after the crown.
-        distance = abs(x + (metal == "t") - glint)
-        if distance <= 1:
-            image.stylize(_INK["*" if distance == 0 else "+"], offset, offset + 1)
+        # A narrow reflection crosses the crown, then its darker bevel.
+        if x + (metal == "t") == glint:
+            image.stylize(_INK["*" if metal == "T" else "+"], offset, offset + 1)
     return image
 
 

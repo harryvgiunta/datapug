@@ -34,7 +34,7 @@ from pugtui.credentials import CredentialError
 from pugtui.dbt import DbtError, DbtProject, has_query_jinja
 from pugtui.dbt_files import DbtFiles
 from pugtui.dbt_preferences import DbtPreferences
-from pugtui.dbt_profiles import DbtTargetSettings
+from pugtui.dbt_profiles import DbtTarget, DbtTargetSettings
 
 from pugtui.engine import (
     DataSource, EngineError, add_d1_source, add_parquet_source, add_postgres_source,
@@ -48,7 +48,10 @@ from pugtui.sql import (
     lex_sql, line_column, open_tables, parse_parameters, parse_sql, quote_identifier,
     relation_parts, statement_ranges, statement_spans, validate_function,
 )
-from pugtui.storage import AI_TOKEN_FIELDS, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage
+from pugtui.storage import (
+    AI_TOKEN_FIELDS, DEFAULT_QUERY_TIMEOUT, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage,
+    validate_query_timeout,
+)
 from pugtui.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
 
 PREVIEW_ROW_CAP = 10000
@@ -522,6 +525,57 @@ class Session:
     def dbt_runtime_path(self) -> str:
         state = self.workspace["source_workspaces"].get(self.source_key(), {})
         return state.get("dbt_runtime_path", "")
+
+    def native_protected(self, source: DataSource | None = None) -> bool:
+        source = self.source if source is None else source
+        return self.workspace["source_workspaces"].get(self._source_identity(source), {}).get("native_protected", False)
+
+    def native_destination(self) -> str:
+        source = self.source
+        if self.source_key().startswith("dbt:"):
+            return "none (project-only workspace)"
+        if source.dialect != "postgres":
+            return source.display
+        profile = source.postgres or self.saved_source_profile(source.id) or {}
+        return self.postgres_destination(profile)
+
+    @staticmethod
+    def postgres_destination(profile: dict) -> str:
+        def field(name: str) -> str:
+            value = profile.get(name)
+            return value if isinstance(value, str) and value.isprintable() else "unknown"
+        return f"database {field('database')} · schema {field('schema')} · login role {field('user')}"
+
+    def check_dbt_dispatch(self, target: DbtTarget | None) -> None:
+        if target and target.protection_key in self.workspace["protected_dbt_outputs"]:
+            raise DbtError(f"PROTECTED dbt target {target.name!r}: command blocked. "
+                           "Project macros and hooks cannot be guaranteed read-only. Choose an unprotected target.")
+
+    def project_postgres_choices(self) -> dict[str, tuple[str, str]]:
+        choices = {}
+        labels: set[str] = set()
+        duplicates: set[str] = set()
+        for label, source_id, dialect in self._source_choices():
+            if dialect != "postgres":
+                continue
+            source = self.sources.get(source_id)
+            profile = source.postgres if source and source.kind == "postgres-live" else self.saved_source_profile(source_id)
+            if not profile or not profile.get("database") or not profile.get("host"):
+                continue
+            key = self.source_key(source_id)
+            display = label.replace(profile["host"], "[host]")
+            if secret := profile.get("password"):
+                display = display.replace(secret, "[redacted]")
+            caption = f"{display} · {self.postgres_destination(profile)}"
+            if caption in labels:
+                duplicates.add(caption)
+            labels.add(caption)
+            choices[key] = (caption, source_id)
+        for key, (caption, source_id) in choices.items():
+            if caption in duplicates:
+                fingerprint = sha256(key.encode("utf-8")).hexdigest()[:8]
+                choices[key] = (f"{caption} · workspace {fingerprint}", source_id)
+        return choices
 
     def dbt_project(self, directory: str, source: DataSource | None = None) -> DbtProject:
         source = self.source if source is None else source
@@ -1598,7 +1652,8 @@ class Session:
             sql = function_query(fn, args_text, functions, dialect=source.dialect)
         except SqlError as exc:
             return RunOutcome(status=str(exc), error=str(exc))
-        return self._run_statement(sql, f"SELECT * FROM {fn.name}({args_text})", record=False, source=source)
+        return self._run_statement(sql, f"SELECT * FROM {fn.name}({args_text})", record=False, source=source,
+                                   readonly=self.native_protected(source))
 
     @property
     def cached_value_columns(self) -> int:
@@ -1831,7 +1886,7 @@ class Session:
             raise EngineError("Select one read-only query to explain.")
         if cancel_event.is_set():
             raise EngineError("Query planning cancelled")
-        result = explain_sql(source, document.statements[0])
+        result = explain_sql(source, document.statements[0], timeout=self.query_timeout(source))
         if cancel_event.is_set():
             raise EngineError("Query planning cancelled")
         return result
@@ -1859,6 +1914,8 @@ class Session:
         if self.sources.get(source.id) is not source:
             message = "Run target changed; nothing was executed"
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
+        if self.native_protected(source):
+            paged_read = True  # Even an explicit driver-native Run must require one guarded read.
         dbt_edits: list[SQLEdit] = []
         try:
             native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview, edits=dbt_edits)
@@ -1944,6 +2001,29 @@ class Session:
                 break
         return outcomes
 
+    def has_query_timeout_setting(self) -> bool:
+        source = self.source
+        return source.kind == "postgres-live" or (source.dialect == "postgres" and bool(source.connection_key)
+                                                   and not self.source_key().startswith("dbt:"))
+
+    def query_timeout(self, source: DataSource) -> int:
+        if source.dialect != "postgres":
+            return DEFAULT_QUERY_TIMEOUT
+        state = self.workspace["source_workspaces"].get(self._source_identity(source), {})
+        return state.get("query_timeout_seconds", DEFAULT_QUERY_TIMEOUT)
+
+    def set_query_timeout(self, source: DataSource, seconds: int) -> None:
+        value = validate_query_timeout(seconds)
+        if source is not self.source or not self.has_query_timeout_setting():
+            raise ValueError("Select the original PostgreSQL workspace before changing its timeout.")
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            key = self._source_identity(source)
+            state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+            states[key] = {**state, "query_timeout_seconds": value}
+            self.stage_workspace(source_workspaces=states)
+        self.flush_workspace()
+
     def has_result_source(self, page: ResultPage | None) -> bool:
         return page is not None and page.source is self.source and self.source_connected()
 
@@ -1951,7 +2031,7 @@ class Session:
         """Export the tab's expanded read, never the editor, script or a replacement source."""
         if not self.has_result_source(page):
             raise EngineError("Full export requires the result's original connection")
-        return export_query_csv(page.source, page.sql, output, d1_page_size=page.size)
+        return export_query_csv(page.source, page.sql, output, d1_page_size=page.size, timeout=self.query_timeout(page.source))
 
     def result_page(self, previous: RunOutcome, direction: int) -> RunOutcome:
         """Re-read one page on demand, never the editor, script or a replacement source."""
@@ -1974,7 +2054,8 @@ class Session:
             value_epoch = self.value_cache_epoch if self.value_cache_enabled else None
             value_limit = self.value_cache_limit
         try:
-            result = execute_sql(source, sql, max_rows=size, readonly=readonly, offset=offset, page_reads=page_reads)
+            result = execute_sql(source, sql, max_rows=size, readonly=readonly, offset=offset, page_reads=page_reads,
+                                 timeout=self.query_timeout(source))
         except Exception as exc:
             message = self.execution_error(exc)
             diagnostic = None

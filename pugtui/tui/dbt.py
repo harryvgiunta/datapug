@@ -93,6 +93,7 @@ class DbtRunScreen(DbtDialog):
         Binding("f8", "cancel", "Cancel dbt", show=False),
         Binding("ctrl+enter", "submit_run", "Run dbt", show=False),
         Binding("ctrl+r", "rerun", "Rerun selection", show=False),
+        Binding("ctrl+g", "investigate", "Investigate test", show=False),
     ]
     DEFAULT_CSS = """
     DbtRunScreen #dbt-run-nodes { max-height: 14; }
@@ -107,7 +108,8 @@ class DbtRunScreen(DbtDialog):
     def __init__(self, prepare: Callable[[str], DbtRun] | None, *, sql_source: str,
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
                  can_rerun: bool = True, compile_reason: str = "", run_label: str = "",
-                 vars_override: str = "", stale_reason: str = "", model_guard: Callable[[], bool] | None = None) -> None:
+                 vars_override: str = "", stale_reason: str = "", model_guard: Callable[[], bool] | None = None,
+                 investigate: Callable[[DbtRun, DbtNodeResult], None] | None = None) -> None:
         super().__init__()
         if prepare is None and completed is None:
             raise ValueError("DbtRunScreen needs a command or a completed result.")
@@ -121,6 +123,7 @@ class DbtRunScreen(DbtDialog):
         self._run_label = run_label
         self._vars_override = vars_override
         self._model_guard = model_guard
+        self._investigate = investigate
         self._reviewed: DbtRun | None = None
         self._approval = asyncio.Event() if compile_reason else None
         self._prepared: DbtRun | None = None
@@ -154,6 +157,9 @@ class DbtRunScreen(DbtDialog):
                                tooltip="Rerun the same selection")
                 rerun.display = False
                 yield rerun
+                inspect = Button("Investigate test", id="dbt-investigate", compact=True)
+                inspect.display = False
+                yield inspect
             help_text = Static("", id="dbt-run-help", markup=False)
             help_text.display = False
             yield help_text
@@ -291,6 +297,8 @@ class DbtRunScreen(DbtDialog):
         button.label = "Close"
         button.disabled = False
         self.query_one("#dbt-run-rerun", Button).display = self._can_rerun
+        self.query_one("#dbt-investigate", Button).display = bool(self._investigate and not self._stale_reason
+                                                                 and any(n.evidence for n in self._result_nodes))
         if self._result_nodes:
             self._show_nodes(0)
             if self.app.screen is self:
@@ -327,6 +335,17 @@ class DbtRunScreen(DbtDialog):
         help_text.display = True
         instruction = "Enter changes pages." if self._stale_reason else "Enter opens nodes with a local file (↳) or changes pages."
         help_text.update(f"Nodes {first + 1}–{stop} of {len(self._result_nodes)} · {instruction}")
+
+    @on(Button.Pressed, "#dbt-investigate")
+    def action_investigate(self) -> None:
+        listing = self.query_one("#dbt-run-nodes", OptionList)
+        if self._stale_reason or not self._selection or not self._selection.run or not self._investigate:
+            return
+        option = listing.get_option_at_index(listing.highlighted).id if listing.highlighted is not None else None
+        if option and option.isdecimal() and (node := self._result_nodes[int(option)]).evidence:
+            self._investigate(self._selection.run, node)
+        else:
+            self._message("Select a local failed data test from this invocation to investigate.")
 
     @on(OptionList.OptionSelected, "#dbt-run-nodes")
     def _open_node(self, event: OptionList.OptionSelected) -> None:
@@ -472,7 +491,7 @@ class DBTScreen(DbtDialog):
         default = profile.default or "templated or invalid"
         try:
             target = profile.select(settings.override)
-            resolved = f"dbt target: {target.profile} / {target.name}"
+            resolved = f"dbt target: {target.destination}"
         except DbtError as exc:
             resolved = str(exc)
         status.update(f"{resolved}\nProfile default: {default} · Outputs: {outputs}"
@@ -719,43 +738,61 @@ class DbtRunOptions:
     state_path: str
     defer: bool
     vars_override: str = field(default="", repr=False)
+    select: str = ""
+    exclude: str = ""
 
 
 class DbtRunOptionsScreen(DbtDialog):
-    """Choose an explicit dbt command and a selector defined in selectors.yml."""
+    """Review a real dbt list result before running its selection."""
 
     DEFAULT_CSS = """
-    DbtRunOptionsScreen #dbt-run-options-state { margin-bottom: 1; }
-    DbtRunOptionsScreen #dbt-run-options-vars { height: 5; margin: 0; }
+    DbtRunOptionsScreen #dbt-run-options-fields { height: auto; }
+    DbtRunOptionsScreen #dbt-run-options-vars { height: 4; margin: 0; }
+    DbtRunOptionsScreen #dbt-run-options-nodes { height: 12; }
     DbtRunOptionsScreen .dbt-buttons Button { width: 1fr; min-width: 0; }
     """
     _COMMANDS: tuple[DbtModelCommand, ...] = ("run", "build", "test")
 
-    def __init__(self, home: str) -> None:
+    def __init__(self, home: str, prepare: Callable[[DbtRunOptions], DbtRun], guard: Callable[[DbtRun], None]) -> None:
         super().__init__()
         self.home = home
         self._selectors: tuple[str, ...] = ()
+        self.prepare = prepare
+        self.guard = guard
+        self.reviewed: DbtRun | None = None
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
-            yield Static("Run a named dbt selection")
-            yield Static("Command")
-            yield Select(((command.title(), command) for command in self._COMMANDS), value="build",
-                         allow_blank=False, id="dbt-run-options-command")
-            yield Static("Named selector from selectors.yml")
-            yield Select([], prompt="Choose a named selector", id="dbt-run-options-selector", disabled=True)
-            yield Static("Local state directory (optional)")
-            yield Input(placeholder="Absolute path or relative to the dbt project", id="dbt-run-options-state")
-            yield Static("Defer to the state directory (requires manifest.json)")
-            yield Switch(animate=False, id="dbt-run-options-defer")
-            yield Static("Variable overrides (--vars) · optional YAML mapping. Do not enter secrets.", markup=False)
-            yield DraftTextArea(id="dbt-run-options-vars")
+            yield Static("dbt selection")
+            with Vertical(id="dbt-run-options-fields"):
+                yield Select(((c.title(), c) for c in self._COMMANDS), value="build",
+                             allow_blank=False, id="dbt-run-options-command")
+                yield Select([], prompt="Ad hoc selection (or choose a named selector)",
+                             id="dbt-run-options-selector", disabled=True)
+                yield Static("Select · space = union, comma = intersection")
+                yield Input(placeholder="state:modified+ tag:daily", max_length=4096, id="dbt-run-options-select")
+                yield Static("Exclude")
+                yield Input(placeholder="tag:slow", max_length=4096, id="dbt-run-options-exclude")
+                yield Static("Local state directory (optional)")
+                yield Input(placeholder="Absolute or project-relative path", id="dbt-run-options-state")
+                yield Static("Defer to state manifest")
+                yield Switch(animate=False, id="dbt-run-options-defer")
+                yield Static("--vars · optional YAML mapping; omitted from copied commands", markup=False)
+                yield DraftTextArea(id="dbt-run-options-vars")
+            yield Static("", id="dbt-run-options-summary", markup=False)
+            yield OptionList(id="dbt-run-options-nodes", markup=False)
             yield Static("", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
-                yield Button("Run Selection", variant="primary", id="dbt-run-options-run", disabled=True, compact=True)
-                yield Button("Close", id="dbt-close", compact=True)
+                yield Button("Preview nodes", id="dbt-run-options-preview", variant="primary", compact=True)
+                yield Button("Edit selection", id="dbt-run-options-edit", compact=True)
+                yield Button("Copy CLI", id="dbt-run-options-copy", compact=True)
+                yield Button("Run selection", id="dbt-run-options-run", variant="primary", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
 
     def on_mount(self) -> None:
+        # The worker disables this button while busy; accept a retry as soon as validation returns.
+        self.query_one("#dbt-run-options-preview", Button).active_effect_duration = 0
+        self._set_review(False)
         try:
             self._selectors = dbt_named_selectors(self.home)
         except DbtError as exc:
@@ -764,42 +801,105 @@ class DbtRunOptionsScreen(DbtDialog):
         except OSError:
             self._message("Cannot read selectors.yml. Check the project and file permissions.")
             return
-        if not self._selectors:
-            self._message("No named selectors found. Add a selector to selectors.yml and reopen this dialog.")
+        if self._selectors:
+            selector = self.query_one("#dbt-run-options-selector", Select)
+            selector.set_options((Text(name), name) for name in self._selectors)
+            selector.disabled = False
+
+    def _set_review(self, review: bool) -> None:
+        for name in ("summary", "nodes", "edit", "copy", "run"):
+            self.query_one(f"#dbt-run-options-{name}").display = review
+        for name in ("fields", "preview"):
+            self.query_one(f"#dbt-run-options-{name}").display = not review
+
+    @on(Button.Pressed, "#dbt-run-options-preview")
+    def _preview(self) -> None:
+        command = self.query_one("#dbt-run-options-command", Select).value
+        selector = self.query_one("#dbt-run-options-selector", Select).value
+        select = self.query_one("#dbt-run-options-select", Input).value
+        exclude = self.query_one("#dbt-run-options-exclude", Input).value
+        named = selector if isinstance(selector, str) else ""
+        if not (named or select.strip() or exclude.strip()):
+            self._message("Enter a selection or exclusion, or choose a named selector.")
             return
-        selector = self.query_one("#dbt-run-options-selector", Select)
-        selector.set_options((Text(name), name) for name in self._selectors)
-        selector.disabled = False
-        self.query_one("#dbt-run-options-run", Button).disabled = False
-        selector.focus()
+        if command not in self._COMMANDS:
+            return
+        options = DbtRunOptions(command, named, self.query_one("#dbt-run-options-state", Input).value.strip(),
+                                self.query_one("#dbt-run-options-defer", Switch).value,
+                                self.query_one("#dbt-run-options-vars", DraftTextArea).text, select, exclude)
+        self.query_one("#dbt-run-options-preview", Button).disabled = True
+        self.query_one("#dbt-run-options-fields").disabled = True
+        self._message("Listing nodes with dbt. No models are being run.")
+        self.run_worker(self._list(options), exclusive=True)
+
+    async def _list(self, options: DbtRunOptions) -> None:
+        try:
+            run = await asyncio.to_thread(self.prepare, options)
+            self.guard(run)
+            nodes, total = await run.list_nodes()
+        except (DbtError, OSError) as exc:
+            self._message(str(exc) if isinstance(exc, DbtError) else "Cannot read the project or create temporary dbt output.")
+        else:
+            self.reviewed = run
+            self._set_review(True)
+            selection = (f"--selector {run.named_selector}" if run.named_selector else
+                         f"--select {run.selector}" if run.selector else "all nodes")
+            if run.exclude:
+                selection += " --exclude " + " ".join(run.exclude)
+            self.query_one("#dbt-run-options-summary", Static).update(
+                f"dbt {run.verb} · {selection}\nTarget: {run.target.destination if run.target else 'unresolved'}\n"
+                f"Project: {run.root}\nRuntime: {run.runtime.label}\nState: {run.state_path or 'none'} · "
+                f"defer: {'on' if run.defer else 'off'}\n{total:,} selected node(s)" +
+                (f" · showing first {len(nodes):,}" if len(nodes) < total else "") +
+                "\ndbt evaluates the selection again at execution.")
+            self.query_one("#dbt-run-options-nodes", OptionList).set_options(Option(Text(node)) for node in nodes)
+            self.query_one("#dbt-run-options-run", Button).disabled = not total
+            self._message(("Variable overrides applied. Copy CLI omits --vars; supply it privately. " if run.vars_override else "")
+                          + "Run selection executes the command and its project hooks on this dbt target.")
+        finally:
+            if self.is_mounted:
+                self.query_one("#dbt-run-options-preview", Button).disabled = False
+                self.query_one("#dbt-run-options-fields").disabled = False
+
+    @on(Button.Pressed, "#dbt-run-options-edit")
+    def _edit(self) -> None:
+        self.reviewed = None
+        self._set_review(False)
+        self._message("")
+        self.query_one("#dbt-run-options-select", Input).focus()
+
+    @on(Button.Pressed, "#dbt-run-options-copy")
+    def _copy_command(self) -> None:
+        if run := self.reviewed:
+            self.app.copy_to_clipboard(run.selection_command())
+            self._message("CLI command copied for the same project environment. " +
+                          ("--vars was omitted; supply its value privately." if run.vars_override else "No credentials copied."))
 
     @on(Button.Pressed, "#dbt-run-options-run")
     def _submit(self) -> None:
-        command = self.query_one("#dbt-run-options-command", Select).value
-        selector_input = self.query_one("#dbt-run-options-selector", Select)
-        selector = selector_input.value
-        if not isinstance(selector, str) or selector not in self._selectors:
-            self._message("Choose a named selector from selectors.yml.")
-            selector_input.focus()
-            return
-        if command not in self._COMMANDS:
-            self._message("Choose Run, Build or Test.")
-            return
-        state_input = self.query_one("#dbt-run-options-state", Input)
-        state_path = state_input.value.strip()
-        defer = self.query_one("#dbt-run-options-defer", Switch).value
-        if defer and not state_path:
-            self._message("Defer requires a local state directory containing manifest.json.")
-            state_input.focus()
-            return
-        vars_input = self.query_one("#dbt-run-options-vars", DraftTextArea)
-        try:
-            vars_override = validate_run_vars(vars_input.text)
-        except DbtError as exc:
-            self._message(str(exc))
-            vars_input.focus()
-            return
-        self.dismiss(DbtRunOptions(command, selector, state_path, defer, vars_override))
+        if self.reviewed is not None:
+            self.dismiss(self.reviewed)
+
+
+class DbtDepsScreen(DbtDialog):
+    def __init__(self, run: DbtRun) -> None:
+        super().__init__()
+        self.plan = run
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static("Install dbt dependencies?")
+            yield Static(f"Project: {self.plan.root}\nRuntime: {self.plan.runtime.label}\n"
+                         f"Package directory (replaced): {self.plan.artifact_dir}\n"
+                         "dbt deps can download code from registries or Git and write package-lock.yml. "
+                         "Install only dependencies you trust. No database target is used.", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close", compact=True)
+                yield Button("Install packages", id="dbt-deps-install", variant="primary", compact=True)
+
+    @on(Button.Pressed, "#dbt-deps-install")
+    def _install(self) -> None:
+        self.dismiss(self.plan)
 
 
 class DbtPortScreen(DbtDialog):
@@ -1113,7 +1213,8 @@ class DbtExplorer(Vertical):
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
             ("dbt-move-model", "Move Model"), ("rename", "Rename Open Model"),
             ("compile-project", "Compile Project"),
-            ("debug", "Debug dbt Connection"), ("selection", "Run Named dbt Selection"),
+            ("debug", "Debug dbt Connection"), ("selection", "Preview & Run dbt Selection"),
+            ("deps", "Install dbt Packages (deps)"),
             ("results", "Show Last dbt Results"),
             ("vars", "Edit Project Variables"),
             ("docs", "Generate & Serve Documentation"), ("stop-docs", "Stop Documentation Server"),
@@ -1258,6 +1359,8 @@ class DbtExplorer(Vertical):
             self.ide.action_dbt_debug()
         elif value == "selection":
             self.ide.action_dbt_selection()
+        elif value == "deps":
+            self.ide.action_dbt_deps()
         elif value == "results":
             self.ide.action_dbt_results()
         elif value == "vars":

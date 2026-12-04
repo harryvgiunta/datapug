@@ -1,0 +1,39 @@
+name: Release PugTUI
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.11.13'
+      - name: Build the tagged distribution
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(uv version --short)"
+          uv lock --check
+          uv build --no-sources
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
+      - name: Install and launch outside the checkout
+        run: |
+          export UV_TOOL_BIN_DIR="$RUNNER_TEMP/pugtui-bin"
+          uv tool install --python 3.13 "$GITHUB_WORKSPACE"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          test "$("$UV_TOOL_BIN_DIR/pugtui" --version)" = "PugTUI ${GITHUB_REF_NAME#v}"
+          "$UV_TOOL_BIN_DIR/pugtui" --help
+      - name: Publish verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes --title "PugTUI ${GITHUB_REF_NAME#v}"

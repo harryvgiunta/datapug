@@ -24,6 +24,7 @@ from pugtui.ai.client import AIConfig
 from pugtui.ai.config import import_yolo_config
 from pugtui.credentials import CredentialError
 from pugtui.keybindings import key_identity, key_label, validate_completion_key
+from pugtui.storage import MAX_QUERY_TIMEOUT
 from pugtui.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
@@ -225,7 +226,7 @@ class SettingsScreen(ModalScreen[None]):
         if formatting.display:
             return
         descriptions = {
-            "general": "Control the startup entry screen and default query rows. Row changes require Save in the editor.",
+            "general": "Startup, result page size, and the active PostgreSQL workspace's manual query timeout.",
             "menus": "Show or hide workspace panes without changing your document.",
             "theme": "Choose a palette with Enter or a click. Colors change immediately and are saved for next time. "
                      "Nord is the default palette.",
@@ -381,6 +382,9 @@ class SettingsScreen(ModalScreen[None]):
                 "0 · safe 10,000-row preview cap", "default-rows"),
             Row("Entry screen", "on · shown at next startup" if self.session.entry_screen else
                 "off · open workspace directly", "entry-screen"),
+            (Row("Max query timeout", f"{self.session.query_timeout(self.session.source)} seconds · this PostgreSQL workspace",
+                 "query-timeout") if self.session.has_query_timeout_setting() else
+             Row("Max query timeout", "Select a PostgreSQL connection to set its timeout")),
         ]
 
     # -- acting -------------------------------------------------------------
@@ -470,6 +474,13 @@ class SettingsScreen(ModalScreen[None]):
                 self.action_details()
 
             self.app.push_screen(DefaultRowsScreen(self.ide), rows_saved)
+            return
+        elif row.action == "query-timeout":
+            def timeout_saved(_) -> None:
+                self._draw(event.option_index)
+                self.action_details()
+
+            self.app.push_screen(QueryTimeoutScreen(self.ide), timeout_saved)
             return
         elif row.action == "completion-key":
             binding = next(binding for binding in EditorPane.BINDINGS if binding.id == row.value)
@@ -681,6 +692,52 @@ class DefaultRowsScreen(ModalScreen[None]):
         self.dismiss(None)
 
     @on(Button.Pressed, "#rows-settings-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class QueryTimeoutScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    QueryTimeoutScreen { align: center middle; }
+    #query-time-settings { width: 68; max-width: 100%; height: auto; max-height: 100%; padding: 1 2;
+                           background: $surface; border: round $accent; }
+    #query-time-settings Horizontal { height: auto; margin-top: 1; }
+    #query-time-error { color: $error; height: auto; }
+    """
+
+    def __init__(self, ide: "PugTUIApp") -> None:
+        super().__init__()
+        self.session = ide.session
+        self.source = ide.session.source
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="query-time-settings"):
+            yield Static(f"Max query timeout · {self.source.display}", markup=False)
+            yield Static(f"Seconds per manual PostgreSQL statement (1–{MAX_QUERY_TIMEOUT:,})")
+            yield Input(str(self.session.query_timeout(self.source)), type="integer", id="query-timeout")
+            yield Static("Applies to Run, result pages and full CSV export. Server limits can be shorter.")
+            yield Static("", id="query-time-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="query-time-save", variant="primary")
+                yield Button("Cancel", id="query-time-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    @on(Button.Pressed, "#query-time-save")
+    @on(Input.Submitted, "#query-timeout")
+    def _save(self) -> None:
+        field = self.query_one(Input)
+        try:
+            self.session.set_query_timeout(self.source, int(field.value or "0"))
+        except ValueError as exc:
+            self.query_one("#query-time-error", Static).update(str(exc))
+            field.focus()
+            return
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#query-time-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 

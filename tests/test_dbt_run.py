@@ -405,3 +405,114 @@ def test_event_stream_discards_oversized_and_incomplete_lines(monkeypatch):
         return [line async for line in runtime._lines(stream)]
 
     assert asyncio.run(lines()) == [b"valid"]
+
+
+@pytest.mark.parametrize("value", ["tag:orders --full-refresh", "-s", "tag:orders\n--debug", "x;echo", "a" * 513,
+                                   " ".join(["tag:x"] * 65)])
+@pytest.mark.parametrize("option", ["select", "exclude"])
+def test_adhoc_selection_refuses_options_and_unbounded_tokens(project, value, option):
+    with pytest.raises(DbtError, match="selection tokens"):
+        _plan(project, "build", model=False, **{option: value})
+
+
+def test_adhoc_preview_preserves_state_and_redacts_cli(project, monkeypatch):
+    directory = project / "it's a state dir"
+    directory.mkdir()
+    (directory / "manifest.json").write_text(json.dumps({"metadata": {"dbt_schema_version": _MANIFEST_SCHEMA}, "nodes": {}}))
+    plan = _plan(project, "build", model=False, select="state:modified+ +tag:daily", exclude="tag:slow tag:skip",
+                 state_path=directory.name, defer=True, vars_override="{token: private-value}")
+
+    async def execute(actual, args, events):
+        assert actual is plan and "list" in args and "build" not in args and "--defer" in args
+        for flag in ("--profile", "--target", "--profiles-dir", "--state", "--vars", "--project-dir"):
+            assert args[args.index(flag) + 1] == plan.args[plan.args.index(flag) + 1]
+        assert args[args.index("--select") + 1:args.index("--exclude")] == ("state:modified+", "+tag:daily")
+        assert args[args.index("--exclude") + 1:args.index("--output")] == ("tag:slow", "tag:skip")
+        assert args[args.index("--target-path") + 1] != str(plan.artifact_dir)
+        _event(events, "MainReportVersion", "A001")
+        _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": "model.demo.wrong"}), invocation=_OLD)
+        _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": "model.demo.report"}))
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    assert asyncio.run(plan.list_nodes()) == (("model.demo.report",), 1)
+    command = plan.selection_command()
+    assert "build" in command and "state:modified+" in command and "tag:slow" in command
+    assert "private-value" not in repr(plan) and "private-value" not in command and "--vars" not in command
+    if os.name == "nt":
+        assert command.startswith("& '") and "it''s a state dir" in command
+    else:
+        import shlex
+        assert shlex.split(command) == [*plan.runtime.argv, *replace(plan, vars_override="").args]
+    with pytest.raises(DbtError, match="either a named"):
+        _plan(project, "build", model=False, named_selector="daily", exclude="tag:slow")
+
+
+def test_adhoc_real_dbt_list_without_warehouse(project):
+    (project / "dbt_project.yml").write_text("name: demo\nprofile: demo\nversion: '1.0.0'\nconfig-version: 2\n")
+    (project / "profiles.yml").write_text(
+        "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: 127.0.0.1, port: 9, user: dev, "
+        "password: local, dbname: offline, schema: analytics, threads: 1}\n")
+    (project / _MODEL).write_text("{{ config(tags=['daily']) }} select 1 as id")
+    (project / "models/slow.sql").write_text("{{ config(tags=['daily', 'slow']) }} select 2 as id")
+    plan = _plan(project, "run", model=False, select="tag:daily", exclude="tag:slow")
+    assert asyncio.run(plan.list_nodes()) == (("model.demo.report",), 1)
+    assert not plan.artifact_dir.exists() and not plan.log_dir.exists()
+
+
+@pytest.mark.parametrize("command,artifact", [("build", "run_results.json"), ("compile-project", "manifest.json"),
+                                               ("compile", "manifest.json")])
+def test_oversized_verified_artifact_not_read(project, monkeypatch, command, artifact):
+    plan = _plan(project, command, model=command != "compile-project")
+    original_open = Path.open
+    oversized = plan.artifact_dir / artifact
+
+    async def execute(actual, args, events):
+        _artifacts(actual)
+        with oversized.open("wb") as handle:
+            handle.truncate(runtime._MAX_ARTIFACT + 1)
+        _event(events, "MainReportVersion", "A001")
+
+        def guarded_open(path, *args, **kwargs):
+            assert path != oversized, "must reject by stat, not load an oversized file"
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", guarded_open)
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    result = asyncio.run(plan.execute())
+    assert artifact in result.message and "32 MiB" in result.message and "again" not in result.message
+    assert not result.artifact_revision and not result.nodes and not result.compiled_sql
+
+
+@pytest.mark.parametrize("directory", [".", "models", "../outside", ".git", "{{ env_var('WHERE') }}"])
+def test_deps_refuses_unsafe_install_directory(project, directory):
+    (project / "dbt_project.yml").write_text("name: demo\npackages-install-path: " + json.dumps(directory))
+    with pytest.raises(DbtError):
+        _plan(project, "deps", model=False)
+
+
+def test_deps_installs_local_package_without_profile(project, monkeypatch):
+    (project / "profiles.yml").unlink()
+    (project / "dbt_project.yml").write_text("name: demo\nversion: '1.0.0'\nconfig-version: 2\n")
+    (project / "packages.yml").write_text("packages:\n  - local: vendor/local_demo\n")
+    vendor = project / "vendor/local_demo"
+    vendor.mkdir(parents=True)
+    (vendor / "dbt_project.yml").write_text("name: local_demo\nversion: '1.0.0'\nconfig-version: 2\n")
+    monkeypatch.setenv("DBT_DOWNLOADS_DIR", str(project.parent / "unreviewed"))
+    plan = _plan(project, "deps", model=False)
+    assert not plan.target and "--target" not in plan.args and "--profiles-dir" not in plan.args
+    assert "DBT_DOWNLOADS_DIR" not in plan._env() and not plan.artifact_dir.exists()
+    result = asyncio.run(plan.execute())
+    assert result.exit_code == 0, result.message
+    assert (plan.artifact_dir / "local_demo/dbt_project.yml").is_file() and (project / "package-lock.yml").is_file()
+
+
+def test_deps_refuses_hardlinked_lockfile(project):
+    outside = project.parent / "outside.yml"
+    outside.write_text("untouched")
+    (project / "package-lock.yml").hardlink_to(outside)
+    with pytest.raises(DbtError, match="not links"):
+        _plan(project, "deps", model=False)
+    assert outside.read_text() == "untouched"

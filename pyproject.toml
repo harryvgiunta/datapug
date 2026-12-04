@@ -1,7 +1,8 @@
 [project]
 name = "pugtui"
 version = "0.1.0"
-description = "A keyboard-first PostgreSQL and Cloudflare D1 terminal IDE with DuckDB for local Parquet"
+description = "A terminal IDE for dbt and native PostgreSQL, with Cloudflare D1 and local Parquet support"
+keywords = ["dbt", "postgresql", "sql", "tui"]
 requires-python = ">=3.13"
 readme = "README.md"
 license = "MIT"
@@ -29,9 +30,9 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/harryvgiunta/pgtui"
-Issues = "https://github.com/harryvgiunta/pgtui/issues"
-Contributing = "https://github.com/harryvgiunta/pgtui/blob/main/CONTRIBUTING.md"
+Repository = "https://github.com/harryvgiunta/pugtui"
+Issues = "https://github.com/harryvgiunta/pugtui/issues"
+Contributing = "https://github.com/harryvgiunta/pugtui/blob/main/CONTRIBUTING.md"
 
 [project.scripts]
 pugtui = "pugtui.tui.app:main"

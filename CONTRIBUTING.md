@@ -14,7 +14,7 @@ and focused code contributions are welcome. You do not need to contribute code t
   and understandable, credential-safe error hints.
 - Add a regression for a real user-visible bug that existing tests do not cover.
 
-Check [open issues](https://github.com/harryvgiunta/pgtui/issues) before starting.
+Check [open issues](https://github.com/harryvgiunta/pugtui/issues) before starting.
 For a large change or a new backend, open an issue to discuss it first. The current
 scope is deliberately PostgreSQL, local Parquet through DuckDB, and Cloudflare D1.
 Do not restore the old query DSL, generic database adapters, or a local SQLite-file source.
@@ -36,8 +36,7 @@ Use a restricted database role: manual SQL can modify data and schema.
 
 ## Local setup
 
-Install Python 3.13+ and [uv](https://docs.astral.sh/uv/). From the root of a
-checkout of the `PugTUI` branch, run:
+Install Python 3.13+ and [uv](https://docs.astral.sh/uv/). From the checkout, run:
 
 ```sh
 uv sync --locked
@@ -56,6 +55,12 @@ in your pull request:
 uv run --locked pytest -q
 uv build
 ```
+
+To verify installation outside the source tree, install the wheel in `dist/`
+with `uv tool install --python 3.13 <wheel-path>` and run `pugtui --version`
+from another directory. A maintainer's `vX.Y.Z` tag matching `pyproject.toml`
+builds the wheel and source archive, checks the installed launcher, and attaches
+both distributions and `SHA256SUMS` to a GitHub release. It does not publish to PyPI.
 
 For IntelliSense changes, run `uv run --locked pytest -q -m intellisense`.
 This covers native scopes and ranking, dbt argument and suffix edits, and actual

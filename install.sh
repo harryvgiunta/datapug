@@ -97,4 +97,4 @@ if [ "$#" -gt 0 ]; then
     if probe_keyring; then exit 0; fi
 fi
 
-die 'Native keyring still unavailable. Start a user D-Bus session (dbus-run-session -- sh if needed), unlock GNOME Keyring there, then run sh install.sh --check --with-keyring and PUGTUI in that shell. See the headless Linux setup in README.md.'
+die 'Native keyring still unavailable. Start a user D-Bus session (dbus-run-session -- sh if needed), unlock GNOME Keyring there, then run sh install.sh --check --with-keyring and PUGTUI in that shell. See the headless Linux setup in GUIDE.md.'

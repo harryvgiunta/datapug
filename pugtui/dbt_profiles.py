@@ -36,6 +36,18 @@ class DbtTarget:
     adapter: str
     database: str
     profile_revision: bytes = field(repr=False)
+    schema: str = ""
+
+    @property
+    def destination(self) -> str:
+        return (f"{self.profile} / {self.name} · database {self.database or 'unknown'}"
+                f" · schema {self.schema or 'unknown'}")
+
+    @property
+    def protection_key(self) -> str:
+        # Bind a policy to the selected profiles.yml output, not a host or a display label.
+        identity = "\0".join((os.path.normcase(str(self.profiles_dir)), self.profile, self.name))
+        return sha256(identity.encode("utf-8")).hexdigest()
 
     def verify_profile(self) -> None:
         if sha256(_profile_bytes(self.profiles_dir / "profiles.yml")).digest() != self.profile_revision:
@@ -52,6 +64,7 @@ class _Output:
     host: str
     port: str
     database: str
+    schema: str
 
 
 @dataclass(frozen=True)
@@ -71,7 +84,7 @@ class DbtProfile:
         if not _TARGET_NAME.fullmatch(name) or name.endswith(".") or ntpath.isreserved(name):
             raise DbtError(f"Target {name!r} cannot be used as a local artifact directory name.")
         output = self.outputs[name]
-        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision)
+        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision, output.schema)
 
     def suggest(self, source: Mapping) -> str:
         matches = [name for name, output in self.outputs.items()
@@ -134,9 +147,11 @@ class DbtTargetSettings:
                 continue
             database = value.get("dbname", value.get("database"))
             port = value.get("port", 5432)
+            schema = value.get("schema")
             outputs[key] = _Output(adapter if _literal(adapter) else "", host if _literal(host) else "",
                                    str(port) if type(port) is int or isinstance(port, str) and port.isdecimal() else "",
-                                   database if _literal(database) else "")
+                                   database if _literal(database) and database.isprintable() else "",
+                                   schema if _literal(schema) and schema.isprintable() else "")
         if not outputs:
             raise DbtError(f"Profile {name!r} has no valid outputs in profiles.yml.")
         default = profile.get("target", "default")

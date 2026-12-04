@@ -15,6 +15,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
+from importlib.metadata import version
 from threading import Event
 from pathlib import Path
 from typing import TypeVar
@@ -58,7 +59,7 @@ from pugtui.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from pugtui.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
 from pugtui.dbt_move import DbtFileMove, apply_file_move
 from pugtui.dbt_preview import dbt_preview_query
-from pugtui.dbt_profiles import DbtTargetSettings
+from pugtui.dbt_profiles import DbtTarget, DbtTargetSettings
 from pugtui.dbt_rename import DbtRenamePlan
 from pugtui.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                          discover_dbt_project, prepare_dbt_run)
@@ -71,11 +72,13 @@ from pugtui.yaml_form import YamlFormError
 from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
-from .connection import ConnectionProgress, build_saved_source, saved_source_label
-from .dbt import (DbtCreateScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen, DbtRunOptions,
+from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
+from .dbt import (DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen, DbtRunOptions,
                   DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring
+from .dbt_investigation import InvestigationScreen
 from .dbt_setup import DbtSetupScreen
+from .destinations import ProjectConnectionScreen, ProtectionScreen
 from .editing import adjust_sql_indent
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
@@ -254,6 +257,8 @@ class _SourceAction(Enum):
     ADD = "add-source"
     EDIT = "edit-source"
     CLONE = "clone-source"
+    LINK_PROJECT = "project-postgres"
+    PROTECTION = "execution-protection"
 
 
 class _WorkspaceSourceSelect(Select[str | _SourceAction]):
@@ -381,6 +386,8 @@ class PugTUIApp(App):
         self.inline_git: InlineGit | None = None
         self._compiled_dbt: _CompiledDbt | None = None
         self._last_dbt_run: _DbtReport | None = None
+        self._destination_target: DbtTarget | None = None
+        self._destination_request = 0
         self._workspace_editor: TextArea | None = None
         self._workspace_timer = None
         self._workspace_edited = 0.0
@@ -498,6 +505,8 @@ class PugTUIApp(App):
                             yield Static("", id="source-version", markup=False)
                             yield Button("Copy Page To WS", id="copy-page-to-ws",
                                          tooltip="Copy this query page to another workspace without switching or running it")
+                        yield Static("", id="native-destination", markup=False)
+                        yield Static("", id="dbt-destination", markup=False)
                         with Horizontal(id="document-actions"):
                             yield Button("Run SQL", id="run-query", compact=True,
                                          tooltip=binding_tooltip(self.BINDINGS, "run") + " · Page reads; execute writes once")
@@ -1380,6 +1389,10 @@ class PugTUIApp(App):
 
     def _source_options(self) -> list[tuple[Content, str | _SourceAction]]:
         actions = [(Content("Add data source…"), _SourceAction.ADD)]
+        if self._workspace_key.startswith("dbt:"):
+            actions.append((Content("Link / open PostgreSQL…"), _SourceAction.LINK_PROJECT))
+        if self.session.dialect == "postgres" or self.session.dbt_enabled:
+            actions.append((Content("Execution protection…"), _SourceAction.PROTECTION))
         if self.session.connection_templates():
             actions.append((Content("Edit connection…"), _SourceAction.EDIT))
             actions.append((Content("Clone connection…"), _SourceAction.CLONE))
@@ -1396,6 +1409,7 @@ class PugTUIApp(App):
         self.query_one("#refresh-schema", Button).disabled = running
         self.query_one("#reconnect-source", Button).display = (
             not self._workspace_key.startswith("dbt:") and not self.session.source_connected())
+        self._show_destinations()
         source = self.session.source
         self.editor.dialect = source.dialect
         self._sync_dbt_controls()
@@ -1795,6 +1809,9 @@ class PugTUIApp(App):
             picker.expanded = False
         if not self._can_query_workspace():
             return
+        if self._workspace_key.startswith("dbt:"):
+            self.action_project_connection()
+            return
         dbt_home = self._dbt_home
         dbt_preview = self._dbt_preview_key()
         try:
@@ -2051,6 +2068,103 @@ class PugTUIApp(App):
         if not self._modal_open() and not self.session.source_connected():
             self.reconnect_source(self.session.active_id, self._source_added)
 
+    def action_project_connection(self) -> None:
+        session = self.session
+        origin, home = self._workspace_key, session.dbt_project_dir
+        if not origin.startswith("dbt:") or not home or self._modal_open() or self.refuse_busy("Link connection"):
+            return
+        choices = session.project_postgres_choices()
+        linked = session.workspace["source_workspaces"].get(origin, {}).get("linked_postgres", "")
+
+        def choose(key: str | None) -> None:
+            if not key or self._workspace_key != origin or session.dbt_project_dir != home:
+                return
+            current = session.project_postgres_choices()
+            if key not in current or current[key] != choices.get(key):
+                self._set_status("Connection choices changed. Choose the dev connection again.")
+                return
+            assigned = session.workspace["source_workspaces"].get(key, {}).get("dbt_project_dir")
+            if assigned and assigned != home:
+                self._set_status("This connection belongs to another project. Clone its workspace or choose another connection.")
+                return
+
+            def opened(source: DataSource | None) -> None:
+                if source is None:
+                    return
+                registered = session.sources.get(source.id) is source
+                if (self._closing or self._workspace_key != origin or session.dbt_project_dir != home
+                        or session._source_identity(source) != key or self.refuse_busy("Link connection")):
+                    if not registered:
+                        release_source(source)
+                    self._set_status("The workspace or connection changed; project link not saved.")
+                    return
+                self._capture_workspace()
+                previous = session.workspace["source_workspaces"]
+                states = deepcopy(session.workspace["source_workspaces"])
+                states[origin]["linked_postgres"] = key
+                dest = states.setdefault(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+                if not dest.get("dbt_project_dir"):
+                    for field in ("dbt_project_dir", "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path"):
+                        dest[field] = states[origin].get(field, "")
+                dest["dbt_enabled"] = True
+                if not self.save_workspace(source_workspaces=states, **self._workspace_snapshot):
+                    session.stage_workspace(source_workspaces=previous)
+                    if not registered:
+                        release_source(source)
+                    return
+                if not registered:
+                    self._source_added(source, activate=False)
+                self.select_source(source.id)
+
+            source_id = current[key][1]
+            if session.source_connected(source_id):
+                opened(session.sources[source_id])
+            else:
+                self.reconnect_source(source_id, opened)
+
+        self.push_screen(ProjectConnectionScreen([(label, key) for key, (label, _) in choices.items()], linked), choose)
+
+    def _edit_target_protection(self) -> None:
+        if self._modal_open() or self.refuse_busy("Edit execution protection"):
+            return
+        session = self.session
+        origin, source, target = self._workspace_key, session.source, self._destination_target
+        native = session.native_destination() if (source.dialect == "postgres" and not origin.startswith("dbt:")
+                                                  and (source.postgres or session.saved_source_profile(source.id))) else ""
+        def saved(values: tuple[bool | None, bool | None] | None) -> None:
+            if values is None or session.source is not source or self._workspace_key != origin:
+                return
+            if target is not None:
+                try:
+                    target.verify_profile()
+                except DbtError:
+                    self._refresh_dbt_destination()
+                    self._set_status("Profile changed. Review the destination and protection again.")
+                    return
+            native_flag, dbt_flag = values
+            self._capture_workspace()
+            states = deepcopy(session.workspace["source_workspaces"])
+            outputs = dict(session.workspace["protected_dbt_outputs"])
+            if native_flag is not None:
+                states[origin]["native_protected"] = native_flag
+            if target and dbt_flag is not None:
+                if dbt_flag:
+                    outputs[target.protection_key] = True
+                else:
+                    outputs.pop(target.protection_key, None)
+            previous = session.workspace
+            if not self.save_workspace(source_workspaces=states, protected_dbt_outputs=outputs, **self._workspace_snapshot):
+                # A failed save must not silently *disable* a previously active guard.
+                if previous["source_workspaces"].get(origin, {}).get("native_protected"):
+                    states[origin]["native_protected"] = True
+                session.stage_workspace(source_workspaces=states,
+                                        protected_dbt_outputs={**outputs, **previous["protected_dbt_outputs"]})
+            self._show_destinations()
+
+        self.push_screen(ProtectionScreen(native, target, native_protected=session.native_protected(),
+                                          dbt_protected=bool(target and target.protection_key in
+                                                             session.workspace["protected_dbt_outputs"])), saved)
+
     def reconnect_source(
         self, source_id: str, connected: Callable[[DataSource | None], None],
         *, prompt_for_credentials: bool = True,
@@ -2216,7 +2330,55 @@ class PugTUIApp(App):
                 self._last_explorer_tab = "tab-schema"
             tabs.hide_tab("tab-dbt")
         self.query_one(DbtExplorer).refresh_project()
+        self._refresh_dbt_destination()
         self._sync_dbt_controls()
+
+    @on(Button.Pressed, "#dbt-refresh")
+    def _refresh_dbt_destination(self) -> None:
+        self._destination_request += 1
+        request = self._destination_request
+        self._destination_target = None
+        self._show_destinations()
+        home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        if not home:
+            return
+        settings = self.session.dbt_target_settings(home)
+        def resolve():
+            project = DbtFiles(home)
+            return settings.resolve(project.root, project.config)
+        async def read_profile():
+            try:
+                target = await asyncio.to_thread(resolve)
+            except (DbtError, OSError):
+                target = None
+            if request == self._destination_request and not self._closing:
+                self._destination_target = target
+                self._show_destinations()
+        self.run_worker(read_profile(), group="destination", exclusive=True, exit_on_error=False)
+
+    def _show_destinations(self) -> None:
+        project_only = self._workspace_key.startswith("dbt:")
+        protected = self.session.native_protected()
+        native = self.query_one("#native-destination", Static)
+        description = self.session.native_destination()
+        native.update(("PROTECTED · READ ONLY · " if protected else "") + f"Native Run (connection): {description}")
+        native.styles.text_style = "bold reverse" if protected else "none"
+        native.display = self.session.dialect == "postgres" or self.session.dbt_enabled
+        run = self.query_one("#run-query", Button)
+        run.label = "Link PostgreSQL" if project_only else "Run read-only" if protected else "Run SQL"
+        run.variant = "warning" if protected else "default"
+        run.tooltip = ("Open a saved PostgreSQL workspace for this project" if project_only else
+                       f"Guarded read on {description}" if protected else f"Run SQL on {description}")
+        dbt = self.query_one("#dbt-destination", Static)
+        dbt.display = self.session.dbt_enabled and bool(self.session.dbt_project_dir)
+        target = self._destination_target
+        blocked = bool(target and target.protection_key in self.session.workspace["protected_dbt_outputs"])
+        destination = target.destination if target else "unknown · schema unknown"
+        dbt.update(("PROTECTED · BLOCKED · " if blocked else "") + f"dbt Run / Preview (profile): {destination}")
+        dbt.styles.text_style = "bold reverse" if blocked else "none"
+        self.query_one("#dbt-model-run", Select).tooltip = f"dbt materialization and hooks: {destination}"
+        for name in ("#dbt-preview-model", "#dbt-preview-cte"):
+            self.query_one(name, Button).tooltip = f"Preview on dbt target: {destination}"
 
     def _sync_dbt_controls(self) -> None:
         enabled = self.session.dbt_enabled
@@ -2524,6 +2686,23 @@ class PugTUIApp(App):
                     and self.session.source is source and home == self.session.dbt_project_dir
                     and settings == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
 
+        def investigate(run, node) -> None:
+            if current() and node.evidence is not None and not stale_reason:
+                self.push_screen(InvestigationScreen(run, node, source, self._query_runner, current, settings[0],
+                                                     min(10, self.session.query_timeout(source))))
+
+        def checked(overrides: str) -> DbtRun:
+            if not current() or prepare is None:
+                raise DbtError("The workspace changed. Reopen the dbt command.")
+            run = prepare(overrides)
+            if not current():
+                raise DbtError("The workspace changed; nothing was executed.")
+            if run.verb != "deps" and run.target != self._destination_target:
+                self.call_from_thread(self._refresh_dbt_destination)
+                raise DbtError("The displayed dbt destination changed; nothing was executed. Review the target and retry.")
+            self.session.check_dbt_dispatch(run.target)
+            return run
+
         def closed(selection: DbtRunSelection | None) -> None:
             if selection is None or not current():
                 return
@@ -2541,11 +2720,12 @@ class PugTUIApp(App):
                 accept(run, result)
 
         self.palette.close()
-        self.push_screen(DbtRunScreen(prepare, sql_source=self.session.source.display, auto_close=accept is not None,
+        self.push_screen(DbtRunScreen(checked if prepare else None, sql_source=self.session.native_destination(),
+                                      auto_close=accept is not None,
                                       completed=completed, can_rerun=repeat is not None,
                                       compile_reason=compile_reason, run_label=run_label,
                                       vars_override=vars_override, stale_reason=stale_reason,
-                                      model_guard=current if review_model else None), closed)
+                                      model_guard=current if review_model else None, investigate=investigate), closed)
 
     def is_dbt_model(self, path: str) -> bool:
         explorer = self.query_one(DbtExplorer)
@@ -2596,19 +2776,50 @@ class PugTUIApp(App):
             return
         workspace = self._workspace_key
 
-        def selected(options: DbtRunOptions | None) -> None:
-            if (options is None or workspace != self._workspace_key or home != self.session.dbt_project_dir
-                    or not self._dbt_action_allowed("Run dbt selection")):
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        source = self.session.source
+
+        def current() -> bool:
+            return (workspace == self._workspace_key and home == self.session.dbt_project_dir and self.session.dbt_enabled
+                    and self.session.source is source and not self._closing and
+                    (settings, runtime) == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
+
+        def prepare(options: DbtRunOptions) -> DbtRun:
+            return prepare_dbt_run(home, "", "", settings, options.command, runtime_path=runtime,
+                                   named_selector=options.selector, state_path=options.state_path, defer=options.defer,
+                                   vars_override=options.vars_override, select=options.select, exclude=options.exclude)
+
+        def guard(run: DbtRun) -> None:
+            if not current():
+                raise DbtError("The dbt workspace changed. Reopen the selection.")
+            self.session.check_dbt_dispatch(run.target)
+
+        def selected(run: DbtRun | None) -> None:
+            if run is None or not current() or not self._dbt_action_allowed("Run dbt selection"):
                 return
-            self._flush_workspace()
-            settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
-            self._show_dbt_run(lambda overrides: prepare_dbt_run(
-                home, "", "", settings, options.command, runtime_path=runtime, named_selector=options.selector,
-                state_path=options.state_path, defer=options.defer, vars_override=overrides),
-                repeat=lambda _: selected(options), vars_override=options.vars_override)
+            self._show_dbt_run(lambda _: run, repeat=lambda _: selected(run), vars_override=run.vars_override)
+
+        self._flush_workspace()
+        self.palette.close()
+        self.push_screen(DbtRunOptionsScreen(home, prepare, guard), selected)
+
+    def action_dbt_deps(self) -> None:
+        if not self._dbt_action_allowed("Install dbt packages") or not (home := self.session.dbt_project_dir):
+            return
+        workspace, runtime = self._workspace_key, self.session.dbt_runtime_path
+        try:
+            plan = prepare_dbt_run(home, "", "", self.session.dbt_target_settings(home), "deps", runtime_path=runtime)
+        except (DbtError, OSError) as exc:
+            self._set_status(str(exc) if isinstance(exc, DbtError) else "Cannot inspect the dbt package installation path.")
+            return
+
+        def approved(run: DbtRun | None) -> None:
+            if (run is not None and workspace == self._workspace_key and home == self.session.dbt_project_dir
+                    and runtime == self.session.dbt_runtime_path and self._dbt_action_allowed("Install dbt packages")):
+                self._show_dbt_run(lambda _: run)
 
         self.palette.close()
-        self.push_screen(DbtRunOptionsScreen(home), selected)
+        self.push_screen(DbtDepsScreen(plan), approved)
 
     def action_dbt_vars(self) -> None:
         if not self._dbt_action_allowed("Edit dbt project variables"):
@@ -2828,6 +3039,9 @@ class PugTUIApp(App):
         if self._dbt_file:
             self._dbt_autosave_text = self._page_document(self.editor.text)
         saved = self._dbt_workspace_settings(dbt_enabled=enabled)
+        with self.prevent(Select.Changed):
+            self.query_one("#source-select", Select).set_options(self._source_options())
+        self._sync_source_select()
         self._page_rows = ()
         self._refresh_pages()
         self._sync_dbt_availability()
@@ -3840,7 +4054,12 @@ class PugTUIApp(App):
         if isinstance(event.value, _SourceAction):
             self._sync_source_select()
             if not self._modal_open():
-                self.open_source_form(event.value)
+                if event.value is _SourceAction.LINK_PROJECT:
+                    self.action_project_connection()
+                elif event.value is _SourceAction.PROTECTION:
+                    self._edit_target_protection()
+                else:
+                    self.open_source_form(event.value)
         elif isinstance(event.value, str) and event.value != self.session.active_id:
             self.select_source(event.value)
 
@@ -4222,6 +4441,7 @@ class PugTUIApp(App):
             "dbt-preview": self.action_dbt_preview_model,
             "dbt-preview-cte": self.action_dbt_preview_cte,
             "dbt-selection": self.action_dbt_selection,
+            "dbt-deps": self.action_dbt_deps,
             "dbt-vars": self.action_dbt_vars,
             "dbt-results": self.action_dbt_results,
             "dbt-lineage": self.action_dbt_lineage,
@@ -4251,6 +4471,7 @@ class PugTUIApp(App):
 def main(argv: list[str] | None = None) -> None:
     """Open one native SQL session or an explicitly selected local dbt project."""
     parser = argparse.ArgumentParser(prog="pugtui")
+    parser.add_argument("--version", action="version", version=f"PugTUI {version('pugtui')}")
     parser.add_argument("project", nargs="?", help="Open a dbt project directory (or a subdirectory)")
     args = parser.parse_args(argv)
     dbt_root = None

@@ -438,7 +438,11 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     with source.con.cursor() as cursor:
                         cursor.execute("BEGIN READ ONLY")
                         own_transaction = True
-                        cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(max(1, math.ceil(timeout * 1000))),))
+                        # The workspace budget may tighten, but never relax, a role's existing deadline.
+                        cursor.execute("SELECT pg_catalog.set_config('statement_timeout', LEAST(%s::bigint, "
+                                       "NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')"
+                                       "::pg_catalog.interval) * 1000)::bigint, 0))::text, true)",
+                                       (max(1, math.ceil(timeout * 1000)),))
                 else:
                     source.con.execute("BEGIN TRANSACTION READ ONLY")
                     own_transaction = True
