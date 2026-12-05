@@ -1252,3 +1252,95 @@ ConversationHistory {
     width: 1fr;
     padding: 0;
 }
+
+/* Textual sets this class on App when the theme changes, including mid-session. */
+$workbench-result: #121317;
+$workbench-edge: #2d3035;
+$workbench-gutter: #8d929d;
+$workbench-selection: #334c54;
+
+App.-theme-datapug-dark {
+    .pane-title { color: $foreground; text-style: none; }
+    #footer { background: #16171a; }
+    #dbt-file-badge { color: $primary; background: $panel; }
+    #dbt-file-path { color: $text-muted; }
+    #pinned-pages Button.selected { color: $primary; background: $panel; }
+
+    #source-select > SelectCurrent { border: solid $border; }
+    #source-select:hover > SelectCurrent { border: solid $workbench-gutter; }
+    #source-select:focus > SelectCurrent, #source-select.-expanded > SelectCurrent {
+        border: solid $primary;
+    }
+    #query-toolbar Button, #page-pin-bar Button { background: $panel; }
+    #query-toolbar #run-query { color: $primary; text-style: bold; }
+    #query-toolbar #run-query:focus { text-style: bold underline; }
+
+    Tabs { height: 2; background: $panel; }
+    Tabs Tab, Tabs Tab:hover, Tabs Tab:disabled, Tabs Tab.-active, Tabs:focus Tab.-active {
+        height: 1; border: none; background: $panel;
+    }
+    Tabs Tab.-active { color: $primary; text-style: bold; }
+    Tabs:focus Tab.-active { color: $foreground; text-style: bold underline; }
+    Tabs Underline { display: block; }
+    Tabs Underline > .underline--bar { color: $primary; background: $workbench-edge; }
+    /* Compact results only have space for the label, not a second row for the rule. */
+    #body.compact-workspace #result-tabs Underline { display: none; }
+    #body.compact-workspace #result-tabs Tab.-active { text-style: bold underline; }
+
+    PaneSplitter { background: $surface; hatch: vertical $border; }
+    PaneSplitter.horizontal { background: $panel; hatch: horizontal $border; }
+    PaneSplitter:hover, PaneSplitter:focus, PaneSplitter.dragging { hatch: vertical $primary; }
+    PaneSplitter.horizontal:hover, PaneSplitter.horizontal:focus, PaneSplitter.horizontal.dragging {
+        hatch: horizontal $primary;
+    }
+    #editor-splitter:focus .pane-title, #editor-splitter.dragging .pane-title { color: $primary; }
+    #dbt-compiled-pane { border-left: solid $workbench-edge; }
+    #body.compact-workspace #dbt-compiled-pane { border-left: none; border-top: solid $workbench-edge; }
+
+    TextArea {
+        & .text-area--gutter { color: $workbench-gutter; }
+        & .text-area--cursor-gutter { color: $primary; background: $panel; }
+        & .text-area--cursor-line { background: $panel; }
+        & .text-area--cursor { color: $background; background: $primary; text-style: none; }
+        &.-read-only .text-area--cursor { color: $background; background: $warning; }
+        & .text-area--selection { color: $foreground; background: $workbench-selection; }
+        & .text-area--matching-bracket { color: $primary; background: $workbench-edge; text-style: underline; }
+    }
+    QueryTextArea {
+        & .query--keyword { color: $secondary; text-style: none; }
+        & .query--string { color: #e6c49c; }
+        & .query--number { color: $foreground; }
+        & .query--table { color: #c1d4c6; text-style: none; }
+        & .query--function { color: $primary; text-style: bold; }
+        & .query--comment { color: $workbench-gutter; text-style: italic; }
+        & .query--operator { color: #c2c9d3; }
+        & .query--punctuation { color: $text-muted; }
+        & .query--parameter { color: #dbc7d3; text-style: italic; }
+        & .query--datatype { color: $secondary; text-style: italic; }
+        & .query--warning { color: $warning; background: #352d25; }
+        & .query--failed-statement { color: $foreground; background: #352d25; }
+        & .query--error, & .query--run-error { color: $error; background: #39272c; }
+    }
+
+    #output-slot, #dbt-compiled-sql, DataTable { background: $workbench-result; }
+    DataTable {
+        &:focus { background-tint: transparent; }
+        & > .datatable--header, & > .datatable--fixed {
+            color: $text-muted; background: $panel; text-style: none;
+        }
+        &:focus > .datatable--header { background-tint: transparent; }
+        & > .datatable--even-row { background: $workbench-result; }
+        & > .datatable--odd-row { background: #16171a; }
+        & > .datatable--header-cursor, & > .datatable--fixed-cursor, & > .datatable--cursor {
+            color: $foreground; background: $workbench-edge;
+        }
+        &:focus > .datatable--header-cursor, &:focus > .datatable--fixed-cursor, &:focus > .datatable--cursor {
+            color: $background; background: $primary; text-style: bold;
+        }
+    }
+    ResultsTable {
+        border-title-color: $text-muted;
+        border-subtitle-color: $text-muted;
+        & > .results--selected-row { color: $foreground; background: $workbench-selection; }
+    }
+}

@@ -81,6 +81,10 @@ The guide itself never runs a query or dbt command.
    Choose **Create** to write the project and leave the guide for its workspace.
 2. **Workspace:** Name the active query page without changing its SQL or any dbt
    file. Set the results page size, visible panes, and theme across the application.
+   New installations use **DataPug Dark**, the palette from the website workbench.
+   To apply it to an existing installation, open **Settings → Theme → DataPug Dark**.
+   A previously saved theme stays selected. For the same typeface, choose
+   [Geist Mono](https://github.com/vercel/geist-font/releases) in your terminal emulator’s font settings.
    Pages, drafts, history, and dbt configuration belong to the selected source.
 3. **dbt:** Leave the integration off, enable it for this workspace and link a
    directory containing `dbt_project.yml`, or open the new-project interview.

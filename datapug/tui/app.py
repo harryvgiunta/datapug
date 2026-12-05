@@ -68,7 +68,7 @@ from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
 from datapug.sql import ColumnDef, SqlError, format_parameters, line_column, statement_at
-from datapug.themes import COZY_PASTEL
+from datapug.themes import CUSTOM_THEMES
 from datapug.yaml_form import YamlFormError
 
 from .add_source import AddSourceModal
@@ -374,7 +374,8 @@ class DataPugApp(App):
         self._guide_on_startup = start_setup or (show_opening and self.session.offer_setup_guide)
         self._opening = PugSplash() if show_opening and self.session.entry_screen else None
         self.update_keymap(self.session.completion_keys)
-        self.register_theme(COZY_PASTEL)
+        for theme in CUSTOM_THEMES:
+            self.register_theme(theme)
         self.theme = self.session.theme
         self.ai_chats = AIChats(self, self.session, page_current=self._chat_page_current)
         self._document_identity = self.session.workspace.get("document_id") or str(uuid4())
