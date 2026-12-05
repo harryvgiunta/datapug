@@ -258,7 +258,9 @@ def test_example_picker_cancels_without_changing_workspace(tmp_path):
         async with app.run_test(size=(40, 16)) as pilot:
             guide = app.screen
             assert await pilot.click("#guide-example") and isinstance(app.screen, ExampleProject)
-            assert not app.screen.query_one("#example-dbt", Checkbox).value
+            checkbox = app.screen.query_one("#example-dbt", Checkbox)
+            assert str(checkbox.label) == "make with example dbt project" and not checkbox.value
+            assert checkbox.region.y >= app.screen.query_one("#example-back").region.bottom
             assert await pilot.click("#example-dbt")
             assert await pilot.click("#example-back") and app.screen is guide
             assert await pilot.click("#guide-example")
@@ -285,11 +287,11 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
             await pilot.press("escape", "right", "down", "enter")
             picker = app.screen
             assert isinstance(picker, ExampleProject) and picker.query_one("#example-postgres").has_focus
-            await pilot.press("down", "space")
+            await pilot.press("up", "space")
             assert picker.query_one("#example-dbt", Checkbox).value
-            await pilot.press("right", "down", "enter")
+            await pilot.press("left", "enter")
             assert app.screen is guide and guide.query_one("#guide-example").has_focus
-            await pilot.press("enter", "left", "enter")
+            await pilot.press("enter", "left", "left", "enter")
             assert app.screen is guide and not session.dbt_enabled and not session.source_connected()
             await pilot.press("down", "enter")
             assert guide.step == 1 and guide.query_one("#guide-page-name").has_focus
@@ -301,9 +303,9 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
 
 @pytest.mark.parametrize(("keys", "result"), [
     (("enter",), ("postgres", False)),
-    (("tab", "space", "shift+tab", "enter"), ("postgres", True)),
-    (("right", "down", "enter"), ("sqlite", True)),
-    (("up", "enter"), None),
+    (("shift+tab", "space", "tab", "enter"), ("postgres", True)),
+    (("right", "enter"), ("sqlite", True)),
+    (("up", "up", "enter"), None),
 ])
 def test_example_keyboard_result(tmp_path, keys, result):
     app = DataPugApp(Session(data_dir=tmp_path))

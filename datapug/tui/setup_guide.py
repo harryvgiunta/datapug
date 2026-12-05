@@ -109,10 +109,11 @@ class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | No
             with VerticalScroll(can_focus=False):
                 yield Static("Connect to imported Pagila", classes="example-section")
                 yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary")
-                yield Checkbox("Also review a dbt project", compact=True, id="example-dbt")
                 yield Static("Review a local dbt project", id="example-local-heading", classes="example-section")
                 yield Button("sqlite (no docker required)", id="example-sqlite", variant="success")
             yield Button("Back", id="example-back", compact=True)
+            yield Checkbox("make with example dbt project", compact=True, id="example-dbt",
+                           tooltip="Include the dbt project with PostgreSQL. The SQLite example already includes it.")
 
     @on(Button.Pressed, "#example-postgres")
     def _postgres(self) -> None:

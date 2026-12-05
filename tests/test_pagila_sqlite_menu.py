@@ -23,7 +23,7 @@ async def open_example(app, pilot):
         await pilot.press("down", "down", "down")
     await pilot.press("enter")
     assert isinstance(app.screen, ExampleProject)
-    await pilot.press("down", "down", "enter")
+    await pilot.press("down", "enter")
     assert isinstance(app.screen, dbt_setup.DbtSetupScreen)
     assert app.screen.query_one("#dbt-setup-directory", Input).has_focus
     return app.screen

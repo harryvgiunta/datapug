@@ -75,9 +75,10 @@ The guide itself never runs a query or dbt command.
    Adding a source selects its workspace. Cancel returns to the same guide step.
    **Choose example project** opens two Pagila choices. **Docker (PostgreSQL)**
    connects to an existing [Pagila database](#optional-pagila-test-data); it does
-   not start Docker or import data. **Also review a dbt project** is unchecked by
-   default. **sqlite (no docker required)** opens the [SQLite dbt example](#sqlite-dbt-example)
-   without a connection form. Both project flows preview their files before writing.
+   not start Docker or import data. For Docker, the **make with example dbt project**
+   checkbox at the bottom is off by default. **sqlite (no docker required)** always
+   opens the [SQLite dbt example](#sqlite-dbt-example) without a connection form.
+   Both project flows preview their files before writing.
 2. **Workspace:** Name the active query page without changing its SQL or any dbt
    file. Set the results page size, visible panes, and theme across the application.
    Pages, drafts, history, and dbt configuration belong to the selected source.
