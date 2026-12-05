@@ -1,7 +1,8 @@
 """A skippable walkthrough of the native workspace; navigation never applies settings."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from textual import events, on
 from textual.app import ComposeResult
@@ -19,12 +20,22 @@ if TYPE_CHECKING:
     from .app import DataPugApp
 
 
+_MENU_ARROWS = [
+    Binding("down,right", "app.focus_next", "Next choice", show=False, priority=True),
+    Binding("up,left", "app.focus_previous", "Previous choice", show=False, priority=True),
+]
+_GUIDE_COMMANDS = [
+    Binding("escape", "skip", "Skip guide", priority=True),
+    Binding("ctrl+q", "exit_app", "Exit DataPug", priority=True),
+]
+
+
 # All actions open the same controls used by the IDE. The guide owns no draft.
 _STEPS = (
     ("Data source", (
         ("postgres", "Connect PostgreSQL"), ("d1", "Connect Cloudflare D1"),
         ("parquet", "Open local Parquet"),
-        ("example", "Load example project"),
+        ("example", "Choose example project"),
     )),
     ("Workspace", (("page-name", "Name current query page"), ("rows", "Result page size"),
                    ("panes", "Show or hide panes"), ("theme", "Choose theme"))),
@@ -76,31 +87,40 @@ class GuidePageName(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class ExampleProject(ModalScreen[bool | None]):
-    """Choose the existing example to connect; Back has no side effects."""
+class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | None]):
+    """Choose a native Pagila connection or a standalone dbt project review."""
 
-    BINDINGS = [Binding("escape", "cancel", "Back")]
+    AUTO_FOCUS = "#example-postgres"
+    BINDINGS = [*_MENU_ARROWS, Binding("escape", "cancel", "Back")]
     DEFAULT_CSS = """
     ExampleProject { align: center middle; background: $background; }
-    ExampleProject > Vertical { width: 60; max-width: 100%; height: auto; padding: 0 1;
-                                border: round $accent; background: $surface; }
-    ExampleProject Static { height: auto; margin-bottom: 1; }
-    ExampleProject Horizontal { height: auto; margin-top: 1; }
-    ExampleProject Button { width: auto; min-width: 0; margin-right: 1; }
+    ExampleProject > Vertical { width: 54; max-width: 100%; height: auto; max-height: 100%;
+                                padding: 0 1; border: round $accent; background: $surface; }
+    ExampleProject VerticalScroll { height: auto; max-height: 1fr; scrollbar-size-vertical: 1; }
+    ExampleProject .example-section { height: auto; color: $text-accent; text-style: bold; }
+    ExampleProject #example-local-heading { margin-top: 1; }
+    ExampleProject Button { width: 100%; min-width: 0; }
+    ExampleProject #example-back { width: auto; margin-top: 1; }
     """
 
     def compose(self) -> ComposeResult:
         with Vertical() as panel:
-            panel.border_title = "Load example project"
-            yield Static("Pagila DVD rentals\nRequires the imported pagila database on your Docker PostgreSQL service.")
-            yield Checkbox("Enable dbt in sample project", value=False, compact=True, id="example-dbt")
-            with Horizontal():
-                yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary", compact=True)
-                yield Button("Back", id="example-back", compact=True)
+            panel.border_title = "Pagila DVD rentals / Examples"
+            with VerticalScroll(can_focus=False):
+                yield Static("Connect to imported Pagila", classes="example-section")
+                yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary")
+                yield Checkbox("Also review a dbt project", compact=True, id="example-dbt")
+                yield Static("Review a local dbt project", id="example-local-heading", classes="example-section")
+                yield Button("sqlite (no docker required)", id="example-sqlite", variant="success")
+            yield Button("Back", id="example-back", compact=True)
 
     @on(Button.Pressed, "#example-postgres")
-    def _select(self) -> None:
-        self.dismiss(self.query_one("#example-dbt", Checkbox).value)
+    def _postgres(self) -> None:
+        self.dismiss(("postgres", self.query_one("#example-dbt", Checkbox).value))
+
+    @on(Button.Pressed, "#example-sqlite")
+    def _sqlite(self) -> None:
+        self.dismiss(("sqlite", True))
 
     @on(Button.Pressed, "#example-back")
     def action_cancel(self) -> None:
@@ -110,29 +130,28 @@ class ExampleProject(ModalScreen[bool | None]):
 class SetupGuide(ModalScreen[str]):
     """Six optional steps over the running IDE's state."""
 
-    BINDINGS = [
-        Binding("escape", "skip", "Skip guide", priority=True),
-        Binding("ctrl+q", "exit_app", "Exit DataPug", priority=True),
-    ]
+    BINDINGS = [*_MENU_ARROWS, *_GUIDE_COMMANDS]
     DEFAULT_CSS = """
     SetupGuide { align: center middle; background: $background; }
     SetupGuide #guide-panel {
-        width: 76; max-width: 100%; height: 20; max-height: 100%; padding: 0 1;
+        width: 76; max-width: 100%; height: 26; max-height: 100%; padding: 0 1;
         border: round $accent; background: $surface;
     }
     SetupGuide #guide-heading { height: auto; }
     SetupGuide #guide-title { width: 1fr; height: auto; color: $text-accent; text-style: bold; }
     SetupGuide #guide-exit { width: auto; min-width: 0; padding: 0 1; margin-left: 1; }
-    SetupGuide.compact #guide-description, SetupGuide.compact #guide-state,
-    SetupGuide.compact .guide-action { margin: 0; }
+    SetupGuide .guide-section { color: $text-accent; text-style: bold; }
+    SetupGuide #guide-sample-heading { margin-top: 1; }
+    SetupGuide.compact #guide-description, SetupGuide.compact #guide-state { margin: 0; }
     SetupGuide #guide-body { height: 1fr; scrollbar-size-vertical: 1; }
     SetupGuide #guide-body Static { height: auto; }
-    SetupGuide #guide-description { margin: 1 0; }
-    SetupGuide #guide-state { color: $text; margin-bottom: 1; }
-    SetupGuide .guide-action { width: 100%; max-width: 45; min-width: 0; margin-bottom: 1; }
+    SetupGuide #guide-description { color: $text-muted; margin-top: 1; }
+    SetupGuide #guide-state { background: $panel; padding: 0 1; }
+    SetupGuide #guide-body:focus #guide-state { border-left: thick $accent; }
+    SetupGuide .guide-action { width: 100%; min-width: 0; }
     SetupGuide #guide-rehearsal { background: $panel; padding: 0 1; margin-bottom: 1; }
     SetupGuide #guide-rehearsal:focus { background: $primary 25%; text-style: bold; }
-    SetupGuide #guide-nav { height: auto; }
+    SetupGuide #guide-nav { height: auto; border-top: solid $foreground 18%; }
     SetupGuide #guide-nav Button { width: auto; min-width: 0; margin-right: 1; padding: 0 1; }
     SetupGuide #guide-dbt-choice { height: auto; margin-bottom: 1; align-vertical: middle; }
     SetupGuide #guide-dbt-choice Static { width: auto; margin-right: 1; }
@@ -153,21 +172,26 @@ class SetupGuide(ModalScreen[str]):
             panel.border_title = "DataPug setup"
             with Horizontal(id="guide-heading"):
                 yield Static(id="guide-title", markup=False)
-                yield Button("Exit", id="guide-exit", compact=True, tooltip=binding_tooltip(self.BINDINGS, "exit_app"))
-            with VerticalScroll(id="guide-body"):
-                yield Static(id="guide-description", markup=False)
-                yield Static(id="guide-state", markup=False)
+                yield Button("Exit", id="guide-exit", variant="error", compact=True,
+                             tooltip=binding_tooltip(_GUIDE_COMMANDS, "exit_app"))
+            with VerticalScroll(id="guide-body", can_focus=False):
+                yield Static("Native connection", id="guide-source-heading", classes="guide-section")
                 yield self._rehearsal
                 with Horizontal(id="guide-dbt-choice"):
                     yield Static("Enable dbt for this workspace")
                     yield Switch(self.ide.session.dbt_enabled, animate=False, id="guide-dbt-enable")
                 for _, actions in _STEPS:
                     for action, label in actions:
-                        yield Button(label, id=f"guide-{action}", classes="guide-action", compact=True)
+                        if action == "example":
+                            yield Static("Pagila DVD rentals", id="guide-sample-heading", classes="guide-section")
+                        yield Button(label, id=f"guide-{action}", classes="guide-action",
+                                     variant="success" if action == "example" else "primary")
+                yield Static(id="guide-description", markup=False)
+                yield Static(id="guide-state", markup=False)
             with Horizontal(id="guide-nav"):
                 yield Button("Back", id="guide-back", compact=True)
                 yield Button("Next", id="guide-next", variant="primary", compact=True)
-                yield Button("Skip guide", id="guide-skip", compact=True, tooltip=binding_tooltip(self.BINDINGS, "skip"))
+                yield Button("Skip guide", id="guide-skip", compact=True, tooltip=binding_tooltip(_GUIDE_COMMANDS, "skip"))
 
     def on_mount(self) -> None:
         for button in self.query("#guide-nav Button").results(Button):
@@ -175,10 +199,15 @@ class SetupGuide(ModalScreen[str]):
         self._enter_step()
 
     def on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 74 or event.size.height < 24, "compact")
+        compact = event.size.width < 74 or event.size.height < 24
+        self.set_class(compact, "compact")
+        for button in self.query(".guide-action").results(Button):
+            button.compact = compact
 
     def _source_state(self) -> str:
         session = self.ide.session
+        if session.source_key().startswith("dbt:"):
+            return f"{session.source.display} (no native source)"
         if not session.source_connected():
             return "Disconnected"
         return {"postgres-live": "PostgreSQL connected", "d1-live": "Cloudflare D1 connected",
@@ -199,7 +228,8 @@ class SetupGuide(ModalScreen[str]):
         session = self.ide.session
         home = session.dbt_project_dir
         options = session.dbt_target_settings(home)
-        return (f"dbt: {_on_off(session.dbt_enabled)}  |  Project home: {'set' if home else 'not set'}\n"
+        project = (Path(home).name or home) if home else "not set"
+        return (f"dbt: {_on_off(session.dbt_enabled)}  |  Project home: {project}\n"
                 f"Target: {'override set' if options.override else 'profile default'}  |  "
                 f"Runtime: {'override set' if session.dbt_runtime_path else 'auto-detect'}")
 
@@ -219,12 +249,16 @@ class SetupGuide(ModalScreen[str]):
         step = self.step
         session = self.ide.session
         title, actions = _STEPS[step]
-        self.query_one("#guide-title", Static).update(f"Step {step + 1} of {len(_STEPS)}  /  {title}")
+        project_only = session.source_key().startswith("dbt:")
+        self.query_one("#guide-panel").border_title = f"DataPug setup / Step {step + 1} of {len(_STEPS)}"
+        self.query_one("#guide-title", Static).update(title)
+        self.query_one("#guide-source-heading").display = self.query_one("#guide-sample-heading").display = step == 0
+        self.query_one("#guide-body").can_focus = step == len(_STEPS) - 1
         self._rehearsal.display = step == 3
         self.query_one("#guide-dbt-choice").display = step == 2
         if step == 0:
-            description = "Credentials: this session or the OS keyring."
-            state = "Current source: " + self._source_state()
+            description = "" if project_only else "Credentials: this session or the OS keyring."
+            state = "Workspace: " + self._source_state()
         elif step == 1:
             description = "Query pages belong to the current source. Row count, panes and theme are application-wide."
             self.query_one("#guide-page-name", Button).disabled = self.ide.function_mode or self.ide._dbt_file is not None
@@ -243,7 +277,9 @@ class SetupGuide(ModalScreen[str]):
         else:
             description = "Current configuration"
             state = f"{self._workspace_state()}\n\n{self._dbt_state()}\n\n{self._ai_state()}"
-        self.query_one("#guide-description", Static).update(description)
+        note = self.query_one("#guide-description", Static)
+        note.update(description)
+        note.display = bool(description)
         self.query_one("#guide-state", Static).update(state)
         visible = {f"guide-{action}" for action, _ in actions}
         for button in self.query(".guide-action").results(Button):
@@ -254,19 +290,24 @@ class SetupGuide(ModalScreen[str]):
                 switch.value = session.dbt_enabled
             self.query_one("#guide-dbt-home", Button).disabled = not session.dbt_enabled
         self.query_one("#guide-back", Button).display = step > 0
+        self.query_one("#guide-skip", Button).label = "Open workspace" if step == 0 and project_only else "Skip guide"
         self.query_one("#guide-next", Button).label = (
             "Finish" if step == len(_STEPS) - 1 else
+            "Continue setup" if step == 0 and project_only else
             "Continue offline" if step == 0 and not session.source_connected() else "Next"
         )
 
     def _enter_step(self, *, backward: bool = False) -> None:
         self._draw()
-        if self.step == 3 and not backward:
-            self._rehearsal.focus()
+        body = self.query_one("#guide-body", VerticalScroll)
+        body.scroll_home(animate=False)
+        if backward and self.step:
+            self.query_one("#guide-back").focus()
+        elif self.step == len(_STEPS) - 1:
+            body.focus()
         else:
-            target = "#guide-back" if backward and self.step else "#guide-next"
-            self.query_one(target).focus(scroll_visible=False)
-            self.query_one("#guide-body", VerticalScroll).scroll_home(animate=False)
+            first = next(widget for widget in self.focus_chain if body in widget.ancestors)
+            first.focus()
 
     def open_step_action(self, action: str) -> None:
         self.ide.open_setup_action(action, self._draw)

@@ -1,11 +1,13 @@
-"""Plan and publish a new, credential-free dbt project for a native source."""
+"""Plan and publish credential-free dbt projects for native sources and examples."""
 from __future__ import annotations
 
 import ntpath
 import os
 import re
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +16,7 @@ import yaml
 from datapug.dbt import DbtError, _linked, _literal, _relative
 from datapug.dbt_profiles import postgres_profile_output
 from datapug.engine import DataSource
+from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE, SQLITE_UV_ARGS
 from datapug.sql import quote_identifier, relation_parts
 
 
@@ -35,6 +38,8 @@ TARGETS = {
                       "DataPug connects to the remote D1 database. No external profile is generated: "
                       "a D1-capable dbt adapter is required. dbt-sqlite does not connect to Cloudflare D1."),
 }
+PAGILA_PROJECT = "pagila_analytics"
+_PAGILA_DB = "pagila.sqlite3"
 MATERIALIZATIONS = {"view": "Views · read current source data", "table": "Tables · rebuild to refresh the snapshot"}
 CHECKS = {"summary": "Check that the summary returns one valid count",
           "nonempty": "Also require the input to contain rows"}
@@ -139,12 +144,23 @@ def setup_name(value: str, label: str) -> str:
 
 
 @dataclass(frozen=True)
+class ScaffoldBinary:
+    name: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class DbtScaffold:
     directory: SetupDirectory
     files: tuple[tuple[str, str], ...]
+    binaries: tuple[ScaffoldBinary, ...] = ()
 
     def preview(self) -> str:
-        return "\n".join(f"── {path} ──\n{text}" for path, text in self.files)
+        sections = [f"── {path} ──\n{text}" for path, text in self.files]
+        sections.extend(f"── {item.name} ──\nBinary copy: {item.size:,} bytes; SHA-256 {item.sha256}\n"
+                        for item in self.binaries)
+        return "\n".join(sections)
 
 
 def _yaml_text(data: dict) -> str:
@@ -154,6 +170,9 @@ def _yaml_text(data: dict) -> str:
 def _profile(target: str, project: str) -> str:
     if target == "postgres":
         output = postgres_profile_output(project)
+    elif target == "sqlite":
+        output = {"type": "sqlite", "database": "pagila", "schema": "main", "threads": 1,
+                  "schemas_and_paths": {"main": _PAGILA_DB}, "schema_directory": "."}
     else:
         output = {"type": "duckdb", "path": ":memory:", "schema": "main", "threads": 1}
     return _yaml_text({project: {"target": "dev", "outputs": {"dev": output}}})
@@ -221,11 +240,70 @@ or execute the starter SQL.
 """
 
 
+def _sqlite_readme() -> str:
+    tool = " ".join(("uv", *SQLITE_UV_ARGS))
+    return f"""# {PAGILA_PROJECT}
+
+This is the SQLite edition of the PostgreSQL Pagila example. `stg_film` reads
+`main.film`; `pagila_analytics_row_count` counts its rows. Two SQL tests check
+that the count is valid and that `film_id` is unique and non-null.
+
+`{_PAGILA_DB}` is your writable copy. The credential-free `profiles.yml` uses
+that file for both input tables and output views. No Docker, PostgreSQL server
+or cloud account is needed. Setup does not execute SQL or install the adapter.
+
+In DataPug, choose `\\dbt-selection`, command **build**, and select
+`package:pagila_analytics`. Choose **Preview nodes**, then **Run selection**.
+The project's `uv:dbt-sqlite` runtime downloads its isolated Python/adapter
+environment on first use. A successful build creates two views, passes two
+tests and reports 1,000 films in `pagila_analytics_row_count`.
+
+For the same build from a terminal, start **in this project directory**:
+dbt-sqlite resolves relative database paths from the working directory.
+
+```sh
+{tool} debug --profiles-dir .
+{tool} parse --profiles-dir .
+{tool} build --profiles-dir . --target-path target/dev
+```
+
+The profile defaults to `dev`. In DataPug, use this directory as the **Path to
+dbt Profiles**; leave the target override blank. Build changes only this local
+database and writes artifacts under `target/dev`.
+
+## Sample data license
+
+The database is adapted from [Pagila v3.1.0](https://github.com/devrimgunduz/pagila/tree/fef9675714cfba1756df4719b5e36075a7ddf90e).
+The full [upstream license and copyright notice](PAGILA-LICENSE.txt) accompanies this copy.
+"""
+
+
+def _plan_pagila(folder: str, target: str, upstream: SetupInput) -> DbtScaffold:
+    return _plan_scaffold(folder, PAGILA_PROJECT, target, upstream, model="stg_film",
+                          materialization="view", check="summary", key="film_id")
+
+
+def plan_pagila_postgres(folder: str, upstream: SetupInput) -> DbtScaffold:
+    return _plan_pagila(folder, "postgres", upstream)
+
+
+def plan_pagila_sqlite(folder: str) -> DbtScaffold:
+    return _plan_pagila(folder, "sqlite", SetupInput("main", "film", ("film_id",)))
+
+
 def plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, *,
                   model: str, materialization: str, check: str, key: str = "") -> DbtScaffold:
+    if target not in TARGETS:
+        raise DbtError("Choose a supported native target.")
+    return _plan_scaffold(folder, project, target, upstream, model=model, materialization=materialization,
+                          check=check, key=key)
+
+
+def _plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, *,
+                   model: str, materialization: str, check: str, key: str) -> DbtScaffold:
     project = setup_name(project, "Project name")
     model = _setup_identifier(model, "Staging model name")
-    if target not in TARGETS or materialization not in MATERIALIZATIONS or check not in CHECKS:
+    if materialization not in MATERIALIZATIONS or check not in CHECKS:
         raise DbtError("Choose a supported target, model materialization and starter check.")
     summary = f"{project}_row_count"
     if len({model, summary, upstream.identifier.casefold()}) < 3:
@@ -259,9 +337,12 @@ def plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, 
         {"name": summary, "description": "One row with the number of staged input rows.",
          "columns": [{"name": "row_count", "description": "Number of rows in the staging model."}]},
     ]}
+    ignored = "/target/\n/logs/\n/dbt_packages/\nprofiles.yml\nprofiles.yaml\n"
+    if target == "sqlite":
+        ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
     files = [
         ("dbt_project.yml", _yaml_text(config)),
-        (".gitignore", "/target/\n/logs/\n/dbt_packages/\nprofiles.yml\nprofiles.yaml\n"),
+        (".gitignore", ignored),
         ("models/sources.yml", _yaml_text(sources)),
         (f"models/{model}.sql", "select *\nfrom {{ source('raw_input', 'records') }}\n"),
         (f"models/{summary}.sql", f"select count(*) as row_count\nfrom {{{{ ref('{model}') }}}}\n"),
@@ -278,19 +359,52 @@ def plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, 
         files.append(("tests/valid_input_key.sql", f"select {column} as failing_key\n"
                       f"from {{{{ ref('{model}') }}}} as staged\ngroup by {column}\n"
                       f"having {column} is null or count(*) > 1\n"))
+    if target == "sqlite":
+        license_text = Path(__file__).with_name("PAGILA-LICENSE.txt").read_text(encoding="utf-8")
+        files.extend([("profiles.yml", _profile(target, project)), ("README.md", _sqlite_readme()),
+                      ("PAGILA-LICENSE.txt", license_text)])
+        database = ScaffoldBinary(_PAGILA_DB, PAGILA_SQLITE_SIZE, PAGILA_SQLITE_SHA256)
+        return DbtScaffold(setup_directory(folder), tuple(files), (database,))
     if target != "d1":
         files.append(("profiles.yml.example", _profile(target, project)))
     files.append(("README.md", _verification(target, project)))
     return DbtScaffold(setup_directory(folder), tuple(files))
 
 
-def write_scaffold(plan: DbtScaffold) -> None:
+def _stage_binary(item: Path, source: Path | bytes, spec: ScaffoldBinary) -> None:
+    mismatch = f"{spec.name} does not match the reviewed size and SHA-256."
+    if isinstance(source, bytes):
+        if len(source) != spec.size or sha256(source).hexdigest() != spec.sha256:
+            raise DbtError(mismatch)
+        item.write_bytes(source)
+        return
+    if _linked(source) or not source.is_file():
+        raise DbtError(f"Choose a regular local file for {spec.name}.")
+    digest = sha256()
+    with source.open("rb") as src, item.open("xb") as dst:
+        if os.fstat(src.fileno()).st_size != spec.size:
+            raise DbtError(mismatch)
+        size = 0
+        while chunk := src.read(256 * 1024):
+            size += len(chunk)
+            if size > spec.size:
+                raise DbtError(mismatch)
+            digest.update(chunk)
+            dst.write(chunk)
+        if size != spec.size or digest.hexdigest() != spec.sha256:
+            raise DbtError(mismatch)
+
+
+def write_scaffold(plan: DbtScaffold, *, binary_sources: Mapping[str, Path | bytes] | None = None) -> None:
     """Publish the exact reviewed files exclusively; roll back our own writes on failure."""
     root = plan.directory.path
+    sources = binary_sources or {}
+    if sources.keys() != {spec.name for spec in plan.binaries}:
+        raise DbtError("Supply a data file for each binary in the reviewed scaffold, and no others.")
     if setup_directory(root) != plan.directory:
         raise DbtError("The project directory changed. Review a new preview before creating it.")
     created_dirs: dict[Path, _FileID] = {}
-    published: list[tuple[Path, _FileID, bytes]] = []
+    published: list[tuple[Path, _FileID, int, str]] = []
     directories = {root.parent: plan.directory.parent_id}
 
     def check_dir(path: Path) -> None:
@@ -315,12 +429,18 @@ def write_scaffold(plan: DbtScaffold) -> None:
         with TemporaryDirectory(dir=root, prefix=".datapug-setup-") as temp:
             staged = []
             for index, (name, text) in enumerate(plan.files):
-                destination = root / _relative(name)
+                # Only scaffold creation can publish its credential-free profile; project editors cannot.
+                destination = root / (Path(name) if name == "profiles.yml" else _relative(name))
                 data = text.encode("utf-8")
                 item = Path(temp) / str(index)
                 item.write_bytes(data)
-                staged.append((item, destination, data))
-            for item, destination, data in staged:
+                staged.append((item, destination, len(data), sha256(data).hexdigest()))
+            for spec in plan.binaries:
+                destination = root / _relative(spec.name)
+                item = Path(temp) / str(len(staged))
+                _stage_binary(item, sources[spec.name], spec)
+                staged.append((item, destination, spec.size, spec.sha256))
+            for item, destination, size, digest in staged:
                 parent = root
                 for name in destination.relative_to(root).parts[:-1]:
                     parent /= name
@@ -329,15 +449,18 @@ def write_scaffold(plan: DbtScaffold) -> None:
                 check_dir(parent)
                 identity = _identity(item.lstat())
                 os.link(item, destination)  # Never replaces even a late collision.
-                published.append((destination, identity, data))
+                published.append((destination, identity, size, digest))
     except (DbtError, OSError) as exc:
         leftovers = []
-        for path, identity, data in reversed(published):
+        for path, identity, size, digest in reversed(published):
             try:
                 check_dir(path.parent)
                 info = path.lstat()
-                if _identity(info) != identity or info.st_size != len(data) or path.read_bytes() != data:
+                if _identity(info) != identity or info.st_size != size:
                     raise DbtError("A published file was changed externally.")
+                with path.open("rb") as src:
+                    if file_digest(src, "sha256").hexdigest() != digest:
+                        raise DbtError("A published file was changed externally.")
                 path.unlink()
             except FileNotFoundError:
                 continue

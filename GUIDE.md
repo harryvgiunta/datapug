@@ -63,7 +63,9 @@ launch, Luna's colored portrait appears first. After two seconds, or as soon as
 you press a key or click, the **Setup guide** opens at **Data source**. The input
 that dismissed the portrait does not select anything in setup.
 
-**Next** continues without changing a setting. **Back** revisits a step.
+Use the arrow keys or Tab / Shift+Tab to move between choices. Enter opens the
+focused action; Space toggles a checkbox or switch. **Next** continues without
+changing a setting. **Back** revisits a step.
 **Skip guide** (Escape) opens the workspace; **Exit** (Ctrl+Q) closes DataPug
 without marking setup complete. Neither undoes choices already saved in a form.
 The guide itself never runs a query or dbt command.
@@ -71,10 +73,11 @@ The guide itself never runs a query or dbt command.
 1. **Source:** Stay disconnected, or choose PostgreSQL, Cloudflare D1, or a local
    Parquet file. The normal source form handles Test, Add, and remembered credentials.
    Adding a source selects its workspace. Cancel returns to the same guide step.
-   **Load example project → Docker (PostgreSQL)** connects to an existing
-   [Pagila database](#optional-pagila-test-data); it does not start Docker or import data.
-   **Enable dbt in sample project** is off by default. Turn it on to preview a local
-   dbt project for Pagila's `film` table. Files are written only on **Create & Link**.
+   **Choose example project** opens two Pagila choices. **Docker (PostgreSQL)**
+   connects to an existing [Pagila database](#optional-pagila-test-data); it does
+   not start Docker or import data. **Also review a dbt project** is unchecked by
+   default. **sqlite (no docker required)** opens the [SQLite dbt example](#sqlite-dbt-example)
+   without a connection form. Both project flows preview their files before writing.
 2. **Workspace:** Name the active query page without changing its SQL or any dbt
    file. Set the results page size, visible panes, and theme across the application.
    Pages, drafts, history, and dbt configuration belong to the selected source.
@@ -467,8 +470,10 @@ default is templated, select a literal output as the override.
 environment with dbt installed. Absolute paths and paths relative to the
 project are supported. Leave it blank to try the project's `.venv` or `venv`,
 then the active virtualenv or Conda environment, then `PATH`, and finally the
-bundled dbt Core environment. An invalid override does not fall back to another
-runtime. Commands inherit your shell environment; DataPug does not source
+bundled dbt Core environment. The SQLite example selects `uv:dbt-sqlite` for
+its isolated adapter; you can replace it with your own dbt-sqlite environment.
+An invalid override does not fall back to another runtime. Commands inherit your
+shell environment; DataPug does not source
 activation scripts or implicitly load `.env` files for reviewed dbt runs. Set
 credentials and routing variables in the process environment before starting
 DataPug, or configure your private `profiles.yml`. A parent directory's `.env`
@@ -1272,6 +1277,33 @@ production targets; the development role is not a production security policy.
 
 The server and configured extension modules are rebuilt into a clean staging prefix;
 the final image does not inherit older PostgreSQL module binaries.
+
+### SQLite dbt example
+
+In `datapug --setup`, choose **Choose example project → sqlite (no docker required)**.
+Enter an empty or new directory, preview the files, then choose **Create & Open**.
+Escape or Back before creation leaves the destination untouched. The project opens
+in a separate dbt workspace with no native SQL connection. Choose **Open workspace**
+to leave the guide. Reopen it later with `datapug <project-directory>`.
+
+The checkout supplies [pagila.sqlite3](examples/pagila-sqlite/pagila.sqlite3) offline.
+An installed copy of DataPug downloads the same pinned file from GitHub **only on
+Create & Open**. DataPug verifies its size and SHA-256 before publishing. dbt works
+on the project copy, never the tracked database.
+
+With `uv` on PATH, use `\dbt-selection`, choose **build**, and enter
+`package:pagila_analytics` under **Select**. Choose **Preview nodes**, then **Run
+selection**. The first explicit dbt command can download the isolated SQLite
+adapter and Python runtime. No Docker, database credentials or global adapter
+installation are needed. The project README gives the equivalent terminal
+command. A successful build creates `stg_film` and `pagila_analytics_row_count`
+and passes both SQL tests.
+
+The database holds all 46,273 source rows from the same Pagila release as the
+PostgreSQL sample. The seven payment tables feed one `payment` view, so its 16,049
+payments are not counted twice. PostgreSQL server routines, triggers and type
+operators are not SQLite features. See the [source, conversion notes and verification
+command](examples/pagila-sqlite/PROVENANCE.txt) for the exact representation.
 
 ### Optional Pagila test data
 

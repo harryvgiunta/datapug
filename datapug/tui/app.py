@@ -66,6 +66,7 @@ from datapug.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunRe
 from datapug.dbt_source_edits import validate_source_path
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
+from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
 from datapug.sql import ColumnDef, SqlError, format_parameters, line_column, statement_at
 from datapug.themes import COZY_PASTEL
 from datapug.yaml_form import YamlFormError
@@ -94,7 +95,7 @@ from .query_editor import QueryTextArea
 from .query_toolbar import QueryActions, QueryToolbar, RunMode, WorkspaceSelectOverlay, execution_destinations
 from .page_details import CopyPageScreen, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
-from .session import ExplainQueryError, RunOutcome, Session
+from .session import ExplainQueryError, RunOutcome, Session, project_bookmark
 from .settings import AIProviderScreen, CompletionKeyScreen, DefaultRowsScreen, SettingsScreen, binding_tooltip
 from .setup_guide import ExampleProject, GuidePageName, SetupGuide
 from .fn import FnEditor, FnExplorer, HINT as FUNCTION_HINT
@@ -1404,6 +1405,9 @@ class DataPugApp(App):
         source = self.session.source
         self.editor.dialect = source.dialect
         self._sync_dbt_controls()
+        if self._workspace_key.startswith("dbt:"):
+            self.query_one("#source-version", Static).update("dbt project · no native connection")
+            return
         label = "Cloudflare D1 · SQLite" if source.dialect == "sqlite" else (
             "PostgreSQL" if source.dialect == "postgres" else "DuckDB")
         version = source.server_version or (f"target {POSTGRES_VERSION}" if source.dialect == "postgres" else "")
@@ -2396,15 +2400,20 @@ class DataPugApp(App):
                 self._source_added(source)
                 resumed()
                 if enable_dbt and source is not None and self.session.source is source and self.screen is guide:
-                    self.push_screen(DbtSetupScreen(self, pagila=True), created)
+                    self.push_screen(DbtSetupScreen(self, example="postgres"), created)
 
             self.push_screen(AddSourceModal(self.session, backend=backend, pagila=pagila), added)
 
         if action in {"postgres", "d1", "parquet"}:
             connect(action)
         elif action == "example":
-            def selected(enable_dbt: bool | None) -> None:
-                if enable_dbt is not None and not self._closing and self.screen is guide:
+            def selected(choice: tuple[str, bool] | None) -> None:
+                if choice is None or self._closing or self.screen is not guide:
+                    return
+                backend, enable_dbt = choice
+                if backend == "sqlite":
+                    self.push_screen(DbtSetupScreen(self, example="sqlite"), created)
+                else:
                     connect("postgres", pagila=True, enable_dbt=enable_dbt)
 
             self.push_screen(ExampleProject(), selected)
@@ -3388,7 +3397,8 @@ class DataPugApp(App):
 
         self._show_dbt_run(prepare, accept=previewed, vars_override=snapshot.run.vars_override)
 
-    def _dbt_workspace_settings(self, *, source_key: str | None = None, **changes) -> bool:
+    def _dbt_workspace_settings(self, *, source_key: str | None = None,
+                                bookmark: dict[str, str] | None = None, **changes) -> bool:
         workspaces = deepcopy(self.session.workspace["source_workspaces"])
         active_key = self.session.source_key()
         source_key = active_key if source_key is None else source_key
@@ -3397,7 +3407,10 @@ class DataPugApp(App):
             "function_draft": None, "active_view": "workspace",
         })
         state.update(changes)
-        return self.save_workspace(source_workspaces=workspaces, **self._workspace_snapshot)
+        updates = {"source_workspaces": workspaces}
+        if bookmark is not None:
+            updates["sources"] = {**self.session.workspace["sources"], source_key: bookmark}
+        return self.save_workspace(**updates, **self._workspace_snapshot)
 
     def set_dbt_enabled(self, enabled: bool) -> bool:
         if self.session.dbt_enabled == enabled:
@@ -3445,10 +3458,20 @@ class DataPugApp(App):
         self.ai_panel.target_changed()
         return saved
 
-    def link_new_dbt_project(self, source_key: str, path: str) -> bool:
+    def link_new_dbt_project(self, source: DataSource | None, path: str) -> str | None:
+        """Save a native link or a separate project bookmark without retargeting current drafts."""
         self._capture_workspace()
-        return self._dbt_workspace_settings(source_key=source_key, dbt_project_dir=path, dbt_enabled=True,
-                                            dbt_profiles_path="", dbt_target_override="", dbt_runtime_path="", dbt_sources_path="")
+        if source is None:
+            bookmark = project_bookmark(Path(path))
+            source_id = bookmark["id"]
+        else:
+            bookmark = None
+            source_id = source.id
+        saved = self._dbt_workspace_settings(source_key=self.session.source_key(source_id), bookmark=bookmark,
+                                             dbt_project_dir=path, dbt_enabled=True,
+                                             dbt_profiles_path=path if bookmark else "", dbt_target_override="",
+                                             dbt_runtime_path=SQLITE_UV_RUNTIME if bookmark else "", dbt_sources_path="")
+        return source_id if saved else None
 
     def show_dbt_explorer(self, panel: str | None = None) -> None:
         if not self.session.dbt_enabled:

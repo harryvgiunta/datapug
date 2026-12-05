@@ -13,6 +13,8 @@ datapug .
 
 Run `datapug` without a directory for the [first-run setup guide](GUIDE.md#first-run-setup). To launch the guide on demand, including after migration, run **`datapug --setup`** (from this checkout: `uv run --locked datapug --setup`). You can also reopen it from **Settings → General → Setup guide**. Skip any step, or use a development target or restricted database role when connecting.
 
+To try dbt without Docker, choose **Choose example project → sqlite (no docker required)** in setup. **Create & Open** makes a writable copy of the full [Pagila SQLite database](examples/pagila-sqlite/pagila.sqlite3) in its own project workspace. [Build the example](GUIDE.md#sqlite-dbt-example) to run the same models and tests as the PostgreSQL sample.
+
 [User guide](GUIDE.md) · [Migrate from PGTUI](#migrate-from-pgtui) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 In the editor, **Ctrl+Shift+Enter** runs just the native statement at the caret;

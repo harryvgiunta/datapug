@@ -400,6 +400,11 @@ class _MissingAIConfig(AIConfig):
         self.validate_connection()
 
 
+def project_bookmark(root: Path) -> dict[str, str]:
+    key = "dbt:" + sha256(normcase(str(root)).encode("utf-8")).hexdigest()
+    return {"id": key, "display": f"dbt · {root.name}", "kind": "disconnected", "path": ""}
+
+
 class Session:
     """Native SQL workspace with source-scoped history and saved functions."""
 
@@ -537,10 +542,10 @@ class Session:
 
     def _start_dbt_workspace(self, root: Path) -> None:
         """Restore a project-only workspace without rebinding a native SQL source."""
-        key = "dbt:" + sha256(normcase(str(root)).encode("utf-8")).hexdigest()
+        bookmark = project_bookmark(root)
+        key = bookmark["id"]
         workspace = self.workspace
-        workspace["sources"][key] = {"id": key, "display": f"dbt · {root.name}",
-                                     "kind": "disconnected", "path": ""}
+        workspace["sources"][key] = bookmark
         self.restore_source(key)
         state = workspace["source_workspaces"].setdefault(key, {
             "document_id": "", "function_draft": None, "active_view": "workspace",

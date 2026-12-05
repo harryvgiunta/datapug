@@ -4,6 +4,7 @@ from threading import Event
 
 import pytest
 from textual import events
+from textual.containers import VerticalScroll
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Switch
 
 from datapug.storage import SettingsStore
@@ -198,13 +199,15 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
             await pilot.press("backslash", "s", "e", "t", "u", "p", "ctrl+g")
             guide = app.screen
             assert isinstance(guide, SetupGuide)
-            for _ in range(3):
-                await activate(app, pilot, "#guide-next")
+            # From the first choice of each step, move through the footer to Next.
+            for choices in (4, 5, 3):
+                await pilot.press(*(["down"] * choices), "enter")
             rehearsal = guide.query_one(KeyRehearsal)
             assert rehearsal.has_focus
             page_ids = [p["id"] for p in session.workspace["pages"]]
-            for key, meaning in (("f5", "Run"), ("ctrl+g", "Accept suggestion"), ("f4", "AI completion"),
-                                 ("ctrl+n", "New query"), ("shift+f7", "Toggle section at caret"),
+            await pilot.press("enter")
+            for key, meaning in (("down", "Next suggestion"), ("f5", "Run"), ("ctrl+g", "Accept suggestion"),
+                                 ("f4", "AI completion"), ("ctrl+n", "New query"), ("shift+f7", "Toggle section at caret"),
                                  ("alt+enter", "Add missing source")):
                 await pilot.press(key)
                 assert meaning in str(rehearsal.content) and app.screen is guide
@@ -229,7 +232,7 @@ def test_timed_first_launch_exits_without_skipping_setup(tmp_path, monkeypatch, 
                     await pilot.pause(0.02)
             await pilot.pause()
             guide = app.screen
-            assert guide.step == 0 and guide.query_one("#guide-next").has_focus
+            assert guide.step == 0 and guide.query_one("#guide-postgres").has_focus
             button = guide.query_one("#guide-exit", Button)
             point = button.content_region.offset
             assert app.get_widget_at(*point)[0] is button
@@ -265,6 +268,106 @@ def test_example_picker_cancels_without_changing_workspace(tmp_path):
             await pilot.press("escape")
             assert app.screen is guide and not session.source_connected() and not session.dbt_enabled
             assert not session.postgres_profiles and not session.history
+
+    asyncio.run(scenario())
+
+
+def test_compact_guide_keyboard_choices_and_back(tmp_path):
+    session = Session(data_dir=tmp_path)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            guide = app.screen
+            assert guide.query_one("#guide-postgres").has_focus
+            await pilot.press("down", "enter")
+            assert app.screen.query_one("#source-backend", Select).value == "d1"
+            await pilot.press("escape", "right", "down", "enter")
+            picker = app.screen
+            assert isinstance(picker, ExampleProject) and picker.query_one("#example-postgres").has_focus
+            await pilot.press("down", "space")
+            assert picker.query_one("#example-dbt", Checkbox).value
+            await pilot.press("right", "down", "enter")
+            assert app.screen is guide and guide.query_one("#guide-example").has_focus
+            await pilot.press("enter", "left", "enter")
+            assert app.screen is guide and not session.dbt_enabled and not session.source_connected()
+            await pilot.press("down", "enter")
+            assert guide.step == 1 and guide.query_one("#guide-page-name").has_focus
+            await pilot.press("down", "down", "down", "down", "enter")
+            assert guide.step == 0 and guide.query_one("#guide-postgres").has_focus
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("keys", "result"), [
+    (("enter",), ("postgres", False)),
+    (("tab", "space", "shift+tab", "enter"), ("postgres", True)),
+    (("right", "down", "enter"), ("sqlite", True)),
+    (("up", "enter"), None),
+])
+def test_example_keyboard_result(tmp_path, keys, result):
+    app = DataPugApp(Session(data_dir=tmp_path))
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            results = []
+            app.push_screen(ExampleProject(), results.append)
+            await pilot.pause()
+            sqlite = app.screen.query_one("#example-sqlite", Button)
+            assert str(sqlite.label) == "sqlite (no docker required)"
+            assert app.get_widget_at(*sqlite.content_region.center)[0] is sqlite
+            await pilot.press(*keys)
+            assert results == [result]
+
+    asyncio.run(scenario())
+
+
+def test_project_only_guide_opens_named_workspace(tmp_path):
+    root = project(tmp_path)
+    session = Session(data_dir=tmp_path / "state", dbt_root=root)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            guide = app.screen
+            summary = str(guide.query_one("#guide-state", Static).content)
+            assert root.name in summary and "no native source" in summary
+            assert str(guide.query_one("#guide-next", Button).label) == "Continue setup"
+            await pilot.press("up", "up")
+            button = guide.query_one("#guide-skip", Button)
+            assert button.has_focus and str(button.label) == "Open workspace"
+            await pilot.press("enter")
+            assert app.screen is not guide and app.editor.has_focus
+            assert session.dbt_project_dir == str(root) and not session.source_connected()
+
+    asyncio.run(scenario())
+
+
+def test_compact_guide_keyboard_toggle_review_and_finish(tmp_path):
+    session = Session(data_dir=tmp_path)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            guide = app.screen
+            for choices in (4, 5):
+                await pilot.press(*(["down"] * choices), "enter")
+            assert guide.query_one("#guide-dbt-enable").has_focus
+            await pilot.press("down")
+            assert guide.query_one("#guide-dbt-new").has_focus  # Skip the disabled project settings.
+            await pilot.press("up", "space", "down")
+            assert session.dbt_enabled and guide.query_one("#guide-dbt-home").has_focus
+            await pilot.press("down", "down", "down", "enter")
+            assert guide.query_one(KeyRehearsal).has_focus
+            await pilot.press("down", "down", "down", "enter")
+            assert guide.step == 4
+            await pilot.press("down", "down", "down", "enter")
+            assert guide.step == 5
+            body = guide.query_one("#guide-body", VerticalScroll)
+            await pilot.press("pagedown")
+            assert body.scroll_y > 0
+            await pilot.press("down", "right", "enter")
+            assert app.screen is not guide and session.dbt_enabled
 
     asyncio.run(scenario())
 

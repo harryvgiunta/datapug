@@ -454,7 +454,7 @@ class DBTScreen(DbtDialog):
             yield Input(settings.override, placeholder="Use the profile default", id="dbt-target-override")
             yield Static("Check Setup to see the resolved target and available outputs.", id="dbt-profile-targets",
                          markup=False)
-            yield Static("dbt runtime override (virtual environment directory or executable)")
+            yield Static("dbt runtime override (environment, executable or uv:dbt-sqlite)")
             yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: automatically discover dbt Core",
                         id="dbt-runtime-path")
             yield Static("", id="dbt-runtime-status", markup=False)

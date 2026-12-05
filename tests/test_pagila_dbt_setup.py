@@ -47,7 +47,7 @@ def film_source():
 
 
 async def open_preset(app, pilot):
-    screen = DbtSetupScreen(app, pagila=True)
+    screen = DbtSetupScreen(app, example="postgres")
     app.push_screen(screen, app._dbt_setup_completed)
     await pilot.pause()
     assert app.screen is screen

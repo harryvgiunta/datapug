@@ -50,6 +50,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["datapug"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/examples/pagila-sqlite/pagila.sqlite3"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

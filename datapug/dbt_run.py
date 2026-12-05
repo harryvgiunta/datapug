@@ -28,6 +28,7 @@ from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from datapug.dbt_vars import validate_run_vars
+from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
 DbtModelCommand = Literal[DbtRunScope, "build", "test", "compile", "compile-project", "debug", "show", "deps"]
@@ -114,6 +115,15 @@ def _environment_of(executable: Path) -> Path | None:
 
 def find_dbt_runtime(root: Path, override: str = "") -> DbtRuntime:
     """Resolve a dbt command with filesystem lookups only (no version or activation probes)."""
+    if override == SQLITE_UV_RUNTIME:
+        # Use installed uv, not a launcher or package list supplied by an untrusted dbt project.
+        filename = "uv.exe" if os.name == "nt" else "uv"
+        for entry in os.get_exec_path():
+            directory = Path(entry.strip('"') if os.name == "nt" else entry)
+            if directory.is_absolute() and _native_dbt(executable := directory / filename):
+                return DbtRuntime("SQLite · isolated dbt-sqlite via uv", (str(executable), *SQLITE_UV_ARGS))
+        raise DbtError("Install uv on PATH for the SQLite sample, or select an environment with dbt-sqlite "
+                       "in Workspace Settings → dbt Runtime Override.")
     if override:
         try:
             path = _absolute(root, override)
