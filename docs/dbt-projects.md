@@ -1,0 +1,70 @@
+# Open and configure a dbt project
+
+Open a checkout or create a starter project, choose where dbt runs, and review project-wide changes before applying them.
+
+[User guide](../GUIDE.md)
+
+## Open an existing project
+
+1. From the project directory or any subdirectory, run `datapug .`. If you run DataPug from its own source checkout, use `uv run datapug <project-directory>` instead.
+2. DataPug finds the nearest `dbt_project.yml`, opens **dbt → Files**, and restores that project's workspace and drafts. It does not connect a native SQL source or run dbt at startup.
+3. [Open a model](dbt-files.md#open-or-create-a-model) to start editing. A native connection is optional. To use one, choose **Source → Link / open PostgreSQL…**, select a saved development connection, and choose **Link & open connection**. Its workspace restores its own drafts; the project-only draft stays where it was. Neither runs.
+
+**Starting in a data-source workspace instead?** In **Settings → Workspace Settings**, turn on **Enable dbt**. Choose **Open & Save Project Home**, enter the directory containing `dbt_project.yml`, and save. **Project Home** in the dbt explorer reopens these settings. Turning dbt off hides its tools and stops project-file autosave without removing drafts from **Pages**.
+
+## Create a starter project
+
+1. Choose **Settings → Workspace Settings → New dbt Project with AI**. You don't need to enable dbt first. Pick PostgreSQL, DuckDB for local Parquet, or remote Cloudflare D1 for SQLite SQL.
+2. Enter a project name and an empty directory, or a new directory under an existing parent. Reuse a connected source or open the secure connection form, then select the upstream table, view, or Parquet input. Enter credentials only in secure forms; **Remember** uses your OS keyring.
+3. Choose what the models should prioritize and whether the input should always have rows. The configured AI provider receives only those two choices and the target type, not names, paths, connection details, or data. Accept its suggestions for views, tables, and starter tests, or choose your own settings without AI.
+4. Choose **Create** to write starter models, tests, and setup guidance, link the workspace, and open the project's `README.md`. This does not overwrite files or run dbt.
+
+PostgreSQL and DuckDB projects include a credential-free profile template and instructions for running `dbt debug`, `dbt parse`, and `dbt build` externally. D1 projects include verification instructions but no profile. You need an adapter that explicitly supports **remote Cloudflare D1**; local SQLite and `dbt-sqlite` are not substitutes.
+
+Provider setup at the end is optional. Choose a saved provider or **Custom endpoint** for your own OpenAI-compatible URL and model. For **yolo-auto**, use its [signup](https://yolo-auto.com/signup), [plans](https://yolo-auto.com/pricing), or [sign-in and billing dashboard](https://yolo-auto.com/app); billing happens on the provider site. Back in DataPug, choose **Enter API key**, then **Save & use**. **Skip to workspace** or **Esc** keeps your current settings.
+
+## Choose the dbt profile, target, and runtime
+
+Open **dbt → Project Home**. These settings apply to dbt, not to **Run SQL** on the native connection.
+
+| Setting | What to choose |
+| --- | --- |
+| **Path to dbt Profiles** | A private `profiles.yml` or its directory. If blank, DataPug looks in `DBT_PROFILES_DIR`, the project directory, then `~/.dbt`. |
+| **Workspace Default Target Override** | Leave blank for the `target:` in the profile named by `dbt_project.yml`. If the default is templated, select a literal output. **Check Setup** lists the default and available outputs; saving verifies the effective target without connecting or running dbt. |
+| **dbt Runtime Override** | A dbt executable or the directory of a Python environment containing dbt. Use an absolute or project-relative path. An invalid override is an error; DataPug does not silently use another runtime. |
+
+With no runtime override, DataPug tries the project's `.venv` or `venv`, the active virtualenv or Conda environment, `PATH`, then bundled dbt Core. The SQLite example selects `uv:dbt-sqlite` for its isolated adapter; you can specify your own dbt-sqlite environment instead.
+
+Set credentials and routing variables **before starting DataPug**, or use your private `profiles.yml`. Reviewed dbt commands inherit DataPug's process environment; they do not source activation scripts or load `.env` files from the project or a parent directory.
+
+## Protect a destination
+
+Check the editor's native database, schema, and login separately from the dbt profile, target, and schema. An unresolved profile field is shown as unknown, not inferred from the native connection.
+
+Under **Source → Execution protection…**, protect the native PostgreSQL workspace to allow only one guarded read per Run, or protect a dbt profile output to block warehouse commands on that output across workspaces. These settings are independent. Use a restricted database role in production; a client setting is not a permission boundary.
+
+## Review project-wide edits
+
+1. Under **dbt → Files → Actions**, choose **Format Project** or **Document Project**.
+2. Review each proposed file with **Previous** and **Next**. Choose **Apply** to write the changes or **Close** to leave the files untouched. Neither built-in action executes SQL or dbt.
+
+**Format Project** uses workspace SQL formatting preferences for SQL models in configured model paths. It skips Python models, macros, and tests.
+
+**Document Project** uses source catalog metadata and model lineage to update column lists in properties YAML:
+
+- It fills missing descriptions and keeps existing descriptions, tests, and settings on retained columns.
+- It removes a column only when complete source metadata or the model's full output shows it's gone. Check the preview for anything it couldn't verify.
+- A verified `catalog.json` can add types or comments. By itself, it cannot prove a live column was removed.
+
+## Run project SQL tools
+
+1. Open **Actions → Project SQL tools** (`\dbt-project-tools`). Choose **Current saved file** or **Git changed files** and enter an absolute path to the project's pinned executable.
+2. Choose one tool: **SQLFluff** for configured lint rules, **sqlfmt** for authored dbt model queries, or **pgFormatter** for native PostgreSQL SQL or PL/pgSQL without Jinja. Tools do not run while you type.
+3. Choose **Check only** for findings or **Preview fixes for review** for diffs. **Trust and run** executes the tool and its project configuration. Even a SQLFluff check with the dbt templater can run macros, connect to the warehouse, and write logs or artifacts.
+4. Use `\problems` to jump to positioned findings. For fixes, review the diffs before **Apply** writes them.
+
+## Serve project documentation locally
+
+1. Under **dbt → Files → Actions**, choose **Generate & Serve Documentation** and enter a port. Projects with package dependencies need their packages [installed first](dbt-runs.md#run-a-selection).
+2. Open `http://127.0.0.1:<port>/`. Bundled dbt Core builds from saved files with an offline PostgreSQL profile. You can browse lineage, descriptions, and tests without a warehouse catalog or query execution.
+3. Choose **Stop Documentation Server** or exit DataPug. The server exposes only documentation artifacts and configured docs assets, not profiles, logs, or the project directory.

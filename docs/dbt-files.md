@@ -1,0 +1,76 @@
+# Edit dbt models and project files
+
+Open or create a model, edit its YAML, and review local changes without running dbt.
+
+[User guide](../GUIDE.md)
+
+## Open or create a model
+
+1. [Open your project](dbt-projects.md#open-an-existing-project). In **dbt → Files**, expand a model folder and select a file to open it.
+2. For a new model, choose **dbt → Files → Actions → New Model** (`\dbt-new-model`). Enter `survey/model_name` or `survey/model_name.sql`. With the default configuration, both create `models/survey/model_name.sql`, including the subfolder if needed. Bare names and subfolders use the first configured model directory; to use a different one, enter its full project-relative path.
+3. Choose **Create** to write the file and open it for editing. No SQL or dbt command runs.
+
+### Explorer actions for other files
+
+Use **New File** (`\dbt-new-file`) for a project-relative filename. To create a file in a specific folder, expand it and choose **Add new model**, **Add new test**, or **Add new macro**. These create `.sql` files and accept subfolders. Existing analysis, snapshot, and seed folders also offer manual creation.
+
+For an AI-drafted model, singular test, or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**; generation alone neither writes nor runs it. See [AI assistance](ai.md) for other ways to draft changes.
+
+## Save, close, and follow references
+
+SQL models, data tests, and project YAML autosave after a short pause or when you switch pages. **Pages** remembers open files and unsaved drafts. Removing a page doesn't delete the file. Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
+
+| From the editor | Action |
+| --- | --- |
+| SQL model | **Actions → Show Page Details** opens properties YAML at the model entry, or a new YAML draft beside the model if none exists. |
+| A literal `source()` or `ref()` | **Ctrl+click** opens its local source YAML or model. Use **F12** at the caret if the terminal doesn't forward modified clicks. |
+| A reference or model output column | **Shift+F12** (`\dbt-references`) finds statically resolved uses of a `ref()`, `source()`, macro, `doc()` block, or column. On an output column it follows downstream uses. **Enter** opens the selected usage. Dynamic or unresolved calls do not count as references to the enclosing model. |
+| YAML file | **Actions → Close File** or **Alt+W** with the editor focused returns to the previous query or model, or opens a blank query if none remains. The draft stays in **Pages**. |
+
+## Edit YAML and add source tables
+
+1. Open `sources.yml` or another project `.yml` or `.yaml` file in **dbt → Files**. Press **Alt+Y** or use the YAML option in **Actions** to switch between raw text and the form. Groups start expanded; list rows show their contents, such as `- name: orders`.
+2. Click a row's name or value to edit it. **Enter** applies, **Esc** cancels, and **Shift+Enter** inserts a line break in a value. Selecting another field or returning to raw text also applies valid edits. Use the disclosure arrow or **Space** to fold a group, **A** to add an entry, or **Delete** to request removal.
+3. To add a source table, select the source and choose **Add Table** (**C**), or select its `tables` list and press **A**. Enter a name and press **Enter** for a name-only table.
+4. For more than a name, tab to **Optional table details** and enter a YAML mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On an existing table, **A** adds a field and **C** adds a named column.
+
+Switching views without editing doesn't change the YAML. Incomplete YAML, anchors, aliases, custom tags, and other constructs the form can't preserve stay in raw text. Private `profiles.yml` files and generated directories are excluded from the explorer.
+
+## Rename a model or output column
+
+1. Open the model. For a model rename, press **F2** or choose **Rename Model**. For a SQL model's output column, put the caret on its name and press **Shift+F2** (`\dbt-rename-column`).
+2. Enter the new name and choose **Preview Rename**. A model rename lists the file move, local references, and supported metadata edits, including properties and selectors. A column rename lists the definition, resolved downstream uses, and supported YAML edits without moving the file. Inherited output names change downstream; explicit aliases keep their names.
+3. Choose **Apply Rename** to recheck the project and write the edits. No packages or warehouse relations change, and dbt does not run.
+
+A model rename is blocked by versioned models, unresolved dynamic `ref()` calls, or unsaved dbt drafts that could affect the result. Ambiguous column bindings, name collisions, or unsupported column metadata block a column rename. Indexing and both rename commands honor `.dbtignore` and project-local `.gitignore` files, including nested rules, regardless of Git tracking. Apply rechecks the ignore rules and files involved.
+
+## Move a model
+
+1. In **dbt → Files → Actions**, choose **Move Model** (`\dbt-move-model`) and select a SQL or Python model.
+2. Enter a project-relative destination folder, such as `models/survey`. Choose **Preview Move**, then **Apply Move**. Apply creates missing folders, and open pages follow the file. An unsaved source draft or occupied destination blocks the move.
+
+The filename and contents stay the same. Check folder-specific dbt settings and path selectors yourself; Move doesn't rewrite them. If a source mapping changes, switch a stale SQL preview back to the authored dbt draft and render it again before running it. For downstream effects, see [Review the impact of a change](lineage.md#review-the-impact-of-a-change).
+
+## Create a data test or unit test
+
+**To find failing rows:**
+
+1. Choose **dbt → Files → Actions → Create Data Test** and write the query. **Ctrl+Space** suggests local models and columns without a connection.
+2. Save the `.sql` file under `test-paths` (`tests/` by default), outside the reserved `generic/` and `fixtures/` folders. Open it from the explorer. Tests declared in properties YAML stay in YAML.
+
+**To test a model with synthetic rows:**
+
+1. Open the model and choose **Create Unit Test for This Model** (`\dbt-create-unit-test`). Enter `given` inputs and `expect` rows, then review and create the YAML.
+2. Put the caret in the YAML entry and choose **Run Unit Test at Cursor** (`\dbt-run-unit-test`). Review the target before running.
+
+Already have a failed test? [Follow a failing key](investigate-tests.md).
+
+## Compare changes with Git
+
+1. Click the footer's branch and **clean** or **dirty** indicator, or press **Alt+G**, inside a Git worktree. The dialog lists staged, working-tree, and untracked paths, even outside a nested project. Select a changed project file for its saved diff. Status updates after saves and checks for external changes every 15 seconds; **Refresh** checks immediately.
+2. To branch from the current `HEAD`, enter a new branch name and choose **Create and switch**. Staged changes, edits, and untracked files stay with you. DataPug doesn't stage, commit, or contact a remote.
+3. For the active file, **Actions → Git Diff** includes staged, working-tree, and unsaved changes. **Alt+Shift+G** toggles the inline comparison with `HEAD`: red removals sit above green additions. Removed text is visual only; selection, copying, undo, and saving use only your draft. Above 128 KiB or 2,000 lines, use the full Git Diff instead.
+
+If the file changes on disk, autosave keeps your draft without overwriting the external edit. **Actions → Reload File from Disk** loads the new baseline; **Undo** can recover your previous editor text.
+
+For editor feedback, see [dbt editor assistance](dbt-editor.md). For reviewed project-wide edits, see [project tools](dbt-projects.md#review-project-wide-edits).
