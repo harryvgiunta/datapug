@@ -8,7 +8,7 @@ import json
 
 import httpx
 import pytest
-from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, Link, OptionList, Select, Static, TextArea
 
 from datapug import credentials
 from datapug.ai import client
@@ -16,7 +16,7 @@ from datapug.ai.client import AIConfig
 from datapug.credentials import CredentialError
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from datapug.tui.settings import AIProviderScreen, SettingsScreen
+from datapug.tui.settings import AIProviderScreen, SettingsScreen, YoloAccountScreen
 from tests.test_ai_client import completed, stream_response
 
 
@@ -448,6 +448,10 @@ async def test_project_setup_save_creates_isolated_provider(recommended, no_prov
         screen.query_one("#ai-setup-yolo" if recommended else "#ai-provider-new", Button).focus()
         await pilot.press("enter")
         await pilot.pause()
+        if recommended:
+            assert isinstance(app.screen, YoloAccountScreen)
+            await pilot.press("down", "down", "down", "enter")
+            assert app.screen is screen and key.has_focus
         assert session.active_ai_provider == old_id
         assert key.value == headers.text == ""
         url, model = screen.query_one("#ai-base-url", Input), screen.query_one("#ai-model", Input)
@@ -512,3 +516,38 @@ async def test_project_setup_can_use_an_existing_endpoint_without_reentering_cre
         await save_form(app, pilot)
         assert app.screen is workspace and session.active_ai_provider == first_id
         assert session.ai_config == first and len(session.ai_providers) == 2
+
+
+@pytest.mark.parametrize("project_setup", [True, False], ids=["onboarding", "settings"])
+@async_test
+async def test_yolo_account_links_and_back_preserve_provider_draft(project_setup, no_provider_calls, monkeypatch):
+    session = Session()
+    previous = AIConfig("https://team.invalid/v1", "team-model", "synthetic-existing-key")
+    provider_id = session.save_ai_provider("Team", previous, remember=False)
+    app = DataPugApp(session)
+    opened = []
+    monkeypatch.setattr(app, "open_url", opened.append)
+    async with app.run_test(size=(40, 16)) as pilot:
+        form = AIProviderScreen(app, project_setup=project_setup)
+        app.push_screen(form)
+        await pilot.pause()
+        form.query_one("#ai-base-url", Input).value = "https://custom.invalid/v1"
+        form.query_one("#ai-api-key", Input).value = "synthetic-unsaved-key"
+        form.query_one("#ai-headers", TextArea).load_text("X-Team: synthetic-unsaved-header")
+        form.query_one("#ai-setup-yolo", Button).focus()
+        await pilot.press("enter")
+        handoff = app.screen
+        assert isinstance(handoff, YoloAccountScreen) and not opened
+        dashboard = handoff.query_one("#yolo-dashboard", Link)
+        assert dashboard.has_focus and app.get_widget_at(*dashboard.content_region.center)[0] is dashboard
+        await pilot.press("enter", "tab", "enter")
+        assert await pilot.click("#yolo-plans")
+        assert opened == ["https://yolo-auto.com/app", "https://yolo-auto.com/signup", "https://yolo-auto.com/pricing"]
+        assert app.screen is handoff
+        await pilot.press("escape")
+        assert app.screen is form and form.query_one("#ai-setup-yolo").has_focus
+        assert form.query_one("#ai-base-url", Input).value == "https://custom.invalid/v1"
+        assert form.query_one("#ai-api-key", Input).value == "synthetic-unsaved-key"
+        assert form.query_one("#ai-headers", TextArea).text == "X-Team: synthetic-unsaved-header"
+        await pilot.press("escape")
+        assert session.active_ai_provider == provider_id and session.ai_config == previous

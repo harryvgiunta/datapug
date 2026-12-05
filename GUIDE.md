@@ -430,9 +430,12 @@ in the existing secure forms; the **Remember** options use your OS keyring.
 **Create** writes the starter models, tests and profile guidance, links the selected
 workspace and opens the project's `README.md`. It does not overwrite files or run dbt.
 The last, optional step uses the existing AI provider settings. Choose a saved
-provider, **yolo-auto (recommended)**, or a **Custom endpoint** with your own
-OpenAI-compatible URL and model. **Save & use** activates the provider; **Skip to
-workspace** or Escape keeps your current settings. All three leave you in the project.
+provider or a **Custom endpoint** with your own OpenAI-compatible URL and model.
+**yolo-auto (recommended)** links directly to the [sign-in and billing dashboard](https://yolo-auto.com/app),
+[account signup](https://yolo-auto.com/signup) and [plans](https://yolo-auto.com/pricing).
+Sign in or pay on the provider's site. Back in DataPug, choose **Enter API key**,
+paste the key from your dashboard and choose **Save & use**. **Skip to workspace**
+or Escape from provider settings keeps your current settings and opens the project.
 PostgreSQL and DuckDB include a credential-free
 profile template and instructions for external `dbt debug`, `dbt parse`, and
 `dbt build`. D1 includes conditional verification instructions, not a profile:
@@ -1344,6 +1347,8 @@ local endpoints. Select a profile to edit it, or choose **New provider**. **Save
 persists and activates the profile for chat, inline completion and page details;
 Cancel discards form edits. Delete provider requires a second confirmation click.
 Switching providers revokes pending responses and unapplied proposals.
+**yolo-auto account & billing** reopens the same browser links later. Opening a link
+does not send a key, change the active provider, or start a subscription.
 
 Enter the base URL (including `/v1` and any gateway path), API key, and optional
 request headers. The headers field is free text: one `Name: value` per line, such

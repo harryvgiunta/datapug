@@ -16,7 +16,7 @@ from textual.binding import Binding
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Switch, TextArea
+from textual.widgets import Button, Checkbox, Input, Link, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
 from datapug.ai import client as ai_client
@@ -827,6 +827,49 @@ class ValueCacheLimitScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class YoloAccountScreen(ModalScreen[bool]):
+    """Account and billing stay on the provider's site; only an API key returns to DataPug."""
+
+    AUTO_FOCUS = "#yolo-dashboard"
+    BINDINGS = [
+        Binding("escape", "back", "Back"),
+        Binding("down,right", "app.focus_next", "Next", show=False, priority=True),
+        Binding("up,left", "app.focus_previous", "Previous", show=False, priority=True),
+    ]
+    DEFAULT_CSS = """
+    YoloAccountScreen { align: center middle; background: $background; }
+    #yolo-account { width: 50; max-width: 100%; height: auto; max-height: 100%; padding: 0 1;
+                    border: round $accent; background: $surface; }
+    #yolo-account VerticalScroll { height: auto; max-height: 1fr; scrollbar-size-vertical: 1; }
+    #yolo-account Static { height: auto; }
+    #yolo-account Link { margin-bottom: 1; }
+    #yolo-account Horizontal { height: auto; }
+    #yolo-account Button { width: auto; min-width: 0; margin-right: 1; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="yolo-account") as panel:
+            panel.border_title = "yolo-auto / Account & billing"
+            with VerticalScroll(can_focus=False):
+                yield Static("Sign in, manage billing and get an API key")
+                yield Link("https://yolo-auto.com/app", id="yolo-dashboard")
+                yield Static("Create an account")
+                yield Link("https://yolo-auto.com/signup", id="yolo-signup")
+                yield Static("View plans and pricing")
+                yield Link("https://yolo-auto.com/pricing", id="yolo-plans")
+            with Horizontal():
+                yield Button("Enter API key", id="yolo-enter-key", variant="primary", compact=True)
+                yield Button("Back", id="yolo-back", compact=True)
+
+    @on(Button.Pressed, "#yolo-enter-key")
+    def _enter_key(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#yolo-back")
+    def action_back(self) -> None:
+        self.dismiss(False)
+
+
 class AIProviderScreen(ModalScreen[None]):
     """Named provider drafts; discovery is explicit and never commits settings."""
 
@@ -878,12 +921,13 @@ class AIProviderScreen(ModalScreen[None]):
                 yield Static("Optional AI setup")
                 yield Button("Skip to workspace", id="ai-setup-skip", tooltip="Keep current provider settings")
                 yield Static(f"Current provider: {active_name or 'none'}", id="ai-setup-current", markup=False)
-                yield Button("yolo-auto (recommended)", id="ai-setup-yolo")
-                yield Button("Custom endpoint", id="ai-provider-new")
-                yield Static(f"yolo-auto: {YOLO_AUTO_PRESET.base_url} · model {YOLO_AUTO_PRESET.model}. "
-                             "Or use any OpenAI-compatible endpoint and model.", markup=False)
             else:
                 yield Static("AI providers · OpenAI chat completions")
+            yield Button("yolo-auto (recommended)" if self.project_setup else "yolo-auto account & billing",
+                         id="ai-setup-yolo", tooltip="Sign in, view plans or get a yolo-auto API key")
+            if self.project_setup:
+                yield Button("Custom endpoint", id="ai-provider-new")
+                yield Static("Use yolo-auto or any OpenAI-compatible endpoint and model.", markup=False)
             yield Static(
                 "Save & use activates this provider in DataPug; Cancel discards the draft. "
                 "Only Populate models contacts the endpoint from this form, sending no SQL. "
@@ -1049,9 +1093,13 @@ class AIProviderScreen(ModalScreen[None]):
         self.query_one("#ai-provider-name", Input).focus()
 
     @on(Button.Pressed, "#ai-setup-yolo")
-    def _recommended_provider(self) -> None:
-        self._show_draft(self._draft_name("yolo-auto"), YOLO_AUTO_PRESET, remember=self._new_remember())
-        self.query_one("#ai-api-key", Input).focus()
+    def _yolo_account(self) -> None:
+        def continue_with_key(enter_key: bool | None) -> None:
+            if enter_key:
+                self._show_draft(self._draft_name("yolo-auto"), YOLO_AUTO_PRESET, remember=self._new_remember())
+                self.query_one("#ai-api-key", Input).focus()
+
+        self.app.push_screen(YoloAccountScreen(), continue_with_key)
 
     @on(Button.Pressed, "#ai-provider-delete")
     def _delete_provider(self) -> None:

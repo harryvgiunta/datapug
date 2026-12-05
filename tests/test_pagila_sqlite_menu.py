@@ -16,7 +16,7 @@ from datapug.storage import SettingsStore
 from datapug.tui import dbt_setup
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from datapug.tui.settings import AIProviderScreen
+from datapug.tui.settings import AIProviderScreen, YoloAccountScreen
 from datapug.tui.setup_guide import ExampleProject, SetupGuide
 
 
@@ -46,7 +46,7 @@ async def create_with_keyboard(app, screen, pilot, destination):
     await pilot.pause()
 
 
-@pytest.mark.parametrize("provider_action", ["skip", "custom"])
+@pytest.mark.parametrize("provider_action", ["skip", "custom", "yolo"])
 def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend,
                                                            provider_action):
     state = tmp_path / "state"
@@ -57,6 +57,8 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
     origin = session.source_key()
     session.save_workspace(source=origin, dialect="duckdb", document="select 'kept draft'")
     app = DataPugApp(session, start_setup=True)
+    opened = []
+    monkeypatch.setattr(app, "open_url", opened.append)
 
     async def scenario():
         async with app.run_test(size=(40, 16)) as pilot:
@@ -79,6 +81,15 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
                 app.screen.query_one("#ai-base-url", Input).value = "http://127.0.0.1:8080/v1"
                 app.screen.query_one("#ai-model", Input).value = "project-model"
                 app.screen.query_one("#ai-settings-save", Button).focus()
+            elif provider_action == "yolo":
+                await pilot.press("tab", "enter")
+                assert isinstance(app.screen, YoloAccountScreen) and not opened
+                await pilot.press("enter", "down", "down", "down", "enter")
+                assert opened == ["https://yolo-auto.com/app"] and isinstance(app.screen, AIProviderScreen)
+                key = app.screen.query_one("#ai-api-key", Input)
+                assert key.has_focus and key.password
+                key.value = "synthetic-yolo-project-key"
+                app.screen.query_one("#ai-settings-save", Button).focus()
             else:
                 assert app.screen.query_one("#ai-setup-skip", Button).has_focus
             await pilot.press("enter")
@@ -92,6 +103,8 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
     assert restored.source_key() == session.source_key() and restored.dbt_project_dir == str(root)
     if provider_action == "custom":
         assert (restored.ai_config.base_url, restored.ai_config.model) == ("http://127.0.0.1:8080/v1", "project-model")
+    elif provider_action == "yolo":
+        assert (restored.ai_config.model, restored.ai_config.api_key) == ("yolo", "synthetic-yolo-project-key")
     else:
         assert not restored.active_ai_provider
     assert restored.dbt_runtime_path == pagila_sqlite.SQLITE_UV_RUNTIME and not restored.source_connected()
