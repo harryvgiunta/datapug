@@ -12,7 +12,7 @@ from textual.widgets import Button, Checkbox, Input, Static, Switch
 
 from datapug.themes import theme_label
 from .session import PREVIEW_ROW_CAP
-from .setup_parade import ParadeStage
+from .settings import binding_tooltip
 from .setup_soundcheck import KeyRehearsal
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ _STEPS = (
     ("Data source", (
         ("postgres", "Connect PostgreSQL"), ("d1", "Connect Cloudflare D1"),
         ("parquet", "Open local Parquet"),
+        ("example", "Load example project"),
     )),
     ("Workspace", (("page-name", "Name current query page"), ("rows", "Result page size"),
                    ("panes", "Show or hide panes"), ("theme", "Choose theme"))),
@@ -75,24 +76,55 @@ class GuidePageName(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class SetupGuide(ModalScreen[str]):
-    """Six optional steps over the running IDE's state, with a single exit result."""
+class ExampleProject(ModalScreen[bool | None]):
+    """Choose the existing example to connect; Back has no side effects."""
 
-    BINDINGS = [Binding("escape", "skip", "Skip guide", priority=True)]
+    BINDINGS = [Binding("escape", "cancel", "Back")]
+    DEFAULT_CSS = """
+    ExampleProject { align: center middle; background: $background; }
+    ExampleProject > Vertical { width: 60; max-width: 100%; height: auto; padding: 0 1;
+                                border: round $accent; background: $surface; }
+    ExampleProject Static { height: auto; margin-bottom: 1; }
+    ExampleProject Horizontal { height: auto; margin-top: 1; }
+    ExampleProject Button { width: auto; min-width: 0; margin-right: 1; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical() as panel:
+            panel.border_title = "Load example project"
+            yield Static("Pagila DVD rentals\nRequires the imported pagila database on your Docker PostgreSQL service.")
+            yield Checkbox("Enable dbt in sample project", value=False, compact=True, id="example-dbt")
+            with Horizontal():
+                yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary", compact=True)
+                yield Button("Back", id="example-back", compact=True)
+
+    @on(Button.Pressed, "#example-postgres")
+    def _select(self) -> None:
+        self.dismiss(self.query_one("#example-dbt", Checkbox).value)
+
+    @on(Button.Pressed, "#example-back")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SetupGuide(ModalScreen[str]):
+    """Six optional steps over the running IDE's state."""
+
+    BINDINGS = [
+        Binding("escape", "skip", "Skip guide", priority=True),
+        Binding("ctrl+q", "exit_app", "Exit DataPug", priority=True),
+    ]
     DEFAULT_CSS = """
     SetupGuide { align: center middle; background: $background; }
     SetupGuide #guide-panel {
-        width: 82; max-width: 100%; height: 31; max-height: 100%; padding: 0 1;
+        width: 76; max-width: 100%; height: 20; max-height: 100%; padding: 0 1;
         border: round $accent; background: $surface;
     }
-    SetupGuide #guide-title { height: auto; color: $text-accent; text-style: bold; }
-    SetupGuide #guide-stage { height: 5; width: 100%; }
-    SetupGuide #guide-show-controls { height: 1; align-vertical: middle; }
-    SetupGuide #guide-encore { width: 1fr; min-width: 0; }
-    SetupGuide #guide-fanfare { width: auto; margin-left: 1; }
-    SetupGuide.small-stage #guide-stage { height: 2; }
-    SetupGuide.small-stage #guide-description, SetupGuide.small-stage #guide-state,
-    SetupGuide.small-stage .guide-action { margin: 0; }
+    SetupGuide #guide-heading { height: auto; }
+    SetupGuide #guide-title { width: 1fr; height: auto; color: $text-accent; text-style: bold; }
+    SetupGuide #guide-exit { width: auto; min-width: 0; padding: 0 1; margin-left: 1; }
+    SetupGuide.compact #guide-description, SetupGuide.compact #guide-state,
+    SetupGuide.compact .guide-action { margin: 0; }
     SetupGuide #guide-body { height: 1fr; scrollbar-size-vertical: 1; }
     SetupGuide #guide-body Static { height: auto; }
     SetupGuide #guide-description { margin: 1 0; }
@@ -110,10 +142,7 @@ class SetupGuide(ModalScreen[str]):
         super().__init__()
         self.ide = ide
         self._step = 0
-        self._stage = ParadeStage(id="guide-stage")
-        self._band = KeyRehearsal()
-        self._fanfare = Checkbox("Fanfare", value=True, compact=True, id="guide-fanfare",
-                                 tooltip="Show or hide the Biscuit Bureau for this visit")
+        self._rehearsal = KeyRehearsal()
 
     @property
     def step(self) -> int:
@@ -122,15 +151,13 @@ class SetupGuide(ModalScreen[str]):
     def compose(self) -> ComposeResult:
         with Vertical(id="guide-panel") as panel:
             panel.border_title = "DataPug setup"
-            yield Static(id="guide-title", markup=False)
-            yield self._stage
-            with Horizontal(id="guide-show-controls"):
-                yield Button(id="guide-encore", compact=True, tooltip="Play this act for a biscuit passport stamp")
-                yield self._fanfare
+            with Horizontal(id="guide-heading"):
+                yield Static(id="guide-title", markup=False)
+                yield Button("Exit", id="guide-exit", compact=True, tooltip=binding_tooltip(self.BINDINGS, "exit_app"))
             with VerticalScroll(id="guide-body"):
                 yield Static(id="guide-description", markup=False)
                 yield Static(id="guide-state", markup=False)
-                yield self._band
+                yield self._rehearsal
                 with Horizontal(id="guide-dbt-choice"):
                     yield Static("Enable dbt for this workspace")
                     yield Switch(self.ide.session.dbt_enabled, animate=False, id="guide-dbt-enable")
@@ -140,37 +167,15 @@ class SetupGuide(ModalScreen[str]):
             with Horizontal(id="guide-nav"):
                 yield Button("Back", id="guide-back", compact=True)
                 yield Button("Next", id="guide-next", variant="primary", compact=True)
-                yield Button("Skip guide", id="guide-skip", compact=True, tooltip="Skip setup (Escape)")
+                yield Button("Skip guide", id="guide-skip", compact=True, tooltip=binding_tooltip(self.BINDINGS, "skip"))
 
     def on_mount(self) -> None:
-        for button in self.query("#guide-nav Button, #guide-encore").results(Button):
+        for button in self.query("#guide-nav Button").results(Button):
             button.active_effect_duration = 0
         self._enter_step()
 
     def on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 74 or event.size.height < 24, "small-stage")
-
-    def on_screen_suspend(self) -> None:
-        self._stage.rest()
-
-    def _cue_stage(self) -> None:
-        fanfare = self._fanfare.value
-        self._stage.display = fanfare
-        self._stage.present(self.step, fanfare=fanfare, virtuoso=self._band.virtuoso)
-        encore = self.query_one("#guide-encore", Button)
-        encore.display = fanfare
-        encore.label = self._stage.encore_label
-        self.query_one("#guide-panel").border_title = "DataPug / Luna's Biscuit Bureau" if fanfare else "DataPug setup"
-
-    @on(Checkbox.Changed, "#guide-fanfare")
-    def _toggle_fanfare(self, event: Checkbox.Changed) -> None:
-        event.stop()
-        self._draw()
-
-    @on(KeyRehearsal.EnsembleReady)
-    def _band_ready(self, event: KeyRehearsal.EnsembleReady) -> None:
-        event.stop()
-        self._cue_stage()
+        self.set_class(event.size.width < 74 or event.size.height < 24, "compact")
 
     def _source_state(self) -> str:
         session = self.ide.session
@@ -215,7 +220,7 @@ class SetupGuide(ModalScreen[str]):
         session = self.ide.session
         title, actions = _STEPS[step]
         self.query_one("#guide-title", Static).update(f"Step {step + 1} of {len(_STEPS)}  /  {title}")
-        self._band.display = step == 3
+        self._rehearsal.display = step == 3
         self.query_one("#guide-dbt-choice").display = step == 2
         if step == 0:
             description = "Credentials: this session or the OS keyring."
@@ -230,7 +235,7 @@ class SetupGuide(ModalScreen[str]):
             state = self._dbt_state()
         elif step == 3:
             description = "Workspace, SQL editor and results grid bindings"
-            state = self._band.load_keys(self.ide, fanfare=self._fanfare.value)
+            state = self._rehearsal.load_keys(self.ide)
         elif step == 4:
             description = ("A provider can receive SQL literals and permitted schema details. Remembered secrets use the "
                            "OS keyring; drafts and chats are local plaintext.")
@@ -253,12 +258,11 @@ class SetupGuide(ModalScreen[str]):
             "Finish" if step == len(_STEPS) - 1 else
             "Continue offline" if step == 0 and not session.source_connected() else "Next"
         )
-        self._cue_stage()
 
     def _enter_step(self, *, backward: bool = False) -> None:
         self._draw()
         if self.step == 3 and not backward:
-            self._band.focus()
+            self._rehearsal.focus()
         else:
             target = "#guide-back" if backward and self.step else "#guide-next"
             self.query_one(target).focus(scroll_visible=False)
@@ -279,8 +283,8 @@ class SetupGuide(ModalScreen[str]):
         button_id = event.button.id
         if button_id == "guide-skip":
             self.action_skip()
-        elif button_id == "guide-encore" and self._fanfare.value:
-            self._stage.encore()
+        elif button_id == "guide-exit":
+            self.action_exit_app()
         elif button_id == "guide-back" and self.step:
             self._step -= 1
             self._enter_step(backward=True)
@@ -296,3 +300,6 @@ class SetupGuide(ModalScreen[str]):
 
     def action_skip(self) -> None:
         self.dismiss("skipped")
+
+    def action_exit_app(self) -> None:
+        self.ide.exit()

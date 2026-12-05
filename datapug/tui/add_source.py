@@ -18,8 +18,12 @@ from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from datapug.credentials import CredentialError
 from datapug.engine import DataSource, EngineError
+from datapug.sql import relation_name
 from .connection import CONNECTION_TIMEOUT, ConnectionStatus, build_connection, build_saved_source, release_source
 from .session import ConnectionEditError
+
+
+_PAGILA_COLUMNS = ((relation_name("public", "film"), "film_id"), (relation_name("public", "rental"), "rental_id"))
 
 
 class AddSourceModal(ModalScreen):
@@ -29,11 +33,15 @@ class AddSourceModal(ModalScreen):
     CONNECTION_TIMEOUT = CONNECTION_TIMEOUT
 
     def __init__(self, session, *, profile: dict | None = None, backend: str | None = None,
-                 templates: dict[str, dict] | None = None, edit: bool = False, **kwargs) -> None:
+                 templates: dict[str, dict] | None = None, edit: bool = False, pagila: bool = False,
+                 **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
+        if pagila and (backend not in (None, "postgres") or profile is not None or templates or edit):
+            raise ValueError("The Pagila preset requires a new PostgreSQL connection.")
+        self._pagila = pagila
         self._initial_profile = dict(profile) if profile else None
-        self._backend = backend
+        self._backend = "postgres" if pagila else backend
         self._templates = templates or {}
         self._edit = edit
         if edit and not self._templates:
@@ -46,8 +54,9 @@ class AddSourceModal(ModalScreen):
         self._remember_choices: dict[str, bool] = {}
         self._clone_id = uuid4().hex if self._templates and not edit else ""
         self._profile_identities: dict[str, dict[str, str]] = {}
-        self._postgres_profiles = [] if self._templates else list(session.postgres_profiles)
-        self._d1_profiles = [] if self._templates else list(session.d1_profiles)
+        self._offer_profiles = not (self._templates or pagila)
+        self._postgres_profiles = list(session.postgres_profiles) if self._offer_profiles else []
+        self._d1_profiles = list(session.d1_profiles) if self._offer_profiles else []
         self._built: tuple[tuple[str, ...], DataSource] | None = None
         self._worker = None
         self._generation = 0
@@ -70,6 +79,10 @@ class AddSourceModal(ModalScreen):
                 title = "Clone connection"
                 note = ("Copy connection settings into a new workspace. Passwords, tokens and query pages are "
                         "not copied. Edit the fields, then Add to connect.")
+            elif self._pagila:
+                title = "Connect to Pagila"
+                note = ("Start the documented Docker PostgreSQL service and import Pagila first. "
+                        "Enter your Docker database password below. DataPug does not create or import the database.")
             else:
                 title = "Connect saved data source" if self._initial_profile else "Add a data source"
                 note = ("Connect PostgreSQL, Cloudflare D1 or one local Parquet file. Remember stores credentials "
@@ -96,25 +109,27 @@ class AddSourceModal(ModalScreen):
                 yield Static("Queries run natively with your role's permissions, including writes and transactions. "
                              "Use a restricted role when appropriate. For remote servers, verify-full checks the "
                              "TLS certificate and hostname.", id="postgres-setup-help", markup=False)
-                if not self._templates:
+                if self._offer_profiles:
                     yield Label("Saved PostgreSQL connection", classes="field-label")
                     yield Select([(f"{profile['display']} · {profile['database']}", index)
                                   for index, profile in enumerate(self._postgres_profiles)],
                                  prompt="New connection", id="postgres-profile")
-                for name, label, default in (("host", "Host", "localhost"), ("port", "Port", "5432"),
-                                              ("database", "Database", ""), ("user", "User", ""),
-                                              ("password", "Password", ""), ("schema", "Schema", "public")):
+                defaults = ({"host": "127.0.0.1", "port": "55434", "database": "pagila", "user": "datapug"}
+                            if self._pagila else {"host": "localhost", "port": "5432"})
+                for name, label in (("host", "Host"), ("port", "Port"), ("database", "Database"),
+                                    ("user", "User"), ("password", "Password"), ("schema", "Schema")):
+                    default = "public" if name == "schema" else defaults.get(name, "")
                     yield Label(label, classes="field-label")
                     yield Input(default, password=name == "password", type="integer" if name == "port" else "text",
                                 id=f"postgres-{name}")
                 yield Label("TLS / SSL mode", classes="field-label")
                 yield Select([(mode, mode) for mode in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")],
-                             value="prefer", allow_blank=False, id="postgres-sslmode")
+                             value="disable" if self._pagila else "prefer", allow_blank=False, id="postgres-sslmode")
             with Vertical(id="d1-fields"):
                 yield Static("Cloudflare D1 runs native SQLite with your token's permissions. "
                              "Session transactions, temporary tables and LATERAL are not supported. "
                              "Cancellation cannot guarantee remote rollback.", markup=False)
-                if not self._templates:
+                if self._offer_profiles:
                     yield Label("Saved Cloudflare D1 connection", classes="field-label")
                     yield Select([(f"{profile['display']} · {profile['database']}", index)
                                   for index, profile in enumerate(self._d1_profiles)],
@@ -126,8 +141,8 @@ class AddSourceModal(ModalScreen):
                 yield Label("API token", classes="field-label")
                 yield Input(password=True, id="d1-token")
             yield Label("Display name", classes="field-label")
-            yield Input(placeholder="optional source label", id="display-name")
-            yield Checkbox("Remember credentials in system keyring", value=not self._templates, id="remember-credentials")
+            yield Input("Pagila" if self._pagila else "", placeholder="optional source label", id="display-name")
+            yield Checkbox("Remember credentials in system keyring", value=self._offer_profiles, id="remember-credentials")
             yield Static(self.session.credential_warning, markup=False)
             yield Static("", id="add-source-message", markup=False)
             with Horizontal(id="add-source-buttons"):
@@ -252,6 +267,8 @@ class AddSourceModal(ModalScreen):
         self.query_one("#remember-credentials").display = backend != "parquet"
         if focus:
             field = {"parquet": "parquet-path", "postgres": "postgres-host", "d1": "d1-account"}[backend]
+            if self._pagila:
+                field = "postgres-password"
             self.query_one(f"#{field}", Input).focus()
 
     def _fields(self) -> tuple[str, ...]:
@@ -408,6 +425,8 @@ class AddSourceModal(ModalScreen):
                 raise CredentialError("Re-enter the missing API token before connecting.")
         else:
             profile = {"kind": "postgres-live", **self._postgres_profile(fields)}
+            if self._pagila and not profile["password"]:
+                raise CredentialError("Enter your Docker database password to connect to Pagila.")
             if self._credentials_missing and not profile["password"]:
                 raise CredentialError("Re-enter the missing password before connecting.")
             if not all(profile[key] for key in ("host", "port", "database", "user", "schema")):
@@ -471,6 +490,14 @@ class AddSourceModal(ModalScreen):
                                                 timeout=self.CONNECTION_TIMEOUT)
                 if not current():
                     release_source(source)
+                    return
+                if self._pagila and not all(
+                    any(column.name == required for column in source.datasets.get(table, {}).get("columns", ()))
+                    for table, required in _PAGILA_COLUMNS
+                ):
+                    release_source(source)
+                    self._message("Pagila tables not found. Check that the imported database exposes "
+                                  "public.film (film_id) and public.rental (rental_id) to this user.", error=True)
                     return
                 self._built = (fields, source)
             if add:

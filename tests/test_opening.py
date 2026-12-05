@@ -45,6 +45,26 @@ def test_dismissal_preserves_intended_input_without_running(parquet_source, monk
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("gesture", ["type", "paste", "connect key", "enter"])
+def test_first_launch_dismissal_never_edits_or_advances_setup(tmp_path, monkeypatch, gesture):
+    monkeypatch.setattr(PugSplash, "DURATION", 60)
+    app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
+
+    async def exercise():
+        async with app.run_test(size=(100, 32)) as pilot:
+            portrait = app.get_widget_at(50, 16)[0]
+            assert isinstance(portrait, PugSplash)
+            if gesture == "paste":
+                app.post_message(events.Paste("select 1;"))
+                await pilot.pause()
+            else:
+                await pilot.press({"type": "s", "connect key": "ctrl+o", "enter": "enter"}[gesture])
+            assert isinstance(app.screen, SetupGuide) and app.screen.step == 0
+            assert not app.editor.text and not app.session.history and not app.session.source_connected()
+
+    asyncio.run(exercise())
+
+
 def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monkeypatch):
     monkeypatch.setattr(PugSplash, "DURATION", 0.15)
 

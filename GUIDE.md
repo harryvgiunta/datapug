@@ -58,21 +58,23 @@ the launcher before treating `workspace.json` as corrupt or moving it aside.
 
 ### First-run setup
 
-Run `datapug` without a project directory in an interactive terminal. With a new,
-empty DataPug data home, the **Setup guide** opens in place of the entry animation.
-Use **Next** to continue without changing a setting, **Back** to revisit a step,
-or **Skip guide** (Escape) to leave. Choices already saved in a form stay saved;
-skipping does not discard them. The guide itself never runs a query or dbt command.
+Run `datapug` without a project directory in an interactive terminal. On first
+launch, Luna's colored portrait appears first. After two seconds, or as soon as
+you press a key or click, the **Setup guide** opens at **Data source**. The input
+that dismissed the portrait does not select anything in setup.
 
-**Luna's Biscuit Bureau** is the optional opening ceremony. Each step has its
-own encore and souvenir stamp. On **Controls**, play the three marked shortcuts
-to earn the Golden Baton; the rehearsal never sends those keys to the editor.
-**Review** hosts the coronation, even if you stayed offline. Turn **Fanfare** off
-for the plain guide. The show is silent, and its souvenirs last only for this visit.
+**Next** continues without changing a setting. **Back** revisits a step.
+**Skip guide** (Escape) opens the workspace; **Exit** (Ctrl+Q) closes DataPug
+without marking setup complete. Neither undoes choices already saved in a form.
+The guide itself never runs a query or dbt command.
 
 1. **Source:** Stay disconnected, or choose PostgreSQL, Cloudflare D1, or a local
    Parquet file. The normal source form handles Test, Add, and remembered credentials.
    Adding a source selects its workspace. Cancel returns to the same guide step.
+   **Load example project → Docker (PostgreSQL)** connects to an existing
+   [Pagila database](#optional-pagila-test-data); it does not start Docker or import data.
+   **Enable dbt in sample project** is off by default. Turn it on to preview a local
+   dbt project for Pagila's `film` table. Files are written only on **Create & Link**.
 2. **Workspace:** Name the active query page without changing its SQL or any dbt
    file. Set the results page size, visible panes, and theme across the application.
    Pages, drafts, history, and dbt configuration belong to the selected source.
@@ -87,9 +89,9 @@ for the plain guide. The show is silent, and its souvenirs last only for this vi
 6. **Review:** Check the current configuration and finish in the workspace.
 
 To replay setup on any installation, including a migrated one, run **`datapug --setup`**.
-From the checkout use `uv run --locked datapug --setup`. This bypasses the splash and
-the automatic connection attempt for this launch. It does not reset your settings;
-choices saved in a form are real. Do not combine it with a project path or migration.
+From the checkout use `uv run --locked datapug --setup`. Interactive launches respect
+your **Entry screen** preference. Setup bypasses the automatic connection attempt
+for this launch. It does not reset settings. Do not combine it with a project path or migration.
 Inside the IDE use **Settings → General → Setup guide** or accept **Setup guide** from
 the `\setup` editor action search. `datapug <project-directory>` opens the project directly.
 

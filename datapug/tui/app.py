@@ -96,7 +96,7 @@ from .page_details import CopyPageScreen, PageDetails, PinnedPageTabs, page_titl
 from .results import PlanTree, ResultsTable
 from .session import ExplainQueryError, RunOutcome, Session
 from .settings import AIProviderScreen, CompletionKeyScreen, DefaultRowsScreen, SettingsScreen, binding_tooltip
-from .setup_guide import GuidePageName, SetupGuide
+from .setup_guide import ExampleProject, GuidePageName, SetupGuide
 from .fn import FnEditor, FnExplorer, HINT as FUNCTION_HINT
 from .layout import PaneSplitter, WorkspaceLayout
 from .yaml_form import YamlForm
@@ -371,7 +371,7 @@ class DataPugApp(App):
         super().__init__(**kwargs)
         self.session = session if session is not None else Session()
         self._guide_on_startup = start_setup or (show_opening and self.session.offer_setup_guide)
-        self._opening = PugSplash() if show_opening and not self._guide_on_startup and self.session.entry_screen else None
+        self._opening = PugSplash() if show_opening and self.session.entry_screen else None
         self.update_keymap(self.session.completion_keys)
         self.register_theme(COZY_PASTEL)
         self.theme = self.session.theme
@@ -441,11 +441,16 @@ class DataPugApp(App):
     async def on_event(self, event: events.Event) -> None:
         if (self._opening is not None and self._workspace_ready and not event.is_forwarded
                 and isinstance(event, (events.Key, events.Paste, events.MouseDown))):
+            if self._guide_on_startup and isinstance(event, events.Key) and event.key == "ctrl+q":
+                self.exit()
+                return
             self._dismiss_opening()
-            # Typing or pasting starts the draft immediately. A dismissing click
-            # or shortcut must not run a query or activate an unseen control.
+            # Never pass a dismissal through to a setup control. Returning users
+            # can still type or paste directly into their restored draft.
             if isinstance(event, events.MouseDown):
                 self.screen.suppress_click()
+                return
+            if self._guide_on_startup:
                 return
             if isinstance(event, events.Key) and not event.is_printable and event.key not in {"ctrl+q", "ctrl+o"}:
                 return
@@ -652,12 +657,12 @@ class DataPugApp(App):
         self._queue_workspace_save()
         self._flush_workspace()
         self._refresh_pages()
-        if self._guide_on_startup:
-            self._restore_startup_view()  # The guide must own input from the first frame.
-        elif self._opening is None:
-            self.call_after_refresh(self._restore_startup_view)
-        else:
+        if self._opening is not None:
             self.call_after_refresh(self.set_timer, PugSplash.DURATION, self._dismiss_opening)
+        elif self._guide_on_startup:
+            self._restore_startup_view()
+        else:
+            self.call_after_refresh(self._restore_startup_view)
         self.set_interval(1, self._check_dbt_compile_view)
 
     def _dismiss_opening(self) -> None:
@@ -1668,7 +1673,7 @@ class DataPugApp(App):
             self.exit()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if self.screen_stack and isinstance(self.screen, (SetupGuide, GuidePageName)):
+        if self.screen_stack and isinstance(self.screen, (SetupGuide, GuidePageName, ExampleProject)):
             # Textual implements a modal's Tab and Shift+Tab as app actions.
             return action in {"focus_next", "focus_previous"}
         if self.screen_stack and isinstance(self.screen, (CompletionKeyScreen, DbtTestScreen, DbtRenameScreen,
@@ -2378,7 +2383,11 @@ class DataPugApp(App):
             if not self._closing and self.screen is guide:
                 refresh()
 
-        if action in {"postgres", "d1", "parquet"}:
+        def created(result: tuple[str, str] | None) -> None:
+            self._dbt_setup_completed(result)
+            resumed()
+
+        def connect(backend: str, *, pagila: bool = False, enable_dbt: bool = False) -> None:
             def added(source: DataSource | None) -> None:
                 if self._closing:
                     if source is not None:
@@ -2386,8 +2395,19 @@ class DataPugApp(App):
                     return
                 self._source_added(source)
                 resumed()
+                if enable_dbt and source is not None and self.session.source is source and self.screen is guide:
+                    self.push_screen(DbtSetupScreen(self, pagila=True), created)
 
-            self.push_screen(AddSourceModal(self.session, backend=action), added)
+            self.push_screen(AddSourceModal(self.session, backend=backend, pagila=pagila), added)
+
+        if action in {"postgres", "d1", "parquet"}:
+            connect(action)
+        elif action == "example":
+            def selected(enable_dbt: bool | None) -> None:
+                if enable_dbt is not None and not self._closing and self.screen is guide:
+                    connect("postgres", pagila=True, enable_dbt=enable_dbt)
+
+            self.push_screen(ExampleProject(), selected)
         elif action == "page-name" and not self.function_mode and self._dbt_file is None:
             origin = self._workspace_key, self._document_identity
             details = self.query_one(PageDetails)
@@ -2415,10 +2435,6 @@ class DataPugApp(App):
 
             self.push_screen(DBTScreen(self), linked)
         elif action == "dbt-new":
-            def created(result: tuple[str, str] | None) -> None:
-                self._dbt_setup_completed(result)
-                resumed()
-
             self.push_screen(DbtSetupScreen(self), created)
         elif action == "rows":
             self.push_screen(DefaultRowsScreen(self), resumed)

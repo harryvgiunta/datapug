@@ -50,11 +50,15 @@ jobs:
           from pathlib import Path
           from datapug.tui import app
           from datapug.tui.setup_guide import SetupGuide
+          from datapug.tui.splash import PugSplash
 
           async def mount():
               assert Path(app.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+              PugSplash.DURATION = 60  # Dismiss by key, independent of runner speed.
               ide = app.DataPugApp(show_opening=True)
               async with ide.run_test(size=(100, 36)) as pilot:
+                  assert isinstance(ide.get_widget_at(0, 0)[0], PugSplash)
+                  await pilot.press("escape")
                   assert isinstance(ide.screen, SetupGuide)
                   assert await pilot.click("#guide-skip")
                   assert ide.editor.has_focus and not ide.session.source_connected()

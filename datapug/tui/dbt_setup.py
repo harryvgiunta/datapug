@@ -20,10 +20,13 @@ from datapug.dbt_setup import (
     setup_directory, setup_inputs, setup_name, write_scaffold,
 )
 from datapug.engine import DataSource
+from datapug.sql import relation_name
 from .add_source import AddSourceModal
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+_PAGILA_PROJECT = "pagila_analytics"
 
 
 @dataclass(frozen=True)
@@ -53,10 +56,11 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
     #dbt-setup-actions { height: auto; }
     """
 
-    def __init__(self, ide: DataPugApp) -> None:
+    def __init__(self, ide: DataPugApp, *, pagila: bool = False) -> None:
         super().__init__()
         self.ide = ide
         self.session = ide.session
+        self._pagila = (self.session.source, self.session.source_key()) if pagila else None
         self.stage = 1
         self.target = next((key for key, value in TARGETS.items() if value.source_kind == self.session.source.kind),
                            "postgres")
@@ -70,8 +74,28 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dbt-setup"):
-            yield Static("New dbt project · AI setup interview", id="dbt-setup-title")
-            with VerticalScroll(id="dbt-setup-questions"):
+            title = "Pagila · New dbt project" if self._pagila else "New dbt project · AI setup interview"
+            yield Static(title, id="dbt-setup-title")
+            yield from self._questions()
+            with Vertical(id="dbt-setup-review"):
+                yield Static("", id="dbt-setup-review-summary", markup=False)
+                yield TextArea(read_only=True, id="dbt-setup-preview", tab_behavior="focus")
+            yield Static("", id="dbt-setup-message", markup=False)
+            with Horizontal(id="dbt-setup-actions"):
+                yield Button("Cancel", id="dbt-setup-cancel")
+                yield Button("Back", id="dbt-setup-back")
+                yield Button("Continue", id="dbt-setup-next", variant="primary")
+                yield Button("Create & Link", id="dbt-setup-create", variant="success")
+
+    def _questions(self) -> ComposeResult:
+        with VerticalScroll(id="dbt-setup-questions"):
+            if self._pagila:
+                yield Static(f"Project: {_PAGILA_PROJECT}\nSource: {self._pagila[0].display}", markup=False)
+                yield Static("Models: stage public.film and count films. Tests: check the count and require "
+                             "film_id to be unique and non-null.")
+                yield Label("Project directory (empty or new, with an existing parent)")
+                yield Input(f"~/{_PAGILA_PROJECT}", id="dbt-setup-directory")
+            else:
                 with Vertical(id="dbt-setup-step-1"):
                     yield Static("1 / 4 · Where should we create your project?")
                     yield Label("Which target should dbt use?")
@@ -117,23 +141,15 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                                  allow_blank=False, id="dbt-setup-check")
                     yield Label("Optional: which column must be unique and non-null?")
                     yield Select([], prompt="No key check", id="dbt-setup-key")
-            with Vertical(id="dbt-setup-review"):
-                yield Static("", id="dbt-setup-review-summary", markup=False)
-                yield TextArea(read_only=True, id="dbt-setup-preview", tab_behavior="focus")
-            yield Static("", id="dbt-setup-message", markup=False)
-            with Horizontal(id="dbt-setup-actions"):
-                yield Button("Cancel", id="dbt-setup-cancel")
-                yield Button("Back", id="dbt-setup-back")
-                yield Button("Continue", id="dbt-setup-next", variant="primary")
-                yield Button("Create & Link", id="dbt-setup-create", variant="success")
 
     def on_mount(self) -> None:
         self._show_step(1)
 
     def _show_step(self, step: int) -> None:
         self.stage = step
-        for index in (1, 2, 3):
-            self.query_one(f"#dbt-setup-step-{index}").display = step == index
+        if not self._pagila:
+            for index in (1, 2, 3):
+                self.query_one(f"#dbt-setup-step-{index}").display = step == index
         questions = self.query_one("#dbt-setup-questions", VerticalScroll)
         questions.display = step != 4
         questions.scroll_home(animate=False)
@@ -141,10 +157,10 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         self.query_one("#dbt-setup-back", Button).disabled = step == 1 or self.written
         next_button = self.query_one("#dbt-setup-next", Button)
         next_button.display = step != 4
-        next_button.label = "Preview scaffold" if step == 3 else "Continue"
+        next_button.label = "Preview project" if self._pagila else ("Preview scaffold" if step == 3 else "Continue")
         self.query_one("#dbt-setup-create", Button).display = step == 4
         self._message("")
-        control = ("target", "source", "model", "preview")[step - 1]
+        control = "directory" if self._pagila and step == 1 else ("target", "source", "model", "preview")[step - 1]
         self.query_one(f"#dbt-setup-{control}").focus()
 
     def _message(self, text: str) -> None:
@@ -303,20 +319,36 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         if self.stage > 1 and not self.written:
             self._cancel_advice()
             self.review = None
-            self._show_step(self.stage - 1)
+            self._show_step(1 if self._pagila else self.stage - 1)
 
     def _current_home(self, source_key: str) -> str:
         return self.session.workspace["source_workspaces"].get(source_key, {}).get("dbt_project_dir", "")
 
+    def _pagila_input(self, source: DataSource, key: str) -> SetupInput:
+        if (self.session.active_id != source.id or self.session.sources.get(source.id) is not source
+                or not self.session.source_connected(source.id) or self.session.source_key(source.id) != key):
+            raise DbtError("The Pagila source changed or disconnected. Reopen the example project to continue.")
+        table = source.datasets.get(relation_name("public", "film"), {})
+        if source.kind != "postgres-live" or not any(col.name == "film_id" for col in table.get("columns", ())):
+            raise DbtError("Pagila setup needs public.film with a film_id column. Check the Pagila import and "
+                           "refresh the PostgreSQL catalog before continuing.")
+        return SetupInput("public", "film", ("film_id",))
+
     def _preview(self) -> None:
-        source = self._selected_source()
-        key = self.session.source_key(source.id)
-        plan = plan_scaffold(self._input("directory"), self._input("name"), self.target, self._upstream(),
-                             model=self._input("model"), materialization=self._value("materialization"),
-                             check=self._value("check"), key=self._value("key"))
+        if self._pagila:
+            source, key = self._pagila
+            plan = plan_scaffold(self._input("directory"), _PAGILA_PROJECT, "postgres", self._pagila_input(source, key),
+                                 model="stg_film", materialization="view", check="summary", key="film_id")
+        else:
+            source = self._selected_source()
+            key = self.session.source_key(source.id)
+            plan = plan_scaffold(self._input("directory"), self._input("name"), self.target, self._upstream(),
+                                 model=self._input("model"), materialization=self._value("materialization"),
+                                 check=self._value("check"), key=self._value("key"))
         previous_home = self._current_home(key)
         self.review = _Review(plan, source, key, previous_home)
-        note = f"4 / 4 · Review {len(plan.files)} new files in {plan.directory.path}\nLink source: {source.display}."
+        step = "2 / 2" if self._pagila else "4 / 4"
+        note = f"{step} · Review {len(plan.files)} new files in {plan.directory.path}\nLink source: {source.display}."
         if previous_home:
             note += f" This replaces the workspace link to {previous_home}, not its files."
         note += "\nScroll to review all contents, including the README for external verification. Nothing will run."
@@ -339,6 +371,8 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 or self._current_home(review.source_key) not in valid_homes):
             raise DbtError("The selected source or project link changed. Reopen setup to review the target.")
         if not self.written:
+            if self._pagila:
+                self._pagila_input(*self._pagila)
             write_scaffold(review.plan)
             self.written = True
         if not self.ide.link_new_dbt_project(review.source_key, home):
@@ -361,6 +395,9 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
     def _next(self) -> None:
         try:
             if self.stage == 1:
+                if self._pagila:
+                    self._preview()
+                    return
                 setup_name(self._input("name"), "Project name")
                 setup_directory(self._input("directory"))
                 self.target = self._value("target")

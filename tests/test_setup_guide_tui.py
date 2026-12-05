@@ -2,6 +2,8 @@
 import asyncio
 from threading import Event
 
+import pytest
+from textual import events
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Switch
 
 from datapug.storage import SettingsStore
@@ -11,8 +13,7 @@ from datapug.tui.dbt import DBTScreen
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen, DefaultRowsScreen, SettingsScreen
-from datapug.tui.setup_guide import SetupGuide
-from datapug.tui.setup_parade import ParadeStage
+from datapug.tui.setup_guide import ExampleProject, SetupGuide
 from datapug.tui.setup_soundcheck import KeyRehearsal
 from datapug.tui.splash import PugSplash
 from tests.test_dbt_exchange import project
@@ -32,6 +33,8 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
     async def scenario():
         app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
         async with app.run_test(size=(40, 16)) as pilot:
+            assert isinstance(app.get_widget_at(0, 0)[0], PugSplash)
+            await pilot.press("escape")  # Dismiss the portrait, not the guide underneath it.
             guide = app.screen
             assert isinstance(guide, SetupGuide) and guide.step == 0
             assert not list(app.query(PugSplash))
@@ -70,7 +73,7 @@ def test_real_source_settings_and_dbt_project_survive_finish(tmp_path, parquet_s
 
     async def scenario():
         session = Session(data_dir=directory)
-        app = DataPugApp(session, show_opening=True)
+        app = DataPugApp(session, start_setup=True)
         async with app.run_test(size=(112, 42)) as pilot:
             guide = app.screen
             assert isinstance(guide, SetupGuide)
@@ -205,13 +208,6 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
                                  ("alt+enter", "Add missing source")):
                 await pilot.press(key)
                 assert meaning in str(rehearsal.content) and app.screen is guide
-            await pilot.press("f5", "f5", "ctrl+g")
-            assert not rehearsal.virtuoso
-            await pilot.press("ctrl+space")
-            assert rehearsal.virtuoso
-            await activate(app, pilot, "#guide-next")
-            await activate(app, pilot, "#guide-back")
-            assert rehearsal.virtuoso and guide.step == 3
             await pilot.press("escape")
             assert app.editor.has_focus and not app.editor.text and not session.history
             assert [p["id"] for p in session.workspace["pages"]] == page_ids
@@ -220,53 +216,63 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
     asyncio.run(scenario())
 
 
-def test_biscuit_passport_quiet_mode_and_compact_controls(tmp_path):
+@pytest.mark.parametrize("gesture", ["click", "ctrl+q"])
+def test_timed_first_launch_exits_without_skipping_setup(tmp_path, monkeypatch, gesture):
+    monkeypatch.setattr(PugSplash, "DURATION", 0.1)
     session = Session(data_dir=tmp_path)
     app = DataPugApp(session, show_opening=True)
-    app.animation_level = "none"
 
     async def scenario():
         async with app.run_test(size=(40, 16)) as pilot:
+            async with asyncio.timeout(3):
+                while not isinstance(app.screen, SetupGuide):
+                    await pilot.pause(0.02)
             await pilot.pause()
             guide = app.screen
-            assert isinstance(guide, SetupGuide)
-            stage = guide.query_one(ParadeStage)
-            assert stage.region.height == 2 and not stage.stamp_count
-            assert await pilot.click("#guide-parquet") and isinstance(app.screen, AddSourceModal)
-            await pilot.press("escape")
-            assert app.screen is guide and not stage.stamp_count
-            assert await pilot.click("#guide-encore")
-            assert await pilot.click("#guide-encore") and stage.stamp_count == 1
-            assert await pilot.click("#guide-fanfare")
-            assert not stage.display and not guide.query_one("#guide-encore", Button).display
-            assert await pilot.click("#guide-next") and guide.step == 1
-            assert await pilot.click("#guide-back") and guide.step == 0
-            guide.query_one("#guide-fanfare", Checkbox).focus()
-            await pilot.press("space")
-            assert stage.display and stage.stamp_count == 1
-
-            for stop in range(1, 6):
-                assert await pilot.click("#guide-next") and guide.step == stop
-                assert stage.stamp_count == stop  # Visiting a stop isn't a performance.
-                assert await pilot.click("#guide-encore") and stage.stamp_count == stop + 1
-            assert await pilot.click("#guide-next") and app.editor.has_focus
-            assert session.setup_guide == "completed" and not session.history and not app.editor.text
-            assert not session.source_connected() and not session.dbt_enabled and not session.ai_providers
-
-            app.action_setup_guide()
-            await pilot.pause()
-            assert app.screen.query_one(ParadeStage).stamp_count == 0
-            await pilot.press("escape")
-            assert app.editor.has_focus
+            assert guide.step == 0 and guide.query_one("#guide-next").has_focus
+            button = guide.query_one("#guide-exit", Button)
+            point = button.content_region.offset
+            assert app.get_widget_at(*point)[0] is button
+            if gesture == "click":
+                for event in (events.MouseDown, events.MouseUp):
+                    app.post_message(event(None, *point, 0, 0, 1, False, False, False))
+            else:
+                app.post_message(events.Key("ctrl+q", None))
+            async with asyncio.timeout(3):
+                while app.is_running:
+                    await asyncio.sleep(0.01)
+            assert app.return_code == 0 and not session.history and not session.source_connected()
+        assert SettingsStore(tmp_path).document["setup_guide"] == ""
 
     asyncio.run(scenario())
 
 
-def test_navigation_chord_is_not_required_for_the_golden_baton(tmp_path):
+def test_example_picker_cancels_without_changing_workspace(tmp_path):
+    session = Session(data_dir=tmp_path)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            guide = app.screen
+            assert await pilot.click("#guide-example") and isinstance(app.screen, ExampleProject)
+            assert not app.screen.query_one("#example-dbt", Checkbox).value
+            assert await pilot.click("#example-dbt")
+            assert await pilot.click("#example-back") and app.screen is guide
+            assert await pilot.click("#guide-example")
+            assert not app.screen.query_one("#example-dbt", Checkbox).value
+            assert await pilot.click("#example-postgres") and isinstance(app.screen, AddSourceModal)
+            assert app.screen.query_one("#postgres-database", Input).value == "pagila"
+            await pilot.press("escape")
+            assert app.screen is guide and not session.source_connected() and not session.dbt_enabled
+            assert not session.postgres_profiles and not session.history
+
+    asyncio.run(scenario())
+
+
+def test_rehearsal_leaves_navigation_keys_available(tmp_path):
     session = Session(data_dir=tmp_path)
     session.update_settings(completion_keys={"completion_accept": "tab"})
     app = DataPugApp(session)
-    app.animation_level = "none"
 
     async def scenario():
         async with app.run_test(size=(86, 28)) as pilot:
@@ -280,19 +286,6 @@ def test_navigation_chord_is_not_required_for_the_golden_baton(tmp_path):
             await pilot.press("tab")
             assert not band.has_focus and app.screen is guide
 
-            toggle = guide.query_one("#guide-fanfare", Checkbox)
-            notes = (session.completion_keys["completion_next"], "ctrl+space", "f5")
-            toggle.focus()
-            await pilot.press("space")
-            band.focus()
-            await pilot.press(*notes)
-            assert not band.virtuoso and "Run" in str(band.content)
-
-            toggle.focus()
-            await pilot.press("space")
-            band.focus()
-            await pilot.press(*notes)
-            assert band.virtuoso and app.screen is guide
             await pilot.press("escape")
             assert app.editor.has_focus and not app.editor.text and not session.history
 
