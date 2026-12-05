@@ -45,7 +45,10 @@ async def test_narrow_rail_follows_join_branches_backtracks_and_opens_authored_f
     session.update_settings(pane_sizes={'explorer': 24})
     app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
-        await open_home(app, pilot, root)
+        # Enter the project through its workspace settings; the dbt tab can be offscreen at 24 cells.
+        assert app.set_dbt_enabled(True)
+        assert app.set_dbt_project_dir(str(root))
+        await pilot.pause()
         requests = list(d1_harness.requests)
         app.open_dbt_file(str(root), 'models/blend.sql')
         app.action_dbt_lineage()
