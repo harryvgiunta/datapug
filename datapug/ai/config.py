@@ -1,10 +1,14 @@
-"""Optional, explicit import of the user's yolo provider key; never write it."""
+"""Public yolo-auto preset and explicit import of the user's key."""
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from .client import AIConfig
+
+
+YOLO_AUTO_PRESET = AIConfig(base_url="https://yolo-auto.com/v1", model="yolo")
 
 
 def import_yolo_config() -> AIConfig:
@@ -24,4 +28,4 @@ def import_yolo_config() -> AIConfig:
                 break
     if not key:
         raise ValueError("No YOLO_AUTO_API_KEY found in the environment or ~/.omp/agent/.env.")
-    return AIConfig(base_url="https://yolo-auto.com/v1", model="yolo", api_key=key)
+    return replace(YOLO_AUTO_PRESET, api_key=key)

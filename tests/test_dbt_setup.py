@@ -1,4 +1,4 @@
-"""Approval isolation and concurrent-create protection for new dbt projects."""
+"""Source isolation and concurrent-create protection for new dbt projects."""
 from __future__ import annotations
 
 import asyncio
@@ -7,7 +7,7 @@ import os
 
 import httpx
 import pytest
-from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static
 
 from datapug.ai import client
 from datapug.dbt import DbtError, DbtProject
@@ -16,6 +16,7 @@ from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_NAME
 
 
@@ -49,7 +50,7 @@ def test_scaffold_late_collision_preserves_external_file_and_rolls_back_own_file
     assert [path for path in root.rglob("*") if not path.is_dir()] == [external]
 
 
-def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_approval(
+def test_create_d1_project_keeps_secure_credentials_out_of_advice_and_files(
     tmp_path, d1_harness, credential_backend, monkeypatch,
 ):
     root = tmp_path / "private-folder"
@@ -118,14 +119,13 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
             assert session.ai_usage()["utility"]["requests"] == 0  # PostgreSQL is still active.
             await pilot.click("#dbt-setup-use-advice")
             setup.query_one("#dbt-setup-key", Select).value = "id"
-            await pilot.click("#dbt-setup-next")
-            preview = setup.query_one("#dbt-setup-preview", TextArea)
-            assert setup.stage == 4 and preview.read_only and not any(root.iterdir())
-            assert not session.dbt_enabled
-            assert all(secret not in preview.text for secret in (API_TOKEN, ai_key, ACCOUNT_ID))
+            assert setup.stage == 3 and not any(root.iterdir()) and not session.dbt_enabled
+            assert str(setup.query_one("#dbt-setup-create", Button).label) == "Create"
             await pilot.click("#dbt-setup-create")
             await pilot.pause()
-            assert app.screen is not setup, str(setup.query_one("#dbt-setup-message", Static).content)
+            assert isinstance(app.screen, AIProviderScreen), str(setup.query_one("#dbt-setup-message", Static).content)
+            await pilot.press("escape")
+            assert app.screen is app.screen_stack[0] and app.editor.text == (root / "README.md").read_text("utf-8")
             assert session.dbt_enabled and session.dbt_project_dir == str(root)
             assert session.source.kind == "d1-live" and session.dialect == "sqlite"
             usage = session.ai_usage()["utility"]
@@ -141,7 +141,10 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
     assert not list(root.glob("profiles*"))
     for path in [*root.rglob("*"), *state.glob("*.json")]:
         if path.is_file():
-            assert all(secret not in path.read_bytes() for secret in (API_TOKEN.encode(), ai_key.encode()))
+            data = path.read_bytes()
+            assert API_TOKEN.encode() not in data and ai_key.encode() not in data
+            if path.is_relative_to(root):
+                assert ACCOUNT_ID.encode() not in data
     assert (root / "tests" / "nonempty_input.sql").exists()
     assert (root / "tests" / "valid_input_key.sql").exists()
     project = DbtProject(root, dialect="sqlite")

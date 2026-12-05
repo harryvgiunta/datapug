@@ -24,6 +24,7 @@ from datapug.tui.dbt import DbtRunOptionsScreen, DbtRunScreen
 from datapug.tui.dbt_investigation import InvestigationScreen
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_workspace import select
 from tests.test_intellisense_typing import Trace
@@ -104,7 +105,7 @@ async def create_project(app, pilot, root, relation):
     wizard.query_one("#dbt-setup-directory", Input).value = str(root)
     wizard.query_one("#dbt-setup-name", Input).value = "workflow"
     next_button = wizard.query_one("#dbt-setup-next", Button)
-    for stage in (2, 3, 4):
+    for stage in (2, 3):
         async with asyncio.timeout(3):
             while next_button.has_class("-active"):
                 await pilot.pause(.03)
@@ -116,6 +117,9 @@ async def create_project(app, pilot, root, relation):
     assert not root.exists()
     assert await pilot.click("#dbt-setup-create")
     await pilot.pause()
+    assert isinstance(app.screen, AIProviderScreen)
+    await pilot.press("escape")
+    assert app.screen is app.screen_stack[0] and app.editor.text == (root / "README.md").read_text("utf-8")
     assert app.session.dbt_enabled and app.session.dbt_project_dir == str(root)
 
 

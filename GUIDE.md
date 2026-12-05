@@ -78,14 +78,14 @@ The guide itself never runs a query or dbt command.
    not start Docker or import data. For Docker, the **make with example dbt project**
    checkbox at the bottom is off by default. **sqlite (no docker required)** always
    opens the [SQLite dbt example](#sqlite-dbt-example) without a connection form.
-   Both project flows preview their files before writing.
+   Choose **Create** to write the project and leave the guide for its workspace.
 2. **Workspace:** Name the active query page without changing its SQL or any dbt
    file. Set the results page size, visible panes, and theme across the application.
    Pages, drafts, history, and dbt configuration belong to the selected source.
 3. **dbt:** Leave the integration off, enable it for this workspace and link a
    directory containing `dbt_project.yml`, or open the new-project interview.
    The project form also accepts a profiles path, target override, runtime and default
-   sources YAML. Creating a project is a separate, reviewed file-writing action.
+   sources YAML. Only **Create** writes a new project.
 4. **Controls:** Practice shortcuts without sending them to the editor, or open
    the full key list to see focus-specific bindings and change completion shortcuts.
 5. **AI and privacy:** Providers and permissions are optional. Opening this step
@@ -427,10 +427,13 @@ rows—not project names, paths, connection details, or data. You can choose the
 settings yourself if AI is unavailable. Enter passwords, tokens, and keys only
 in the existing secure forms; the **Remember** options use your OS keyring.
 
-Review the full contents of the source definitions, starter models, data tests,
-and profile guidance. **Create & Link** writes the reviewed files, enables dbt
-for the selected source, and opens the project's `README.md`. Setup does not
-overwrite files or run dbt. PostgreSQL and DuckDB include a credential-free
+**Create** writes the starter models, tests and profile guidance, links the selected
+workspace and opens the project's `README.md`. It does not overwrite files or run dbt.
+The last, optional step uses the existing AI provider settings. Choose a saved
+provider, **yolo-auto (recommended)**, or a **Custom endpoint** with your own
+OpenAI-compatible URL and model. **Save & use** activates the provider; **Skip to
+workspace** or Escape keeps your current settings. All three leave you in the project.
+PostgreSQL and DuckDB include a credential-free
 profile template and instructions for external `dbt debug`, `dbt parse`, and
 `dbt build`. D1 includes conditional verification instructions, not a profile:
 you need an adapter that explicitly supports remote Cloudflare D1. A local
@@ -1282,14 +1285,14 @@ the final image does not inherit older PostgreSQL module binaries.
 ### SQLite dbt example
 
 In `datapug --setup`, choose **Choose example project → sqlite (no docker required)**.
-Enter an empty or new directory, preview the files, then choose **Create & Open**.
-Escape or Back before creation leaves the destination untouched. The project opens
-in a separate dbt workspace with no native SQL connection. Choose **Open workspace**
-to leave the guide. Reopen it later with `datapug <project-directory>`.
+Enter an empty or new directory and choose **Create**. Cancel before creation leaves
+the destination untouched. The new project opens in a separate dbt workspace with no
+native SQL connection. Save or skip optional AI setup to start working there. Reopen
+the workspace later with `datapug <project-directory>`.
 
 The checkout supplies [pagila.sqlite3](examples/pagila-sqlite/pagila.sqlite3) offline.
 An installed copy of DataPug downloads the same pinned file from GitHub **only on
-Create & Open**. DataPug verifies its size and SHA-256 before publishing. dbt works
+Create**. DataPug verifies its size and SHA-256 before publishing. dbt works
 on the project copy, never the tracked database.
 
 With `uv` on PATH, use `\dbt-selection`, choose **build**, and enter

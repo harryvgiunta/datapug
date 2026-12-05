@@ -21,7 +21,7 @@ from textual.widgets.option_list import Option
 
 from datapug.ai import client as ai_client
 from datapug.ai.client import AIConfig
-from datapug.ai.config import import_yolo_config
+from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
 from datapug.credentials import CredentialError
 from datapug.keybindings import key_identity, key_label, validate_completion_key
 from datapug.storage import MAX_QUERY_TIMEOUT
@@ -349,7 +349,7 @@ class SettingsScreen(ModalScreen[None]):
                 Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
                     "dbt", "dbt-sources-path"),
             ] if self.session.dbt_enabled else []
-            return [*existing, Row("New dbt Project with AI", "interview, preview and link a new project", "dbt-setup")]
+            return [*existing, Row("New dbt Project with AI", "create and open a new project", "dbt-setup")]
         if self.menu == "ai":
             config = self.session.ai_config
             return [
@@ -841,11 +841,12 @@ class AIProviderScreen(ModalScreen[None]):
     #ai-settings-error { color: $error; }
     """
 
-    def __init__(self, ide: "DataPugApp", *, focus_field: str = "ai-base-url", **kwargs) -> None:
+    def __init__(self, ide: "DataPugApp", *, project_setup: bool = False, focus_field: str = "ai-base-url", **kwargs) -> None:
         super().__init__(**kwargs)
         self.ide = ide
-        self.focus_field = focus_field
-        self._profile_id = ide.session.active_ai_provider
+        self.project_setup = project_setup
+        self.focus_field = "ai-setup-skip" if project_setup else focus_field
+        self._profile_id = "" if project_setup else ide.session.active_ai_provider
         self._discovery_worker = None
         self._discovery_generation = 0
         self._provider_form_closed = False
@@ -855,14 +856,36 @@ class AIProviderScreen(ModalScreen[None]):
         return [(Content(profile["name"] + (" · active" if profile["id"] == self.ide.session.active_ai_provider else "")),
                  profile["id"]) for profile in self.ide.session.ai_providers]
 
+    def _draft_name(self, base: str) -> str:
+        names = {profile["name"].casefold() for profile in self.ide.session.ai_providers}
+        name = base
+        suffix = 2
+        while name.casefold() in names:
+            name = f"{base} {suffix}"
+            suffix += 1
+        return name
+
     def compose(self) -> ComposeResult:
-        config = self.ide.session.ai_config
-        name = next((profile["name"] for profile in self.ide.session.ai_providers
-                     if profile["id"] == self._profile_id), "Default")
+        active_name = next((profile["name"] for profile in self.ide.session.ai_providers
+                            if profile["id"] == self.ide.session.active_ai_provider), None)
+        if self.project_setup:
+            config, name = YOLO_AUTO_PRESET, self._draft_name("yolo-auto")
+        else:
+            config = self.ide.session.ai_config
+            name = active_name or "Default"
         with VerticalScroll(id="ai-settings"):
-            yield Static("AI providers · OpenAI chat completions")
+            if self.project_setup:
+                yield Static("Optional AI setup")
+                yield Button("Skip to workspace", id="ai-setup-skip", tooltip="Keep current provider settings")
+                yield Static(f"Current provider: {active_name or 'none'}", id="ai-setup-current", markup=False)
+                yield Button("yolo-auto (recommended)", id="ai-setup-yolo")
+                yield Button("Custom endpoint", id="ai-provider-new")
+                yield Static(f"yolo-auto: {YOLO_AUTO_PRESET.base_url} · model {YOLO_AUTO_PRESET.model}. "
+                             "Or use any OpenAI-compatible endpoint and model.", markup=False)
+            else:
+                yield Static("AI providers · OpenAI chat completions")
             yield Static(
-                "Choose a saved provider or create one. Save & use activates this draft; Cancel discards it. "
+                "Save & use activates this provider in DataPug; Cancel discards the draft. "
                 "Only Populate models contacts the endpoint from this form, sending no SQL. "
                 "Remember stores API keys and header text in your system keyring; otherwise both stay session-only. "
                 "Header values are visible while editing. Use HTTPS for remote providers.", markup=False,
@@ -870,9 +893,10 @@ class AIProviderScreen(ModalScreen[None]):
             yield Static("Saved providers")
             yield Select(self._provider_options(), value=self._profile_id or Select.NULL,
                          prompt="New provider", id="ai-provider")
-            with Horizontal(id="ai-profile-buttons"):
-                yield Button("New provider", id="ai-provider-new")
-                yield Button("Delete provider", id="ai-provider-delete", disabled=not self._profile_id)
+            if not self.project_setup:
+                with Horizontal(id="ai-profile-buttons"):
+                    yield Button("New provider", id="ai-provider-new")
+                    yield Button("Delete provider", id="ai-provider-delete", disabled=not self._profile_id)
             yield Static("Provider name")
             yield Input(name, id="ai-provider-name")
             yield Static("Base URL (including /v1), or full /chat/completions URL")
@@ -884,7 +908,8 @@ class AIProviderScreen(ModalScreen[None]):
             yield Checkbox("Remember API key and headers in system keyring", value=self.ide.session.ai_remember_key,
                            id="ai-remember-credentials")
             yield Static(self.ide.session.credential_warning, markup=False)
-            with Horizontal(id="ai-model-buttons"):
+            actions = Vertical if self.project_setup else Horizontal
+            with actions(id="ai-model-buttons"):
                 yield Button("Populate models", id="ai-models-populate")
                 yield Button("Cancel lookup", id="ai-models-cancel", disabled=True)
             yield Static("Uses GET /models with the URL, key and headers above. No automatic discovery.",
@@ -924,7 +949,7 @@ class AIProviderScreen(ModalScreen[None]):
             yield Static("Active streams may take longer; keepalive comments do not count as progress. "
                          "Model discovery and each context-tool read or query check have a total deadline of at most 30 seconds.", markup=False)
             yield Static("", id="ai-settings-error", markup=False)
-            with Horizontal(id="ai-settings-buttons"):
+            with actions(id="ai-settings-buttons"):
                 yield Button("Save & use", id="ai-settings-save", variant="primary")
                 yield Button("Import yolo key", id="ai-settings-import")
                 yield Button("Cancel", id="ai-settings-cancel", tooltip=binding_tooltip(self.BINDINGS, "cancel"))
@@ -974,18 +999,28 @@ class AIProviderScreen(ModalScreen[None]):
     @on(TextArea.Changed, "#ai-headers")
     def _connection_changed(self) -> None:
         self._invalidate_discovery()
-        self._delete_pending = False
-        self.query_one("#ai-provider-delete", Button).label = "Delete provider"
+        if self._delete_pending:
+            self._delete_pending = False
+            self.query_one("#ai-provider-delete", Button).label = "Delete provider"
         self.query_one("#ai-settings-error", Static).update("")
 
     def _load_profile(self, provider_id: str) -> None:
+        if not provider_id:
+            self._show_draft(self._draft_name("New provider"), AIConfig(), remember=self._new_remember())
+            return
+        profile = next(item for item in self.ide.session.ai_providers if item["id"] == provider_id)
+        self._show_draft(profile["name"], self.ide.session.ai_provider_config(provider_id),
+                         provider_id=provider_id, remember=profile["remember"])
+
+    def _new_remember(self) -> bool:
+        return self.ide.session.ai_remember_key if self.project_setup else True
+
+    def _show_draft(self, name: str, config: AIConfig, *, provider_id: str = "", remember: bool) -> None:
         self._invalidate_discovery()
         self._profile_id = provider_id
-        profile = next((item for item in self.ide.session.ai_providers if item["id"] == provider_id), None)
-        config = self.ide.session.ai_provider_config(provider_id) if profile else AIConfig()
         with self.prevent(Input.Changed, TextArea.Changed, Select.Changed):
             self.query_one("#ai-provider", Select).value = provider_id or Select.NULL
-            self.query_one("#ai-provider-name", Input).value = profile["name"] if profile else "New provider"
+            self.query_one("#ai-provider-name", Input).value = name
             for field, value in (("ai-base-url", config.base_url), ("ai-api-key", config.api_key),
                                  ("ai-model", config.model), ("ai-tool-rounds", config.max_tool_rounds),
                                  ("ai-tool-calls", config.max_tool_calls), ("ai-sample-rows", config.sample_rows),
@@ -995,10 +1030,11 @@ class AIProviderScreen(ModalScreen[None]):
             self.query_one("#ai-reasoning-effort", Select).value = config.reasoning_effort
             self.query_one("#ai-request-usage", Checkbox).value = config.request_usage
             self.query_one("#ai-headers", TextArea).load_text(config.headers)
-            self.query_one("#ai-remember-credentials", Checkbox).value = profile["remember"] if profile else True
+            self.query_one("#ai-remember-credentials", Checkbox).value = remember
         self._delete_pending = False
-        self.query_one("#ai-provider-delete", Button).label = "Delete provider"
-        self.query_one("#ai-provider-delete", Button).disabled = not provider_id
+        if not self.project_setup:
+            self.query_one("#ai-provider-delete", Button).label = "Delete provider"
+            self.query_one("#ai-provider-delete", Button).disabled = not provider_id
         self.query_one("#ai-settings-error", Static).update("")
 
     @on(Select.Changed, "#ai-provider")
@@ -1011,6 +1047,11 @@ class AIProviderScreen(ModalScreen[None]):
     def _new_provider(self) -> None:
         self._load_profile("")
         self.query_one("#ai-provider-name", Input).focus()
+
+    @on(Button.Pressed, "#ai-setup-yolo")
+    def _recommended_provider(self) -> None:
+        self._show_draft(self._draft_name("yolo-auto"), YOLO_AUTO_PRESET, remember=self._new_remember())
+        self.query_one("#ai-api-key", Input).focus()
 
     @on(Button.Pressed, "#ai-provider-delete")
     def _delete_provider(self) -> None:
@@ -1121,18 +1162,15 @@ class AIProviderScreen(ModalScreen[None]):
         except ValueError as exc:
             self.query_one("#ai-settings-error", Static).update(str(exc))
             return
-        self._load_profile("")
-        self.query_one("#ai-provider-name", Input).value = "YOLO"
-        self.query_one("#ai-base-url", Input).value = config.base_url
-        self.query_one("#ai-model", Input).value = config.model
-        self.query_one("#ai-api-key", Input).value = config.api_key
+        name = self._draft_name("yolo-auto" if self.project_setup else "YOLO")
+        self._show_draft(name, config, remember=self._new_remember())
         self.query_one("#ai-settings-error", Static).update("Imported into a new draft only; Save & use commits it.")
 
     def on_unmount(self) -> None:
         self._provider_form_closed = True
         self._invalidate_discovery(clear_models=False)
 
-    @on(Button.Pressed, "#ai-settings-cancel")
+    @on(Button.Pressed, "#ai-settings-cancel, #ai-setup-skip")
     def action_cancel(self) -> None:
         self._provider_form_closed = True
         self._invalidate_discovery(clear_models=False)

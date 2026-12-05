@@ -156,12 +156,6 @@ class DbtScaffold:
     files: tuple[tuple[str, str], ...]
     binaries: tuple[ScaffoldBinary, ...] = ()
 
-    def preview(self) -> str:
-        sections = [f"── {path} ──\n{text}" for path, text in self.files]
-        sections.extend(f"── {item.name} ──\nBinary copy: {item.size:,} bytes; SHA-256 {item.sha256}\n"
-                        for item in self.binaries)
-        return "\n".join(sections)
-
 
 def _yaml_text(data: dict) -> str:
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=120)
@@ -372,7 +366,7 @@ def _plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput,
 
 
 def _stage_binary(item: Path, source: Path | bytes, spec: ScaffoldBinary) -> None:
-    mismatch = f"{spec.name} does not match the reviewed size and SHA-256."
+    mismatch = f"{spec.name} does not match the expected size and SHA-256."
     if isinstance(source, bytes):
         if len(source) != spec.size or sha256(source).hexdigest() != spec.sha256:
             raise DbtError(mismatch)
@@ -396,13 +390,13 @@ def _stage_binary(item: Path, source: Path | bytes, spec: ScaffoldBinary) -> Non
 
 
 def write_scaffold(plan: DbtScaffold, *, binary_sources: Mapping[str, Path | bytes] | None = None) -> None:
-    """Publish the exact reviewed files exclusively; roll back our own writes on failure."""
+    """Publish new files exclusively; roll back our own writes on failure."""
     root = plan.directory.path
     sources = binary_sources or {}
     if sources.keys() != {spec.name for spec in plan.binaries}:
-        raise DbtError("Supply a data file for each binary in the reviewed scaffold, and no others.")
+        raise DbtError("Supply a data file for each binary in the scaffold, and no others.")
     if setup_directory(root) != plan.directory:
-        raise DbtError("The project directory changed. Review a new preview before creating it.")
+        raise DbtError("The project directory changed. Check the destination and try again.")
     created_dirs: dict[Path, _FileID] = {}
     published: list[tuple[Path, _FileID, int, str]] = []
     directories = {root.parent: plan.directory.parent_id}

@@ -1,4 +1,4 @@
-"""Review and publish the optional Pagila project against a native PostgreSQL catalog."""
+"""Create the optional Pagila project against a native PostgreSQL catalog."""
 from __future__ import annotations
 
 import asyncio
@@ -11,12 +11,13 @@ import psycopg
 import pytest
 import yaml
 from psycopg import sql
-from textual.widgets import Button, Checkbox, Input, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, Select, Static
 
 from datapug.engine import add_postgres_source, close_source, refresh_source_schema
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen
 from tests.test_native_tui import async_test
 
 
@@ -66,7 +67,7 @@ async def click(screen, pilot, field):
 
 @pytest.mark.postgres
 @async_test
-async def test_review_cancel_and_publish_pagila_project(tmp_path, film_source, monkeypatch):
+async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path, film_source, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     session = Session({film_source.id: film_source})
@@ -77,15 +78,11 @@ async def test_review_cancel_and_publish_pagila_project(tmp_path, film_source, m
         directory = screen.query_one("#dbt-setup-directory", Input)
         default = Path(directory.value).expanduser()
         assert default == tmp_path / "pagila_analytics" and not default.exists()
-        assert str(screen.query_one("#dbt-setup-next", Button).label) == "Preview project"
-        await click(screen, pilot, "next")
-        preview = screen.query_one("#dbt-setup-preview", TextArea)
-        assert preview.read_only and "models/stg_film.sql" in preview.text and 'staged."film_id"' in preview.text
+        assert str(screen.query_one("#dbt-setup-create", Button).label) == "Create"
         await click(screen, pilot, "cancel")
         assert app.screen is not screen and not session.dbt_enabled and not default.exists()
 
         screen = await open_preset(app, pilot)
-        await click(screen, pilot, "next")
         default.mkdir()
         keep = default / "keep.txt"
         keep.write_bytes(b"already occupied")
@@ -93,13 +90,19 @@ async def test_review_cancel_and_publish_pagila_project(tmp_path, film_source, m
         assert app.screen is screen and "empty directory" in str(screen.query_one("#dbt-setup-message", Static).content)
         assert list(default.iterdir()) == [keep] and keep.read_bytes() == b"already occupied"
         assert not session.dbt_enabled
-        await click(screen, pilot, "back")
         screen.query_one("#dbt-setup-directory", Input).value = str(project)
-        await click(screen, pilot, "next")
-        preview_text = screen.query_one("#dbt-setup-preview", TextArea).text
-        assert not project.exists()
+        with monkeypatch.context() as failure:
+            failure.setattr(app, "link_new_dbt_project", lambda source, home: None)
+            await click(screen, pilot, "create")
+        assert app.screen is screen and not session.dbt_enabled
+        assert "Retry Link" in str(screen.query_one("#dbt-setup-message", Static).content)
+        # External edits between publication and a link retry must survive.
+        readme = project / "README.md"
+        readme.write_text("# Project notes", encoding="utf-8")
         await click(screen, pilot, "create")
-        assert app.screen is not screen and session.source is film_source
+        assert isinstance(app.screen, AIProviderScreen) and session.source is film_source
+        await pilot.press("escape")
+        assert app.screen is app.screen_stack[0] and app.editor.text == "# Project notes"
         assert session.dbt_enabled and session.dbt_project_dir == str(project)
         assert not session.history
     sources = yaml.safe_load((project / "models/sources.yml").read_bytes())["sources"]
@@ -107,38 +110,41 @@ async def test_review_cancel_and_publish_pagila_project(tmp_path, film_source, m
     assert (project / "models/pagila_analytics_row_count.sql").is_file()
     assert 'staged."film_id"' in (project / "tests/valid_input_key.sql").read_text(encoding="utf-8")
     assert (project / "profiles.yml.example").is_file() and not (project / "profiles.yml").exists()
-    for path in project.rglob("*"):
-        if path.is_file():
-            assert path.relative_to(project).as_posix() in preview_text
-            assert path.read_text(encoding="utf-8") in preview_text
 
 
 @pytest.mark.postgres
 @async_test
 async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_source, monkeypatch):
     session = Session({film_source.id: film_source})
+    previous_project = str(tmp_path / "previous project")
+    session.workspace["source_workspaces"][session.source_key()].update(dbt_project_dir=previous_project, dbt_enabled=False)
     app = DataPugApp(session)
     project = tmp_path / "films"
     async with app.run_test(size=(110, 38)) as pilot:
         screen = await open_preset(app, pilot)
+        info = str(screen.query_one("#dbt-setup-create-info", Static).content)
+        assert previous_project in info and "not its files" in info and "No SQL" in info
         screen.query_one("#dbt-setup-directory", Input).value = str(project)
         message = screen.query_one("#dbt-setup-message", Static)
         film_source.con.execute("ALTER TABLE public.film RENAME COLUMN film_id TO old_id")
         refresh_source_schema(film_source)
-        await click(screen, pilot, "next")
+        await click(screen, pilot, "create")
         assert screen.stage == 1 and "film_id" in str(message.content)
         film_source.con.execute("ALTER TABLE public.film RENAME COLUMN old_id TO film_id")
         refresh_source_schema(film_source)
         with monkeypatch.context() as changed:
             changed.setitem(session.sources, film_source.id, replace(film_source))
-            await click(screen, pilot, "next")
-            assert screen.stage == 1 and "source changed" in str(message.content)
-        await click(screen, pilot, "next")
-        assert screen.stage == 4
+            await click(screen, pilot, "create")
+            assert screen.stage == 1 and "source or project link changed" in str(message.content)
         with monkeypatch.context() as changed:
             changed.setattr(film_source, "workspace_key", "different-workspace")
             await click(screen, pilot, "create")
-            assert screen.stage == 4 and "source or project link changed" in str(message.content)
+            assert screen.stage == 1 and "source or project link changed" in str(message.content)
+        state = session.workspace["source_workspaces"][session.source_key()]
+        with monkeypatch.context() as changed:
+            changed.setitem(state, "dbt_project_dir", str(tmp_path / "new link"))
+            await click(screen, pilot, "create")
+            assert "source or project link changed" in str(message.content) and not project.exists()
         await pilot.press("escape")
         assert app.screen is not screen and not project.exists() and not session.dbt_enabled
 
@@ -174,12 +180,19 @@ async def test_load_docker_example_from_guide(tmp_path, film_source, enable_dbt)
                 screen = app.screen
                 assert isinstance(screen, DbtSetupScreen)
                 screen.query_one("#dbt-setup-directory", Input).value = str(project)
-                await click(screen, pilot, "next")
                 assert not project.exists()
-                await click(screen, pilot, "create")
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert isinstance(app.screen, AIProviderScreen)
+                await pilot.press("escape")
+                assert app.screen is app.screen_stack[0] and guide not in app.screen_stack
+                assert app.editor.text == (project / "README.md").read_text("utf-8")
                 assert session.dbt_enabled and session.dbt_project_dir == str(project)
                 assert (project / "models/stg_film.sql").is_file()
-            assert app.screen is guide and not session.history
+            else:
+                assert app.screen is guide and not session.dbt_enabled and not project.exists()
+            assert not session.history
     finally:
         if session.source_connected():
             close_source(session.source)

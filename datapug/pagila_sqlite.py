@@ -28,7 +28,7 @@ def checkout_replica() -> Path | None:
 
 @contextmanager
 def replica_source(checkout: Path | None) -> Iterator[Path]:
-    """Use the reviewed origin. The scaffold writer verifies the staged copy before publishing."""
+    """Use the origin shown on Create. The scaffold writer verifies the copy before publishing."""
     if checkout is not None:
         yield checkout
         return

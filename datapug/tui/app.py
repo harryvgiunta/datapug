@@ -2388,8 +2388,10 @@ class DataPugApp(App):
                 refresh()
 
         def created(result: tuple[str, str] | None) -> None:
-            self._dbt_setup_completed(result)
-            resumed()
+            if result is None:
+                resumed()
+            elif not self._closing and self.screen is guide:
+                self._dbt_setup_completed(result)
 
         def connect(backend: str, *, pagila: bool = False, enable_dbt: bool = False) -> None:
             def added(source: DataSource | None) -> None:
@@ -2470,11 +2472,14 @@ class DataPugApp(App):
         if not self.select_source(source_id):
             self.notify("Project linked. Select its source to open it; see the project README.md for verification.")
             return
+        if isinstance(self.screen, SetupGuide):
+            self.screen.dismiss("completed")
         self._sync_dbt_availability()
         self.dbt_authoring.invalidate()
         self.show_dbt_explorer("dbt-panel-files")
         self.open_dbt_file(home, "README.md")
-        self._set_status("dbt project created and linked · see README.md for external verification · nothing executed")
+        self._set_status("dbt project created · nothing executed")
+        self.push_screen(AIProviderScreen(self, project_setup=True))
 
     def action_fn(self) -> None:
         """Open a searchable library without replacing the active editor."""

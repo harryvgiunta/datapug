@@ -41,7 +41,7 @@ _STEPS = (
                    ("panes", "Show or hide panes"), ("theme", "Choose theme"))),
     ("dbt project", (
         ("dbt-home", "Open existing project settings"),
-        ("dbt-new", "Preview a new project scaffold"),
+        ("dbt-new", "Create a dbt project"),
     )),
     ("Controls", (("keys", "All shortcuts and IntelliSense keys"),)),
     ("Optional AI and privacy", (("provider", "Configure provider"), ("ai-permissions", "Review AI permissions"))),
@@ -88,7 +88,7 @@ class GuidePageName(ModalScreen[str | None]):
 
 
 class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | None]):
-    """Choose a native Pagila connection or a standalone dbt project review."""
+    """Choose a native Pagila connection or a standalone dbt project."""
 
     AUTO_FOCUS = "#example-postgres"
     BINDINGS = [*_MENU_ARROWS, Binding("escape", "cancel", "Back")]
@@ -109,7 +109,7 @@ class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | No
             with VerticalScroll(can_focus=False):
                 yield Static("Connect to imported Pagila", classes="example-section")
                 yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary")
-                yield Static("Review a local dbt project", id="example-local-heading", classes="example-section")
+                yield Static("Create a local dbt project", id="example-local-heading", classes="example-section")
                 yield Button("sqlite (no docker required)", id="example-sqlite", variant="success")
             yield Button("Back", id="example-back", compact=True)
             yield Checkbox("make with example dbt project", compact=True, id="example-dbt",
@@ -266,7 +266,7 @@ class SetupGuide(ModalScreen[str]):
             state = self._workspace_state()
         elif step == 2:
             description = ("Project home: the local directory containing dbt_project.yml. The dbt target is a profile "
-                           "output, independent of the native SQL connection. A new scaffold requires review before writing.")
+                           "output, independent of the native SQL connection.")
             state = self._dbt_state()
         elif step == 3:
             description = "Workspace, SQL editor and results grid bindings"

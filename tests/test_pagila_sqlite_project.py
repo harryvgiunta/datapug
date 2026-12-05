@@ -31,8 +31,6 @@ def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp
     source, = yaml.safe_load(files["models/sources.yml"])["sources"]
     assert (source["schema"], source["tables"][0]["identifier"]) == ("main", "film")
     database, = plan.binaries
-    preview = plan.preview()
-    assert database.name in preview and database.sha256 in preview and f"{database.size:,}" in preview
     assert not root.exists()
 
     write_scaffold(plan, binary_sources={database.name: REPLICA})
@@ -51,7 +49,7 @@ def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp
 
 
 def _binary_plan(root):
-    data = b"reviewed bytes"
+    data = b"expected bytes"
     spec = ScaffoldBinary("sample.bin", len(data), sha256(data).hexdigest())
     return DbtScaffold(setup_directory(root), (("model.sql", "select 1"),), (spec,)), spec, data
 

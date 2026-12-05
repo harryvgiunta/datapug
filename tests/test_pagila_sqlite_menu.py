@@ -7,12 +7,16 @@ from contextlib import closing, contextmanager
 from hashlib import file_digest
 
 import httpx
+import pytest
 from textual.widgets import Button, Input, Static
 
 from datapug import pagila_sqlite
+from datapug.ai import client
+from datapug.storage import SettingsStore
 from datapug.tui import dbt_setup
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen
 from datapug.tui.setup_guide import ExampleProject, SetupGuide
 
 
@@ -29,13 +33,8 @@ async def open_example(app, pilot):
     return app.screen
 
 
-async def review(screen, pilot, destination):
+async def create_with_keyboard(app, screen, pilot, destination):
     screen.query_one("#dbt-setup-directory", Input).value = str(destination)
-    await pilot.press("enter")
-    assert screen.stage == 4 and not destination.exists()
-
-
-async def approve(app, screen, pilot):
     create = screen.query_one("#dbt-setup-create", Button)
     for _ in range(len(screen.focus_chain)):
         if create.has_focus:
@@ -47,10 +46,13 @@ async def approve(app, screen, pilot):
     await pilot.pause()
 
 
-def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend):
+@pytest.mark.parametrize("provider_action", ["skip", "custom"])
+def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend,
+                                                           provider_action):
     state = tmp_path / "state"
     root = tmp_path / "Pagila SQLite"
     monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path / "unrelated external profiles"))
+    monkeypatch.setattr(client, "create_client", lambda *_: pytest.fail("Project creation contacted an AI provider"))
     session = Session({parquet_source.id: parquet_source}, data_dir=state)
     origin = session.source_key()
     session.save_workspace(source=origin, dialect="duckdb", document="select 'kept draft'")
@@ -60,22 +62,38 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
         async with app.run_test(size=(40, 16)) as pilot:
             guide = app.screen
             screen = await open_example(app, pilot)
-            await review(screen, pilot, root)
+            assert not root.exists()
             assert session.source is parquet_source and not session.dbt_enabled
-            await approve(app, screen, pilot)
-            assert app.screen is guide and session.source_key().startswith("dbt:")
+            await create_with_keyboard(app, screen, pilot, root)
+            assert isinstance(app.screen, AIProviderScreen) and guide not in app.screen_stack
+            assert session.source_key().startswith("dbt:")
             assert session.dbt_enabled and session.dbt_project_dir == str(root) and not session.source_connected()
             assert not session.workspace["source_workspaces"][origin].get("dbt_project_dir")
             assert any(page["source"] == origin and page["document"] == "select 'kept draft'"
                        for page in session.workspace["pages"])
             assert not session.history and not credential_backend.values and not (root / "target").exists()
-            await pilot.press("escape")
-            assert app.screen is not guide and app._dbt_file and app._dbt_file["path"] == "README.md"
+            if provider_action == "custom":
+                app.screen.query_one("#ai-provider-new", Button).focus()
+                await pilot.press("enter")
+                app.screen.query_one("#ai-provider-name", Input).value = "Local inference"
+                app.screen.query_one("#ai-base-url", Input).value = "http://127.0.0.1:8080/v1"
+                app.screen.query_one("#ai-model", Input).value = "project-model"
+                app.screen.query_one("#ai-settings-save", Button).focus()
+            else:
+                assert app.screen.query_one("#ai-setup-skip", Button).has_focus
+            await pilot.press("enter")
+            assert app.screen is app.screen_stack[0] and app.editor.has_focus
+            assert app._dbt_file and app._dbt_file["path"] == "README.md"
             assert "no native connection" in str(app.query_one("#source-version", Static).content)
 
     asyncio.run(scenario())
+    assert SettingsStore(state).document["setup_guide"] == "completed"
     restored = Session(data_dir=state)
     assert restored.source_key() == session.source_key() and restored.dbt_project_dir == str(root)
+    if provider_action == "custom":
+        assert (restored.ai_config.base_url, restored.ai_config.model) == ("http://127.0.0.1:8080/v1", "project-model")
+    else:
+        assert not restored.active_ai_provider
     assert restored.dbt_runtime_path == pagila_sqlite.SQLITE_UV_RUNTIME and not restored.source_connected()
     target = restored.dbt_target_settings(str(root)).resolve(root, {"profile": "pagila_analytics"})
     assert target and target.adapter == "sqlite" and target.profiles_dir == root
@@ -110,13 +128,12 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
         async with app.run_test(size=(72, 24)) as pilot:
             guide = app.screen
             screen = await open_example(app, pilot)
-            await review(screen, pilot, root)
-            assert "GitHub" in str(screen.query_one("#dbt-setup-review-summary", Static).content)
+            screen.query_one("#dbt-setup-directory", Input).value = str(root)
+            assert "GitHub" in str(screen.query_one("#dbt-setup-create-info", Static).content)
             await pilot.press("escape")
             assert not requests and not root.exists() and app.screen is guide
             screen = await open_example(app, pilot)
-            await review(screen, pilot, root)
-            await approve(app, screen, pilot)
+            await create_with_keyboard(app, screen, pilot, root)
             assert len(requests) == 1 and requests[0].host == "api.github.com"
             assert "Incomplete" in str(screen.query_one("#dbt-setup-message", Static).content)
             assert not root.exists() and session.source is origin and not session.dbt_enabled

@@ -380,3 +380,135 @@ async def test_provider_delete_requires_confirmation_and_cancel_never_commits_dr
         await pilot.pause()
         assert session.active_ai_provider == first
         assert [profile["id"] for profile in Session().ai_providers] == [first]
+
+
+@pytest.fixture
+def no_provider_calls(monkeypatch):
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append(True)
+        pytest.fail("Setup must not import keys or contact an AI provider automatically")
+
+    monkeypatch.setattr(client, "create_client", unexpected)
+    monkeypatch.setattr(client, "discover_models", unexpected)
+    monkeypatch.setattr("datapug.tui.settings.import_yolo_config", unexpected)
+    yield
+    assert not calls
+
+
+@pytest.mark.parametrize("dismiss_key", ["enter", "escape"])
+@async_test
+async def test_project_setup_skip_and_escape_preserve_active_provider(dismiss_key, no_provider_calls, monkeypatch):
+    session = Session()
+    old = AIConfig("https://old.invalid/v1", "old-model", "synthetic-old-key", headers="X-Device: synthetic-old")
+    old_id = session.save_ai_provider("Team gateway", old, remember=False)
+    app = DataPugApp(session)
+    async with app.run_test(size=(40, 16)) as pilot:
+        workspace = app.screen
+        disk = session.settings_path.read_bytes()
+        monkeypatch.setattr(credentials, "_secure_backend", lambda: pytest.fail("Setup accessed the vault"))
+        app.push_screen(AIProviderScreen(app, project_setup=True))
+        await pilot.pause()
+        screen = app.screen
+        skip = screen.query_one("#ai-setup-skip", Button)
+        assert screen.focused is skip and screen.region.contains_region(skip.region)
+        assert "Team gateway" in str(screen.query_one("#ai-setup-current", Static).content)
+        assert screen.query_one("#ai-base-url", Input).value == "https://yolo-auto.com/v1"
+        assert screen.query_one("#ai-model", Input).value == "yolo"
+        assert screen.query_one("#ai-api-key", Input).value == screen.query_one("#ai-headers", TextArea).text == ""
+        assert not screen.query_one("#ai-remember-credentials", Checkbox).value
+        if dismiss_key == "escape":
+            screen.query_one("#ai-api-key", Input).focus()
+            await pilot.press("x")
+        await pilot.press(dismiss_key)
+        await pilot.pause()
+        assert app.screen is workspace
+        assert session.active_ai_provider == old_id and session.ai_config == old
+        assert session.settings_path.read_bytes() == disk
+
+
+@pytest.mark.parametrize("recommended", [True, False], ids=["recommended", "custom"])
+@async_test
+async def test_project_setup_save_creates_isolated_provider(recommended, no_provider_calls, credential_backend):
+    session = Session()
+    old = AIConfig("https://team.invalid/v1", "team", "synthetic-old-key", headers="X-Device: synthetic-old")
+    old_id = session.save_ai_provider("yolo-auto", old)
+    session.update_settings(ai_allow_sample_data=False, ai_test_queries=False)
+    app = DataPugApp(session)
+    async with app.run_test(size=(80, 26)) as pilot:
+        workspace = app.screen
+        app.push_screen(AIProviderScreen(app, project_setup=True))
+        await pilot.pause()
+        screen = app.screen
+        key = screen.query_one("#ai-api-key", Input)
+        headers = screen.query_one("#ai-headers", TextArea)
+        key.value = "synthetic-discarded-key"
+        headers.load_text("X-Discard: synthetic-discarded")
+        screen.query_one("#ai-setup-yolo" if recommended else "#ai-provider-new", Button).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert session.active_ai_provider == old_id
+        assert key.value == headers.text == ""
+        url, model = screen.query_one("#ai-base-url", Input), screen.query_one("#ai-model", Input)
+        if recommended:
+            assert (url.value, model.value) == ("https://yolo-auto.com/v1", "yolo")
+        else:
+            assert url.value == model.value == ""
+            url.value, model.value = "https://internal.invalid/openai/v1", "my/manual-model"
+            screen.query_one("#ai-provider-name", Input).value = "Internal"
+        key.value = "synthetic-new-key"
+        headers.load_text("X-Device: synthetic-new")
+        expected = AIConfig(url.value, model.value, key.value, headers=headers.text)
+        await save_form(app, pilot)
+        assert app.screen is workspace
+
+    restored = Session()
+    assert len(restored.ai_providers) == 2 and restored.active_ai_provider != old_id
+    assert restored.ai_provider_config(old_id) == old and restored.ai_config == expected
+    assert not restored.ai_allow_sample_data and not restored.ai_test_queries
+    assert "synthetic-" not in session.settings_path.read_text(encoding="utf-8")
+    assert expected.api_key in credential_backend.values.values()
+    assert "synthetic-discarded-key" not in credential_backend.values.values()
+
+
+@async_test
+async def test_project_setup_explicit_yolo_import_only_edits_the_draft(monkeypatch):
+    monkeypatch.setenv("YOLO_AUTO_API_KEY", "synthetic-yolo-key")
+    app = DataPugApp(Session())
+    async with app.run_test(size=(80, 26)) as pilot:
+        workspace = app.screen
+        app.push_screen(AIProviderScreen(app, project_setup=True))
+        await pilot.pause()
+        screen = app.screen
+        key = screen.query_one("#ai-api-key", Input)
+        assert not key.value
+        screen.query_one("#ai-settings-import", Button).focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert key.value == "synthetic-yolo-key"
+        assert screen.query_one("#ai-base-url", Input).value == "https://yolo-auto.com/v1"
+        assert screen.query_one("#ai-model", Input).value == "yolo"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen is workspace and not app.session.ai_providers
+
+
+@async_test
+async def test_project_setup_can_use_an_existing_endpoint_without_reentering_credentials(no_provider_calls):
+    session = Session()
+    first = AIConfig("https://team.invalid/v1", "team", "synthetic-team-key")
+    first_id = session.save_ai_provider("Team", first, remember=False)
+    second_id = session.save_ai_provider("Local", AIConfig("http://localhost:8080/v1", "local"), remember=False)
+    app = DataPugApp(session)
+    async with app.run_test(size=(80, 26)) as pilot:
+        workspace = app.screen
+        app.push_screen(AIProviderScreen(app, project_setup=True))
+        await pilot.pause()
+        app.screen.query_one("#ai-provider", Select).value = first_id
+        await pilot.pause()
+        assert session.active_ai_provider == second_id
+        assert app.screen.query_one("#ai-base-url", Input).value == first.base_url
+        await save_form(app, pilot)
+        assert app.screen is workspace and session.active_ai_provider == first_id
+        assert session.ai_config == first and len(session.ai_providers) == 2
