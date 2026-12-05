@@ -9,7 +9,7 @@ from time import perf_counter
 
 import psycopg
 
-from pugtui.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, RoutineDef, SqlError, lex_sql, quote_identifier, relation_name
+from pugtui.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, PgVisibility, RoutineDef, SqlError, lex_sql, quote_identifier, relation_name
 
 POSTGRES_VERSION = "18.7"
 _RUN_PROBE_SECONDS = 2.0
@@ -75,6 +75,9 @@ class DataSource:
     workspace_key: str = ""  # Original durable identity after an in-place edit.
     parquet_columns: tuple[ColumnDef, ...] | None = None  # Original file view at connect, never a session replacement.
     _duck_original_bindings: bool = field(default=False, init=False, repr=False, compare=False)
+    pg_visibility: PgVisibility = field(default_factory=PgVisibility, init=False)
+    catalog_namespace: str | None = field(default=None, init=False)
+    _pg_transient_catalog: bool = field(default=False, init=False, repr=False)
 
     def pg_field_origins(self, fields: tuple, count: int) -> tuple[tuple[str, str] | None, ...]:
         """Resolve wire fields only against this exact live discovery, including after a refresh."""
@@ -424,7 +427,7 @@ def add_postgres_source(source_id, *, host, port=5432, database, user, password,
                                           user=metadata["user"], password=password, sslmode=sslmode,
                                           connect_timeout=10, autocommit=True)
         with con.cursor() as cursor:
-            cursor.execute("SELECT has_schema_privilege(%s, 'USAGE')", (metadata["schema"],))
+            cursor.execute("SELECT pg_catalog.has_schema_privilege(%s, 'USAGE')", (metadata["schema"],))
             if not cursor.fetchone()[0]:
                 raise EngineError("Selected PostgreSQL schema is unavailable")
             cursor.execute(psycopg.sql.SQL("SET search_path TO {}").format(psycopg.sql.Identifier(metadata["schema"])))
@@ -483,6 +486,12 @@ _PG_TYPE_ACCESS = f"""
 AND (t.typtype = 'd' OR (t.typtype = 'c' AND c.relkind = 'c'))
 """
 
+# A bound text value (not an identifier cast to name, which could truncate).
+_PG_SCOPE = "(%(scope)s::text IS NULL OR n.nspname = %(scope)s::text)"
+_PG_TABLE_GRANT = """CASE WHEN c.relkind IN ('r','p','v','m','f') THEN
+    pg_catalog.has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    ELSE false END"""
+
 _PG_COLUMNS = f"""
 SELECT c.oid, n.nspname, c.relname, pg_catalog.obj_description(c.oid, 'pg_class'),
        a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
@@ -498,28 +507,38 @@ SELECT c.oid, n.nspname, c.relname, pg_catalog.obj_description(c.oid, 'pg_class'
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    AND ({_PG_TABLE_GRANT} OR pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT,INSERT,UPDATE,REFERENCES'))
 LEFT JOIN pg_catalog.pg_type column_type ON column_type.oid = a.atttypid
 LEFT JOIN pg_catalog.pg_type array_element ON array_element.oid = column_type.typelem
     AND column_type.typcategory = 'A'
 WHERE c.relkind IN ('r','p','v','m','f') AND {_PG_RELATION_ACCESS}
+AND {_PG_SCOPE}
 ORDER BY n.nspname, c.relname, a.attnum
 """
-_PG_FKS = """
+_PG_FKS = f"""
 SELECT k.conrelid, k.oid, ns.nspname, target.relname, src.attname, dst.attname
 FROM pg_catalog.pg_constraint k
+JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_class target ON target.oid = k.confrelid
 JOIN pg_catalog.pg_namespace ns ON ns.oid = target.relnamespace
 CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY AS pair(srcnum, dstnum, position)
 JOIN pg_catalog.pg_attribute src ON src.attrelid = k.conrelid AND src.attnum = pair.srcnum
 JOIN pg_catalog.pg_attribute dst ON dst.attrelid = k.confrelid AND dst.attnum = pair.dstnum
-WHERE k.contype = 'f'
+WHERE k.contype = 'f' AND {_PG_RELATION_ACCESS} AND {_PG_TABLE_GRANT} AND {_PG_SCOPE}
+AND pg_catalog.has_schema_privilege(ns.oid, 'USAGE')
+AND CASE WHEN target.relkind IN ('r','p','f') THEN
+    pg_catalog.has_table_privilege(target.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    ELSE false END
 ORDER BY k.conrelid, k.oid, pair.position
 """
-_PG_PARTITIONS = """
+_PG_PARTITIONS = f"""
 SELECT edge.inhrelid, edge.inhparent
 FROM pg_catalog.pg_inherits edge
 JOIN pg_catalog.pg_class child ON child.oid = edge.inhrelid AND child.relispartition
 JOIN pg_catalog.pg_class parent ON parent.oid = edge.inhparent AND parent.relkind = 'p'
+JOIN pg_catalog.pg_namespace n ON n.oid = child.relnamespace
+WHERE {_PG_SCOPE}
 """
 _PG_INDEXES = f"""
 SELECT i.indrelid, n.nspname, ix.relname, am.amname, i.indnkeyatts,
@@ -534,7 +553,7 @@ JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
 JOIN pg_catalog.pg_am am ON am.oid = ix.relam
 JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE {_PG_RELATION_ACCESS}
+WHERE {_PG_RELATION_ACCESS} AND {_PG_TABLE_GRANT} AND {_PG_SCOPE}
 ORDER BY n.nspname, c.relname, ix.relname
 """
 _PG_SEQUENCES = f"""
@@ -543,14 +562,14 @@ SELECT n.nspname, c.relname, pg_catalog.format_type(s.seqtypid, NULL),
 FROM pg_catalog.pg_sequence s
 JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE {_PG_SEQUENCE_ACCESS}
+WHERE {_PG_SEQUENCE_ACCESS} AND {_PG_SCOPE}
 ORDER BY n.nspname, c.relname
 """
 _PG_EXTENSIONS = f"""
 SELECT e.extname, e.extversion, n.nspname, pg_catalog.obj_description(e.oid, 'pg_extension')
 FROM pg_catalog.pg_extension e
 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-WHERE {_PG_SCHEMA_USAGE}
+WHERE {_PG_SCHEMA_USAGE} AND {_PG_SCOPE}
 ORDER BY e.extname
 """
 _PG_COLLATIONS = f"""
@@ -558,7 +577,7 @@ SELECT DISTINCT ON (n.nspname, c.collname) n.nspname, c.collname, c.collprovider
        pg_catalog.obj_description(c.oid, 'pg_collation')
 FROM pg_catalog.pg_collation c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
-WHERE {_PG_COLLATION_ACCESS}
+WHERE {_PG_COLLATION_ACCESS} AND {_PG_SCOPE}
 ORDER BY n.nspname, c.collname, c.collencoding DESC
 """
 _PG_TYPES = f"""
@@ -570,7 +589,7 @@ FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-WHERE {_PG_TYPE_ACCESS}
+WHERE {_PG_TYPE_ACCESS} AND {_PG_SCOPE}
 ORDER BY n.nspname, t.typname, a.attnum
 """
 _PG_COLLATION_PROVIDERS = {"b": "builtin", "c": "libc", "i": "icu", "d": "default"}
@@ -596,23 +615,23 @@ SELECT n.nspname, p.proname, p.prokind, p.proretset,
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 JOIN pg_catalog.pg_type t ON t.oid = p.prorettype
-WHERE {_PG_ROUTINE_ACCESS}
+WHERE {_PG_ROUTINE_ACCESS} AND {_PG_SCOPE}
 ORDER BY n.nspname, p.proname, p.oid
 """
 
 
-def _postgres_objects(cursor) -> tuple[CatalogObject, ...]:
+def _postgres_objects(cursor, params) -> tuple[CatalogObject, ...]:
     objects = []
-    cursor.execute(_PG_SEQUENCES)
+    cursor.execute(_PG_SEQUENCES, params)
     objects.extend(CatalogObject(relation_name(schema, name), "sequence", dtype, doc or "")
                    for schema, name, dtype, doc in cursor)
-    cursor.execute(_PG_EXTENSIONS)
+    cursor.execute(_PG_EXTENSIONS, params)
     objects.extend(CatalogObject(relation_name(name), "extension", f"{version} · schema {quote_identifier(schema)}", doc or "")
                    for name, version, schema, doc in cursor)
-    cursor.execute(_PG_COLLATIONS)
+    cursor.execute(_PG_COLLATIONS, params)
     objects.extend(CatalogObject(relation_name(schema, name), "collation", _PG_COLLATION_PROVIDERS.get(provider, provider), doc or "")
                    for schema, name, provider, doc in cursor)
-    cursor.execute(_PG_TYPES)
+    cursor.execute(_PG_TYPES, params)
     types = {}
     for schema, name, kind, base, not_null, doc, column, dtype, column_doc in cursor:
         entry = types.setdefault(relation_name(schema, name), (kind, base, not_null, doc or "", []))
@@ -624,8 +643,8 @@ def _postgres_objects(cursor) -> tuple[CatalogObject, ...]:
     return tuple(objects)
 
 
-def _postgres_routines(cursor) -> tuple[RoutineDef, ...]:
-    cursor.execute(_PG_ROUTINES)
+def _postgres_routines(cursor, params) -> tuple[RoutineDef, ...]:
+    cursor.execute(_PG_ROUTINES, params)
     routines = []
     for (namespace, name, native_kind, returns_set, result, doc, variadic,
          defaults, names, modes, types, column_names, column_types, oid) in cursor:
@@ -686,9 +705,15 @@ def _duckdb_routines(con) -> tuple[RoutineDef, ...]:
     return tuple(routines)
 
 
-def refresh_source_schema(source: DataSource) -> None:
+def refresh_source_schema(source: DataSource, *, namespace: str | None = None) -> None:
     with source._lock:
+        if namespace is not None and (source.kind != 'postgres-live' or source.con is None
+                                      or not isinstance(namespace, str) or not namespace or '\x00' in namespace):
+            raise EngineError('Select a schema on a live PostgreSQL connection')
         source._pg_origin_catalog = None
+        source.pg_visibility = PgVisibility()
+        if source.kind == 'postgres-live':
+            source._pg_transient_catalog = True
         if source.con is None:
             source.datasets, source.routines, source.objects = {}, (), ()
             return
@@ -705,13 +730,25 @@ def refresh_source_schema(source: DataSource) -> None:
                 by_oid = {}
                 names_by_oid = {}
                 origin_index = {}
+                in_transaction = transaction_open(source)
+                params = {'scope': namespace}
                 # A savepoint inside an existing transaction isolates discovery
                 # failures without committing or rolling back the user's work.
-                with source.con.transaction(), source.con.cursor() as cursor:
-                    cursor.execute(_PG_COLUMNS)
-                    for (oid, namespace, name, doc, column, dtype, column_doc, temporary, enum_values,
+                with source.con.transaction(force_rollback=True), source.con.cursor() as cursor:
+                    cursor.execute("SELECT pg_catalog.current_schemas(true), pg_catalog.current_setting('search_path'), "
+                                   "current_user, session_user")
+                    path, setting, role, login = cursor.fetchone()
+                    # Avoid resolving catalog operators/casts through writable schemas.
+                    cursor.execute("SET LOCAL search_path TO pg_catalog, pg_temp")
+                    if namespace is not None:
+                        cursor.execute(f"SELECT 1 FROM pg_catalog.pg_namespace n WHERE {_PG_SCOPE} "
+                                       f"AND {_PG_USER_NAMESPACE} AND {_PG_SCHEMA_USAGE}", params)
+                        if cursor.fetchone() is None:
+                            raise EngineError('Selected PostgreSQL user schema is unavailable')
+                    cursor.execute(_PG_COLUMNS, params)
+                    for (oid, relation_schema, name, doc, column, dtype, column_doc, temporary, enum_values,
                          kind, attnum, type_oid, type_mod) in cursor:
-                        key = relation_name(namespace, name)
+                        key = relation_name(relation_schema, name)
                         item = datasets.setdefault(key, {"columns": [], "doc": doc or "", "rows": None,
                                                           "foreign_keys": [], "temp": bool(temporary),
                                                           "kind": _PG_RELATION_KINDS[kind], "indexes": [], "pg_fields": []})
@@ -723,29 +760,35 @@ def refresh_source_schema(source: DataSource) -> None:
                             origin_index[oid, attnum] = (key, column)
                         by_oid[oid] = item
                         names_by_oid[oid] = key
-                    cursor.execute(_PG_FKS)
+                    cursor.execute(_PG_FKS, params)
                     keys = {}
-                    for oid, constraint, namespace, target, column, target_column in cursor:
+                    for oid, constraint, target_schema, target, column, target_column in cursor:
                         if oid not in by_oid:
                             continue
-                        entry = keys.setdefault((oid, constraint), (relation_name(namespace, target), [], []))
+                        entry = keys.setdefault((oid, constraint), (relation_name(target_schema, target), [], []))
                         entry[1].append(column)
                         entry[2].append(target_column)
                     for (oid, _), (target, columns, target_columns) in keys.items():
                         by_oid[oid]["foreign_keys"].append(ForeignKey(tuple(columns), target, tuple(target_columns)))
-                    cursor.execute(_PG_PARTITIONS)
+                    cursor.execute(_PG_PARTITIONS, params)
                     for child, parent in cursor:
                         if child in by_oid and parent in by_oid:
                             by_oid[child]["partition_parent"] = names_by_oid[parent]
-                    cursor.execute(_PG_INDEXES)
-                    for oid, namespace, name, method, key_count, unique, primary, valid, partial, immediate, columns in cursor:
+                    cursor.execute(_PG_INDEXES, params)
+                    for oid, ix_schema, name, method, key_count, unique, primary, valid, partial, immediate, columns in cursor:
                         if oid in by_oid:
                             by_oid[oid]["indexes"].append(IndexDef(
-                                relation_name(namespace, name), method, tuple(columns[:key_count]),
+                                relation_name(ix_schema, name), method, tuple(columns[:key_count]),
                                 tuple(columns[key_count:]), unique, primary, valid, partial, immediate,
                             ))
-                    routines = _postgres_routines(cursor)
-                    objects = _postgres_objects(cursor)
+                    routines = _postgres_routines(cursor, params)
+                    objects = _postgres_objects(cursor, params)
+                    cursor.execute("SELECT pg_catalog.set_config('search_path', %s, true)", (setting,))
+                    # Native lookup includes objects shadowing our accessible
+                    # subset (system, temp, or lacking relation privileges).
+                    cursor.execute("SELECT id FROM pg_catalog.unnest(%s::pg_catalog.oid[]) AS t(id) "
+                                   "WHERE pg_catalog.pg_table_is_visible(id)", (list(by_oid),))
+                    visibility = PgVisibility(tuple(path), frozenset(names_by_oid[oid] for oid, in cursor))
             elif source.kind == "parquet":
                 rows = source.con.execute("""
                     SELECT table_catalog, table_schema, table_name, column_name, data_type
@@ -775,6 +818,11 @@ def refresh_source_schema(source: DataSource) -> None:
                     item["indexes"] = tuple(item["indexes"])
                     item["pg_fields"] = tuple(item["pg_fields"])
             source.datasets, source.routines, source.objects = datasets, routines, objects
+            if source.kind == 'postgres-live':
+                source.pg_visibility = visibility
+                source.catalog_namespace = namespace
+                source._pg_transient_catalog = (in_transaction or namespace is not None or role != login
+                                                or login != source.con.info.user)
             if origin_index is not None:
                 source._pg_origin_catalog = (source.con, datasets, origin_index)
         except EngineError:
@@ -808,6 +856,7 @@ def _discard_connection(source: DataSource) -> None:
     con, source.con = source.con, None
     source._transaction = False
     source._pg_origin_catalog = None
+    source.pg_visibility = PgVisibility()
     if con is not None:
         try:
             con.close()
@@ -904,6 +953,7 @@ def close_source(source: DataSource) -> None:
         con, source.con = source.con, None
         source._transaction = False
         source._pg_origin_catalog = None
+        source.pg_visibility = PgVisibility()
         if con is not None:
             try:
                 con.close()

@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from pugtui.ai import client
-from pugtui.ai.dbt_artifact import generate_dbt_artifact
+from pugtui.ai.dbt_artifact import ArtifactAttachment, generate_dbt_artifact
 from pugtui.dbt_preferences import DbtPreferences
 from tests.test_ai_client import CONFIG, completed, delta, event, stream_response
 
@@ -71,3 +71,20 @@ def test_interrupted_stream_offers_no_partial_file(monkeypatch):
     provider(monkeypatch, event(delta("```sql\nselect 1\n```")))
     with pytest.raises(client.AIError, match="interrupted"):
         generate("model")
+
+
+def test_sends_only_selected_resource_metadata_and_never_revision_inputs(monkeypatch):
+    selected = ArtifactAttachment('model.finance.orders.v2', "ref('finance', 'orders', version=2)",
+                                  (('id', 'integer'),), ('local-guard-only',))
+    answer = 'select id from {{ ' + selected.call + ' }} where id is null'
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert 'tools' not in payload and 'local-guard-only' not in request.content.decode()
+        context = json.loads(payload['messages'][-1]['content'])
+        assert context['selected_resource'] == {'unique_id': selected.unique_id, 'call': selected.call,
+                                                'known_columns': [{'name': 'id', 'type': 'integer'}]}
+        return stream_response(completed(f'```sql\n{answer}\n```'))
+
+    monkeypatch.setattr(client, 'create_client', lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    assert generate('test', attachment=selected).strip() == answer

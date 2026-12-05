@@ -24,6 +24,22 @@ def index(tmp_path_factory):
     return DbtIndex(DbtFiles(home), {}, include_artifact=False)
 
 
+def test_root_vars_candidates_never_include_foreign_scope_or_values(tmp_path):
+    home = project(tmp_path)
+    put(home, 'dependencies.yml', 'packages: [{package: org/other}]')
+    put(home, 'vars.yml', '''vars:
+  shared: PRIVATE_VALUE
+  demo: {local: PRIVATE_VALUE}
+  other: {hidden: PRIVATE_VALUE, nested: "{{ var('PRIVATE_VALUE') }}"}
+  mapping: {PRIVATE_KEY: PRIVATE_VALUE}
+''')
+    put(home, 'models/schema.yml', '''note: "{{ var('hidden') }}"''')
+    index = DbtIndex(DbtFiles(home), {}, include_artifact=False)
+    result = offer(index, '{{ var(^')
+    assert {item.label: item.detail for item in result.items} == dict.fromkeys(('shared', 'local', 'mapping'), 'vars.yml')
+    assert 'PRIVATE' not in repr(result.items)
+
+
 @pytest.mark.parametrize("manual", [False, True])
 @pytest.mark.parametrize("spacing", ["", " "])
 def test_bare_var_offers_names_alongside_the_function(index, manual, spacing):

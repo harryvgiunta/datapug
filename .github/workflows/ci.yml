@@ -1,6 +1,16 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    # Release tags call this workflow from release.yml instead of running it twice.
+    tags-ignore: ['v[0-9]*']
+  pull_request:
+  workflow_call:
+    outputs:
+      tested_sha:
+        description: Commit that passed the native PostgreSQL integration job
+        value: ${{ jobs.postgres.outputs.tested_sha }}
 
 permissions:
   contents: read
@@ -13,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -30,11 +41,14 @@ jobs:
     name: Native PostgreSQL integration
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      tested_sha: ${{ steps.tested.outputs.sha }}
     env:
       PUGTUI_POSTGRES_PASSWORD: ci-only-password
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -42,10 +56,18 @@ jobs:
       - run: uv sync --locked
       - name: Start the isolated PostgreSQL service
         run: docker compose up -d --build --wait --wait-timeout 60
+      - name: Verify the running PostgreSQL baseline
+        run: |
+          version=$(docker compose exec -T postgres psql -XAt -U pugtui -d pugtui -c 'SHOW server_version_num')
+          echo "Running PostgreSQL server_version_num=$version"
+          test "$version" = 180007
       - name: Run the PostgreSQL-focused tests
         env:
           PUGTUI_TEST_POSTGRES_DSN: postgresql://pugtui:ci-only-password@127.0.0.1:55434/pugtui?sslmode=disable
         run: uv run --locked pytest -q -m postgres
+      - name: Record the tested commit
+        id: tested
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Remove the isolated PostgreSQL service
         if: always()
         run: docker compose down --volumes
@@ -57,6 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:

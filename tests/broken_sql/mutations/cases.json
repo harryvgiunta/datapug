@@ -1,0 +1,38 @@
+{
+  "extra_null.sql": {
+    "dialect": "postgres", "bad": ", NULL)", "token": "NULL", "fix": ")", "reason": "2 target columns but 3 values"
+  },
+  "missing_after_null.sql": {
+    "dialect": "postgres", "bad": ", qty)", "token": "qty", "fix": ")", "reason": "3 target columns but 2 values"
+  },
+  "duplicate_insert_target.sql": {
+    "dialect": "duckdb", "bad": "LABEL", "token": "LABEL", "fix": "qty", "reason": "duplicate target column"
+  },
+  "extra_insert_value.sql": {
+    "dialect": "sqlite", "bad": ", 901", "token": "901", "fix": "", "reason": "2 target columns but 3 values"
+  },
+  "missing_insert_value.sql": {
+    "dialect": "duckdb", "bad": ", qty", "token": "qty", "fix": "", "reason": "3 target columns but 2 values"
+  },
+  "repeated_assignment.sql": {
+    "dialect": "postgres", "bad": ", QTY = id", "token": "QTY", "fix": "", "reason": "duplicate target column"
+  },
+  "returning_update_source.sql": {
+    "dialect": "duckdb", "bad": "RETURNING b.note", "token": "b", "fix": "RETURNING i.label", "reason": "unknown table or alias"
+  },
+  "conflict_excluded_column.sql": {
+    "dialect": "sqlite", "bad": "excluded.memo", "token": "memo", "fix": "excluded.note", "reason": "unknown column on excluded"
+  },
+  "returning_subquery_alias.sql": {
+    "dialect": "sqlite", "bad": "b.note", "token": "b", "fix": "items.label", "reason": "unknown table or alias"
+  },
+  "merge_renamed_source.sql": {
+    "dialect": "duckdb", "bad": "pending.item_id", "token": "item_id", "fix": "pending.sku", "reason": "unknown column on pending"
+  },
+  "delete_cte_field.sql": {
+    "dialect": "postgres", "bad": "wanted.batch_id", "token": "batch_id", "fix": "wanted.item_id", "reason": "unknown column on wanted"
+  },
+  "conflict_arbiter.sql": {
+    "dialect": "postgres", "bad": "record_id", "token": "record_id", "fix": "id", "reason": "unknown target column"
+  }
+}

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from pugtui.ai import context as context_module
-from pugtui.ai.client import AIConfig, AIEvent
+from pugtui.ai.client import AIConfig, AIError, AIEvent
 from pugtui.ai.context import AIContext, AIProposal
 from pugtui.ai.page_details import generate_details
 from pugtui.sql import ColumnDef, FnDef
@@ -113,6 +113,38 @@ async def test_sample_and_execution_permissions_default_off(session):
     result = await tool(context, "test_query", text="SELECT * FROM data")
     assert result["executed"] is False
     assert "disabled" in result["error"]
+
+
+@run_async
+async def test_history_consent_pins_workspace_and_revokes_outstanding_grants(session, tmp_path):
+    assert session.run("SELECT 'history_marker'").ok
+    session.update_settings(ai_allow_sample_data=True)
+    off = context_for(session)
+    assert "query_history" not in {item["function"]["name"] for item in off.tools}
+    assert "disabled" in (await tool(off, "query_history"))["error"]
+    session.set_chat_history_access(True)
+    assert "error" in await tool(off, "query_history")  # No retroactive grant.
+    session.update_settings(ai_allow_sample_data=False)
+    on = context_for(session)
+    assert "query_history" in {item["function"]["name"] for item in on.tools}
+    assert "sample_rows" not in {item["function"]["name"] for item in on.tools}
+    assert Session(session.sources, data_dir=tmp_path / "ai-state").chat_history_grant(on.source_key) is not None
+    receipt = await on.call_tool("query_history", {})
+    assert json.loads(receipt)["history"][0]["document"] == "SELECT 'history_marker'"
+    other = replace(session.source, id="other", workspace_key="other-workspace")
+    session.sources[other.id] = other
+    with session.target_source(other.id):
+        assert session.chat_history_grant() is None
+        assert "error" in await tool(context_for(session), "query_history")
+    session.set_chat_history_access(False)
+    with pytest.raises(AIError, match="new chat"):
+        context_for(session).guard_result("query_history", receipt)  # Saved exchange.
+    session.set_chat_history_access(True)
+    with pytest.raises(AIError, match="new chat"):
+        on.ensure_history_grant()
+    assert on.replacement_guard(AIProposal("SELECT 1"))
+    assert "error" in await tool(on, "query_history")
+    assert "history" in await tool(context_for(session), "query_history")
 
 
 @run_async
@@ -283,6 +315,7 @@ async def test_questions_validate_before_callback_and_resume(session):
 @run_async
 async def test_eager_immediate_context_tools_release_lane_before_next_call(session):
     session.update_settings(ai_allow_schema_refreshes=True)
+    session.set_chat_history_access(True)
     context = context_for(session)
     manager = AIChats(SimpleNamespace(screen_stack=[]), session)
     chat = AIChat("chat", "target", provider_snapshot=(session.ai_provider_revision, session.ai_config))

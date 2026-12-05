@@ -56,7 +56,58 @@ The editable installation keeps the global command on the checkout's code. Older
 installed builds can reject workspace fields written by a newer checkout; update
 the launcher before treating `workspace.json` as corrupt or moving it aside.
 
-An ordinary interactive `pugtui` launch briefly shows the winking black pug drawn
+### First-run setup
+
+Run `pugtui` without a project directory in an interactive terminal. With a new,
+empty PugTUI data home, the **Setup guide** opens in place of the entry animation.
+Use **Next** to continue without changing a setting, **Back** to revisit a step,
+or **Skip guide** (Escape) to leave. Choices already saved in a form stay saved;
+skipping does not discard them. The guide itself never runs a query or dbt command.
+
+**Luna's Biscuit Bureau** is the optional opening ceremony. Each step has its
+own encore and souvenir stamp. On **Controls**, play the three marked shortcuts
+to earn the Golden Baton; the rehearsal never sends those keys to the editor.
+**Review** hosts the coronation, even if you stayed offline. Turn **Fanfare** off
+for the plain guide. The show is silent, and its souvenirs last only for this visit.
+
+1. **Source:** Stay disconnected, or choose PostgreSQL, Cloudflare D1, or a local
+   Parquet file. The normal source form handles Test, Add, and remembered credentials.
+   Adding a source selects its workspace. Cancel returns to the same guide step.
+2. **Workspace:** Name the active query page without changing its SQL or any dbt
+   file. Set the results page size, visible panes, and theme across the application.
+   Pages, drafts, history, and dbt configuration belong to the selected source.
+3. **dbt:** Leave the integration off, enable it for this workspace and link a
+   directory containing `dbt_project.yml`, or open the new-project interview.
+   The project form also accepts a profiles path, target override, runtime and default
+   sources YAML. Creating a project is a separate, reviewed file-writing action.
+4. **Controls:** Practice shortcuts without sending them to the editor, or open
+   the full key list to see focus-specific bindings and change completion shortcuts.
+5. **AI and privacy:** Providers and permissions are optional. Opening this step
+   does not contact a provider or enable sample sharing, execution, or auto-accept.
+6. **Review:** Check the current configuration and finish in the workspace.
+
+To replay setup on any installation, including a migrated one, run **`pugtui --setup`**.
+From the checkout use `uv run --locked pugtui --setup`. This bypasses the splash and
+the automatic connection attempt for this launch. It does not reset your settings;
+choices saved in a form are real. Do not combine it with a project path or migration.
+Inside the IDE use **Settings → General → Setup guide** or accept **Setup guide** from
+the `\setup` editor action search. `pugtui <project-directory>` opens the project directly.
+
+For an isolated walkthrough, start a new PowerShell window in the checkout and run:
+
+```powershell
+$env:PUGTUI_DATA_DIR = Join-Path ([IO.Path]::GetTempPath()) ("pugtui-setup-" + [guid]::NewGuid())
+uv run --locked pugtui --setup
+```
+
+Close that PowerShell window when finished to leave your normal data home unchanged.
+On macOS/Linux use `PUGTUI_DATA_DIR="$(mktemp -d)" uv run --locked pugtui --setup`.
+The temporary directory isolates local app state, not external targets: choose **Continue
+offline** to try the controls without connecting. Use a disposable project if testing file creation.
+
+### Returning to the workspace
+
+Subsequent interactive `pugtui` launches briefly show the winking black pug drawn
 from SQL. Its grin follows [Luna's photo](assets/luna.png): two close-set rows
 of diamonds in gold settings. None of the SQL is executed. Start typing to enter
 the editor, or press Escape to skip without editing. The animation is on by default.
@@ -113,6 +164,11 @@ Choose **Run SQL**, **Explain** (PostgreSQL), **dbt Compile**, or the model run
 option where available, then press **Run**. Picking a mode never runs it. The
 SQL shortcuts **Ctrl+Enter** and **F5** still run native SQL. Use **Actions**
 for page commands, query cancellation, and tools for the current file.
+
+To run only the native statement under the caret, use **Ctrl+Shift+Enter**
+(`\run-statement`). It uses the native connection and its protections, even if
+the toolbar is set to a dbt action. Switch out of authored Jinja first. **Ctrl+Enter**
+and **F5** still run the selection, or the whole script when nothing is selected.
 
 Choose **Edit connection…** from the database menu or **Settings → Data source** to
 update a PostgreSQL, Cloudflare D1, or local Parquet connection. Pick the workspace,
@@ -204,6 +260,12 @@ uses `EXPLAIN (FORMAT JSON, ANALYZE FALSE)`: the query does not run, but plannin
 can evaluate immutable functions. Plans over 64,000 characters are withheld
 in full. The viewer leaves row results and Run history unchanged.
 
+In the Plan tree, **Ctrl+C** copies the complete raw JSON, including any literals.
+**P** pins an estimate; after another Explain on the same source, **C** compares
+the two estimates. Expand nodes for sort and group keys. To inspect an actual plan
+captured elsewhere, use `\import-plan` and paste PostgreSQL JSON, not SQL. Its
+reported rows and timings have an unverified origin; importing never runs `ANALYZE`.
+
 The pager below each unpinned read result shows **Previous · Page N · Next**.
 Click a button or press **Ctrl+Left / Ctrl+Right** with the grid focused. Each
 page request re-reads only that statement, read-only, at the
@@ -230,6 +292,9 @@ Copying one result cell gives you just its value, with no column name or added
 newline. Copying multiple cells includes column headers and uses tab-separated text.
 Result columns initially fit their contents up to 40 terminal cells. **Alt+Left**
 and **Alt+Right** resize the focused column; copying and exporting use the full value.
+With focus in the result grid, **Ctrl+F** finds text in the current buffer.
+**F3** / **Shift+F3** move to the next / previous matching cell. Search does not
+fetch another page or rerun the query.
 
 Parquet connections are in-memory and restricted to the selected file. The file
 is never modified. External writes, attachments, extension loading and configuration
@@ -402,7 +467,10 @@ project are supported. Leave it blank to try the project's `.venv` or `venv`,
 then the active virtualenv or Conda environment, then `PATH`, and finally the
 bundled dbt Core environment. An invalid override does not fall back to another
 runtime. Commands inherit your shell environment; PUGTUI does not source
-activation scripts.
+activation scripts or implicitly load `.env` files for reviewed dbt runs. Set
+credentials and routing variables in the process environment before starting
+PUGTUI, or configure your private `profiles.yml`. A parent directory's `.env`
+cannot silently replace the reviewed state or selection flags.
 
 If PUGTUI reports a missing or mismatched `manifest.json`, open **dbt → Files →
 Actions → Compile Project** (`\dbt-compile-project`). No model needs to be open.
@@ -444,9 +512,10 @@ project macros; it does not run or build the models or change the native connect
 - **Ctrl+click** a literal `source()` or `ref()` in the editor to open the local
   source YAML or model. **F12** follows the reference at the caret when a terminal
   does not forward modified clicks.
-- **Shift+F12** (`\dbt-references`) lists statically resolved usages of the
-  `ref()`, `source()`, or column at the caret. On a model output name it follows
-  that column downstream. **Enter** opens the selected usage at its location.
+- **Shift+F12** (`\dbt-references`) finds statically resolved uses of a `ref()`,
+  `source()`, macro, `doc()` block, or column. On a model output it follows the
+  column downstream. **Enter** opens the selected usage at its location. A dynamic
+  or unresolved call is not a reference to the enclosing model.
 - When the active project is inside a Git worktree, the footer shows its branch
   and whether the repository is **clean** or **dirty**. Click the indicator or
   press **Alt+G** to see staged, working-tree, and untracked paths, including
@@ -474,11 +543,16 @@ project macros; it does not run or build the models or change the native connect
   supply package metadata and dependencies that static analysis cannot recover.
   **Refresh** in the Files tab rereads project files and, if this workspace has a
   live connection, refreshes its catalog too. It does not run dbt or your draft.
+  Counts are for indexed consumers; an empty branch does not prove nobody uses the model.
 - **Problems** lists positioned syntax errors and warnings for the open file.
   The **Lineage** tree also lists them in a **File diagnostics** branch. Both
   panels show project index notes separately from file diagnostics. **Enter**
   on a file diagnostic jumps to the affected text. Long lists are paginated
   rather than capped; the existing draft, token, and scope limits still apply.
+  Use `\problems` in native SQL or dbt. **N** / **P** jump to the next / previous
+  issue. **Fix** is available only for a supported single edit. Switch scope with
+  **S** to see explicitly checked project files. Cached or partial coverage and
+  files not analyzed are not a clean project-wide lint result.
 - Local warnings include missing or ambiguous columns in known inputs, output
   types that differ from model properties, and suspicious operands. `JOIN`
   checks distinguish different known key types from a key whose type cannot be
@@ -567,6 +641,8 @@ Open a saved SQL model, select **dbt Compile** in the Run dropdown, and press
 editable model. It verifies the output belongs to that invocation, target and
 saved model; changes to the draft, project config, profile or artifact files can
 mark the view **stale**. Recompile to refresh the view without replacing Jinja.
+Use `\dbt-compiled-counterpart` to jump between matching authored and compiled
+text. Generated expressions without a reliable match have no jump destination.
 
 In the Run dropdown, **Preview Model** (`\dbt-preview`) and **Preview CTE** (`\dbt-preview-cte`)
 use `dbt show` against the dbt target, not PUGTUI's native SQL connection. Use
@@ -607,6 +683,8 @@ Use `\dbt-results` to reopen the last report in this workspace. Full dbt output
 stays in dbt's local log. **F8** or **Esc** cancels the process; already committed
 changes may remain. Artifacts are written to `<target-path>/<target>` (default
 `target/<target>`).
+For a read-only summary in the output area, use `\dbt-report`; `\dbt-results`
+opens the detailed report with its investigation and rerun actions.
 
 Use `\dbt-selection` to run, build, or test a selection. Keep the desired
 **Command** and type a name from `selectors.yml` into **Named selector**, or
@@ -619,14 +697,20 @@ privately to reproduce an overridden run. On a fresh checkout choose **Install
 dbt Packages (deps)** to review the package directory before dbt downloads or
 replaces dependencies. No database profile is needed for that action.
 
+With deferral enabled, the selected state directory is also the source of the
+deferred manifest. A freshness selector such as `source_status:fresher+` needs
+the previous state's `sources.json` **and** current freshness results for the
+reviewed target; preview does not create fresh results for you.
+
 ### Investigate a failed data test
 
 In a build or test report, highlight a failing local data test and choose
 **Investigate test**. **Stored rows** reads the current contents of a verified
 dbt failure table; it does not turn on `store_failures`. **Fresh recheck** runs
 the supported compiled test SELECT against current data; it cannot recreate a
-past snapshot. These reads require a native PostgreSQL connection matching the
-dbt target's literal host, port, database, user and schema. Templated routing,
+past snapshot. The native PostgreSQL connection must match the host, port, database,
+user and schema verified for that invocation. Literal destinations and the setup
+wizard's exact environment fields are supported. Changed routing, arbitrary Jinja,
 unsupported SQL or stale artifacts can leave an action unavailable.
 
 Select a failure cell, choose a compiled dependency and a top-level CTE, and
@@ -637,12 +721,21 @@ comparison is labeled inexact. **Copy summary** includes the invocation, target
 and counts, not the cell value, SQL or run variables. Rebuild after editing to
 verify the fix.
 
+For a verified failure, **Explain / regression** opens the selected test evidence.
+Choose a matching model, inspect the metadata, then choose **Send reviewed evidence**
+to request a synthetic regression fixture. Review its assumptions and YAML diff.
+**Apply fixture** writes the file; it does not verify the repair. Plan a test,
+compile or build separately, review its named target and run it explicitly. A
+planned command or successful compile is not a passing test for that revision.
+
 ### Project variables and per-run overrides
 
 Open **dbt Explorer → Actions → Edit Project Variables** or use `\dbt-vars`
-to review the `vars:` mapping in `dbt_project.yml`. Edit the YAML values (including
-nested package-specific mappings) and press **Ctrl+S** to save. Cancel leaves the
-file unchanged. Saving variables does not run dbt.
+to see which file owns the `vars:` mapping: `dbt_project.yml` or the project-root
+`vars.yml`. Edit the mapping's contents, including nested package scopes, and press
+**Ctrl+S**. Only the owner changes. If both files define variables, first consolidate
+them in **Files**; the editor will not pick one for you. Completion offers variable
+names visible to the model's package. Saving does not run dbt.
 
 Model run, build, test, and compile dialogs and `\dbt-selection` accept an optional
 **Variable overrides** YAML mapping, for example `{lookback_days: 7}`. Leave it blank
@@ -754,16 +847,36 @@ the draft before choosing **Create**. Generation alone does not write or run it.
 configured model paths. It uses the workspace's SQL formatting preferences and
 leaves Python models, macros and tests alone.
 
+To use the team's tools instead, open **Project SQL tools** (`\dbt-project-tools`).
+Choose **Current saved file** or **Git changed files** and supply the absolute path
+to the project's pinned executable. Use **SQLFluff** for configured lint rules,
+**sqlfmt** for authored dbt model queries, or **pgFormatter** for native PostgreSQL
+SQL/PL/pgSQL without Jinja. Choose one tool, not a formatter chain. **Trust and run**
+executes that tool and its project configuration: even a SQLFluff check with the dbt
+templater can run macros, connect to the warehouse and write logs or artifacts.
+No tool runs while typing. **Check only** reports findings; **Preview fixes for review**
+shows proposed changes by file. Review the diffs before **Apply**. Use `\problems`
+for positioned findings from the checked files.
+
 **Document Project** synchronizes source and model columns in dbt properties YAML.
 It uses source catalog metadata and the same model column lineage shown in the
 editor. It fills in missing descriptions and preserves descriptions, tests and
 settings on retained columns. A column is removed only when complete metadata
 or a complete model projection shows it is gone. When the source catalog is
 unavailable, the preview explains what could not be synchronized.
+A verified `catalog.json` can fill missing types or comments as advisory metadata;
+it is not proof of the live schema and cannot by itself justify removing columns.
 
-For either action, use **Previous** and **Next** to review the files, then
-**Apply** to write them. **Close** leaves the project unchanged. Neither action
-runs SQL or dbt.
+For **Format Project** and **Document Project**, use **Previous** and **Next** to
+review files, then **Apply** to write them. **Close** leaves the project unchanged.
+Neither built-in action runs SQL or dbt.
+
+For a model under review, open `\dbt-impact` and select a local baseline
+`manifest.json`. Compare the draft's outputs and declared contract and inspect
+indexed downstream resources and tests. Unknown or partial metadata stays marked;
+this view does not run dbt or read rows. A separate data comparison requires verified
+materializations, an explicit PostgreSQL read and a common, non-null, unique key.
+Its counts compare those existing relations, not the unbuilt draft.
 
 **Move Model** (`\dbt-move-model`) lets you select a SQL or Python model. Enter a
 project-relative destination folder, such as `models/survey`, then choose **Preview
@@ -779,6 +892,12 @@ tests are saved as `.sql` files under the project's `test-paths` (`tests/` by de
 Expand **tests** below the model folders in the dbt explorer and open a file to
 see the SQL that returns failing rows. Tests declared in properties YAML remain
 in those YAML files.
+Singular test SQL belongs outside dbt's reserved `generic/` and `fixtures/`
+subdirectories. For a fixture-based unit test, open the model and choose **Create
+Unit Test for This Model** (`\dbt-create-unit-test`). Supply synthetic `given`
+inputs and `expect` rows and review the YAML before creating it. Creating is not
+running: place the caret in the YAML entry and choose **Run Unit Test at Cursor**
+(`\dbt-run-unit-test`) to review and run that test on the selected target.
 
 **Generate & Serve Documentation** takes a port and uses bundled dbt Core
 to build the documentation from saved files and serve it at `http://127.0.0.1:<port>/`.
@@ -805,6 +924,18 @@ constraint definitions, partition keys, and partition bounds where applicable.
 Other catalog objects show their settings or type definitions. Aggregate routines
 show signatures only. The viewer is read-only and copyable, not a schema dump.
 Opening it does not run the displayed SQL, read table rows, or advance sequences.
+
+Unqualified PostgreSQL relation names follow the connection's effective, ordered
+`search_path`, including temporary-table shadowing. A table found only in another
+schema must be qualified. Use `\refresh-pg-schema` with an exact schema name to
+refresh just its metadata; use **Refresh schema** for a full refresh. Neither
+action runs your draft. A cached snapshot is not a live visibility check.
+
+Use `\pg-workload` for local workload and index evidence. **Read counters** reads
+statistics visible to the connected role. **Read + estimate** also plans the
+statement you supplied. Missing extension access, a statistics reset or a short
+observation window limits what you can infer. Zero scans alone is not a reason
+to drop an index. The review does not enable extensions or change indexes.
 
 
 ## IntelliSense
@@ -936,14 +1067,17 @@ completion remains available during a running query. Typing refreshes are coales
 catalog-name decoding, source snapshots and popup layout are reused. Accepting a
 suggestion flushes pending local work first. These are editor suggestions, not server
 grammar validation or a guarantee that a query will run.
+The typing and diagnostic delays are scheduling intervals, not latency guarantees.
+For a reproducible offline key-to-visible measurement, see [Verification](CONTRIBUTING.md#verification).
 
 While you type, a red underline marks the exact token in a syntax or binding error.
 For example, in `SELECT * FROM orders AS o WHERE x.id = 5`, the editor marks `x`
 and tells you which aliases are visible. Hover or press **F9** for the explanation.
-Checks use complete statements, including CTEs, nested queries and supported
-write commands. They can distinguish a missing alias from a field that cannot be
-verified, and flag invalid output positions and mismatched column counts in fixed
-`UNION` branches. Warnings about possible type mismatches remain separate.
+Checks cover supported CTEs, nested queries and write commands. They distinguish
+ambiguous fields from merged `JOIN USING` keys, flag invalid output positions and
+known-width scalar or set-operation mismatches, and check explicit insert targets
+against literal values. These are dialect-specific errors; possible type mismatches
+remain warnings.
 The analysis runs offline, with or without dbt, and never blocks Run. The database
 is still authoritative for dynamic SQL, extensions, and uncached metadata.
 
@@ -993,6 +1127,11 @@ Enter in an indented draft carries its leading spaces or tabs to the new line.
 Query batches open **Results 1**, **Results 2**, and so on, one tab per statement.
 The next run replaces unpinned results. Pin on Results 1 keeps a separate snapshot;
 Pin on another result keeps that tab. Pinned tabs are marked ◆.
+In a compact terminal such as 80×24, a run opens the full-width output instead
+of squeezing rows below the editor. **Alt+2** switches between output and the
+editor without losing the caret; **Alt+1** opens or closes Explorer as a drawer.
+At larger sizes Explorer and output can stay visible alongside your work, and
+**Alt+2** switches focus. Resize the panes when you want a different split.
 In Ghostty on macOS and Linux, PUGTUI uses row-and-column mouse coordinates rather
 than pixel coordinates. Click a schema row to browse it or **[x]** to close
 Explorer. Type `\schema` in the editor to toggle it back on.
@@ -1020,10 +1159,11 @@ In a multiline draft editor, **click once** to place the cursor. **Double-click*
 to select the word between whitespace boundaries (`orders.order_id` stays together).
 **Triple-click** to select the whole logical line, including indentation but not its
 newline, even if the line wraps on screen. Click and drag to select a custom range.
-In the SQL query pane, **Tab** inserts indentation at the caret, even when a
-suggestion is visible. With text selected, it indents the selected lines. **Shift+Tab**
-dedents. Both use the active dialect's **Indent size**; Tab also respects **Use tab
-character**. One undo restores the text and selection. Forms retain their field navigation.
+After accepting a snippet with editable fields, **Tab** and **Shift+Tab** move
+between its stops; **Esc** leaves the snippet. Otherwise **Tab** in the SQL query
+pane indents at the caret or across selected lines, even when suggestions are
+visible; **Shift+Tab** dedents. Both use the active dialect's **Indent size**;
+Tab also respects **Use tab character**. Forms retain their field navigation.
 
 **Format SQL** (**Ctrl+Shift+F**) formats the selection or whole SQL draft in one
 undo step, in both the query and function editors. Open **Settings → Code
@@ -1069,11 +1209,13 @@ folds that hide a match.
 | Keys | Action |
 |---|---|
 | Ctrl+Enter / F5 | Run SQL; reads are paged by default |
+| Ctrl+Shift+Enter | Run the native statement at the caret |
+| Alt+1 / Alt+2 | Toggle Explorer / switch between editor and output |
 | F8 | Cancel the pending connection or interrupt the running query |
 | Shift+F8 | Return to the most recent query error in the unchanged draft |
 | Ctrl+F in SQL | Find in the current draft; Esc closes Find |
 | Ctrl+Shift+F in SQL | Format the selection or whole draft |
-| Tab / Shift+Tab in a SQL query | Indent / dedent |
+| Tab / Shift+Tab in a SQL query | Next / previous active snippet stop; otherwise indent / dedent |
 | F7 in SQL | Collapse or expand all sections |
 | Shift+F7 in SQL | Toggle the section at the caret's line |
 | F9 / F12 in SQL | Inspect a field or relation / jump to a known relation definition |
@@ -1106,10 +1248,10 @@ interpreted. These actions are never query clauses. The query language is SQL.
 
 ## PostgreSQL release and local service
 
-The target is **PostgreSQL 18.7**, the latest stable release announced on
-[November 12, 2026](https://www.postgresql.org/about/news/postgresql-187-1712-1616-1520-1425-and-19-rc-2-released-3442/).
-PostgreSQL 19 RC2 is not selected. The workspace and AI context report the actual
-connected server version rather than assuming every remote server is 18.7.
+**PostgreSQL 18.7** is the pinned development and CI target, not the latest major
+release. [PostgreSQL 19 has been released](https://www.postgresql.org/about/news/postgresql-19-released-3449/);
+the 18.7 checks do not establish compatibility with 19. The workspace and AI context
+report the version of the connected server.
 
 `compose.yaml` provides an optional, isolated development service on
 `127.0.0.1:55434`, with database/user `pugtui` and a dedicated named volume. Set
@@ -1214,6 +1356,18 @@ neither path executes SQL. To authorize one immediate workspace function save, s
 `Save function NAME` as its own message. Other function proposals remain available
 for review and manual saving without opening the function form.
 
+Past queries in **History** are not sent by default. **Settings → AI providers →
+Allow Query History in Chat** is a separate, per-workspace permission from
+**Allow Sample Data**. When enabled, a chat history-tool request can send excerpts
+of up to ten prior SQL texts, including literals. Inline completion never receives
+them. Turning sharing off does not retract data already sent to a provider.
+
+For a question about one object, choose **Attach object** in chat and preview a
+local dbt model, test or column. In an estimated Plan tree, **A** previews the
+selected node. **Attach to chat** stages the displayed metadata; only sending a
+question contacts the provider. That turn uses the attachment and your question,
+without the ordinary chat history or tools.
+
 For generated queries, dbt models, and SQL edits, the assistant is instructed to
 use short, distinct relation aliases, qualify columns, and give computed outputs
 concise names. Inline proposals reuse aliases already in scope. These are
@@ -1306,15 +1460,23 @@ status saying. The words follow the actual stage (connection, generation, schema
 history, functions, or validation), not a timer. Validation means offline lexical/template
 checks, not server validation. Retry, cancellation, and error messages stay still.
 
-### Future AI — roadmap only
+### Workspace insights: local run receipts
 
-- Dreaming: identify the queries used most often.
-- Surface the queries taking the longest.
-- Suggest indexes from relevant query evidence.
-- Review potentially unused indexes with usage-history/reset caveats.
+Open `\dreams` and choose **Enable** to collect receipts for *future user-started
+runs* in this workspace and target. It does not import SQL history or chats.
+Receipts retain keyed identifiers, execution outcomes and client timings, not
+SQL text, row values, profiles or prompts. Retention is up to 30 days.
 
-These are not background jobs or implemented index-management features. No indexes
-are created or dropped automatically.
+The inbox shows a test that failed in its last two observed executions, or a
+statement shape recurring across runs and accounting for at least 20% of captured
+client time. Skipped tests are not passes. Client time may include previews; this
+is not server-wide workload measurement or proof that an index would help.
+
+Select a card to inspect its receipts. **Dismiss card** hides that observation;
+**Forget receipts** deletes its evidence. Disabling collection purges receipts for
+that scope. **Explain this card** previews the proposed disclosure; only **Send
+reviewed evidence** contacts the configured provider. The inbox does not run SQL,
+run dbt or make changes on your behalf.
 
 ### Local state
 

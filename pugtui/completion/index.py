@@ -82,6 +82,9 @@ def completion_table(schema: SchemaContext, name: str, dialect: str) -> TableDef
     # Dynamic lookup layers (dbt's shadow bindings) remain authoritative.
     if type(schema) is not SchemaContext:
         return schema.table_by_name(name, dialect=dialect)
+    if dialect == 'postgres':
+        parsed = _parsed(name, dialect)
+        return schema.visible_table(parsed, dialect) if parsed else None
     index = table_index(schema, dialect)
     if (table := index.exact.get(name)) is not None:
         return table

@@ -9,7 +9,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Static, TextArea
+from textual.widgets import Button, Input, Static, TextArea
 
 from pugtui.engine import DataSource
 from pugtui.sql import CatalogObject, RoutineDef, quote_identifier, relation_parts
@@ -80,6 +80,47 @@ def expand_catalog_group(node) -> None:
                 definition_leaf(child, Text("Definition"), link)
             else:
                 definition_leaf(node, label, link)
+
+
+class PgSchemaRefreshScreen(ModalScreen[str | None]):
+    BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
+    DEFAULT_CSS = """
+    PgSchemaRefreshScreen { align: center middle; background: $background 65%; }
+    PgSchemaRefreshScreen > Vertical { width: 64; max-width: 100%; height: auto; padding: 1 2;
+        border: round $accent; background: $surface; }
+    PgSchemaRefreshScreen Horizontal { height: auto; align-horizontal: right; }
+    """
+
+    def __init__(self, initial: str = '') -> None:
+        super().__init__()
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static('Refresh one PostgreSQL schema', classes='pane-title')
+            yield Input(value=self.initial, placeholder='Exact schema name', id='pg-schema-name')
+            with Horizontal():
+                yield Button('Cancel', id='pg-schema-cancel')
+                yield Button('Refresh', id='pg-schema-refresh', variant='primary',
+                             disabled=not self.initial or '\x00' in self.initial)
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    @on(Input.Changed)
+    def _changed(self, event: Input.Changed) -> None:
+        self.query_one('#pg-schema-refresh', Button).disabled = not event.value or '\x00' in event.value
+
+    @on(Input.Submitted)
+    @on(Button.Pressed, '#pg-schema-refresh')
+    def _refresh(self) -> None:
+        value = self.query_one(Input).value
+        if value and '\x00' not in value:
+            self.dismiss(value)
+
+    @on(Button.Pressed, '#pg-schema-cancel')
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class CatalogDefinitionScreen(ModalScreen):

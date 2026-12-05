@@ -22,15 +22,18 @@ from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
 from pugtui.ai.client import AIError
-from pugtui.ai.dbt_artifact import generate_dbt_artifact
+from pugtui.ai.dbt_artifact import artifact_attachment, check_artifact_references, generate_dbt_artifact
 from pugtui.dbt import DbtError
 from pugtui.dbt_column_rename import plan_column_rename
-from pugtui.dbt_create import ARTIFACT_ROOTS, ArtifactFolder, project_file_destination
+from pugtui.dbt_create import (
+    ARTIFACT_ROOTS, ArtifactFolder, project_file_destination, singular_test_destination,
+)
 from pugtui.dbt_docs import DbtDocs
 from pugtui.dbt_edits import DbtDraft, model_ref, singular_test
 from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
 from pugtui.dbt_git import git_diff
 from pugtui.dbt_ignore import DbtIgnore
+from pugtui.dbt_index import DbtIndex, reserved_test_directory
 from pugtui.dbt_move import DbtFileMove, plan_file_move
 from pugtui.dbt_profiles import DbtTargetSettings
 from pugtui.dbt_references import DbtReferences
@@ -38,7 +41,7 @@ from pugtui.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from pugtui.dbt_run import (
     MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
 )
-from pugtui.dbt_vars import read_project_vars, save_project_vars, validate_run_vars
+from pugtui.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 from .dbt_authoring import DbtLineage, DbtProblems
 from .dbt_completion import DbtTestCompletion, model_columns
 from .editing import DraftTextArea
@@ -570,6 +573,7 @@ class DbtCreateScreen(DbtDialog):
         self._generation = 0
         self._worker = None
         self._review = None
+        self._choices: DbtIndex | None = None
         self._source = ide.session.source
         self._workspace = ide.session.source_key()
 
@@ -588,6 +592,7 @@ class DbtCreateScreen(DbtDialog):
             yield Static("Contents (optional)", id="dbt-create-label")
             yield DraftTextArea(show_line_numbers=True, id="dbt-create-body")
             if self.ai_kind is not None:
+                yield Select([], prompt="Attach a model or source (optional)", id="dbt-create-resource")
                 yield DraftTextArea(id="dbt-create-prompt")
             yield Static("", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
@@ -627,6 +632,8 @@ class DbtCreateScreen(DbtDialog):
             {"manual": "Contents (optional)", "prompt": "Prompt", "review": "Review and edit generated SQL"}[mode])
         self.query_one("#dbt-create-body").display = not prompt
         self.query_one("#dbt-create-prompt").display = prompt
+        self.query_one("#dbt-create-resource").display = prompt
+        self.query_one("#dbt-create-submit", Button).disabled = False
         self.query_one("#dbt-create-submit").display = not prompt
         self.query_one("#dbt-create-generate").display = prompt
         button = self.query_one("#dbt-create-ai", Button)
@@ -650,11 +657,33 @@ class DbtCreateScreen(DbtDialog):
         self._show_mode("prompt")
         self._message("")
         self.query_one("#dbt-create-prompt").focus()
+        if self._choices is None:
+            self.run_worker(self._load_choices, group="artifact-resources", exclusive=True, exit_on_error=False)
+
+    def _index_reader(self):
+        drafts = self.ide._dbt_project_drafts(self.home)
+        target = self.ide.session.dbt_target_settings(self.home)
+        return lambda: DbtIndex(DbtFiles(self.home), drafts, dialect=self._source.dialect, target_settings=target)
+
+    async def _load_choices(self) -> None:
+        try:
+            index = await asyncio.to_thread(self._index_reader())
+        except (DbtError, OSError):
+            if self.is_mounted and self.mode == "prompt":
+                self._message("Cannot read this project's model and source metadata.")
+            return
+        if self.is_mounted and self._workspace_current():
+            self._choices = index
+            options = sorted((item.label, item.key) for item in index.resources.values()
+                             if item.kind in {"model", "source"} and item.path)
+            self.query_one("#dbt-create-resource", Select).set_options((Text(label), key) for label, key in options)
 
     def _inputs(self) -> tuple:
         session = self.ide.session
         return (self.query_one("#dbt-create-path", Input).value, self.query_one("#dbt-create-prompt", TextArea).text,
-                session.ai_config, session.ai_provider_revision, session.dbt_preferences)
+                session.ai_config, session.ai_provider_revision, session.dbt_preferences,
+                self.query_one("#dbt-create-resource", Select).value, session.ai_allow_schema_refreshes,
+                session.dbt_target_settings(self.home), self.ide._dbt_project_drafts(self.home))
 
     def _cancel_request(self) -> None:
         self._generation += 1
@@ -666,6 +695,7 @@ class DbtCreateScreen(DbtDialog):
         self._cancel_request()
 
     @on(Input.Changed, "#dbt-create-path")
+    @on(Select.Changed, "#dbt-create-resource")
     @on(TextArea.Changed, "#dbt-create-prompt")
     def _inputs_changed(self) -> None:
         if self._worker is not None or self._review is not None:
@@ -673,7 +703,22 @@ class DbtCreateScreen(DbtDialog):
             self._review = None
             self._show_mode("prompt")
             self.query_one("#dbt-create-generate", Button).disabled = False
-            self._message("Filename or prompt changed. Generate a new draft.")
+            self._message("Filename, resource or prompt changed. Generate a new draft.")
+
+    @on(TextArea.Changed, "#dbt-create-body")
+    def _review_references(self) -> None:
+        if self.mode != "review" or self._review is None:
+            return
+        _, _, key, _, index = self._review
+        submit = self.query_one("#dbt-create-submit", Button)
+        try:
+            check_artifact_references(index, self.query_one("#dbt-create-body", TextArea).text, key)
+        except DbtError as exc:
+            submit.disabled = True
+            self._message(str(exc))
+        else:
+            submit.disabled = False
+            self._message("")
 
     @on(Button.Pressed, "#dbt-create-generate")
     def _generate(self) -> None:
@@ -685,7 +730,8 @@ class DbtCreateScreen(DbtDialog):
             self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
             return
         snapshot = self._inputs()
-        filename, prompt, config, _, preferences = snapshot
+        filename, prompt, config, _, preferences, selection, share_columns, _, _ = snapshot
+        key = selection if isinstance(selection, str) else ""
         if not prompt.strip():
             self._message("Enter a prompt before generating.")
             return
@@ -715,18 +761,35 @@ class DbtCreateScreen(DbtDialog):
                     if current():
                         self._message(str(exc))
                     return
+                if not current():
+                    return
+                if key and self._choices is None:
+                    raise DbtError("The selected resource is not available. Reopen the dialog.")
+                attachment = artifact_attachment(self._choices, key, share_columns=share_columns) if key else None
+
+                async def current_index():
+                    index = await asyncio.to_thread(self._index_reader())
+                    if attachment != artifact_attachment(index, key, share_columns=share_columns):
+                        raise DbtError("The selected resource changed. Reopen the dialog to refresh its metadata.")
+                    return index
+
+                if key:
+                    await current_index()
+                if not current():
+                    return
+                sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
+                                                  attachment=attachment, preferences=preferences,
+                                                  on_usage=session.ai_usage_recorder(self._workspace, "utility"))
                 if current():
-                    sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
-                                                      preferences=preferences,
-                                                      on_usage=session.ai_usage_recorder(self._workspace, "utility"))
+                    index = await current_index()
                     if current():
-                        self._review = (snapshot, path)
+                        self._review = (snapshot, path, key, attachment, index)
                         self._show_mode("review")
                         editor = self.query_one("#dbt-create-body", TextArea)
                         editor.load_text(sql)
                         editor.focus()
-                        self._message("")
-            except AIError as exc:
+                        self._review_references()
+            except (AIError, DbtError) as exc:
                 if current():
                     self._message(str(exc))
             except Exception:  # Do not display arbitrary provider exceptions or credentials.
@@ -742,14 +805,14 @@ class DbtCreateScreen(DbtDialog):
         self._worker = self.run_worker(request, name="dbt artifact draft", exit_on_error=False)
 
     @on(Input.Submitted, "#dbt-create-path")
-    def _path_submitted(self) -> None:
+    async def _path_submitted(self) -> None:
         if self.mode == "manual":
-            self.action_create()
+            await self.action_create()
         else:
             self.query_one("#dbt-create-prompt" if self.mode == "prompt" else "#dbt-create-body").focus()
 
     @on(Button.Pressed, "#dbt-create-submit")
-    def action_create(self) -> None:
+    async def action_create(self) -> None:
         if self.mode == "prompt":
             return
         if not self._workspace_current():
@@ -762,6 +825,17 @@ class DbtCreateScreen(DbtDialog):
         destination = self.query_one("#dbt-create-path", Input).value
         body = self.query_one("#dbt-create-body", DraftTextArea).text
         try:
+            if self.mode == "review":
+                review = self._review
+                _, _, key, attachment, _ = review
+                index = await asyncio.to_thread(self._index_reader())
+                if (not self.is_mounted or self.app.screen is not self or not self._workspace_current()
+                        or self._review is not review or self._inputs() != review[0]
+                        or body != self.query_one("#dbt-create-body", DraftTextArea).text):
+                    raise DbtError("The workspace or review changed. Review the draft again.")
+                if attachment != artifact_attachment(index, key, share_columns=self.ide.session.ai_allow_schema_refreshes):
+                    raise DbtError("The selected resource changed. Reopen the dialog to refresh its metadata.")
+                check_artifact_references(index, body, key)
             path = self.ide.create_dbt_file(self.home, destination, body, model=self.model, folder=self.folder,
                                             reviewed_path=self._review[1] if self._review is not None else None)
         except (DbtError, OSError) as exc:
@@ -874,15 +948,16 @@ class DbtVarsScreen(DbtDialog):
     DbtVarsScreen #dbt-project-vars { height: 1fr; margin: 0 0 1 0; }
     """
 
-    def __init__(self, home: str) -> None:
+    def __init__(self, home: str, guard: Callable[[], None]) -> None:
         super().__init__()
         self._home = home
-        self._before: DbtFile | None = None
+        self._guard = guard
+        self._before: VariableBaseline | None = None
         self._original = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
-            yield Static("dbt Project Variables · dbt_project.yml", markup=False)
+            yield Static("dbt Project Variables", id="dbt-vars-owner", markup=False)
             yield Static("Edit the YAML mapping under vars:. Package-specific variables are nested mappings. "
                          "Clear the editor to save an empty mapping.", markup=False)
             yield DraftTextArea(read_only=True, show_line_numbers=True, id="dbt-project-vars")
@@ -897,6 +972,7 @@ class DbtVarsScreen(DbtDialog):
         except (DbtError, OSError) as exc:
             self._message(str(exc))
             return
+        self.query_one("#dbt-vars-owner", Static).update(f"dbt Project Variables · {self._before.path}")
         editor = self.query_one("#dbt-project-vars", DraftTextArea)
         editor.load_text(self._original)
         editor.read_only = False
@@ -916,13 +992,14 @@ class DbtVarsScreen(DbtDialog):
         button = self.query_one("#dbt-vars-save", Button)
         editor.read_only = button.disabled = True
         try:
+            self._guard()
             saved = await asyncio.to_thread(lambda: save_project_vars(DbtFiles(self._home), before, text))
         except (DbtError, OSError) as exc:
             self._message(str(exc))
             editor.read_only = button.disabled = False
             editor.focus()
         else:
-            self.dismiss(saved if saved != before else None)
+            self.dismiss((before.path, before.owner, saved) if saved != before.owner else None)
 
 
 @dataclass(frozen=True)
@@ -1192,7 +1269,7 @@ class DbtTestScreen(DbtDialog):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
             yield Static(f"Create a singular data test for {self.model.name}", markup=False)
-            yield Input(placeholder="test_name", id="dbt-test-name")
+            yield Input(placeholder="test_name or subfolder/test_name.sql", id="dbt-test-name")
             with FormEditorPane(id="dbt-test-editor"):
                 editor = QueryTextArea(f"select *\nfrom {model_ref(self.model)}\nwhere ", id="dbt-test-sql",
                                        show_line_numbers=True, dialect=self.dialect)
@@ -1217,9 +1294,10 @@ class DbtTestScreen(DbtDialog):
     @on(Button.Pressed, "#dbt-test-create")
     def _create(self) -> None:
         try:
-            if not self.session.dbt_enabled or self.session.source is not self.source:
-                raise DbtError("The source changed. Reopen the data test dialog.")
-            path = self.project.test_file(self.query_one("#dbt-test-name", Input).value.strip())
+            if (not self.session.dbt_enabled or self.session.source is not self.source
+                    or self.session.dbt_project_dir != str(self.project.root)):
+                raise DbtError("The project or source changed. Reopen the data test dialog.")
+            path = singular_test_destination(DbtFiles(self.project.root), self.query_one("#dbt-test-name", Input).value.strip())
             text = self.query_one("#dbt-test-sql", TextArea).text
             if text.strip().casefold().endswith("where"):
                 raise DbtError("Add the failing-row predicate after WHERE.")
@@ -1255,7 +1333,8 @@ class DbtReferencesScreen(DbtDialog):
         results = self.results
         suffix = ' · some uses could not be verified' if results.limited else ''
         with Vertical(classes='dbt-dialog'):
-            yield Static(f'References · {results.label}', markup=False)
+            coverage = ' · partial' if results.limited else ''
+            yield Static(f'References · {results.label} · {len(results.locations)} indexed{coverage}', markup=False)
             if results.locations:
                 yield OptionList(*(Option(Text(f'{item.path}:{item.row + 1}:{item.column + 1}'
                                                + (f' · {item.detail}' if item.detail else '')))
@@ -1426,6 +1505,7 @@ class DbtExplorer(Vertical):
         for key, label in (
             ("new-file", "New File"), ("new-model", "New Model"),
             ("test", "Create Data Test"), ("reload", "Reload File from Disk"),
+            ("unit-test", "Create Unit Test for This Model"), ("run-unit-test", "Run Unit Test at Cursor"),
             ("dbt-move-model", "Move Model"), ("rename", "Rename Open Model"),
             ("format-project", "Format Project"), ("document-project", "Document Project"),
             ("compile-project", "Compile Project"),
@@ -1546,6 +1626,8 @@ class DbtExplorer(Vertical):
 
             for kind in kinds:
                 for directory in sorted(targets.get(kind, ())):
+                    if kind == "test" and reserved_test_directory(directory, roots[kind]):
+                        continue
                     self._add_folder_action(directory_node(directory), ArtifactFolder(kind, directory))
             for path in paths:
                 relative = Path(path)
@@ -1628,6 +1710,10 @@ class DbtExplorer(Vertical):
             self.ide.action_new_dbt_file(model=value == "new-model")
         elif value == "test":
             self.ide.action_create_dbt_test()
+        elif value == "unit-test":
+            self.ide.action_create_dbt_unit_test()
+        elif value == "run-unit-test":
+            self.ide.action_run_dbt_unit_test()
         elif value == "reload":
             self.ide.reload_dbt_file()
         elif value == "dbt-move-model":

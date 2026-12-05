@@ -1057,7 +1057,7 @@ def _operand(context: Context, offers: _Offers, dialect: str, expected: str) -> 
     if context.call is not None and _parts(context.call.name, dialect)[-1].lower() == "count":
         offers.add(Suggestion("*", "*", "count rows", "snippet"), relevance=-1)
     if family in {"text", "time"} or family != "array" and context.value_field is not None and context.value_field.values:
-        offers.add(Suggestion("''", "''", "string literal", "snippet", cursor_back=1), relevance=1)
+        offers.add(Suggestion("''", "''", "string literal", "snippet", cursor_back=1, tab_stops=(1,)), relevance=1)
     elif family == "number":
         offers.add(Suggestion("0", "0", "numeric literal", "snippet"), relevance=1)
     elif family == "boolean":
@@ -1065,7 +1065,8 @@ def _operand(context: Context, offers: _Offers, dialect: str, expected: str) -> 
             offers.add(Suggestion(word, word, "boolean literal", "keyword"), relevance=1)
     elif family == "array" and dialect_name(dialect) != "sqlite":
         insert = "ARRAY[]" if dialect_name(dialect) == "postgres" else "[]"
-        offers.add(Suggestion(insert, insert, "array literal", "snippet", cursor_back=1), relevance=1)
+        offers.add(Suggestion(insert, insert, "array literal", "snippet", cursor_back=1,
+                              tab_stops=(len(insert) - 1,)), relevance=1)
     offers.add(Suggestion("NULL", "NULL", "null literal", "keyword"), relevance=5)
 
 
@@ -1102,6 +1103,27 @@ def _continuations(document: str, context: Context, phrases: tuple[str, ...], of
         offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end), relevance=rank)
 
 
+def _snippet(label: str, template: str, detail: str) -> Suggestion:
+    # Compile the editable gaps once. Markers never enter the authored document.
+    stops = tuple(match.start() - index for index, match in enumerate(re.finditer(r"\|", template)))
+    insert = template.replace("|", "")
+    return Suggestion(label, insert, detail, "snippet", cursor_back=len(insert) - stops[0] if stops else 0,
+                      tab_stops=stops)
+
+
+_EXPRESSION_CLAUSES = {"select", "where", "having", "on", "update_set", "set", "returning"}
+_SNIPPETS = (
+    (_EXPRESSION_CLAUSES, _snippet("CASE WHEN", "CASE WHEN | THEN | ELSE | END", "conditional expression")),
+    (_EXPRESSION_CLAUSES, _snippet("CAST", "CAST(| AS |)", "native cast expression")),
+    (_EXPRESSION_CLAUSES, _snippet("EXTRACT", "EXTRACT(| FROM |)", "native date/time field extraction")),
+    ({"select"}, _snippet("COUNT(*)", "COUNT(*)", "count rows")),
+    ({"where", "having", "on"}, _snippet("EXISTS", "EXISTS (SELECT 1 FROM |)", "existence predicate")),
+    ({"select", "window"}, _snippet("OVER", "OVER (PARTITION BY | ORDER BY |)", "window specification")),
+    ({"statement"}, _snippet("SELECT FROM", "SELECT | FROM |", "projection and source")),
+    ({"statement"}, _snippet("WITH … AS (…)", "WITH | AS (SELECT |) SELECT |", "common table expression")),
+)
+
+
 def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> None:
     native = keywords_for(dialect)
     words = _CLAUSE_KEYWORDS.get(context.clause, "NOT NULL CASE").split()
@@ -1113,18 +1135,6 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
                        relevance=rank if statement else 4)
     if context.group_slot:
         _group_edit(context, offers)
-    snippets: list[tuple[str, str, int, str]] = []
-    if context.clause in {"select", "where", "having", "on", "update_set", "set", "returning"}:
-        snippets.extend((("CASE WHEN", "CASE WHEN  THEN  ELSE  END", 16, "conditional expression"),
-                         ("CAST", "CAST( AS )", 5, "native cast expression")))
-        if dialect_name(dialect) != "sqlite":
-            snippets.append(("EXTRACT", "EXTRACT( FROM )", 7, "native date/time field extraction"))
-    if context.clause == "select":
-        snippets.append(("COUNT(*)", "COUNT(*)", 0, "count rows"))
-    if context.clause in {"where", "having", "on"}:
-        snippets.append(("EXISTS", "EXISTS (SELECT 1 FROM )", 1, "existence predicate"))
-    if context.clause in {"select", "window"}:
-        snippets.append(("OVER", "OVER (PARTITION BY  ORDER BY )", 11, "window specification"))
     if context.clause == "select" and not context.token:
         for relation in context.relations:
             if relation.outer or not relation.reference or not _addressable_fields(relation, dialect):
@@ -1133,14 +1143,13 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
                                    for field in relation.fields)
             offers.add(Suggestion(relation.reference + ".* columns", projection,
                                   "explicit projection list", "expansion"), relevance=2)
-    if context.clause == "statement":
-        snippets.extend((("SELECT FROM", "SELECT  FROM ", 6, "projection and source"),
-                         ("WITH … AS (…)", "WITH  AS (SELECT ) SELECT ", 21, "common table expression")))
-    for label, insert, back, detail in snippets:
-        if _following(document, context.end).startswith("(") and "(" in insert:
+    following_paren = _following(document, context.end).startswith("(")
+    for clauses, snippet in _SNIPPETS:
+        if context.clause not in clauses or following_paren and "(" in snippet.insert:
             continue
-        offers.add(Suggestion(label, insert, detail, "snippet", cursor_back=back),
-                   name=label, relevance=5)
+        if snippet.label == "EXTRACT" and dialect_name(dialect) == "sqlite":
+            continue
+        offers.add(snippet, name=snippet.label, relevance=5)
     if context.clause == "insert_columns" and not context.token:
         used = set(context.used_columns)
         fields = [field for relation in context.relations for field in relation.fields if field.name not in used]

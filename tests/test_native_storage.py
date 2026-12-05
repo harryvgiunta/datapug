@@ -653,6 +653,7 @@ def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeyp
     restored = Session(data_dir=tmp_path)
     assert restored.ai_usage(old_key)["chat"] == {
         "requests": 2, "turns": 1, "accepts": 1, "usage_requests": 1,
+        "manual_accepts": 1, "auto_accepts": 0,
         "prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 0,
         "prompt_tokens_requests": 1, "completion_tokens_requests": 1, "total_tokens_requests": 0,
     }
@@ -664,3 +665,66 @@ def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeyp
     assert restored.ai_usage(key)["utility"]["prompt_tokens_requests"] == 1
     assert restored.ai_usage(key)["utility"]["completion_tokens"] == 3
     assert restored.ai_usage(old_key)["inline"]["requests"] == 0
+
+
+def test_legacy_accept_totals_remain_unclassified(tmp_path):
+    from pugtui.tui.session import Session
+    from pugtui.tui.settings import ai_usage_rows
+
+    store = WorkspaceStore(tmp_path)
+    doc = workspace(store)
+    stats = storage.empty_ai_usage()
+    for counts in stats.values():
+        del counts["manual_accepts"], counts["auto_accepts"]
+    stats["chat"]["accepts"] = 4
+    doc["ai_usage"] = {doc["source"]: stats}
+    original = json.dumps(doc).encode()
+    store.path.write_bytes(original)
+    session = Session(data_dir=tmp_path)
+    assert store.path.read_bytes() == original
+    session.record_ai_accept(doc["source"], "chat", automatic=True)
+    session.record_ai_accept(doc["source"], "chat")
+    usage = Session(data_dir=tmp_path).ai_usage(doc["source"])
+    assert (usage["chat"]["manual_accepts"], usage["chat"]["auto_accepts"], usage["chat"]["accepts"]) == (1, 1, 6)
+    assert "4 legacy unclassified" in ai_usage_rows(usage)[0].detail
+
+
+@pytest.mark.parametrize("change", [{"ai_allow_query_history": 1}, {"ai_allow_query_history": "true"}])
+def test_history_permission_requires_an_explicit_boolean(tmp_path, change):
+    store = WorkspaceStore(tmp_path)
+    doc = workspace(store)
+    doc["source_workspaces"] = {doc["source"]: {"document_id": "page1", "function_draft": None,
+                                             "active_view": "workspace", **change}}
+    with pytest.raises(ValueError, match="history permission"):
+        store.save(doc)
+
+
+@pytest.mark.parametrize("manual,automatic", [(2, 0), (1, True), (-1, 1)])
+def test_invalid_accept_breakdown_rejected(tmp_path, manual, automatic):
+    store = WorkspaceStore(tmp_path)
+    doc = workspace(store)
+    stats = storage.empty_ai_usage()
+    stats["chat"].update(accepts=1, manual_accepts=manual, auto_accepts=automatic)
+    doc["ai_usage"] = {doc["source"]: stats}
+    with pytest.raises(ValueError, match="AI usage count"):
+        store.save(doc)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_history_permission_fails_closed_on_save_error(tmp_path, monkeypatch, previous):
+    from pugtui.tui.session import Session
+
+    session = Session(data_dir=tmp_path)
+    if previous:
+        session.set_chat_history_access(True)
+
+    def broken(document):
+        raise ValueError("Workspace unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session._workspace, "save", broken)
+        with pytest.raises(ValueError, match="Workspace unavailable"):
+            session.set_chat_history_access(not previous)
+        assert session.chat_history_grant() is None
+    session.flush_workspace()
+    assert Session(data_dir=tmp_path).chat_history_grant() is None

@@ -213,11 +213,92 @@ def test_named_selector_and_state_are_separate_argv(project):
     assert run.root == project
     assert run.args[run.args.index("--selector") + 1] == "daily"
     assert run.args[run.args.index("--state") + 1] == str(state)
+    assert run.args[run.args.index("--defer-state") + 1] == str(state)
     assert "--select" not in run.args
     assert "--defer" in run.args
     run.artifact_dir.mkdir(parents=True)
     with pytest.raises(DbtError, match="different directories"):
         _plan(project, "build", model=False, named_selector="daily", state_path=str(run.artifact_dir), defer=True)
+
+
+def test_reviewed_state_reaches_actual_child_process(project, monkeypatch):
+    state = project / "reviewed"
+    state.mkdir()
+    (state / "manifest.json").write_text(json.dumps({"metadata": {"dbt_schema_version": _MANIFEST_SCHEMA}, "nodes": {}}))
+    forbidden = [prefix + flag for flag in ("DEFER_STATE", "FAVOR_STATE_MODE", "STATE", "EXCLUDE")
+                 for prefix in ("DBT_", "DBT_ENGINE_")]
+    for key in forbidden:
+        monkeypatch.setenv(key, "different")
+    check = ("import os, sys; a=sys.argv; "
+             f"assert not set({forbidden!r}).intersection(os.environ); "
+             f"assert a[a.index('--state')+1] == a[a.index('--defer-state')+1] == {str(state)!r}; "
+             "assert os.environ['PYTHON_DOTENV_DISABLED'] == '1'")
+    run = replace(_plan(project, "build", model=False, select="tag:daily", state_path=str(state), defer=True),
+                  runtime=runtime.DbtRuntime("child", (sys.executable, "-I", "-c", check)))
+    assert asyncio.run(runtime._execute(run, run.args, runtime._Events("build", 10, None))) == 0
+    (state / "manifest.json").write_text("{}")
+    with pytest.raises(DbtError, match="changed"):
+        asyncio.run(runtime._execute(run, run.args, runtime._Events("build", 10, None)))
+
+
+@pytest.mark.parametrize("live", [False, pytest.param(True, marks=pytest.mark.postgres)])
+def test_freshness_preview_uses_same_sources_as_reviewed_test(project, monkeypatch, live):
+    from pugtui.dbt_setup import _profile
+
+    route = {"HOST": "127.0.0.1", "PORT": "9", "DATABASE": "offline", "USER": "analyst", "SCHEMA": "public",
+             "SSLMODE": "prefer"}
+    if live:
+        import psycopg
+        if not (dsn := os.environ.get("PUGTUI_TEST_POSTGRES_DSN")):
+            pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to execute the reviewed freshness selection")
+        params = psycopg.conninfo.conninfo_to_dict(dsn)
+        with psycopg.connect(dsn, connect_timeout=5) as con:
+            route.update(HOST=con.info.host, PORT=str(con.info.port), DATABASE=con.info.dbname, USER=con.info.user,
+                         SCHEMA=con.execute("select current_schema()").fetchone()[0], SSLMODE=params.get("sslmode", "prefer"))
+        password = params.get("password", os.environ.get("PGPASSWORD", ""))
+    else:
+        password = "offline"
+    for key, value in route.items():
+        monkeypatch.setenv("DBT_PG_" + key, value)
+    monkeypatch.setenv("DBT_ENV_SECRET_PG_PASSWORD", password)
+    (project / "profiles.yml").write_text(_profile("postgres", "demo"))
+    (project / "dbt_project.yml").write_text("name: demo\nprofile: demo\nversion: '1.0'\nconfig-version: 2\n")
+    (project / "models/sources.yml").write_text(
+        "version: 2\nsources:\n- name: raw\n  tables:\n  - name: changed\n  - name: unchanged\n")
+    (project / "tests").mkdir()
+    for name in ("changed", "unchanged"):
+        (project / "tests" / (name + "_check.sql")).write_text(
+            f"-- depends_on: {{{{ source('raw', '{name}') }}}}\nselect 1 where false\n")
+    state = project / "baseline"
+    target = project / "target" / "dev"
+    files = []
+    for current, directory in ((False, state), (True, target)):
+        directory.mkdir(parents=True)
+        rows = []
+        for name in ("changed", "unchanged"):
+            time = "2026-01-02T00:00:00Z" if current and name == "changed" else "2026-01-01T00:00:00Z"
+            rows.append({"unique_id": "source.demo.raw." + name, "max_loaded_at": time, "snapshotted_at": time,
+                         "max_loaded_at_time_ago_in_s": 0, "status": "pass", "criteria": {}, "adapter_response": {},
+                         "timing": [], "thread_id": "Thread-1", "execution_time": 0})
+        artifact = {"metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/sources/v3.json"},
+                    "results": rows, "elapsed_time": 0}
+        path = directory / "sources.json"
+        content = json.dumps(artifact).encode()
+        path.write_bytes(content)
+        files.append((path, content))
+    run = _plan(project, "test", model=False, select="source_status:fresher+", state_path=state.name)
+    ids, total = asyncio.run(run.list_nodes())
+    assert total == 1 and ids == ("test.demo.changed_check",)
+    assert set(target.iterdir()) == {target / "sources.json"} and not run.log_dir.exists()
+    if live:
+        result = asyncio.run(run.execute())
+        assert result.exit_code == 0, result.message
+        assert tuple(node.unique_id for node in result.nodes) == ids
+        assert result.invocation_id and result.nodes[0].status == "pass" and result.nodes[0].test_revision
+    assert all(path.read_bytes() == content for path, content in files)
+    (target / "sources.json").write_bytes(b"{}")
+    with pytest.raises(DbtError, match="changed"):
+        asyncio.run(run.execute())
 
 
 @pytest.mark.parametrize("case", ["untouched", "same-invocation-spoof", "stale-source", "valid"])
@@ -285,6 +366,7 @@ def test_build_failure_links_to_the_yaml_test_without_echoing_error(project, mon
     result = asyncio.run(run.execute())
     assert [(row.path, row.row) for row in result.nodes] == [(_MODEL, None), (properties, 5)]
     assert "3 failures reported" in result.nodes[-1].reason
+    assert result.invocation_id == _CURRENT and not result.nodes[0].test_revision and len(result.nodes[1].test_revision) == 64
     assert "some-secret" not in repr(result)
 
 
@@ -434,7 +516,7 @@ def test_adhoc_preview_preserves_state_and_redacts_cli(project, monkeypatch):
 
     async def execute(actual, args, events):
         assert actual is plan and "list" in args and "build" not in args and "--defer" in args
-        for flag in ("--profile", "--target", "--profiles-dir", "--state", "--vars", "--project-dir"):
+        for flag in ("--profile", "--target", "--profiles-dir", "--state", "--defer-state", "--vars", "--project-dir"):
             assert args[args.index(flag) + 1] == plan.args[plan.args.index(flag) + 1]
         assert args[args.index("--select") + 1:args.index("--exclude")] == ("state:modified+", "+tag:daily")
         assert args[args.index("--exclude") + 1:args.index("--output")] == ("tag:slow", "tag:skip")

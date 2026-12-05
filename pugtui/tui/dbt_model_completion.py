@@ -84,10 +84,10 @@ def _arguments(tag: _Tag, document: str, offset: int) -> _Arguments | None:
     if not stack:
         return None
     i = stack[-1]
-    if not i or tokens[i].text != "(" or tokens[i - 1].text not in {"ref", "source", "var"}:
+    if not i or tokens[i].text != "(" or tokens[i - 1].text not in {"ref", "source", "var", "doc"}:
         return None
     start = tokens[i - 1].start
-    if tokens[i - 1].text == "var" and i >= 2 and (tokens[i - 2].text in {".", "|", "is"}
+    if tokens[i - 1].text in {"var", "doc"} and i >= 2 and (tokens[i - 2].text in {".", "|", "is"}
             or i >= 3 and tokens[i - 2].text == "not" and tokens[i - 3].text == "is"):
         return None  # Attribute, filter and test names are not calls to dbt's var.
     if i >= 2 and tokens[i - 2].text == ".":
@@ -529,6 +529,40 @@ def _complete_var(index: DbtIndex, document: str, offset: int, tag: _Tag, args: 
     return _result(slot, items, args)
 
 
+def _complete_doc(index: DbtIndex, document: str, offset: int, args: _Arguments) -> Completion:
+    slot = _slot(document, offset, args.spans[args.index])
+    if slot is None or len(args.spans) > 2:
+        return _result(_Slot(offset, offset, ''), (), args)
+    names = {name: resource.path for (kind, name), resource in index.symbols.items() if kind == 'doc' and resource}
+    if len(args.spans) == 2:
+        if args.index == 0:
+            names = {index.package: 'local package'} if index.package and names else {}
+        else:
+            prefix = _value(document, args.spans[0])
+            if not prefix or prefix[0] != index.package or not prefix[1].quote:
+                return _result(slot, (), args)
+    return _result(slot, (_item(slot, name, names[name], 'doc', args) for name in _matching(slot.prefix, names)), args)
+
+
+def complete_description(index: DbtIndex | None, path: str, document: str, offset: int) -> Completion | None:
+    """No SQL lexer or YAML parse while typing: use only description marks for this exact draft."""
+    if index is None or path not in index.description_ranges or index.read(path) != document:
+        return None
+    for first, last in index.description_ranges[path]:
+        if not first <= offset < last:
+            continue
+        segment, cursor = document[first:last], offset - first
+        if len(segment) > _MAX_CHARS:
+            return None
+        tag = next((tag for tag in _tags(segment) if tag.kind == '{' and tag.body_start <= cursor <= tag.body_end), None)
+        if tag and (args := _arguments(tag, segment, cursor)) and args.name == 'doc':
+            result = _complete_doc(index, segment, cursor, _draft_arguments(tag, segment, cursor, args))
+            context = result.context
+            call = replace(context.call, start=context.call.start + first) if context.call else None
+            return replace(result, context=replace(context, start=context.start + first, end=context.end + first, call=call))
+    return None
+
+
 def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Tag, manual: bool) -> Completion:
     left, right = offset, offset
     while left > tag.body_start and (document[left - 1].isalnum() or document[left - 1] in "_."):
@@ -590,6 +624,8 @@ def complete_dbt(index: DbtIndex | None, document: str, offset: int, manual: boo
         if index is None:
             return _result(_Slot(offset, offset, ""), (), args)
         args = _draft_arguments(tag, document, offset, args)
+        if args.name == 'doc':
+            return _complete_doc(index, document, offset, args)
         if args.name == "var":
             return _complete_var(index, document, offset, tag, args)
         result = (_complete_source(index, document, offset, args) if args.name == "source"

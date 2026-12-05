@@ -301,8 +301,16 @@ def _fixed_projection(items: list[exp.Expr], dialect: str) -> bool:
     return True
 
 
+def _width_site(item: exp.Expr) -> WarningSpan | None:
+    if site := _warning(item, ''):
+        return site
+    if span := item.meta_get('width_span'):
+        return WarningSpan(*span, '')
+    return None
+
+
 def projection_problems(statement: exp.Expr, dialect: str) -> Iterator[tuple[int, int, str]]:
-    """Check positional operations only where the authored result width is known."""
+    """Check operations that depend on a statically known result width."""
     outputs: dict[int, list[exp.Expr]] = {}
     for query in reversed(list(statement.find_all(exp.Select, exp.Values, exp.SetOperation))):
         order, group = query.args.get('order'), query.args.get('group')
@@ -318,7 +326,7 @@ def projection_problems(statement: exp.Expr, dialect: str) -> Iterator[tuple[int
             if len(left) != len(right):
                 # Point at the first excess item, or the end of the short branch.
                 item = right[min(len(left), len(right) - 1)]
-                if site := _warning(item, ''):
+                if site := _width_site(item):
                     yield site.start, site.end, f'{query.key.upper()} branches return {len(left)} and {len(right)} columns; their counts must match.'
                 continue
             items = left
@@ -332,7 +340,7 @@ def projection_problems(statement: exp.Expr, dialect: str) -> Iterator[tuple[int
                 cells = row.expressions
                 if cells and len(cells) != len(items):
                     uniform = False
-                    if site := _warning(cells[min(len(items), len(cells) - 1)], ''):
+                    if site := _width_site(cells[min(len(items), len(cells) - 1)]):
                         yield site.start, site.end, f'This VALUES row has {len(cells)} columns; the first row has {len(items)}.'
             if not uniform:
                 continue
@@ -346,7 +354,19 @@ def projection_problems(statement: exp.Expr, dialect: str) -> Iterator[tuple[int
                 continue
             for term in clause.expressions:
                 position = term.this if isinstance(term, exp.Ordered) else term
+                if isinstance(position, exp.Paren):
+                    position = position.unnest()
                 if not isinstance(position, exp.Literal) or not position.is_int or len(position.this) > 9:
                     continue
                 if not 1 <= int(position.this) <= len(items) and (site := _warning(position, '')):
                     yield site.start, site.end, f'{label} position {position.this} is outside the {len(items)} output columns; positions start at 1.'
+
+    # Only a directly projected subquery must supply one scalar here. EXISTS and
+    # row comparisons accept multiple slots, and SQLite can discard unused projections.
+    if isinstance(statement, exp.Select):
+        for projection in statement.expressions:
+            scalar = _value(projection)
+            if isinstance(scalar, exp.Subquery):
+                items = outputs.get(id(scalar.unnest()))
+                if items and len(items) > 1 and (site := _width_site(items[1])):
+                    yield site.start, site.end, f'Scalar subquery returns {len(items)} columns; exactly one is required.'

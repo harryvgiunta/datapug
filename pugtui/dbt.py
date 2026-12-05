@@ -135,7 +135,7 @@ def _mapping(loader: _UniqueLoader, node: yaml.MappingNode, deep: bool = False) 
 _UniqueLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
-def _yaml(text: str, path: Path) -> dict:
+def _yaml(text: str, path: Path, *, allow_empty: bool = False) -> dict:
     if len(text) > _MAX_PROJECT_FILE:
         raise DbtError(f"{path.name} exceeds the project YAML size limit.")
     # Loader diagnostics may quote an entire secret-bearing source line.
@@ -149,9 +149,24 @@ def _yaml(text: str, path: Path) -> dict:
         hint = yaml_error_hint(exc)
         raise DbtError(f"Invalid YAML in {path.name}{where}. {hint}",
                        run_message=f"Invalid dbt project YAML{where}. {hint}") from None
+    if value is None and allow_empty:
+        return {}
     if not isinstance(value, dict):
         raise DbtError(f"{path.name} must contain a YAML mapping.")
     return value
+
+
+def _variable_owner(project: dict, separate: dict | None) -> tuple[str, dict]:
+    """Core 1.12 consumes the nested vars mapping, not the whole vars.yml document."""
+    primary = project.get("vars", {})
+    other = separate.get("vars", {}) if separate is not None else {}
+    if not isinstance(primary, dict) or not isinstance(other, dict):
+        raise DbtError("The vars key must contain a YAML mapping in dbt_project.yml or vars.yml.")
+    if primary and other:
+        raise DbtError("Variables cannot be defined in both dbt_project.yml and vars.yml. Choose one owner in Files.")
+    if primary or separate is None:
+        return "dbt_project.yml", primary
+    return "vars.yml", other
 
 
 def yaml_error_hint(exc: Exception) -> str:
@@ -419,6 +434,10 @@ class DbtProject:
         self.dialect = dialect
         project_yaml = self._read("dbt_project.yml")
         self.project = _yaml(project_yaml, self.root / "dbt_project.yml")
+        vars_file = self._path("vars.yml")
+        vars_text = self._read("vars.yml") if vars_file.exists() else None
+        _, self._variables = _variable_owner(self.project, _yaml(vars_text, vars_file, allow_empty=True)
+                                              if vars_text is not None else None)
         self.name = self.project.get("name")
         if not _literal(self.name):
             raise DbtError("dbt_project.yml needs a literal project name.")
@@ -464,6 +483,7 @@ class DbtProject:
         self._ambiguous_sources: set[tuple[str, str]] = set()
         source_mappings = self._index()
         key = (sha256(project_yaml.encode("utf-8")).hexdigest(),
+               sha256(vars_text.encode("utf-8")).hexdigest() if vars_text is not None else None,
                self.dialect, self.manifest.get("metadata", {}).get("invocation_id", ""), source_mappings)
         if target:
             key += (str(target.profiles_dir), target.profile, target.name, target.adapter, target.database,
@@ -656,11 +676,8 @@ class DbtProject:
 
     def _render_advanced(self, jinja: str, database: str, path: str, first_error: _NeedsCompiled) -> str:
         def var(name: str, default=_NO_DEFAULT):
-            variables = self.project.get("vars", {})
-            if not isinstance(variables, dict):
-                raise DbtError("Project vars must be a mapping.", run_message="Use a YAML mapping for vars in dbt_project.yml.")
-            local = variables.get(self.name, {})
-            value = variables.get(name, default)
+            local = self._variables.get(self.name, {})
+            value = self._variables.get(name, default)
             if isinstance(local, dict):
                 value = local.get(name, value)
             if value is _NO_DEFAULT:
@@ -895,6 +912,13 @@ class DbtProject:
         # dbt strips outer whitespace and normalizes file newlines when reading SQL.
         return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
 
+    def _check_config_age(self, artifact: Path, label: str) -> None:
+        timestamp = artifact.stat().st_mtime_ns
+        for config in ("dbt_project.yml", "vars.yml"):
+            path = self._path(config)
+            if path.exists() and timestamp < path.stat().st_mtime_ns:
+                raise DbtCompileRequired(f"{label} predates {config}", self._artifact_help())
+
     def _compiled(self, path: str, raw: str, node: dict | None, *, database: str = "") -> str | None:
         if node is not None:
             recorded = node.get("raw_code", node.get("raw_sql"))
@@ -909,8 +933,7 @@ class DbtProject:
             compiled = node.get("compiled_code", node.get("compiled_sql"))
             if isinstance(recorded, str) and isinstance(compiled, str) and compiled.strip():
                 manifest = self._path((self.target / "manifest.json").relative_to(self.root).as_posix())
-                if manifest.stat().st_mtime_ns < self._path("dbt_project.yml").stat().st_mtime_ns:
-                    raise DbtCompileRequired("The manifest predates dbt_project.yml", self._artifact_help())
+                self._check_config_age(manifest, "The manifest")
                 return compiled
         if self.dbt_target:
             # A standalone compiled file carries no invocation or target provenance.
@@ -923,8 +946,7 @@ class DbtProject:
                 raise DbtCompileRequired("The compiled SQL file does not match the current draft", self._artifact_help())
             if artifact.stat().st_mtime_ns < model_path.stat().st_mtime_ns:
                 raise DbtCompileRequired("The compiled SQL file predates this dbt file", self._artifact_help())
-            if artifact.stat().st_mtime_ns < self._path("dbt_project.yml").stat().st_mtime_ns:
-                raise DbtCompileRequired("The compiled SQL file predates dbt_project.yml", self._artifact_help())
+            self._check_config_age(artifact, "The compiled SQL file")
             return self._read(artifact.relative_to(self.root).as_posix())
         return None
 

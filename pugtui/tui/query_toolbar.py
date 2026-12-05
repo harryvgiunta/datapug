@@ -1,14 +1,62 @@
 """Compact workspace controls; a mode change is never a command invocation."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from psycopg.pq import TransactionStatus
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import HorizontalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, OptionList, Select
+from textual.widgets import Button, OptionList, Select, Static
 from textual.widgets._select import SelectCurrent, SelectOverlay
 from textual.widgets.option_list import Option
+
+if TYPE_CHECKING:
+    from .app import PugTUIApp
+
+
+_PG_TRANSACTION = {
+    TransactionStatus.IDLE: "TX idle", TransactionStatus.INTRANS: "TX open",
+    TransactionStatus.INERROR: "TX FAILED", TransactionStatus.ACTIVE: "TX active",
+    TransactionStatus.UNKNOWN: "TX unknown",
+}
+_DBT_ACTION = {"dbt-compile": "Compile", "dbt-run": "Run model", "dbt-preview": "Preview model",
+               "dbt-preview-cte": "Preview CTE"}
+
+
+def execution_destinations(app: PugTUIApp) -> None:
+    """Render action, guard and live driver state without querying either target."""
+    session = app.session
+    source = session.source
+    native = app.query_one("#native-destination", Static)
+    mode = app.query_one(RunMode).selection
+    tx = ""
+    if source.dialect == "postgres":
+        connection = source.con
+        if connection is None or connection.closed:
+            tx = "offline"
+        else:
+            tx = _PG_TRANSACTION.get(connection.info.transaction_status, "TX unknown")
+    elif source.kind == "parquet":
+        tx = "TX open" if source._transaction else "TX idle"
+    protected = session.native_protected()
+    guard = " · PROTECTED READ ONLY" if protected else ""
+    action = "Run SQL / Explain" if mode == "explain" else "Run SQL"
+    native.update(f"Native {action}{guard}" + (f" · {tx}" if tx else "") + f" · {session.native_destination()}")
+    native.set_class(protected or tx == "TX FAILED", "guarded-destination")
+    native.tooltip = str(native.content)
+    dbt = app.query_one("#dbt-destination", Static)
+    dbt.display = session.dbt_enabled and bool(session.dbt_project_dir)
+    if dbt.display:
+        target = app._destination_target
+        blocked = target is not None and target.protection_key in session.workspace["protected_dbt_outputs"]
+        guard = " · PROTECTED BLOCKED" if blocked else ""
+        action = _DBT_ACTION.get(mode, "Run / Preview")
+        dbt.update(f"dbt {action}{guard} · {target.destination if target else 'target unknown · schema unknown'}")
+        dbt.set_class(blocked, "guarded-destination")
+        dbt.tooltip = str(dbt.content)
 
 
 class WorkspaceSelectOverlay(SelectOverlay):

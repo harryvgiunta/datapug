@@ -176,6 +176,8 @@ async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source,
         assert not picker.expanded
         assert session.active_id == parquet_source.id
         assert results.raw_rows == ((42,),)
+        assert results.has_focus
+        await pilot.press("alt+2")
 
         editor.load_text("SELECT 43")
         await _click_at(pilot, label.region.offset)
@@ -184,14 +186,17 @@ async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source,
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert not picker.expanded
-        assert app.focused is editor
+        assert app.focused is results
         assert results.raw_rows == ((43,),)
+        await pilot.press("alt+2")
+        assert app.focused is editor
 
         await _click_at(pilot, label.region.offset)
         assert picker.expanded
         await _click_at(pilot, label.region.offset)
         assert not picker.expanded
 
+        await pilot.press("alt+1")
         await _click_at(pilot, app.query_one("#explorer-close").region.center)
         assert not app.query_one("#explorer-slot").display
         await _click_at(pilot, label.region.offset)

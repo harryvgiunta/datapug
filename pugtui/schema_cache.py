@@ -76,7 +76,7 @@ def capture_schema(source: DataSource) -> SchemaSnapshot | None:
     the source is still current. Transactional catalogs must not become durable.
     """
     if (source.con is None or getattr(source.con, "closed", False)
-            or source.kind == "disconnected" or transaction_open(source)):
+            or source.kind == "disconnected" or transaction_open(source) or source._pg_transient_catalog):
         return None
     stamp = datetime.now(timezone.utc).isoformat()
     target = physical_target(source)
@@ -111,6 +111,8 @@ def capture_schema(source: DataSource) -> SchemaSnapshot | None:
     extra = tuple(CatalogObject(obj.name, obj.kind, obj.detail, obj.doc,
                                 tuple(_catalog_column(column, enum_labels=False) for column in obj.columns))
                   for obj in objects if source.dialect == "postgres" and not _temporary(obj.name, "postgres"))
+    if source.kind == 'postgres-live' and (datasets is not source.datasets or source._pg_transient_catalog):
+        return None  # Discovery replaced or invalidated this generation during the copy.
     return SchemaSnapshot(source.dialect, source.server_version,
                           source.default_schema or source.postgres.get("schema"),
                           tables, native, stamp, extra, physical_target=target)

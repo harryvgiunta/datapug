@@ -4,8 +4,9 @@ import asyncio
 import pytest
 from textual import events
 
-from pugtui.tui.app import PugTUIApp
+from pugtui.tui.app import PugTUIApp, main
 from pugtui.tui.session import Session
+from pugtui.tui.setup_guide import SetupGuide
 from pugtui.tui.splash import PugSplash
 
 
@@ -48,12 +49,13 @@ def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monke
     monkeypatch.setattr(PugSplash, "DURATION", 0.15)
 
     async def exercise():
+        Session(data_dir=tmp_path).save_workspace(document="returning draft")
         session = Session(data_dir=tmp_path)
         app = PugTUIApp(session, show_opening=True)
         async with app.run_test(size=(40, 16)) as pilot:
             await pilot.pause(0.2)
             assert not list(app.query(PugSplash))
-            assert app.editor.has_focus and not app.editor.text and not session.history
+            assert app.editor.has_focus and app.editor.text == "returning draft" and not session.history
         session.update_settings(entry_screen=False)
         session = Session(data_dir=tmp_path)
         app = PugTUIApp(session, show_opening=True)
@@ -61,3 +63,29 @@ def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monke
             assert not list(app.query(PugSplash)) and app.editor.has_focus
 
     asyncio.run(exercise())
+
+
+def test_setup_cli_reopens_saved_workspace_without_connecting(tmp_path, parquet_source, monkeypatch):
+    monkeypatch.setenv('PUGTUI_DATA_DIR', str(tmp_path))
+    saved = Session({parquet_source.id: parquet_source})
+    saved.update_settings(entry_screen=False, setup_guide='completed')
+    saved.save_workspace(document='preserved draft', source=saved.source_key(), dialect='duckdb')
+
+    async def exercise(app):
+        async with app.run_test(size=(80, 28)) as pilot:
+            assert isinstance(app.screen, SetupGuide) and not list(app.query(PugSplash))
+            assert app.session.saved_source_profile(app.session.active_id) is not None
+            await pilot.press('escape')
+            assert app.editor.has_focus and app.editor.text == 'preserved draft'
+            assert not app.session.source_connected() and not app.session.history
+
+    monkeypatch.setattr(PugTUIApp, 'reconnect_source', lambda *a, **kw: pytest.fail('setup attempted reconnect'))
+    monkeypatch.setattr(PugTUIApp, 'run', lambda app: asyncio.run(exercise(app)))
+    main(['--setup'])
+
+
+@pytest.mark.parametrize('other', [['.'], ['--migrate-from-pgtui'], ['--apply'], ['--connections-only']])
+def test_setup_rejects_conflicting_launch_modes(other):
+    with pytest.raises(SystemExit) as error:
+        main(['--setup', *other])
+    assert error.value.code == 2

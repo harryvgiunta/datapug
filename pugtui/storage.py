@@ -188,6 +188,7 @@ def _settings(value: object) -> dict:
         "completion_auto_cte_from": True,
         "completion_qualify_columns": True,
         "entry_screen": True,
+        "setup_guide": "",
         "theme": DEFAULT_THEME,
         "panes": {"results": True, "sql": True, "history": True, "schema": True, "ai": False},
         "pane_sizes": {"explorer": 36, "ai": 44, "editor": 22},
@@ -217,6 +218,8 @@ def _settings(value: object) -> dict:
     document["formatting"] = normalize_formatting_profiles(document["formatting"])
     if type(document["entry_screen"]) is not bool:
         raise ValueError("entry_screen must be a boolean")
+    if document["setup_guide"] not in ("", "skipped", "completed"):
+        raise ValueError("setup_guide must be empty, skipped or completed")
     if not isinstance(document["theme"], str) or document["theme"] not in THEMES:
         raise ValueError("Choose a supported theme from Settings → Theme.")
     if type(document["ai_auto_accept"]) is not bool:
@@ -387,6 +390,8 @@ class _JSONStore:
                                          parse_constant=_constant))
 
     def _read(self) -> bytes | None:
+        if self.path.is_symlink() or self.path.is_junction():
+            raise ValueError(f"Refusing linked local {self._name} file at {self.path}.")
         try:
             return self.path.read_bytes()
         except FileNotFoundError:
@@ -498,6 +503,23 @@ class _JSONStore:
         self._snapshot = data
         self.document = document
         return published is not document and published != document
+
+
+def no_saved_state(*stores: _JSONStore) -> bool:
+    """Only offer first-run setup when the session's own stores are unambiguously new."""
+    if any(store.error or store._snapshot is not None for store in stores):
+        return False
+    # A recovery directory can outlive workspace.json. Check names only, without
+    # following links or opening drafts. This also catches dangling store links.
+    filenames = {store.path.name for store in stores}
+    try:
+        with os.scandir(stores[0].path.parent) as entries:
+            return not any(entry.name in filenames or entry.name.startswith("workspace-recovery-")
+                           for entry in entries)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 class _CredentialStore(_JSONStore):
@@ -793,6 +815,7 @@ AI_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 def empty_ai_usage() -> dict:
     return {kind: {"requests": 0, "turns": 0, "accepts": 0, "usage_requests": 0,
+                   "manual_accepts": 0, "auto_accepts": 0,
                    **{field: 0 for field in AI_TOKEN_FIELDS},
                    **{field + "_requests": 0 for field in AI_TOKEN_FIELDS}}
             for kind in ("chat", "inline", "utility")}
@@ -807,10 +830,14 @@ def _ai_usage(value: object) -> None:
             stats.setdefault("utility", empty_ai_usage()["utility"])
         _record(stats, {"chat", "inline", "utility"}, "AI usage workspace")
         for counts in stats.values():
+            # Legacy totals cannot tell us how the edits were applied. Leave that remainder unclassified.
+            if isinstance(counts, dict) and not ({"manual_accepts", "auto_accepts"} & counts.keys()):
+                counts.update(manual_accepts=0, auto_accepts=0)
             _record(counts, set(empty_ai_usage()["chat"]), "AI usage counts")
             if any(type(number) is not int or number < 0 for number in counts.values()):
                 raise ValueError("invalid AI usage count")
             if (counts["usage_requests"] > counts["requests"] or counts["turns"] > counts["requests"]
+                    or counts["manual_accepts"] + counts["auto_accepts"] > counts["accepts"]
                     or any(counts[field + "_requests"] > counts["usage_requests"]
                            or (not counts[field + "_requests"] and counts[field]) for field in AI_TOKEN_FIELDS)):
                 raise ValueError("inconsistent AI usage counts")
@@ -913,6 +940,10 @@ def _workspace_document(value: object) -> dict:
             if "query_timeout_seconds" in workspace:
                 workspace_fields.add("query_timeout_seconds")
                 validate_query_timeout(workspace["query_timeout_seconds"])
+            if "ai_allow_query_history" in workspace:
+                workspace_fields.add("ai_allow_query_history")
+                if type(workspace["ai_allow_query_history"]) is not bool:
+                    raise ValueError("invalid workspace chat history permission")
             if "native_protected" in workspace:
                 workspace_fields.add("native_protected")
                 if type(workspace["native_protected"]) is not bool:

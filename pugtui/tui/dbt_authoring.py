@@ -11,19 +11,21 @@ from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Vertical
-from textual.widgets import OptionList, Static, TabbedContent, Tree
-from textual.widgets.option_list import Option
+from textual.widgets import Static, TabbedContent, TextArea, Tree
 from textual.widgets.tree import TreeNode
 
 from pugtui.dbt import DbtError
 from pugtui.dbt_analysis import DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
+from pugtui.dbt_compiled_mapping import counterpart
 from pugtui.dbt_files import DbtFiles, file_revision
 from pugtui.dbt_index import DbtIndex
+from pugtui.dbt_model_overlay import model_overlay
 from pugtui.dbt_profiles import DbtTargetSettings
-from pugtui.dbt_references import DbtReference, find_references
+from pugtui.dbt_references import DbtReference, find_references, local_symbol_at
 from pugtui.dbt_source_edits import _SourceScan, scan_missing_sources
 from .dbt_completion import complete_dbt_sql
-from .dbt_model_completion import complete_dbt
+from .dbt_model_completion import complete_dbt, complete_description
+from .problems import ProblemsPanel
 
 if TYPE_CHECKING:
     from pugtui.sql import SchemaContext
@@ -120,6 +122,7 @@ class DbtAuthoring:
         self._epoch = 0
         self._index: DbtIndex | None = None
         self._index_key: tuple | None = None
+        self._index_drafts: dict[str, str] = {}
         self._requested: _Site | None = None
         self._published: _Site | None = None
         self._pending_definition: tuple[_Site, int | None, int] | None = None
@@ -195,6 +198,7 @@ class DbtAuthoring:
         if site is None or previous is None or (site.workspace, site.home, site.target, site.dialect, site.source_identity) != (
                 previous.workspace, previous.home, previous.target, previous.dialect, previous.source_identity):
             self._index = self._index_key = None
+            self._index_drafts = {}
         if self._editor is not None:
             self._editor.set_dbt_feedback()
         self._editor = self.ide.active_sql_editor() if site else None
@@ -220,7 +224,7 @@ class DbtAuthoring:
             self.request()
             return
         drafts = self.ide._dbt_project_drafts(site.home) if site.home else {}
-        key = (site.workspace, site.home, site.dialect, site.target, site.epoch, drafts, site.source_identity)
+        key = (site.workspace, site.home, site.dialect, site.target, site.epoch, site.source_identity)
         schema = self._schema(site.source_id)
         self._running = True
         self.ide.run_worker(self._work(site, key, drafts, schema),
@@ -233,7 +237,7 @@ class DbtAuthoring:
         reader = ide._dbt_draft_reader(site.home) if allow_fixes else None
 
         def build() -> tuple[DbtIndex | None, _Feedback]:
-            index = cached
+            index = model_overlay(cached, previous_drafts, drafts) if cached is not None else None
             index_error = ""
             if site.home and index is None:
                 try:
@@ -260,12 +264,13 @@ class DbtAuthoring:
             return index, feedback
 
         cached = self._index if key == self._index_key else None
+        previous_drafts = self._index_drafts
         try:
             index, feedback = await asyncio.to_thread(build)
             current = self._site()
             if current is not None and (current.workspace, current.home, current.dialect, current.target, current.source_identity) == (
                     site.workspace, site.home, site.dialect, site.target, site.source_identity) and current.epoch == site.epoch:
-                self._index_key, self._index = key, index
+                self._index_key, self._index, self._index_drafts = key, index, drafts
             if site != current or site != self._requested:
                 return
             self._feedback = feedback
@@ -308,6 +313,17 @@ class DbtAuthoring:
             if not self._running:
                 self._launch()
             return True
+        index = self._index
+        if index is not None and not site.native and (offset is not None or editor.selection.is_empty):
+            pos = offset if offset is not None else editor.document.get_index_from_location(editor.cursor_location)
+            try:
+                local = local_symbol_at(index, site.path, site.text, pos)
+            except DbtError as exc:
+                self.ide._set_status(str(exc))
+                return True
+            if local is not None:
+                self._open_resource(site, index, local.path, local.row, index.symbol_columns[local.key])
+                return True
         insight = editor.relation_insight(offset)
         if insight is not None and self._can_open(insight):
             editor.dismiss_feedback_hover()
@@ -351,7 +367,10 @@ class DbtAuthoring:
         resource = index.resources.get(insight.resource_key)
         if resource is None or not resource.path:
             return
-        path, row = resource.path, resource.row
+        self._open_resource(site, index, resource.path, resource.row)
+
+    def _open_resource(self, site: _Site, index: DbtIndex, path: str, row: int, column: int = 0) -> None:
+        ide = self.ide
         try:
             revision = file_revision(index.read(path))
             drafts = ide._dbt_project_drafts(site.home)
@@ -369,7 +388,7 @@ class DbtAuthoring:
         if (ide._workspace_key == site.workspace and ide._dbt_file
                 and ide._dbt_file['project_dir'] == site.home and ide._dbt_file['path'] == path
                 and file_revision(ide.editor.text) == revision):
-            ide.editor.move_cursor((min(row, ide.editor.document.line_count - 1), 0))
+            ide.editor.move_cursor((min(row, ide.editor.document.line_count - 1), column))
 
     def _unsafe_source_drafts(self, home: str) -> bool:
         # A single YAML document cannot represent two different pages' edits. A dirty
@@ -446,6 +465,9 @@ class DbtAuthoring:
     def complete(self, document: str, offset: int, manual: bool):
         if not self.ide.session.dbt_enabled or self.ide.function_mode:
             return None
+        if self.ide.editor.file_format == 'yaml':
+            path = self.ide._dbt_file['path'] if self.ide._dbt_file else ''
+            return complete_description(self._index, path, document, offset)
         if '{{' in document or '{%' in document or '{#' in document:
             jinja = complete_dbt(self._index, document, offset, manual)
             if jinja is not None:
@@ -457,6 +479,41 @@ class DbtAuthoring:
                                 auto_cte_from=(self.ide.session.completion_auto_from
                                                and self.ide.session.completion_auto_cte_from),
                                 qualify_columns=self.ide.session.completion_qualify_columns)
+
+    def compiled_counterpart(self) -> None:
+        ide = self.ide
+        if ide.function_mode or ide._modal_open() or not ide.session.dbt_enabled:
+            return
+        ide._sync_dbt_compile_view()
+        snapshot = ide._compiled_dbt
+        if not snapshot or snapshot.stale or not ide.query_one('#dbt-compiled-pane', Vertical).display:
+            ide._set_status('No current compiled SQL for this draft.')
+            return
+        editor, compiled = ide.editor, ide.query_one('#dbt-compiled-sql', TextArea)
+        reverse = ide.focused is compiled
+        origin, destination = (compiled, editor) if reverse else (editor, compiled)
+        source, sql = editor.text, compiled.text
+        if file_revision(source) != snapshot.revision or sql != snapshot.result.compiled_sql:
+            ide._set_status('Open the saved authored SQL and its current compile result.')
+            return
+        offset = origin.document.get_index_from_location(origin.cursor_location)
+        page, workspace = ide._document_identity, ide._workspace_key
+
+        async def jump():
+            await ide._check_dbt_compile_view()
+            if (ide._compiled_dbt is not snapshot or page != ide._document_identity or workspace != ide._workspace_key
+                    or snapshot.stale or ide._modal_open() or ide.function_mode or not ide.session.dbt_enabled
+                    or not ide.query_one('#dbt-compiled-pane', Vertical).display or editor.text != source
+                    or compiled.text != sql or origin.document.get_index_from_location(origin.cursor_location) != offset):
+                return
+            mapped = counterpart(source, sql, offset, from_compiled=reverse)
+            if mapped is None:
+                ide._set_status('No proven source/compiled correspondence at this location.')
+                return
+            destination.move_cursor(destination.document.get_location_from_index(mapped))
+            destination.focus()
+
+        ide.run_worker(jump(), group='dbt-counterpart', exclusive=True, exit_on_error=False)
 
     def references(self) -> None:
         ide, site, index = self.ide, self._published, self._index
@@ -557,69 +614,11 @@ def _diagnostic_label(ide: PugTUIApp, problem: Diagnostic) -> Text:
     return Text.assemble((prefix, 'bold'), f"  {problem.message}")
 
 
-class DbtProblems(Vertical):
-    def __init__(self, ide: PugTUIApp) -> None:
-        super().__init__()
-        self.ide = ide
-        self.diagnostics: tuple[Diagnostic, ...] = ()
-        self._notes: tuple[str, ...] = ()
-        self._first = 0
-        self._has_file = False
-
-    def compose(self) -> ComposeResult:
-        yield Static("Open a dbt file to check it.", classes="dbt-panel-status", markup=False)
-        yield OptionList(id="dbt-problems-list", markup=False)
-
-    def clear(self, message: str) -> None:
-        self.diagnostics = ()
-        self._notes = ()
-        self.query_one(OptionList).clear_options()
-        self.query_one(Static).update(message)
-        self.ide.query_one('#dbt-panels', TabbedContent).get_tab('dbt-panel-problems').label = 'Problems'
+class DbtProblems(ProblemsPanel):
+    """Publish the offline worker's exact site to both Problems views."""
 
     def show(self, site: _Site, feedback: _Feedback) -> None:
-        self.diagnostics = feedback.analysis.diagnostics
-        self._notes = feedback.index_notes
-        self._has_file = bool(site.path)
-        total = len(self.diagnostics) + len(self._notes)
-        tab = self.ide.query_one('#dbt-panels', TabbedContent).get_tab('dbt-panel-problems')
-        tab.label = f'Problems ({total})' if total else 'Problems'
-        self._show_page(0)
-
-    def _show_page(self, first: int) -> None:
-        self._first = first
-        total = len(self.diagnostics) + len(self._notes)
-        stop = min(first + _DIAGNOSTICS_PAGE, total)
-        options = [Option('‹ Previous page', id='previous')] if first else []
-        for index in range(first, stop):
-            if index < len(self.diagnostics):
-                options.append(Option(_diagnostic_label(self.ide, self.diagnostics[index]), id=str(index)))
-            else:
-                options.append(Option(f'dbt index  {self._notes[index - len(self.diagnostics)]}'))
-        if stop < total:
-            options.append(Option('Next page ›', id='next'))
-        listing = self.query_one(OptionList)
-        listing.set_options(options)
-        if options:
-            listing.highlighted = int(first > 0)
-        if total > _DIAGNOSTICS_PAGE:
-            status = f'{first + 1}–{stop} of {total} · Enter opens a diagnostic or page'
-        elif self.diagnostics:
-            status = 'Enter jumps to the problem'
-        else:
-            status = 'No offline diagnostics' if self._has_file else 'Open a SQL or dbt file to check it.'
-        self.query_one(Static).update(status)
-
-    @on(OptionList.OptionSelected)
-    def _jump(self, event: OptionList.OptionSelected) -> None:
-        if not self.ide.dbt_authoring.current:
-            return
-        if event.option_id == 'previous':
-            self._show_page(self._first - _DIAGNOSTICS_PAGE)
-        elif event.option_id == 'next':
-            self._show_page(self._first + _DIAGNOSTICS_PAGE)
-        elif event.option_id is not None:
-            self.ide.dbt_authoring.jump_to_diagnostic(self.diagnostics[int(event.option_id)])
+        self.publish(site, feedback.analysis, feedback.index_notes)
 
 
 class DbtLineage(Vertical):
@@ -665,7 +664,7 @@ class DbtLineage(Vertical):
         tree.root.set_label(Text(path))
         left = _TREE_ROWS
         clipped = False
-        status = []
+        status = ['Partial lineage: indexed dependencies only']
 
         def add(parent, label, data=None, *, branch=False):
             nonlocal left, clipped
@@ -733,7 +732,9 @@ class DbtLineage(Vertical):
                 break
             root.expand()
             for label, edges in (('Upstream', index.upstream), ('Downstream', index.downstream)):
-                group = add(root, f"{label} ({len(edges.get(resource.key, ()))})", branch=bool(edges.get(resource.key)))
+                count = len(edges.get(resource.key, ()))
+                coverage = 'no indexed consumers' if label == 'Downstream' and not count else f'{count} indexed'
+                group = add(root, f'{label} ({coverage})', branch=bool(count))
                 if group is not None and edges.get(resource.key):
                     group.expand()
                     walk(group, resource.key, edges, (resource.key,), set())

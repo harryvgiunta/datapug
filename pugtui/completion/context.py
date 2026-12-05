@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import re
 
-from pugtui.sql import RoutineDef, SchemaContext, SqlError, Token, lex_sql, parameter_types
+from pugtui.sql import RoutineDef, SchemaContext, Token, lex_sql, parameter_types
 from .models import Call, Context, Field, Relation
 from .catalog import continuations_for, functions_for, keywords_for, types_for
 from .index import completion_table
@@ -20,80 +20,11 @@ _MAX_DEPTH = 24
 _MAX_FIELDS = 16_384
 _IDS = frozenset({"word", "quoted_identifier", "parameter"})
 _STOP = frozenset("SELECT FROM WHERE JOIN LEFT RIGHT FULL INNER OUTER CROSS NATURAL ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH UNION INTERSECT EXCEPT RETURNING SET VALUES WINDOW QUALIFY INSERT UPDATE DELETE INTO AS WITH RECURSIVE LATERAL TABLESAMPLE FOR WHEN THEN ELSE END AND OR ASC DESC NULLS BY OVER PARTITION ROWS RANGE GROUPS CALL".split())
-_WORD = re.compile(r"(?:[^\W\d]|_)[\w$]*", re.UNICODE)
-_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
-_DOLLAR = re.compile(r"\$(?:[A-Za-z_][\w]*)?\$")
 _COMPARISONS = frozenset({"=", "<", ">", "<=", ">=", "<>", "!="})
 
 
 def _scan(text: str, dialect: str) -> tuple[Token, ...]:
-    """Use the native lexer for complete text, retaining incomplete lexical tails."""
-    try:
-        return lex_sql(text, dialect=dialect)
-    except SqlError:
-        pass
-    result: list[Token] = []
-    i, size = 0, len(text)
-    sqlite = dialect == "sqlite"
-    while i < size and len(result) <= _MAX_TOKENS:
-        start, char = i, text[i]
-        if char.isspace():
-            i += 1
-            while i < size and text[i].isspace():
-                i += 1
-            kind = "whitespace"
-        elif text.startswith("--", i):
-            stop = text.find("\n", i + 2)
-            i = size if stop < 0 else stop
-            kind = "comment"
-        elif text.startswith("/*", i):
-            i, depth = i + 2, 1
-            while i < size and depth:
-                if not sqlite and text.startswith("/*", i):
-                    depth, i = depth + 1, i + 2
-                elif text.startswith("*/", i):
-                    depth, i = depth - 1, i + 2
-                else:
-                    i += 1
-            kind = "comment"
-        elif char in "'\"" or (sqlite and char in "`[") or (
-            not sqlite and char in "eE" and text[i:i + 2].lower() == "e'"
-        ):
-            escaped = char in "eE"
-            if escaped:
-                i += 1
-            quote = text[i]
-            close = "]" if quote == "[" else quote
-            kind = "string" if quote == "'" else "quoted_identifier"
-            i += 1
-            while i < size:
-                if escaped and text[i] == "\\":
-                    i = min(size, i + 2)
-                elif text[i] == close:
-                    i += 1
-                    if quote != "[" and i < size and text[i] == close:
-                        i += 1
-                    else:
-                        break
-                else:
-                    i += 1
-        elif not sqlite and char == "$" and (match := _DOLLAR.match(text, i)):
-            delimiter = match.group()
-            stop = text.find(delimiter, match.end())
-            i = size if stop < 0 else stop + len(delimiter)
-            kind = "dollar_string"
-        elif char == "@" and (match := _WORD.match(text, i + 1)):
-            i, kind = match.end(), "parameter"
-        elif match := _WORD.match(text, i):
-            i, kind = match.end(), "word"
-        elif match := _NUMBER.match(text, i):
-            i, kind = match.end(), "number"
-        else:
-            i, kind = i + 1, "symbol"
-            if text[start:i + 1] in {"::", ">=", "<=", "!=", "<>", "||", "->", "@>", "<@", "&&"}:
-                i += 1
-        result.append(Token(kind, text[start:i], start, i))
-    return tuple(result)
+    return lex_sql(text, dialect=dialect, allow_incomplete=True)
 
 
 def command_span(document: str, offset: int, *, dialect: str = "postgres") -> tuple[int, int, str] | None:
@@ -155,6 +86,11 @@ class _Source:
     alias: int | None
     relation: Relation
     join_group: int
+    predicate_only: bool  # DuckDB SEMI/ANTI right input; still binds in its own ON/USING.
+
+
+def _join_left(sources: list[_Source], group: int) -> tuple[Relation, ...]:
+    return tuple(s.relation for s in sources if s.join_group == group and not s.predicate_only)
 
 
 @dataclass
@@ -707,11 +643,14 @@ class _Model:
         local: list[Relation] = []
         join_group = 0
         incomplete_source = False
+        predicate_only = False
         i, in_from, expect = main, False, False
         while i < hi:
             word = self.upper(i)
             if word in {"FROM", "JOIN", "UPDATE", "INTO"} and not (word == "FROM" and self.upper(i - 1) == "DISTINCT"):
                 in_from, expect = True, True
+                predicate_only = (self.dialect == "duckdb" and word == "JOIN" and self.upper(i - 1) in {"SEMI", "ANTI"}
+                                  and bool(scope.sources) and scope.sources[-1].end <= i - 1)
                 i += 1
                 continue
             if word in {"WHERE", "GROUP", "ORDER", "HAVING", "SET", "VALUES", "RETURNING", "LIMIT", "WINDOW", "QUALIFY"}:
@@ -719,6 +658,7 @@ class _Model:
             if in_from and self.tokens[i].text == ",":
                 join_group += 1
                 expect = True
+                predicate_only = False
                 i += 1
                 continue
             if not expect:
@@ -735,7 +675,15 @@ class _Model:
             if self.tokens[i].text == "(":
                 close = min(self.pairs.get(i, hi), hi)
                 if self.upper(i + 1) in {"SELECT", "WITH", "VALUES"}:
-                    child = self.query(i + 1, close, ctes, _merge(tuple(local), outer, self.dialect) if lateral else (), depth + 1)
+                    correlate = lateral
+                    if self.dialect == "duckdb" and self.upper(main) in {"SELECT", "FROM"}:
+                        # DuckDB infers LATERAL, except across a join that cannot consume a left-side reference.
+                        anchor = i - 2 if lateral else i - 1
+                        modifier = anchor - 2 if self.upper(anchor - 1) == "OUTER" else anchor - 1
+                        correlate = not predicate_only and (self.upper(anchor) != "JOIN" or
+                                                            self.upper(modifier) not in {"RIGHT", "FULL"})
+                    visible = _merge(tuple(local), outer, self.dialect) if correlate else ()
+                    child = self.query(i + 1, close, ctes, visible, depth + 1)
                     child.start = self.tokens[i].end
                     scope.children.append(child)
                     consumed.add(i)
@@ -763,8 +711,10 @@ class _Model:
             body_end, alias = i, None
             if self.upper(i) == "AS":
                 i += 1
-            if i < hi and ((self.tokens[i].kind in _IDS and self.upper(i) not in _STOP)
-                           or self.dialect == "sqlite" and self.tokens[i].kind == "string"):
+            join_modifier = (self.dialect == "duckdb" and self.upper(i - 1) != "AS" and
+                             self.upper(i) in {"SEMI", "ANTI"} and self.upper(i + 1) == "JOIN")
+            if i < hi and not join_modifier and ((self.tokens[i].kind in _IDS and self.upper(i) not in _STOP)
+                                                or self.dialect == "sqlite" and self.tokens[i].kind == "string"):
                 alias = i
                 reference = self.tokens[i].text
                 relation = replace(relation, name=relation.name or reference, reference=reference)
@@ -774,8 +724,9 @@ class _Model:
             if insert_target and i < hi and self.tokens[i].text == "(":
                 scope.insert_open = i
                 i = min(self.pairs.get(i, hi) + 1, hi)
-            local.append(relation)
-            scope.sources.append(_Source(source, body_end, i, alias, relation, join_group))
+            if not predicate_only:
+                local.append(relation)
+            scope.sources.append(_Source(source, body_end, i, alias, relation, join_group, predicate_only))
             expect = False
         scope.relations = _merge(tuple(local), outer, self.dialect)
         top = list(self.top(main, hi))
@@ -820,8 +771,10 @@ class _Model:
                     last_clause = self.clause(scope, self.tokens[opening].start)[0]
                     if last_clause in {"on", "using"}:
                         preceding = [s for s in scope.sources if s.start < opening]
-                        available = _merge(tuple(s.relation for s in preceding
-                                                 if s.join_group == preceding[-1].join_group), outer, self.dialect)
+                        if preceding:
+                            rhs = preceding[-1]
+                            available = _merge(_join_left(preceding[:-1], rhs.join_group) + (rhs.relation,),
+                                               outer, self.dialect)
                     child = self.query(opening + 1, close, ctes, available, depth + 1)
                     child.start = self.tokens[opening].end
                     scope.children.append(child)
@@ -1144,14 +1097,14 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     if clause in {"on", "using"} and visible_sources:
         join_target = visible_sources[-1].relation
         on_target = join_target
-        join_left = tuple(s.relation for s in visible_sources[:-1] if s.join_group == visible_sources[-1].join_group)
+        join_left = _join_left(visible_sources[:-1], visible_sources[-1].join_group)
         relations = _merge(join_left + (join_target,), tuple(r for r in relations if r.outer), dialect)
         if clause == "on" and anchor + 1 < scope.hi and tokens[anchor + 1].start < qualifier_start:
             join_target = None  # Don't propose a whole FK predicate as an operand of another.
     elif clause == "join" and model.conditioned_join(scope, anchor):
         source_tail = "after_join"
         preceding = [s for s in visible_sources if s.start < anchor]
-        join_left = tuple(s.relation for s in preceding if s.join_group == preceding[-1].join_group)
+        join_left = _join_left(preceding, preceding[-1].join_group) if preceding else ()
     # The innermost open call supplies the active argument, not commas in children.
     call = None
     containing = [i for i in range(scope.lo, scope.hi) if tokens[i].text == "(" and tokens[i].end <= offset

@@ -81,6 +81,16 @@ def test_lateral_can_only_see_preceding_relations(schema):
     assert set(refs(context)) == {"u"}
 
 
+@pytest.mark.parametrize('modifier', ['SEMI', 'ANTI'])
+def test_duckdb_join_right_input_expires_after_its_predicate(schema, modifier):
+    chain = f'SELECT * FROM users u {modifier} JOIN orders o ON o.user_id = u.id '
+    chain += f'{modifier} JOIN teams t ON t.id = u.team_id '
+    assert set(refs(at(chain.replace('t.id =', '|t.id ='), schema, dialect='duckdb'))) == {'u', 't'}
+    ctx = at(chain + 'JOIN orders z ON EXISTS (SELECT |)', schema, dialect='duckdb')
+    assert set(refs(ctx)) == {'u', 'z'}
+    assert all(r.outer for r in ctx.relations)
+
+
 def test_join_on_cannot_see_future_join(schema):
     context = at("SELECT * FROM users u JOIN orders o ON | JOIN teams t ON true", schema)
     assert set(refs(context)) == {"u", "o"}

@@ -39,6 +39,7 @@ class Diagnostic:
     source: str
     severity: str = "error"
     line_only: bool = False
+    replacement: str | None = None  # One exact edit, never a parser recovery suggestion.
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class DbtAnalysis:
     columns: tuple[ColumnLineage, ...] = ()
     uses: tuple[ColumnUse, ...] = ()
     complete: bool = False
+    coverage_note: str = ""  # Diagnostic coverage, independent of output-column lineage.
 
     def output_at(self, offset: int) -> ColumnLineage | None:
         for point in (offset, offset - 1):
@@ -240,7 +242,7 @@ class _Warnings:
 
 def _yaml_analysis(text: str) -> DbtAnalysis:
     if not text.strip():
-        return DbtAnalysis()
+        return DbtAnalysis(coverage_note="Not analyzed: empty YAML draft.")
     loader = None
     try:
         loader = _MarkedUniqueLoader(text)
@@ -253,7 +255,7 @@ def _yaml_analysis(text: str) -> DbtAnalysis:
             item, depth = todo.pop()
             count += 1
             if depth > 100 or count > _MAX_TOKENS * 2:
-                return DbtAnalysis()
+                return DbtAnalysis(coverage_note="Not analyzed: YAML exceeds the offline analysis limit.")
             if isinstance(item, yaml.MappingNode):
                 todo.extend((child, depth + 1) for pair in item.value for child in pair)
             elif isinstance(item, yaml.SequenceNode):
@@ -263,10 +265,10 @@ def _yaml_analysis(text: str) -> DbtAnalysis:
         mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
         offset = mark.index if mark else getattr(exc, "position", None)
         if type(offset) is not int or not 0 <= offset <= len(text):
-            return DbtAnalysis()  # No parser mark to publish against this draft.
+            return DbtAnalysis(coverage_note="Partial: invalid YAML has no authored error location.")
         message = f"Invalid YAML. {yaml_error_hint(exc)}"
     except RecursionError:
-        return DbtAnalysis()
+        return DbtAnalysis(coverage_note="Not analyzed: YAML exceeds the offline nesting limit.")
     else:
         if node is None or isinstance(value, dict):
             return DbtAnalysis()
@@ -533,6 +535,12 @@ class _Relation:
     shape: _Shape
     bindings: dict[str, ColumnLineage | None]
     label: str = ''
+    # A right-hand input can coalesce these fields with the visible left side; None means NATURAL.
+    using: frozenset[str] | None = frozenset()
+
+
+def _coalesced(hits: list[_Relation], name: str) -> bool:
+    return len(hits) > 1 and all(r.using is None or name in r.using for r in islice(hits, 1, None))
 
 
 class _ColumnRewrite:
@@ -742,7 +750,8 @@ class _Analysis:
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in dynamic or invalid Jinja.')
             return _Shape(), DbtAnalysis(diagnostics=(error,) if error and present else (),
-                                         hovers=tuple(hovers) if present else ())
+                                         hovers=tuple(hovers) if present else (),
+                                         coverage_note="Not analyzed: opaque Jinja prevents offline SQL inspection.")
         if rewrite is not None and shadow.configs:
             names = {name.lower() for name in rewrite.names}
             if rewrite.target:
@@ -753,7 +762,8 @@ class _Analysis:
         if not sql.strip():
             if rewrite is not None:
                 raise DbtError('Expected one authored SELECT query.')
-            return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else ())
+            return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else (),
+                                         coverage_note="Not analyzed: no SQL statement.")
         problems: list[Diagnostic] = [error] if error and present else []
         invalid_sql = bool(shadow.opaque)
         unfinished = False
@@ -763,7 +773,7 @@ class _Analysis:
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in invalid SQL.') from None
             if not present or exc.span is None:
-                return _Shape(), DbtAnalysis()
+                return _Shape(), DbtAnalysis(coverage_note="Not analyzed: SQL lexer could not inspect this draft.")
             start, end = exc.span
             lexed = lex_sql(sql[:start], dialect=self.dialect)
             last_boundary = 0
@@ -779,7 +789,8 @@ class _Analysis:
         if len(native) > _MAX_TOKENS:
             if rewrite is not None:
                 raise DbtError('SQL exceeds the column analysis limit.')
-            return _Shape(), DbtAnalysis(diagnostics=tuple(problems), hovers=tuple(hovers) if present else ())
+            return _Shape(), DbtAnalysis(diagnostics=tuple(problems), hovers=tuple(hovers) if present else (),
+                                         coverage_note="Not analyzed: SQL exceeds the offline token limit.")
         standalone = not invalid_sql and not any(t.text == ';' for t in native[:-1])
         commands: list[tuple[exp.Expr, list[Token], bool]] = []
         parser = _editor_parser(self.parser.parser_class)(dialect=self.parser)
@@ -799,8 +810,12 @@ class _Analysis:
                     raise DbtError('Cannot verify column bindings in invalid SQL.')
                 if present:
                     message = "Expected ')' to close this '('." if bad.text == '(' else "Unexpected closing ')'."
-                    problems.append(_problem(text, *shadow.span(bad.start, bad.end),
-                                             ('Offline syntax check: ' if self.native else '') + message, 'SQL'))
+                    a, b = shadow.span(bad.start, bad.end)
+                    problem = _problem(text, a, b, ('Offline syntax check: ' if self.native else '') + message, 'SQL')
+                    if (bad.text == ')' and text[a:b] == ')' and bad.end == end
+                            and not shadow.opaque and not unfinished):
+                        problem = replace(problem, replacement='')
+                    problems.append(problem)
                 invalid_sql = True
                 continue
             if mode != 'parse':
@@ -818,7 +833,7 @@ class _Analysis:
                 for token in chunk:
                     token.start += begin
                     token.end += begin
-                issue = _projection_syntax(chunk, self.dialect)
+                issue = _list_syntax(chunk, self.dialect)
                 parsed = [] if issue else parser.parse(chunk, sql)
                 if len(parsed) == 1 and isinstance(update := parsed[0], exp.Update) and not update.expressions:
                     issue = chunk[-1], 'Expected a SET assignment for UPDATE.'
@@ -850,6 +865,7 @@ class _Analysis:
             raise DbtError('Expected one authored SELECT query.')
 
         results: list[_Shape] = []
+        limited_bindings = False
         stars: list[StarExpansion] = []
         uses: list[ColumnUse] = []
         call_details: dict[Insight, Insight] = {}
@@ -889,6 +905,7 @@ class _Analysis:
                     field_query.binding_problems = binding_problems
             try:
                 result = query.analyze(statement, field_query)
+                limited_bindings |= result.limited
                 problems.extend(binding_problems)
                 if inspected is not None and field_query is not None and standalone and not wrapped and original:
                     inspected.append(field_query.outputs.get(id(statement.unnest()), _Shape()))
@@ -896,6 +913,7 @@ class _Analysis:
                 if rewrite is not None:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
                 result = _Shape()
+                limited_bindings = True
             if not dml and not wrapped and not invalid_sql:
                 results.append(result)
         if call_details:
@@ -904,8 +922,18 @@ class _Analysis:
             # Recovery is for inspection, never for lineage or edits.
             hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition
                       or (h.start, h.end) in call_sites]
+        coverage = ''
+        if shadow.opaque:
+            coverage = ('Partial: ' if commands else 'Not analyzed: ') + 'opaque Jinja hides SQL from offline checks.'
+        elif invalid_sql:
+            coverage = ('Partial: some SQL could not be inspected offline.' if commands or problems else
+                        'Not analyzed: statement not supported by offline checks.')
+        elif not commands:
+            coverage = 'Not analyzed: no SQL statement.'
+        elif limited_bindings:
+            coverage = 'Partial: SQL scopes or fields exceed offline binding limits.'
         return (results[0] if len(results) == 1 else _Shape(),
-                DbtAnalysis(diagnostics=tuple(problems),
+                DbtAnalysis(diagnostics=tuple(problems), coverage_note=coverage,
                             hovers=tuple(sorted(set(hovers), key=lambda item: (item.start, item.end, item.text)))
                             if present else (), stars=tuple(sorted(stars, key=lambda item: item.start)),
                             uses=tuple(sorted(set(uses), key=lambda item: (item.start, item.end, item.source.key,
@@ -923,7 +951,17 @@ def _editor_parser(parser_class: type[SqlParser]) -> type[SqlParser]:
     def reject_command(self: SqlParser) -> None:
         raise _OpaqueCommand
 
-    return type('EditorParser', (parser_class,), {'_warn_unsupported': reject_command})
+    def positioned_expression(self: SqlParser) -> exp.Expr | None:
+        start = self._curr.start
+        item = parser_class._parse_expression(self)
+        if item is not None and not isinstance(item, exp.Column) and item.meta_get('start') is None:
+            # Width checks need a site even for NULL and arithmetic, which have
+            # no token metadata. Never treat a whole expression as a binding/edit span.
+            item.meta['width_span'] = (start, self._prev.end + 1)
+        return item
+
+    return type('EditorParser', (parser_class,), {'_warn_unsupported': reject_command,
+                                                 '_parse_expression': positioned_expression})
 
 
 def _query_head(tokens: tuple[NativeToken, ...], start: int, stop: int, dialect: str) -> bool:
@@ -994,11 +1032,22 @@ def _unmatched_parenthesis(tokens: tuple[NativeToken, ...], start: int, stop: in
     return openings[-1] if openings else None
 
 
-def _projection_syntax(tokens: list[Token], dialect: str) -> tuple[Token, str] | None:
+def _list_syntax(tokens: list[Token], dialect: str) -> tuple[Token, str] | None:
     depth = 0
     targets: set[int] = set()
     for i, token in enumerate(tokens):
         kind = token.token_type
+        if kind == TokenType.GROUP_BY and (i + 1 == len(tokens) or tokens[i + 1].token_type in {
+            TokenType.HAVING, TokenType.ORDER_BY, TokenType.R_PAREN,
+        }):
+            return token, 'Expected a grouping expression after GROUP BY.'
+        # SQLite permits an empty IN list. A qualified name such as schema.in()
+        # can be a function call rather than a membership test in PostgreSQL.
+        if (kind == TokenType.IN and dialect in {'duckdb', 'postgres'} and i and i + 2 < len(tokens)
+                and tokens[i - 1].token_type != TokenType.DOT
+                and tokens[i + 1].token_type == TokenType.L_PAREN
+                and tokens[i + 2].token_type == TokenType.R_PAREN):
+            return tokens[i + 2], 'Expected an expression or query in the IN list.'
         if kind == TokenType.L_PAREN:
             depth += 1
         elif kind == TokenType.R_PAREN:
@@ -1586,7 +1635,12 @@ class _Projection:
             for field in shape.fields:
                 key = self.analysis.key(field.column.name)
                 bindings[key] = field if key not in bindings else None
-            relations.append(_Relation(parts, qualifier, shape, bindings, label))
+            join = relation.parent
+            if isinstance(join, exp.Join) and (join.method == 'NATURAL' or join.args.get('using')):
+                using = None if join.method == 'NATURAL' else frozenset(k.name for k in join.args['using'])
+                relations.append(_Relation(parts, qualifier, shape, bindings, label, using))
+            else:
+                relations.append(_Relation(parts, qualifier, shape, bindings, label))
         return tuple(relations)
 
     @staticmethod
@@ -2152,7 +2206,7 @@ class _FieldProjection(_Projection):
             ):
                 return None, 'Source unverified: the qualifier could name a struct field.'
             hits = [r for r in owners if key in r.bindings]
-            if not qualifier and merged and len(hits) > 1:
+            if not qualifier and merged and _coalesced(hits, key):
                 return None, 'Source unverified: this join may merge matching input fields.'
             if len(hits) > 1 or any(r.bindings[key] is None for r in hits):
                 return None, 'Ambiguous field in the visible inputs.'
@@ -2425,8 +2479,10 @@ class _SelectBindings:
             while isinstance(base.parent, exp.Paren):
                 base = base.parent
             clause = base.parent
+            distinct = select.args.get('distinct')
             output_clause = (isinstance(clause, exp.Ordered) and clause.parent is select.args.get('order') or
-                             clause is select.args.get('group') or parent.arg_key == 'distinct')
+                             clause is select.args.get('group') or
+                             isinstance(distinct, exp.Distinct) and clause is distinct.args.get('on'))
             if output_clause and (name in outputs or not complete):
                 return  # A dialect-generated label (e.g. SELECT count(*) ORDER BY count) can bind.
         levels = self.visible(node)
@@ -2455,8 +2511,8 @@ class _SelectBindings:
                 return  # Whole-row reference.
             hits = [r for r in owners if name in r.bindings]
             if hits:
-                if ((qualifier or not merged) and (len(hits) > 1 or any(r.bindings[name] is None for r in hits)) and
-                        (self.dialect == 'postgres' or len(hits) > 1)):
+                duplicate = any(r.bindings[name] is None for r in hits) if self.dialect == 'postgres' else False
+                if duplicate or (len(hits) > 1 and (qualifier or not merged or not _coalesced(hits, name))):
                     self.report(node.this, f'Column {name!r} is ambiguous in the visible inputs.')
                 return
             if any(not r.shape.complete or self.dialect != 'postgres' and len(r.bindings) != len(r.shape.fields)
@@ -2498,11 +2554,11 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
     """Analyze this exact draft, with offline graph and catalog metadata only."""
     suffix = PurePosixPath(path).suffix.lower()
     if len(text) > _MAX_CHARS:
-        return DbtAnalysis()
+        return DbtAnalysis(coverage_note="Not analyzed: draft exceeds the offline character limit.")
     if suffix in {".yaml", ".yml"}:
         return _yaml_analysis(text)
     if suffix != ".sql":
-        return DbtAnalysis()
+        return DbtAnalysis(coverage_note="Not analyzed: unsupported file type.")
     analysis = _Analysis(index, dialect, schema)
     own = index.for_path(path) if index else ()
     analysis.active.update(resource.key for resource in own)
@@ -2535,8 +2591,10 @@ def _with_feedback(result: DbtAnalysis, shape: _Shape, warnings: _Warnings) -> D
 def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index: DbtIndex | None = None,
                        path: str = '') -> DbtAnalysis:
     """Advisory syntax and known JOIN key types, with no project or server access."""
-    if len(text) > _MAX_CHARS or not text.strip():
-        return DbtAnalysis()
+    if len(text) > _MAX_CHARS:
+        return DbtAnalysis(coverage_note="Not analyzed: draft exceeds the offline character limit.")
+    if not text.strip():
+        return DbtAnalysis(coverage_note="Not analyzed: empty SQL draft.")
     analysis = _Analysis(index, dialect, schema, native=True)
     if index is not None and path:
         analysis.active.update(resource.key for resource in index.for_path(path))

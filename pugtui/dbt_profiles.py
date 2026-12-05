@@ -13,6 +13,28 @@ from pugtui.dbt import DbtError, _literal, _yaml
 
 _PROFILE_LIMIT = 1024 * 1024
 _TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+_ROUTE_KEYS = {"type", "host", "port", "user", "pass", "password", "dbname", "database", "schema",
+               "threads", "sslmode", "connect_timeout", "retries", "keepalives_idle"}
+
+
+def postgres_profile_output(project: str) -> dict:
+    """The only environment expressions recognized by native evidence reads."""
+    return {"type": "postgres", "host": "{{ env_var('DBT_PG_HOST') }}",
+            "port": "{{ env_var('DBT_PG_PORT', '5432') | int }}", "user": "{{ env_var('DBT_PG_USER') }}",
+            "password": "{{ env_var('DBT_ENV_SECRET_PG_PASSWORD') }}", "dbname": "{{ env_var('DBT_PG_DATABASE') }}",
+            "schema": f"{{{{ env_var('DBT_PG_SCHEMA', 'dbt_{project}') }}}}",
+            "sslmode": "{{ env_var('DBT_PG_SSLMODE') }}", "threads": 1}
+
+
+@dataclass(frozen=True, repr=False)
+class PostgresRoute:
+    host: str
+    port: str
+    database: str
+    user: str
+    schema: str
+    sslmode: str
+    profile_stamp: tuple
 
 
 def _profile_bytes(path: Path) -> bytes:
@@ -56,6 +78,72 @@ class DbtTarget:
     def compile_hint(self, directory: Path) -> str:
         return (f"Choose dbt → Actions → Compile Project to refresh {directory.as_posix()} "
                 f"for target {self.name!r}.")
+
+
+def _profile_stamp(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def postgres_route(target: DbtTarget, env: Mapping[str, str]) -> PostgresRoute | None:
+    """Resolve only literal or exact wizard fields. Never render Jinja or resolve a password."""
+    if target.adapter != "postgres" or any(env.get(key) for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE")):
+        return None
+    path = target.profiles_dir / "profiles.yml"
+    try:
+        stamp = _profile_stamp(path)
+        data = _profile_bytes(path)
+        if sha256(data).digest() != target.profile_revision or _profile_stamp(path) != stamp:
+            return None
+        out = _yaml(data.decode("utf-8-sig"), path)[target.profile]["outputs"][target.name]
+        if not isinstance(out, dict) or out.keys() - _ROUTE_KEYS or out.get("type") != "postgres":
+            return None
+        if "database" in out and "dbname" in out or "password" in out and "pass" in out:
+            return None
+        if not _literal(out.get("schema")) and not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", target.profile):
+            return None  # A generated schema default contains the wizard's validated project identifier.
+        example = postgres_profile_output(target.profile)
+        for key, value in out.items():
+            if key in ("password", "pass") and value == "":
+                continue
+            if type(value) not in (int, str):
+                return None
+            if isinstance(value, str) and not _literal(value) and value != example.get(
+                    {"database": "dbname", "pass": "password"}.get(key, key)):
+                return None
+
+        def resolve(key: str, variable: str, default: str = "") -> str:
+            value = out.get(key, out.get("database") if key == "dbname" else default)
+            if value == example[key]:
+                value = env.get(variable, default)
+            if key == "port" and type(value) is int:
+                value = str(value)
+            return value if (_literal(value) and value.isprintable() and "{" not in value and "}" not in value
+                             and "DBT_ENV_SECRET_" not in value) else ""
+
+        host, user = resolve("host", "DBT_PG_HOST"), resolve("user", "DBT_PG_USER")
+        db, port = resolve("dbname", "DBT_PG_DATABASE"), resolve("port", "DBT_PG_PORT", "5432")
+        schema = resolve("schema", "DBT_PG_SCHEMA", "dbt_" + target.profile) if "schema" in out else ""
+        sslmode = resolve("sslmode", "DBT_PG_SSLMODE")
+        if (not all((host, user, db, schema)) or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535
+                or "," in host or "=" in db or "://" in db or "sslmode" in out and not sslmode):
+            return None
+        return PostgresRoute(host, port, db, user, schema, sslmode, stamp)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+def verify_postgres_route(target: DbtTarget | None, route: PostgresRoute | None, source, connection,
+                          *, qualified: bool = False) -> None:
+    if (target is None or route is None or source.kind != "postgres-live" or source.con is not connection
+            or connection is None or getattr(connection, "closed", False) or postgres_route(target, os.environ) != route):
+        raise DbtError("Read unavailable: the verified PostgreSQL profile or destination changed or is unknown.")
+    info = getattr(connection, "info", None)
+    identity = (getattr(info, "host", None), str(getattr(info, "port", None)),
+                getattr(info, "dbname", None), getattr(info, "user", None))
+    if ((route.host, route.port, route.database, route.user) != identity
+            or not qualified and route.schema != source.default_schema):
+        raise DbtError("Read unavailable: the native connection must match the verified dbt destination.")
 
 
 @dataclass(frozen=True)

@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
+from weakref import ref
 
 from rich.measure import Measurement
 from rich.style import Style
@@ -23,6 +26,7 @@ from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Select, Static, Tree
 
+from .plans import ESTIMATES, KEYS, QUALS, PlanComparison, PlanSnapshot
 from .session import ResultPage, RunOutcome, Session
 
 MIN_COLUMN_WIDTH = 4
@@ -41,12 +45,10 @@ def result_cell(value: object) -> ResultText:
                       no_wrap=True, overflow="ellipsis")
 
 
-_PLAN_QUALS = ("Filter", "Index Cond", "Recheck Cond", "Hash Cond", "Merge Cond", "Join Filter",
-               "One-Time Filter", "TID Cond", "TID Range Cond", "Run Condition")
 _PLAN_WHITESPACE = str.maketrans({"\n": r"\n", "\r": r"\r", "\t": r"\t"})
 
 
-def _plan_label(node: dict) -> Text:
+def _plan_label(node: dict, actual: bool) -> Text:
     label = Text(node["Node Type"], style="bold")
     if join := node.get("Join Type"):
         label.append(f" · {join} join")
@@ -60,11 +62,23 @@ def _plan_label(node: dict) -> Text:
     if subplan := node.get("Subplan Name"):
         label.append(f" · {subplan}")
     label.plain = label.plain.translate(_PLAN_WHITESPACE)
-    label.append(f'  rows={node["Plan Rows"]:,}  cost={node["Startup Cost"]:,.2f}..{node["Total Cost"]:,.2f}', "dim")
+    if "Plan Rows" in node:
+        label.append(f'  rows={node["Plan Rows"]:,}', "dim")
+    if "Startup Cost" in node and "Total Cost" in node:
+        label.append(f'  cost={node["Startup Cost"]:,.2f}..{node["Total Cost"]:,.2f}', "dim")
+    if actual:
+        if node.get("Actual Loops") == 0:
+            label.append("  never executed (loops=0)")
+        elif "Actual Rows" in node and "Actual Loops" in node:
+            label.append(f'  actual rows/loop={node["Actual Rows"]:,}  loops={node["Actual Loops"]:,}')
+            if "Actual Total Time" in node:
+                label.append(f'  actual time/loop={node["Actual Total Time"]:,} ms')
+        else:
+            label.append("  actual metrics not reported")
     return label
 
 
-class PlanTree(Tree[None]):
+class PlanTree(Tree[tuple[tuple[int, ...], dict]]):
     """An in-memory view of the engine's bounded EXPLAIN (FORMAT JSON) result."""
 
     DEFAULT_CSS = "PlanTree { height: 1fr; }"
@@ -75,29 +89,112 @@ class PlanTree(Tree[None]):
         Binding("end", "scroll_end", "Last plan line", show=False),
         Binding("left", "scroll_left", "Scroll plan left", show=False),
         Binding("right", "scroll_right", "Scroll plan right", show=False),
+        Binding("ctrl+c,super+c", "copy_plan", "Copy raw plan JSON"),
+        Binding("p", "pin_plan", "Pin estimate"),
+        Binding("c", "compare_plan", "Compare estimates"),
+        Binding("a", "review_node", "Review node attachment"),
     ]
 
-    def show_plan(self, result: dict) -> None:
+    _current: PlanSnapshot | None = None
+    _pinned: PlanSnapshot | None = None
+    _comparison: PlanComparison | None = None
+    _generation = 0
+
+    def clear_plans(self) -> None:
+        if self._comparison is not None:
+            self._comparison.discard()
+            self._comparison = None
+        self._current = self._pinned = None
+        self._generation += 1
+        self.root.remove_children()
+        self.root.set_label(Text("No plan"))
+
+    def show_plan(self, result: dict, *, source_key: str, source_label: str) -> None:
+        if self._pinned is not None and self._pinned.source_key != source_key:
+            self.clear_plans()
+        self._generation += 1
+        self._current = None
         root = self.root
         root.remove_children()
         if result["truncated"]:
             root.set_label(Text(f'The plan exceeded {result["plan_limit"]:,} characters and was withheld in full.'))
             root.allow_expand = False
         else:
-            root.set_label(Text("Estimated plan · ANALYZE off · costs in planner units", style="bold"))
+            actual = bool(result.get("imported_actual"))
+            self._current = PlanSnapshot(source_key, source_label, result["raw_json"], actual)
+            kind = ("Imported actual plan · origin unverified" if actual else
+                    "Estimated plan · ANALYZE off · costs in planner units")
+            root.set_label(Text(f"{kind} · workspace: {source_label}", style="bold"))
             root.allow_expand = True
             root.expand()
-            pending = [(root, item["Plan"]) for item in reversed(result["plan"])]
+            pending = []
+            for i in reversed(range(len(result["plan"]))):
+                item = result["plan"][i]
+                pending.append((root, (i,), item["Plan"]))
+            if actual:
+                for i, item in enumerate(result["plan"], 1):
+                    if "Execution Time" in item:
+                        root.add_leaf(Text(f'Statement {i} · reported execution time: {item["Execution Time"]:,} ms'))
             while pending:
-                parent, plan = pending.pop()
+                parent, path, plan = pending.pop()
                 children = plan.get("Plans", ())
-                quals = [(name, plan[name]) for name in _PLAN_QUALS if name in plan]
-                node = parent.add(_plan_label(plan), expand=True, allow_expand=bool(children or quals))
-                for name, expression in quals:
+                details = [(key, plan[key]) for key in QUALS if key in plan]
+                details.extend((key, ", ".join(plan[key])) for key in KEYS if key in plan)
+                if "Grouping Sets" in plan:
+                    details.append(("Grouping Sets", json.dumps(plan["Grouping Sets"], ensure_ascii=False)))
+                node = parent.add(_plan_label(plan, actual), (path, plan), expand=True,
+                                  allow_expand=bool(children or details))
+                for name, expression in details:
                     node.add_leaf(Text.assemble((f"{name}: ", "dim"), expression.translate(_PLAN_WHITESPACE)))
-                pending.extend((node, child) for child in reversed(children))
+                pending.extend((node, (*path, i), children[i]) for i in reversed(range(len(children))))
         self.cursor_line = 0
         self.scroll_home(animate=False, immediate=True)
+
+    def action_copy_plan(self) -> None:
+        if self._current is None:
+            self.notify("No complete plan to copy.", severity="warning")
+            return
+        self.app.copy_to_clipboard(self._current.raw)
+        self.notify("Copied raw plan JSON.")
+
+    def action_pin_plan(self) -> None:
+        if self._current is None or self._current.actual:
+            self.notify("Only a complete estimated plan can be pinned.", severity="warning")
+            return
+        self._pinned = self._current
+        self.notify("Estimate pinned for this source.")
+
+    def action_compare_plan(self) -> None:
+        if self._pinned is None or self._current is None:
+            self.notify("Pin an estimate and capture a plan to compare.", severity="warning")
+            return
+        try:
+            changes = self._pinned.compare(self._current)
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return
+        self._comparison = PlanComparison(self._current.source_label, changes)
+        self.app.push_screen(self._comparison, self._comparison_closed)
+
+    def _comparison_closed(self, _result: None) -> None:
+        self._comparison = None
+
+    def action_review_node(self) -> None:
+        from .evidence import review_plan_node
+
+        if self._current is None or self._current.actual or not self.cursor_node or not self.cursor_node.data:
+            self.notify("Select a node from a captured estimate.", severity="warning")
+            return
+        path, node = self.cursor_node.data
+        tree, generation = ref(self), self._generation
+
+        def current() -> bool:
+            owner = tree()
+            return owner is not None and owner.is_mounted and owner._generation == generation
+
+        review_plan_node(self.app, node_path=path, node_type=node["Node Type"],
+                         plan_revision=sha256(self._current.raw.encode()).hexdigest(), current=current,
+                         metrics={k: node[k] for k in ESTIMATES if k in node})
 
 
 @dataclass(frozen=True)
@@ -107,6 +204,33 @@ class ResultSnapshot:
     total: int
     selected: tuple[int, ...]
     page: ResultPage | None = None
+
+
+class _FindBuffer(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    _FindBuffer { align: center middle; }
+    _FindBuffer Vertical { width: 62; max-width: 95%; height: auto; border: thick $primary; background: $surface; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, query: str) -> None:
+        super().__init__()
+        self._query = query
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Find in captured cells · current buffer only")
+            yield Input(self._query, placeholder="Search text", id="buffer-query")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    @on(Input.Submitted)
+    def _submit(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class ResultsTable(DataTable):
@@ -139,6 +263,9 @@ class ResultsTable(DataTable):
         Binding("ctrl+a", "select_all_rows", "Select buffered rows", show=False),
         Binding("escape", "clear_selection", "Clear selection", show=False),
         Binding("ctrl+c,super+c", "copy_selection", "Copy selection", show=False),
+        Binding("ctrl+f", "find_buffer", "Find in captured rows", show=False),
+        Binding("f3", "find_match(1)", "Next captured match", show=False),
+        Binding("shift+f3", "find_match(-1)", "Previous captured match", show=False),
     ]
 
     def __init__(self, *args, session: Session | None = None, **kwargs) -> None:
@@ -147,6 +274,8 @@ class ResultsTable(DataTable):
         self.raw_rows: tuple[tuple[object, ...], ...] = ()
         self.result_total = 0
         self._page: ResultPage | None = None
+        self._find_text = ""
+        self._buffer_revision = 0
         self.selected_rows: set[int] = set()
         self._cell_bounds: tuple[int, int, int, int] | None = None
         self._range_anchor: Coordinate | None = None
@@ -164,6 +293,8 @@ class ResultsTable(DataTable):
     def show_result(self, outcome: RunOutcome) -> None:
         """Replace the grid and its raw buffer, resetting selection and cursor."""
         self.clear(columns=True)
+        self._find_text = ""
+        self._buffer_revision += 1
         self.raw_columns = tuple(outcome.columns) if not outcome.error else ()
         self.raw_rows = tuple(tuple(row) for row in outcome.rows) if self.raw_columns else ()
         self.result_total = outcome.total if self.raw_columns else 0
@@ -180,6 +311,44 @@ class ResultsTable(DataTable):
         for index, row in enumerate(self.raw_rows):
             self.add_row(*(result_cell(value) for value in row), label=str(self.page_offset + index + 1))
         self.move_cursor(row=0, column=0)
+
+    def action_find_buffer(self) -> None:
+        if not self.raw_rows:
+            self.notify("No captured rows to search.", severity="warning")
+            return
+        revision = self._buffer_revision
+
+        def search(text: str | None) -> None:
+            if text is not None and self.is_mounted and self._buffer_revision == revision:
+                self._find_text = text
+                if text:
+                    self._find_match(1, include_cursor=True)
+
+        self.app.push_screen(_FindBuffer(self._find_text), search)
+
+    def action_find_match(self, direction: int) -> None:
+        if self._find_text:
+            self._find_match(direction, include_cursor=False)
+        else:
+            self.action_find_buffer()
+
+    def _find_match(self, direction: int, *, include_cursor: bool) -> None:
+        columns = len(self.raw_columns)
+        count = columns * len(self.raw_rows)
+        start = self.cursor_row * columns + self.cursor_column + (0 if include_cursor else direction)
+        query = self._find_text.casefold()
+        for step in range(count):
+            row, col = divmod((start + step * direction) % count, columns)
+            value = self.raw_rows[row][col]
+            if query in ("NULL" if value is None else str(value)).casefold():
+                self._extending = True  # Navigating a match doesn't replace a copy/export range.
+                try:
+                    self.move_cursor(row=row, column=col, animate=False)
+                finally:
+                    self._extending = False
+                self.notify(f"Captured match · row {self.page_offset + row + 1:,}, column {col + 1:,}")
+                return
+        self.notify("No matching cell in the captured buffer.")
 
     def _selection_caption(self) -> None:
         if self._cell_bounds is not None:

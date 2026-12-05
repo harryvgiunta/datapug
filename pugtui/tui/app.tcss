@@ -279,6 +279,36 @@ Tabs Tab:disabled {
     offset: 0 1;
 }
 
+#native-destination, #dbt-destination {
+    height: auto;
+    max-height: 2;
+    padding: 0 1;
+    text-overflow: ellipsis;
+    background: $panel;
+    color: $foreground;
+}
+#native-destination.guarded-destination, #dbt-destination.guarded-destination {
+    color: $text-warning;
+    text-style: bold reverse;
+}
+
+#body.medium-explorer #explorer-slot { max-width: 25%; }
+#body.wide-compare #explorer-slot { max-width: 24; }
+#body.compact-workspace #dbt-compile-split { layout: vertical; }
+#body.compact-workspace #dbt-compiled-pane { border-left: none; border-top: solid $primary; }
+#body.compact-workspace #explorer-slot, #body.compact-workspace #assistant-slot {
+    width: 1fr !important;
+}
+#body.compact-workspace #source-select { max-width: 27; }
+#body.compact-workspace #result-tabs ContentTabs,
+#body.compact-workspace #result-tabs Tab {
+    height: 1;
+    border: none;
+}
+#body.compact-workspace ResultsTable { border: none; }
+#dbt-report-text { height: 1fr; border: none; }
+#result-tabs TabPane { padding: 0; }
+
 
 /* -- body --------------------------------------------------------------- */
 
@@ -328,6 +358,20 @@ Tabs Tab:disabled {
 #explorer-tabs, #explorer-tabs ContentSwitcher, #tab-schema, #tab-pages, #tab-functions, #tab-dbt {
     height: 1fr;
     padding: 0;
+}
+
+/* All four Explorer labels fit in 26 columns; a user-narrowed rail still scrolls. */
+#explorer-slot ContentTabs { height: 2; }
+#explorer-slot ContentTabs Tab {
+    height: 1;
+    padding: 0;
+    border: none;
+    margin: 0 0 0 1;
+}
+#explorer-slot ContentTabs Tab:first-child { margin-left: 0; }
+#explorer-slot ContentTabs > #tabs-scroll {
+    overflow: auto hidden;
+    scrollbar-size-horizontal: 1;
 }
 
 DbtExplorer { height: 1fr; }

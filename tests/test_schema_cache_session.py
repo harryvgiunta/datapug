@@ -10,7 +10,7 @@ import pytest
 
 from pugtui.completion.engine import complete
 from pugtui.engine import add_parquet_source, close_source, execute_sql
-from pugtui.schema_cache import SchemaCacheStore
+from pugtui.schema_cache import SchemaCacheStore, capture_schema
 from pugtui.sql import relation_name
 from pugtui.tui.session import Session
 from tests.test_native_engine import postgres_source
@@ -216,6 +216,11 @@ def test_postgres_transactions_temp_objects_and_new_session_cache(postgres_sourc
         session = Session({postgres_source.id: postgres_source}, data_dir=tmp_path / "state")
         key = session.source_key()
         remember_workspace(session)
+        # Direct engine execution invalidated the connect-time discovery. A
+        # new Session cannot claim it as a fresh, durable catalog.
+        assert capture_schema(postgres_source) is None
+        assert not session._schema_cache.path.exists()
+        session.reload_schema(postgres_source)
         before = session._schema_cache.path.read_bytes()
         assert session.run("BEGIN", record=False).ok
         assert session.run(f"CREATE TABLE {table}(id INTEGER)", record=False).ok
@@ -231,6 +236,14 @@ def test_postgres_transactions_temp_objects_and_new_session_cache(postgres_sourc
         candidates = complete("data", 4, restored.schema, dialect="postgres").items
         assert any(item.table == table and item.insert.startswith("SELECT  FROM ") for item in candidates)
         assert not restored.source_connected()
+        assert session.run(f'SET search_path TO "{namespace}"', record=False).ok
+        assert session.schema.table_by_name('dataset_symbol').name == table
+        saved = session._schema_cache.path.read_bytes()
+        execute_sql(postgres_source, 'RESET search_path')
+        session.refresh_schema()  # In-memory rebuild; no native discovery.
+        assert session.schema.table_by_name('dataset_symbol') is None
+        session.cache_source_schema(postgres_source)
+        assert session._schema_cache.path.read_bytes() == saved
         assert session.run(f"DROP TABLE {table}", record=False).ok
         final = Session(data_dir=tmp_path / "state")
         assert final.schema.table_by_name(table) is None

@@ -10,7 +10,7 @@ from typing import Literal
 from pugtui.dbt import DbtError, _relative, _safe_root
 from pugtui.dbt_files import DbtFile, DbtFiles, _TREE_LIMIT
 from pugtui.dbt_ignore import DbtIgnore
-from pugtui.dbt_index import _yaml_document
+from pugtui.dbt_index import _yaml_document, reserved_test_directory
 
 _MODEL_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,127}")
 _MODEL_SUFFIXES = {".sql", ".py"}
@@ -44,7 +44,10 @@ class ArtifactFolder:
         roots = project.directories(*ARTIFACT_ROOTS[self.kind])
         if not any(self.path.is_relative_to(root.relative_to(project.root)) for root in roots):
             raise DbtError(f"The selected folder is no longer under a configured {self.kind} path.")
-        return self.path / name.with_suffix(suffix)
+        path = self.path / name.with_suffix(suffix)
+        if self.kind == "test" and reserved_test_directory((project.root / path).parent, roots):
+            raise DbtError("dbt does not discover singular tests under generic/ or fixtures/. Choose another folder.")
+        return path
 
 
 def _check_models(project: DbtFiles, roots: tuple[Path, ...], name: str, ignored: DbtIgnore,
@@ -150,6 +153,18 @@ def project_file_destination(project: DbtFiles, destination: str, *, model: bool
 
     _check_new_name(project, path, roots, ignored, occupied, is_model=is_model)
     return relative
+
+
+def singular_test_destination(project: DbtFiles, destination: str) -> str:
+    path = _create_path(destination)
+    if path.suffix.lower() not in {"", ".sql"} or not _MODEL_NAME.fullmatch(path.stem):
+        raise DbtError("Use a .sql test filename with letters, digits and underscores.")
+    roots = tuple(root.relative_to(project.root) for root in project.directories(*ARTIFACT_ROOTS['test']))
+    if len(path.parts) == 1:
+        project.test_file(path.stem)  # Preserve the cross-root bare-name collision check.
+    root = next((r for r in roots if r in path.parents), roots[0])
+    name = path.relative_to(root) if root in path.parents else path
+    return project_file_destination(project, name.as_posix(), model=False, folder=ArtifactFolder('test', root))
 
 
 def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,

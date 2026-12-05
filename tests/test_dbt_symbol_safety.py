@@ -36,14 +36,14 @@ def test_column_rename_rolls_back_if_a_consumer_cannot_publish(tmp_path, monkeyp
     text = files.read('models/base.sql').text
     plan = plan_column_rename(files, 'models/base.sql', text.index('id'), 'new_id')
     original_report = report.read_bytes()
-    replace = os.replace
+    link = os.link
 
     def failed_consumer(source, destination):
-        if destination == report:
+        if destination == report and source.name != 'captured':
             raise PermissionError('test: consumer is locked')
-        replace(source, destination)
+        return link(source, destination)
 
-    monkeypatch.setattr(os, 'replace', failed_consumer)
+    monkeypatch.setattr(os, 'link', failed_consumer)
     with pytest.raises(DbtError, match='All published changes were rolled back'):
         apply_rename(files, plan)
     assert base.read_bytes() == declaration.encode('utf-8')
@@ -127,7 +127,7 @@ def test_unfinished_qualifier_hint_does_not_mask_other_errors(sql, source):
 
 def test_yaml_alias_budget_precedes_project_and_variable_mapping_construction(tmp_path, monkeypatch):
     from pugtui import dbt
-    from pugtui.dbt_vars import read_project_vars, save_project_vars, validate_run_vars
+    from pugtui.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 
     home = project(tmp_path)
     text = 'name: demo\nbase: &base {a: 1, b: 2}\nvars: {<<: [*base, *base, *base]}\n'
@@ -146,7 +146,7 @@ def test_yaml_alias_budget_precedes_project_and_variable_mapping_construction(tm
         read_project_vars(files)
     before = files.read('dbt_project.yml')
     with pytest.raises(DbtError):
-        save_project_vars(files, before, text)
+        save_project_vars(files, VariableBaseline('dbt_project.yml', before, files.read('vars.yml', missing=True)), text)
     with pytest.raises(DbtError):
         validate_run_vars(text)
     assert files.read('dbt_project.yml') == before

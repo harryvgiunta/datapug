@@ -50,7 +50,7 @@ class _Bindings:
             fields.add(parts[-1])
         return frozenset(fields)
 
-    def error(self, token: exp.Identifier, message: str) -> None:
+    def error(self, token: exp.Expr, message: str) -> None:
         start, end = token.meta_get('start'), token.meta_get('end')
         if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end:
             self.problems.append((start, end + 1, message))
@@ -124,9 +124,44 @@ class _Bindings:
             if isinstance(node, exp.Identifier) and fields is not None and self.key(node) not in fields:
                 self.error(node, f'Unknown target column: {node.name}')
 
+    def duplicate_target(self, target: exp.Expr, seen: set[str]) -> None:
+        # SQLite accepts repeated INSERT columns and repeated SET assignments.
+        # Distinct subscripts or composite fields may share their base column in PG.
+        if self.dialect == 'sqlite':
+            return
+        if isinstance(target, exp.Column) and len(target.parts) == 1:
+            target = target.this
+        if isinstance(target, exp.Identifier):
+            name = self.key(target)
+            if name in seen:
+                self.error(target, f'Duplicate target column: {target.name}')
+            seen.add(name)
+
+    def insert_width(self, targets: list[exp.Expr], values: exp.Expr | None) -> None:
+        # No implicit catalog width: PostgreSQL permits trailing columns to default.
+        if not isinstance(values, exp.Values) or not targets or not values.expressions:
+            return
+        row = values.expressions[0]
+        if not isinstance(row, exp.Tuple) or not all(isinstance(t, exp.Identifier) for t in targets):
+            return
+        cells = row.expressions
+        if len(cells) == len(targets) or not all(isinstance(c, (exp.Literal, exp.Null, exp.Boolean)) for c in cells):
+            return
+        # Nonuniform VALUES rows are already diagnosed by the projection checker.
+        if any(not isinstance(r, exp.Tuple) or len(r.expressions) != len(cells) for r in values.expressions[1:]):
+            return
+        token = cells[len(targets)] if len(cells) > len(targets) else targets[len(cells)]
+        message = f'INSERT has {len(targets)} target columns but {len(cells)} values per row.'
+        if span := token.meta_get('width_span'):
+            self.problems.append((*span, message))
+        else:
+            self.error(token if token.meta_get('start') is not None else targets[-1], message)
+
     def assignments(self, node: exp.Expr, fields: _Fields, scope: _Scope) -> None:
+        seen: set[str] = set()
         for item in node.expressions:
             if isinstance(item, exp.EQ):
+                self.duplicate_target(item.this, seen)
                 self.target_field(item.this, fields)
                 self.value(item.expression, scope)
 
@@ -238,8 +273,11 @@ class _Bindings:
             self.assignments(stmt, fields, scope)
         elif isinstance(stmt, exp.Insert):
             if isinstance(stmt.this, exp.Schema):
+                seen: set[str] = set()
                 for item in stmt.this.expressions:
+                    self.duplicate_target(item, seen)
                     self.target_field(item, fields)
+                self.insert_width(stmt.this.expressions, stmt.expression)
             self.value(stmt.expression, {})  # The INSERT target is not a source of its input.
             conflict = stmt.args.get('conflict')
             if isinstance(conflict, exp.OnConflict):
@@ -276,6 +314,9 @@ class _Bindings:
             elif self.dialect == 'sqlite':
                 # SQLite RETURNING resolves target qualifiers by the original table name.
                 visible = target | {self.key(dest.this): fields}
+            elif self.dialect == 'duckdb':
+                # USING/FROM sources are visible to the action, not its RETURNING list.
+                visible = target
             for item in returning.expressions:
                 self.value(item, visible)
 

@@ -60,6 +60,122 @@ class DbtFile:
     bom: bool = False
 
 
+def _same_entry(path: Path, expected: os.stat_result) -> bool:
+    actual = path.lstat()
+    # POSIX rename/link updates ctime; on Windows ctime can be the creation time.
+    return (os.path.samestat(actual, expected) and actual.st_mode == expected.st_mode
+            and actual.st_mtime_ns == expected.st_mtime_ns and actual.st_size == expected.st_size)
+
+
+def _discard(held: Path, *, captured: bool = False) -> None:
+    try:
+        held.unlink(missing_ok=True)
+        if captured:
+            held.parent.rmdir()
+    except OSError:
+        pass  # A private staging artifact is not a public project input.
+
+
+class _RecoveryError(DbtError):
+    """A failed publication retained private files whose paths must reach the caller."""
+
+
+def _restore(project: DbtFiles, relative: str, held: Path) -> None:
+    """Restore only into a vacant name. On failure the private entry is recovery data."""
+    try:
+        _safe_root(project.root)
+        target = project.editable_path(relative)
+        project._path(held.parent.relative_to(project.root).as_posix())
+        if os.name == 'nt' and not stat.S_ISREG(held.lstat().st_mode):
+            held.rename(target)  # Windows refuses occupied targets, including directories.
+            held.parent.rmdir()
+            return
+        if held.is_symlink():
+            os.link(held, target, follow_symlinks=False)
+        else:
+            os.link(held, target)  # POSIX rename would overwrite an occupied target.
+        if not os.path.samestat(held.lstat(), target.lstat()):
+            raise DbtError(f'{relative} changed during restoration.')
+        _discard(held, captured=True)
+    except (DbtError, OSError) as exc:
+        raise _RecoveryError(f'Rollback incomplete: could not restore {relative}; inspect captured entry at '
+                             f'{held.relative_to(project.root).as_posix()}: {exc}') from exc
+
+
+def _capture(project: DbtFiles, relative: str, expected: os.stat_result, before: DbtFile) -> Path:
+    _safe_root(project.root)
+    path = project.editable_path(relative)
+    private = Path(tempfile.mkdtemp(prefix='.pugtui-recovery-', dir=path.parent))
+    held = private / 'captured'
+    try:
+        path.rename(held)  # Only the destination in this private directory is known vacant.
+    except OSError:
+        private.rmdir()
+        raise
+    try:
+        if (not stat.S_ISREG(expected.st_mode) or not _same_entry(held, expected)
+                or project._read_file(held, relative) != before):
+            raise DbtError(f'{relative} changed on disk during capture.')
+    except (DbtError, OSError):
+        _restore(project, relative, held)
+        raise
+    return held
+
+
+@dataclass(frozen=True)
+class _Publication:
+    relative: str
+    original: Path | None
+    staged: Path | None
+    identity: os.stat_result | None
+    after: DbtFile | None
+
+    def check(self, project: DbtFiles) -> None:
+        path = project.editable_path(self.relative)
+        if self.after is None:
+            if not os.path.lexists(path):
+                return
+        elif (_same_entry(path, self.identity) and project.read(self.relative) == self.after
+              and _same_entry(path, self.identity)):
+            return
+        raise DbtError(f'{self.relative} changed on disk after publication.')
+
+    def finish(self) -> None:
+        if self.original is not None:
+            _discard(self.original, captured=True)
+        if self.staged is not None:
+            _discard(self.staged)
+
+    def rollback(self, project: DbtFiles) -> None:
+        held = None
+        try:
+            if self.after is not None:
+                held = _capture(project, self.relative, self.identity, self.after)
+            if self.original is not None:
+                _restore(project, self.relative, self.original)
+            elif os.path.lexists(project.editable_path(self.relative)):
+                raise DbtError('The path was recreated during rollback.')
+        except (DbtError, OSError) as exc:
+            recovery = [p.relative_to(project.root).as_posix() for p in (self.original, held, self.staged)
+                        if p is not None and os.path.lexists(p)]
+            retained = ' Retained: ' + ', '.join(recovery) if recovery else ''
+            raise DbtError(f'{self.relative}: {exc}.{retained}') from exc
+        if held is not None:
+            _discard(held, captured=True)
+        if self.staged is not None:
+            _discard(self.staged)
+
+
+def _rollback_files(project: DbtFiles, published: list[_Publication]) -> list[str]:
+    errors = []
+    for change in reversed(published):
+        try:
+            change.rollback(project)
+        except DbtError as exc:
+            errors.append(str(exc))
+    return errors
+
+
 @dataclass(frozen=True)
 class DbtModel:
     path: str
@@ -147,7 +263,10 @@ class DbtFiles:
         return tuple(sorted(paths, key=str.casefold))
 
     def read(self, relative: str, *, missing: bool = False) -> DbtFile:
-        path = self.editable_path(relative)
+        return self._read_file(self.editable_path(relative), relative, missing=missing)
+
+    @staticmethod
+    def _read_file(path: Path, relative: str, *, missing: bool = False) -> DbtFile:
         try:
             if not stat.S_ISREG(path.stat().st_mode):
                 raise DbtError(f"Not a regular file: {relative}")
@@ -167,45 +286,67 @@ class DbtFiles:
         return DbtFile(text, file_revision(text), data.startswith(b"\xef\xbb\xbf"))
 
     def save(self, relative: str, text: str, expected: str) -> DbtFile:
-        """Replace one file atomically; never clobber a draft's changed disk baseline."""
+        """Publish a draft without overwriting an external editor's intervening save."""
+        identity = self._identity(relative)
         before = self.read(relative, missing=True)
         if before.revision != expected:
             raise DbtError(f"{relative} changed on disk. Review Git Diff or reload before saving.")
         if before.revision and text == before.text:
             return before
-        self._publish(relative, before, _save_bytes(text, before.bom))
-        return DbtFile(text, file_revision(text), before.bom)
-
-    def _publish(self, relative: str, before: DbtFile, data: bytes, *,
-                 expected_identity: os.stat_result | None = None) -> os.stat_result:
-        """Publish validated bytes against the observed disk file; return the published file's identity."""
-        path = self.editable_path(relative)
-        temp = None
+        after = DbtFile(text, file_revision(text), before.bom)
+        change = self._publish(relative, before, after, _save_bytes(text, before.bom), identity)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temp = _stage_bytes(path.parent, data, prefix=".pugtui-")
-            _safe_root(self.root)
-            if self.read(relative, missing=True) != before:
-                raise DbtError(f"{relative} changed on disk while saving; nothing was overwritten.")
-            if expected_identity is not None and not os.path.samestat(expected_identity, path.stat()):
-                raise DbtError(f"{relative} was replaced while saving; nothing was overwritten.")
-            if before.revision:
-                temp.chmod(stat.S_IMODE(path.stat().st_mode))
-                identity = temp.stat()
-                temp.replace(path)
-            else:
-                # Exclusive publication: a concurrent creation cannot be replaced.
-                identity = temp.stat()
-                os.link(temp, path)
+            change.check(self)
+        except (DbtError, OSError) as exc:
+            change.rollback(self)
+            raise DbtError(f'{relative} changed on disk during publication.') from exc
+        change.finish()
+        return after
+
+    def _identity(self, relative: str) -> os.stat_result | None:
+        try:
+            return self.editable_path(relative).lstat()
+        except FileNotFoundError:
+            return None
         except OSError as exc:
-            raise DbtError(f"Could not save {relative}: {exc.strerror or type(exc).__name__}.") from exc
-        finally:
-            if temp is not None:
-                try:
-                    temp.unlink(missing_ok=True)
-                except OSError:
-                    pass  # A hidden temp file does not change whether publication succeeded.
-        return identity
+            raise DbtError(f'Cannot inspect {relative} on disk.') from exc
+
+    def _publish(self, relative: str, before: DbtFile, after: DbtFile | None, data: bytes | None,
+                 identity: os.stat_result | None, *, mode: int | None = None) -> _Publication:
+        """Capture the actual entry, then publish exclusively. Keep originals until commit."""
+        path = self.editable_path(relative)
+        staged = held = output_identity = None
+        try:
+            if bool(before.revision) != (identity is not None):
+                raise DbtError(f'{relative} changed on disk before publication.')
+            if data is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = _stage_bytes(path.parent, data, prefix='.pugtui-')
+                if identity is not None:
+                    mode = stat.S_IMODE(identity.st_mode)
+                if mode is not None:
+                    staged.chmod(mode)
+                output_identity = staged.stat()
+            _safe_root(self.root)
+            if identity is not None:
+                held = _capture(self, relative, identity, before)
+            if staged is not None:
+                os.link(staged, self.editable_path(relative))
+            return _Publication(relative, held, staged, output_identity, after)
+        except (DbtError, OSError) as exc:
+            try:
+                if held is not None:
+                    _restore(self, relative, held)
+            except DbtError as failure:
+                locations = f' Proposed file retained at {staged.relative_to(self.root).as_posix()}.' if staged else ''
+                raise _RecoveryError(f'Could not save {relative}: {exc}. {failure}.{locations}') from exc
+            if staged is not None:
+                if isinstance(exc, DbtError) and identity is not None:
+                    raise _RecoveryError(f'{exc} Proposed file retained at {staged.relative_to(self.root).as_posix()}.') from exc
+                _discard(staged)
+            if isinstance(exc, _RecoveryError):
+                raise
+            raise DbtError(f'Could not save {relative}: {exc}.') from exc
 
     def directories(self, key: str, default: str) -> tuple[Path, ...]:
         if self.config_error:

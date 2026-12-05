@@ -57,10 +57,13 @@ uv build
 ```
 
 To verify installation outside the source tree, install the wheel in `dist/`
-with `uv tool install --python 3.13 <wheel-path>` and run `pugtui --version`
-from another directory. A maintainer's `vX.Y.Z` tag matching `pyproject.toml`
-builds the wheel and source archive, checks the installed launcher, and attaches
-both distributions and `SHA256SUMS` to a GitHub release. It does not publish to PyPI.
+with `uv tool install --python 3.13 <wheel-path>` and launch it from another
+directory with an empty `PUGTUI_DATA_DIR`. For a `vX.Y.Z` release, the tag must
+match `pyproject.toml`. CI runs on the tagged commit, including the pinned
+PostgreSQL job. Release checks the tested SHA, installs the wheel outside the
+checkout, checks `--version` and `--help`, and opens and skips the setup guide
+without connecting. It rechecks the remote tag before publishing the wheel,
+source archive and `SHA256SUMS` to GitHub Releases. It does not publish to PyPI.
 
 For IntelliSense changes, run `uv run --locked pytest -q -m intellisense`.
 This covers native scopes and ranking, dbt argument and suffix edits, and actual
@@ -68,6 +71,18 @@ keystrokes in the Textual editor. The typing traces accept visible items with
 the configured accept key and check the resulting SQL, caret, next popup, and undo behavior.
 The default CI suite collects these same tests. Optional live PostgreSQL cases
 use `PUGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
+
+For an editor latency change, use a small synthetic key-to-render benchmark:
+
+```sh
+uv run --locked python -m benchmarks.completion --authoring --samples 2 --size 16 --model-lines 24 --history 100
+```
+
+It reports p50/p95 for the expected visible completion and the dbt diagnostic,
+alongside wrong first suggestions, false underlines and missed results. It uses
+generated SQL and a linked dbt project, warm and cold catalogs, and an occupied
+source. Report the parameters with the measurements; debounce settings are not
+measured latency, and two samples are a quick check, not a performance baseline.
 
 On pushes and pull requests, CI uses Python 3.13 and `uv sync --locked`.
 It gates the default suite, including Textual Pilot, temporary Parquet, and the
@@ -88,8 +103,9 @@ diagnostics remain enabled for the whole workspace.
 
 The separate PostgreSQL job starts the isolated Compose service, which builds
 the checksummed PostgreSQL 18.7 source using `postgres.Dockerfile` rather than
-depending on a published `postgres:18.7` tag. With `PUGTUI_TEST_POSTGRES_DSN` set
-to your own **isolated test database**, run the same PostgreSQL-focused selection:
+depending on a published `postgres:18.7` tag. CI checks that the running server
+reports `server_version_num = 180007` before testing. To run the same selection
+locally, set `PUGTUI_TEST_POSTGRES_DSN` to your own **isolated test database**:
 
 ```sh
 uv run --locked pytest -q -m postgres

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import psycopg
 
-from pugtui.sql import SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, statement_spans
+from pugtui.sql import PgVisibility, SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, statement_spans
 
 from .datasources import (
     DataSource, EngineError, _discard_connection, _postgres_disconnected, _safe_error,
@@ -116,7 +116,13 @@ def _observable_insert_returning(tokens):
 
 
 def _pg_catalog_change(first, words, tokens):
-    if first in _CATALOG_COMMANDS or first in {"REINDEX", "DISCARD"}:
+    if first in _CATALOG_COMMANDS or first in {"REINDEX", "DISCARD", "EXECUTE"} or words[:2] == ['PREPARE', 'TRANSACTION']:
+        return True
+    if first in {'SET', 'RESET'}:
+        return any(t.kind in {'word', 'quoted_identifier'} and t.text.strip('"').lower() in
+                   {'search_path', 'schema', 'role', 'authorization', 'all'} for t in tokens)
+    if any(t.text == '(' and i and tokens[i - 1].kind in {'word', 'quoted_identifier'}
+           and tokens[i - 1].text.strip('"').lower() == 'set_config' for i, t in enumerate(tokens)):
         return True
     if first not in {"SELECT", "WITH"} or "INTO" not in words:
         return False
@@ -217,17 +223,18 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, submit):
         return columns, dtypes, rows, total, status, fields, ""
 
 
-def _pg_explain(con, sql, submit):
+def _pg_explain(con, sql, submit, *, verbose):
     from psycopg.types.string import TextLoader
 
     # EXPLAIN is not valid in DECLARE CURSOR. libpq buffers this single JSON
     # cell; bound it before JSON decoding and never publish a partial plan tree.
     with con.cursor() as cursor:
         cursor.adapters.register_loader("json", TextLoader)
-        submit(cursor.execute, sql, prefix="EXPLAIN (FORMAT JSON, ANALYZE FALSE) ", prepare=False)
+        prefix = "EXPLAIN (FORMAT JSON, ANALYZE FALSE, VERBOSE TRUE) " if verbose else "EXPLAIN (FORMAT JSON, ANALYZE FALSE) "
+        submit(cursor.execute, sql, prefix=prefix, prepare=False)
         text = cursor.fetchone()[0]
     truncated = len(text) > _PLAN_CHARS
-    return {"plan": None if truncated else json.loads(text),
+    return {"plan": None if truncated else json.loads(text), "raw_json": None if truncated else text,
             "truncated": truncated, "plan_limit": _PLAN_CHARS}
 
 
@@ -314,7 +321,7 @@ def prepare_sql(source: DataSource, sql: str, *, timeout=30.0) -> None:
     _execute_statement(source, sql, max_rows=1, readonly=True, timeout=timeout, prepare_only=True)
 
 
-def explain_sql(source: DataSource, sql: str, *, timeout=30.0) -> dict:
+def explain_sql(source: DataSource, sql: str, *, timeout=30.0, verbose=False) -> dict:
     """Return a bounded PostgreSQL JSON estimate, never EXPLAIN ANALYZE.
 
     Planning can evaluate immutable functions; the ordinary read-only guards
@@ -322,10 +329,10 @@ def explain_sql(source: DataSource, sql: str, *, timeout=30.0) -> dict:
     """
     if source.kind != "postgres-live":
         raise EngineError("Query plans are available only for connected PostgreSQL sources")
-    return _execute_statement(source, sql, max_rows=1, readonly=True, timeout=timeout, explain=True)
+    return _execute_statement(source, sql, max_rows=1, readonly=True, timeout=timeout, explain=True, verbose=verbose)
 
 
-def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=False, prepare_only=False,
+def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=False, verbose=False, prepare_only=False,
                        offset=0, page_reads=False, csv_writer=None):
     cap = _row_limit(max_rows)
     if type(offset) is not int or not 0 <= offset <= 2**63 - 1 or (offset and not readonly):
@@ -444,7 +451,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     source._transaction = True
             if prepare_only or explain:
                 if explain:
-                    result = _pg_explain(source.con, sql, submit)
+                    result = _pg_explain(source.con, sql, submit, verbose=verbose)
                 else:
                     # Fixed EXPLAIN, never caller-supplied options or ANALYZE.
                     if source.kind == "postgres-live":
@@ -514,6 +521,9 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
             if expired.is_set() and (pg is None or readonly):
                 raise EngineError("Query deadline exceeded")
             schema_changed = not readonly and catalog_change
+            if pg is not None and schema_changed:
+                source.pg_visibility = PgVisibility()
+                source._pg_transient_catalog = True  # Only a successful rediscovery can be saved.
             return {"columns": columns, "dtypes": dtypes, "rows": rows, "total": total,
                     "ms": (perf_counter() - started) * 1000, "sql": sql,
                     "status": status, "schema_changed": schema_changed, "pageable": pageable,
@@ -563,6 +573,8 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 # Keep the last known user state in case libpq reports UNKNOWN
                 # by the next Run (e.g. idle_in_transaction_session_timeout).
                 source._transaction = transaction_open(source)
+                if source.con.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+                    source.pg_visibility = PgVisibility()
 
 
 def _registered_table(source, table):

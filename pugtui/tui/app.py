@@ -64,9 +64,9 @@ from pugtui.dbt_rename import DbtRenamePlan
 from pugtui.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                          discover_dbt_project, prepare_dbt_run)
 from pugtui.dbt_source_edits import validate_source_path
-from pugtui.dbt_vars import PROJECT_YAML
+from pugtui.dbt_vars import PROJECT_YAML, VARS_YAML
 from pugtui.engine import POSTGRES_VERSION, DataSource, postgres_definition
-from pugtui.sql import ColumnDef, SqlError, format_parameters, line_column
+from pugtui.sql import ColumnDef, SqlError, format_parameters, line_column, statement_at
 from pugtui.themes import COZY_PASTEL
 from pugtui.yaml_form import YamlFormError
 
@@ -75,32 +75,35 @@ from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_group
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
 from .dbt import (DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen, DbtRunOptions,
-                  DbtModelScopeScreen, DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
-from .dbt_authoring import DbtAuthoring
+                  DBTScreen, DbtModelScopeScreen, DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
+from .dbt_authoring import DbtAuthoring, DbtProblems
 from .dbt_investigation import InvestigationScreen
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen
+from .dreams import DreamInbox
 from .editing import CursorPosition, adjust_sql_indent
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .palette import CommandPalette, EditorPane
+from .problems import ProblemsDock
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .query_editor import QueryTextArea
-from .query_toolbar import QueryActions, QueryToolbar, RunMode, WorkspaceSelectOverlay
+from .query_toolbar import QueryActions, QueryToolbar, RunMode, WorkspaceSelectOverlay, execution_destinations
 from .page_details import CopyPageScreen, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .session import ExplainQueryError, RunOutcome, Session
-from .settings import CompletionKeyScreen, SettingsScreen, binding_tooltip
+from .settings import AIProviderScreen, CompletionKeyScreen, DefaultRowsScreen, SettingsScreen, binding_tooltip
+from .setup_guide import GuidePageName, SetupGuide
 from .fn import FnEditor, FnExplorer, HINT as FUNCTION_HINT
-from .layout import PaneSplitter
+from .layout import PaneSplitter, WorkspaceLayout
 from .yaml_form import YamlForm
 from .splash import PugSplash
 
 
-KEY_HINTS = "ctrl+enter run · F8 cancel · ctrl+f find · ctrl+k SQL preview · ctrl+space complete · F4 AI complete · ctrl+comma settings · \\ actions · ctrl+q quit"
+KEY_HINTS = "Alt+1 Explorer · Alt+2 Editor/Output · Ctrl+Enter native SQL · F8 cancel · Ctrl+F find · Ctrl+Space complete · F4 AI complete · Ctrl+, settings · \\ actions"
 T = TypeVar("T")
 
 
@@ -324,8 +327,11 @@ class PugTUIApp(App):
     BINDINGS = [
         Binding("ctrl+q", "back_or_quit", "Back / Quit", show=False),
         Binding("ctrl+j", "conversations", "Conversations", priority=True),
+        Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False),
+        Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False),
         Binding("ctrl+enter", "run_or_chat", "Run", priority=True),
         Binding("f5", "run", "Run", priority=True, show=False),
+        Binding("ctrl+shift+enter", "run_statement", "Run native statement at caret", priority=True, show=False),
         Binding("shift+f5", "run(True)", "Read-only page", priority=True),
         Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True),
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False),
@@ -351,6 +357,7 @@ class PugTUIApp(App):
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
         Binding("f12", "dbt_definition", "Open relation definition", show=False),
+        Binding("alt+f12", "dbt_compiled_counterpart", "Go to source / compiled counterpart", priority=True, show=False),
         Binding("shift+f12", "dbt_references", "Find dbt references", show=False),
         Binding("f2", "dbt_rename", "Rename dbt model", show=False),
         Binding("shift+f2", "dbt_rename_column", "Rename dbt output column", show=False),
@@ -359,10 +366,12 @@ class PugTUIApp(App):
         Binding("ctrl+comma", "settings", "Settings", priority=True),
     ]
 
-    def __init__(self, session: Session | None = None, *, show_opening: bool = False, **kwargs) -> None:
+    def __init__(self, session: Session | None = None, *, show_opening: bool = False,
+                 start_setup: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session if session is not None else Session()
-        self._opening = PugSplash() if show_opening and self.session.entry_screen else None
+        self._guide_on_startup = start_setup or (show_opening and self.session.offer_setup_guide)
+        self._opening = PugSplash() if show_opening and not self._guide_on_startup and self.session.entry_screen else None
         self.update_keymap(self.session.completion_keys)
         self.register_theme(COZY_PASTEL)
         self.theme = self.session.theme
@@ -378,6 +387,8 @@ class PugTUIApp(App):
         self._dbt_autosave_text = ""
         self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
+        self.workspace_layout = WorkspaceLayout(self)
+        self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
         self.inline_git: InlineGit | None = None
         self._compiled_dbt: _CompiledDbt | None = None
@@ -456,6 +467,8 @@ class PugTUIApp(App):
     # -- layout -------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
+        yield Static("", id="native-destination", markup=False)
+        yield Static("", id="dbt-destination", markup=False)
         with Horizontal(id="body"):
             with ExplorerSlot(id="explorer-slot"):
                 with Horizontal(classes="pane-controls"):
@@ -499,8 +512,6 @@ class PugTUIApp(App):
                                 tooltip="Switch source workspace",
                             )
                             yield Static("", id="source-version", markup=False)
-                        yield Static("", id="native-destination", markup=False)
-                        yield Static("", id="dbt-destination", markup=False)
                         yield PageDetails(self, id="page-details")
                         with Horizontal(id="dbt-file-bar"):
                             badge = Static("dbt project file", id="dbt-file-badge", markup=False)
@@ -538,7 +549,7 @@ class PugTUIApp(App):
                         yield YamlForm(self._apply_yaml_form, id="yaml-form")
                         with Vertical(id="dbt-compiled-pane"):
                             yield Static("", id="dbt-compiled-status", markup=False)
-                            yield TextArea("", read_only=True, soft_wrap=False, id="dbt-compiled-sql")
+                            yield TextArea("", read_only=True, soft_wrap=True, id="dbt-compiled-sql")
                     yield FnEditor(self, id="function-editor")
                 with PaneSplitter("#editor-slot", "height", "editor", min_size=8,
                                   min_remaining=5, id="editor-splitter"):
@@ -566,6 +577,8 @@ class PugTUIApp(App):
                             yield TextArea("", read_only=True, soft_wrap=False, id="sql-text")
                         with TabPane("History", id="tab-history"):
                             yield DataTable(id="history-table", zebra_stripes=True, cursor_type="row")
+                        with TabPane("Problems", id="tab-problems"):
+                            yield ProblemsDock(self)
                     with Horizontal(id="result-pager"):
                         yield Button("← Previous", compact=True, id="result-prev",
                                      tooltip=binding_tooltip(ResultsTable.BINDINGS, "app.result_page(-1)", context="Result focused"))
@@ -639,7 +652,9 @@ class PugTUIApp(App):
         self._queue_workspace_save()
         self._flush_workspace()
         self._refresh_pages()
-        if self._opening is None:
+        if self._guide_on_startup:
+            self._restore_startup_view()  # The guide must own input from the first frame.
+        elif self._opening is None:
             self.call_after_refresh(self._restore_startup_view)
         else:
             self.call_after_refresh(self.set_timer, PugSplash.DURATION, self._dismiss_opening)
@@ -658,6 +673,9 @@ class PugTUIApp(App):
         self._startup_connection_started = True
         if self.session.workspace.get("active_view") == "function":
             self._open_fn(reveal_list=False)
+        if self._guide_on_startup:
+            self.action_setup_guide()
+            return  # Explicit setup must not reconnect a saved target behind the guide.
         source_id = self.session.active_id
         if self.session.source_connected(source_id) or self.session.saved_source_profile(source_id) is None:
             return
@@ -799,6 +817,7 @@ class PugTUIApp(App):
 
     def _prepare_workspace_switch(self) -> None:
         """Capture outgoing widgets before their source or stable identities change."""
+        self.dreams.revoke()
         for palette in self.query(CommandPalette):
             palette.close()
         result_closed = self.session.pane_visibility["results"] and not self.pane_visible("results")
@@ -1072,6 +1091,7 @@ class PugTUIApp(App):
         self._restore_page(page)
         if self.function_mode:
             self.action_workspace()
+        self.workspace_layout.show_editor()
         self.editor.focus()
         self._flush_workspace()
         if not self._autosave_error:
@@ -1183,12 +1203,16 @@ class PugTUIApp(App):
         return self.function_editor.query_one("#fn-body", QueryTextArea) if self.function_mode else self.editor
 
     def _focus_editor(self) -> None:
+        self.workspace_layout.show_editor()
         if self._yaml_form_page is not None and not self.function_mode:
             self.query_one("#yaml-tree", Tree).focus()
         else:
             self.active_sql_editor().focus()
 
     def action_find_sql(self) -> None:
+        if isinstance(self.focused, ResultsTable):
+            self.focused.action_find_buffer()
+            return
         self._open_find(from_toolbar=False)
 
     @on(Button.Pressed, "#open-find")
@@ -1487,6 +1511,7 @@ class PugTUIApp(App):
             if pane_id == tab_id and not self.pane_visible(name):
                 return
         self.query_one("#result-tabs", TabbedContent).active = tab_id
+        self.workspace_layout.show_output()
 
     # -- panes --------------------------------------------------------------
 
@@ -1498,10 +1523,16 @@ class PugTUIApp(App):
 
     @on(Button.Pressed, "#explorer-close")
     def _close_explorer(self) -> None:
+        if self.workspace_layout.compact:
+            self.workspace_layout.close_drawer()
+            return
         if self._hide_explorer():
             self._focus_editor()
 
     def action_dismiss_explorer(self) -> None:
+        if self.workspace_layout.compact:
+            self.workspace_layout.close_drawer()
+            return
         self._hide_explorer()
         self.return_to_query()
 
@@ -1533,6 +1564,7 @@ class PugTUIApp(App):
     def set_pane(self, name: str, visible: bool) -> None:
         """Show or hide one pane; hiding the active tab moves to a visible one."""
         if name == "schema":
+            self.workspace_layout.set_drawer(visible)
             self._sync_layout()
             return
         if name == "ai":
@@ -1576,7 +1608,9 @@ class PugTUIApp(App):
         # never throws away a result the user pinned or a run still holding.
         self.query_one("#result-tabs").display = not self.function_mode and (
             any(self.pane_visible(name) for name in self.TAB_PANES)
-            or ((self._plan_tree is not None or any(tab["source"] == self._workspace_key for tab in self._data_tabs.values()))
+            or ((self._plan_tree is not None or self.workspace_layout.report_open
+                 or self.query_one("#result-tabs", TabbedContent).active == "tab-problems"
+                 or any(tab["source"] == self._workspace_key for tab in self._data_tabs.values()))
                 and not self._results_closed)
         )
         self.query_one("#output-controls").display = self.query_one("#result-tabs").display
@@ -1590,6 +1624,7 @@ class PugTUIApp(App):
         if self._workspace_ready:
             self._refresh_cursor_position()
             self.dbt_authoring.request()
+        self.workspace_layout.apply()
         self.call_after_refresh(self._refresh_splitters)
 
     def _refresh_splitters(self) -> None:
@@ -1597,6 +1632,7 @@ class PugTUIApp(App):
         visible = self.ai_panel.display or self.session.pane_visibility["ai"]
         self.query_one("#assistant-slot").display = visible
         self.query_one("#ai-splitter").display = visible
+        self.workspace_layout.apply()
         self._refresh_pages()
         for splitter in self.query(PaneSplitter):
             if splitter.display:
@@ -1632,6 +1668,9 @@ class PugTUIApp(App):
             self.exit()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if self.screen_stack and isinstance(self.screen, (SetupGuide, GuidePageName)):
+            # Textual implements a modal's Tab and Shift+Tab as app actions.
+            return action in {"focus_next", "focus_previous"}
         if self.screen_stack and isinstance(self.screen, (CompletionKeyScreen, DbtTestScreen, DbtRenameScreen,
                                                           DbtModelScopeScreen, DbtRunScreen, DbtRunOptionsScreen, CopyPageScreen,
                                                           GitStatusScreen, QueryActions)):
@@ -1657,6 +1696,10 @@ class PugTUIApp(App):
         if action == "dbt_references":
             return (self._workspace_ready and self.session.dbt_enabled and bool(self._dbt_home)
                     and not self.function_mode and not self._modal_open() and self.screen.focused is self.editor)
+        if action == "dbt_compiled_counterpart":
+            return (self._workspace_ready and self.session.dbt_enabled and not self.function_mode and not self._modal_open()
+                    and self.query_one("#dbt-compiled-pane").display
+                    and self.focused in (self.editor, self.query_one("#dbt-compiled-sql")))
         if action == "dbt_inspect":
             if not self._workspace_ready or self._modal_open():
                 return False
@@ -1669,6 +1712,9 @@ class PugTUIApp(App):
         if action == "go_to_run_error":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.editor.has_run_highlight)
+        if action == "run_statement":
+            return (self._workspace_ready and not self._modal_open() and not self.function_mode
+                    and self.focused is self.editor and self.editor.file_format == "sql")
         if action == "cancel_operation":
             return (self._connection_progress is not None or self._query_runner.running) and not self._modal_open()
         if action == "indent_sql":
@@ -1677,6 +1723,8 @@ class PugTUIApp(App):
         if action in {"find_sql", "format_sql", "query_sections"}:
             if not self._workspace_ready or self._modal_open():
                 return False
+            if action == "find_sql" and isinstance(self.focused, ResultsTable):
+                return True
             return (self.active_sql_editor().parent.has_focus_within or self.query_one(FindBar).has_focus_within
                     or self.query_one(QueryToolbar).has_focus_within)
         if action in {"close_result_tab", "close_output"}:
@@ -1703,6 +1751,8 @@ class PugTUIApp(App):
 
     def toggle_pane(self, name: str) -> bool | None:
         """Persist and flip one pane; return None if saving failed."""
+        if name == "schema" and self.workspace_layout.compact:
+            return self.workspace_layout.toggle_drawer()
         visible = not self.pane_visible(name)
         panes = {**self.session.pane_visibility, name: visible}
         if not self.update_settings(panes=panes):
@@ -1713,6 +1763,14 @@ class PugTUIApp(App):
     def _modal_open(self) -> bool:
         """True while a modal screen owns the keyboard."""
         return isinstance(self.screen, ModalScreen)
+
+    def action_workspace_drawer(self) -> None:
+        if self._workspace_ready and not self._modal_open():
+            self.action_toggle_schema()
+
+    def action_workspace_surface(self) -> None:
+        if self._workspace_ready and not self._modal_open():
+            self.workspace_layout.toggle_surface()
 
     def _navigation_busy(self, action: str) -> bool:
         # An AI context/tool read owns its connection, not the page stack.
@@ -1765,9 +1823,19 @@ class PugTUIApp(App):
         elif mode == "dbt-preview-cte":
             self.action_dbt_preview_cte()
 
-    def _selected_query(self) -> _QueryInput:
+    def _selected_query(self, *, at_caret: bool = False) -> _QueryInput:
         editor = self.editor
         document = editor.text
+        if at_caret:
+            if self.session.dbt_enabled and has_query_jinja(document, dialect=self.session.dialect,
+                                                           dbt_file=editor.dbt_template):
+                raise SqlError("Switch to the native SQL view before running a statement at the caret.")
+            caret = editor.document.get_index_from_location(editor.cursor_location)
+            bounds = statement_at(document, caret, dialect=self.session.dialect)
+            if bounds is None:
+                raise SqlError("Place the caret inside a SQL statement.")
+            start, end = bounds
+            return _QueryInput(document[start:end], "", start, end)
         if editor.selection.is_empty:
             return _QueryInput(document, self._dbt_query_path, 0, len(document))
         start, end = sorted(editor.document.get_index_from_location(loc) for loc in editor.selection)
@@ -1781,7 +1849,11 @@ class PugTUIApp(App):
         path = self._dbt_query_path if start == 0 and end == len(document) else ""
         return _QueryInput(document[start:end], path, start, end)
 
-    def action_run(self, paged_read: bool | None = None) -> None:
+    def action_run_statement(self) -> None:
+        if not self.function_mode and self.editor.file_format == "sql":
+            self.action_run(at_caret=True)
+
+    def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False) -> None:
         """Capture this submission and reserve the session before dispatching it."""
         if self._modal_open() or self.ai_panel.has_focus_within:
             return
@@ -1802,18 +1874,24 @@ class PugTUIApp(App):
         dbt_home = self._dbt_home
         dbt_preview = self._dbt_preview_key()
         try:
-            query = self._selected_query()
+            query = self._selected_query(at_caret=at_caret)
         except SqlError as exc:
             self._set_status(f"Not executed · {exc}")
             return
         if query.cte is not None:
             paged_read = True
         page, revision = self._document_identity, self.editor.draft_revision
+        receipt = self.dreams.capture()
+
+        def publish(source: DataSource, outcomes: list[RunOutcome]) -> None:
+            self.dreams.native(receipt, source, outcomes)
+            self._publish_run(source, outcomes, query, page, revision)
+
         self.submit_sql(self.session.source, "Query",
                         lambda source, stop: self.session.run_all(query.sql, paged_read=paged_read, cancel_event=stop,
                                                                   source=source, dbt_home=dbt_home, dbt_path=query.dbt_path,
                                                                   dbt_preview=dbt_preview),
-                        lambda source, outcomes: self._publish_run(source, outcomes, query, page, revision))
+                        publish)
 
     def submit_sql(self, source: DataSource, label: str, work: Callable[[DataSource, Event], T],
                    publish: Callable[[DataSource, T], None], *, reconnect: bool = True) -> None:
@@ -1878,6 +1956,22 @@ class PugTUIApp(App):
 
     @on(Button.Pressed, "#refresh-schema")
     def action_refresh_schema(self) -> None:
+        self._refresh_catalog(self.session.source)
+
+    def action_refresh_pg_schema(self) -> None:
+        from .catalog import PgSchemaRefreshScreen
+
+        source = self.session.source
+        if self._modal_open() or source.kind != "postgres-live" or not self.session.source_connected():
+            return
+
+        def selected(namespace: str | None) -> None:
+            if namespace is not None and self.session.source is source and not self._closing:
+                self._refresh_catalog(source, namespace)
+
+        self.push_screen(PgSchemaRefreshScreen(source.default_schema or ""), selected)
+
+    def _refresh_catalog(self, source: DataSource, namespace: str | None = None) -> None:
         def refreshed(source: DataSource, _: None) -> None:
             if self.session.source is not source:
                 return
@@ -1885,8 +1979,8 @@ class PugTUIApp(App):
             self._set_status(f"Schema refreshed · {len(source.datasets)} tables"
                              + (f" · {self.session.metadata_cache_warning}" if self.session.metadata_cache_warning else ""))
 
-        self.submit_sql(self.session.source, "Schema refresh", lambda source, stop: self.session.reload_schema(source),
-                        refreshed)
+        self.submit_sql(source, "Schema refresh", lambda live, stop: self.session.reload_schema(live, namespace=namespace),
+                        refreshed, reconnect=namespace is None)
 
     def action_go_to_run_error(self) -> None:
         if not self.function_mode:
@@ -1961,6 +2055,8 @@ class PugTUIApp(App):
         if self.session.workspace_error:
             self.notify(self.session.workspace_error, title="History could not be saved", severity="error", timeout=15)
         self._open_data_tabs(outcomes[1:])
+        if self.pane_visible("results"):
+            self.workspace_layout.show_output()
         if self.editor.has_run_highlight:
             # Opening Results can shrink the editor viewport.
             self.call_after_refresh(self.editor.reveal_run_error)
@@ -2017,11 +2113,14 @@ class PugTUIApp(App):
         def reveal() -> None:
             if self._plan_tree is not tree or self.session.source is not source:
                 return
-            tree.show_plan(result)
+            tree.show_plan(result, source_key=self.session.source_key(), source_label=source.id)
             self._results_closed = False
             tabs.active = "tab-plan"
             self._fit_result_tabs()
-            self._set_status("Plan withheld · output limit exceeded" if result["truncated"] else "Estimated plan · query not executed")
+            self.workspace_layout.show_output()
+            self._set_status("Plan withheld · output limit exceeded" if result["truncated"] else
+                             "Imported actual plan · local data · origin unverified" if result.get("imported_actual") else
+                             "Estimated plan · query not executed")
             if not self._modal_open():
                 tree.focus()
 
@@ -2255,7 +2354,85 @@ class PugTUIApp(App):
         self.palette.close()
         self.push_screen(SettingsScreen(self))
 
+    def action_setup_guide(self) -> None:
+        if self._closing or not self._workspace_ready or self._modal_open() or self.refuse_busy("Setup guide"):
+            return
+        if self._connection_progress is not None:
+            self._set_status("Setup unavailable while connecting. Finish or cancel the connection first.")
+            return
+        self.palette.close()
+
+        def closed(status: str | None) -> None:
+            if not self._closing and status in {"skipped", "completed"}:
+                self.update_settings(setup_guide=status)
+
+        self.push_screen(SetupGuide(self), closed)
+
+    def open_setup_action(self, action: str, refresh: Callable[[], None]) -> None:
+        """Keep the current step underneath its normal source, project or settings form."""
+        guide = self.screen
+        if not isinstance(guide, SetupGuide) or self._closing or self.refuse_busy("Setup"):
+            return
+
+        def resumed(_=None) -> None:
+            if not self._closing and self.screen is guide:
+                refresh()
+
+        if action in {"postgres", "d1", "parquet"}:
+            def added(source: DataSource | None) -> None:
+                if self._closing:
+                    if source is not None:
+                        release_source(source)
+                    return
+                self._source_added(source)
+                resumed()
+
+            self.push_screen(AddSourceModal(self.session, backend=action), added)
+        elif action == "page-name" and not self.function_mode and self._dbt_file is None:
+            origin = self._workspace_key, self._document_identity
+            details = self.query_one(PageDetails)
+            previous = details.values()["title"]
+
+            def named(title: str | None) -> None:
+                if title is not None and not self._closing:
+                    values = details.values()
+                    if origin != (self._workspace_key, self._document_identity) or values["title"] != previous:
+                        self.notify("The active page or its name changed. Reopen the name field.", severity="warning")
+                    elif title != previous:
+                        self._capture_workspace()
+                        self.save_workspace(page_details={**values, "title": title}, **self._workspace_snapshot)
+                resumed()
+
+            self.push_screen(GuidePageName(previous), named)
+        elif action == "dbt-enable":
+            self.set_dbt_enabled(not self.session.dbt_enabled)
+            resumed()
+        elif action == "dbt-home" and self.session.dbt_enabled:
+            def linked(home: str | None) -> None:
+                if home and not self._closing:
+                    self.show_dbt_explorer()
+                resumed()
+
+            self.push_screen(DBTScreen(self), linked)
+        elif action == "dbt-new":
+            def created(result: tuple[str, str] | None) -> None:
+                self._dbt_setup_completed(result)
+                resumed()
+
+            self.push_screen(DbtSetupScreen(self), created)
+        elif action == "rows":
+            self.push_screen(DefaultRowsScreen(self), resumed)
+        elif action == "provider":
+            self.push_screen(AIProviderScreen(self), resumed)
+        else:
+            menu = {"panes": "menus", "theme": "theme", "keys": "keys", "ai-permissions": "ai"}.get(action)
+            if menu:
+                self.push_screen(SettingsScreen(self, menu=menu), resumed)
+
     def action_new_dbt_project(self) -> None:
+        if isinstance(self.screen, SetupGuide):
+            self.screen.open_step_action("dbt-new")
+            return
         if self._modal_open() or self.refuse_busy("Set up a dbt project"):
             return
         self.palette.close()
@@ -2334,15 +2511,19 @@ class PugTUIApp(App):
         self.query_one(DbtExplorer).refresh_project()
         self._refresh_dbt_destination()
         self._sync_dbt_controls()
+        self.workspace_layout.apply()
 
     @on(Button.Pressed, "#dbt-refresh")
     def _refresh_dbt_destination(self) -> None:
         self._destination_request += 1
         request = self._destination_request
+        previous = self._destination_target
         self._destination_target = None
         self._show_destinations()
         home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
         if not home:
+            if previous is not None:
+                self.dreams.revoke()
             return
         settings = self.session.dbt_target_settings(home)
         def resolve():
@@ -2354,24 +2535,13 @@ class PugTUIApp(App):
             except (DbtError, OSError):
                 target = None
             if request == self._destination_request and not self._closing:
+                if previous != target:
+                    self.dreams.revoke()
                 self._destination_target = target
                 self._show_destinations()
         self.run_worker(read_profile, group="destination", exclusive=True, exit_on_error=False)
 
     def _show_destinations(self) -> None:
-        protected = self.session.native_protected()
-        native = self.query_one("#native-destination", Static)
-        description = self.session.native_destination()
-        native.update(("PROTECTED · READ ONLY · " if protected else "") + f"Native Run (connection): {description}")
-        native.styles.text_style = "bold reverse" if protected else "none"
-        native.display = self.session.dialect == "postgres" or self.session.dbt_enabled
-        dbt = self.query_one("#dbt-destination", Static)
-        dbt.display = self.session.dbt_enabled and bool(self.session.dbt_project_dir)
-        target = self._destination_target
-        blocked = bool(target and target.protection_key in self.session.workspace["protected_dbt_outputs"])
-        destination = target.destination if target else "unknown · schema unknown"
-        dbt.update(("PROTECTED · BLOCKED · " if blocked else "") + f"dbt Run / Preview (profile): {destination}")
-        dbt.styles.text_style = "bold reverse" if blocked else "none"
         self._sync_run_hint()
 
     @on(Select.Changed, "#run-mode")
@@ -2391,6 +2561,7 @@ class PugTUIApp(App):
             run.tooltip = "Link / open PostgreSQL to run native SQL"
         else:
             run.tooltip = ("Guarded read" if protected else "Run SQL") + f" on {self.session.native_destination()}"
+        execution_destinations(self)
 
     def _query_modes(self) -> tuple[str, ...]:
         if self.function_mode:
@@ -2433,6 +2604,7 @@ class PugTUIApp(App):
                 self._connection_progress is not None or self._query_runner.can_cancel), self.action_cancel_operation
         if self.function_mode:
             yield "query-sections", "Fold/Expand All", True, self._fold_all_clicked
+            yield "problems", "Problems", True, self.action_dbt_problems
             return
         if self.editor.has_run_highlight:
             yield "go-to-run-error", "Go to query error", True, self.action_go_to_run_error
@@ -2441,6 +2613,8 @@ class PugTUIApp(App):
             yield "open-ai", "Ask AI", True, self.action_ai
         sql = self.editor.file_format == "sql"
         link = self._dbt_file if self.session.dbt_enabled else None
+        if sql:
+            yield "run-statement", "Run native statement at caret", not busy, self.action_run_statement
         if sql and not self.editor.read_only:
             details = "Hide" if self.query_one(PageDetails).display else "Show"
             yield "page-details-toggle", f"{details} Page Details", True, self._toggle_page_details
@@ -2457,8 +2631,6 @@ class PugTUIApp(App):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
             if sql:
                 yield "dbt-inspect", "Inspect", True, self.action_dbt_inspect
-            if sql or self.editor.file_format == "yaml":
-                yield "dbt-problems-button", "Problems", True, self.action_dbt_problems
         if self._can_edit_yaml():
             view = "raw" if self._yaml_form_page else "form"
             yield "yaml-toggle", f"Switch to YAML {view}", True, self.action_toggle_yaml_form
@@ -2466,6 +2638,82 @@ class PugTUIApp(App):
             yield "dbt-close-file", "Close File", not busy, self.action_close_yaml_file
         if not self._workspace_key.startswith("dbt:") and not self.session.source_connected():
             yield "reconnect-source", "Reconnect", not busy, self._reconnect_active_source
+        yield from self._analysis_actions()
+
+    def _analysis_actions(self):
+        """Commands shared by the Actions menu and backslash palette, bound to this workspace."""
+        session = self.session
+        yield "problems", "Problems", True, self.action_dbt_problems
+        if self.function_mode:
+            return
+        yield "dreams", "Workspace insights", True, self.dreams.open
+        if session.dialect == "postgres":
+            yield "import-plan", "Import actual plan JSON…", True, self.action_import_plan
+            if self._plan_tree is not None:
+                yield "copy-plan", "Copy original plan JSON", True, self._plan_tree.action_copy_plan
+                yield "pin-plan", "Pin estimated plan", True, self._plan_tree.action_pin_plan
+                yield "compare-plan", "Compare with pinned plan", True, self._plan_tree.action_compare_plan
+            if session.source_connected():
+                yield "refresh-pg-schema", "Refresh one PostgreSQL schema…", not session.busy, self.action_refresh_pg_schema
+                yield "pg-workload", "PostgreSQL workload and index evidence…", not session.busy, self.action_pg_workload
+        if not session.dbt_enabled or not session.dbt_project_dir:
+            return
+        yield "dbt-project-tools", "Project SQL tools: lint / review fixes…", not session.busy, self.action_dbt_project_tools
+        if self.workspace_layout.report_available:
+            yield "dbt-report", "Show last dbt report", True, self.workspace_layout.show_report
+        link = self._dbt_file
+        if not link or link["project_dir"] != session.dbt_project_dir:
+            return
+        if self.editor.file_format == "yaml":
+            yield "dbt-run-unit-test", "Review unit test at caret…", not session.busy, self.action_run_dbt_unit_test
+        if self.editor.file_format == "sql" and self.is_dbt_model(link["path"]):
+            yield "dbt-impact", "Model impact and baseline comparison…", True, self.action_dbt_impact
+            yield "dbt-create-unit-test", "Create unit test for this model…", not session.busy, self.action_create_dbt_unit_test
+            if self.query_one("#dbt-compiled-pane").display:
+                yield "dbt-compiled-counterpart", "Go to source / compiled counterpart", True, self.action_dbt_compiled_counterpart
+
+    def action_pg_workload(self) -> None:
+        from .pg_workload import PgWorkloadScreen
+
+        if not self._modal_open() and self.session.source.kind == "postgres-live" and self.session.source_connected():
+            self.push_screen(PgWorkloadScreen(self.session))
+
+    def action_import_plan(self) -> None:
+        from .plans import ImportActualPlan
+
+        if self._modal_open() or self.function_mode or self.session.dialect != "postgres":
+            return
+        source, page = self.session.source, self._document_identity
+
+        def selected(plan: dict | None) -> None:
+            if plan is not None and not self._closing:
+                self._publish_query_plan(source, page, plan)
+
+        self.push_screen(ImportActualPlan(), selected)
+
+    def action_dbt_project_tools(self) -> None:
+        from .project_tools import ProjectToolsScreen
+
+        if self._dbt_action_allowed("Project SQL tools") and self.session.dbt_project_dir:
+            self.push_screen(ProjectToolsScreen(self))
+
+    def action_dbt_impact(self) -> None:
+        from .dbt_impact import open_dbt_impact
+
+        open_dbt_impact(self)
+
+    def action_create_dbt_unit_test(self) -> None:
+        from .dbt_unit_tests import create_for_model
+
+        create_for_model(self)
+
+    def action_run_dbt_unit_test(self) -> None:
+        from .dbt_unit_tests import review_at_cursor
+
+        review_at_cursor(self)
+
+    def action_dbt_compiled_counterpart(self) -> None:
+        self.dbt_authoring.compiled_counterpart()
 
     @on(Button.Pressed, "#query-actions")
     def action_query_actions(self) -> None:
@@ -2758,6 +3006,7 @@ class PugTUIApp(App):
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
         source = self.session.source
+        receipt = self.dreams.capture() if prepare is not None and completed is None else None
 
         def current() -> bool:
             return (not self._closing and self.session.dbt_enabled and workspace == self._workspace_key
@@ -2790,6 +3039,9 @@ class PugTUIApp(App):
             run, result = selection.run, selection.result
             if completed is None and run and result is not None and run.verb in {"run", "build", "test"}:
                 self._last_dbt_run = _DbtReport(workspace, run, result, repeat)
+                self.dreams.dbt(receipt, run, result)
+                if selection.jump is None and not selection.rerun:
+                    self.workspace_layout.show_report()
             if selection.jump is not None and selection.jump.path:
                 self.open_dbt_file(home, selection.jump.path, row=selection.jump.row)
             elif selection.rerun and repeat is not None:
@@ -2858,6 +3110,8 @@ class PugTUIApp(App):
     def action_dbt_selection(self) -> None:
         if not self._dbt_action_allowed("Run dbt selection") or not (home := self.session.dbt_project_dir):
             return
+        # A project scaffold may have gained its private profile since it was opened.
+        self._refresh_dbt_destination()
         workspace = self._workspace_key
 
         settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -2922,19 +3176,29 @@ class PugTUIApp(App):
             self._set_status("Open a dbt project home first.")
             return
         workspace = self._workspace_key
-        self._flush_workspace()
-        if any(link["path"] == PROJECT_YAML and file_revision(text) != link["revision"]
-               for _, link, text in self._linked_dbt_pages(home, all_sources=True)):
-            self._set_status("Save or reload your dbt_project.yml draft before editing project variables.")
+
+        def guard() -> None:
+            if (self._closing or self._workspace_key != workspace or not self.session.dbt_enabled
+                    or self.session.dbt_project_dir != home):
+                raise DbtError("The project changed. Reopen the variables editor.")
+            for _, link, draft in self._dbt_page_drafts(home, all_sources=True):
+                if link["path"] in {PROJECT_YAML, VARS_YAML} and draft.dirty:
+                    raise DbtError(f"Save or reload your {link['path']} draft before editing project variables.")
+
+        try:
+            guard()
+        except DbtError as exc:
+            self._set_status(str(exc))
             return
 
-        def saved(content: DbtFile | None) -> None:
-            if (content is None or self._closing or workspace != self._workspace_key
+        def saved(result: tuple[str, DbtFile, DbtFile] | None) -> None:
+            if (result is None or self._closing or workspace != self._workspace_key
                     or not self.session.dbt_enabled or home != self.session.dbt_project_dir):
                 return
+            owner, before, content = result
             updates = {}
             for page, link, text in self._linked_dbt_pages(home, all_sources=True):
-                if link["path"] == PROJECT_YAML and file_revision(text) == link["revision"]:
+                if link["path"] == owner and file_revision(text) == link["revision"] == before.revision:
                     updates[page["id"]] = {**page, "document": content.text,
                                            "dbt_file": {**link, "revision": content.revision}}
             if current := updates.get(self._document_identity):
@@ -2954,7 +3218,7 @@ class PugTUIApp(App):
             self._set_status("Saved dbt project variables · nothing executed")
 
         self.palette.close()
-        self.push_screen(DbtVarsScreen(home), saved)
+        self.push_screen(DbtVarsScreen(home, guard), saved)
 
     def action_dbt_results(self) -> None:
         if not self._dbt_action_allowed("View dbt results"):
@@ -3023,6 +3287,7 @@ class PugTUIApp(App):
         home = self.session.dbt_project_dir
         pane.display = bool(self.session.dbt_enabled and snapshot and link and self._workspace_key == snapshot.workspace
                             and link["path"] == snapshot.file and link["project_dir"] == home == str(snapshot.run.root))
+        self.workspace_layout.apply()
         if not pane.display or snapshot is None:
             return
         draft = self._active_dbt_draft()
@@ -3102,6 +3367,7 @@ class PugTUIApp(App):
             status = f"{label} preview · dbt target {run.target.name if run.target else 'default'} · {len(rows)} row(s) · limit {limit}"
             self._render_results(RunOutcome(status=status, ok=True, columns=columns, rows=rows, total=len(rows)))
             self.set_pane("results", True)
+            self.workspace_layout.show_output()
             self._set_status(status)
 
         self._show_dbt_run(prepare, accept=previewed, vars_override=snapshot.run.vars_override)
@@ -3186,7 +3452,8 @@ class PugTUIApp(App):
             self.query_one("#dbt-problems-list", OptionList).focus()
 
     def action_dbt_problems(self) -> None:
-        self.show_dbt_explorer("dbt-panel-problems")
+        if not self._modal_open():
+            self.query_one(DbtProblems).open_surface()
 
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
@@ -3370,6 +3637,7 @@ class PugTUIApp(App):
             self._dbt_autosave_text = draft.before.text
         if row is not None:
             self.editor.move_cursor((min(row, self.editor.document.line_count - 1), 0))
+        self.workspace_layout.show_editor()
         self.focus_raw_editor()
         self._flush_workspace()
         if not self._autosave_error and not autosave:
@@ -4056,6 +4324,7 @@ class PugTUIApp(App):
 
     def _remove_plan_tab(self) -> None:
         if self._plan_tree is not None:
+            self._plan_tree.clear_plans()
             self._plan_tree = None
             self._remove_result_pane("tab-plan")
 
@@ -4116,6 +4385,7 @@ class PugTUIApp(App):
         for tab_id in [name for name, tab in self._data_tabs.items() if tab["source"] == key]:
             self._remove_data_tab(tab_id)
         if key == self._workspace_key:
+            self.dreams.revoke()
             self._remove_plan_tab()
             self._render_results(None)
             self._set_sql("")
@@ -4534,6 +4804,7 @@ class PugTUIApp(App):
     def _dispatch_command(self, command: str) -> None:
         actions = {
             "run": self.action_run,
+            "run-statement": self.action_run_statement,
             "compile": self.action_compile,
             "explain": self.action_explain,
             "dbt": self.action_dbt,
@@ -4564,6 +4835,7 @@ class PugTUIApp(App):
             "toggle-schema": self.action_toggle_schema,
             "toggle_pages": self.action_toggle_pages,
             "settings": self.action_settings,
+            "setup": self.action_setup_guide,
             "fn": self.action_fn,
             "query-to-fn": self.action_query_to_fn,
             "export-results": self.action_export_results,
@@ -4575,14 +4847,21 @@ class PugTUIApp(App):
         action = actions.get(command)
         if action is not None:
             action()
+        else:
+            for key, _, enabled, invoke in self._analysis_actions():
+                if key == command and enabled:
+                    invoke()
+                    break
 
 
 def main(argv: list[str] | None = None) -> None:
     """Open one native SQL session or an explicitly selected local dbt project."""
     parser = argparse.ArgumentParser(prog="pugtui")
     parser.add_argument("--version", action="version", version=f"PugTUI {version('pugtui')}")
-    parser.add_argument("--migrate-from-pgtui", nargs="?", const="", metavar="DIR",
-                        help="Preview importing PGTUI connections, dbt settings and AI providers (default: PGTUI_DATA_DIR or ~/.pgtui)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--setup", action="store_true", help="Open the interactive setup guide, even on an existing installation")
+    mode.add_argument("--migrate-from-pgtui", nargs="?", const="", metavar="DIR",
+                      help="Preview importing PGTUI connections, dbt settings and AI providers (default: PGTUI_DATA_DIR or ~/.pgtui)")
     parser.add_argument("--apply", action="store_true", help="Import the previewed configuration and remembered credentials")
     parser.add_argument("--connections-only", action="store_true", help="Import only connections and Parquet bookmarks; skip dbt and AI settings")
     parser.add_argument("project", nargs="?", help="Open a dbt project directory (or a subdirectory)")
@@ -4600,13 +4879,15 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--apply and --connections-only require --migrate-from-pgtui.")
     dbt_root = None
     if args.project is not None:
+        if args.setup:
+            parser.error("Use --setup without a project directory to open the setup guide.")
         try:
             dbt_root = discover_dbt_project(args.project)
         except DbtError as exc:
             parser.error(str(exc))
     session = Session(dbt_root=dbt_root)
     interactive = dbt_root is None and sys.stdout is not None and sys.stdout.isatty()
-    PugTUIApp(session, show_opening=interactive).run()
+    PugTUIApp(session, show_opening=interactive, start_setup=args.setup).run()
 
 
 __all__ = ["PugTUIApp", "main"]

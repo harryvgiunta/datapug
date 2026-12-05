@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path
@@ -14,7 +14,8 @@ from yaml.tokens import BlockEntryToken, FlowEntryToken, KeyToken, ScalarToken
 
 from pugtui.dbt import DbtError, _call, _expression_end, _JINJA_OPEN, _safe_root, _yaml
 from pugtui.dbt_create import project_file_destination
-from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel, _TREE_LIMIT, _save_bytes, file_revision
+from pugtui.dbt_files import (DbtFile, DbtFiles, DbtModel, _TREE_LIMIT, _RecoveryError, _rollback_files,
+                              _same_entry, _save_bytes, file_revision)
 from pugtui.dbt_ignore import DbtIgnore
 from pugtui.dbt_index import _child, _yaml_document
 from pugtui.sql import SqlError, lex_sql, split_statements
@@ -38,7 +39,7 @@ def _make_parents(path: Path, created: dict[Path, os.stat_result]) -> None:
 
 
 def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
-                    occupied: Iterable[str] = ()) -> dict[str, DbtFile]:
+                    occupied: Iterable[str] = (), guards: Mapping[str, DbtFile] | None = None) -> dict[str, DbtFile]:
     """Apply one reviewed bundle with optimistic revision checks and rollback, not crash atomicity."""
     project = DbtFiles(project.root)  # Configured model and excluded paths may have changed since review.
     ignored = DbtIgnore(project)
@@ -46,6 +47,15 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
     paths = {Path(d.path.casefold()) for d in drafts}
     if len(paths) != len(drafts) or any(parent in paths for path in paths for parent in path.parents):
         raise DbtError("Conflicting file destinations in the reviewed dbt changes.")
+
+    identities = {}
+    guards = guards or {}
+    for relative, before in guards.items():
+        if Path(relative.casefold()) in paths:
+            raise DbtError(f'The read-only guard {relative} is also a write destination.')
+        identities[relative] = project._identity(relative)
+        if project.read(relative, missing=True) != before:
+            raise DbtError(f'{relative} changed on disk. Review the changes again before applying.')
 
     originals = {}
     outputs = {}
@@ -62,6 +72,7 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
             if (draft.before != DbtFile("", "") or
                     project_file_destination(project, relative, model=True, occupied=chain(pages, others)) != relative):
                 raise DbtError(f"Not a reviewed create-only model destination: {relative}")
+        identities[relative] = project._identity(relative)
         disk = project.read(relative, missing=True)
         if (disk.revision, disk.bom) != (draft.before.revision, draft.before.bom):
             raise DbtError(f"{relative} changed on disk. Review the changes again before applying.")
@@ -73,31 +84,24 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
             writes[relative] = _save_bytes(draft.text, disk.bom)
             outputs[relative] = DbtFile(draft.text, file_revision(draft.text), disk.bom)
 
-    published: dict[str, os.stat_result] = {}
+    published = []
     created_dirs: dict[Path, os.stat_result] = {}
     try:
         for relative, data in writes.items():
             _safe_root(project.root)
             _make_parents(project.editable_path(relative).parent, created_dirs)
-            published[relative] = project._publish(relative, originals[relative], data)
-        for relative, output in outputs.items():
-            if project.read(relative) != output:
-                raise DbtError(f"{relative} changed on disk during Apply.")
+            published.append(project._publish(relative, originals[relative], outputs[relative], data, identities[relative]))
+        for change in published:
+            change.check(project)
+        unchanged = ((p, v) for p, v in outputs.items() if p not in writes)
+        for relative, before in chain(guards.items(), unchanged):
+            expected = identities[relative]
+            if (project.read(relative, missing=True) != before or
+                    (expected is not None and not _same_entry(project.editable_path(relative), expected)) or
+                    (expected is None and project._identity(relative) is not None)):
+                raise DbtError(f'{relative} changed on disk during Apply.')
     except (DbtError, OSError) as exc:
-        errors = []
-        for relative, identity in reversed(published.items()):
-            try:
-                _safe_root(project.root)
-                path = project.editable_path(relative)
-                output, original = outputs[relative], originals[relative]
-                if project.read(relative) != output or not os.path.samestat(path.stat(), identity):
-                    raise DbtError("The published file changed externally.")
-                if original.revision:
-                    project._publish(relative, output, _save_bytes(original.text, original.bom), expected_identity=identity)
-                else:
-                    path.unlink()
-            except (DbtError, OSError) as failure:
-                errors.append(f"{relative}: {failure}")
+        errors = _rollback_files(project, published)
         for directory, identity in reversed(created_dirs.items()):
             try:
                 _safe_root(project.root)
@@ -111,7 +115,11 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
                 errors.append(f"{directory.relative_to(project.root)}: {failure}")
         if errors:
             raise DbtError(f"Apply failed: {exc} Rollback incomplete; inspect: " + "; ".join(errors)) from exc
+        if isinstance(exc, _RecoveryError):
+            raise DbtError(f'Apply failed: {exc}') from exc
         raise DbtError(f"Apply failed: {exc} No reviewed changes were left on disk.") from exc
+    for change in published:
+        change.finish()
     return outputs
 
 

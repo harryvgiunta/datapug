@@ -15,7 +15,8 @@ from types import MappingProxyType
 
 import yaml
 
-from pugtui.dbt import DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader, yaml_error_hint
+from pugtui.dbt import (DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader,
+                        _variable_owner, _yaml, yaml_error_hint)
 from pugtui.dbt_files import DbtFiles
 from pugtui.dbt_ignore import DbtIgnore
 from pugtui.dbt_profiles import DbtTargetSettings
@@ -32,7 +33,7 @@ _TOKEN = re.compile(r'''\s+|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|"[^"\\]*(?:\\[\s\S][^"
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
 _OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 _CLOSERS = frozenset(_OPEN_TO_CLOSE.values())
-_DECLARATIONS = {"macro", "snapshot", "test", "materialization"}
+_DECLARATIONS = {"macro", "snapshot", "test", "materialization", "docs"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,7 +300,7 @@ def _declarations(tags: Iterable[_Tag], *, strict: bool = False) -> Iterator[Dbt
         command = tokens[0].text
         if command in _DECLARATIONS:
             if (tag.broken or not tag.closed or len(tokens) < 2 or not _IDENTIFIER.fullmatch(tokens[1].text)
-                    or command == "snapshot" and len(tokens) != 2
+                    or command in {"snapshot", "docs"} and len(tokens) != 2
                     or command in {"macro", "test"} and (len(tokens) < 4 or tokens[2].text != "(")):
                 if strict:
                     raise DbtError(f"Malformed Jinja {command} declaration at character {tag.start + 1}.")
@@ -447,6 +448,52 @@ def _child(node: yaml.Node | None, name: str) -> yaml.Node | None:
     return None
 
 
+def reserved_test_directory(directory: Path, roots: Iterable[Path]) -> bool:
+    """Core excludes the first-level generic/ and fixtures/ subtrees of each test path."""
+    return any(directory.is_relative_to(root / name) for root in roots for name in ('generic', 'fixtures'))
+
+
+def _input_name(value: object) -> str:
+    name = value.get('name') if isinstance(value, dict) else value
+    return name if _resource_name(name) else ''
+
+
+def _descriptions(root: yaml.Node, text: str) -> Iterator[tuple[int, int]]:
+    # Match source spans against YAML's decoded scalar, not header comments, escapes or arbitrary meta.
+    groups = {'models', 'seeds', 'snapshots', 'sources', 'analyses', 'macros', 'data_tests', 'unit_tests',
+              'exposures', 'metrics', 'semantic_models', 'groups', 'saved_queries', 'functions', 'tests'}
+    children = {'tables', 'columns', 'versions', 'arguments', 'measures', 'metrics', 'dimensions', 'entities'}
+    seen, pending = set(), [_child(root, key) for key in groups]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if not isinstance(key, yaml.ScalarNode):
+                    continue
+                if key.value == 'description' and isinstance(value, yaml.ScalarNode) and _OPEN.search(value.value):
+                    first, last = value.start_mark.index, value.end_mark.index
+                    if value.style in {'|', '>'}:
+                        newline = re.search(r'\r\n?|\n', text[first:last])
+                        if not newline:
+                            continue
+                        first += newline.end()
+                    raw = text[first:last]
+                    authored, decoded = tuple(_tags(raw)), tuple(_tags(value.value))
+                    if len(authored) != len(decoded) or any(raw[a.start:a.end] != value.value[b.start:b.end]
+                                                           for a, b in zip(authored, decoded)):
+                        continue  # Escaped/folded Jinja has no verified source positions.
+                    for tag in authored:
+                        if tag.kind == '{':
+                            yield first + tag.start, first + tag.end
+                elif key.value in children and isinstance(value, yaml.SequenceNode):
+                    pending.append(value)
+        elif isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+
+
 def _columns(*owners: Mapping) -> tuple[ColumnDef, ...]:
     result: dict[str, ColumnDef] = {}
     for owner in owners:
@@ -483,12 +530,18 @@ class DbtIndex:
         builder = _IndexBuilder(project, drafts, dialect)
         builder.discover()
         artifact_edges = builder.artifact(target_settings) if include_artifact else {}
+        builder.project_variables()
+        self._indexed_text_chars = builder.total_text
+        self._indexed_calls = builder.total_calls
         self.project = project
         self.dialect = dialect
         self.package = builder.package
         self.resources = MappingProxyType(builder.resources)
         self.variables: Mapping[str, str] = MappingProxyType({name: origin for name, (_, origin) in builder.variables.items()})
         self.macros = tuple(sorted(builder.macros.values(), key=lambda item: (item.package, item.name)))
+        self.description_ranges = MappingProxyType(builder.description_ranges)
+        self.symbols = MappingProxyType(builder.symbols)
+        self.symbol_columns = MappingProxyType(builder.symbol_columns)
         self._texts = MappingProxyType(builder.texts)
         self.properties_paths = builder.properties_paths
         by_path = defaultdict(list)
@@ -506,6 +559,9 @@ class DbtIndex:
         self._refs = {name: {pkg: self._ref_versions(items) for pkg, items in owners.items()}
                       for name, owners in refs.items()}
         self._sources = dict(sources)
+        named = defaultdict(list)
+        for item in self.resources.values():
+            named[item.kind, item.package, item.name].append(item.key)
         up: dict[str, tuple[str, ...]] = dict.fromkeys(self.resources, ())
         down: dict[str, list[str]] = defaultdict(list)
         unresolved = {}
@@ -519,6 +575,28 @@ class DbtIndex:
                     unresolved.setdefault(key, []).append(call)
                 else:
                     targets[target.key] = None
+            for kind, args, version in builder.named_inputs.get(key, ()):
+                if kind == 'unit_models':
+                    versions = self._refs.get(args[0], {}).get(self.package, {})
+                    excluded = frozenset(args[1:])
+                    enabled = [item.key for v, item in versions.items() if item is not None and item.kind == 'model'
+                               and v == item.version and v not in excluded and (v or not excluded)]
+                    if enabled:
+                        targets.update(dict.fromkeys(enabled))
+                    else:
+                        builder.warn(f'{self.resources[key].path}: no indexed model version for unit test.')
+                    continue
+                if kind in {"ref", "source"}:
+                    target = self.resolve(kind, args, {"v": version} if version else {})
+                    matches = [target.key] if target else []
+                elif kind == "measure":
+                    matches = builder.measures.get(args[-1], ())
+                else:
+                    matches = named.get((kind, args[0] if len(args) == 2 else self.package, args[-1]), ())
+                if len(matches) == 1:
+                    targets[matches[0]] = None
+                else:
+                    builder.warn(f"{self.resources[key].path}: unresolved {kind} dependency {args[-1]!r}.")
             targets.update(dict.fromkeys(artifact_edges.get(key, ())))
             total += len(targets)
             if total > _MAX_EDGES:
@@ -613,7 +691,14 @@ class _IndexBuilder:
         self.warnings: dict[str, None] = {}
         self.resources: dict[str, DbtResource] = {}
         self.macros: dict[tuple[str, str], DbtMacro] = {}
+        self.symbols: dict[tuple[str, str], DbtResource | None] = {}
+        self.symbol_columns: dict[str, int] = {}
+        self.description_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
+        self.named_inputs: dict[str, tuple] = {}
+        self.measures: dict[str, list[str]] = defaultdict(list)
         self.variables: dict[str, tuple[int, str]] = {}
+        self.variable_scopes: set[str] = set()
+        self.variable_owner: tuple[str, dict] | None = None
         self.texts: dict[str, str] = {}
         self.calls: dict[str, tuple[DbtCall, ...]] = {}
         self.properties_paths: tuple[str, ...] = ()
@@ -728,7 +813,8 @@ class _IndexBuilder:
 
     def add(self, kind: str, name: str, path: str, *, row: int = 0, source: str = "", version: str = "",
             props: tuple[str, int] = ("", 0), columns: tuple[ColumnDef, ...] = (), latest: str = "",
-            relation: str = "", columns_complete: bool = False, calls: Iterable[DbtCall] = ()) -> None:
+            relation: str = "", columns_complete: bool = False, calls: Iterable[DbtCall] = (),
+            inputs: Iterable[tuple[str, tuple[str, ...], str]] = ()) -> str | None:
         key = f"{kind}:{path}:{row}:{(source, name, version)!r}"
         if key in self.resources:
             self.warn(f"{path}: duplicate {kind} {name!r}.")
@@ -749,6 +835,16 @@ class _IndexBuilder:
         if recorded:
             self.total_calls += len(recorded)
             self.calls[key] = tuple(recorded)
+        named = []
+        for dependency in inputs:
+            if self.total_calls >= _MAX_EDGES:
+                self.warn("dbt call limit exceeded; some dependencies were omitted.")
+                break
+            named.append(dependency)
+            self.total_calls += 1
+        if named:
+            self.named_inputs[key] = tuple(named)
+        return key
 
     def variable(self, name: object, path: str, priority: int) -> None:
         if not isinstance(name, str) or not _resource_name(name) or not name.isprintable() or not name.strip():
@@ -782,14 +878,16 @@ class _IndexBuilder:
                     if declarations and name == 'vars' and isinstance(item, dict):
                         for declared in item:
                             self.variable(declared, path, 1)
-                    visit(item, declarations and name != 'vars')
+                    else:
+                        visit(item, declarations)
 
         # A standalone vars.yml can be passed directly to dbt's --vars option.
         flat_vars = isinstance(data, dict) and 'vars' not in data and Path(path).stem.casefold() in {'vars', 'variables'}
         if flat_vars:
             for name in data:
                 self.variable(name, path, 1)
-        visit(data, not flat_vars and path != 'dbt_project.yml')
+        if not flat_vars:
+            visit(data, path != 'dbt_project.yml')
 
     @staticmethod
     def dependency_scopes(data: object, locals_: set[Path]) -> Iterator[str]:
@@ -816,6 +914,8 @@ class _IndexBuilder:
         for kind, directories in roots.items():
             for directory in directories:
                 root_kinds[directory].add(kind)
+        docs_roots = (set(self.roots('docs-paths', 'models')) if 'docs-paths' in self.config else
+                      set(root_kinds) | set(self.roots('function-paths', 'functions')))
         ignored = DbtIgnore(self.project, self.drafts, warn=self.warn)
         try:
             paths = set(self.project.paths(ignore_directory=ignored.git_ignored))
@@ -833,15 +933,16 @@ class _IndexBuilder:
         props = []
         order = ("snapshot", "seed", "macro", "test", "analysis", "model")
         for value in sorted(paths):
-            if value == "dbt_project.yml":
+            if value in {"dbt_project.yml", "vars.yml"}:
                 continue
             path = Path(value)
             suffix = path.suffix.lower()
-            if suffix not in {".sql", ".py", ".csv", ".yml", ".yaml"} or any(
+            if suffix not in {".sql", ".py", ".md", ".csv", ".yml", ".yaml"} or any(
                     path.is_relative_to(ignore) for ignore in self.excluded):
                 continue
             kinds = {kind: len(parent.parts) for parent in reversed(path.parents) for kind in root_kinds.get(parent, ())}
-            if not kinds and suffix not in {'.yml', '.yaml'}:
+            is_doc = suffix == '.md' and any(parent in docs_roots for parent in path.parents)
+            if not kinds and not is_doc and suffix not in {'.yml', '.yaml'}:
                 continue
             if any(parent in nested for parent in path.parents):
                 continue
@@ -855,17 +956,20 @@ class _IndexBuilder:
                 continue
             if suffix in {".yml", ".yaml"}:
                 (props if kinds else other_yaml).append(value)
+            elif is_doc:
+                files['doc'].append(value)
             elif suffix == ".csv" and "seed" in kinds:
                 files["seed"].append(value)
             elif suffix == ".py" and "model" in kinds:
                 files["model"].append(value)
             elif suffix == ".sql":
                 kind = max((kind for kind in order if kind in kinds and kind != "seed"), key=kinds.get, default=None)
-                if kind:
+                if kind and not (kind == 'test' and reserved_test_directory(path.parent, roots['test'])):
                     files[kind].append(value)
 
         self.properties_paths = tuple(props)
-        scopes = {self.package}
+        scopes = self.variable_scopes
+        scopes.add(self.package)
         local_dependencies: set[Path] = set()
         dependency_files = {'packages.yml', 'dependencies.yml', 'package-lock.yml'}
         model_stems: dict[str, list[str]] = defaultdict(list)
@@ -889,6 +993,8 @@ class _IndexBuilder:
                 self.warn(f'{path} must contain a YAML mapping.')
                 continue
             self.add_sources(path, data, node)
+            self.description_ranges[path] = tuple(_descriptions(node, text))
+            self.add_consumers(path, data, node)
             for item, mark in self.entries(data, node, "models", path):
                 name = item.get("name")
                 if not _resource_name(name):
@@ -980,7 +1086,7 @@ class _IndexBuilder:
                 columns = tuple(described.get(col, ColumnDef(col, "")) for col in header) or tuple(described.values())
                 self.add("seed", name, path, props=(props_path, row), columns=columns, columns_complete=bool(header))
 
-        for kind in ("macro", "snapshot", "test", "analysis"):
+        for kind in ("macro", "doc", "snapshot", "test", "analysis"):
             for path in files[kind]:
                 self.add_sql(kind, path, properties)
 
@@ -1009,16 +1115,42 @@ class _IndexBuilder:
                 continue
             if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
                 scopes.add(name)
-        if not ignored.match_file('dbt_project.yml'):
-            self.yaml_variables('dbt_project.yml', self.config)
-            variables = self.config.get('vars')
-            if isinstance(variables, dict):
-                for name, value in variables.items():
-                    if name in scopes and isinstance(value, dict):
-                        for declared in value:
-                            self.variable(declared, 'dbt_project.yml', 0)
-                    else:
-                        self.variable(name, 'dbt_project.yml', 0)
+        config = {} if ignored.match_file('dbt_project.yml') else self.config
+        # Never mine variable values for names. Project hooks outside vars remain useful hints.
+        self.yaml_variables('dbt_project.yml', {k: v for k, v in config.items() if k != 'vars'})
+        separate = None
+        try:
+            if 'vars.yml' in paths and not ignored.match_file('vars.yml'):
+                text = self.read('vars.yml')
+                if text is None:
+                    return
+                separate = _yaml(text, Path('vars.yml'), allow_empty=True)
+            self.variable_owner = _variable_owner(config, separate)
+        except DbtError as exc:
+            self.warn(str(exc))
+
+    def project_variables(self) -> None:
+        if self.variable_owner is None:
+            return
+        path, variables = self.variable_owner
+        scopes = self.variable_scopes
+        scopes.update(item.package for item in self.resources.values())
+        scopes.update(item.package for item in self.macros.values())
+        for name, value in variables.items():
+            if name == self.package and isinstance(value, dict):
+                for declared in value:
+                    self.variable(declared, path, 0)
+            elif name not in scopes or not isinstance(value, dict):
+                self.variable(name, path, 0)
+        # An inferred reference is not evidence that another package's var is in scope.
+        for name, value in variables.items():
+            if name in scopes and isinstance(value, dict):
+                if name in self.variables and self.variables[name][0] != 0:
+                    del self.variables[name]
+                if name != self.package:
+                    for declared in value:
+                        if declared in self.variables and self.variables[declared][0] != 0:
+                            del self.variables[declared]
 
     def find_model(self, value: object, props: str, stems: Mapping[str, list[str]]) -> str | None:
         try:
@@ -1056,6 +1188,156 @@ class _IndexBuilder:
                 row = table_mark.start_mark.line if table_mark else mark.start_mark.line if mark else 0
                 self.add("source", name, path, row=row, source=group, columns=_columns(table),
                          relation=self.source_relation(source, table, path))
+                self.add_tests(table, table_mark, path, ('source', (group, name), ''))
+
+    def add_consumers(self, path: str, data: dict, node: yaml.Node) -> None:
+        def add_metric(item, mark, semantic=''):
+            name = item.get('name')
+            if not _resource_name(name) or not self.enabled(item, path):
+                return
+            params = item.get('type_params', item)
+            inputs = []
+            if semantic and item.get('type', 'simple') == 'simple':
+                inputs.append(('semantic_model', (semantic,), ''))
+            if isinstance(params, dict):
+                for field, kind in (('measure', 'measure'), ('numerator', 'metric'), ('denominator', 'metric'),
+                                    ('base_metric', 'metric'), ('conversion_metric', 'metric')):
+                    if dep := _input_name(params.get(field)):
+                        inputs.append((kind, (dep,), ''))
+                conversion = params.get('conversion_type_params')
+                if isinstance(conversion, dict):
+                    for field in ('base_measure', 'conversion_measure'):
+                        if dep := _input_name(conversion.get(field)):
+                            inputs.append(('measure', (dep,), ''))
+                metrics = params.get('metrics', params.get('input_metrics', []))
+                if isinstance(metrics, list):
+                    inputs.extend(('metric', (dep,), '') for metric in metrics if (dep := _input_name(metric)))
+            if 'model' in item:
+                inputs.extend(self.literal_inputs([item['model']], path))
+            self.add('metric', name, path, row=mark.start_mark.line, inputs=inputs)
+
+        for item, mark in self.entries(data, node, 'exposures', path):
+            if _resource_name(item.get('name')) and self.enabled(item, path):
+                self.add('exposure', item['name'], path, row=mark.start_mark.line,
+                         inputs=self.literal_inputs(item.get('depends_on', []), path))
+        for item, mark in self.entries(data, node, 'semantic_models', path):
+            if not _resource_name(item.get('name')) or not self.enabled(item, path):
+                continue
+            key = self.add('semantic_model', item['name'], path, row=mark.start_mark.line,
+                           inputs=self.literal_inputs([item.get('model')], path))
+            if key:
+                for measure, place in self.entries(item, mark, 'measures', path):
+                    if name := _input_name(measure):
+                        self.measures[name].append(key)
+                        if measure.get('create_metric') is True:
+                            self.add('metric', name, path, row=place.start_mark.line,
+                                     inputs=[('semantic_model', (item['name'],), '')])
+        for item, mark in self.entries(data, node, 'metrics', path):
+            add_metric(item, mark)
+        for group in ('models', 'seeds', 'snapshots'):
+            for item, mark in self.entries(data, node, group, path):
+                if not _resource_name(item.get('name')) or not self.enabled(item, path):
+                    continue
+                owner = ('ref', (self.package, item['name']), '')
+                versions = list(self.entries(item, mark, 'versions', path))
+                if not versions:
+                    self.add_tests(item, mark, path, owner)
+                for spec, place in versions:
+                    if (version := _version(spec.get('v'))) and self.enabled(spec, path):
+                        self.add_tests(spec, place, path, (*owner[:2], version), inherited=(item, mark))
+                semantic = item.get('semantic_model')
+                if group == 'models' and (semantic is True or isinstance(semantic, dict)):
+                    name = semantic.get('name', item['name']) if isinstance(semantic, dict) else item['name']
+                    if _resource_name(name) and (not isinstance(semantic, dict) or self.enabled(semantic, path)):
+                        self.add('semantic_model', name, path, row=mark.start_mark.line, inputs=[owner])
+                        for metric, place in self.entries(item, mark, 'metrics', path):
+                            add_metric(metric, place, name)
+        for item, mark in self.entries(data, node, 'unit_tests', path):
+            if not (_resource_name(item.get('name')) and _resource_name(item.get('model')) and self.enabled(item, path)):
+                continue
+            model, rule = item['model'], item.get('versions')
+            if rule is None:
+                inputs = [('unit_models', (model,), '')]
+            elif (isinstance(rule, dict) and len(rule) == 1 and (mode := next(iter(rule))) in {'include', 'exclude'}
+                  and isinstance(rule[mode], list) and rule[mode] and all(_version(v) for v in rule[mode])):
+                versions = tuple(_version(v) for v in rule[mode])
+                inputs = ([('ref', (self.package, model), v) for v in versions] if mode == 'include' else
+                          [('unit_models', (model, *versions), '')])
+            else:
+                self.warn(f'{path}: unsupported model version selection for unit test.')
+                continue
+            inputs.extend(self.literal_inputs([entry.get('input') for entry, _ in
+                                               self.entries(item, mark, 'given', path) if entry.get('input') != 'this'], path))
+            self.add('unit_test', item['name'], path, row=mark.start_mark.line, inputs=inputs)
+
+    def literal_inputs(self, values: object, path: str) -> Iterator[tuple[str, tuple[str, ...], str]]:
+        if not isinstance(values, list):
+            self.warn(f'{path}: dynamic dependency list; lineage is partial.')
+            return
+        for value in values:
+            if isinstance(value, str) and len(value) <= 8192:
+                expression = value.strip()
+                if not _OPEN.search(expression):
+                    expression = '{{ ' + expression + ' }}'
+                tags = tuple(_tags(expression))
+                if len(tags) == 1:
+                    tag = tags[0]
+                    t = tag.tokens
+                    if (tag.start == 0 and tag.end == len(expression) and tag.closed and not tag.broken
+                            and tag.kind == '{' and len(t) >= 4 and t[0].text in {'ref', 'source', 'metric'}
+                            and t[1].text == '(' and t[-1].text == ')'):
+                        parsed = _static_call(t[0].text, t[2:-1])
+                        if parsed:
+                            args, kwargs, _ = parsed
+                            yield t[0].text, args, _version(next(iter(kwargs.values()))) if kwargs else ''
+                            continue
+            self.warn(f'{path}: nonliteral or unsupported dependency; lineage is partial.')
+
+    def add_tests(self, item: dict, mark: yaml.Node, path: str, owner: tuple,
+                  *, inherited: tuple[dict, yaml.Node] | None = None) -> None:
+        def tests(container, place, column=''):
+            for field in ('tests', 'data_tests'):
+                values, marks = container.get(field), _child(place, field)
+                if not isinstance(values, list) or not isinstance(marks, yaml.SequenceNode):
+                    continue
+                for value, loc in zip(values, marks.value):
+                    name, options = value, {}
+                    if isinstance(value, dict) and len(value) == 1:
+                        name, options = next(iter(value.items()))
+                        options = {} if options is None else options
+                    if not _resource_name(name) or not isinstance(options, dict) or not self.enabled(options, path):
+                        continue
+                    args = options.get('arguments', options)
+                    dependencies = [owner]
+                    if name == 'relationships' and isinstance(args, dict) and 'to' in args:
+                        dependencies.extend(self.literal_inputs([args['to']], path))
+                    label = options.get('name') or f"{name} on {'.'.join(owner[1])}{'.' + column if column else ''}"
+                    if owner[2] and _resource_name(label):
+                        label += f' (v{owner[2]})'
+                    if _resource_name(label):
+                        self.add('test', label, path, row=loc.start_mark.line, inputs=dependencies)
+
+        if inherited is not None:
+            base, base_mark = inherited
+            if not {'data_tests', 'tests'} & item.keys():
+                tests(base, base_mark)
+            columns = item.get('columns', [])
+            filters = ([entry for entry in columns if isinstance(entry, dict) and {'include', 'exclude'} & entry.keys()]
+                       if isinstance(columns, list) else [])
+            rule = filters[0] if len(filters) == 1 else {}
+            include = rule.get('include', '*') if len(filters) <= 1 and isinstance(columns, list) else None
+            exclude = rule.get('exclude', [])
+            if (include == '*' or isinstance(include, list)) and isinstance(exclude, list):
+                for col, place in self.entries(base, base_mark, 'columns', path):
+                    name = col.get('name')
+                    if _resource_name(name) and (include == '*' or name in include) and name not in exclude:
+                        tests(col, place, name)
+            else:
+                self.warn(f'{path}: unsupported version column selection; test lineage is partial.')
+        tests(item, mark)
+        for col, place in self.entries(item, mark, 'columns', path):
+            if _resource_name(col.get('name')):
+                tests(col, place, col['name'])
 
     def source_relation(self, source: dict, table: dict, path: str) -> str:
         parts = {"database": source.get("database"), "schema": source.get("schema", source["name"]),
@@ -1133,10 +1415,23 @@ class _IndexBuilder:
         tags = self.sql_tags(path, text)
         decls = sorted(_declarations(tags), key=lambda item: item.start)
         newlines = [match.end() for match in re.finditer(r"\r\n?|\n", text)] if decls else []
-        if kind == "macro":
+        if kind in {'macro', 'doc'}:
+            closing = {tag.start for tag in tags if tag.kind == '%' and tag.tokens and
+                       tag.tokens[0].text in {'endmacro', 'enddocs'}}
             for decl in decls:
-                if decl.kind == "macro":
-                    self.add_macro(decl.name, self.package, path, bisect_right(newlines, decl.start))
+                if decl.kind == ('docs' if kind == 'doc' else 'macro') and decl.body_end in closing:
+                    row = bisect_right(newlines, decl.name_span[0])
+                    symbol = kind, decl.name
+                    if symbol in self.symbols:
+                        self.symbols[symbol] = None
+                        if kind == 'macro':
+                            self.macros.pop((self.package, decl.name), None)
+                        self.warn(f'{path}: ambiguous {kind} {decl.name!r}.')
+                    elif key := self.add(kind, decl.name, path, row=row):
+                        self.symbols[symbol] = self.resources[key]
+                        self.symbol_columns[key] = decl.name_span[0] - (newlines[row - 1] if row else 0)
+                        if kind == 'macro':
+                            self.add_macro(decl.name, self.package, path, row)
             return
         calls = tuple(_calls(tags))
         starts = [call.start for call in calls]
@@ -1183,7 +1478,9 @@ class _IndexBuilder:
         ids = {}
         external = []
         malformed = False
-        for group in ("nodes", "sources"):
+        collections = {'nodes': _NODE_KINDS, 'sources': {'source'}, 'exposures': {'exposure'},
+                       'metrics': {'metric'}, 'semantic_models': {'semantic_model'}, 'unit_tests': {'unit_test'}}
+        for group, permitted in collections.items():
             entries = value.get(group, {})
             if not isinstance(entries, dict):
                 malformed = True
@@ -1192,8 +1489,8 @@ class _IndexBuilder:
                 if not isinstance(node, dict):
                     malformed = True
                     continue
-                kind = node.get("resource_type", "source" if group == "sources" else "")
-                if not isinstance(kind, str) or kind not in (_NODE_KINDS if group == "nodes" else {"source"}):
+                kind = node.get('resource_type', next(iter(permitted)) if len(permitted) == 1 else '')
+                if not isinstance(kind, str) or kind not in permitted:
                     continue
                 package, name = node.get("package_name"), node.get("name")
                 source = node.get("source_name") if kind == "source" else ""
@@ -1208,7 +1505,9 @@ class _IndexBuilder:
                 if node_version:
                     qualified += f".v{node_version}"
                 # dbt's tests include a digest in their IDs, unlike relation nodes.
-                if node.get("unique_id", uid) != uid or not (uid == qualified or kind == "test" and uid.startswith(qualified + ".")):
+                if kind == 'unit_test' and _resource_name(node.get('model')):
+                    qualified = f"unit_test.{package}.{node['model']}.{name}"
+                if node.get('unique_id', uid) != uid or not (uid == qualified or kind == 'test' and uid.startswith(qualified + '.')):
                     malformed = True
                     continue
                 config = node.get("config", {})

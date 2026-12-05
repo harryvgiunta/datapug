@@ -11,9 +11,14 @@ uv tool install --python 3.13 git+https://github.com/harryvgiunta/pugtui.git
 pugtui .
 ```
 
-For a SQL session without dbt, run `pugtui`. Use a development target or restricted database role.
+Run `pugtui` without a directory for the [first-run setup guide](GUIDE.md#first-run-setup). To launch the guide on demand, including after migration, run **`pugtui --setup`** (from this checkout: `uv run --locked pugtui --setup`). You can also reopen it from **Settings → General → Setup guide**. Skip any step, or use a development target or restricted database role when connecting.
 
 [User guide](GUIDE.md) · [Migrate from PGTUI](#migrate-from-pgtui) · [Watch an investigation](assets/investigate-order-grain.gif) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+
+In the editor, **Ctrl+Shift+Enter** runs just the native statement at the caret;
+**Ctrl+Enter** runs the selection or script. For dbt, see [project tools and model
+impact](GUIDE.md#explorer-actions) or [investigate a failed test](GUIDE.md#investigate-a-failed-data-test).
+For small terminals, see [workspace and keys](GUIDE.md#workspace-and-keys).
 
 ## Migrate from PGTUI
 

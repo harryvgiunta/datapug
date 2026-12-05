@@ -143,6 +143,13 @@ class OpenTable:
     identifier: str
 
 
+@dataclass(frozen=True, slots=True)
+class PgVisibility:
+    """Connection-local relation binding, captured under the effective role."""
+    search_path: tuple[str, ...] = ()
+    bare_tables: frozenset[str] = frozenset()
+
+
 @dataclass(frozen=True)
 class SchemaContext:
     tables: tuple[TableDef, ...] = ()
@@ -150,6 +157,8 @@ class SchemaContext:
     default_schema: str | None = None
     routines: tuple[RoutineDef, ...] = ()
     objects: tuple[CatalogObject, ...] = ()
+    pg_visibility: PgVisibility | None = None
+    dialect: str = "postgres"
     pool: tuple[PoolColumn, ...] = field(init=False)
     _fns_by_name: Mapping[str, FnDef] = field(init=False, repr=False, compare=False)
     _fks_by_table: Mapping[str, tuple[ForeignKey, ...]] = field(init=False, repr=False, compare=False)
@@ -195,17 +204,29 @@ class SchemaContext:
                 if local and len(path) == 1:
                     # Local catalogs publish default-schema tables by leaf; main is the built-in default.
                     spellings.add((default or 'main', *path))
-                if len(path) == 2 and path[0] == default:
-                    spellings.add(path[-1:])
-                if dialect == 'postgres' and len(path) == 2 and re.fullmatch(r'pg_temp(?:_[0-9]+)?', path[0]):
-                    spellings.update((path[-1:], ('pg_temp', path[-1])))
+                if dialect == 'postgres' and self.pg_visibility is not None:
+                    if table.name in self.pg_visibility.bare_tables:
+                        spellings.add(path[-1:])
+                    if (len(path) == 2 and path[0] in self.pg_visibility.search_path
+                            and re.fullmatch(r'pg_temp_[0-9]+', path[0])):
+                        spellings.add(('pg_temp', path[1]))
+                else:
+                    if len(path) == 2 and path[0] == default:
+                        spellings.add(path[-1:])
+                    if dialect == 'postgres' and len(path) == 2 and re.fullmatch(r'pg_temp(?:_[0-9]+)?', path[0]):
+                        spellings.update((path[-1:], ('pg_temp', path[-1])))
                 for name in spellings:
                     result[name] = None if name in result else table
             # Do not expose a partial index to other readers of this immutable snapshot.
             index = self._visible_tables.setdefault(dialect, result)
         return index.get(tuple(p.translate(_ASCII_FOLD) for p in parts) if local else parts)
 
-    def table_by_name(self, name: str, *, dialect: str = "postgres") -> TableDef | None:
+    def table_by_name(self, name: str, *, dialect: str | None = None) -> TableDef | None:
+        if dialect is None:
+            dialect = self.dialect
+        if dialect == 'postgres':
+            parts = relation_parts(name, dialect=dialect)
+            return self.visible_table(parts, dialect) if parts else None
         exact = next((table for table in self.tables if table.name == name), None)
         if exact is not None:
             return exact
@@ -302,7 +323,10 @@ class Token:
 
 _PG_LINE_END = re.compile(r"[\r\n]")
 _WORD = re.compile(r"(?:[^\W\d]|_)[\w$]*", re.UNICODE)
-_DOLLAR = re.compile(r"\$(?:[^\W\d][\w]*|_[\w]*)?\$", re.UNICODE)
+# PostgreSQL's scanner admits every high byte at either identifier position.
+_PG_WORD = re.compile(r"(?:[A-Za-z_]|[^\x00-\x7f])(?:[A-Za-z0-9_$]|[^\x00-\x7f])*")
+# Both native dollar-quote dialects also admit high bytes in their tags.
+_DOLLAR = re.compile(r"(?<![^\x00-\x7f\s])\$(?:(?:[A-Za-z_]|[^\x00-\x7f])(?:[A-Za-z_0-9]|[^\x00-\x7f])*)?\$")
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _OPERATORS = frozenset("+-*/<>=~!@#%^&|`?")
 _TRIVIA = frozenset({"whitespace", "comment"})
@@ -354,24 +378,26 @@ def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
+def lex_sql(text: str, *, dialect: str = "postgres", allow_incomplete: bool = False) -> tuple[Token, ...]:
     """Lex SQL without interpreting grammar or modifying spelling.
 
     Ordinary literals use doubled quotes; PostgreSQL E'...' additionally uses
     backslash escapes, nested block comments and tagged dollar bodies. SQLite
     uses nonnested comments, backtick/bracket identifiers and ordinary strings.
-    Unterminated lexical regions are errors; incomplete SQL grammar is not.
+    Only editor callers opt into retaining an unterminated region as its original token kind.
     """
     tokens: list[Token] = []
     i = 0
     size = len(text)
     sqlite = dialect == "sqlite"
+    postgres = dialect == "postgres"
+    word = _PG_WORD if postgres else _WORD
     while i < size:
         start = i
         char = text[i]
-        if char.isspace():
+        if char.isspace() and (not postgres or char.isascii()):
             i += 1
-            while i < size and text[i].isspace():
+            while i < size and text[i].isspace() and (not postgres or text[i].isascii()):
                 i += 1
             kind = "whitespace"
         elif text.startswith("--", i):
@@ -395,7 +421,7 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
                     i += 2
                 else:
                     i += 1
-            if depth:
+            if depth and not allow_incomplete:
                 raise SqlError("Unterminated block comment.", line=line_column(text, start)[0], span=(start, start + 2))
             kind = "comment"
         elif char in "'\"" or (sqlite and char in "`[") or (
@@ -411,7 +437,7 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
             i += 1
             while i < size:
                 if escaped and text[i] == "\\":
-                    i += 2
+                    i = min(i + 2, size)
                 elif text[i] == closing:
                     i += 1
                     if quote != "[" and i < size and text[i] == closing:
@@ -421,20 +447,21 @@ def lex_sql(text: str, *, dialect: str = "postgres") -> tuple[Token, ...]:
                 else:
                     i += 1
             else:
-                raise SqlError(f"Unterminated {kind.replace('_', ' ')}.", line=line_column(text, start)[0],
-                               span=(start, start + (2 if escaped else 1)))
+                if not allow_incomplete:
+                    raise SqlError(f"Unterminated {kind.replace('_', ' ')}.", line=line_column(text, start)[0],
+                                   span=(start, start + (2 if escaped else 1)))
         elif not sqlite and char == "$" and (match := _DOLLAR.match(text, i)):
             delimiter = match.group()
             end = text.find(delimiter, match.end())
-            if end < 0:
+            if end < 0 and not allow_incomplete:
                 raise SqlError("Unterminated dollar-quoted body.", line=line_column(text, start)[0], span=(start, match.end()))
-            i = end + len(delimiter)
+            i = size if end < 0 else end + len(delimiter)
             kind = "dollar_string"
         elif (char == "@" and (i == 0 or not _word_char(text[i - 1]))
               and (match := _WORD.match(text, i + 1))):
             i = match.end()
             kind = "parameter"
-        elif match := _WORD.match(text, i):
+        elif match := word.match(text, i):
             i = match.end()
             kind = "word"
         elif match := _NUMBER.match(text, i):
@@ -570,6 +597,17 @@ def statement_ranges(text: str, *, dialect: str) -> Iterable[tuple[int, int]]:
     tokens = lex_sql(text, dialect=dialect)
     for span in statement_spans(tokens, dialect=dialect):
         yield tokens[span.start].start, tokens[span.stop - 1].end
+
+
+def statement_at(text: str, offset: int, *, dialect: str) -> tuple[int, int] | None:
+    """Return authored bounds of the statement under the caret; never choose its neighbour."""
+    tokens = lex_sql(text, dialect=dialect, allow_incomplete=True)
+    for span in statement_spans(tokens, dialect=dialect):
+        start, end = tokens[span.start].start, tokens[span.stop - 1].end
+        stop = tokens[span.terminator].end if span.terminator is not None else end
+        if start <= offset < stop or offset == stop == len(text):
+            return start, end
+    return None
 
 
 def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]:

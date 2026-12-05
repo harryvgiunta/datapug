@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from pugtui._dbt_doc_catalog import advisory_catalog
 from pugtui.dbt import DbtError, _artifact_directory
 from pugtui.dbt_create import ARTIFACT_ROOTS
 from pugtui.dbt_edits import DbtDraft
@@ -145,6 +146,15 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
                             "target, refresh its schema, then reopen Document Project. Existing columns are retained "
                             "where evidence is incomplete.")
         index = DbtIndex(project, dirty, dialect=dialect, target_settings=settings, include_artifact=artifacts)
+        advisory = {}
+        if artifacts and target is not None:
+            try:
+                advisory, stamps, note = advisory_catalog(index, target)
+                metadata += (stamps,)
+                if note:
+                    warnings.append(note)
+            except (DbtError, OSError) as exc:
+                warnings.append(f'Catalog not used: {exc}')
         for path in dirty:
             # The index reads draft text instead of disk for these dependencies.
             try:
@@ -152,7 +162,7 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             except DbtError:
                 continue
             read_file(path)
-        drafts, skipped = plan_project_docs(project, index, schema, dialect, read_file)
+        drafts, skipped = plan_project_docs(project, index, schema, dialect, read_file, advisory=advisory)
         notes = tuple(dict.fromkeys((*warnings, *index.warnings, *skipped)))
     if project.changed:
         raise DbtError(f"{project.changed} changed during review. Reopen the action.")

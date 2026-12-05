@@ -452,6 +452,7 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
         assert app.editor.text == "SELECT label,\n  id FROM data"
         assert app.editor.cursor_location == (1, 4)
         assert session.ai_usage()["inline"]["accepts"] == 1
+        assert session.ai_usage()["inline"]["manual_accepts"] == 1 and not session.ai_usage()["inline"]["auto_accepts"]
         await pilot.press("ctrl+z")
         assert app.editor.text == original
         assert not session.history and not session.fns

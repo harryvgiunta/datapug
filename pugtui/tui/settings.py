@@ -79,8 +79,11 @@ def ai_usage_rows(stats: dict) -> list[Row]:
         counts = stats[kind]
         requests = counts["requests"]
         turns = f'{counts["turns"]:,} turns · ' if kind == "chat" else ""
+        manual, automatic = counts["manual_accepts"], counts["auto_accepts"]
+        legacy = counts["accepts"] - manual - automatic
+        breakdown = f"{manual:,} manual, {automatic:,} automatic" + (f", {legacy:,} legacy unclassified" if legacy else "")
         rows.append(Row(f"Workspace AI usage · {label}",
-                        f'{turns}{requests:,} requests · {counts["accepts"]:,} accepts · '
+                        f'{turns}{requests:,} requests · {counts["accepts"]:,} accepts ({breakdown}) · '
                         f'{requests - counts["usage_requests"]:,} requests without reported usage'))
         totals = []
         for field, name in (("prompt_tokens", "Prompt"), ("completion_tokens", "Completion"), ("total_tokens", "Total")):
@@ -366,6 +369,9 @@ class SettingsScreen(ModalScreen[None]):
                 Row("Maximum attempts", str(config.max_attempts), "ai", "ai-attempts"),
                 Row("Request timeout", f"{config.timeout:g} seconds · requests, checks and plans", "ai", "ai-timeout"),
                 Row("Allow Sample Data", "on" if self.session.ai_allow_sample_data else "off", "ai-sample-data"),
+                Row("Allow Query History in Chat", ("on" if self.session.chat_history_grant() is not None else "off")
+                    + f" · {self.session.source.display} · up to 10 prior SQL texts, including literals; never inline", "ai-query-history",
+                    self.session.source_key()),
                 Row("Allow Schema Refreshes", "on" if self.session.ai_allow_schema_refreshes else "off", "ai-schema-refreshes"),
                 Row("Test AI Queries", "on · automatically check final drafts" if self.session.ai_test_queries else
                     "off · offline validation only", "ai-test-queries"),
@@ -387,6 +393,7 @@ class SettingsScreen(ModalScreen[None]):
             (Row("Max query timeout", f"{self.session.query_timeout(self.session.source)} seconds · this PostgreSQL workspace",
                  "query-timeout") if self.session.has_query_timeout_setting() else
              Row("Max query timeout", "Select a PostgreSQL connection to set its timeout")),
+            Row("Setup guide", "Sources, workspace, dbt, controls and optional AI", "setup-guide"),
         ]
 
     # -- acting -------------------------------------------------------------
@@ -447,12 +454,27 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(completion_qualify_columns=not self.session.completion_qualify_columns)
         elif row.action == "entry-screen":
             self.ide.update_settings(entry_screen=not self.session.entry_screen)
+        elif row.action == "setup-guide":
+            self.dismiss(None)
+            self.ide.call_later(self.ide.action_setup_guide)
+            return
         elif row.action == "ai-auto-accept":
             self.ide.update_settings(ai_auto_accept=not self.session.ai_auto_accept)
         elif row.action == "ai-completion":
             self.ide.update_settings(ai_completion=not self.session.ai_completion)
         elif row.action == "ai-sample-data":
             self.ide.update_settings(ai_allow_sample_data=not self.session.ai_allow_sample_data)
+        elif row.action == "ai-query-history":
+            if row.value != self.session.source_key():
+                self.ide.notify("The workspace changed; review the current history setting.", severity="warning")
+            else:
+                enabled = self.session.chat_history_grant() is None
+                try:
+                    self.session.set_chat_history_access(enabled)
+                except ValueError as exc:
+                    self.ide.notify(str(exc), title="History sharing is off in this session; could not save setting", severity="error")
+                if not enabled:
+                    self.ide.ai_chats.cancel_history_reads(row.value)
         elif row.action == "ai-schema-refreshes":
             self.ide.update_settings(ai_allow_schema_refreshes=not self.session.ai_allow_schema_refreshes)
         elif row.action == "ai-test-queries":

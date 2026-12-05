@@ -8,7 +8,7 @@ import json
 
 import httpx
 import pytest
-from textual.widgets import Button, Checkbox, Input, Select, Static, TextArea
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
 from pugtui import credentials
 from pugtui.ai import client
@@ -16,7 +16,8 @@ from pugtui.ai.client import AIConfig
 from pugtui.credentials import CredentialError
 from pugtui.tui.app import PugTUIApp
 from pugtui.tui.session import Session
-from pugtui.tui.settings import AIProviderScreen
+from pugtui.tui.settings import AIProviderScreen, SettingsScreen
+from tests.test_ai_client import completed, stream_response
 
 
 def async_test(function):
@@ -32,6 +33,43 @@ async def save_form(app, pilot):
     await pilot.press("enter")
     await pilot.pause()
     assert not isinstance(app.screen, AIProviderScreen)
+
+
+@async_test
+async def test_chat_history_toggle_never_includes_history_in_inline_requests(parquet_source, monkeypatch):
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return stream_response(completed('{"suggestions":[]}'))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    session = Session({parquet_source.id: parquet_source})
+    session.update_settings(ai=AIConfig("https://provider.invalid/v1", "test", "test-only-key"), remember_ai_key=False)
+    assert session.run("SELECT 'private_inline_history_marker'").ok
+    app = PugTUIApp(session)
+    async with app.run_test(size=(120, 45)) as pilot:
+        app.push_screen(SettingsScreen(app, menu="ai"))
+        await pilot.pause()
+        screen = app.screen
+        position = next(i for i, row in enumerate(screen.rows) if row.action == "ai-query-history")
+        assert screen.rows[position].detail.startswith("off")
+        menu = screen.query_one("#settings-menu", OptionList)
+        menu.focus()
+        menu.highlighted = position
+        await pilot.press("enter")
+        assert screen.rows[position].detail.startswith("on")
+        assert not session.ai_allow_sample_data and not requests
+        app.pop_screen()
+        await pilot.pause()
+        app.editor.load_text("SELECT la FROM data")
+        app.editor.move_cursor((0, 9))
+        app.editor.focus()
+        await pilot.press("f4")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(requests) == 1 and "tools" not in requests[0]
+        assert "private_inline_history_marker" not in json.dumps(requests[0])
 
 
 @pytest.mark.parametrize("remember", [True, False])

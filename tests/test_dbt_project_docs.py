@@ -194,3 +194,14 @@ meta: {archive: *shared}
 ''')
     drafts, warnings = plan(root)
     assert not drafts and warnings
+
+
+@pytest.mark.parametrize('stem', ['dbt_project', 'packages', 'vars'])
+def test_root_metadata_is_never_a_properties_destination(tmp_path, stem):
+    root = project(tmp_path, extra={'model-paths': ['.'], 'models': {'demo': {'+schema': 'reports'}}})
+    config = (root / 'dbt_project.yml').read_bytes()
+    put(root, stem + '.sql', 'select 42 as answer')
+    drafts, _ = plan(root)
+    assert list(drafts) == [stem + '.properties.yml']
+    assert yaml.safe_load(drafts[stem + '.properties.yml'].text)['models'][0]['name'] == stem
+    assert (root / 'dbt_project.yml').read_bytes() == config

@@ -31,7 +31,15 @@ from .session import Session
 
 ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("Run", "ctrl+enter · execute the document", "run"),
+    ("Run statement at caret", "execute just this native SQL statement", "run-statement"),
     ("Explain query", "inspect a PostgreSQL plan without running the query", "explain"),
+    ("Import actual plan", "inspect local PostgreSQL plan JSON", "import-plan"),
+    ("Copy plan", "copy the original plan JSON", "copy-plan"),
+    ("Pin plan", "keep the current estimate for comparison", "pin-plan"),
+    ("Compare plan", "compare estimates on this source", "compare-plan"),
+    ("Refresh PostgreSQL schema", "refresh one named schema", "refresh-pg-schema"),
+    ("PostgreSQL workload", "review workload and index evidence", "pg-workload"),
+    ("Problems", "review current SQL or explicitly checked files", "problems"),
     ("SQL preview", "ctrl+k · render and expand without executing", "compile"),
     ("Data source…", "ctrl+o · PostgreSQL, Cloudflare D1 or local Parquet", "add-source"),
     ("Functions…", "open the SQL function library", "fn"),
@@ -49,7 +57,13 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt preview CTE", "preview the top-level CTE at the caret on the dbt target", "dbt-preview-cte"),
     ("dbt run selection", "preview, copy and run an ad hoc or named selector with optional state", "dbt-selection"),
     ("dbt deps", "review and install the project's declared packages", "dbt-deps"),
-    ("dbt project variables", "review and edit vars in dbt_project.yml", "dbt-vars"),
+    ("dbt project variables", "edit the owning project variables file", "dbt-vars"),
+    ("dbt project SQL tools", "check team rules or review formatter changes", "dbt-project-tools"),
+    ("dbt model impact", "compare a model with a chosen manifest", "dbt-impact"),
+    ("dbt create unit test", "author given and expect fixtures", "dbt-create-unit-test"),
+    ("dbt run unit test", "review the unit test at the YAML caret", "dbt-run-unit-test"),
+    ("dbt compiled counterpart", "navigate matched authored and compiled SQL", "dbt-compiled-counterpart"),
+    ("dbt report", "open the latest workspace run report", "dbt-report"),
     ("dbt results", "reopen the last dbt run results", "dbt-results"),
     ("dbt debug", "check the project profile, runtime, and target connection", "dbt-debug"),
     ("dbt lineage", "follow upstream and downstream models and columns", "dbt-lineage"),
@@ -59,6 +73,7 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("Query to function", "create a function draft from this document", "query-to-fn"),
     ("Export results", "save selected rows, the buffer or the full query result as CSV", "export-results"),
     ("AI", "chat and review an AI-proposed replacement", "ai"),
+    ("Workspace insights", "review local recurring runs and opt-in settings", "dreams"),
     ("History", "show/hide the history pane", "history"),
     ("Pages", "show/hide the query pages pane", "toggle_pages"),
     ("Queries", "show/hide the query pages pane", "toggle_pages"),
@@ -66,9 +81,11 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("SQL", "show/hide the SQL pane", "toggle-sql"),
     ("Schema", "show/hide the schema pane", "toggle-schema"),
     ("Settings", "every setting, full screen", "settings"),
+    ("Setup guide", "open the optional workspace setup walkthrough", "setup"),
 )
 
 _DBT_ACTIONS = frozenset(name for _, _, name in ACTIONS if name == "dbt" or name.startswith("dbt-"))
+_PG_ACTIONS = frozenset({"explain", "import-plan", "copy-plan", "pin-plan", "compare-plan", "refresh-pg-schema", "pg-workload"})
 
 
 @dataclass(frozen=True)
@@ -84,6 +101,7 @@ class Entry:
     start: int | None = None
     end: int | None = None
     table: str | None = None
+    tab_stops: tuple[int, ...] = ()
 
     @property
     def identity(self) -> tuple:
@@ -125,7 +143,7 @@ def _location(document: str, offset: int) -> tuple[int, int]:
 def _completion_entries(result: Completion) -> list[Entry]:
     return [Entry(item.label, item.insert, item.detail, cursor_back=item.cursor_back,
                   kind=item.kind, documentation=item.documentation,
-                  start=item.start, end=item.end, table=item.table) for item in result.items]
+                  start=item.start, end=item.end, table=item.table, tab_stops=item.tab_stops) for item in result.items]
 
 
 def view_for(session: Session, doc: str, line: str, column: int, *,
@@ -139,7 +157,7 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
         entries = [Entry(label, detail=detail, action=name, kind="action")
                    for label, detail, name in ACTIONS
                    if (session.dbt_enabled or name not in _DBT_ACTIONS)
-                   and (name != "explain" or (source.dialect == "postgres" and query_history))
+                   and (name not in _PG_ACTIONS or (source.dialect == "postgres" and query_history))
                    and (token.casefold() in label.casefold() or token.casefold() in name.casefold())]
         return View(start, token, entries, "command", end) if entries else None
     if commands_only:
@@ -348,14 +366,24 @@ class CommandPalette(OptionList):
                                    getattr(editor, "user_edit_serial", 0),
                                    getattr(editor, "selection_revision", 0))
 
+    def raw_dbt_yaml(self) -> bool:
+        """Only the linked project's raw editor may ask for description doc() names."""
+        return bool(getattr(self.editor, "file_format", "sql") == "yaml"
+                    and self.workspace_actions and self.local_completion is None and self.template_completion is not None
+                    and self.session.dbt_enabled and self.editor is getattr(self.app, "editor", None)
+                    and not getattr(self.app, "function_mode", False) and not getattr(self.app, "_yaml_form_page", None)
+                    and (link := getattr(self.app, "_dbt_file", None))
+                    and link["project_dir"] == self.session.dbt_project_dir)
+
     def _eligible(self, *, ai: bool = False, allow_commands: bool = False) -> bool:
         editor = self.editor
+        sql = getattr(editor, "file_format", "sql") == "sql"
         return bool(editor is not None and editor.is_mounted and editor.is_on_screen
                     and self.app.focused is editor and not editor.read_only
-                    and getattr(editor, "file_format", "sql") == "sql"
+                    and (sql or not ai and self.raw_dbt_yaml())
                     and editor.selection.start == editor.selection.end
                     and self.session.intellisense
-                    and (not self._sql_muted or allow_commands)
+                    and (not sql or not self._sql_muted or allow_commands)
                     and (not ai or (self.local_completion is None and not self.session.busy
                                     and not getattr(editor, "dbt_template", False)))
                     and not getattr(self.app, "_closing", False))
@@ -386,6 +414,7 @@ class CommandPalette(OptionList):
 
     def page_restored(self, editor: QueryTextArea) -> None:
         """A page switch is navigation, not a request to complete its saved text."""
+        editor.cancel_snippet()
         self.close()
         self._restored_edit = (editor.document_load_serial, editor.user_edit_serial)
 
@@ -443,10 +472,12 @@ class CommandPalette(OptionList):
             self._restored_edit = None
         row, column = editor.cursor_location
         result = None
-        if self.local_completion is None and self.template_completion is not None and not self._sql_muted:
+        sql = getattr(editor, "file_format", "sql") == "sql"
+        muted = sql and self._sql_muted
+        if self.local_completion is None and self.template_completion is not None and not muted:
             result = self.template_completion(editor.text, _offset(editor.text, (row, column)), manual)
         if self.local_completion is not None or result is not None:
-            if self._sql_muted:
+            if muted:
                 self._hide()
                 return
             if self.local_completion is not None:
@@ -457,6 +488,10 @@ class CommandPalette(OptionList):
                                 end=context.end, signature=result.signature, hint=result.hint))
             else:
                 self._hide()
+            return
+        if not sql:
+            # No indexed description offer: no SQL, commands, history or value lookup in YAML.
+            self._hide()
             return
         line = editor.document[row]
         with self.session.target_source(self.source_id):
@@ -860,7 +895,10 @@ class CommandPalette(OptionList):
             editor.history.checkpoint()
             editor.replace(insert, _location(document, start), _location(document, end),
                            maintain_selection_offset=False)
-            editor.cursor_location = _location(editor.text, start + len(insert) - entry.cursor_back)
+            if entry.tab_stops:
+                editor.start_snippet(start, len(insert), entry.tab_stops)
+            else:
+                editor.cursor_location = _location(editor.text, start + len(insert) - entry.cursor_back)
             editor.history.checkpoint()
             self._last_document = editor.text
             self._edit_serial = getattr(editor, "user_edit_serial", 0)
@@ -942,6 +980,8 @@ class EditorPane(Vertical):
 
     @on(TextArea.SelectionChanged)
     def _editor_caret_moved(self) -> None:
+        if isinstance(self.editor, QueryTextArea):
+            self.editor.check_snippet_selection()
         self.palette.caret_changed()
 
     @on(QueryTextArea.FoldsChanged)
@@ -979,6 +1019,9 @@ class EditorPane(Vertical):
             raise SkipAction()
 
     def action_completion_toggle(self) -> None:
+        if self.palette.raw_dbt_yaml():
+            self.palette.close()
+            return
         if (self.palette.session.completion_keys["completion_toggle"] == "escape"
                 and isinstance(self.editor, QueryTextArea) and self.editor.dismiss_feedback_hover()):
             return
@@ -996,10 +1039,17 @@ class EditorPane(Vertical):
         self.palette.request_ai()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        # Completion shortcuts target the SQL editor, not another focused control.
+        # The raw YAML editor accepts only local description completion actions.
         if self.is_mounted and self.app.focused is not self.editor:
             return False
         if getattr(self.editor, "file_format", "sql") != "sql":
+            if (action not in DEFAULT_COMPLETION_KEYS and action != "complete_local") or not self.palette.raw_dbt_yaml():
+                return False
+            if action == "completion_toggle" and not self.palette.is_open:
+                return False
+        # Textual remaps custom shortcuts after filtering ancestor bindings.
+        if (action in DEFAULT_COMPLETION_KEYS and isinstance(self.editor, QueryTextArea)
+                and self.editor.owns_snippet_key(self.palette.session.completion_keys[action])):
             return False
         if action == "complete_ai" and self.palette.local_completion is not None:
             return False

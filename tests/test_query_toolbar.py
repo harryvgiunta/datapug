@@ -11,6 +11,26 @@ from tests.toolbar_support import choose_run_mode
 
 
 @async_test
+async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, parquet_source):
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(116, 40)) as pilot:
+        doc = "create table unintended (n integer);\n\nselect ';' as marker;\nselect 3"
+        app.editor.load_text(doc)
+        app.editor.focus()
+        app.editor.move_cursor((2, 8))
+        await pilot.press("ctrl+shift+enter")
+        await app.workers.wait_for_complete()
+        assert app._main_outcome.rows == [[";"]]
+        assert [item.doc for item in session.history] == ["select ';' as marker"]
+        assert "unintended" not in parquet_source.datasets and app.editor.text == doc
+        app.editor.move_cursor((1, 0))
+        await pilot.press("ctrl+shift+enter")
+        await app.workers.wait_for_complete()
+        assert len(session.history) == 1
+
+
+@async_test
 async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path):
     home = project(tmp_path)
     path = "models/orders.sql"

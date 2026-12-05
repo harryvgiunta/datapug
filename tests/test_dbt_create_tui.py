@@ -4,7 +4,7 @@ from copy import copy
 from pathlib import Path
 
 import pytest
-from textual.widgets import Input, Static, TextArea
+from textual.widgets import Button, Input, Select, Static, TextArea
 
 from pugtui.ai.client import AIConfig, AIError
 from pugtui.dbt_create import ArtifactFolder
@@ -197,7 +197,8 @@ async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parq
     configure_ai(session)
     calls = []
 
-    async def generate(config, kind, path, prompt, dialect, *, preferences, on_usage):
+    async def generate(config, kind, path, prompt, dialect, *, attachment, preferences, on_usage):
+        assert attachment is None
         calls.append((config, kind, path, prompt, dialect, preferences))
         on_usage("request", None)
         return "{% macro proposed() %}1{% endmacro %}" if kind == "macro" else "select 1 as proposed"
@@ -417,3 +418,71 @@ async def test_actions_new_model_ai_uses_manual_root_resolution(tmp_path, monkey
                 assert not (root / expected).exists() and not (root / "warehouse/marts/daily/orders.sql").exists()
             else:
                 assert app._dbt_file["path"] == expected and (root / expected).read_text() == "select 1 as nightly"
+
+
+@async_test
+async def test_reserved_test_tree_and_manual_unit_fixture_editor(tmp_path):
+    root = project(tmp_path, extra={'test-paths': ['custom/checks']})
+    put(root, 'models/raw.sql', 'select 1 as id')
+    put(root, 'models/report.sql', "select * from {{ ref('raw') }}")
+    for group in ('fixtures', 'generic', 'sub/fixtures'):
+        put(root, f'custom/checks/{group}/note.md', 'authored')
+    app = PugTUIApp(workspace(tmp_path))
+    async with app.run_test(size=(130, 50)) as pilot:
+        tree = await open_home(app, pilot, root)
+        for group in ('generic', 'fixtures'):
+            assert tree_node(tree.root, ArtifactFolder('test', Path('custom/checks') / group)) is None
+        assert tree_node(tree.root, ArtifactFolder('test', Path('custom/checks/sub/fixtures'))) is not None
+        await select(tree, pilot, ('file', 'models/report.sql'))
+        await select(tree, pilot, ('action', 'unit-test'))
+        form = app.screen
+        form.query_one('#unit-name', Input).value = 'copies'
+        given = form.query_one('#unit-given', TextArea)
+        assert "ref('raw')" in given.text
+        given.load_text("- input: ref('raw')\n  rows: [{id: 7}]")
+        form.query_one('#unit-expect', TextArea).load_text('rows: [{id: 7}]')
+        assert await pilot.click('#unit-create')
+        await pilot.pause()
+        assert app._dbt_file['path'] == 'models/report__copies.yml'
+        assert 'name: copies' in app.editor.text.splitlines()[app.editor.cursor_location[0]]
+        assert app.editor.text == (root / 'models/report__copies.yml').read_text()
+        assert not (root / 'target').exists()
+
+
+@async_test
+async def test_ai_attachment_revalidates_target_and_edited_literal_refs(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    put(root, 'models/orders.sql', 'select 1 as id')
+    props = put(root, 'models/orders.yml', 'models: [{name: orders, columns: [{name: id, data_type: int}]}]')
+    session = workspace(tmp_path)
+    configure_ai(session)
+    seen = []
+
+    async def generate(*args, attachment, **kwargs):
+        seen.append(attachment)
+        return "select id from {{ ref('missing') }} where id is null"
+
+    monkeypatch.setattr('pugtui.tui.dbt.generate_dbt_artifact', generate)
+    app = PugTUIApp(session)
+    async with app.run_test(size=(130, 50)) as pilot:
+        tree = await open_home(app, pilot, root)
+        form = await open_folder(app, pilot, tree, 'test', 'tests')
+        form.query_one('#dbt-create-path', Input).value = 'check_id'
+        assert await pilot.click('#dbt-create-ai')
+        await app.workers.wait_for_complete()
+        target = form._choices.resolve('ref', ('orders',), {})
+        form.query_one('#dbt-create-resource', Select).value = target.key
+        form.query_one('#dbt-create-prompt', TextArea).load_text('Check missing ids')
+        assert await pilot.click('#dbt-create-generate')
+        await app.workers.wait_for_complete()
+        assert seen[0].unique_id == 'model.demo.orders'
+        create = form.query_one('#dbt-create-submit', Button)
+        assert create.display and create.disabled
+        assert 'missing or ambiguous' in str(form.query_one('#dbt-message', Static).content)
+        form.query_one('#dbt-create-body', TextArea).load_text("select id from {{ ref('demo', 'orders') }} where id is null")
+        await pilot.pause()
+        assert not create.disabled
+        props.write_text('models: [{name: orders, columns: [{name: new_id}]}]')
+        assert await pilot.click(create)
+        assert not (root / 'tests/check_id.sql').exists()
+        assert 'resource changed' in str(form.query_one('#dbt-message', Static).content)

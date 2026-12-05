@@ -90,6 +90,8 @@ class Suggestion:
     start: int | None = None
     end: int | None = None
     table: str | None = None
+    # Editable gaps in insertion order, relative to insert (never to the source document).
+    tab_stops: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -181,6 +181,7 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
         if mode == "off":
             assert evidence == {} and len(app.applied) == 1
             assert session.ai_usage()["chat"]["accepts"] == 1
+            assert (stats["manual_accepts"], stats["auto_accepts"]) == (0, 1)
             assert drafts == [second]
             return
         assert evidence[second]["error"] and not evidence[second]["executed"]
@@ -193,6 +194,7 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
             assert chat.status == "idle" and evidence[drafts[-1]]["prepared"]
             assert [q.body for q in app.applied[0].queries] == [first, drafts[-1]]
             assert session.ai_usage()["chat"]["accepts"] == 1
+            assert (stats["manual_accepts"], stats["auto_accepts"]) == (0, 1)
         else:
             assert evidence[first]["executed"] and evidence[first]["row_count"] == 1
             # Two different failed repairs; never automatically accept any of them.
@@ -207,6 +209,8 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
             assert [q.body for q in app.applied[0].queries] == [first, drafts[-1]]
             assert not session.history
             assert session.ai_usage()["chat"]["accepts"] == 1
+            counts = session.ai_usage()["chat"]
+            assert (counts["manual_accepts"], counts["auto_accepts"]) == (1, 0)
 
 
 @async_test
@@ -452,7 +456,76 @@ async def test_narrow_keyboard_history_delete_and_source_isolation(session):
 
 
 @async_test
+async def test_revoking_history_cancels_only_its_waiting_workspace(session, monkeypatch):
+    started = asyncio.Event()
+
+    async def waiting(config, messages, tools, callback, **kwargs):
+        assert "query_history" in {tool["function"]["name"] for tool in tools}
+        started.set()
+        await asyncio.Event().wait()
+        yield AIEvent("text", "unreachable")
+
+    session.set_chat_history_access(True)
+    monkeypatch.setattr(client, "run_turn", waiting)
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot)
+        await asyncio.wait_for(started.wait(), 3)
+        app.ai_chats.cancel_history_reads("other-workspace")
+        assert chat.worker is not None
+        session.set_chat_history_access(False)
+        app.ai_chats.cancel_history_reads(session.source_key())
+        assert chat.status == "cancelled" and chat.worker is None
+        assert not chat.proposal and not chat.messages
+
+
+@pytest.mark.parametrize("revoke", ["pending", "replay"])
+@async_test
+async def test_history_revocation_blocks_dispatch_and_quoted_replay(session, monkeypatch, revoke):
+    marker = "synthetic_history_literal"
+    assert session.run(f"SELECT '{marker}'").ok
+    session.set_chat_history_access(True)
+    payloads = []
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return stream_response(event(delta(tools=[tool_call("query_history", "{}", id="h")],
+                                               finish="tool_calls")), b"data: [DONE]\n\n")
+        assert marker in request.content.decode()
+        return stream_response(completed(f"The prior SQL contained {marker}."))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    if revoke == "pending":
+        original_tool = AIContext.call_tool
+
+        async def revoke_after_read(context, name, arguments):
+            receipt = await original_tool(context, name, arguments)
+            assert name == "query_history" and marker in receipt
+            session.set_chat_history_access(False)
+            return receipt
+
+        monkeypatch.setattr(AIContext, "call_tool", revoke_after_read)
+
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        chat = await send(app, pilot, "Describe my recent SQL")
+        await app.workers.wait_for_complete()
+        assert "query_history" in {tool["function"]["name"] for tool in payloads[0]["tools"]}
+        assert marker not in json.dumps(payloads[0])
+        if revoke == "replay":
+            assert chat.status == "idle" and marker in chat.messages[-1]["content"]
+            session.set_chat_history_access(False)
+            assert app.ai_chats.start(chat, app.target(), "Continue")
+            await app.workers.wait_for_complete()
+        assert len(payloads) == (2 if revoke == "replay" else 1)
+        assert chat.status == "error" and "new chat" in chat.status_text.lower()
+        assert not chat.proposal and not app.applied
+
+
+@async_test
 async def test_actual_tool_stages_and_retry_status_without_timers(session, monkeypatch):
+    session.set_chat_history_access(True)
     retrying, release = asyncio.Event(), asyncio.Event()
     observed = []
     original_tool = AIContext.call_tool

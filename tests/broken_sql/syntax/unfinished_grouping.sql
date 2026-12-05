@@ -1,0 +1,2 @@
+SELECT label AS "GROUP BY" FROM items
+GROUP BY;

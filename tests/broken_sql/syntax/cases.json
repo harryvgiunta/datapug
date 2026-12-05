@@ -1,0 +1,42 @@
+{
+  "empty_membership.sql": {
+    "dialect": "duckdb", "bad": "( /* no quantities selected */ )", "token": ")",
+    "fix": "(0, 1)", "reason": "in the IN list"
+  },
+  "unfinished_grouping.sql": {
+    "dialect": "duckdb", "bad": "GROUP BY;", "token": "GROUP BY",
+    "fix": "GROUP BY ALL;", "reason": "grouping expression"
+  },
+  "range_bound.sql": {
+    "dialect": "postgres", "bad": "1 AND", "token": "AND",
+    "fix": "1 AND 5", "reason": "expression after AND"
+  },
+  "case_result.sql": {
+    "dialect": "sqlite", "bad": "THEN ELSE", "token": "THEN",
+    "fix": "THEN 'in stock' ELSE", "reason": "expression after THEN"
+  },
+  "nested_predicate.sql": {
+    "dialect": "sqlite", "bad": "batches WHERE", "token": "WHERE",
+    "fix": "batches WHERE note IS NULL", "reason": "expression after WHERE"
+  },
+  "window_ordering.sql": {
+    "dialect": "duckdb", "bad": "OVER (ORDER BY)", "token": "ORDER BY",
+    "fix": "OVER (ORDER BY id)", "reason": "expression after ORDER BY"
+  },
+  "having_operand.sql": {
+    "dialect": "sqlite", "bad": ">= ORDER BY", "token": ">=",
+    "fix": ">= 2 ORDER BY", "reason": "expression after >="
+  },
+  "left_join_condition.sql": {
+    "dialect": "duckdb", "bad": "b.item_id =", "token": "=",
+    "fix": "b.item_id = i.id", "reason": "expression after ="
+  },
+  "nested_qualifier.sql": {
+    "dialect": "postgres", "bad": "MAX(i.)", "token": ".",
+    "fix": "MAX(i.id)", "reason": "column name after i"
+  },
+  "distinct_targets.sql": {
+    "dialect": "sqlite", "bad": "DISTINCT ,", "token": ",",
+    "fix": "DISTINCT qty,", "reason": "select-list expression before the comma"
+  }
+}

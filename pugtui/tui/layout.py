@@ -2,11 +2,199 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from textual import events
 from textual.message import Message
 from textual.widget import Widget
+from textual.widgets import TabbedContent, TabPane, TextArea
+
+if TYPE_CHECKING:
+    from ..dbt_run import DbtRun, DbtRunResult
+    from .app import PugTUIApp
+
+
+def _report_text(run: DbtRun, result: DbtRunResult, stale: str) -> str:
+    target = run.target.destination if run.target is not None else "unknown target"
+    lines = [f"dbt {run.verb} · {target}", f"Exit {result.exit_code} · {len(result.nodes)} node(s)"]
+    if stale:
+        lines.append(stale)
+    if result.message:
+        lines.append(result.message)
+    for node in result.nodes:
+        location = node.path + (f":{node.row + 1}" if node.row is not None else "") if node.path else ""
+        lines.append(" · ".join(item for item in (node.status, node.unique_id, location, node.reason) if item))
+    return "\n".join(lines)
+
+
+class WorkspaceLayout:
+    """Compact navigation is per viewport, not a change to the user's saved panes."""
+
+    def __init__(self, app: PugTUIApp) -> None:
+        self.app = app
+        self._drawer = False
+        self._output = False
+        self._source = ""
+        self._drawer_focus: Widget | None = None
+        self._report_view: TextArea | None = None
+        self._shown_report = None
+        self._stale_reason = ""
+
+    @property
+    def report_available(self) -> bool:
+        app = self.app
+        report = app._last_dbt_run
+        return bool(report is not None and app.session.dbt_enabled and report.workspace == app._workspace_key
+                    and str(report.run.root) == app.session.dbt_project_dir)
+
+    @property
+    def report_open(self) -> bool:
+        return self._shown_report is not None and self._shown_report is self.app._last_dbt_run and self.report_available
+
+    def show_report(self) -> None:
+        if not self.report_available or self.app.function_mode:
+            return
+        app = self.app
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        report = app._last_dbt_run
+        self._shown_report = report
+        self._stale_reason = report.stale_reason
+        text = _report_text(report.run, report.result, report.stale_reason)
+        if self._report_view is None:
+            self._report_view = TextArea(text, read_only=True, id="dbt-report-text")
+            tabs.add_pane(TabPane("Run report", self._report_view, id="tab-dbt-report"), before="tab-sql")
+        else:
+            self._report_view.load_text(text)
+
+        def reveal() -> None:
+            if self.report_open and self._shown_report is report:
+                app._results_closed = False
+                tabs.show_tab("tab-dbt-report")
+                tabs.active = "tab-dbt-report"
+                app._fit_result_tabs()
+                self.show_output()
+            else:
+                self.apply()
+
+        app.call_after_refresh(reveal)
+
+    @property
+    def compact(self) -> bool:
+        size = self.app.size
+        return size.width <= 96 and size.height <= 27
+
+    def apply(self) -> None:
+        app = self.app
+        body = app.query_one("#body")
+        compact = self.compact
+        if self._source != app._workspace_key:
+            self._source = app._workspace_key
+            self._drawer = self._output = False
+            self._drawer_focus = None
+        explorer = app.query_one("#explorer-slot")
+        editor = app.query_one("#editor-slot")
+        output = app.query_one("#output-slot")
+        handle = app.query_one("#editor-splitter")
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        if self._shown_report is not None and self._report_view.is_mounted:
+            if not self.report_open:
+                self._shown_report = None
+                tabs.hide_tab("tab-dbt-report")
+                self._report_view.load_text("")
+            elif self._stale_reason != self._shown_report.stale_reason:
+                report = self._shown_report
+                self._stale_reason = report.stale_reason
+                self._report_view.load_text(_report_text(report.run, report.result, report.stale_reason))
+        available = app.function_mode or tabs.display
+        if not available:
+            self._output = False
+        if not compact:
+            self._drawer = False
+            self._drawer_focus = None
+        elif not body.has_class("compact-workspace"):
+            # On shrink keep the focused surface, not an old compact layout.
+            self._output = available and output.has_focus_within
+            self._drawer = explorer.has_focus_within
+        body.set_class(compact, "compact-workspace")
+        default_explorer = app.query_one("#explorer-splitter", PaneSplitter).preferred_size == 36
+        body.set_class(default_explorer and 97 <= app.size.width <= 135, "medium-explorer")
+        body.set_class(default_explorer and app.size.width >= 140 and not app.function_mode
+                       and app.query_one("#dbt-compiled-pane").display, "wide-compare")
+        chat = app.ai_panel.display or app.session.pane_visibility["ai"]
+        app.query_one("#assistant-slot").display = chat and not (compact and self._drawer)
+        app.query_one("#ai-splitter").display = chat and not compact
+        explorer.display = self._drawer if compact else app.session.pane_visibility["schema"]
+        app.query_one("#explorer-splitter").display = explorer.display and not compact
+        app.query_one("#work-bench").display = not compact or not (self._drawer or chat)
+        editor.display = not compact or not self._output
+        output.display = available and (not compact or self._output)
+        handle.display = output.display
+        if not output.display:
+            editor.styles.height = "1fr"
+
+    def set_drawer(self, visible: bool) -> None:
+        if self.compact:
+            if visible and not self._drawer:
+                self._drawer_focus = self.app.focused
+            self._drawer = visible
+
+    def close_drawer(self) -> None:
+        self._drawer = False
+        self.apply()
+        previous, self._drawer_focus = self._drawer_focus, None
+        if previous is not None and previous.is_mounted and previous.is_on_screen:
+            previous.focus(scroll_visible=False)
+        elif self._output:
+            self._focus_output()
+        else:
+            self.app._focus_editor()
+
+    def toggle_drawer(self) -> bool:
+        if self._drawer:
+            self.close_drawer()
+            return False
+        self.set_drawer(True)
+        self.apply()
+        self.app.query_one("#explorer-close").focus(scroll_visible=False)
+        return True
+
+    def _focus_output(self) -> None:
+        app = self.app
+        if app.function_mode:
+            app.query_one("#fn-grid").focus(scroll_visible=False)
+            return
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        if tabs.active:
+            pane = tabs.get_pane(tabs.active)
+            target = next((widget for widget in pane.query(Widget) if widget.can_focus and widget.display), None)
+            if target is not None:
+                target.focus(scroll_visible=False)
+
+    def show_output(self) -> None:
+        if self.compact:
+            self._drawer = False
+            self._output = True
+            self.apply()
+            if self._output and not self.app._modal_open():
+                self._focus_output()
+
+    def show_editor(self) -> None:
+        if self.compact:
+            self._drawer = self._output = False
+            self.apply()
+
+    def toggle_surface(self) -> None:
+        app = self.app
+        if self.compact and (self._drawer or self._output):
+            self.show_editor()
+            app._focus_editor()
+        elif not self.compact and app.query_one("#output-slot").has_focus_within:
+            app._focus_editor()
+        elif app.function_mode or app.query_one("#result-tabs").display:
+            if self.compact:
+                self.show_output()
+            else:
+                self._focus_output()
 
 
 class PaneSplitter(Widget, can_focus=True):
@@ -147,7 +335,8 @@ class PaneSplitter(Widget, can_focus=True):
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         # A toolbar button embedded in the handle owns its click, not a resize.
-        if event.button != 1 or self.screen.get_focusable_widget_at(*event.screen_offset) is not self:
+        if (event.button != 1 or not self.pane.display
+                or self.screen.get_focusable_widget_at(*event.screen_offset) is not self):
             return
         event.stop()
         self.focus()
@@ -157,6 +346,9 @@ class PaneSplitter(Widget, can_focus=True):
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if self._drag is None:
+            return
+        if not self.pane.display:
+            self._cancel_drag()
             return
         event.stop()
         origin, size, previous = self._drag
@@ -171,6 +363,9 @@ class PaneSplitter(Widget, can_focus=True):
         if self._drag is None or event.button != 1:
             return
         event.stop()
+        if not self.pane.display:
+            self._cancel_drag()
+            return
         self.on_mouse_move(event)
         _, _, previous = self._drag
         self._drag = None
@@ -197,7 +392,7 @@ class PaneSplitter(Widget, can_focus=True):
         self._cancel_drag()
 
     def on_key(self, event: events.Key) -> None:
-        if not self.has_focus:
+        if not self.has_focus or not self.pane.display:
             return
         if event.key == "escape" and self._drag is not None:
             self._cancel_drag()

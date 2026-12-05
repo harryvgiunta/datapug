@@ -13,10 +13,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 
 import yaml
@@ -25,7 +26,7 @@ from pugtui.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, _
                      _literal, _read_artifact, _safe_root, _yaml)
 from pugtui.dbt_files import DbtFile, DbtFiles
 from pugtui.dbt_investigation import FailureEvidence, failure_evidence
-from pugtui.dbt_profiles import DbtTarget, DbtTargetSettings
+from pugtui.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from pugtui.dbt_vars import validate_run_vars
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
@@ -177,6 +178,7 @@ class DbtNodeResult:
     path: str = ""
     row: int | None = None
     evidence: FailureEvidence | None = field(default=None, repr=False)
+    test_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,8 @@ class DbtRunResult:
     message: str = ""
     artifact_revision: tuple = ()
     preview_available: bool = False
+    invocation_id: str = ""
+    invocation_route: PostgresRoute | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -213,6 +217,7 @@ class DbtRun:
     version_id: str = ""
     exclude: tuple[str, ...] = ()
     project_revision: str = field(default="", repr=False)
+    state_inputs: tuple = field(default=(), repr=False)
 
     @property
     def project_compile(self) -> bool:
@@ -247,6 +252,8 @@ class DbtRun:
         args.append("--defer" if self.defer else "--no-defer")
         if self.state_path:
             args.extend(("--state", str(self.state_path)))
+            if self.defer:
+                args.extend(("--defer-state", str(self.state_path)))
         if self.verb == "show":
             args.extend(("--inline", _literal_sql(self.preview_sql), "--output", "json", "--limit", str(self.limit)))
         elif not self.project_compile:
@@ -279,6 +286,8 @@ class DbtRun:
         events.resource_types = _LIST_TYPES[self.verb]
         with tempfile.TemporaryDirectory(prefix="pugtui-dbt-list-") as directory:
             temp = Path(directory)
+            if self.state_path:
+                await asyncio.to_thread(_prepare_list_target, self, temp / "target")
             code = await _execute(self, self._args(temp / "target", temp / "logs", list_nodes=True), events)
         if code:
             raise DbtError(events.failure())
@@ -288,13 +297,17 @@ class DbtRun:
 
     def _env(self) -> dict[str, str]:
         env = dict(os.environ)
-        for name in ("DBT_STATE", "DBT_ARTIFACT_STATE_PATH", "DBT_DEFER_STATE", "DBT_DEFER_TO_STATE",
-                     "DBT_FAVOR_STATE", "DBT_PARTIAL_PARSE_FILE_PATH", "DBT_EXCLUDE", "DBT_SELECT", "DBT_SELECTOR",
-                     "DBT_MODELS", "DBT_QUIET", "DBT_INLINE", "DBT_INLINE_DIRECT", "DBT_ENABLE_LEGACY_LOGGER"):
-            env.pop(name, None)
+        options = ("STATE", "ARTIFACT_STATE_PATH", "DEFER_STATE", "DEFER", "DEFER_TO_STATE", "FAVOR_STATE",
+                   "FAVOR_STATE_MODE", "PARTIAL_PARSE_FILE_PATH", "EXCLUDE", "SELECT", "SELECTOR", "MODELS",
+                   "INDIRECT_SELECTION", "RESOURCE_TYPES", "EXCLUDE_RESOURCE_TYPES", "QUIET", "INLINE", "INLINE_DIRECT",
+                   "ENABLE_LEGACY_LOGGER", "UPLOAD_TO_ARTIFACTS_INGEST_API", "SEND_ANONYMOUS_USAGE_STATS")
         if self.verb == "deps":
-            for name in ("DBT_DOWNLOADS_DIR", "DBT_ADD_PACKAGE", "DBT_UPGRADE", "DBT_LOCK", "DBT_PROFILES_DIR"):
-                env.pop(name, None)
+            options += ("DOWNLOADS_DIR", "ADD_PACKAGE", "UPGRADE", "LOCK", "PROFILES_DIR")
+        for name in options:
+            env.pop("DBT_" + name, None)
+            env.pop("DBT_ENGINE_" + name, None)
+        # Core otherwise imports an unreviewed .env after exec, restoring filtered flags or changing profile defaults.
+        env["PYTHON_DOTENV_DISABLED"] = "1"
         env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "false"
         # Older Core ignores this env var; unlike a CLI option it cannot break startup.
         env["DBT_UPLOAD_TO_ARTIFACTS_INGEST_API"] = "false"
@@ -393,6 +406,51 @@ def _check_state(root: Path, output: Path, value: str, defer: bool) -> Path | No
         if isinstance(exc, DbtError):
             raise
         raise DbtError("Choose an absolute or project-relative dbt state directory.") from None
+
+
+def _state_inputs(state: Path, output: Path) -> tuple:
+    # Core can read all three baseline files and the current freshness input, even for a named selector.
+    stamps = []
+    for path in (state / "manifest.json", state / "run_results.json", state / "sources.json", output / "sources.json"):
+        if any(_linked(part) for part in (path, *path.parents)):
+            raise DbtError("Reviewed state and freshness inputs must be regular local files, not links.")
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+            continue
+        except OSError:
+            raise DbtError("Cannot read the state or freshness inputs. Check their permissions.") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_ARTIFACT:
+            raise DbtError("Reviewed state and freshness inputs must be regular files within the 32 MiB artifact limit.")
+        stamps.append(_stat_key(info))
+    return tuple(stamps)
+
+
+def _check_state_inputs(run: DbtRun) -> None:
+    if run.state_path and _state_inputs(run.state_path, run.artifact_dir) != run.state_inputs:
+        raise DbtError("The reviewed state or freshness inputs changed. Preview the selection again.")
+
+
+def _prepare_list_target(run: DbtRun, target: Path) -> None:
+    _check_state_inputs(run)
+    stamp = run.state_inputs[-1]
+    if stamp is None:
+        return
+    path = run.artifact_dir / "sources.json"
+    try:
+        target.mkdir()
+        with path.open("rb") as source, (target / path.name).open("xb") as copy:
+            if _stat_key(os.fstat(source.fileno()))[:4] != stamp[:4]:
+                raise DbtError("The current freshness input changed. Preview the selection again.")
+            remaining = stamp[2]
+            while remaining and (chunk := source.read(min(remaining, 128 * 1024))):
+                copy.write(chunk)
+                remaining -= len(chunk)
+            if remaining or source.read(1) or not _unchanged(path, stamp):
+                raise DbtError("The current freshness input changed. Preview the selection again.")
+    except OSError:
+        raise DbtError("Cannot copy the current sources.json into the isolated preview target.") from None
 
 
 def _selection_tokens(value: str) -> tuple[str, ...]:
@@ -511,7 +569,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
-                  version_id=version_id, project_revision=project.config_revision, exclude=omit)
+                  version_id=version_id, project_revision=project.config_revision, exclude=omit,
+                  state_inputs=_state_inputs(state, output) if state else ())
 
 
 def _selector_literal(value: str) -> bool:
@@ -671,6 +730,7 @@ class _Events:
         self.resource_types: set[str] = set()
         self.invalid_list = False
         self.no_packages = False
+        self.route: PostgresRoute | None = None
 
     def _progress(self, text: str) -> None:
         if self.progress is not None and text != self.last_progress:
@@ -936,6 +996,7 @@ def _check_execution_project(run: DbtRun) -> None:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
     if run.verb in _LIST_TYPES or run.model_scope != "run":
+        _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
         if run.target is not None:
@@ -944,6 +1005,9 @@ def _check_execution_project(run: DbtRun) -> None:
 
 async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
     await asyncio.to_thread(_check_execution_project, run)
+    env = run._env()
+    if run.target is not None and events.verb in {"run", "build", "test", "compile"}:
+        events.route = await asyncio.to_thread(postgres_route, run.target, env)
     try:
         job = _WindowsJob() if os.name == "nt" else None
     except OSError:
@@ -954,7 +1018,7 @@ async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
         # the base interpreter so no forwarding child escapes job assignment.
         argv = (sys._base_executable, "-I", "-S", "-c", _WINDOWS_GATE, *argv)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-        *argv, cwd=run.root, env=run._env(), stdin=subprocess.PIPE if job else subprocess.DEVNULL,
+        *argv, cwd=run.root, env=env, stdin=subprocess.PIPE if job else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         start_new_session=job is None,
     ))
@@ -1098,6 +1162,16 @@ class _Before:
     inputs: tuple[_StatKey, ...] = ()
 
 
+
+_ROUTES: OrderedDict[tuple, PostgresRoute] = OrderedDict()
+_ROUTES_LOCK = Lock()
+
+
+def invocation_route(target: DbtTarget, invocation: str, manifest_sha256: str, results_sha256: str) -> PostgresRoute | None:
+    """Only live-session receipts for these exact verified artifact bytes can authorize a data read."""
+    with _ROUTES_LOCK:
+        return _ROUTES.get((target, invocation, manifest_sha256, results_sha256))
+
 def _check_output_files(*paths: Path) -> None:
     try:
         for path in paths:
@@ -1178,7 +1252,7 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                 result = replace(result, compiled_sql=sql, artifact_revision=revision, message="Compiled the saved model.")
         else:
             report = _report(project, manifest, rows, stamps=(manifest_stamp, results_stamp),
-                             store_flag=args.get("store_failures") is True)
+                             store_flag=args.get("store_failures") is True, route=events.route)
             summary = (f"dbt {run.verb} {'failed' if code else 'completed'} · {len(report):,} node results."
                        if report else f"dbt {run.verb} returned no node results. Check the selection.")
             result = replace(result, nodes=report, message=summary + (f" {failure}" if failure else ""))
@@ -1186,6 +1260,14 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         if not all(_unchanged(run.artifact_dir / name, stamp[:-1])
                    for name, stamp in zip(_ARTIFACTS, (manifest_stamp, results_stamp), strict=True)):
             raise ValueError
+        route = events.route if project.config_revision == run.project_revision else None
+        if route is not None:
+            with _ROUTES_LOCK:
+                _ROUTES[target, events.invocation, manifest_stamp[-1], results_stamp[-1]] = route
+                if len(_ROUTES) > 128:
+                    _ROUTES.popitem(last=False)
+        if run.verb in {"test", "build"}:
+            result = replace(result, invocation_id=events.invocation, invocation_route=route)
         return result
     except DbtError as exc:
         return DbtRunResult(code, message=str(exc))
@@ -1265,15 +1347,21 @@ def _node_reason(row: dict) -> str:
 
 
 def _report(project: DbtFiles, manifest: dict, rows: dict[str, dict], *, stamps: tuple = (),
-            store_flag: bool = False) -> tuple[DbtNodeResult, ...]:
+            store_flag: bool = False, route: PostgresRoute | None = None) -> tuple[DbtNodeResult, ...]:
     documents: dict[str, yaml.Node | None] = {}
     models, revisions = {}, {}
     report = []
     for number, (key, row) in enumerate(rows.items(), 1):
         node = _lookup(manifest, key)
         path, anchor = _location(project, manifest, node, documents)
-        evidence = failure_evidence(project, manifest, rows, node, row, path, stamps, store_flag, models, revisions, number)
-        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence))
+        evidence = failure_evidence(project, manifest, rows, node, row, path, stamps, store_flag, models, revisions, number, route)
+        revision = ""
+        kind = node.get("resource_type")
+        if stamps and kind in {"test", "unit_test"} and key.startswith(kind + "."):
+            definition = {k: node[k] for k in ("unique_id", "raw_code", "checksum", "test_metadata", "config", "given",
+                                                "expect", "overrides", "depends_on", "model", "versions") if k in node}
+            revision = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision))
     return tuple(report)
 
 
@@ -1287,13 +1375,16 @@ def _location(project: DbtFiles, manifest: dict, node: dict,
             return "", None
     except (DbtError, OSError, ValueError):
         return "", None
-    if node.get("resource_type") != "test" or local.suffix.lower() == ".sql":
+    if node.get("resource_type") not in {"test", "unit_test"} or local.suffix.lower() == ".sql":
         return path, None
     if path not in documents:
         try:
             documents[path] = yaml.compose(project.read(path).text, Loader=yaml.BaseLoader)
         except (DbtError, yaml.YAMLError, RecursionError):
             documents[path] = None
+    if node.get("resource_type") == "unit_test":
+        from pugtui.dbt_unit_tests import unit_test_anchor
+        return path, unit_test_anchor(documents[path], node.get("model"), node.get("name"))
     return path, _test_anchor(documents[path], manifest, node)
 
 

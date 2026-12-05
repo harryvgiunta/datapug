@@ -39,6 +39,7 @@ def test_plan_has_native_estimates_without_executing_target(postgres_source):
                          "SELECT a.id / (a.id - a.id) FROM plan_items a "
                          "JOIN plan_other b USING (id) WHERE b.id > 0; -- trailing comment")
     assert result["truncated"] is False
+    assert json.loads(result["raw_json"]) == result["plan"]
     plan = result["plan"][0]
     nodes = [plan["Plan"]]
     relations = []
@@ -88,6 +89,7 @@ async def test_plan_opt_in_expands_functions_without_execution_receipts(plan_ses
     assert result["explained"] is True
     assert result["analyze"] is False
     assert result["plan"][0]["Plan"]["Relation Name"] == "plan_items"
+    assert "raw_json" not in result
     assert "2" in result["plan"][0]["Plan"]["Filter"]
     assert "rows" not in result and "executed" not in result
     assert context.query_checks == before_explain

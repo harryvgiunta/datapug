@@ -1,0 +1,45 @@
+{
+  "distinct_on_output.sql": {
+    "dialect": "postgres", "bad": "id + 0", "token": "id", "fix": "id", "reason": "ambiguous"
+  },
+  "ambiguous_sort.sql": {
+    "dialect": "postgres", "bad": "ORDER BY id", "token": "id", "fix": "ORDER BY i.id", "reason": "ambiguous",
+    "completion": {"cursor_after": "ORDER BY id", "label": "i.id", "forbid": ["id"]}
+  },
+  "bracket_identifier.sql": {
+    "dialect": "sqlite", "bad": "[notes]", "token": "[notes]", "fix": "[note]", "reason": "known input schema",
+    "completion": {"cursor_after": "b.[no", "label": "b.note", "forbid": ["b.notes"]}
+  },
+  "cte_column_list.sql": {
+    "dialect": "duckdb", "bad": "on_stock", "token": "on_stock", "fix": "on_hand", "reason": "known input schema",
+    "completion": {"cursor_after": "inventory.on_", "label": "inventory.on_hand", "forbid": ["inventory.qty"]}
+  },
+  "derived_output.sql": {
+    "dialect": "sqlite", "bad": "display_title", "token": "display_title", "fix": "display_name", "reason": "known input schema",
+    "completion": {"cursor_after": "SELECT page.dis", "label": "page.display_name", "forbid": ["page.label", "page.display_title"]}
+  },
+  "correlated_key.sql": {
+    "dialect": "postgres", "bad": "i.item_id", "token": "item_id", "fix": "i.id", "reason": "known input schema",
+    "completion": {"cursor_after": "shipment.item_id = i.i", "label": "i.id", "forbid": ["i.item_id", "shipment.item_id"]}
+  },
+  "using_key.sql": {
+    "dialect": "sqlite", "bad": "USING (item_id)", "token": "item_id", "fix": "USING (id)", "reason": "known left input schema",
+    "completion": {"cursor_after": "USING (i", "label": "id", "forbid": ["item_id"]}
+  },
+  "unmerged_caption.sql": {
+    "dialect": "sqlite", "bad": "caption AS display_text", "token": "caption", "fix": "stock.caption AS display_text", "reason": "ambiguous",
+    "completion": {"cursor_after": "SELECT caption", "label": "stock.caption", "forbid": ["caption"]}
+  },
+  "quoted_case.sql": {
+    "dialect": "postgres", "bad": "\"Lot name\"", "token": "\"Lot name\"", "fix": "\"Lot Name\"", "reason": "known input schema",
+    "completion": {"cursor_after": "pick.\"Lot", "label": "pick.Lot Name", "forbid": ["pick.Lot name"]}
+  },
+  "implicit_lateral.sql": {
+    "dialect": "duckdb", "bad": "quantity", "token": "quantity", "fix": "qty", "reason": "known input schema",
+    "completion": {"cursor_after": "SELECT stock.q", "label": "stock.qty", "forbid": ["stock.quantity", "allocation.remaining"]}
+  },
+  "shadowed_cte.sql": {
+    "dialect": "sqlite", "bad": "method", "token": "method", "fix": "memo", "reason": "known input schema",
+    "completion": {"cursor_after": "tally.m", "label": "tally.memo", "forbid": ["tally.amount"]}
+  }
+}

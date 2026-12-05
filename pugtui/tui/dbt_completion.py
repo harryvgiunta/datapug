@@ -449,7 +449,9 @@ class _BoundSchema(SchemaContext):
             value = () if field.name == "pool" else getattr(self.native, field.name)
             object.__setattr__(self, field.name, value)
 
-    def table_by_name(self, name: str, *, dialect: str = "postgres") -> TableDef | None:
+    def table_by_name(self, name: str, *, dialect: str | None = None) -> TableDef | None:
+        if dialect is None:
+            dialect = self.dialect
         if self.bindings is None:
             return _physical_table(self.native, name, dialect)
         return self.bindings.get(name) or self.native.table_by_name(name, dialect=dialect)
@@ -463,6 +465,8 @@ _physical_cache: tuple[SchemaContext, str, dict[tuple[str, ...], TableDef | None
 def _physical_table(schema: SchemaContext, relation: str, dialect: str) -> TableDef | None:
     if not relation:
         return None
+    if dialect == 'postgres':
+        return schema.visible_table(relation_parts(relation, dialect=dialect) or (), dialect)
     default = schema.default_schema or ("main" if dialect == "sqlite" else None)
 
     def identity(name: str) -> tuple[str, ...]:
@@ -470,7 +474,7 @@ def _physical_table(schema: SchemaContext, relation: str, dialect: str) -> Table
         # DuckDB Parquet and D1 cache default-namespace tables unqualified.
         if len(parts) == 1 and default:
             parts = (default, *parts)
-        return parts if dialect == "postgres" else tuple(part.lower() for part in parts)
+        return tuple(part.lower() for part in parts)
 
     global _physical_cache
     cache = _physical_cache

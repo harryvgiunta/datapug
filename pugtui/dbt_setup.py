@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import yaml
 
 from pugtui.dbt import DbtError, _linked, _literal, _relative
+from pugtui.dbt_profiles import postgres_profile_output
 from pugtui.engine import DataSource
 from pugtui.sql import quote_identifier, relation_parts
 
@@ -152,14 +153,7 @@ def _yaml_text(data: dict) -> str:
 
 def _profile(target: str, project: str) -> str:
     if target == "postgres":
-        output = {
-            "type": "postgres", "host": "{{ env_var('DBT_PG_HOST') }}",
-            "port": "{{ env_var('DBT_PG_PORT', '5432') | int }}",
-            "user": "{{ env_var('DBT_PG_USER') }}", "password": "{{ env_var('DBT_ENV_SECRET_PG_PASSWORD') }}",
-            "dbname": "{{ env_var('DBT_PG_DATABASE') }}",
-            "schema": f"{{{{ env_var('DBT_PG_SCHEMA', 'dbt_{project}') }}}}",
-            "sslmode": "{{ env_var('DBT_PG_SSLMODE') }}", "threads": 1,
-        }
+        output = postgres_profile_output(project)
     else:
         output = {"type": "duckdb", "path": ":memory:", "schema": "main", "threads": 1}
     return _yaml_text({project: {"target": "dev", "outputs": {"dev": output}}})

@@ -39,12 +39,24 @@ def tree_node(node, data):
     return next((match for child in node.children if (match := tree_node(child, data)) is not None), None)
 
 
+async def reveal_dbt_tab(app, pilot):
+    if not app.query_one("#explorer-slot").display:
+        await pilot.press("alt+1")
+    tabs = app.query_one("#explorer-tabs", TabbedContent)
+    tab = tabs.get_tab("tab-dbt")
+    tab.scroll_visible(animate=False, immediate=True)
+    await pilot.pause()
+    assert await pilot.click(tab, offset=(tab.region.width // 2, 0))
+    async with asyncio.timeout(2):
+        while tabs.active != "tab-dbt":
+            await pilot.pause(.01)
+
+
 async def open_home(app, pilot, root):
     assert app.set_dbt_enabled(True)
     await pilot.pause()
-    tabs = app.query_one("#explorer-tabs", TabbedContent)
-    await pilot.click(tabs.get_tab("tab-dbt"))
-    await pilot.click("#dbt-home")
+    await reveal_dbt_tab(app, pilot)
+    assert await pilot.click("#dbt-home")
     field = app.screen.query_one("#dbt-project-dir", Input)
     field.value = str(root)
     field.focus()
@@ -57,6 +69,12 @@ async def open_home(app, pilot, root):
 
 
 async def select(tree, pilot, data):
+    if not tree.is_on_screen:
+        await reveal_dbt_tab(tree.app, pilot)
+        files = tree.app.query_one("#dbt-panels", TabbedContent).get_tab("dbt-panel-files")
+        files.scroll_visible(animate=False, immediate=True)
+        await pilot.pause()
+        assert await pilot.click(files)
     node = tree_node(tree.root, data)
     assert node is not None
     parent = node.parent
@@ -103,8 +121,9 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
             await select(tree, pilot, ("file", "tests/downstream_has_id.sql"))
             edited_test = test_sql.replace("id is null", "id is null or id < 0")
             app.editor.load_text(edited_test)
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
-            assert data_test.read_text() == edited_test
+            async with asyncio.timeout(5):
+                while data_test.read_text() != edited_test:
+                    await pilot.pause(.02)
             await select(tree, pilot, ("file", "transform/core/downstream.sql"))
             assert app.editor.text == sql
             model_page = app._document_identity
@@ -123,8 +142,9 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
             assert app.editor.text.endswith("\n  ")
             app.editor.action_undo()
             app.editor.load_text(app.editor.text.replace("Initial", "Edited from PUGTUI"))
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
-            assert "description: Edited from PUGTUI" in properties.read_text()
+            async with asyncio.timeout(5):
+                while "description: Edited from PUGTUI" not in properties.read_text():
+                    await pilot.pause(.02)
             assert properties.read_text().startswith("# Keep my comment")
             await pilot.press("alt+w")
             assert app._document_identity == model_page

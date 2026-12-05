@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from pugtui._dbt_properties import nested_owner, properties_name
 from pugtui.dbt import DbtError
 from pugtui.dbt_edits import DbtDraft, _append_yaml
 from pugtui.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT
@@ -16,8 +17,6 @@ from pugtui.dbt_index import DbtIndex, _child, _resource_name, _yaml_document
 
 _MAX_FILES = 512
 _SCAN_LIMIT = 16 * 1024 * 1024
-_YAML = {'.yml', '.yaml'}
-_PROJECT_METADATA = {'dbt_project.yml', 'packages.yml', 'dependencies.yml', 'package-lock.yml', 'selectors.yml'}
 
 
 def _name(value: object, where: str) -> str:
@@ -90,14 +89,14 @@ class MissingSource:
 
 def _eligible(project: DbtFiles, relative: str, roots: tuple[Path, ...]) -> bool:
     name = Path(relative)
-    return (name.suffix.lower() in _YAML and relative.casefold() not in _PROJECT_METADATA
+    return (properties_name(relative)
             and any(root in (project.root / name).parents for root in roots))
 
 
 def _validate(project: DbtFiles, relative: str, roots: tuple[Path, ...], ignored: DbtIgnore) -> str:
     path = project.editable_path(relative)
     if (path.relative_to(project.root).as_posix() != relative or not _eligible(project, relative, roots)
-            or ignored.match_file(relative) or path.exists() and not path.is_file()):
+            or nested_owner(project, relative) or ignored.match_file(relative) or path.exists() and not path.is_file()):
         raise DbtError('Choose a non-ignored, project-relative YAML file under a configured model-path.')
     return relative
 
@@ -166,14 +165,20 @@ def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Col
         _validate(project, target, roots, ignored)
     if len(draft_paths) > 20_000:
         raise DbtError('Too many open project drafts to check source declarations safely.')
-    paths = {p for p in (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths) if _eligible(project, p, roots)}
+    nested = {Path(p).parent for p in draft_paths if p.endswith('/dbt_project.yml')}
+    indexed = set(index_snapshot.properties_paths) if index_snapshot is not None else None
+    inventory = indexed if indexed is not None else (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths)
+    paths = {p for p in inventory if _eligible(project, p, roots) and not nested_owner(project, p, nested)}
     default = (roots[0] / 'sources.yml').relative_to(project.root).as_posix()
+    if nested_owner(project, target or default, nested):
+        raise DbtError('Choose a properties destination owned by this dbt project, not a nested project.')
     paths.add(target or default)  # The conventional file might only exist as an editor draft.
     paths = {_validate(project, p, roots, ignored) for p in paths if not ignored.match_file(p)}
     writable = paths
-    if index_snapshot is not None:
+    if indexed is not None:
         # Indexed declarations outside model-paths prevent duplicates, but must not become write destinations.
-        paths = writable.union(index_snapshot.properties_paths)
+        paths = writable.union(p for p in indexed
+                               if properties_name(p) and not nested_owner(project, p, nested))
         if len({p.casefold() for p in paths}) != len(paths):
             raise DbtError('Conflicting case variants of a properties path; use a unique YAML destination.')
     if len(paths) > _MAX_FILES:
@@ -184,6 +189,8 @@ def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Col
     total = 0
     for relative in sorted(paths):
         before = scan.snapshots[relative] = read_file(relative)
+        if indexed is not None and relative not in indexed and (before.revision or before.text):
+            raise DbtError('Properties inventory changed. Refresh the dbt project before staging sources.')
         size = len(before.text.encode('utf-8'))
         total += size
         if size > _FILE_LIMIT or total > _SCAN_LIMIT:

@@ -18,7 +18,8 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 from yaml.tokens import ScalarToken
 
 from pugtui.dbt import DbtError, _linked, _yaml
-from pugtui.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT, _TREE_LIMIT, _stage_bytes, file_revision
+from pugtui.dbt_files import (DbtFile, DbtFiles, _FILE_LIMIT, _TREE_LIMIT, _RecoveryError, _same_entry,
+                              _save_bytes, file_revision)
 from pugtui.dbt_ignore import DbtIgnore
 from pugtui.dbt_index import template_calls, template_declarations
 
@@ -829,61 +830,12 @@ def _check_inventory(project: DbtFiles, plan: DbtRenamePlan, *, published: dict[
             raise DbtError(f"{path} changed on disk. Create a new rename preview.")
 
 
-def _stage(project: DbtFiles, relative: str, file: DbtFile, mode: int) -> Path:
-    directory = project.editable_path(relative).parent
-    temp = _stage_bytes(directory, file.text.encode("utf-8-sig" if file.bom else "utf-8"), prefix=".pugtui-rename-")
-    try:
-        temp.chmod(mode)
-    except OSError:
-        temp.unlink(missing_ok=True)
-        raise
-    return temp
-
-
-@dataclass(frozen=True)
-class _Published:
-    path: str
-    before: _FileStamp
-    backup: Path | None
-    after: DbtFile | None
-    identity: tuple[int, int] | None
-
-
-def _check_previous(project: DbtFiles, path: str, stamp: _FileStamp) -> Path:
-    if _read(project, path)[1] != stamp:
-        raise DbtError(f"{path} changed during rename; its contents were not overwritten.")
-    return project.editable_path(path)
-
-
-def _check_published(project: DbtFiles, change: _Published) -> _FileStamp:
-    current, stamp = _read(project, change.path)
-    if (current != change.after or stamp.mode != change.before.mode
-            or stamp.identity[:2] != change.identity):
-        raise DbtError(f"{change.path} changed after publication.")
-    return stamp
-
-
-def _rollback(project: DbtFiles, changes: list[_Published], retained: set[Path]) -> list[str]:
-    errors = []
-    for change in reversed(changes):
-        try:
-            path = project.editable_path(change.path)
-            if change.after is None:
-                # Restore the removed source without overriding a concurrent create.
-                os.link(change.backup, path)
-            else:
-                _check_published(project, change)
-                if change.backup is None:
-                    path.unlink()
-                else:
-                    os.replace(change.backup, path)
-        except (DbtError, OSError) as exc:
-            message = f"{change.path}: {exc}"
-            if change.backup is not None:
-                retained.add(change.backup)
-                message += f" (original retained at {change.backup.relative_to(project.root).as_posix()})"
-            errors.append(message)
-    return errors
+def _reviewed_identity(project: DbtFiles, relative: str, stamp: _FileStamp) -> os.stat_result:
+    info = project.editable_path(relative).lstat()
+    identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    if identity != stamp.identity or stat.S_IMODE(info.st_mode) != stamp.mode:
+        raise DbtError(f'{relative} changed on disk during rename.')
+    return info
 
 
 def apply_rename(project: DbtFiles, plan: DbtRenamePlan) -> dict[str, DbtFile]:
@@ -910,50 +862,57 @@ def apply_rename(project: DbtFiles, plan: DbtRenamePlan) -> dict[str, DbtFile]:
 
     originals = dict(plan._files)
     outputs = {}
-    temporary = set()
-    retained = set()
-    staged = {}
+    writes = {}
     journal = []
     try:
         for edit in plan.edits:
-            before = originals[edit.path]
+            identity = _reviewed_identity(project, edit.path, originals[edit.path])
             after = DbtFile(edit.text, file_revision(edit.text), edit.before.bom)
-            backup = _stage(project, edit.path, edit.before, before.mode)
-            temporary.add(backup)
-            output = _stage(project, edit.destination, after, before.mode)
-            temporary.add(output)
-            staged[edit.path] = (backup, output, _stat(output)[1][:2])
+            writes[edit.path] = (identity, _save_bytes(edit.text, after.bom))
             outputs[edit.destination] = after
 
-        # Validate *all* potential inputs after staging and before the first write.
+        # Check all inputs before the first write, then verify each actual captured entry.
         _check_inventory(project, plan)
         for edit in sorted(plan.edits, key=lambda item: item.path != item.destination):
-            before = originals[edit.path]
-            backup, output, identity = staged[edit.path]
-            source = _check_previous(project, edit.path, before)
+            identity, data = writes[edit.path]
+            after = outputs[edit.destination]
             if edit.path == edit.destination:
-                os.replace(output, source)
-                journal.append(_Published(edit.path, before, backup, outputs[edit.destination], identity))
+                journal.append(project._publish(edit.path, edit.before, after, data, identity))
             else:
-                destination = project.editable_path(edit.destination)
-                os.link(output, destination)  # Exclusive; never overwrite a late collision.
-                journal.append(_Published(edit.destination, before, None, outputs[edit.destination], identity))
-                _check_previous(project, edit.path, before).unlink()
-                journal.append(_Published(edit.path, before, backup, None, None))
+                journal.append(project._publish(edit.destination, DbtFile('', ''), after, data, None,
+                                                mode=originals[edit.path].mode))
+                journal.append(project._publish(edit.path, edit.before, None, None, identity))
 
-        published = {entry.path: _check_published(project, entry) for entry in journal if entry.after is not None}
+        published = {}
+        for entry in journal:
+            entry.check(project)
+            if entry.after is not None:
+                mode, identity = _stat(entry.staged)
+                published[entry.relative] = _FileStamp(entry.after.revision, entry.after.bom, mode, identity)
         _check_inventory(project, plan, published=published)
     except (DbtError, OSError) as exc:
-        errors = _rollback(project, journal, retained)
+        errors = []
+        for entry in reversed(journal):
+            try:
+                if plan.new_path != plan.old_path and entry.relative == plan.new_path:
+                    # If the old name no longer holds the reviewed source, this may
+                    # be its last copy. Never discard it just to undo the new name.
+                    old = project.editable_path(plan.old_path)
+                    source_edit = next(e for e in plan.edits if e.path == plan.old_path)
+                    if not _same_entry(old, writes[plan.old_path][0]) or project.read(plan.old_path) != source_edit.before:
+                        raise DbtError(f'{plan.old_path} changed externally.')
+                entry.rollback(project)
+            except (DbtError, OSError) as failure:
+                message = f'{entry.relative}: {failure}'
+                if entry.relative == plan.new_path and entry.staged is not None:
+                    message += f' Reviewed output retained at {entry.staged.relative_to(project.root).as_posix()}.'
+                errors.append(message)
         if errors:
             raise DbtError(f"Rename failed: {exc} Rollback incomplete; " + "; ".join(errors)) from exc
+        if isinstance(exc, _RecoveryError):
+            raise DbtError(f'Rename failed: {exc}') from exc
         status = "All published changes were rolled back." if journal else "No project files were changed."
         raise DbtError(f"Rename failed: {exc} {status}") from exc
-    finally:
-        for temp in temporary - retained:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                # A hidden staging artifact isn't a partially renamed dbt input.
-                pass
+    for entry in journal:
+        entry.finish()
     return outputs

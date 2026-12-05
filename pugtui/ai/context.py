@@ -15,7 +15,7 @@ from pugtui.engine import EngineError, execute_sql, explain_sql, prepare_sql, sa
 from pugtui.sql import FnDef, SqlError, format_parameters, is_identifier, parse_parameters, parse_sql, validate_function
 
 from .catalog import index_metadata
-from .client import credential_values, reject_credentials
+from .client import AIError, credential_values, reject_credentials
 from .sql_guidance import SQL_ALIAS_GUIDANCE
 
 if TYPE_CHECKING:
@@ -225,6 +225,7 @@ class AIContext:
         self.session = session
         self.source_id = source_id
         self.source_key = session.source_key(source_id)
+        self._history_grant = session.chat_history_grant(self.source_key)
         self.document = document
         self.parameters = None if parameters is None else tuple(parameters)
         self.function_name = function_name
@@ -301,18 +302,32 @@ class AIContext:
             return "Query execution is disabled in AI settings; automatic checks only plan the query."
         if name == "explain_query" and self.source.dialect != "postgres":
             return "Query plans are available only for PostgreSQL sources."
+        if name == "query_history" and (self._history_grant is None
+                                        or self.session.chat_history_grant(self.source_key) != self._history_grant
+                                        or self.session.source_key(self.source_id) != self.source_key):
+            return "Query history access is disabled or changed for this workspace; start a new request."
         if name == "sample_rows" and not self.session.ai_allow_sample_data:
             return "Sample data access is disabled in AI settings."
         if name == "schema" and not self.session.ai_allow_schema_refreshes:
             return "Schema refreshes are disabled in AI settings."
         return None
 
+    def ensure_history_grant(self) -> None:
+        """Do not continue a provider turn after its workspace history grant changes."""
+        if self._history_grant is not None and (self.session.sources.get(self.source_id) is not self.source
+                                                or self._read_permission_error("query_history")):
+            raise AIError("Workspace query history access changed. Start a new chat.")
+
     def guard_result(self, name: str, result: str) -> str:
         """Check the live permission at publication, even after a clarification or retry."""
         error = self._read_permission_error(name)
-        if name in {"schema", "sample_rows", "test_query", "explain_query"}:
+        if name in {"schema", "sample_rows", "query_history", "test_query", "explain_query"}:
             if self.session.sources.get(self.source_id) is not self.source:
                 error = "The source changed; start a new chat."
+        if error and name == "query_history":
+            # Later assistant messages and tool arguments can quote the original SQL.
+            # Redacting only the tool result would still disclose it on replay.
+            raise AIError("This conversation used workspace query history. Start a new chat without it.")
         if error:
             return json.dumps({**negative_receipt(name), "error": error})
         if name == "test_query" and not self.session.ai_allow_sample_data:
@@ -436,6 +451,8 @@ class AIContext:
         """Cheap source/definition guards, safe to recheck while the UI redraws."""
         if self.session.sources.get(self.source_id) is not self.source:
             return "The source changed; start a new chat."
+        if self._history_grant is not None and (error := self._read_permission_error("query_history")):
+            return error
         fn = proposal.function
         if proposal.queries and fn is not None:
             return "A proposal cannot mix saved functions and query pages."
@@ -621,11 +638,10 @@ class AIContext:
                     return json.dumps({**failure, "error": "The source changed; start a new chat."})
             elif name == "query_history":
                 query = args.get("query", "").casefold()
+                matches = (entry for entry in self.session.history_for(self.source_key) if query in entry.doc.casefold())
                 result = {"source": self.source_id, "history": [
-                    {"document": entry.doc[:6000], "rows": entry.rows, "at": entry.at}
-                    for entry in self.session.history_for(self.source_key)
-                    if query in entry.doc.casefold()
-                ][:10]}
+                    {"document": entry.doc[:6000], "rows": entry.rows, "at": entry.at} for entry in islice(matches, 10)
+                ]}
             elif name == "functions":
                 query = args.get("query", "").casefold()
                 result = {"functions": [

@@ -16,9 +16,9 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
 
 from pugtui.cte_selection import cte_spans
-from pugtui.dbt import DbtError, DbtProject, _yaml
+from pugtui.dbt import DbtError, DbtProject
 from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_profiles import _profile_bytes
+from pugtui.dbt_profiles import PostgresRoute, verify_postgres_route
 from pugtui.engine import DataSource, execute_sql
 from pugtui.sql import lex_sql, quote_identifier, relation_name, relation_parts, statement_spans
 
@@ -57,6 +57,7 @@ class FailureEvidence:
     relation: tuple[str, ...]
     sql: str = field(repr=False)
     models: tuple[TraceModel, ...] = ()
+    route: PostgresRoute | None = field(default=None, repr=False)
 
 
 def compiled_body(node: dict, row: dict) -> str:
@@ -84,7 +85,8 @@ def _stored_relation(node: dict, row: dict, flag: bool) -> tuple[str, ...]:
 
 
 def failure_evidence(project: DbtFiles, manifest: dict, rows: dict, node: dict, row: dict, path: str,
-                     stamps: tuple, store_flag: bool, models: dict, revisions: dict, number: int) -> FailureEvidence | None:
+                     stamps: tuple, store_flag: bool, models: dict, revisions: dict, number: int,
+                     route: PostgresRoute | None) -> FailureEvidence | None:
     if (not stamps or not path or node.get("resource_type") != "test" or row["status"] not in {"warn", "fail", "error", "runtime error"}
             or node.get("package_name") != project.name or not node["unique_id"].startswith(f"test.{project.name}.")):
         return None
@@ -133,7 +135,7 @@ def failure_evidence(project: DbtFiles, manifest: dict, rows: dict, node: dict, 
     return FailureEvidence(manifest["metadata"]["invocation_id"], stamps, number, row["status"], path, rev, row.get("failures"),
                            kind if kind in ("relationships", "not_null", "unique", "accepted_values") else "data test",
                            parents, _stored_relation(node, row, store_flag) if row["status"] in {"warn", "fail"} else (),
-                           sql, tuple(models[key] for key in parents if models[key] is not None))
+                           sql, tuple(models[key] for key in parents if models[key] is not None), route)
 
 
 def guarded_query(body: str, cte: str = "") -> tuple[str, tuple[str, ...]]:
@@ -177,30 +179,8 @@ def guarded_query(body: str, cte: str = "") -> tuple[str, tuple[str, ...]]:
         raise DbtError(error) from None
 
 
-def verify_target(run: DbtRun, source: DataSource, connection: object) -> None:
-    target = run.target
-    error = "Read unavailable: connect the native source as the same literal PostgreSQL host, port, database, user and schema as the dbt target."
-    if target is None or target.adapter != "postgres" or source.kind != "postgres-live" or connection is None or source.con is not connection:
-        raise DbtError(error)
-    path = target.profiles_dir / "profiles.yml"
-    data = _profile_bytes(path)
-    if sha256(data).digest() != target.profile_revision:
-        raise DbtError("The profile changed since this invocation. Run the test again.")
-    try:
-        out = _yaml(data.decode("utf-8-sig"), path)[target.profile]["outputs"][target.name]
-        # Unknown routing options (roles, services, options, proxies, search_path) are not evidence of a match.
-        allowed = {"type", "host", "port", "user", "pass", "password", "dbname", "database", "schema", "threads", "sslmode", "connect_timeout", "retries", "keepalives_idle"}
-        db = out.get("dbname", out.get("database"))
-        host, user, schema = (out[k] for k in ("host", "user", "schema"))
-        port = str(out.get("port", 5432))
-        info = connection.info
-        if (set(out) - allowed or out["type"] != "postgres" or not all(isinstance(v, str) and v and v.isprintable()
-                and "{" not in v and "}" not in v for v in (db, host, user, schema))
-                or ("database" in out and out["database"] != db) or not port.isdecimal()
-                or (host, port, db, user, schema) != (info.host, str(info.port), info.dbname, info.user, source.default_schema)):
-            raise DbtError(error)
-    except (AttributeError, ValueError, TypeError, KeyError, UnicodeError):
-        raise DbtError(error) from None
+def verify_target(run: DbtRun, evidence: FailureEvidence, source: DataSource, connection: object) -> None:
+    verify_postgres_route(run.target, evidence.route, source, connection)
 
 
 def verify_inputs(run: DbtRun, evidence: FailureEvidence, model: TraceModel | None = None) -> None:
@@ -260,11 +240,11 @@ def read_sample(run: DbtRun, evidence: FailureEvidence, source: DataSource, conn
         if stop.is_set():
             raise DbtError("Investigation read cancelled.")
         verify_inputs(run, evidence, model)
-        verify_target(run, source, connection)
+        verify_target(run, evidence, source, connection)
     guard()
     if mode == "stored":
         parts = evidence.relation
-        if len(parts) != 3 or parts[0] != run.target.database:
+        if len(parts) != 3 or not evidence.route or parts[0] != evidence.route.database:
             raise DbtError("No verified stored failure table in the target database.")
         query = "SELECT * FROM " + relation_name(*parts[1:])
     elif mode == "fresh" and evidence.sql:

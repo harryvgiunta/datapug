@@ -1,0 +1,75 @@
+{
+  "computed_scalar.sql": {
+    "dialect": "postgres", "bad": ", qty + 1", "token": "qty + 1", "fix": "", "reason": "scalar subquery returns 2 columns"
+  },
+  "correlated_scalar.sql": {
+    "dialect": "sqlite",
+    "bad": ", b.id FROM",
+    "token": "id",
+    "fix": " FROM",
+    "reason": "scalar subquery returns 2 columns"
+  },
+  "scalar_values.sql": {
+    "dialect": "duckdb",
+    "bad": ", 31",
+    "token": "31",
+    "fix": "",
+    "reason": "scalar subquery returns 2 columns"
+  },
+  "compound_scalar.sql": {
+    "dialect": "postgres",
+    "bad": "((SELECT id, label",
+    "token": "label",
+    "fix": "EXISTS ((SELECT id, label",
+    "reason": "scalar subquery returns 2 columns"
+  },
+  "compound_order.sql": {
+    "dialect": "sqlite",
+    "bad": "BY 3 DESC",
+    "token": "3",
+    "fix": "BY 2 DESC",
+    "reason": "ORDER BY position 3"
+  },
+  "grouped_cte.sql": {
+    "dialect": "duckdb",
+    "bad": "GROUP BY (3)",
+    "token": "3",
+    "fix": "GROUP BY (1)",
+    "reason": "GROUP BY position 3"
+  },
+  "short_except.sql": {
+    "dialect": "postgres",
+    "bad": "item_id FROM",
+    "token": "item_id",
+    "fix": "item_id, id FROM",
+    "reason": "EXCEPT branches return 2 and 1"
+  },
+  "nested_set.sql": {
+    "dialect": "duckdb",
+    "bad": ", qty FROM",
+    "token": "qty",
+    "fix": " FROM",
+    "reason": "UNION branches return 1 and 2"
+  },
+  "short_phase.sql": {
+    "dialect": "sqlite",
+    "bad": "('held')",
+    "token": "'held'",
+    "fix": "('held', 2)",
+    "reason": "the first row has 2"
+  },
+  "extra_priority.sql": {
+    "dialect": "postgres",
+    "bad": ", 99",
+    "token": "99",
+    "fix": "",
+    "reason": "VALUES row has 3 columns"
+  },
+  "window_order.sql": {
+    "dialect": "sqlite",
+    "bad": "((4))",
+    "token": "4",
+    "fix": "((1))",
+    "reason": "ORDER BY position 4"
+  }
+}

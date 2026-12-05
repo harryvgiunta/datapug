@@ -1,0 +1,72 @@
+{
+  "backslash_before_string_end.sql": {
+    "dialect": "sqlite",
+    "bad": "'archive; old",
+    "token": "'",
+    "fix": "'archive; old'",
+    "reason": "unterminated string"
+  },
+  "bracketed_update_column.sql": {
+    "dialect": "sqlite",
+    "bad": "[label",
+    "token": "[",
+    "fix": "[label]",
+    "reason": "quoted identifier"
+  },
+  "combining_mark_dollar_tag.sql": {
+    "dialect": "duckdb",
+    "bad": "$café$batch; )",
+    "token": "$café$",
+    "fix": "$café$batch; )$café$",
+    "reason": "dollar-quoted"
+  },
+  "escape_string_terminal_quote.sql": {
+    "dialect": "postgres",
+    "bad": "E'clerk\\'s note: ; pending\\'",
+    "token": "E'",
+    "fix": "E'clerk\\'s note: ; pending\\''",
+    "reason": "unterminated string"
+  },
+  "escaped_backtick_order_key.sql": {
+    "dialect": "sqlite",
+    "bad": "DESC)",
+    "token": ")",
+    "fix": "DESC",
+    "reason": "unexpected closing"
+  },
+  "line_comment_masks_operand.sql": {
+    "dialect": "duckdb",
+    "bad": "> --",
+    "token": ">",
+    "fix": "> 0 --",
+    "reason": "expression after >"
+  },
+  "literal_masks_missing_group_end.sql": {
+    "dialect": "duckdb",
+    "bad": "(length",
+    "token": "(",
+    "fix": "length",
+    "reason": "to close"
+  },
+  "nonnesting_comment_boundary.sql": {
+    "dialect": "sqlite",
+    "bad": ", FROM",
+    "token": ",",
+    "fix": " FROM",
+    "reason": "after the comma"
+  },
+  "outer_comment_left_open.sql": {
+    "dialect": "postgres",
+    "bad": "/* shift totals",
+    "token": "/*",
+    "fix": "/* shift totals */",
+    "reason": "unterminated block comment"
+  },
+  "quoted_alias_after_doubled_quote.sql": {
+    "dialect": "postgres",
+    "bad": "\"raw count",
+    "token": "\"",
+    "fix": "\"raw count\"",
+    "reason": "quoted identifier"
+  }
+}

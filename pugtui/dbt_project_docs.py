@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import re
 
 import yaml
 
+from pugtui._dbt_properties import nested_owner, properties_name
 from pugtui.dbt import DbtError
 from pugtui.dbt_analysis import documentation_projection
 from pugtui.dbt_edits import DbtDraft
@@ -62,6 +63,17 @@ def _evidence(index, resource, schema, catalog, dialect):
             doc = 'Derived from ' + ', '.join(dict.fromkeys(origins)) + '.'
         columns.append(ColumnDef(col.name, col.type, doc))
     return _Evidence(tuple(columns), complete, resource.label)
+
+
+def _supplement(evidence: _Evidence, advisory: tuple[ColumnDef, ...]) -> _Evidence:
+    hints = {col.name: col for col in advisory}
+    columns = []
+    for col in evidence.columns:
+        hint = hints.pop(col.name, None)
+        columns.append(ColumnDef(col.name, col.type or hint.type, col.doc or hint.doc) if hint else col)
+    if not evidence.complete:
+        columns.extend(hints.values())
+    return _Evidence(tuple(columns), evidence.complete, evidence.label)
 
 
 def _entries(owner, key):
@@ -320,8 +332,9 @@ def _plan_file(path, before, groups, dialect, warnings):
 
 
 def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext, dialect: str,
-                      read_file: Callable[[str], DbtFile]) -> tuple[tuple[DbtDraft, ...], tuple[str, ...]]:
-    """Plan against one captured project and trusted target catalog (empty when unavailable)."""
+                      read_file: Callable[[str], DbtFile], *,
+                      advisory: Mapping[str, tuple[ColumnDef, ...]] | None = None) -> tuple[tuple[DbtDraft, ...], tuple[str, ...]]:
+    """Keep artifact hints out of projection analysis and its independent completeness proof."""
     if index.project.root != project.root or index.dialect != dialect:
         raise DbtError('Project or dialect changed before documentation planning.')
     dialect = {'postgresql': 'postgres', 'd1': 'sqlite'}.get(dialect, dialect)
@@ -344,11 +357,17 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
                 continue
             sibling = Path(resource.path).with_suffix('.yaml').as_posix()
             path = sibling if sibling in properties else Path(resource.path).with_suffix('.yml').as_posix()
+            if not properties_name(path):
+                path = Path(resource.path).with_suffix('.properties.yml').as_posix()
             if ignored.match_file(path):
                 warnings.append(f'{path}: ignored properties destination; skipped.')
                 continue
         try:
+            if not properties_name(path) or nested_owner(project, path):
+                raise DbtError('Not a properties destination owned by this project.')
             ev = _evidence(index, resource, schema, catalog, dialect)
+            if advisory and (hints := advisory.get(resource.key)):
+                ev = _supplement(ev, hints)
             spellings = [c.name if dialect == 'postgres' else c.name.lower() for c in ev.columns]
             if len(set(spellings)) != len(spellings) or any(not _resource_name(c.name) for c in ev.columns):
                 warnings.append(f'{resource.label}: ambiguous or invalid output column names; skipped.')
@@ -363,6 +382,8 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
         try:
             project.editable_path(path)
             before = read_file(path)
+            if path not in properties and (before.revision or before.text):
+                raise DbtError('Existing destination is outside the indexed properties inventory.')
             if path in properties and before.text != index.read(path):
                 raise DbtError('Authored properties changed; rebuild the documentation plan.')
             text = _plan_file(path, before, groups, dialect, warnings)

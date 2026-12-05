@@ -1,0 +1,3 @@
+SELECT qty, COUNT(*) FROM items
+GROUP BY qty
+HAVING COUNT(*) >= ORDER BY qty;

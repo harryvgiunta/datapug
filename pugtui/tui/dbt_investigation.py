@@ -82,6 +82,8 @@ class InvestigationScreen(ModalScreen):
             yield DataTable(id="invest-trace", cursor_type="row")
             with Horizontal():
                 yield Button("Copy summary", id="invest-copy", compact=True)
+                yield Button("Explain / regression", id="invest-regression", compact=True,
+                             tooltip="Review test metadata and a synthetic fixture; no row values are attached")
                 yield Button("Close", id="invest-close", compact=True)
 
     def _local_guard(self, model=None) -> None:
@@ -89,7 +91,7 @@ class InvestigationScreen(ModalScreen):
             raise DbtError("Workspace or target changed. Reopen the report.")
         run = self.run_info
         verify_inputs(run, self.evidence, model)
-        verify_target(run, self.source, self.connection)
+        verify_target(run, self.evidence, self.source, self.connection)
         if self.settings.resolve(run.root, DbtFiles(run.root).config) != run.target:
             raise DbtError("The workspace dbt target differs from the report. Run the test on the selected target.")
 
@@ -246,6 +248,12 @@ class InvestigationScreen(ModalScreen):
         self._status(f"{label}: {sample.count} rows; cap {LIMIT}. "
                      f"Grid shows up to {MAX_COLUMNS} columns and {MAX_CELL} characters per cell."
                      + (" Additional columns withheld." if sample.wide else ""))
+
+    @on(Button.Pressed, "#invest-regression")
+    def _regression(self) -> None:
+        from .evidence import RegressionScreen
+        if not self._busy and self.current():
+            self.app.push_screen(RegressionScreen(self.run_info, self.node, self.settings, self.current))
 
     @on(Button.Pressed, "#invest-copy")
     def _copy(self) -> None:

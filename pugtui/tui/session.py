@@ -45,13 +45,13 @@ from pugtui.engine.result_schema import wildcard_schema_drift
 from pugtui.formatting import DEFAULT_FORMATTING, FormattingProfile
 from pugtui.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from pugtui.sql import (
-    FnDef, SQLDocument, SQLEdit, SchemaContext, SqlError, TableDef, copied_span, function_query,
+    FnDef, PgVisibility, SQLDocument, SQLEdit, SchemaContext, SqlError, TableDef, copied_span, function_query,
     lex_sql, line_column, open_tables, parse_parameters, parse_sql, quote_identifier,
     relation_parts, statement_ranges, statement_spans, validate_function,
 )
 from pugtui.storage import (
     AI_TOKEN_FIELDS, DEFAULT_QUERY_TIMEOUT, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage,
-    validate_query_timeout,
+    no_saved_state, validate_query_timeout,
 )
 from pugtui.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
 
@@ -453,6 +453,7 @@ class Session:
         # The disk writer may take the state lock, never the other way around.
         self._workspace_lock = RLock()
         self._workspace_write_lock = RLock()
+        self._history_grant_revisions: dict[str, int] = {}
         self._workspace_revision = 0
         self._written_workspace_revision = -1
         self.workspace = deepcopy(self._workspace.document)
@@ -474,9 +475,13 @@ class Session:
             if entry.target:
                 self._source_history.setdefault(entry.target, []).append(entry)
         self.workspace["history"] = [asdict(entry) for entry in self._history]
-        self._completion_usage: dict[str, tuple[int, tuple[TableDef, ...], dict[tuple[str, str, str], int]]] = {}
+        self._completion_usage: dict[str, tuple[int, HistoryEntry | None, SchemaContext,
+                                                dict[tuple[str, str, str], int]]] = {}
         self._schema_snapshots: dict[str, tuple[DataSource, dict, SchemaContext]] = {}
         self._schema_cache = SchemaCacheStore(self._memory.path.parent)
+        self.offer_setup_guide = sources is None and dbt_root is None and no_saved_state(
+            self._memory, self._settings, self._workspace, self._schema_cache,
+        )
         self._schema_cache_lock = RLock()
         self._cached_schemas = dict(self._schema_cache.snapshots)
         self._hydrated_schemas: dict[str, tuple[DataSource, SchemaSnapshot, dict]] = {}
@@ -700,6 +705,36 @@ class Session:
         """Whether complete, validated AI proposals may update unchanged drafts."""
         return self._settings.document["ai_auto_accept"]
 
+    def chat_history_grant(self, source_key: str | None = None) -> int | None:
+        """The workspace's current grant, or None. Regranting never revives an old request."""
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            state = self.workspace["source_workspaces"].get(key, {})
+            return self._history_grant_revisions.get(key, 0) if state.get("ai_allow_query_history") is True else None
+
+    def set_chat_history_access(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("Invalid workspace chat history permission.")
+        key = self.source_key()
+        with self._workspace_lock:
+            if (self.chat_history_grant(key) is not None) == enabled:
+                return
+            self._history_grant_revisions[key] = self._history_grant_revisions.get(key, 0) + 1
+            states = dict(self.workspace["source_workspaces"])
+            state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+            states[key] = {**state, "ai_allow_query_history": enabled}
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            # A failed grant must stay off. A failed revocation stays off in memory and is retried on save.
+            if enabled:
+                with self._workspace_lock:
+                    states = dict(self.workspace["source_workspaces"])
+                    states[key] = {**states[key], "ai_allow_query_history": False}
+                    self.stage_workspace(source_workspaces=states)
+            raise
+
     @property
     def ai_allow_sample_data(self) -> bool:
         """Whether AI tools may read sample records from the current source."""
@@ -729,6 +764,11 @@ class Session:
     def entry_screen(self) -> bool:
         """Whether startup plays the optional terminal entry animation."""
         return self._settings.document["entry_screen"]
+
+    @property
+    def setup_guide(self) -> str:
+        """The last explicitly saved guide outcome (empty if never dismissed)."""
+        return self._settings.document["setup_guide"]
 
     @property
     def completion_keys(self) -> dict[str, str]:
@@ -845,6 +885,7 @@ class Session:
         value_cache_enabled: bool | None = None,
         value_cache_limit: int | None = None,
         entry_screen: bool | None = None,
+        setup_guide: str | None = None,
         theme: str | None = None,
         formatting: dict[str, FormattingProfile] | None = None,
         remember_ai_key: bool | None = None,
@@ -867,6 +908,8 @@ class Session:
             document["completion_qualify_columns"] = completion_qualify_columns
         if entry_screen is not None:
             document["entry_screen"] = entry_screen
+        if setup_guide is not None:
+            document["setup_guide"] = setup_guide
         if theme is not None:
             document["theme"] = theme
         if formatting is not None:
@@ -912,6 +955,8 @@ class Session:
         if value_cache_limit is not None:
             document["value_cache_limit"] = value_cache_limit
         self._save_provider_settings(document)
+        if setup_guide:
+            self.offer_setup_guide = False
         with self._value_cache_lock:
             enabled = self._settings.document["value_cache_enabled"]
             limit = self._settings.document["value_cache_limit"]
@@ -1066,9 +1111,9 @@ class Session:
 
         return record
 
-    def record_ai_accept(self, source_key: str, kind: str) -> None:
-        """Count one successfully applied proposal, independent of its number of edits."""
-        self._record_ai_usage(source_key, kind, {"accepts": 1})
+    def record_ai_accept(self, source_key: str, kind: str, *, automatic: bool = False) -> None:
+        """Count an applied proposal once, separately from who chose to apply it."""
+        self._record_ai_usage(source_key, kind, {"accepts": 1, "auto_accepts" if automatic else "manual_accepts": 1})
 
     def load_chats(self) -> dict[str, dict]:
         """Return independent saved conversations, never executable request state."""
@@ -1535,6 +1580,7 @@ class Session:
         """Attach last-known catalog metadata to an offline source, without I/O."""
         if source.con is not None and not getattr(source.con, "closed", False):
             return
+        source.pg_visibility = PgVisibility()
         snapshot = self._cached_schema_for(source)
         if snapshot is None:
             return
@@ -1552,19 +1598,32 @@ class Session:
 
     def schema_cache_info(self, source_id: str | None = None) -> str:
         source = self.sources.get(self.active_id if source_id is None else source_id)
-        if source is None or self.source_connected(source.id):
+        if source is None:
+            return ""
+        if self.source_connected(source.id):
+            if source.kind == 'postgres-live' and source.datasets and not source.pg_visibility.search_path:
+                return "Cached metadata · search path unknown"
             return ""
         snapshot = self._cached_schema_for(source)
         if snapshot is None:
             return ""
-        return f"Cached metadata from {snapshot.captured_at} · may be stale"
+        detail = " · search path unknown" if source.dialect == "postgres" else ""
+        return f"Cached metadata from {snapshot.captured_at} · may be stale{detail}"
 
-    def reload_schema(self, source: DataSource) -> None:
+    def reload_schema(self, source: DataSource, *, namespace: str | None = None) -> None:
         """Worker-only native discovery for a captured, still-registered target."""
         with source._lock:
             if self.sources.get(source.id) is not source or not self.source_connected(source.id):
                 raise EngineError("Schema refresh requires the original live connection")
-            refresh_source_schema(source)
+            try:
+                if namespace is None:
+                    refresh_source_schema(source)
+                else:
+                    refresh_source_schema(source, namespace=namespace)
+            except Exception:
+                if source is self.source and source.kind == 'postgres-live':
+                    self.refresh_schema()  # Previous catalog remains cached; bare binding is unknown.
+                raise
         if self.sources.get(source.id) is not source or not self.source_connected(source.id):
             raise EngineError("Schema refresh requires the original live connection")
         self.clear_value_cache(source.id)
@@ -1581,6 +1640,8 @@ class Session:
             default_schema=source.default_schema or source.postgres.get("schema"),
             routines=source.routines,
             objects=source.objects,
+            pg_visibility=source.pg_visibility if source.dialect == 'postgres' else None,
+            dialect=source.dialect,
         )
         self._schema_snapshots[source.id] = (source, source.datasets, self.schema)
 
@@ -1592,6 +1653,7 @@ class Session:
         if (cached is not None and cached[0] is source and cached[1] is source.datasets
                 and cached[2].routines is source.routines
                 and cached[2].objects is source.objects
+                and (source.dialect != 'postgres' or cached[2].pg_visibility == source.pg_visibility)
                 and cached[2].fns == tuple(self.fns.values())
                 and cached[2].default_schema == (source.default_schema or source.postgres.get("schema"))):
             self.schema = cached[2]
@@ -1618,11 +1680,29 @@ class Session:
     def completion_usage(self) -> dict[tuple[str, str, str], int]:
         """Rank cached relation/column/function offers by successful SQL history."""
         target = self.source_key()
+        history, schema = self.history, self.schema
+        size = len(history)
+        head = history[0] if size else None
         cached = self._completion_usage.get(target)
-        if cached is not None and cached[0] == len(self.history) and cached[1] == self.schema.tables:
-            return cached[2]
+        new_rows = size
+        previous_usage = None
+        if cached is not None and (cached[2] is schema or (
+                cached[2].default_schema == schema.default_schema and cached[2].pg_visibility == schema.pg_visibility
+                and cached[2].tables == schema.tables)):
+            count, previous_head, _, ranks = cached
+            added = size - count
+            if added >= 0 and (not count or history[added] is previous_head):
+                if not added:
+                    if cached[2] is not schema:
+                        self._completion_usage[target] = (size, head, schema, ranks)
+                    return ranks
+                new_rows = added
+                previous_usage = ranks
+        # History is newest first. Parse only the prepended rows; an older
+        # rank shifts by their count unless a new entry already ranks it.
         usage: dict[tuple[str, str, str], int] = {}
-        for rank, entry in enumerate(self.history):
+        tables: dict[str, TableDef | None] = {}
+        for rank, entry in enumerate(islice(history, new_rows)):
             try:
                 tokens = [token for token in lex_sql(entry.doc, dialect=entry.dialect)
                           if token.kind not in {"whitespace", "comment"}]
@@ -1632,7 +1712,9 @@ class Session:
             quoted = {(relation_parts(token.text, dialect=entry.dialect) or (token.text,))[0]
                       for token in tokens if token.kind == "quoted_identifier"}
             for opened in open_tables(entry.doc, dialect=entry.dialect):
-                table = self.schema.table_by_name(opened.dataset, dialect=self.source.dialect)
+                if opened.dataset not in tables:
+                    tables[opened.dataset] = schema.table_by_name(opened.dataset, dialect=self.source.dialect)
+                table = tables[opened.dataset]
                 usage.setdefault(("dataset", "", table.name if table else opened.dataset), rank)
                 if table is not None:
                     for column in table.columns:
@@ -1641,7 +1723,10 @@ class Session:
             for token, following in zip(tokens, tokens[1:]):
                 if token.kind == "word" and following.text == "(":
                     usage.setdefault(("function", "", token.text), rank)
-        self._completion_usage[target] = (len(self.history), self.schema.tables, usage)
+        if previous_usage:
+            for key, rank in previous_usage.items():
+                usage.setdefault(key, rank + new_rows)
+        self._completion_usage[target] = (size, head, schema, usage)
         return usage
 
 
@@ -2129,7 +2214,8 @@ class Session:
                 position = exc.position if isinstance(exc, EngineError) else None
                 diagnostic, location = submission.locate(sql, doc, source.dialect, position)
                 message = f"{message} · {location}"
-            if not self.source_connected(source.id) and source is self.source:
+            if source is self.source and (not self.source_connected(source.id) or
+                                          (source.kind == 'postgres-live' and self.schema.pg_visibility != source.pg_visibility)):
                 self.refresh_schema()
             return RunOutcome(status=message, error=message, source=source.id,
                               dialect=source.dialect, sql=sql, doc=doc, diagnostic=diagnostic)
@@ -2149,7 +2235,10 @@ class Session:
         schema_warning = ""
         if schema_changed:
             try:
-                self.reload_schema(source)
+                if source.catalog_namespace is None:
+                    self.reload_schema(source)
+                else:
+                    self.reload_schema(source, namespace=source.catalog_namespace)
                 schema_warning = self.metadata_cache_warning
                 if drift:
                     # Discovery invalidates the old value pool once. A user-initiated
@@ -2168,6 +2257,14 @@ class Session:
                 # retrying a write or conceal its successful result/history.
                 if self.sources.get(source.id) is source:
                     self.clear_value_cache(source.id)
+                    if source.kind == 'postgres-live' and result['schema_changed']:
+                        # A successful role/ACL change can make the old catalog
+                        # private. Never offer it as a fallback to the new role.
+                        with source._lock:
+                            if source.datasets is catalog:
+                                source.datasets, source.routines, source.objects = {}, (), ()
+                                if source is self.source:
+                                    self.refresh_schema()
                 schema_warning = "schema not refreshed: " + self.execution_error(
                     exc, operation="Schema refresh",
                 )

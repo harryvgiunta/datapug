@@ -41,6 +41,7 @@ def test_details_generation_saves_metadata_without_changing_or_running_query(tmp
             assert not session.history
             usage = session.ai_usage()["utility"]
             assert (usage["requests"], usage["total_tokens"], usage["accepts"]) == (1, 10, 1)
+            assert (usage["manual_accepts"], usage["auto_accepts"]) == (0, 1)
             # A page switch before debounced messages dispatch must keep both fields.
             app.query_one("#page-description", TextArea).load_text("Edited description")
             first_id = app._document_identity

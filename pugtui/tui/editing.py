@@ -8,6 +8,7 @@ from textual.widgets import Static, TextArea
 from textual.widgets.text_area import Edit, EditResult, Location, Selection
 
 from pugtui.formatting import FormattingProfile
+from pugtui.keybindings import key_identity
 
 
 _LEADING_INDENT = re.compile(r"[ \t]+")
@@ -105,7 +106,16 @@ class CursorPosition(Static):
         self.update(f"Char {self._line_start + column + 1} {char} · Ln {row + 1} Col {column + 1}")
 
 
+@dataclass
+class _Snippet:
+    fields: list[tuple[int, int]]
+    exit: int
+    index: int = 0
+
+
 class DraftTextArea(TextArea):
+    _snippet: _Snippet | None = None
+
     BINDINGS = [
         Binding("ctrl+a", "select_all", "Select all text", show=False),
         # Some macOS terminals send Esc-b / Esc-f for Option+Left / Right.
@@ -115,7 +125,82 @@ class DraftTextArea(TextArea):
         Binding("alt+down", "cursor_page_down", "Page down", show=False),
     ]
 
+    def start_snippet(self, start: int, length: int, stops: tuple[int, ...]) -> None:
+        self._snippet = _Snippet([(start + n, start + n) for n in stops], start + length)
+        self.move_cursor(self.document.get_location_from_index(start + stops[0]))
+
+    def cancel_snippet(self) -> None:
+        self._snippet = None
+
+    def check_snippet_selection(self) -> None:
+        if snippet := self._snippet:
+            start, end = snippet.fields[snippet.index]
+            offset = self.document.get_index_from_location
+            if not all(start <= offset(point) <= end for point in self.selection):
+                self.cancel_snippet()
+
+    def owns_snippet_key(self, key: str) -> bool:
+        return self._snippet is not None and key_identity(key) in {"tab", "shift+tab", "escape"}
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        return self.owns_snippet_key(key) or super().check_consume_key(key, character)
+
+    def _step_snippet(self, key: str) -> None:
+        snippet = self._snippet
+        assert snippet is not None
+        if key == "escape":
+            self.cancel_snippet()
+            return
+        snippet.index = max(0, snippet.index + (1 if key == "tab" else -1))
+        if snippet.index == len(snippet.fields):
+            self.cancel_snippet()
+            self.move_cursor(self.document.get_location_from_index(snippet.exit))
+        else:
+            start, end = snippet.fields[snippet.index]
+            location = self.document.get_location_from_index
+            self.selection = Selection(location(start), location(end))
+            self.record_cursor_width()
+
+    def edit(self, edit: Edit) -> EditResult:
+        snippet = self._snippet
+        if snippet is None:
+            return super().edit(edit)
+        offset = self.document.get_index_from_location
+        start, end = snippet.fields[snippet.index]
+        bottom = offset(edit.bottom)
+        if not start <= offset(edit.top) <= bottom <= end:
+            self.cancel_snippet()
+            return super().edit(edit)
+        result = super().edit(edit)
+        delta = offset(result.end_location) - bottom
+        snippet.fields[snippet.index] = (start, end + delta)
+        for i in range(snippet.index + 1, len(snippet.fields)):
+            left, right = snippet.fields[i]
+            snippet.fields[i] = (left + delta, right + delta)
+        snippet.exit += delta
+        return result
+
+    def load_text(self, text: str) -> None:
+        self.cancel_snippet()
+        super().load_text(text)
+
+    def undo(self) -> None:
+        self.cancel_snippet()
+        super().undo()
+
+    def redo(self) -> None:
+        self.cancel_snippet()
+        super().redo()
+
+    def on_blur(self, event: events.Blur) -> None:
+        self.cancel_snippet()
+
     def on_key(self, event: events.Key) -> None:
+        if self.owns_snippet_key(event.key):
+            event.stop()
+            event.prevent_default()
+            self._step_snippet(key_identity(event.key))
+            return
         if event.key == "enter" and not self.read_only:
             row, column = min(self.selection)
             if indent := _LEADING_INDENT.match(self.document[row], 0, column):

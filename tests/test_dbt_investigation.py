@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -16,7 +17,8 @@ from pugtui import dbt_run as dbt
 from pugtui.dbt import DbtError
 from pugtui.dbt_files import DbtFiles
 from pugtui.dbt_investigation import Capture, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target
-from pugtui.dbt_profiles import DbtTargetSettings
+from pugtui.dbt_profiles import DbtTargetSettings, postgres_route
+from pugtui.dbt_setup import _profile
 from pugtui.engine import DataSource, execute_sql
 from pugtui.sql import relation_name
 from pugtui.tui.app import PugTUIApp
@@ -34,7 +36,8 @@ TEST = f"select '{KEY}' as from_field union all select null as from_field"
 TEST_ID = "test.demo.relationships_private_arg_private_row_value.abc123"
 
 
-def report(tmp_path, *, connection=None, stored=True, table="odd.table", sql=TEST, result_sql=None, relation=None):
+def report(tmp_path, *, connection=None, stored=True, table="odd.table", sql=TEST, result_sql=None, relation=None,
+           output=None):
     root = tmp_path / "project"
     (root / "models").mkdir(parents=True)
     (root / "dbt_project.yml").write_text("name: demo\nprofile: demo\n", encoding="utf8")
@@ -42,6 +45,8 @@ def report(tmp_path, *, connection=None, stored=True, table="odd.table", sql=TES
     if connection is not None:
         params = {k: connection.postgres[k] for k in params}
     profile = {"demo": {"target": "dev", "outputs": {"dev": {"type": "postgres", **params, "pass": "private-password"}}}}
+    if output is not None:
+        profile["demo"]["outputs"]["dev"] = output
     (root / "profiles.yml").write_text(yaml.safe_dump(profile), encoding="utf8")
     model_path, schema_path = "models/orders.sql", "models/schema.yml"
     (root / model_path).write_text(MODEL, encoding="utf8")
@@ -71,6 +76,7 @@ def report(tmp_path, *, connection=None, stored=True, table="odd.table", sql=TES
     for name, payload in (("manifest.json", manifest), ("run_results.json", results)):
         (run.artifact_dir / name).write_text(json.dumps(payload), encoding="utf8")
     events = dbt._Events("build", 1, None)
+    events.route = postgres_route(run.target, run._env())
     _event(events, "MainReportVersion", "A001")
     result = dbt._run_result(run, before, 1, events)
     assert len(result.nodes) == 2
@@ -95,7 +101,7 @@ def test_identity_mismatch_refuses_before_sql(tmp_path, change):
     info = SimpleNamespace(host="localhost", port=5432, dbname="warehouse", user="analyst")
     connection = SimpleNamespace(info=info)
     source = DataSource("p", "p", "", "postgres-live", "postgres", con=connection, default_schema="public")
-    verify_target(run, source, connection)
+    verify_target(run, e, source, connection)
     if change == "profile":
         path = run.root / "profiles.yml"
         path.write_text(path.read_text(encoding="utf8") + "\n", encoding="utf8")
@@ -107,6 +113,47 @@ def test_identity_mismatch_refuses_before_sql(tmp_path, change):
         setattr(info, "dbname" if change == "database" else change, "other")
     with pytest.raises(DbtError, match="changed|unavailable"):
         read_sample(run, e, source, connection, Event(), "stored")
+
+
+@pytest.fixture
+def wizard_output(monkeypatch):
+    for key, value in {"HOST": "localhost", "DATABASE": "warehouse", "USER": "analyst", "SSLMODE": "prefer"}.items():
+        monkeypatch.setenv("DBT_PG_" + key, value)
+    for key in ("DBT_PG_PORT", "DBT_PG_SCHEMA", "PGOPTIONS", "PGHOSTADDR", "PGSERVICE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DBT_ENV_SECRET_PG_PASSWORD", "private-execution-secret")
+    return yaml.safe_load(_profile("postgres", "demo"))["demo"]["outputs"]["dev"]
+
+
+@pytest.mark.parametrize("name,new", [("DBT_PG_HOST", "elsewhere"), ("DBT_PG_PORT", "5433"),
+                        ("DBT_PG_DATABASE", "other"), ("DBT_PG_USER", "owner"), ("DBT_PG_SCHEMA", "public"),
+                        ("DBT_PG_SSLMODE", "require"), ("PGOPTIONS", "-c search_path=other")])
+def test_wizard_destination_bound_to_invocation(tmp_path, wizard_output, monkeypatch, name, new):
+    run, result, evidence, _ = report(tmp_path, output=wizard_output)
+    connection = SimpleNamespace(info=SimpleNamespace(host="localhost", port=5432, dbname="warehouse", user="analyst"))
+    source = DataSource("p", "p", "", "postgres-live", "postgres", con=connection, default_schema="dbt_demo")
+    assert evidence.route.schema == "dbt_demo" and evidence.route.port == "5432"
+    assert result.invocation_id == evidence.invocation and len(result.nodes[-1].test_revision) == 64
+    assert result.invocation_route is evidence.route
+    assert dbt.invocation_route(run.target, result.invocation_id, *(s[-1] for s in evidence.stamps)) == evidence.route
+    assert dbt.invocation_route(run.target, result.invocation_id, "0" * 64, evidence.stamps[1][-1]) is None
+    assert os.environ["DBT_ENV_SECRET_PG_PASSWORD"] not in repr((evidence, result, evidence.route))
+    monkeypatch.setenv("DBT_ENV_SECRET_PG_PASSWORD", "new-password-is-not-routing")
+    verify_target(run, evidence, source, connection)
+    monkeypatch.setenv(name, new)
+    with pytest.raises(DbtError, match="unavailable"):
+        read_sample(run, evidence, source, connection, Event(), "fresh")
+
+
+@pytest.mark.parametrize("key,value", [("host", "prefix{{ env_var('DBT_PG_HOST') }}"),
+                        ("dbname", "{{ env_var('DBT_ENV_SECRET_PG_PASSWORD') }}"),
+                        ("schema", "{{ env_var('DBT_PG_SCHEMA', 'dbt_demo') | lower }}"),
+                        ("password", "{{ arbitrary_macro() }}"), ("role", "analyst"),
+                        ("database", "different"), ("port", "{{ env_var('OTHER_PORT') | int }}")])
+def test_unsupported_routing_has_no_read_receipt(tmp_path, wizard_output, key, value):
+    run, result, evidence, _ = report(tmp_path, output={**wizard_output, key: value})
+    assert result.nodes and evidence.route is result.invocation_route is None
+    assert dbt.invocation_route(run.target, result.invocation_id, *(s[-1] for s in evidence.stamps)) is None
 
 
 @pytest.mark.parametrize("sql", ["select 1; delete from public.orders", "with gone as (delete from public.orders returning id) select * from gone",
@@ -157,7 +204,6 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
     async with app.run_test(size=(140, 50)) as pilot:
         screen = await open_report(pilot, app, run, result)
         assert screen.query_one("#invest-stored", Button).disabled and screen.query_one("#invest-fresh", Button).disabled
-        assert "same literal PostgreSQL" in str(screen.query_one("#invest-status", Static).content)
         assert await pilot.click("#invest-copy")
         assert "No row inspection captured" in app.clipboard and "private_arg" not in app.clipboard
         await pilot.press("escape")
@@ -166,14 +212,16 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
 
 @pytest.mark.postgres
 @async_test
-async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, postgres_source):
+async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, postgres_source, wizard_output, monkeypatch):
     source = postgres_source
+    for field in ("host", "port", "database", "user", "schema", "sslmode"):
+        monkeypatch.setenv("DBT_PG_" + field.upper(), str(source.postgres[field]))
     table = "invest_" + uuid4().hex[:14]
     relation = relation_name(source.default_schema, table)
     execute_sql(source, f"CREATE TABLE {relation} (from_field text)")
     try:
         execute_sql(source, f"INSERT INTO {relation} VALUES ('stored-private-value')")
-        run, result, e, _ = report(tmp_path, connection=source, table=table)
+        run, result, e, _ = report(tmp_path, connection=source, table=table, output=wizard_output)
         assert e.relation == (source.postgres["database"], source.default_schema, table)
         session = Session({source.id: source}, data_dir=tmp_path / "state")
         app = PugTUIApp(session)

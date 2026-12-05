@@ -182,3 +182,30 @@ def test_description_shared_with_an_alias_is_not_rewritten():
     model = DbtModel('models/report.sql', 'report', 'models/schema.yml')
     with pytest.raises(DbtError, match='alias'):
         add_description(model, DbtFile(text, ''), 'changed')
+
+
+@pytest.mark.parametrize('draft_marker', [False, True])
+def test_nested_source_groups_are_neither_read_nor_writable(tmp_path, draft_marker):
+    root = project(tmp_path)
+    marker = 'models/nested/dbt_project.yml'
+    overlays = {marker: 'name: child\n'} if draft_marker else {}
+    if not draft_marker:
+        put(root, marker, 'name: child\n')
+    put(root, 'models/nested/models/schema.yml', 'sources: [{name: landing, tables: [{name: staff}]}]')
+    files = DbtFiles(root)
+    index = DbtIndex(files, overlays, include_artifact=False)
+    seen = []
+
+    def read(path):
+        seen.append(path)
+        return files.read(path, missing=True)
+
+    req = MissingSource('landing', 'staff')
+    assert scan_missing_sources(index, read, [req], overlays).draft(req).path == 'models/sources.yml'
+    assert plan_source_table(files, read, 'landing', 'staff', draft_paths=overlays)[0].path == 'models/sources.yml'
+    for nested in ('models/nested/models/schema.yml', 'models/nested/new.yml'):
+        with pytest.raises(DbtError):
+            scan_missing_sources(index, read, [req], overlays, default=nested)
+        with pytest.raises(DbtError):
+            plan_source_table(files, read, 'landing', 'staff', path=nested, draft_paths=overlays)
+    assert set(seen) == {'models/sources.yml'}

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import unified_diff
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -116,9 +116,8 @@ class ProjectMaintenanceScreen(DbtDialog):
         site = self.site
         schema = session.schema if site.live_catalog and self.document_project else SchemaContext()
         if schema.tables and any(data.get('temp') for data in session.source.datasets.values()):
-            schema = SchemaContext(tables=tuple(t for t in schema.tables
-                                                if not session.source.datasets.get(t.name, {}).get('temp')),
-                                   default_schema=schema.default_schema)
+            schema = replace(schema, tables=tuple(t for t in schema.tables
+                                                  if not session.source.datasets.get(t.name, {}).get('temp')))
         return dict(home=self.home, pages=site.pages, document=self.document_project, dialect=site.dialect,
                     formatting=site.formatting, settings=site.settings, schema=schema, postgres=site.address)
 

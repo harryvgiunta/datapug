@@ -1,0 +1,2 @@
+SELECT id FROM items
+WHERE qty BETWEEN 1 AND;

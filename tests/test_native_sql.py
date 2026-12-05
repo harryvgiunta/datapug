@@ -44,6 +44,16 @@ def test_dollar_tags_and_identifier_dollars_are_distinct():
     assert lex_sql("dollar$tag$")[0].kind == "word"
 
 
+@pytest.mark.parametrize("identifier", ["cafe\u0301$$", "cafe\u0301$tag$", "\u0301$tag$", "key\u00a0$$"])
+def test_postgres_high_bytes_keep_identifier_dollars(identifier):
+    sql = f"SELECT 1 AS {identifier}; SELECT $t\u0301$x;y$t\u0301$"
+    tokens = lex_sql(sql, dialect="postgres")
+    assert [(t.kind, t.text) for t in tokens if "$" in t.text] == [
+        ("word", identifier), ("dollar_string", "$t\u0301$x;y$t\u0301$"),
+    ]
+    assert parse_sql(sql).statements == (f"SELECT 1 AS {identifier}", "SELECT $t\u0301$x;y$t\u0301$")
+
+
 def test_split_native_ddl_dml_transactions_and_dollar_function():
     sql = """BEGIN;
 CREATE TABLE t (id bigint);

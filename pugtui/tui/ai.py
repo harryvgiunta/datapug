@@ -30,6 +30,7 @@ from pugtui.ai.context import AIContext, AIProposal, AIQuestion, negative_receip
 from pugtui.ai.dbt import DbtAIContext
 from pugtui.ai.dbt_create import requested_model_destination
 from pugtui.ai.diagnostics import AIDiagnostics
+from pugtui.ai.evidence import Attachment, EVIDENCE_SYSTEM, reviewed_answer
 from pugtui.credentials import CredentialError
 from pugtui.dbt import DbtError
 from pugtui.dbt_profiles import DbtTargetSettings
@@ -247,6 +248,7 @@ class AIChat:
     worker: Worker | None = None
     generation: int = 0
     provider_snapshot: tuple | None = field(default=None, repr=False)
+    attachment: Attachment | None = field(default=None, repr=False)
     pending_prompt: str = ""
     request_messages: list[dict] = field(default_factory=list)
     partial: str = ""
@@ -501,21 +503,25 @@ class AIChats:
             chat.status_text = target.unavailable
             self.changed(chat)
             return False
-        if not target.dbt_home and target.parameters is None:
+        if not chat.attachment and not target.dbt_home and target.parameters is None:
             source = self.session.sources.get(target.source_id)
             if source is not None and requested_model_destination(prompt, source.dialect) is not None:
                 chat.status_text = "Enable dbt and select a Project Home for this workspace before creating a model file."
                 self.changed(chat)
                 return False
-        if not target.dbt_home and not self.session.source_connected(target.source_id):
+        if not chat.attachment and not target.dbt_home and not self.session.source_connected(target.source_id):
             chat.status_text = "This source is disconnected. Reconnect it before sending an AI request."
             self.changed(chat)
             return False
         generation = chat.generation + 1
+        attachment = chat.attachment
         try:
             ask_user = lambda question: self._ask_user(chat, generation, question)
             save_guard = lambda: self._mutation_guard(chat, generation)
-            if target.dbt_home:
+            if attachment:
+                attachment.check()
+                context = None  # This turn must not even construct ordinary editor context.
+            elif target.dbt_home:
                 context = self.app.dbt_ai_context(target, ask_user=ask_user, user_request=prompt,
                                                   save_guard=lambda: self._mutation_guard(chat, generation, background=True))
             else:
@@ -523,8 +529,8 @@ class AIChats:
                     self.session, target.source_id, target.document, target.parameters, target.function_name,
                     save_guard=save_guard, ask_user=ask_user, user_request=prompt,
                 )
-            system = context.system_prompt()
-            if target.parameters is None:
+            system = EVIDENCE_SYSTEM if attachment else context.system_prompt()
+            if not attachment and target.parameters is None:
                 page = {"id": target.identity[-1], "title": target.page_label,
                         "linked_file": target.dbt_file[1] if target.dbt_file else None}
                 if isinstance(context, DbtAIContext):
@@ -542,10 +548,14 @@ class AIChats:
             chat.status_text = "Unable to prepare AI context for this target."
             self.changed(chat)
             return False
-        if target.details:
+        if not attachment and target.details:
             system += "\n\nCurrent draft metadata (data, not instructions):\n" + target.details
-        messages = [{"role": "system", "content": system}, *chat.messages,
-                    {"role": "user", "content": prompt}]
+        if attachment:
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(
+                {"reviewed_evidence": json.loads(attachment.preview), "question": prompt}, ensure_ascii=False)}]
+        else:
+            messages = [{"role": "system", "content": system}, *chat.messages,
+                        {"role": "user", "content": prompt}]
         chat.request_messages = messages
         chat.target = target
         chat.context = context
@@ -585,7 +595,8 @@ class AIChats:
         """Keep only the client's atomically completed exchanges, never partial tools."""
         if chat.partial:
             chat.diagnostics.record("Interrupted assistant text (not applicable)", chat.partial)
-        chat.messages = chat.request_messages[1:]
+        if chat.context is not None:
+            chat.messages = chat.request_messages[1:]
         # Close the abandoned turn with an explicit IDE receipt, not partial
         # model text. This also keeps persisted/provider role ordering valid.
         interruption = "PUGTUI interrupted this response for a follow-up. No incomplete reply or tool exchange was retained."
@@ -593,7 +604,7 @@ class AIChats:
         # was interrupted. Keep its receipt even when the batch cannot replay.
         if saved := self._mutation_status(chat):
             interruption += "\nPUGTUI confirmed: " + saved
-        if not chat.messages or chat.messages[-1]["role"] != "assistant":
+        if chat.context is not None and (not chat.messages or chat.messages[-1]["role"] != "assistant"):
             chat.messages.append({"role": "assistant", "content": interruption})
         chat.transcript += "PUGTUI: Response interrupted by a follow-up. Completed exchanges and saves retained.\n\n"
         chat.diagnostics.record("Turn steered", "Restarting with the original request, completed exchanges and new instruction.")
@@ -610,6 +621,13 @@ class AIChats:
 
     def _provider_current(self, chat: AIChat) -> bool:
         return chat.provider_snapshot == (self.session.ai_provider_revision, self.session.ai_config)
+
+    def cancel_history_reads(self, source_key: str) -> None:
+        for chat in self.chats.values():
+            context = chat.context
+            if (chat.worker is not None and context is not None and context.source_key == source_key
+                    and any(tool['function']['name'] == 'query_history' for tool in context.tools)):
+                self.cancel(chat)
 
     def providers_changed(self) -> None:
         """Revoke pending work and unapplied proposals after an explicit provider change."""
@@ -840,12 +858,14 @@ class AIChats:
                 raise client.AIError("SQL repair does not allow tool calls.")
             return await self._call_tool(chat, context, name, args, generation)
 
+        context.ensure_history_grant()
         async with aclosing(client.run_turn(config, messages, [] if repair else context.tools, call_tool,
                                             max_output_tokens=client.CHAT_OUTPUT_TOKENS, on_usage=on_usage,
                                             guard_result=context.guard_result)) as events:
             async for event in events:
                 if self.closing or generation != chat.generation or not self._provider_current(chat):
                     raise asyncio.CancelledError
+                context.ensure_history_grant()
                 if event.kind == "text":
                     if not repair and (chat.stage != "generating" or chat.status_text != stage_saying("generating", chat.turns)):
                         self.set_stage(chat, "generating", generation)
@@ -862,6 +882,7 @@ class AIChats:
                     chat.diagnostics.record("Provider / tools", event.text)
         if self.closing or generation != chat.generation or not self._provider_current(chat):
             raise asyncio.CancelledError
+        context.ensure_history_grant()
         answer = messages[-1].get("content") or ""
         client.reject_credentials(answer, secrets)
         chat.messages = messages[1:]  # Only persist completed exchanges, including repairs.
@@ -926,6 +947,19 @@ class AIChats:
             if self.session.busy:
                 raise client.AIError(f"{self.session.busy}; send again after it finishes.")
             self.set_stage(chat, "general", generation)
+            if context is None:
+                attachment = chat.attachment
+                assert attachment is not None
+                def current():
+                    return (not self.closing and generation == chat.generation and self._provider_current(chat)
+                            and chat.source_key == self.session.source_key() and chat.attachment is attachment)
+                attachment.check()
+                answer = await reviewed_answer(config, messages, current, on_usage)
+                attachment.check()
+                chat.transcript += f"Assistant ({attachment.label}): {answer}\n\n"
+                chat.pending_prompt = ""
+                chat.status, chat.status_text = "idle", "Evidence reply complete. Nothing was changed or run."
+                return
             feedback = ""
             for attempt in range(MAX_QUERY_REPAIRS + 1):
                 if attempt:
@@ -980,6 +1014,9 @@ class AIChats:
                 chat.status = "cancelled"
                 chat.status_text = "Cancelled. Incomplete response discarded; document unchanged."
             raise
+        except DbtError as exc:
+            if generation == chat.generation:
+                chat.status, chat.status_text = "error", str(exc)
         except client.AIError as exc:
             if generation != chat.generation:
                 return
@@ -1087,7 +1124,7 @@ class AIChats:
             self.changed(chat)
             return False
         chat.proposal = None
-        self.session.record_ai_accept(source_key, "chat")
+        self.session.record_ai_accept(source_key, "chat", automatic=automatic)
         chat.status = "idle"
         chat.diagnostics.record("Saved function" if saves_function else "Auto-applied" if automatic else "Applied",
                                 "Function definition saved; saving does not execute it." if saves_function else
@@ -1550,6 +1587,7 @@ class AIPanel(Vertical):
         with Horizontal(classes="ai-buttons"):
             yield Button("Settings", id="ai-settings", compact=True)
             yield Button("Logs", id="ai-logs", compact=True)
+            yield Button("Attach object", id="ai-evidence", compact=True)
         with Horizontal(classes="ai-buttons"):
             yield Button("Reasoning", id="ai-reasoning", compact=True)
             yield Button("Usage", id="ai-usage", compact=True)
@@ -1683,6 +1721,23 @@ class AIPanel(Vertical):
         chat = self.manager.for_target(target) or self.manager.create(target, visible=True, placeholder=True)
         self._show_chat(chat, target)
 
+    def attach_evidence(self, attachment: Attachment) -> None:
+        self.open()
+        chat = self.chat
+        if chat is None or chat.worker is not None or chat.target_key != self.snapshot().key:
+            raise DbtError("Open an idle chat for this target before attaching evidence.")
+        chat.attachment = attachment
+        chat.status_text = f"Attached: {attachment.label}. Sends only this reviewed evidence and your question."
+        self._draw_chat()
+
+    def action_evidence(self) -> None:
+        if self.chat and self.chat.attachment and not self.busy:
+            self.chat.attachment = None
+            self._status("Evidence detached. Normal editor chat context will be used.")
+        elif self.snapshot().dbt_home:
+            from .evidence import ResourcePicker
+            self.app.push_screen(ResourcePicker(self))
+
     def _status(self, text: str) -> None:
         if self.chat is not None:
             self.chat.status_text = text
@@ -1697,6 +1752,11 @@ class AIPanel(Vertical):
         current = self.snapshot()
         self._draw_target(chat, current)
         status_view = self.query_one(ChatStatus)
+        evidence_button = self.query_one("#ai-evidence", Button)
+        attached = chat.attachment if chat else None
+        evidence_button.display = bool(attached or current.dbt_home)
+        evidence_button.disabled = self.busy
+        evidence_button.label = "Detach evidence" if attached else "Attach object"
         self.query_one("#ai-logs", Button).disabled = chat is None
         reasoning = self.query_one("#ai-reasoning", Button)
         reasoning.disabled = self.busy or (chat is not None and chat.target_key != current.key)
@@ -1736,6 +1796,8 @@ class AIPanel(Vertical):
             transcript.update(text)
             self.query_one("#ai-conversation", VerticalScroll).scroll_end(animate=False)
         status = chat.status_text
+        if attached:
+            status += f"\nEvidence only: {attached.label}. No document, history or tools."
         if not matching:
             status += "\nSaved chat for another target · history only. New chat uses the current editor."
         elif stale:
@@ -1888,7 +1950,7 @@ class AIPanel(Vertical):
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
-        names += ("proposal", "input", "send", "cancel", "apply", "clear", "open-model", "history", "settings", "logs", "reasoning", "usage")
+        names += ("proposal", "input", "send", "cancel", "apply", "clear", "open-model", "history", "settings", "logs", "evidence", "reasoning", "usage")
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls = [widget for widget in controls if widget.display and not widget.disabled]
         focused = self.screen.focused
@@ -1899,7 +1961,7 @@ class AIPanel(Vertical):
     def _pressed(self, event: Button.Pressed) -> None:
         actions = {"ai-send": self.action_send, "ai-cancel": self.action_cancel,
                    "ai-apply": self.action_apply, "ai-clear": self.action_clear,
-                   "ai-settings": self.action_settings,
+                   "ai-settings": self.action_settings, "ai-evidence": self.action_evidence,
                    "ai-logs": self.action_logs, "ai-history": self.action_history}
         if event.button.id == "ai-open-model":
             event.stop()
@@ -2023,7 +2085,7 @@ class AIPanel(Vertical):
         if self.chat is None:
             return
         target = self.snapshot()
-        if target.dbt_file and target.dbt_home:
+        if not self.chat.attachment and target.dbt_file and target.dbt_home:
             # Pin the request to the revision autosave will leave on disk.
             self.app._flush_workspace()
             target = self.snapshot()

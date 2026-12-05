@@ -100,13 +100,24 @@ async def measure_popup(schema: SchemaContext, samples: int) -> None:
 
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--size", type=int, default=3000, help="generated relations and routines per catalog")
-    parser.add_argument("--samples", type=int, default=24, help="timed edits per mode and scenario")
+    parser.add_argument("--size", type=int, help="generated relations/routines (authoring: 64, engine: 3000)")
+    parser.add_argument("--samples", type=int, help="edits per scenario (authoring: 3, engine: 24)")
     parser.add_argument("--tui", action="store_true", help="also time a visible Textual completion popup")
+    parser.add_argument("--authoring", action="store_true", help="run only the offline SQL/dbt key-to-render benchmark")
+    parser.add_argument("--model-lines", type=int, default=128, help="generated SELECT projections in the dbt model")
+    parser.add_argument("--history", type=int, default=1000, help="generated history rows for authoring")
     args = parser.parse_args()
-    if min(args.size, args.samples) < 1:
-        parser.error("--size and --samples must be positive")
+    if args.size is None:
+        args.size = 64 if args.authoring else 3000
+    if args.samples is None:
+        args.samples = 3 if args.authoring else 24
+    if min(args.size, args.samples, args.model_lines) < 1 or args.history < 0:
+        parser.error("size, samples and model-lines must be positive; history must be non-negative")
     schema = catalog(args.size)
+    if args.authoring:
+        from benchmarks.authoring import measure_authoring
+        asyncio.run(measure_authoring(schema, args.samples, args.model_lines, args.history, percentiles))
+        return
     scenarios = (
         ("relation", tuple(f"SELECT * FROM {token}|" for token in ("o", "or", "ord", "orde"))),
         ("qualified relation", tuple(f"SELECT * FROM sales.{token}|" for token in ("o", "or", "ord", "orde"))),

@@ -383,7 +383,7 @@ def test_later_diagnostics_are_reachable_in_lineage_and_problems(tmp_path, d1_so
             await pilot.pause()
             assert app.editor.cursor_location == expected
 
-            await choose_action(app, pilot, 'dbt-problems-button')
+            await choose_action(app, pilot, 'problems')
             await feedback_ready(app, pilot)
             listing = app.query_one('#dbt-problems-list', OptionList)
             assert listing.has_focus
@@ -456,7 +456,7 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
             await pilot.pause()
             assert app.editor.cursor_location == app.editor.document.get_location_from_index(join.data.start)
 
-            await choose_action(app, pilot, 'dbt-problems-button')
+            await choose_action(app, pilot, 'problems')
             await feedback_ready(app, pilot)
             listing = app.query_one('#dbt-problems-list', OptionList)
             prompts = [str(listing.get_option_at_index(i).prompt) for i in range(listing.option_count)]
