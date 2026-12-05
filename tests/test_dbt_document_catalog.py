@@ -72,9 +72,12 @@ def test_verified_catalog_is_advisory_and_fingerprinted(tmp_path):
     plan = build_maintenance_plan(**args)
     assert len(plan.drafts) == 1 and 'advisory' in ' '.join(plan.notes)
     data = yaml.safe_load(plan.drafts[0].text)
-    for entry, authored in ((data['models'][0], 'Curated'), (data['sources'][0]['tables'][0], 'Source')):
-        assert entry['columns'] == [{'name': 'retained', 'description': authored},
-                                    {'name': 'hint', 'description': 'Warehouse note', 'data_type': 'integer'}]
+    model = data['models'][0]['columns']
+    assert model == [{'name': 'retained', 'description': 'Curated'}, {'name': 'hint', 'data_type': 'integer'}]
+    source = data['sources'][0]['tables'][0]
+    retained, added = source['columns']
+    assert retained['name'] == 'retained' and retained['description'] == 'Source'
+    assert added == {'name': 'hint', 'description': 'Warehouse note', 'data_type': 'integer', 'config': {'meta': {}}}
     # Even an edit outside the fields we import invalidates the reviewed evidence.
     artifacts['catalog']['nodes'][MODEL]['stats'] = {'not_used': {}}
     put(root, 'artifacts/dev/catalog.json', json.dumps(artifacts['catalog']))
@@ -87,6 +90,7 @@ def test_verified_catalog_is_advisory_and_fingerprinted(tmp_path):
                                  'unknown_schema', 'catalog_errors', 'duplicate_key', 'too_large', 'missing_results'])
 def test_unverified_catalog_is_not_used(tmp_path, bad):
     root, args, artifacts = fixture(tmp_path)
+    authored_only = build_maintenance_plan(**args).drafts
     if bad == 'wrong_target':
         artifacts['run_results']['args']['target'] = 'prod'
     elif bad == 'wrong_profile_dir':
@@ -109,19 +113,20 @@ def test_unverified_catalog_is_not_used(tmp_path, bad):
         with catalog.open('r+b') as stream:
             stream.truncate(32 * 1024 * 1024 + 1)
     plan = build_maintenance_plan(**args)
-    assert not plan.drafts and 'fixture-private-diagnostic' not in ' '.join(plan.notes)
+    assert plan.drafts == authored_only and 'fixture-private-diagnostic' not in ' '.join(plan.notes)
 
 
 def test_stale_local_identity_or_unsafe_comments_are_ignored(tmp_path):
     root, args, artifacts = fixture(tmp_path)
+    authored_only = build_maintenance_plan(**args).drafts
     artifacts['manifest']['nodes'][MODEL]['raw_code'] = 'select * from previous_relation'
     artifacts['catalog']['sources'][SOURCE]['metadata']['name'] = 'EVENTS'
     save(root, artifacts)
-    assert not build_maintenance_plan(**args).drafts
+    assert build_maintenance_plan(**args).drafts == authored_only
     artifacts['catalog']['sources'][SOURCE]['metadata']['name'] = 'events'
     artifacts['catalog']['sources'][SOURCE]['columns']['hint']['comment'] = '{{ dynamic_expression() }}'
     save(root, artifacts)
-    assert not build_maintenance_plan(**args).drafts
+    assert build_maintenance_plan(**args).drafts == authored_only
 
 
 def test_complete_projection_accepts_metadata_not_extra_artifact_columns(tmp_path):

@@ -104,6 +104,9 @@ class _FieldEvidence(ColumnLineage):
 
     kind: str = 'Field'
     partial: bool = False
+    # Preserved through CTEs/aliases/stars, reset when wrapping a ref() as a new input.
+    local_expression: str = ''
+    declared_only: bool = False  # An authored YAML name alone cannot expand a partial star.
 
 
 @dataclass(frozen=True)
@@ -600,8 +603,10 @@ def _deduplicate(origins: Iterable[ColumnOrigin]) -> tuple[ColumnOrigin, ...]:
 
 
 class _Analysis:
-    def __init__(self, index: DbtIndex | None, dialect: str, schema: SchemaContext, *, native: bool = False) -> None:
+    def __init__(self, index: DbtIndex | None, dialect: str, schema: SchemaContext, *, native: bool = False,
+                 document: bool = False) -> None:
         self.index, self.schema = index, schema
+        self.document = document
         self.native = native
         dialect = dialect.lower()
         self.dialect = {"d1": "sqlite", "postgresql": "postgres"}.get(dialect, dialect)
@@ -645,7 +650,7 @@ class _Analysis:
             resource = matches[0]
             result = self.resource(resource), resource.label, table
         elif table is not None:
-            result = _shape(table.columns, table.name, complete=bool(table.columns)), table.name, table
+            result = _shape(table.columns, table.name, complete=self.schema.has_complete_columns(table)), table.name, table
         else:
             result = _Shape(), label, None
         if not active_match:
@@ -701,8 +706,9 @@ class _Analysis:
         projected = self.enrich(projected, declared)
         catalog = (self.schema.table_by_name(resource.relation, dialect=self.dialect)
                    if resource.relation and not resource.path.lower().endswith(".sql") else None)
-        if catalog and catalog.columns and not resource.columns_complete:
-            projected = self.enrich(_shape(catalog.columns, resource.label, complete=True), declared)
+        if catalog is not None and not resource.columns_complete:
+            projected = self.enrich(_shape(catalog.columns, resource.label,
+                                          complete=self.schema.has_complete_columns(catalog)), declared)
         columns = tuple(field.column for field in projected.fields)
         if not projected.complete:
             names = {self.key(col.name) for col in columns}
@@ -715,14 +721,15 @@ class _Analysis:
             # Value evidence crosses the model boundary; the rename edge above
             # still stops at the referenced model's own output column.
             proof = self.enrich(inspected[0], declared) if len(inspected) == 1 else _Shape()
-            if resource.relation and not proof.fields:
+            if resource.relation and not proof.fields and not (self.document and resource.kind == 'model'):
                 identity = self.relation_parts(resource.relation)
                 if identity and (exact := self.alias_table(identity)) is not None:
-                    proof = self.enrich(_shape(exact.columns, exact.name, complete=bool(exact.columns)), declared)
+                    proof = self.enrich(_shape(exact.columns, exact.name,
+                                              complete=self.schema.has_complete_columns(exact)), declared)
             proven = list(proof.fields)
             if not proof.complete:
                 names = {self.key(f.column.name) for f in proven}
-                proven.extend(islice((_FieldEvidence(col, (), partial=resource.kind == 'model') for col in declared
+                proven.extend(islice((_FieldEvidence(col, (), partial=resource.kind == 'model', declared_only=True) for col in declared
                                       if self.key(col.name) not in names), _MAX_FIELDS + 1 - len(proven)))
             evidence = []
             for upstream in proven[:_MAX_FIELDS]:
@@ -730,7 +737,8 @@ class _Analysis:
                 origins = _deduplicate((origin, *upstream.origins))
                 evidence.append(_FieldEvidence(upstream.column, origins or (origin,),
                                                kind=getattr(upstream, 'kind', 'Field'),
-                                               partial=not origins or getattr(upstream, 'partial', False)))
+                                               partial=not origins or getattr(upstream, 'partial', False),
+                                               declared_only=getattr(upstream, 'declared_only', False)))
             self.field_resources[resource.key] = _Shape(tuple(evidence), (proof.complete or resource.columns_complete)
                                                        and len(proven) <= _MAX_FIELDS, resource.key)
         self.resources[resource.key] = result
@@ -738,7 +746,7 @@ class _Analysis:
 
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
             rewrite: _ColumnRewrite | None = None, project: bool = False,
-            inspected: list[_Shape] | None = None, partial_root: bool = False) -> tuple[_Shape, DbtAnalysis]:
+            inspected: list[_Shape] | None = None) -> tuple[_Shape, DbtAnalysis]:
         present = warnings is not None
         if self.native and not project:
             shadow = _Shadow(text)
@@ -899,7 +907,6 @@ class _Analysis:
             binding_problems: list[Diagnostic] = []
             if self.collect_fields and not dml and (present or inspected is not None):
                 field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
-                field_query.partial_root = partial_root
                 field_query.insights = hovers if present else None
                 if present and original:
                     field_query.binding_problems = binding_problems
@@ -1443,7 +1450,7 @@ class _Projection:
                     label = f'Unresolved relation {authored}'
                 else:
                     label, catalog_name = f'{table.kind.capitalize()} {table.name}', table.name
-                    fields, complete = table.columns, bool(table.columns)
+                    fields, complete = table.columns, self.analysis.schema.has_complete_columns(table)
                     missing_source = self.analysis.missing_physical_source(table, parts)
         if alias.columns and all(isinstance(p, exp.Identifier) for p in alias.columns):
             names = [self.name(p) for p in alias.columns]
@@ -1936,7 +1943,7 @@ class _Projection:
                 return _Shape()
         elif merged:
             return _Shape()
-        if not relations or any(not relation.shape.fields for relation in relations):
+        if not relations or any(not relation.shape.fields and not relation.shape.complete for relation in relations):
             return _Shape()
         limited = (sum(len(relation.shape.fields) for relation in relations) > _MAX_FIELDS or
                    any(relation.shape.limited for relation in relations))
@@ -2068,7 +2075,6 @@ class _FieldProjection(_Projection):
     """Inspect authored scopes without expanding the authority used for edits."""
 
     field_only = True
-    partial_root = False
     insights: list[Insight] | None = None
     binding_problems: list[Diagnostic] | None = None
 
@@ -2099,7 +2105,8 @@ class _FieldProjection(_Projection):
                 and table.name.lower() != table.name.translate(_ASCII_FOLD)):
             return _Shape(), label, None
         if table.name not in self.analysis.field_tables:
-            self.analysis.field_tables[table.name] = _shape(table.columns, table.name, complete=bool(table.columns))
+            self.analysis.field_tables[table.name] = _shape(table.columns, table.name,
+                                                           complete=self.analysis.schema.has_complete_columns(table))
         return self.analysis.field_tables[table.name], table.name, table
 
     def resource(self, resource: DbtResource) -> _Shape:
@@ -2289,10 +2296,10 @@ class _FieldProjection(_Projection):
                     if field is not None:
                         inputs = dict.fromkeys(immediate[id(n)] for n in walk_in_scope(p.this) if id(n) in immediate)
                         self.publish(alias, field, '\n'.join(('Output alias', *islice(inputs, 8))))
-        if self.partial_root and scope.is_root and not shape.complete:
-            # An unclosed star can contain speculative YAML fields. Return only
-            # separately named outputs; the caller never treats this as complete.
-            return replace(shape, fields=tuple(f for f in shape.fields if f.definition is not None))
+        if self.analysis.document and not shape.complete:
+            # A restricted inventory proves its visible fields, but YAML alone cannot expand a star.
+            return replace(shape, fields=tuple(f for f in shape.fields
+                                               if f.definition is not None or not getattr(f, 'declared_only', False)))
         return shape if shape.complete else _Shape()
 
     def field(self, projection: exp.Expr, resolved: dict[int, ColumnLineage], fallback: str) -> ColumnLineage | None:
@@ -2306,7 +2313,9 @@ class _FieldProjection(_Projection):
         kind = 'Constant expression' if constant else 'Field' if isinstance(value, exp.Column) else 'Computed expression'
         partial = any(isinstance(node, exp.Query) or isinstance(node, exp.Column) and (
             id(node) not in resolved or getattr(resolved[id(node)], 'partial', False)) for node in walk_in_scope(value))
-        return _FieldEvidence(field.column, field.origins, definition=field.definition, kind=kind, partial=partial)
+        operation = '' if isinstance(value, exp.Column) else kind if constant else f'{kind} ({value.key.upper()})'
+        return _FieldEvidence(field.column, field.origins, definition=field.definition, kind=kind, partial=partial,
+                              local_expression=operation)
 
     @staticmethod
     def constant(value: exp.Expr) -> bool:
@@ -2321,7 +2330,7 @@ class _FieldProjection(_Projection):
         if not shape.complete:
             return shape
         left, right = (self.outputs[id(branch.expression)] for branch in scope.set_operation_scopes)
-        fields = tuple(_FieldEvidence(f.column, f.origins, kind='UNION output',
+        fields = tuple(_FieldEvidence(f.column, f.origins, kind='UNION output', local_expression='UNION output',
                                       partial=getattr(a, 'partial', False) or getattr(b, 'partial', False))
                        for f, a, b in zip(shape.fields, left.fields, right.fields))
         order = scope.expression.args.get('order')
@@ -2539,10 +2548,10 @@ def documentation_projection(index: DbtIndex, resource: DbtResource, dialect: st
     text = index.read(resource.path)
     if len(text) > _MAX_CHARS:
         return (), False
-    analysis = _Analysis(index, dialect, schema)
+    analysis = _Analysis(index, dialect, schema, document=True)
     analysis.active.add(resource.key)
     inspected: list[_Shape] = []
-    analysis.sql(text, package=resource.package, inspected=inspected, partial_root=True)
+    analysis.sql(text, package=resource.package, inspected=inspected)
     if not inspected:
         return (), False
     shape = inspected[0]

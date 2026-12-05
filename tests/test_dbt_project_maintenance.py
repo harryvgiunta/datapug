@@ -135,19 +135,29 @@ def test_dirty_authored_inputs_are_used_but_never_published_as_unrelated_changes
     assert not (root / 'models/report.yml').exists()
 
 
+@pytest.mark.parametrize(('fixture', 'relation', 'types'), [
+    ('parquet_source', 'data', ('BIGINT', 'VARCHAR')), ('d1_source', 'records', ('INTEGER', 'TEXT')),
+])
 @async_test
-async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, parquet_source):
+async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, request, fixture, relation, types):
+    source = request.getfixturevalue(fixture)
+    harness = request.getfixturevalue('d1_harness') if fixture == 'd1_source' else None
     root = project(tmp_path)
     original = ("version: 2\nsources:\n  - name: local\n    schema: main\n    tables:\n"
-                "      - name: data\n        columns:\n          - {name: retired, description: Old}\n"
-                "          - {name: id, description: Curated identifier}\n")
+                f"      - name: input\n        identifier: {relation}\n        columns:\n"
+                "          - {name: retired, description: Old}\n"
+                "          - {name: id, description: Curated identifier, data_type: stale, config: {meta: {team: ops}}}\n")
     properties = put(root, 'models/sources.yml', original)
-    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace')
+    put(root, 'models/view.sql', "select id as record_id, label, id + 1 as next_id from {{ source('local', 'input') }}")
+    model_path = root / 'models/view.yml'
+    session = Session({source.id: source}, data_dir=tmp_path / 'workspace')
     app = DataPugApp(session)
     async with app.run_test(size=(138, 50)) as pilot:
         tree = await open_home(app, pilot, root)
+        requests = len(harness.requests) if harness else 0
         form = await review(app, pilot, tree, 'document-project')
-        assert [d.path for d in form.plan.drafts] == ['models/sources.yml']
+        assert [d.path for d in form.plan.drafts] == ['models/sources.yml', 'models/view.yml']
+        assert properties.read_text() == original and not model_path.exists()
         assert await pilot.click('#maintenance-next')
         diff = form.query_one('#maintenance-review', TextArea).text
         assert 'retired' in diff and 'label' in diff
@@ -155,11 +165,22 @@ async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, 
         assert await pilot.click('#maintenance-apply')
         await app.workers.wait_for_complete()
         assert form.query_one('#maintenance-apply', Button).disabled and properties.read_text() == original
+        assert not model_path.exists()
         await pilot.press('escape')
         await review(app, pilot, tree, 'document-project')
         assert await pilot.click('#maintenance-apply')
         await app.workers.wait_for_complete()
-        table = yaml.safe_load(properties.read_text())['sources'][0]['tables'][0]
-        assert [c['name'] for c in table['columns']] == ['id', 'label']
-        assert table['columns'][0]['description'] == 'Curated identifier' and table['columns'][1]['description']
-        assert not session.history
+        group = yaml.safe_load(properties.read_text())['sources'][0]
+        table = group['tables'][0]
+        assert group['description'] and 'Curated identifier' in table['description'] and 'retired' not in table['description']
+        identifier, label = table['columns']
+        assert (identifier['name'], label['name']) == ('id', 'label')
+        assert (identifier['data_type'], label['data_type']) == types
+        assert identifier['description'] == 'Curated identifier' and label['description']
+        assert identifier['config']['meta'] == {'team': 'ops'} and label['config']['meta'] == {}
+        columns = yaml.safe_load(model_path.read_bytes())['models'][0]['columns']
+        assert [c['name'] for c in columns] == ['record_id', 'label', 'next_id']
+        assert not any(c.get('description') for c in columns[:2]) and 'id' in columns[2]['description']
+        form = await review(app, pilot, tree, 'document-project')
+        assert not form.plan.drafts and form.query_one('#maintenance-apply', Button).disabled
+        assert not session.history and (not harness or len(harness.requests) == requests)

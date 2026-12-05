@@ -381,6 +381,10 @@ DbtExplorer { height: 1fr; }
 #dbt-explorer-status { max-height: 4; height: auto; color: $text-muted; }
 #dbt-panels, #dbt-panels ContentSwitcher, #dbt-panels TabPane, DbtLineage, DbtProblems { height: 1fr; padding: 0; }
 #dbt-lineage-tree, #dbt-problems-list { height: 1fr; background: $surface; }
+ColumnFlow { height: 1fr; display: none; }
+ColumnFlow > Horizontal { height: 1; }
+ColumnFlow Button { min-width: 0; width: auto; margin-right: 1; }
+#dbt-column-flow { height: 1fr; padding: 0; border: none; background: $surface; }
 .dbt-panel-status { max-height: 4; height: auto; color: $text-muted; }
 
 #page-actions {

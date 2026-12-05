@@ -784,11 +784,23 @@ def refresh_source_schema(source: DataSource, *, namespace: str | None = None) -
                     routines = _postgres_routines(cursor, params)
                     objects = _postgres_objects(cursor, params)
                     cursor.execute("SELECT pg_catalog.set_config('search_path', %s, true)", (setting,))
-                    # Native lookup includes objects shadowing our accessible
-                    # subset (system, temp, or lacking relation privileges).
-                    cursor.execute("SELECT id FROM pg_catalog.unnest(%s::pg_catalog.oid[]) AS t(id) "
-                                   "WHERE pg_catalog.pg_table_is_visible(id)", (list(by_oid),))
-                    visibility = PgVisibility(tuple(path), frozenset(names_by_oid[oid] for oid, in cursor))
+                    # Compare catalog attribute counts, not row counts. Column-only grants can
+                    # expose a subset; an actually empty table is distinct from a partial one.
+                    cursor.execute("""
+                        SELECT id, pg_catalog.pg_table_is_visible(id),
+                               (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a
+                                WHERE a.attrelid OPERATOR(pg_catalog.=) t.id
+                                  AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped)
+                        FROM pg_catalog.unnest(%s::pg_catalog.oid[]) AS t(id)
+                    """, (list(by_oid),))
+                    bare, complete = set(), set()
+                    for oid, visible, column_count in cursor:
+                        name = names_by_oid[oid]
+                        if visible:
+                            bare.add(name)
+                        if len(by_oid[oid]['columns']) == column_count:
+                            complete.add(name)
+                    visibility = PgVisibility(tuple(path), frozenset(bare), source.con.info.dbname, frozenset(complete))
             elif source.kind == "parquet":
                 rows = source.con.execute("""
                     SELECT table_catalog, table_schema, table_name, column_name, data_type

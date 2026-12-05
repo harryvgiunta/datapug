@@ -77,7 +77,7 @@ from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_group
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
 from .dbt import (DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen, DbtRunOptions,
                   DBTScreen, DbtModelScopeScreen, DbtRunOptionsScreen, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
-from .dbt_authoring import DbtAuthoring, DbtProblems
+from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_investigation import InvestigationScreen
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -3492,7 +3492,7 @@ class DataPugApp(App):
         self._sync_dbt_controls()
         self.save_workspace(explorer_tab="dbt")
         if panel == "dbt-panel-lineage":
-            self.query_one("#dbt-lineage-tree", Tree).focus()
+            self.query_one(DbtLineage).focus_view()
         elif panel == "dbt-panel-problems":
             self.query_one("#dbt-problems-list", OptionList).focus()
 

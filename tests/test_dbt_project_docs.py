@@ -9,7 +9,7 @@ from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import project, put
 
 
-def plan(root, schema=SchemaContext(), overlays=None, dialect='postgres'):
+def plan(root, schema=SchemaContext(), overlays=None, dialect='postgres', hints=None):
     files = DbtFiles(root)
     overlays = overlays or {}
     index = DbtIndex(files, overlays, dialect=dialect, include_artifact=False)
@@ -18,7 +18,8 @@ def plan(root, schema=SchemaContext(), overlays=None, dialect='postgres'):
         before = files.read(path, missing=True)
         return DbtFile(overlays.get(path, before.text), before.revision, before.bom)
 
-    drafts, warnings = plan_project_docs(files, index, schema, dialect, read)
+    advisory = {r.key: hints[r.name] for r in index.resources.values() if hints and r.name in hints}
+    drafts, warnings = plan_project_docs(files, index, schema, dialect, read, advisory=advisory)
     return {d.path: d for d in drafts}, warnings
 
 
@@ -37,6 +38,8 @@ sources:
           - name: id   # surrogate key
             description: 'Authored description'
             data_tests: [unique]
+            data_type: integer # obsolete type
+            config: {tags: [key]}
           - name: obsolete
       - name: items
         columns: [{name: amount, description: ''}]
@@ -46,7 +49,7 @@ models:
     columns:
       - name: retired
 '''.replace('\n', '\r\n')
-    put(home, props, original)
+    put(home, props, '\ufeff' + original)
     put(home, 'transform/core/report.sql', 'select 0 as wrong_disk_column')
     sql = '''with orders as (select * from {{ source('landing', 'orders') }})
 select id as order_id, "OrderID", id + 1 as incremented from orders'''
@@ -54,12 +57,13 @@ select id as order_id, "OrderID", id + 1 as incremented from orders'''
     schema = SchemaContext((TableDef('"Sales"."Order.Inventory"', columns=(
         ColumnDef('id', 'bigint', 'Catalog key'), ColumnDef('OrderID', 'text', 'Imported order reference', ('private',)))),
         TableDef('"Sales".items', columns=(ColumnDef('amount', 'numeric', 'Order amount'),))))
-    put(home, 'transform/core/new.sql', "select order_id from {{ ref('report') }}")
+    put(home, 'transform/core/new.sql', "select * from {{ ref('report') }}")
     put(home, 'dbt_packages/vendor/models/hidden.sql', 'select 1 as secret')
     drafts, warnings = plan(home, schema, overlays)
     assert not warnings, warnings
     assert set(drafts) == {props, 'transform/core/new.yml'}
     assert drafts[props].before.text == original and not (home / 'transform/core/new.yml').exists()
+    assert drafts[props].before.bom
     text = drafts[props].text
     assert "name: id   # surrogate key\r\n            description: 'Authored description'" in text
     assert 'name: report   # dbt config stays\r\n    config: {materialized: view}' in text
@@ -67,15 +71,23 @@ select id as order_id, "OrderID", id + 1 as incremented from orders'''
     data = yaml.safe_load(text)
     orders, items = data['sources'][0]['tables']
     key, quoted = orders['columns']
-    assert key == {'name': 'id', 'description': 'Authored description', 'data_tests': ['unique'], 'data_type': 'bigint'}
-    assert quoted == {'name': 'OrderID', 'description': 'Imported order reference', 'data_type': 'text', 'quote': True}
+    assert key == {'name': 'id', 'description': 'Authored description', 'data_tests': ['unique'],
+                   'data_type': 'bigint', 'config': {'tags': ['key'], 'meta': {}}}
+    assert 'data_type: bigint # obsolete type' in text
+    assert quoted == {'name': 'OrderID', 'description': 'Imported order reference', 'data_type': 'text',
+                      'quote': True, 'config': {'meta': {}}}
     assert items['columns'][0]['description'] == 'Order amount'
+    assert 'Authored description' in orders['description'] and 'Imported order reference' in orders['description']
+    assert 'Order amount' in items['description'] and 'obsolete' not in orders['description']
+    group = data['sources'][0]['description']
+    assert all(name in group for name in ('orders', 'items', 'order reference', 'Order amount'))
     output = data['models'][0]['columns']
     assert [c['name'] for c in output] == ['order_id', 'OrderID', 'incremented']
-    assert output[0]['description'] == 'Authored description'
-    assert output[1]['description'] == 'Imported order reference'
+    assert all('description' not in c for c in output[:2])
     assert 'Order.Inventory' in output[2]['description'] and 'id' in output[2]['description']
-    assert yaml.safe_load(drafts['transform/core/new.yml'].text)['models'][0]['columns'][0]['name'] == 'order_id'
+    downstream = yaml.safe_load(drafts['transform/core/new.yml'].text)['models'][0]['columns']
+    assert [c['name'] for c in downstream] == ['order_id', 'OrderID', 'incremented']
+    assert all('description' not in c for c in downstream)
     again, warnings = plan(home, schema, overlays | {p: d.text for p, d in drafts.items()})
     assert not again and not warnings
 
@@ -138,7 +150,7 @@ def test_version_metadata_and_selectors_stay_in_their_own_version(tmp_path):
     assert not plan(root, overlays={props: draft.text})[0]
 
 
-def test_duplicate_catalog_identity_and_package_paths_never_authorize_review(tmp_path):
+def test_duplicate_catalog_identity_and_package_paths_never_authorize_removal(tmp_path):
     root = project(tmp_path, extra={'packages-install-path': 'models/vendor'})
     props = 'models/sources.yml'
     original = '''sources: [{name: raw, tables: [{name: t, columns: [{name: keep, description: Authored}]}]}]\n'''
@@ -146,7 +158,10 @@ def test_duplicate_catalog_identity_and_package_paths_never_authorize_review(tmp
     put(root, 'models/vendor/p/models/foreign.sql', 'select 1 as must_not_edit')
     table = TableDef('raw.t', columns=(ColumnDef('other', 'text'),))
     drafts, warnings = plan(root, SchemaContext((table, TableDef('"raw"."t"', columns=table.columns))))
-    assert not drafts and warnings
+    assert warnings and set(drafts) == {props}
+    table = yaml.safe_load(drafts[props].text)['sources'][0]['tables'][0]
+    assert table['columns'] == [{'name': 'keep', 'description': 'Authored', 'config': {'meta': {}}}]
+    assert 'catalog incomplete' in table['description'] and 'other' not in table['description']
 
 
 def test_unknown_unqualified_physical_star_cannot_match_unique_leaf(tmp_path):
@@ -169,8 +184,9 @@ def test_default_qualified_source_uses_local_catalog_and_case_insensitive_column
     drafts, warnings = plan(root, schema, dialect=dialect)
     assert not warnings
     assert yaml.safe_load(drafts[props].text)['sources'][0]['tables'][0]['columns'] == [
-        {'name': 'ID', 'data_type': 'INTEGER', 'description': 'Key'}]
-    assert yaml.safe_load(drafts['models/result.yml'].text)['models'][0]['columns'][0]['description'] == 'Key'
+        {'name': 'ID', 'data_type': 'INTEGER', 'description': 'Key', 'config': {'meta': {}}}]
+    assert yaml.safe_load(drafts['models/result.yml'].text)['models'][0]['columns'] == [
+        {'name': 'id', 'data_type': 'INTEGER'}]
 
 
 def test_malformed_properties_block_new_declaration_not_bound_work(tmp_path):
@@ -205,3 +221,104 @@ def test_root_metadata_is_never_a_properties_destination(tmp_path, stem):
     assert list(drafts) == [stem + '.properties.yml']
     assert yaml.safe_load(drafts[stem + '.properties.yml'].text)['models'][0]['name'] == stem
     assert (root / 'dbt_project.yml').read_bytes() == config
+
+
+def test_authored_docs_both_meta_spellings_and_advisory_only_sources(tmp_path):
+    root = project(tmp_path)
+    path = 'models/sources.yml'
+    put(root, path, '''sources:
+  - name: raw
+    description: Curated source group.
+    tables:
+      - name: raw_values
+        description: Curated table.
+        columns:
+          - name: n # legacy spelling is still supported
+            meta: {units: cents}
+            description: 'Curated amount'
+          - name: city
+            config: {meta: {owner: team}, tags: [dimensions]}
+          - name: gone
+  - name: archived
+    tables:
+      - name: notes
+        columns: [{name: old, data_type: text, description: Retained}]
+''')
+    schema = SchemaContext((TableDef('raw.raw_values', columns=(ColumnDef('n', 'numeric', 'Not curated'),
+                                                              ColumnDef('city', 'text', 'City label'))),
+                            TableDef('archived.notes')))
+    hints = {'notes': (ColumnDef('old', 'integer', 'Hint'), ColumnDef('extra', 'integer', 'Extra note'))}
+    drafts, warnings = plan(root, schema, hints=hints)
+    assert warnings and set(drafts) == {path}
+    text = drafts[path].text
+    raw, archived = yaml.safe_load(text)['sources']
+    assert '# legacy spelling is still supported' in text and 'Curated source group.' == raw['description']
+    table, = raw['tables']
+    assert table['description'] == 'Curated table.'
+    assert table['columns'] == [
+        {'name': 'n', 'data_type': 'numeric', 'description': 'Curated amount', 'meta': {'units': 'cents'}},
+        {'name': 'city', 'data_type': 'text', 'description': 'City label',
+         'config': {'meta': {'owner': 'team'}, 'tags': ['dimensions']}}]
+    notes, = archived['tables']
+    assert 'Retained' in notes['description'] and 'Extra note' in notes['description']
+    assert 'catalog incomplete' in archived['description']
+    assert notes['columns'] == [
+        {'name': 'old', 'data_type': 'text', 'description': 'Retained', 'config': {'meta': {}}},
+        {'name': 'extra', 'data_type': 'integer', 'description': 'Extra note', 'config': {'meta': {}}}]
+    assert not plan(root, schema, overlays={path: text}, hints=hints)[0]
+
+
+def test_only_local_new_values_gain_model_descriptions(tmp_path):
+    root = project(tmp_path)
+    path = 'models/shared.yml'
+    put(root, path, '''sources: [{name: raw, tables: [{name: input}]}]
+models:
+  - name: first
+    columns:
+      - {name: same, description: 'Editorial context', meta: {legacy: true}}
+      - {name: plus_two, description: 'Existing output documentation'}
+  - name: last
+''')
+    put(root, 'models/first.sql', '''with local_fields as (
+select id as same, id + 1 as plus_one, id + 2 as plus_two, 42 as fixed from {{ source('raw', 'input') }}
+)
+select * from local_fields''')
+    put(root, 'models/last.sql', "select f.*, plus_one * 2 as doubled from {{ ref('first') }} as f")
+    schema = SchemaContext((TableDef('raw.input', columns=(ColumnDef('id', 'integer', 'Key'),)),))
+    drafts, warnings = plan(root, schema)
+    assert not warnings, warnings
+    first, last = yaml.safe_load(drafts[path].text)['models']
+    first = {c['name']: c for c in first['columns']}
+    assert first['same']['description'] == 'Editorial context' and first['same']['meta'] == {'legacy': True}
+    assert first['plus_two']['description'] == 'Existing output documentation'
+    assert 'id' in first['plus_one']['description'] and 'Constant' in first['fixed']['description']
+    assert [c['name'] for c in last['columns']] == ['same', 'plus_one', 'plus_two', 'fixed', 'doubled']
+    assert all('description' not in c for c in last['columns'][:-1])
+    assert 'plus_one' in last['columns'][-1]['description']
+    assert not plan(root, schema, overlays={path: drafts[path].text})[0]
+
+
+def test_summaries_keep_templates_in_their_authored_context(tmp_path):
+    root = project(tmp_path)
+    path = 'models/sources.yml'
+    put(root, path, '''sources:
+  - name: raw
+    tables:
+      - name: input
+        columns:
+          - name: curated
+            description: "{{ doc('curated_field') }}"
+          - name: existing
+''')
+    template = "{{ env_var('SENSITIVE') }}"
+    schema = SchemaContext((TableDef('raw.input', columns=(ColumnDef('curated', 'text'),
+                            ColumnDef('existing', 'text', template), ColumnDef('added', 'text', template))),))
+    drafts, warnings = plan(root, schema)
+    assert not warnings, warnings
+    text = drafts[path].text
+    assert template not in text and text.count("{{ doc('curated_field') }}") == 1
+    source, = yaml.safe_load(text)['sources']
+    table, = source['tables']
+    assert table['columns'][0]['description'] == "{{ doc('curated_field') }}"
+    assert all(name in table['description'] for name in ('curated', 'existing', 'added'))
+    assert all(c['description'].strip() for c in table['columns'])
