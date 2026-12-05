@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 from datapug._dbt_doc_catalog import advisory_catalog
@@ -11,7 +12,7 @@ from datapug.dbt_edits import DbtDraft
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_profiles import DbtTargetSettings, postgres_route
 from datapug.dbt_project_docs import plan_project_docs
 from datapug.formatting import FormattingProfile
 from datapug.sql import SchemaContext
@@ -123,11 +124,11 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             profile = settings.profile(project.root, project.config)
             if profile:
                 target = profile.select(settings.override)
-                out = profile.outputs[target.name]
-                if (dialect != target.adapter or dialect != "postgres" or not all(postgres)
-                        or (out.host.casefold(), out.port, out.database, out.schema) != postgres):
-                    schema = SchemaContext()
-                    warnings.append("Native catalog not used: the selected dbt output does not match the connected source.")
+                if schema.tables:
+                    route = postgres_route(target, os.environ) if dialect == 'postgres' else None
+                    if route is None or (route.host.casefold(), route.port, route.database, route.schema) != postgres:
+                        schema = SchemaContext()
+                        warnings.append("Native catalog not used: the selected dbt output does not match the connected source.")
             elif "profile" in project.config:
                 raise DbtError("No verifiable dbt profile for the project.")
             artifact = project._path((_artifact_directory(project.config, target) / "manifest.json").as_posix())

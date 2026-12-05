@@ -443,11 +443,19 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
                 'missing', 'replace', 'declared_integer', '"KEYID"',
             ]
             resource = next(n for n in tree.root.children if n.data and n.data[0] == report_path)
-            columns = next(n for n in resource.children if n.label.plain == 'Columns')
-            record_id = next(n for n in columns.children if n.label.plain == f'record_id · {id_type}'
-                             or n.label.plain.lower() == f'record_id · {id_type}')
-            origin, = record_id.children[0].children
-            assert origin.data[0] == base_path and origin.label.plain.endswith('.KeyID')
+            columns = next(n for n in resource.children if n.label.plain.startswith('Column graph'))
+            columns.expand()
+            await pilot.pause()
+            record_id = next(n for n in columns.children if n.label.plain.lower() == f'record_id · {id_type}')
+            tree.move_cursor(record_id)
+            await pilot.press('enter')
+            flow = app.query_one('#dbt-column-flow', OptionList)
+            assert flow.has_focus
+            rows = [str(flow.get_option_at_index(i).prompt) for i in range(flow.option_count)]
+            assert '╭─ KeyID · demo.base [model]' in rows
+            assert '▼ record_id · demo.report [model]' in rows
+            await pilot.press('backspace')
+            assert tree.has_focus and tree.cursor_node is record_id
 
             diagnostics.expand()
             await pilot.pause()
@@ -461,6 +469,14 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
             listing = app.query_one('#dbt-problems-list', OptionList)
             prompts = [str(listing.get_option_at_index(i).prompt) for i in range(listing.option_count)]
             assert prompts == [n.label.plain for n in diagnostics.children] + [f'dbt index  {note}' for note in notes]
+            app.action_dbt_lineage()
+            await feedback_ready(app, pilot)
+            notes_group = next(n for n in tree.root.children if n.label.plain.startswith('Project index notes'))
+            notes_group.expand()
+            await pilot.pause()
+            tree.move_cursor(notes_group.children[0])
+            await pilot.press('enter')
+            assert app._dbt_file['path'] == 'models/orphans.yml' and app.editor.has_focus
             if d1:
                 assert d1.requests == before
 

@@ -52,9 +52,9 @@ Under **Source → Execution protection…**, protect the native PostgreSQL work
 
 **Document Project** uses source catalog metadata and model lineage to update column lists in properties YAML:
 
-- It fills missing descriptions and keeps existing descriptions, tests, and settings on retained columns.
-- It removes a column only when complete source metadata or the model's full output shows it's gone. Check the preview for anything it couldn't verify.
-- A verified `catalog.json` can add types or comments. By itself, it cannot prove a live column was removed.
+- **Sources:** Missing table descriptions summarize their documented columns, and missing source descriptions summarize their tables. Columns get their DB explorer type, a missing description (using the catalog comment when available), and `config.meta` if neither that nor a legacy `meta` exists. Existing descriptions, tests, and custom metadata stay intact.
+- **Models:** Each known output is listed. A pass-through column, including a plain alias, doesn't get a copy of its source description. Newly computed fields get a description of the transformation and its known inputs; existing model descriptions are preserved.
+- **Removals:** A complete source inventory or model projection is required. A disconnected or mismatched target, a role that sees only some columns, or a `catalog.json` alone cannot authorize deletion. Check the preview notes for incomplete evidence.
 
 ## Run project SQL tools
 

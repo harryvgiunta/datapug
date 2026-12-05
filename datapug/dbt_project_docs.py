@@ -11,13 +11,13 @@ import re
 import yaml
 
 from datapug._dbt_properties import nested_owner, properties_name
-from datapug.dbt import DbtError
+from datapug.dbt import DbtError, _literal
 from datapug.dbt_analysis import documentation_projection
 from datapug.dbt_edits import DbtDraft
 from datapug.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, _resource_name, _yaml_document
-from datapug.sql import ColumnDef, SchemaContext, relation_parts
+from datapug.sql import ColumnDef, SchemaContext, _ASCII_FOLD, relation_parts
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath, _string
 
 
@@ -26,41 +26,36 @@ class _Evidence:
     columns: tuple[ColumnDef, ...]
     complete: bool
     label: str
+    source: bool = False
+    visible_types: frozenset[str] = frozenset()
 
 
-def _catalog(schema: SchemaContext, dialect: str) -> dict:
-    identities = {}
-    for table in schema.tables:
-        parts = relation_parts(table.name, dialect=dialect)
-        if not parts:
-            continue
-        if len(parts) == 1 and schema.default_schema and dialect in {'duckdb', 'sqlite'}:
-            parts = (schema.default_schema, *parts)
-        if dialect != 'postgres':
-            parts = tuple(p.lower() for p in parts)
-        identities[parts] = table if parts not in identities else None
-    return identities
-
-
-def _evidence(index, resource, schema, catalog, dialect):
+def _evidence(index, resource, schema, dialect):
     if resource.kind == 'source':
         parts = relation_parts(resource.relation, dialect=dialect) if resource.relation else None
-        table = catalog.get(parts if dialect == 'postgres' or not parts else tuple(p.lower() for p in parts))
+        table = schema.visible_table(parts, dialect) if parts else None
         columns = table.columns if table else ()
-        return _Evidence(columns, bool(columns), resource.relation or f'{resource.source}.{resource.name}')
+        complete = table is not None and schema.has_complete_columns(table)
+        visible_types = frozenset(c.name for c in columns if c.type) if not complete else frozenset()
+        return _Evidence(columns, complete, resource.relation or f'{resource.source}.{resource.name}',
+                         source=True, visible_types=visible_types)
     fields, complete = documentation_projection(index, resource, dialect, schema)
     columns = []
     for f in fields:
         col = f.column
-        partial = getattr(f, 'partial', False)
-        doc = col.doc if not partial and getattr(f, 'kind', '') != 'UNION output' else ''
-        if not doc and not partial and f.origins:
+        doc = ''
+        if operation := getattr(f, 'local_expression', ''):
+            doc = f'{operation} in {resource.label}'
             origins = []
             for origin in f.origins:
                 source = index.resources.get(origin.key)
-                label = ((source.relation or source.label) if source else origin.relation)
-                origins.append(f'{label}.{origin.column}')
-            doc = 'Derived from ' + ', '.join(dict.fromkeys(origins)) + '.'
+                label = (source.relation or source.label) if source else origin.relation
+                fact = f'{label}.{origin.column}'
+                if _literal(fact):
+                    origins.append(fact)
+            if origins:
+                doc += '; known inputs: ' + ', '.join(dict.fromkeys(origins))
+            doc += '.'
         columns.append(ColumnDef(col.name, col.type, doc))
     return _Evidence(tuple(columns), complete, resource.label)
 
@@ -70,10 +65,18 @@ def _supplement(evidence: _Evidence, advisory: tuple[ColumnDef, ...]) -> _Eviden
     columns = []
     for col in evidence.columns:
         hint = hints.pop(col.name, None)
-        columns.append(ColumnDef(col.name, col.type or hint.type, col.doc or hint.doc) if hint else col)
+        if hint:
+            # A hint can enrich a transformation, but cannot establish that a value changed.
+            if evidence.source:
+                doc, dtype = col.doc or hint.doc, col.type
+            else:
+                doc = hint.doc if col.doc and _literal(hint.doc) else col.doc
+                dtype = col.type or hint.type
+            col = ColumnDef(col.name, dtype, doc)
+        columns.append(col)
     if not evidence.complete:
-        columns.extend(hints.values())
-    return _Evidence(tuple(columns), evidence.complete, evidence.label)
+        columns.extend(hints.values() if evidence.source else (ColumnDef(c.name, c.type) for c in hints.values()))
+    return replace(evidence, columns=tuple(columns))
 
 
 def _entries(owner, key):
@@ -100,7 +103,7 @@ def _at(data, path):
 class _Changes:
     """Disjoint edits to concrete YAML nodes. New children never re-emit their siblings."""
     additions: dict[YamlPath, dict | list] = field(default_factory=dict)
-    replacements: dict[YamlPath, str] = field(default_factory=dict)
+    replacements: dict[YamlPath, str | dict] = field(default_factory=dict)
     removals: list[YamlPath] = field(default_factory=list)
 
     def append(self, path, value):
@@ -117,12 +120,15 @@ class _Changes:
         else:
             self.append(path, {key: items})
 
+    def set(self, entry, path, key, value):
+        if key not in entry:
+            self.append(path, {key: value})
+        elif value != entry[key]:
+            self.replacements[(*path, key)] = value
+
     def fill(self, entry, path, key, value):
         if value and (key not in entry or entry[key] is None or isinstance(entry[key], str) and not entry[key].strip()):
-            if key in entry:
-                self.replacements[(*path, key)] = value
-            else:
-                self.append(path, {key: value})
+            self.set(entry, path, key, value)
 
     def text(self, before, data, filename):
         if not (self.additions or self.replacements or self.removals):
@@ -131,7 +137,9 @@ class _Changes:
         patches = []
         for path, value in self.replacements.items():
             node = doc._node(path)
-            spelling = (' ' if node.start == node.end else '') + _string(value)
+            spelling = _string(value) if isinstance(value, str) else json.dumps(value)
+            if node.start == node.end:
+                spelling = ' ' + spelling
             patches.append(doc._rewrite(node.start, node.end, spelling))
             _at(data, path[:-1])[path[-1]] = value
         # Insert deepest children first when nested block collections end at the same offset.
@@ -185,8 +193,14 @@ def _fallback(name, datatype, label, *, declared=False):
     return f'{role} {name} in {label}' + (f' ({datatype}).' if datatype else '.')
 
 
-def _row(col, label, dialect):
-    entry = {'name': col.name, 'description': col.doc.strip() or _fallback(col.name, col.type, label)}
+def _row(col, evidence, dialect):
+    entry = {'name': col.name}
+    if evidence.source:
+        doc = col.doc.strip() if _literal(col.doc) else ''
+        entry['description'] = doc or _fallback(col.name, col.type, evidence.label)
+        entry['config'] = {'meta': {}}
+    elif col.doc:
+        entry['description'] = col.doc
     if col.type:
         entry['data_type'] = col.type
     if dialect == 'postgres' and not re.fullmatch(r'[a-z_][a-z0-9_$]*', col.name):
@@ -211,21 +225,59 @@ def _match(entry, known, folded, dialect):
     if name in known:
         return name
     if dialect != 'postgres' or entry.get('quote') is not True:
-        matches = folded.get(name.lower(), ())
+        lower = name.translate(_ASCII_FOLD)
+        matches = folded.get(lower, ())
         if len(matches) > 1:
             raise DbtError(f'Ambiguous column spelling: {name!r}.')
         if matches:
             # A quoted mixed-case PostgreSQL output is not the unquoted lowercase name.
-            if dialect != 'postgres' or matches[0] == name.lower():
+            if dialect != 'postgres' or matches[0] == lower:
                 return matches[0]
     return None
 
 
-def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=False, add=True):
+def _column_meta(changes, entry, path):
+    # Keep legacy column.meta in place. Writing both spellings is invalid in dbt.
+    if 'meta' in entry:
+        owner = entry
+    elif 'config' not in entry or entry['config'] is None:
+        changes.set(entry, path, 'config', {'meta': {}})
+        return
+    else:
+        owner = entry['config']
+        path = (*path, 'config')
+        if not isinstance(owner, dict):
+            raise DbtError('Source column config is not a mapping.')
+    if owner.get('meta') is None:
+        changes.set(owner, path, 'meta', {})
+    elif not isinstance(owner['meta'], dict):
+        raise DbtError('Source column meta is not a mapping.')
+
+
+@dataclass
+class _Rollup:
+    facts: list[str] = field(default_factory=list)
+    total: int = 0
+
+    def add(self, name, detail):
+        self.total += 1
+        if self.total <= 8:
+            # Leave Jinja docs in their authored context; never truncate a template into invalid dbt.
+            detail = ' '.join(detail.split()) if _literal(detail) else ''
+            if len(detail) > 160:
+                detail = detail[:157].rstrip() + '...'
+            self.facts.append(f'{name}: {detail}' if detail else name)
+
+    def text(self):
+        shown = '; '.join(self.facts)
+        return shown if self.total == len(self.facts) else f'{shown}; and {self.total - len(self.facts)} more'
+
+
+def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=False, add=True, rollup=None):
     known = {col.name: col for col in evidence.columns}
     folded = defaultdict(list)
     for name in known:
-        folded[name.lower()].append(name)
+        folded[name.translate(_ASCII_FOLD)].append(name)
     seen = set()
     for _, entry in inherited:
         if (name := _match(entry, known, folded, dialect)) is not None:
@@ -244,13 +296,30 @@ def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=Fa
         col = known.get(name)
         datatype = col.type if col else ''
         doc = col.doc if col else ''
-        changes.fill(entry, col_path, 'description', doc.strip() or _fallback(
-            key, datatype or entry.get('data_type', ''), evidence.label, declared=col is None))
-        changes.fill(entry, col_path, 'data_type', datatype)
+        if evidence.source:
+            doc = doc.strip() if _literal(doc) else ''
+            if rollup is not None:
+                authored = entry.get('description')
+                detail = authored if isinstance(authored, str) and authored.strip() else doc
+                rollup.add(entry['name'], detail or datatype or entry.get('data_type'))
+            dtype = datatype or entry.get('data_type', '')
+            doc = doc or _fallback(key, dtype if _literal(dtype) else '', evidence.label, declared=col is None)
+            _column_meta(changes, entry, col_path)
+        changes.fill(entry, col_path, 'description', doc)
+        if evidence.source and datatype and (evidence.complete or name in evidence.visible_types):
+            changes.set(entry, col_path, 'data_type', datatype)
+        else:
+            changes.fill(entry, col_path, 'data_type', datatype)
         seen.add(name)
-    new = [_row(col, evidence.label, dialect) for name, col in known.items() if name not in seen] if add else []
-    if new:
-        changes.extend_list(owner, path, 'columns', new)
+    if add:
+        new = []
+        for name, col in known.items():
+            if name not in seen:
+                new.append(_row(col, evidence, dialect))
+                if rollup is not None:
+                    rollup.add(name, col.doc.strip() or col.type)
+        if new:
+            changes.extend_list(owner, path, 'columns', new)
 
 
 def _versioned(changes, entry, path, resources, dialect, warnings):
@@ -292,13 +361,27 @@ def _plan_group(data, resources, dialect, warnings, changes, new_models):
         j, table = _entry(group, 'tables', resource.name)
         if 'overrides' in group:
             raise DbtError('Package source override.')
-        _sync(changes, table, ('sources', i, 'tables', j), ev, dialect)
+        path = ('sources', i, 'tables', j)
+        authored = table.get('description')
+        rollup = None if isinstance(authored, str) and authored.strip() else _Rollup()
+        _sync(changes, table, path, ev, dialect, rollup=rollup)
+        summary = authored
+        if rollup is not None:
+            coverage = 'Columns' if ev.complete else 'Documented columns (catalog incomplete)'
+            if rollup.total:
+                summary = f'{coverage} in {ev.label}: {rollup.text()}'.rstrip('.') + '.'
+            elif ev.complete:
+                summary = f'{ev.label} has no columns.'
+            else:
+                summary = f'No column inventory available for {ev.label}.'
+            changes.fill(table, path, 'description', summary)
+        return i, resource.name, summary
     elif not resource.properties_path:
         if any(item.get('name') == resource.name for item in _entries(data, 'models')):
             raise DbtError(f'Model {resource.name!r} has an unbound properties entry.')
         row = {'name': resource.name}
         if ev.columns:
-            row['columns'] = [_row(col, ev.label, dialect) for col in ev.columns]
+            row['columns'] = [_row(col, ev, dialect) for col in ev.columns]
         new_models.append(row)
     else:
         i, model = _entry(data, 'models', resource.name)
@@ -316,16 +399,24 @@ def _plan_file(path, before, groups, dialect, warnings):
     data, _ = _yaml_document(text, path)
     changes = _Changes()
     new_models = []
+    source_tables = defaultdict(_Rollup)
     for resources in groups.values():
         edits = _Changes()
         try:
-            _plan_group(data, resources, dialect, warnings, edits, new_models)
+            table = _plan_group(data, resources, dialect, warnings, edits, new_models)
         except DbtError as exc:
             warnings.append(f'{resources[0][0].label}: skipped: {exc}')
             continue
         changes.additions.update(edits.additions)
         changes.replacements.update(edits.replacements)
         changes.removals.extend(edits.removals)
+        if table is not None:
+            group, name, summary = table
+            source_tables[group].add(name, summary)
+    for i, facts in source_tables.items():
+        group = data['sources'][i]
+        summary = f'Documented tables in {group["name"]}: {facts.text()}'.rstrip('.') + '.'
+        changes.fill(group, ('sources', i), 'description', summary)
     if new_models:
         changes.extend_list(data, (), 'models', new_models)
     return changes.text(text, data, path)
@@ -338,7 +429,6 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
     if index.project.root != project.root or index.dialect != dialect:
         raise DbtError('Project or dialect changed before documentation planning.')
     dialect = {'postgresql': 'postgres', 'd1': 'sqlite'}.get(dialect, dialect)
-    catalog = _catalog(schema, dialect)
     warnings = list(index.warnings)
     ignored = DbtIgnore(project)
     by_path = defaultdict(lambda: defaultdict(list))
@@ -365,12 +455,14 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
         try:
             if not properties_name(path) or nested_owner(project, path):
                 raise DbtError('Not a properties destination owned by this project.')
-            ev = _evidence(index, resource, schema, catalog, dialect)
+            ev = _evidence(index, resource, schema, dialect)
             if advisory and (hints := advisory.get(resource.key)):
                 ev = _supplement(ev, hints)
-            spellings = [c.name if dialect == 'postgres' else c.name.lower() for c in ev.columns]
-            if len(set(spellings)) != len(spellings) or any(not _resource_name(c.name) for c in ev.columns):
-                warnings.append(f'{resource.label}: ambiguous or invalid output column names; skipped.')
+            spellings = [c.name if dialect == 'postgres' else c.name.translate(_ASCII_FOLD) for c in ev.columns]
+            if len(set(spellings)) != len(spellings) or any(
+                not _resource_name(c.name) or c.type and not _literal(c.type) for c in ev.columns
+            ):
+                warnings.append(f'{resource.label}: ambiguous or invalid output columns; skipped.')
                 continue
             if not ev.complete:
                 warnings.append(f'{resource.label}: incomplete column evidence; existing declarations retained.')

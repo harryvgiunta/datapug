@@ -148,6 +148,8 @@ class PgVisibility:
     """Connection-local relation binding, captured under the effective role."""
     search_path: tuple[str, ...] = ()
     bare_tables: frozenset[str] = frozenset()
+    database: str = ""
+    complete_tables: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -219,7 +221,17 @@ class SchemaContext:
                     result[name] = None if name in result else table
             # Do not expose a partial index to other readers of this immutable snapshot.
             index = self._visible_tables.setdefault(dialect, result)
+        if dialect == 'postgres' and len(parts) == 3 and self.pg_visibility and self.pg_visibility.database:
+            if parts[0] != self.pg_visibility.database:
+                return None
+            parts = parts[1:]
         return index.get(tuple(p.translate(_ASCII_FOLD) for p in parts) if local else parts)
+
+    def has_complete_columns(self, table: TableDef) -> bool:
+        """A restricted PostgreSQL role can see a relation but only some of its columns."""
+        if self.pg_visibility is not None:
+            return table.name in self.pg_visibility.complete_tables
+        return bool(table.columns)
 
     def table_by_name(self, name: str, *, dialect: str | None = None) -> TableDef | None:
         if dialect is None:

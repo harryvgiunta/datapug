@@ -25,7 +25,7 @@ To find out why the count changes when `stg_film` changes, open `pagila_analytic
 
 ## Follow one column
 
-**From** traces a field back to its inputs. **Used by** traces it forward to other output columns. Try both in your own copy of Pagila:
+**Column graph** puts the selected field between its inputs above and its consumers below. Try it in your own copy of Pagila:
 
 1. [Create a model](dbt-files.md#open-or-create-a-model) named `film_totals`. Give it this SQL. You don't need to build it:
 
@@ -34,8 +34,8 @@ To find out why the count changes when `stg_film` changes, open `pagila_analytic
    from {{ ref('pagila_analytics_row_count') }} as s
    ```
 
-2. In **dbt → Lineage**, expand **Columns → film_count → From**. The input is `row_count` from `pagila_analytics_row_count`, even though the new model calls it `film_count`.
-3. Select `pagila_analytics_row_count` under **Upstream** and press **Enter**. In its tree, expand **Columns → row_count → Used by**. Look for the `film_count` field of `film_totals`.
+2. In **dbt → Lineage**, expand **Column graph** under `film_totals` and press **Enter** on `film_count`. Above the selected field (`▼`), you'll see `row_count` from `pagila_analytics_row_count`. The alias changes the name, not the value.
+3. Press **Up** to highlight `row_count`, then **Enter** to follow it. `film_count` now appears below it as a consumer. Use **Up/Down** to select another node, **O** to open its authored file, and **Backspace** to retrace your steps to the resource tree.
 
 **At the keyboard:** Select `s.row_count` in the editor and press **F9** to inspect the field. Select just `s` to inspect the relation. On an output name, **Shift+F12** lists known uses; **Enter** opens the selected use.
 
@@ -45,8 +45,8 @@ To find out why the count changes when `stg_film` changes, open `pagila_analytic
 | --- | --- |
 | **No lineage for the open file** | Open an indexed dbt resource, such as a SQL model under **dbt → Files**. |
 | **No indexed consumers** | No use was found in this project index. Other projects or dynamic references can still use the model. |
-| No **From** or **Used by** branch | No column link is known in that direction. For instance, `count(*)` counts rows, not values from a particular column. |
-| **Column trace limited to nearby SQL** or **Lineage display truncated** | Open the next model in the path to inspect it directly. |
+| **No traced inputs** or **No traced consumers** | No column edge is known in that direction. For instance, `count(*)` counts rows, not values from a particular column. |
+| **Column trace limited to nearby evidence** or **Lineage display truncated** | Open the next model in the path to inspect it directly. |
 
 The tree uses project files and current drafts. A matching `manifest.json` can add package information. Unknown types stay unknown.
 
