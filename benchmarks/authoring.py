@@ -7,10 +7,10 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter_ns
 
-from pugtui.engine import DataSource
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt_authoring import DbtProblems
-from pugtui.tui.session import HistoryEntry, Session
+from datapug.engine import DataSource
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_authoring import DbtProblems
+from datapug.tui.session import HistoryEntry, Session
 
 
 @asynccontextmanager
@@ -131,7 +131,7 @@ async def measure_authoring(schema, samples, model_lines, history_size, percenti
         print('Cold = fresh catalog immediately before each key; warm = same catalog. '
               'Popup latency requires the expected top entry. Diagnostic latency requires the intended marked span.')
         print('Scenario             Snapshot   Popup p50/p95       Diagnostic p50/p95   WrongTop FalseRed MissPopup MissDiag')
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             for linked in (False, True):

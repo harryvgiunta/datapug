@@ -1,10 +1,10 @@
 """Use the same mounted controls as mouse and keyboard users."""
 from textual.widgets import Button, OptionList, Select
 
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtModelScopeScreen
-from pugtui.tui.destinations import ProjectConnectionScreen
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtModelScopeScreen
+from datapug.tui.destinations import ProjectConnectionScreen
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
 from tests.toolbar_support import choose_run_mode
@@ -13,7 +13,7 @@ from tests.toolbar_support import choose_run_mode
 @async_test
 async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, parquet_source):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(116, 40)) as pilot:
         doc = "create table unintended (n integer);\n\nselect ';' as marker;\nselect 3"
         app.editor.load_text(doc)
@@ -35,7 +35,7 @@ async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path
     home = project(tmp_path)
     path = "models/orders.sql"
     put(home, path, "select 12 as count\n")
-    app = PugTUIApp(Session(dbt_root=home))
+    app = DataPugApp(Session(dbt_root=home))
     async with app.run_test(size=(80, 32)) as pilot:
         app.open_dbt_file(str(home), path)
         await app.workers.wait_for_complete()
@@ -67,7 +67,7 @@ async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path
 @async_test
 async def test_actions_highlight_dismiss_and_reopen_on_narrow_bench(tmp_path):
     home = project(tmp_path)
-    app = PugTUIApp(Session(dbt_root=home))
+    app = DataPugApp(Session(dbt_root=home))
     async with app.run_test(size=(60, 28)) as pilot:
         app.editor.load_text("select 1")
         await pilot.pause()
@@ -89,7 +89,7 @@ async def test_actions_highlight_dismiss_and_reopen_on_narrow_bench(tmp_path):
 
 @async_test
 async def test_actions_dropdown_leaves_editor_and_results_visible(tmp_path, parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
     async with app.run_test(size=(140, 40)) as pilot:
         # Keep the editor marker to the right of the popup, and the result below it.
         app.editor.load_text("select upper('pagilaresult');\n--" + " " * 55 + "VisibleDraft")

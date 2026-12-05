@@ -6,10 +6,10 @@ import asyncio
 import yaml
 from textual.widgets import Input
 
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DBTScreen
-from pugtui.tui.query_editor import RelationHover
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DBTScreen
+from datapug.tui.query_editor import RelationHover
+from datapug.tui.session import Session
 from tests.test_alias_navigation_tui import cell
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -25,7 +25,7 @@ def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
     sql = "select * from {{ source('new_group', 'orders') }}\nunion all select * from {{ source('people', 'teams') }}"
     model = 'transform/report.sql'
     put(home, model, sql)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
 
     async def scenario():
         async with app.run_test(size=(150, 54)) as pilot:
@@ -85,7 +85,7 @@ def test_physical_hover_rechecks_changed_project_before_writing(tmp_path, parque
     model = 'transform/report.sql'
     put(home, model, 'select * from data')
     path = home / 'transform/sources.yml'
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(150, 54)) as pilot:

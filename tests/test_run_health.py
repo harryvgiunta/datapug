@@ -14,10 +14,10 @@ import psycopg
 import pytest
 from psycopg.pq import TransactionStatus
 
-from pugtui.engine import DataSource, EngineError, close_source, execute_sql
-from pugtui.engine import datasources
-from pugtui.tui.query_runner import QueryCompleted, QueryRunner
-from pugtui.tui.session import Session
+from datapug.engine import DataSource, EngineError, close_source, execute_sql
+from datapug.engine import datasources
+from datapug.tui.query_runner import QueryCompleted, QueryRunner
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -67,7 +67,7 @@ def test_unresponsive_probe_has_client_deadline_and_retires_only_the_captured_ha
 def test_postgres_no_reply_bounds_execution_and_cleanup(monkeypatch, stall):
     from psycopg.pq import ConnStatus
     from psycopg.waiting import Wait
-    from pugtui.engine import execute
+    from datapug.engine import execute
 
     reader, writer = socket.socketpair()
     entered, stop = threading.Event(), threading.Event()
@@ -163,7 +163,7 @@ def test_known_lost_transaction_cannot_resume_in_autocommit(postgres_source):
 @pytest.mark.parametrize("failure", [psycopg.errors.IdleInTransactionSessionTimeout,
                                     psycopg.OperationalError, TimeoutError])
 def test_ambiguous_commit_stops_document_without_retry(monkeypatch, failure):
-    from pugtui.engine import execute
+    from datapug.engine import execute
 
     sent = []
     con = SimpleNamespace(closed=False, info=SimpleNamespace(transaction_status=TransactionStatus.INTRANS))
@@ -187,7 +187,7 @@ def test_ambiguous_commit_stops_document_without_retry(monkeypatch, failure):
 
 
 def test_statement_interrupt_does_not_trigger_reconnect(monkeypatch):
-    from pugtui.engine import execute
+    from datapug.engine import execute
 
     con = SimpleNamespace(closed=False, info=SimpleNamespace(transaction_status=TransactionStatus.INTRANS))
     session = pg_session(con)
@@ -247,7 +247,7 @@ def test_query_lane_stays_reserved_until_interrupt_finishes_after_observer_cance
         interrupt_started.set()
         assert end_interrupt.wait(5)
 
-    monkeypatch.setattr("pugtui.tui.query_runner.cancel_source", interrupt)
+    monkeypatch.setattr("datapug.tui.query_runner.cancel_source", interrupt)
 
     async def exercise():
         loop = asyncio.get_running_loop()

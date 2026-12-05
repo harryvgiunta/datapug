@@ -7,11 +7,11 @@ from uuid import uuid4
 
 import pytest
 
-from pugtui import credentials, storage
-from pugtui.source_keys import profile_key, workspace_key
-from pugtui.storage import MemoryStore, SettingsStore, WorkspaceStore
-from pugtui.tui.app import main
-from pugtui.tui.session import Session
+from datapug import credentials, storage
+from datapug.source_keys import profile_key, workspace_key
+from datapug.storage import MemoryStore, SettingsStore, WorkspaceStore
+from datapug.tui.app import main
+from datapug.tui.session import Session
 
 
 def write_json(home, name, data):
@@ -47,10 +47,10 @@ def provider(name, key=None, headers=None):
 
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
-    old, new = tmp_path / "pgtui-old", tmp_path / "pugtui-new"
+    old, new = tmp_path / "pgtui-old", tmp_path / "datapug-new"
     old.mkdir()
     monkeypatch.setenv("PGTUI_DATA_DIR", str(old))
-    monkeypatch.setenv("PUGTUI_DATA_DIR", str(new))
+    monkeypatch.setenv("DATAPUG_DATA_DIR", str(new))
     return old, new
 
 
@@ -69,7 +69,7 @@ def test_preview_never_opens_vault_changes_files_or_launches_session(homes, monk
     os.utime(stale, (1, 1))
     before = {p.name: p.read_bytes() for p in old.iterdir()}
     monkeypatch.setattr(credentials, "_secure_backend", lambda: pytest.fail("preview opened the vault"))
-    monkeypatch.setattr("pugtui.tui.app.Session", lambda **kw: pytest.fail("migration launched a session"))
+    monkeypatch.setattr("datapug.tui.app.Session", lambda **kw: pytest.fail("migration launched a session"))
     main(["--migrate-from-pgtui"])
     preview = capsys.readouterr().out
     assert "1 PostgreSQL" in preview and "1 AI provider" in preview and "--apply" in preview
@@ -289,7 +289,7 @@ def test_refuses_overlapping_directories_and_plaintext_without_vault(homes, monk
     with pytest.raises(SystemExit):
         main(["--migrate-from-pgtui", "--apply"])
     assert "do-not-print" not in capsys.readouterr().err and not new.exists()
-    monkeypatch.setenv("PUGTUI_DATA_DIR", str(old))
+    monkeypatch.setenv("DATAPUG_DATA_DIR", str(old))
     with pytest.raises(SystemExit):
         main(["--migrate-from-pgtui", "--apply"])
     assert "non-overlapping" in capsys.readouterr().err

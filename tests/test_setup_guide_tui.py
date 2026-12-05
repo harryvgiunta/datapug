@@ -4,17 +4,17 @@ from threading import Event
 
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Switch
 
-from pugtui.storage import SettingsStore
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DBTScreen
-from pugtui.tui.dbt_setup import DbtSetupScreen
-from pugtui.tui.session import Session
-from pugtui.tui.settings import AIProviderScreen, DefaultRowsScreen, SettingsScreen
-from pugtui.tui.setup_guide import SetupGuide
-from pugtui.tui.setup_parade import ParadeStage
-from pugtui.tui.setup_soundcheck import KeyRehearsal
-from pugtui.tui.splash import PugSplash
+from datapug.storage import SettingsStore
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DBTScreen
+from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen, DefaultRowsScreen, SettingsScreen
+from datapug.tui.setup_guide import SetupGuide
+from datapug.tui.setup_parade import ParadeStage
+from datapug.tui.setup_soundcheck import KeyRehearsal
+from datapug.tui.splash import PugSplash
 from tests.test_dbt_exchange import project
 
 
@@ -30,7 +30,7 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
     monkeypatch.setattr(PugSplash, "DURATION", 60)
 
     async def scenario():
-        app = PugTUIApp(Session(data_dir=tmp_path), show_opening=True)
+        app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
         async with app.run_test(size=(40, 16)) as pilot:
             guide = app.screen
             assert isinstance(guide, SetupGuide) and guide.step == 0
@@ -44,7 +44,7 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             assert not app.session.source_connected() and not app.session.dbt_enabled and not app.session.ai_providers
         assert SettingsStore(tmp_path).document["setup_guide"] == "skipped"
 
-        app = PugTUIApp(Session(data_dir=tmp_path), show_opening=True)
+        app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
         async with app.run_test(size=(100, 35)) as pilot:
             await pilot.press("escape")  # Dismiss the returning-user splash, not the Settings shortcut.
             assert not isinstance(app.screen, SetupGuide) and app.editor.has_focus
@@ -70,7 +70,7 @@ def test_real_source_settings_and_dbt_project_survive_finish(tmp_path, parquet_s
 
     async def scenario():
         session = Session(data_dir=directory)
-        app = PugTUIApp(session, show_opening=True)
+        app = DataPugApp(session, show_opening=True)
         async with app.run_test(size=(112, 42)) as pilot:
             guide = app.screen
             assert isinstance(guide, SetupGuide)
@@ -166,7 +166,7 @@ def test_setup_cannot_hide_a_run_waiting_for_reconnect(tmp_path, parquet_source,
         return build(*args, **kwargs)
 
     monkeypatch.setattr(session, "build_parquet_source", delayed)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def scenario():
         try:
@@ -188,7 +188,7 @@ def test_setup_cannot_hide_a_run_waiting_for_reconnect(tmp_path, parquet_source,
 def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
     session = Session(data_dir=tmp_path)
     session.update_settings(completion_keys={"completion_accept": "ctrl+g"})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def scenario():
         async with app.run_test(size=(86, 28)) as pilot:
@@ -222,7 +222,7 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
 
 def test_biscuit_passport_quiet_mode_and_compact_controls(tmp_path):
     session = Session(data_dir=tmp_path)
-    app = PugTUIApp(session, show_opening=True)
+    app = DataPugApp(session, show_opening=True)
     app.animation_level = "none"
 
     async def scenario():
@@ -265,7 +265,7 @@ def test_biscuit_passport_quiet_mode_and_compact_controls(tmp_path):
 def test_navigation_chord_is_not_required_for_the_golden_baton(tmp_path):
     session = Session(data_dir=tmp_path)
     session.update_settings(completion_keys={"completion_accept": "tab"})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     app.animation_level = "none"
 
     async def scenario():

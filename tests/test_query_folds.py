@@ -4,11 +4,11 @@ import asyncio
 import pytest
 from textual.widgets import Input
 
-from pugtui.sql import lex_sql
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.query_editor import _table_offsets
-from pugtui.tui.query_folds import sections
-from pugtui.tui.session import Session
+from datapug.sql import lex_sql
+from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import _table_offsets
+from datapug.tui.query_folds import sections
+from datapug.tui.session import Session
 from tests.toolbar_support import choose_action
 
 
@@ -55,7 +55,7 @@ def test_gutter_folds_keep_mouse_selection_and_run_in_the_editor(parquet_source)
     async def run():
         session = Session({parquet_source.id: parquet_source})
         session.update_settings(intellisense=False)
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(140, 45)) as pilot:
             editor = app.editor
             sql = ("WITH alpha AS (\r\n SELECT 1 AS id\r\n), beta AS (\r\n"
@@ -119,7 +119,7 @@ def test_fold_coordinates_survive_reflow_edits_and_undo(soft_wrap):
     async def run():
         session = Session()
         session.update_settings(intellisense=False)
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(140, 45)) as pilot:
             editor = app.editor
             editor.soft_wrap = soft_wrap

@@ -12,8 +12,8 @@ import pytest
 from textual import events
 from textual.widgets import TabbedContent, Tree
 
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Exercises Textual's macOS/Linux terminal driver")
@@ -42,7 +42,7 @@ def test_ghostty_cell_clicks_navigate_and_close_explorer(parquet_source, monkeyp
             stack.callback(signal.signal, sig, signal.getsignal(sig))
 
         async def exercise():
-            app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+            app = DataPugApp(Session({parquet_source.id: parquet_source}))
             released = asyncio.Event()
 
             def observe(message):

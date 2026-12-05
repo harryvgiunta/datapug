@@ -6,12 +6,12 @@ from functools import wraps
 from textual import events
 from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, Tab, TabbedContent, TextArea
 
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.palette import view_for
-from pugtui.tui.results import ExportModal, ResultsTable
-from pugtui.tui.session import Session
-from pugtui.tui.settings import MENUS
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.palette import view_for
+from datapug.tui.results import ExportModal, ResultsTable
+from datapug.tui.session import Session
+from datapug.tui.settings import MENUS
 
 
 def async_test(function):
@@ -24,10 +24,10 @@ def async_test(function):
 @async_test
 async def test_blank_disconnected_startup_and_offline_sql_preview():
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
         await pilot.pause()
-        assert app.title == "PUGTUI"
+        assert app.title == "DataPug"
         assert app.editor.text == ""
         assert not session.source_connected()
         assert not session.source.datasets
@@ -68,7 +68,7 @@ def test_completion_uses_cached_metadata_and_native_keywords(parquet_source, mon
 @async_test
 async def test_sql_completion_run_results_and_multiple_tabs(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         app.editor.load_text("SEL")
         app.editor.move_cursor((0, 3))
@@ -115,7 +115,7 @@ async def _click_at(pilot, point):
 async def test_editor_click_selects_caret_word_and_logical_line():
     session = Session()
     session.update_settings(intellisense=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(110, 42)) as pilot:
         editor = app.editor
         word = "注文.order_id"
@@ -147,7 +147,7 @@ async def test_editor_click_selects_caret_word_and_logical_line():
 @async_test
 async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source, d1_source):
     session = Session({parquet_source.id: parquet_source, d1_source.id: d1_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(80, 24)) as pilot:
         picker = app.query_one("#source-select", Select)
         label = picker.query_one("SelectCurrent #label")
@@ -218,7 +218,7 @@ async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source,
 
 @async_test
 async def test_interrupted_drag_does_not_block_workspace_clicks(parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(110, 35)) as pilot:
         editor = app.editor
         editor.load_text("SELECT 42")
@@ -265,7 +265,7 @@ async def test_interrupted_drag_does_not_block_workspace_clicks(parquet_source):
 
 @async_test
 async def test_results_drag_bar_operates_on_current_tab_and_preserves_pins(parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(120, 45)) as pilot:
         tabs = app.query_one("#result-tabs", TabbedContent)
         app.editor.load_text("SELECT 11 AS n; SELECT 22 AS n")
@@ -325,7 +325,7 @@ async def test_results_drag_bar_operates_on_current_tab_and_preserves_pins(parqu
 async def test_close_first_result_then_remaining_tabs_and_run_again(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     session.update_settings(panes={"sql": False, "history": False})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(100, 36)) as pilot:
         tabs = app.query_one("#result-tabs", TabbedContent)
         app.editor.load_text("SELECT 11 AS n; SELECT 22 AS n")
@@ -354,7 +354,7 @@ async def test_close_first_result_then_remaining_tabs_and_run_again(parquet_sour
 
 @async_test
 async def test_escape_clears_result_selection_then_hides_window_across_runs(parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(100, 36)) as pilot:
         app.editor.load_text("SELECT 1 AS n; SELECT 2 AS n")
         app.editor.move_cursor((0, 6))
@@ -383,7 +383,7 @@ async def test_escape_clears_result_selection_then_hides_window_across_runs(parq
 async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tmp_path):
     session = Session({d1_source.id: d1_source})
     session.update_settings(default_rows=1)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         sql = "SELECT id FROM records ORDER BY id LIMIT 2 OFFSET 1"
         app.editor.load_text(sql)
@@ -440,7 +440,7 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
 
 @async_test
 async def test_zero_row_summary_appears_only_in_results(parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(140, 45)) as pilot:
         app.editor.load_text("SELECT id FROM data WHERE false")
         await pilot.press("f5")
@@ -456,7 +456,7 @@ async def test_zero_row_summary_appears_only_in_results(parquet_source):
 @async_test
 async def test_sql_function_save_and_preview(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 45)) as pilot:
         app.action_query_to_fn()
         await pilot.pause()
@@ -480,7 +480,7 @@ async def test_postgres_form_remember_and_cancel_are_local(credential_backend):
     from textual.widgets import Checkbox
 
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
         app.action_add_source()
         await pilot.pause()
@@ -506,7 +506,7 @@ async def test_postgres_form_remember_and_cancel_are_local(credential_backend):
 @async_test
 async def test_parquet_test_cancel_saves_nothing(parquet_source):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
         app.action_add_source()
         await pilot.pause()
@@ -531,7 +531,7 @@ async def test_parquet_test_cancel_saves_nothing(parquet_source):
 @async_test
 async def test_parquet_test_then_add_transfers_connection(parquet_source):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
         app.action_add_source()
         await pilot.pause()
@@ -563,7 +563,7 @@ async def test_saved_parquet_startup_reconnect_preserves_draft(parquet_source):
     session = Session()
     assert not session.source_connected()
     assert session.saved_source_profile(session.active_id)["kind"] == "parquet"
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
         await pilot.pause()
         await app.workers.wait_for_complete()
@@ -582,7 +582,7 @@ async def test_source_form_full_string_typing_and_control_focus(credential_backe
     from textual.widgets import Checkbox
 
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 60)) as pilot:
         await pilot.press("ctrl+o")
         await pilot.pause()
@@ -636,10 +636,10 @@ async def test_source_form_full_string_typing_and_control_focus(credential_backe
 @async_test
 async def test_source_edit_cancels_inflight_builder_and_restores_field(parquet_source, monkeypatch):
     from threading import Event
-    from pugtui.tui import connection
+    from datapug.tui import connection
 
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     started, unblock, released = Event(), Event(), Event()
     build, release = session.build_parquet_source, connection.release_source
     built = []
@@ -691,7 +691,7 @@ async def test_source_edit_cancels_inflight_builder_and_restores_field(parquet_s
 @async_test
 async def test_new_query_shortcut_preserves_query_function_and_chat_drafts():
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 55)) as pilot:
         app.editor.load_text("SELECT current_date")
         first_id = app._document_identity
@@ -738,7 +738,7 @@ async def test_new_query_shortcut_preserves_query_function_and_chat_drafts():
 async def test_bound_button_hover_displays_real_shortcuts():
     from textual.widgets import Button, Tooltip
 
-    app = PugTUIApp(Session())
+    app = DataPugApp(Session())
     app.TOOLTIP_DELAY = 0.01
     async with app.run_test(size=(160, 60), tooltips=True) as pilot:
         await pilot.pause()

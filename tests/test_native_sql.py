@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from pugtui.sql import (
+from datapug.sql import (
     ColumnDef, FnDef, ForeignKey, MAX_FUNCTION_DEPTH, MAX_FUNCTION_EXPANSIONS,
     OpenTable, SchemaContext, SqlError, TableDef, expand_functions, function_query,
     is_identifier, lex_sql, open_tables, parse_sql, quote_identifier,
@@ -340,7 +340,7 @@ def test_completion_relation_hints_include_qualified_quoted_and_comma_relations(
 
 
 def test_correlated_saved_functions_execute_as_native_lateral_relations(parquet_source):
-    from pugtui.engine import execute_sql
+    from datapug.engine import execute_sql
 
     fn = FnDef("twice", ("x",), "SELECT @x * 2 AS value")
     sql = expand_functions(
@@ -350,7 +350,7 @@ def test_correlated_saved_functions_execute_as_native_lateral_relations(parquet_
 
 
 def test_nested_saved_queries_execute_with_explicit_aliases(parquet_source):
-    from pugtui.engine import execute_sql
+    from datapug.engine import execute_sql
 
     fn = FnDef("echo", ("x",), "SELECT @x AS value")
     sql = expand_functions(
@@ -360,7 +360,7 @@ def test_nested_saved_queries_execute_with_explicit_aliases(parquet_source):
 
 
 def test_duckdb_from_first_expands_only_unqualified_relation_calls(parquet_source):
-    from pugtui.engine import execute_sql
+    from datapug.engine import execute_sql
 
     fn = FnDef("range", body="SELECT 7 AS n")
     sql = "FROM range() r SELECT r.n, range(2)"

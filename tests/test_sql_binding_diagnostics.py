@@ -1,8 +1,8 @@
 """Binding errors are attached to authored tokens, with or without a cached schema."""
 import pytest
 
-from pugtui.dbt_analysis import analyze_native_sql
-from pugtui.sql import ColumnDef, FnDef, SchemaContext, TableDef
+from datapug.dbt_analysis import analyze_native_sql
+from datapug.sql import ColumnDef, FnDef, SchemaContext, TableDef
 
 
 pytestmark = pytest.mark.intellisense

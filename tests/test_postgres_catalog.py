@@ -6,12 +6,12 @@ import asyncio
 import pytest
 from textual.widgets import TabbedContent, Tree
 
-from pugtui.completion.engine import complete
-from pugtui.engine import EngineError, postgres_definition, refresh_source_schema, transaction_open
-from pugtui.sql import IndexDef, SchemaContext, TableDef, relation_parts
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.query_editor import RelationHover
-from pugtui.tui.session import Session
+from datapug.completion.engine import complete
+from datapug.engine import EngineError, postgres_definition, refresh_source_schema, transaction_open
+from datapug.sql import IndexDef, SchemaContext, TableDef, relation_parts
+from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import RelationHover
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_native_engine import postgres_source
 from tests.test_routine_metadata import named, postgres_routine_source
@@ -76,7 +76,7 @@ def test_alias_jump_reveals_the_exact_postgres_partition(postgres_source):
     query = f"SELECT a.item_id FROM {child} AS a"
 
     async def scenario():
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(140, 48)) as pilot:
             app.editor.load_text(query)
             app.editor.move_cursor((0, query.index('item_id')))

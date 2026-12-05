@@ -11,14 +11,14 @@ from uuid import uuid4
 import pytest
 from textual.widgets import Static, Tree
 
-from pugtui.ai import sql_completion
-from pugtui.ai.client import AIConfig
-from pugtui.ai.context import AIContext
-from pugtui.engine import close_source, execute_sql, refresh_source_schema
-from pugtui.schema_cache import SchemaCacheStore
-from pugtui.sql import relation_name
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.ai import sql_completion
+from datapug.ai.client import AIConfig
+from datapug.ai.context import AIContext
+from datapug.engine import close_source, execute_sql, refresh_source_schema
+from datapug.schema_cache import SchemaCacheStore
+from datapug.sql import relation_name
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 from tests.toolbar_support import choose_action
 
@@ -93,7 +93,7 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
     private = sql_completion._request_data(replace(request, allow_schema=False))
     assert "tables" not in private and "metadata_cache_info" not in private
 
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause(0.85)
         assert app.editor.text == document
@@ -134,7 +134,7 @@ async def test_failed_reconnect_keeps_cached_relation_popup(parquet_source):
     Path(key).unlink()
     session = Session()
     assert session.source_key() == key and not session.source_connected()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause()
         await app.workers.wait_for_complete()
@@ -178,7 +178,7 @@ async def test_offline_explorer_reuses_values_but_cache_miss_requires_reconnect(
     assert "alpha" in values and not capped
     close_source(d1_source)
     requests = len(d1_harness.requests)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause()
         tree = app.query_one("#schema-tree", Tree)
@@ -211,7 +211,7 @@ async def test_register_cache_write_warning_does_not_fail_connection(d1_source, 
     cache_path = SchemaCacheStore(home).path
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text("{broken concurrent cache", encoding="utf-8")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     notifications = []
     notify = app.notify
 
@@ -253,7 +253,7 @@ async def test_postgres_cached_enum_and_column_documentation_survive_restart(pos
         assert not session.source_connected()
         column = session.schema.table_by_name(relation).columns[0]
         assert column.values == ("ready", "can't")
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(160, 50)) as pilot:
             await load_editor(app, pilot, f"SELECT r.st FROM {relation} r", (0, 11))
             await pilot.press("ctrl+space")
@@ -294,7 +294,7 @@ async def test_postgres_offline_automatic_table_first_popup(postgres_source, pre
         assert session.source_key() == previous.source_key()
         assert not session.source_connected()
         assert session.saved_source_profile(session.active_id) is None
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(160, 50)) as pilot:
             await load_editor(app, pilot, prefix)
             await pilot.press("o", "f", "f")

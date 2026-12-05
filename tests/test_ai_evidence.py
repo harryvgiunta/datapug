@@ -9,17 +9,17 @@ import pytest
 import yaml
 from textual.widgets import Button, Static, TextArea
 
-from pugtui.ai import client
-from pugtui.ai.evidence import (ModelFixture, failure_preview, fixture_models, parse_regression,
+from datapug.ai import client
+from datapug.ai.evidence import (ModelFixture, failure_preview, fixture_models, parse_regression,
                                 resource_preview, verification_outcome)
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFiles, file_revision
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_run import DbtNodeResult, DbtRun, DbtRunResult
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtRunScreen
-from pugtui.tui.evidence import RegressionScreen, review_plan_node
-from pugtui.tui.session import Session
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles, file_revision
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_run import DbtNodeResult, DbtRun, DbtRunResult
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtRunScreen
+from datapug.tui.evidence import RegressionScreen, review_plan_node
+from datapug.tui.session import Session
 from tests.test_ai_tabs import ConversationHost, async_test, session
 from tests.test_dbt_investigation import KEY, TEST_ID, open_report, report
 
@@ -161,7 +161,7 @@ async def test_pilot_apply_and_approval_are_separate_exact_revision_receipts(tmp
     monkeypatch.setattr(DbtRun, 'execute', execute)
     state = Session(data_dir=tmp_path / 'state')
     state.update_settings(ai=client.AIConfig('https://provider.invalid/v1', 'fixture-only'), ai_auto_accept=True)
-    app = PugTUIApp(state)
+    app = DataPugApp(state)
     async with app.run_test(size=(142, 64)) as pilot:
         async def until(predicate):
             async with asyncio.timeout(5):

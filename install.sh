@@ -1,10 +1,10 @@
 #!/bin/sh
-# Set up this checkout as the user who will run PUGTUI.
+# Set up this checkout as the user who will run DataPug.
 set -eu
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 usage='Usage: sh install.sh [--check] [--with-keyring]
-  Default         Install missing uv/Python/project dependencies and check PUGTUI.
+  Default         Install missing uv/Python/project dependencies and check DataPug.
   --check         Check only; no downloads, package installs or sudo.
   --with-keyring  Require native keyring discovery. In install mode, get missing
                   GNOME Keyring and D-Bus packages with dnf or apt-get if needed.'
@@ -44,14 +44,14 @@ if [ "$check" = yes ]; then
 else
     "$uv" sync --locked
 fi
-.venv/bin/pugtui --help >/dev/null || die 'PUGTUI failed its startup check (pugtui --help).'
-printf '%s\n' 'PUGTUI startup check passed. Launch from this checkout with .venv/bin/pugtui.'
+.venv/bin/datapug --help >/dev/null || die 'DataPug failed its startup check (datapug --help).'
+printf '%s\n' 'DataPug startup check passed. Launch from this checkout with .venv/bin/datapug.'
 
 probe_keyring() {
     # Same allowlist/discovery as Remember. Never read, write or unlock a secret.
     status=0
     .venv/bin/python - <<'PY' || status=$?
-from pugtui.credentials import CredentialError, _secure_backend
+from datapug.credentials import CredentialError, _secure_backend
 
 try:
     backend = _secure_backend()
@@ -97,4 +97,4 @@ if [ "$#" -gt 0 ]; then
     if probe_keyring; then exit 0; fi
 fi
 
-die 'Native keyring still unavailable. Start a user D-Bus session (dbus-run-session -- sh if needed), unlock GNOME Keyring there, then run sh install.sh --check --with-keyring and PUGTUI in that shell. See the headless Linux setup in GUIDE.md.'
+die 'Native keyring still unavailable. Start a user D-Bus session (dbus-run-session -- sh if needed), unlock GNOME Keyring there, then run sh install.sh --check --with-keyring and DataPug in that shell. See the headless Linux setup in GUIDE.md.'

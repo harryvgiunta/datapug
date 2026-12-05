@@ -5,9 +5,9 @@ from dataclasses import replace
 from textual.widgets import TabbedContent, TextArea
 from textual.widgets.text_area import Selection
 
-from pugtui.tui.app import PugTUIApp, _CompiledDbt, _DbtReport
-from pugtui.tui.results import ResultsTable
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp, _CompiledDbt, _DbtReport
+from datapug.tui.results import ResultsTable
+from datapug.tui.session import Session
 from tests.test_dbt_investigation import report
 from tests.test_native_tui import async_test
 
@@ -15,7 +15,7 @@ from tests.test_native_tui import async_test
 @async_test
 async def test_compact_run_renders_header_and_value_then_restores_selection(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(80, 24)) as pilot:
         bench = app.query_one("#work-bench")
         editor, table = app.editor, app.query_one("#results-table", ResultsTable)
@@ -46,7 +46,7 @@ async def test_resize_keeps_result_cursor_and_restores_explicit_geometry(parquet
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
     sizes = {"explorer": 28, "editor": 16, "ai": 45}
     session.update_settings(pane_sizes=sizes)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 36)) as pilot:
         editor, table = app.editor, app.query_one("#results-table", ResultsTable)
         editor.load_text("select i from range(3) t(i) order by i")
@@ -77,7 +77,7 @@ async def test_read_only_report_dock_is_scoped_to_project(tmp_path):
     run, result, _, _ = report(tmp_path)
     session = Session(dbt_root=run.root, data_dir=tmp_path / "workspace")
     session.save_workspace(protected_dbt_outputs={run.target.protection_key: True})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 36)) as pilot:
         app._last_dbt_run = _DbtReport(app._workspace_key, run, result, None)
         app.workspace_layout.show_report()
@@ -103,7 +103,7 @@ async def test_read_only_report_dock_is_scoped_to_project(tmp_path):
 
 @async_test
 async def test_transaction_indicator_survives_maximized_results(parquet_source, tmp_path):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
     async with app.run_test(size=(80, 24)) as pilot:
         native = app.query_one("#native-destination")
         for statement, expected in (("begin", "TX open"), ("rollback", "TX idle")):
@@ -122,7 +122,7 @@ async def test_wide_compare_restores_authored_view_and_explorer_width(tmp_path):
     run, result, _, settings = report(tmp_path)
     manifest = json.loads((run.artifact_dir / "manifest.json").read_bytes())
     compiled_sql = manifest["nodes"]["model.demo.orders"]["compiled_code"]
-    app = PugTUIApp(Session(dbt_root=run.root, data_dir=tmp_path / "workspace"))
+    app = DataPugApp(Session(dbt_root=run.root, data_dir=tmp_path / "workspace"))
     async with app.run_test(size=(160, 50)) as pilot:
         app.open_dbt_file(str(run.root), run.model_path)
         await app.workers.wait_for_complete()
@@ -148,7 +148,7 @@ async def test_wide_compare_restores_authored_view_and_explorer_width(tmp_path):
 @async_test
 async def test_medium_explorer_tabs_fit_and_user_narrowed_tabs_scroll(tmp_path):
     session = Session(data_dir=tmp_path / "workspace")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(104, 36)) as pilot:
         assert app.set_dbt_enabled(True)
         await pilot.pause()

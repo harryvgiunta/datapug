@@ -7,13 +7,13 @@ import pytest
 from textual.widgets import Static
 
 from benchmarks.dream_triage import fixture, score
-from pugtui import dbt_run
-from pugtui.ai import client
-from pugtui.dbt_profiles import postgres_profile_output, postgres_route
-from pugtui.dreams import DreamStore, RETENTION_US
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dreams import DreamScreen
-from pugtui.tui.session import Session
+from datapug import dbt_run
+from datapug.ai import client
+from datapug.dbt_profiles import postgres_profile_output, postgres_route
+from datapug.dreams import DreamStore, RETENTION_US
+from datapug.tui.app import DataPugApp
+from datapug.tui.dreams import DreamScreen
+from datapug.tui.session import Session
 from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_run import _artifacts, _event, _plan, project as generated_project
 from tests.test_native_tui import async_test
@@ -171,7 +171,7 @@ async def test_native_user_run_only_reviewed_provider_request_and_purge(tmp_path
         return stream_response(completed("This observed client shape recurred."))
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(110, 40)) as pilot:
         async def run(sql):
             app.editor.load_text(sql)
@@ -212,7 +212,7 @@ async def test_native_user_run_only_reviewed_provider_request_and_purge(tmp_path
 async def test_late_provider_reply_after_regrant_is_discarded(tmp_path, parquet_source, monkeypatch):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
     session.save_ai_provider("fixture", client.AIConfig("https://fixture.invalid/v1", "offline"), remember=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     started, finish = asyncio.Event(), asyncio.Event()
     request_task = None
 
@@ -263,7 +263,7 @@ async def test_verified_artifacts_and_wizard_route_isolation(generated_project, 
         monkeypatch.setenv("DBT_PG_" + field, value)
     for name in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE"):
         monkeypatch.delenv(name, raising=False)
-    app = PugTUIApp(Session(data_dir=home / "local", dbt_root=home))
+    app = DataPugApp(Session(data_dir=home / "local", dbt_root=home))
     run = _plan(home, "build")
     uid = "test.demo.accepted_values_private_fixture.b12d"
     node = {"unique_id": uid, "resource_type": "test", "package_name": "demo",

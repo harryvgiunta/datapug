@@ -9,10 +9,10 @@ from threading import Event
 import pytest
 from textual.widgets import Checkbox, DataTable, Input, Select, Static
 
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.palette import view_for
-from pugtui.tui.session import Session
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.palette import view_for
+from datapug.tui.session import Session
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME
 
 
@@ -45,7 +45,7 @@ async def finish_connection(app, pilot):
 @async_test
 async def test_d1_test_cancel_masks_token_and_saves_nothing(d1_harness, credential_backend):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         modal = await open_d1(app, pilot)
         assert modal.query_one("#d1-fields").display
@@ -75,7 +75,7 @@ async def test_d1_add_reuses_exact_test_and_remembers_only_resolved_uuid(
     d1_harness, credential_backend, remember,
 ):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         modal = await open_d1(app, pilot, remember=remember)
         modal.action_test()
@@ -116,7 +116,7 @@ async def test_d1_add_reuses_exact_test_and_remembers_only_resolved_uuid(
 @async_test
 async def test_d1_test_cache_invalidates_on_every_identity_change(d1_harness, field, value):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         modal = await open_d1(app, pilot)
         modal.action_test()
@@ -133,10 +133,10 @@ async def test_d1_test_cache_invalidates_on_every_identity_change(d1_harness, fi
 
 @async_test
 async def test_d1_cancel_disposes_late_builder_without_saving(d1_harness, credential_backend, monkeypatch):
-    from pugtui.tui import connection
+    from datapug.tui import connection
 
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     started, unblock, released = Event(), Event(), Event()
     build = session.build_d1_source
     release = connection.release_source
@@ -175,7 +175,7 @@ async def test_d1_cancel_disposes_late_builder_without_saving(d1_harness, creden
 @async_test
 async def test_d1_connection_errors_never_render_or_log_token(d1_harness, monkeypatch, caplog):
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     def fail(**kwargs):
         raise RuntimeError(f"Authorization: Bearer {API_TOKEN}")
@@ -198,7 +198,7 @@ async def test_d1_saved_form_prefills_masked_target_and_missing_token_requires_r
     session = Session()
     session.remember_d1({"account_id": ACCOUNT_ID, "database": DATABASE_ID,
                          "api_token": API_TOKEN, "display": "Saved D1"})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         modal = await open_d1(app, pilot)
         modal.query_one("#d1-profile", Select).value = 0
@@ -231,7 +231,7 @@ async def test_d1_saved_form_prefills_masked_target_and_missing_token_requires_r
 @async_test
 async def test_d1_editor_completion_highlighting_and_native_results(d1_source, d1_harness):
     session = Session({d1_source.id: d1_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         await pilot.pause()
         assert "Cloudflare D1 · SQLite" in str(app.query_one("#source-version", Static).content)
@@ -279,7 +279,7 @@ async def test_d1_saved_startup_reconnect_restores_draft_without_running(d1_sour
     previous.save_workspace(document=draft, source=previous.source_key(), dialect="sqlite", cursor=[0, 7])
     session = Session()
     assert not session.source_connected()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         await pilot.pause()
         await finish_connection(app, pilot)
@@ -298,7 +298,7 @@ async def test_d1_missing_token_preserves_display_and_reconnect_type(d1_harness)
     session = Session()
     key = f"d1:{ACCOUNT_ID}:{DATABASE_ID}"
     session.restore_source(key)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         await pilot.pause()
         assert "Cloudflare D1" in str(app.query_one("#source-version", Static).content)

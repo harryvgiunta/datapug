@@ -9,15 +9,15 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 from textual.widgets.text_area import Selection
 
-from pugtui.engine.datasources import load
-from pugtui.formatting import DEFAULT_FORMATTING
-from pugtui.sql import lex_sql
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.editor_tools import FindBar, format_editor
-from pugtui.tui.query_editor import QueryTextArea
-from pugtui.tui.session import Session
-from pugtui.tui.settings import SettingsScreen
-from pugtui.tui.sql_layout import format_sql
+from datapug.engine.datasources import load
+from datapug.formatting import DEFAULT_FORMATTING
+from datapug.sql import lex_sql
+from datapug.tui.app import DataPugApp
+from datapug.tui.editor_tools import FindBar, format_editor
+from datapug.tui.query_editor import QueryTextArea
+from datapug.tui.session import Session
+from datapug.tui.settings import SettingsScreen
+from datapug.tui.sql_layout import format_sql
 
 
 def test_readable_cte_join_and_predicates_without_changing_spelling():
@@ -236,7 +236,7 @@ def test_case_aligned_to_actual_opener_with_leading_comma_and_selection():
     assert format_sql(expected, profile=profile) == expected
 
     async def exercise():
-        app = PugTUIApp(Session())
+        app = DataPugApp(Session())
         async with app.run_test(size=(120, 36)) as pilot:
             editor = app.editor
             editor.load_text(sql)
@@ -284,7 +284,7 @@ def test_profile_controls_subquery_and_projection_wrapping_independently():
 def test_settings_save_profiles_and_apply_current_editor_dialect(parquet_source, d1_source):
     async def exercise():
         session = Session({**load(), parquet_source.id: parquet_source, d1_source.id: d1_source})
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(80, 24)) as pilot:
             original = "select 1 n from T where emp  =  123 and      this = 'that  value'"
             app.editor.load_text(original)
@@ -442,7 +442,7 @@ def test_format_authored_dbt_selection_and_document_with_one_undo(tmp_path, parq
         session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
         session.update_settings(formatting={"duckdb": replace(
             DEFAULT_FORMATTING, keyword_case="upper", operator_spacing="space", format_as_you_type=True)})
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(155, 50)) as pilot:
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", path))
@@ -484,7 +484,7 @@ def test_format_authored_dbt_selection_and_document_with_one_undo(tmp_path, parq
 
 def test_native_format_preserves_literal_markers_and_refuses_active_dbt_tags():
     async def exercise():
-        app = PugTUIApp(Session())
+        app = DataPugApp(Session())
         async with app.run_test() as pilot:
             editor = app.editor
             editor.focus()
@@ -505,7 +505,7 @@ def test_native_format_preserves_literal_markers_and_refuses_active_dbt_tags():
 def test_tab_at_caret_uses_the_active_dialects_visual_indent_stops(parquet_source):
     async def exercise():
         session = Session({parquet_source.id: parquet_source})
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(110, 36)) as pilot:
             editor = app.editor
             editor.focus()
@@ -531,7 +531,7 @@ def test_tab_indents_a_selection_without_overwriting_it(backwards):
     async def exercise():
         session = Session()
         session.update_settings(formatting={"postgres": replace(DEFAULT_FORMATTING, use_tabs=True)})
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(110, 36)) as pilot:
             editor = app.editor
             original = "SELECT\r\n  a,\r\n\tb,\r\n\r\nc\r\nFROM records"
@@ -555,7 +555,7 @@ def test_shift_tab_dedents_selected_sql_to_dialect_stops_and_undoes_as_one_edit(
     async def exercise():
         session = Session()
         session.update_settings(intellisense=False, formatting={"postgres": replace(DEFAULT_FORMATTING, indent_size=2)})
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(110, 36)) as pilot:
             editor = app.editor
             original = "SELECT\r\n      alpha,\r\n\tbeta,\r\n \t  gamma,\r\n \r\n        keep\r\nFROM records"
@@ -584,7 +584,7 @@ def test_shift_tab_dedents_selected_sql_to_dialect_stops_and_undoes_as_one_edit(
 
 def test_shift_tab_only_dedents_the_writable_sql_query_pane():
     async def exercise():
-        app = PugTUIApp(Session())
+        app = DataPugApp(Session())
         async with app.run_test(size=(110, 36)) as pilot:
             editor = app.editor
             editor.load_text("      select 'keep   spaces'")
@@ -610,7 +610,7 @@ def test_format_as_you_type_debounces_real_edits_and_respects_undo():
     async def exercise():
         session = Session()
         session.update_settings(intellisense=False)
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(100, 30)) as pilot:
             editor = app.editor
             sql = "select 1 from records where id="
@@ -663,7 +663,7 @@ def test_empty_undo_then_format_never_schedules_inline_ai_but_deletion_does(monk
     async def exercise():
         session = Session()
         session.update_settings(intellisense=True, ai_completion=True)
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(100, 30)) as pilot:
             editor = app.editor
             requests = []

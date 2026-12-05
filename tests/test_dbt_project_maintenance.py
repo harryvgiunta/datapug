@@ -5,14 +5,14 @@ import pytest
 import yaml
 from textual.widgets import Button, Static, TextArea
 
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import file_revision
-from pugtui.dbt_profiles import DbtTargetSettings
-from pugtui.formatting import DEFAULT_FORMATTING
-from pugtui.sql import SchemaContext
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt_maintenance_plan import LinkedInput, build_maintenance_plan
-from pugtui.tui.session import Session
+from datapug.dbt import DbtError
+from datapug.dbt_files import file_revision
+from datapug.dbt_profiles import DbtTargetSettings
+from datapug.formatting import DEFAULT_FORMATTING
+from datapug.sql import SchemaContext
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_maintenance_plan import LinkedInput, build_maintenance_plan
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
 from tests.test_native_tui import async_test
@@ -44,7 +44,7 @@ async def test_format_reviews_every_model_and_only_models(tmp_path):
     put(root, "transform/.gitignore", "vendor/\n")
     session = workspace(tmp_path)
     session.update_settings(formatting={"postgres": PROFILE})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(138, 50)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -85,7 +85,7 @@ async def test_document_refuses_changed_model_then_updates_linked_yaml_offline(t
     properties = put(root, 'models/models.yml', original)
     model = put(root, 'models/report.sql', 'select 1 as first_value\n')
     session = workspace(tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(138, 50)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ('file', 'models/models.yml'))
@@ -143,7 +143,7 @@ async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, 
                 "          - {name: id, description: Curated identifier}\n")
     properties = put(root, 'models/sources.yml', original)
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace')
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(138, 50)) as pilot:
         tree = await open_home(app, pilot, root)
         form = await review(app, pilot, tree, 'document-project')

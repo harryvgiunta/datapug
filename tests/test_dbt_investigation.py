@@ -13,18 +13,18 @@ import pytest
 import yaml
 from textual.widgets import Button, DataTable, Select, Static
 
-from pugtui import dbt_run as dbt
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_investigation import Capture, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target
-from pugtui.dbt_profiles import DbtTargetSettings, postgres_route
-from pugtui.dbt_setup import _profile
-from pugtui.engine import DataSource, execute_sql
-from pugtui.sql import relation_name
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtRunScreen
-from pugtui.tui.dbt_investigation import InvestigationScreen
-from pugtui.tui.session import Session
+from datapug import dbt_run as dbt
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_investigation import Capture, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target
+from datapug.dbt_profiles import DbtTargetSettings, postgres_route
+from datapug.dbt_setup import _profile
+from datapug.engine import DataSource, execute_sql
+from datapug.sql import relation_name
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtRunScreen
+from datapug.tui.dbt_investigation import InvestigationScreen
+from datapug.tui.session import Session
 from tests.test_dbt_run import _CURRENT, _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
 from tests.test_native_engine import postgres_source
 from tests.test_native_tui import async_test
@@ -200,7 +200,7 @@ async def open_report(pilot, app, run, result):
 async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
     run, result, _, _ = report(tmp_path, stored=False)
     session = Session(data_dir=tmp_path / "state")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 50)) as pilot:
         screen = await open_report(pilot, app, run, result)
         assert screen.query_one("#invest-stored", Button).disabled and screen.query_one("#invest-fresh", Button).disabled
@@ -224,7 +224,7 @@ async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, po
         run, result, e, _ = report(tmp_path, connection=source, table=table, output=wizard_output)
         assert e.relation == (source.postgres["database"], source.default_schema, table)
         session = Session({source.id: source}, data_dir=tmp_path / "state")
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(144, 54)) as pilot:
             screen = await open_report(pilot, app, run, result)
             assert screen.sample is None and not session.history

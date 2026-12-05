@@ -5,8 +5,8 @@ from threading import Barrier
 
 import pytest
 
-from pugtui.storage import WorkspaceStore
-from pugtui.tui.session import Session
+from datapug.storage import WorkspaceStore
+from datapug.tui.session import Session
 
 
 def _pages(workspace):

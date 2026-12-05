@@ -3,8 +3,8 @@ import asyncio
 import json
 from copy import deepcopy
 
-from pugtui.ai.context import AIContext
-from pugtui.tui.session import Session
+from datapug.ai.context import AIContext
+from datapug.tui.session import Session
 from tests.d1_support import API_TOKEN
 
 

@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 from textual.widgets.text_area import Selection
 
-from pugtui.ai import sql_completion
-from pugtui.dbt_analysis import Diagnostic, Insight
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.diagnostic_style import supports_undercurl
-from pugtui.tui.query_editor import RelationHover
-from pugtui.tui.session import Session
+from datapug.ai import sql_completion
+from datapug.dbt_analysis import Diagnostic, Insight
+from datapug.tui.app import DataPugApp
+from datapug.tui.diagnostic_style import supports_undercurl
+from datapug.tui.query_editor import RelationHover
+from datapug.tui.session import Session
 from tests.test_alias_navigation_tui import cell
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_query_diagnostic_tui import pilot_test, rendered_at
@@ -30,7 +30,7 @@ async def test_typing_disconnected_alias_marks_only_x_and_explains_without_run(m
     monkeypatch.setattr(session, 'run_all', forbidden)
     monkeypatch.setattr(sql_completion, 'complete_sql', forbidden)
     monkeypatch.setattr(socket.socket, 'connect', forbidden)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         editor = app.editor
         popup = editor.parent.query_one(RelationHover)
@@ -82,7 +82,7 @@ async def test_typing_disconnected_alias_marks_only_x_and_explains_without_run(m
 
 @pilot_test
 async def test_full_command_offsets_survive_crlf_wrap_tabs_and_folding():
-    app = PugTUIApp(Session())
+    app = DataPugApp(Session())
     async with app.run_test(size=(122, 48)) as pilot:
         editor = app.editor
         editor.soft_wrap = True
@@ -112,8 +112,8 @@ async def test_full_command_offsets_survive_crlf_wrap_tabs_and_folding():
 @pilot_test
 async def test_compositor_serializes_curved_error_without_changing_sql_ink_or_selection(monkeypatch):
     # Pilot's driver is deliberately headless: simulate only the terminal capability.
-    monkeypatch.setattr('pugtui.tui.query_editor.supports_undercurl', lambda app: True)
-    app = PugTUIApp(Session())
+    monkeypatch.setattr('datapug.tui.query_editor.supports_undercurl', lambda app: True)
+    app = DataPugApp(Session())
     async with app.run_test(size=(140, 48)) as pilot:
         editor = app.editor
         sql = 'SELECT 1 + 2'
@@ -160,7 +160,7 @@ def test_capability_is_conservative_and_override_only_applies_to_color_tty(monke
     app = SimpleNamespace(is_headless=False, no_color=False)
     stream = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr(sys, '__stdout__' if os.name == 'nt' else '__stderr__', stream)
-    for key in ('PUGTUI_UNDERCURL', 'NO_COLOR', 'TERM_PROGRAM', 'TMUX', 'STY'):
+    for key in ('DATAPUG_UNDERCURL', 'NO_COLOR', 'TERM_PROGRAM', 'TMUX', 'STY'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv('TERM', 'xterm-256color')
     assert not supports_undercurl(app)
@@ -168,7 +168,7 @@ def test_capability_is_conservative_and_override_only_applies_to_color_tty(monke
     assert supports_undercurl(app)
     monkeypatch.setenv('TMUX', 'outer-kitty')
     assert not supports_undercurl(app)
-    monkeypatch.setenv('PUGTUI_UNDERCURL', '1')
+    monkeypatch.setenv('DATAPUG_UNDERCURL', '1')
     assert supports_undercurl(app)
     monkeypatch.setenv('NO_COLOR', '1')
     assert not supports_undercurl(app)

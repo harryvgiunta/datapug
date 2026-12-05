@@ -32,8 +32,8 @@ jobs:
       - name: Check the AI stream contract
         run: >-
           uv run --locked pyright
-          pugtui/ai/client.py pugtui/ai/dbt_setup.py pugtui/ai/page_details.py
-          pugtui/ai/sql_completion.py tests/test_ai_client.py
+          datapug/ai/client.py datapug/ai/dbt_setup.py datapug/ai/page_details.py
+          datapug/ai/sql_completion.py tests/test_ai_client.py
       - name: Run the default test suite
         run: uv run --locked pytest -q
 
@@ -44,7 +44,7 @@ jobs:
     outputs:
       tested_sha: ${{ steps.tested.outputs.sha }}
     env:
-      PUGTUI_POSTGRES_PASSWORD: ci-only-password
+      DATAPUG_POSTGRES_PASSWORD: ci-only-password
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,12 +58,12 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 60
       - name: Verify the running PostgreSQL baseline
         run: |
-          version=$(docker compose exec -T postgres psql -XAt -U pugtui -d pugtui -c 'SHOW server_version_num')
+          version=$(docker compose exec -T postgres psql -XAt -U datapug -d datapug -c 'SHOW server_version_num')
           echo "Running PostgreSQL server_version_num=$version"
           test "$version" = 180007
       - name: Run the PostgreSQL-focused tests
         env:
-          PUGTUI_TEST_POSTGRES_DSN: postgresql://pugtui:ci-only-password@127.0.0.1:55434/pugtui?sslmode=disable
+          DATAPUG_TEST_POSTGRES_DSN: postgresql://datapug:ci-only-password@127.0.0.1:55434/datapug?sslmode=disable
         run: uv run --locked pytest -q -m postgres
       - name: Record the tested commit
         id: tested

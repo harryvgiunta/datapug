@@ -7,8 +7,8 @@ from functools import wraps
 import pytest
 from textual.widgets import Input, OptionList, TabbedContent
 
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 
 
 def async_test(function):
@@ -27,7 +27,7 @@ async def load_sql(app, pilot, text, offset=None):
 
 @async_test
 async def test_alt_arrows_move_query_cursor_without_editing(parquet_source):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     document = "\n".join(["SELECT label FROM data"] * 100)
     async with app.run_test(size=(130, 42)) as pilot:
         await load_sql(app, pilot, document, 12)
@@ -47,7 +47,7 @@ async def test_alt_arrows_move_query_cursor_without_editing(parquet_source):
 ])
 @async_test
 async def test_explorer_escape_hides_pane_and_restores_query_caret(parquet_source, tab, control):
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(130, 42)) as pilot:
         await load_sql(app, pilot, "SELECT 42", len("SELECT "))
         caret = app.editor.cursor_location
@@ -71,7 +71,7 @@ async def test_explorer_escape_hides_pane_and_restores_query_caret(parquet_sourc
 
 @async_test
 async def test_pages_tab_up_search_and_functions_escape():
-    app = PugTUIApp(Session())
+    app = DataPugApp(Session())
     async with app.run_test(size=(130, 42)) as pilot:
         await pilot.press("ctrl+n")
         tabs = app.query_one("#explorer-tabs", TabbedContent)
@@ -109,7 +109,7 @@ async def test_inline_functions_search_inserts_at_original_caret(parquet_source)
     session = Session({parquet_source.id: parquet_source})
     session.save_fn("rows_above", "minimum", "SELECT * FROM data WHERE id > @minimum", "Filter rows")
     session.save_fn("all_rows", "", "SELECT * FROM data", "All records")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     text = "SELECT * FROM \\functions WHERE true"
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, text, len("SELECT * FROM \\functions"))
@@ -133,7 +133,7 @@ async def test_inline_functions_search_inserts_at_original_caret(parquet_source)
 @async_test
 async def test_inline_ai_preserves_prefix_suffix_and_never_executes(parquet_source):
     session = Session({parquet_source.id: parquet_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         text = "SELECT id, \\AI label FROM data"
         await load_sql(app, pilot, text, len("SELECT id, \\AI"))
@@ -169,7 +169,7 @@ async def test_where_values_are_bounded_on_demand_and_undoable(request, source_f
         return original(source, dataset, column, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", tracked)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     sql = f"SELECT r.label FROM {table} AS r WHERE r.label = "
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, sql.rstrip())
@@ -208,7 +208,7 @@ async def test_distinct_picker_browses_beyond_sample_and_reuses_read(parquet_sou
         return original(source, dataset, column, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", tracked)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     sql = "WITH c AS (SELECT name AS label FROM people) SELECT * FROM c WHERE label IN ('x', 'old') ORDER BY label"
     caret = sql.index("old")
     async with app.run_test(size=(150, 48)) as pilot:
@@ -244,7 +244,7 @@ async def test_distinct_picker_cache_disabled_is_transient(parquet_source, array
     else:
         sql, old, new, column = "SELECT * FROM data WHERE id IN (1, -10) ORDER BY id", "-10", "2", "id"
         caret = sql.index("-10") + 2
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, sql, caret)
         await pilot.press("ctrl+space")
@@ -269,7 +269,7 @@ async def test_empty_distinct_and_retry_do_not_edit_sql(parquet_source, monkeypa
         raise RuntimeError("secret-driver-message")
 
     monkeypatch.setattr(session, "distinct_values", fail_once)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     sql = "SELECT * FROM empty_names WHERE label = '"
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, sql)
@@ -302,7 +302,7 @@ async def test_distinct_picker_discards_late_results(parquet_source, monkeypatch
         return original(*args, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", held)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT * FROM data WHERE label = '")
         await pilot.press("x")
@@ -326,10 +326,10 @@ async def test_distinct_picker_discards_late_results(parquet_source, monkeypatch
 @pytest.mark.parametrize("interrupt", ["source", "disconnect"])
 @async_test
 async def test_open_distinct_picker_is_source_bound(parquet_source, d1_source, interrupt):
-    from pugtui.engine import close_source
+    from datapug.engine import close_source
 
     session = Session({s.id: s for s in (parquet_source, d1_source)})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT * FROM data WHERE label = '")
         await pilot.press("x")
@@ -354,8 +354,8 @@ async def test_where_real_edit_is_offline_and_uses_executed_values(parquet_sourc
     def forbidden(*args, **kwargs):
         pytest.fail("Typing a predicate must not query distinct values")
 
-    monkeypatch.setattr("pugtui.tui.session.column_values", forbidden)
-    app = PugTUIApp(session)
+    monkeypatch.setattr("datapug.tui.session.column_values", forbidden)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         text = "SELECT * FROM data d WHERE d.label = "
         await load_sql(app, pilot, text)
@@ -387,7 +387,7 @@ async def test_accept_cte_join_with_real_catalog_key(d1_source):
     assert session.run("CREATE TABLE notes(record_id INTEGER REFERENCES records(id))", record=False).ok
     text = ("WITH q(record_key) AS (SELECT id FROM records) "
             "SELECT * FROM q r JOIN notes n ON ")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, text)
         await pilot.press("ctrl+space")
@@ -400,7 +400,7 @@ async def test_accept_cte_join_with_real_catalog_key(d1_source):
 
 
 def test_typed_functions_persist_and_quality_install_is_atomic(parquet_source, tmp_path, monkeypatch):
-    from pugtui.quality import quality_functions
+    from datapug.quality import quality_functions
 
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "state")
     saved = session.save_fn("project_field", "table:relation, field:identifier", "SELECT @field FROM @table", "Projection")
@@ -426,7 +426,7 @@ def test_typed_functions_persist_and_quality_install_is_atomic(parquet_source, t
 async def test_project_home_is_source_scoped_and_restores(parquet_source, d1_source, tmp_path):
     sources = {parquet_source.id: parquet_source, d1_source.id: d1_source}
     session = Session(sources, data_dir=tmp_path / "state")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         assert app.set_dbt_enabled(True)
         assert app.set_dbt_project_dir(str(tmp_path / "project-one"))
@@ -465,7 +465,7 @@ async def test_distinct_read_uses_current_literal_but_respects_escape(parquet_so
         return original(*args, **kwargs)
 
     monkeypatch.setattr(session, "distinct_values", held)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT * FROM data d WHERE d.label = ")
         try:
@@ -490,9 +490,9 @@ async def test_distinct_read_uses_current_literal_but_respects_escape(parquet_so
 
 @async_test
 async def test_conversation_new_key_does_not_create_query_page(parquet_source):
-    from pugtui.tui.ai import ConversationTabs
+    from datapug.tui.ai import ConversationTabs
 
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, "SELECT 17")
         identity = app._document_identity

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from pugtui import schema_cache, storage
-from pugtui.engine import execute_sql, refresh_source_schema
-from pugtui.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema
-from pugtui.sql import ColumnDef, ForeignKey, RoutineDef, TableDef, relation_name
+from datapug import schema_cache, storage
+from datapug.engine import execute_sql, refresh_source_schema
+from datapug.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema
+from datapug.sql import ColumnDef, ForeignKey, RoutineDef, TableDef, relation_name
 
 
 STAMP = "2026-11-14T12:00:00+00:00"

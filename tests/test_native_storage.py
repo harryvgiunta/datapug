@@ -10,10 +10,10 @@ from uuid import uuid4
 
 import pytest
 
-from pugtui import credentials, storage
-from pugtui.ai.client import AIConfig
-from pugtui.credentials import CredentialError, CredentialVault
-from pugtui.storage import MemoryStore, SettingsStore, WorkspaceStore
+from datapug import credentials, storage
+from datapug.ai.client import AIConfig
+from datapug.credentials import CredentialError, CredentialVault
+from datapug.storage import MemoryStore, SettingsStore, WorkspaceStore
 
 
 # Old app identities are negative controls, never aliases for this package.
@@ -43,13 +43,13 @@ def locked_backend(monkeypatch):
 
 @pytest.mark.parametrize("foreign", FOREIGN_NAMESPACES)
 def test_data_directory_is_independent(tmp_path, monkeypatch, foreign):
-    monkeypatch.delenv("PUGTUI_DATA_DIR", raising=False)
+    monkeypatch.delenv("DATAPUG_DATA_DIR", raising=False)
     monkeypatch.setenv(f"{foreign.upper()}_DATA_DIR", str(tmp_path / "original"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    assert storage.data_directory() == tmp_path / ".pugtui"
-    assert MemoryStore().path.parent == tmp_path / ".pugtui"
-    assert not (tmp_path / ".pugtui").exists()
-    monkeypatch.setenv("PUGTUI_DATA_DIR", str(tmp_path / "isolated"))
+    assert storage.data_directory() == tmp_path / ".datapug"
+    assert MemoryStore().path.parent == tmp_path / ".datapug"
+    assert not (tmp_path / ".datapug").exists()
+    monkeypatch.setenv("DATAPUG_DATA_DIR", str(tmp_path / "isolated"))
     assert storage.data_directory() == tmp_path / "isolated"
 
 
@@ -63,7 +63,7 @@ def test_vault_namespace_never_reads_original_entries(tmp_path, credential_backe
     vault = CredentialVault(tmp_path)
     assert vault.get(reference) is None
     saved = vault.put("fork-secret")
-    assert (f"pugtui:{digest}:{saved}", "credential") in credential_backend.values
+    assert (f"datapug:{digest}:{saved}", "credential") in credential_backend.values
     vault.delete(saved)
     assert credential_backend.values == {original: "original-secret"}
 
@@ -624,8 +624,8 @@ def test_workspace_rejects_invalid_chat_overrides(tmp_path, field, value):
 
 
 def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeypatch):
-    from pugtui.ai.client import AIUsage
-    from pugtui.tui.session import Session
+    from datapug.ai.client import AIUsage
+    from datapug.tui.session import Session
 
     session = Session(data_dir=tmp_path)
     key = session.source_key()
@@ -668,8 +668,8 @@ def test_usage_counters_survive_failed_save_and_are_key_scoped(tmp_path, monkeyp
 
 
 def test_legacy_accept_totals_remain_unclassified(tmp_path):
-    from pugtui.tui.session import Session
-    from pugtui.tui.settings import ai_usage_rows
+    from datapug.tui.session import Session
+    from datapug.tui.settings import ai_usage_rows
 
     store = WorkspaceStore(tmp_path)
     doc = workspace(store)
@@ -712,7 +712,7 @@ def test_invalid_accept_breakdown_rejected(tmp_path, manual, automatic):
 
 @pytest.mark.parametrize("previous", [False, True])
 def test_history_permission_fails_closed_on_save_error(tmp_path, monkeypatch, previous):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     session = Session(data_dir=tmp_path)
     if previous:

@@ -5,15 +5,15 @@ from dataclasses import replace
 
 import pytest
 
-from pugtui import credentials
-from pugtui.completion.engine import complete
-from pugtui.credentials import CredentialError
-from pugtui.engine import EngineError, close_source
-from pugtui.schema_cache import SchemaCacheStore
-from pugtui.storage import MemoryStore
-from pugtui.tui import session as session_module
-from pugtui.tui.connection import build_connection, build_saved_source, saved_source_label
-from pugtui.tui.session import Session
+from datapug import credentials
+from datapug.completion.engine import complete
+from datapug.credentials import CredentialError
+from datapug.engine import EngineError, close_source
+from datapug.schema_cache import SchemaCacheStore
+from datapug.storage import MemoryStore
+from datapug.tui import session as session_module
+from datapug.tui.connection import build_connection, build_saved_source, saved_source_label
+from datapug.tui.session import Session
 from tests import d1_support
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME
 

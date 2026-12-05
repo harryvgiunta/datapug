@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from pugtui.ai.client import AIConfig
-from pugtui.completion.context import analyze, command_span
-from pugtui.completion.engine import complete, distinct_choices, distinct_field, function_insertion
-from pugtui.sql import ColumnDef, FnDef, SchemaContext, TableDef
-from pugtui.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
-from pugtui.tui.session import Session
+from datapug.ai.client import AIConfig
+from datapug.completion.context import analyze, command_span
+from datapug.completion.engine import complete, distinct_choices, distinct_field, function_insertion
+from datapug.sql import ColumnDef, FnDef, SchemaContext, TableDef
+from datapug.tui.palette import CommandPalette, _CompletionSnapshot, _CompletionTarget, view_for
+from datapug.tui.session import Session
 
 pytestmark = pytest.mark.intellisense
 

@@ -8,13 +8,13 @@ import duckdb
 import pytest
 from textual.widgets import Checkbox, Input, OptionList, Select, Static
 
-from pugtui.engine import DataSource, close_source
-from pugtui.source_keys import POSTGRES_FIELDS, profile_key
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.connection import build_saved_source
-from pugtui.tui.results import ResultsTable
-from pugtui.tui.session import Session
+from datapug.engine import DataSource, close_source
+from datapug.source_keys import POSTGRES_FIELDS, profile_key
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.connection import build_saved_source
+from datapug.tui.results import ResultsTable
+from datapug.tui.session import Session
 from tests.d1_support import API_TOKEN, DATABASE_ID, DATABASE_NAME
 from tests.test_d1_session import OTHER_DATABASE, postgres_profile, profile
 from tests.test_native_engine import postgres_source as postgres_source
@@ -72,7 +72,7 @@ async def test_add_reselect_rename_never_promotes_session_only_credentials(backe
     else:
         saved = profile()
         session.remember_d1(saved, persist=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 44)) as pilot:
         app.action_add_source()
         await pilot.pause()
@@ -108,7 +108,7 @@ async def test_edit_retargets_parquet_and_keeps_drafts_history_and_functions(par
     path = tmp_path / "next.parquet"
     with duckdb.connect() as writer:
         writer.execute("COPY (SELECT 73 AS answer) TO ? (FORMAT PARQUET)", [str(path)])
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(105, 38)) as pilot:
         app.editor.load_text("SELECT count(*) FROM data")
         await pilot.press("f5")
@@ -166,7 +166,7 @@ async def test_edit_inactive_login_from_settings(parquet_source, d1_harness, cre
     session.remember_d1(old)
     pg = postgres_profile()
     session.remember_postgres(pg, persist=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(110, 40)) as pilot:
         app.editor.load_text("SELECT label FROM data")
         modal = await open_editor(app, pilot, settings=True)
@@ -217,7 +217,7 @@ async def test_edit_inactive_login_from_settings(parquet_source, d1_harness, cre
 
     if not remember:
         requests = len(d1_harness.requests)
-        reopened = PugTUIApp(restored)
+        reopened = DataPugApp(restored)
         async with reopened.run_test(size=(110, 40)) as pilot:
             await reopened.workers.wait_for_complete()
             parquet = restored.source
@@ -258,7 +258,7 @@ async def test_failed_edit_and_cancel_preserve_open_transaction(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     assert session.run("BEGIN", record=False).ok
     assert session.run("CREATE TEMP TABLE pending AS SELECT 19 AS n", record=False).ok
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(100, 36)) as pilot:
         modal = await open_editor(app, pilot)
         modal.query_one("#display-name", Input).value = "Discarded name"
@@ -278,10 +278,10 @@ async def test_edit_postgres_reconnects_with_same_workspace(postgres_source):
     source = postgres_source
     session = Session({source.id: source})
     key = session.source_key()
-    params = conninfo_to_dict(os.environ["PUGTUI_TEST_POSTGRES_DSN"])
+    params = conninfo_to_dict(os.environ["DATAPUG_TEST_POSTGRES_DSN"])
     password = params.get("password", os.environ.get("PGPASSWORD", ""))
     session.remember_postgres({**source.postgres, "password": password, "display": source.display}, persist=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(110, 40)) as pilot:
         modal = await open_editor(app, pilot)
         assert modal.query_one("#postgres-user", Input).value == source.postgres["user"]

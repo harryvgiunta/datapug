@@ -11,13 +11,13 @@ import pytest
 from textual.app import App
 from textual.widgets import Button, TextArea
 
-from pugtui.engine import EngineError, refresh_source_schema, transaction_open
-from pugtui.engine.pg_workload import (
+from datapug.engine import EngineError, refresh_source_schema, transaction_open
+from datapug.engine.pg_workload import (
     INDEX_LIMIT, SHAPE_LIMIT, Evidence, Index, Shape, Table, _estimate, collect_workload,
 )
-from pugtui.sql import relation_name
-from pugtui.tui.pg_workload import PgWorkloadScreen, format_evidence
-from pugtui.tui.session import Session
+from datapug.sql import relation_name
+from datapug.tui.pg_workload import PgWorkloadScreen, format_evidence
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -163,11 +163,11 @@ def test_only_own_top_level_numeric_shapes_survive_the_counter_query(postgres_so
                         + [(0, role, True, 901, 999), (db, 0, True, 902, 999), (db, role, False, 903, 999)])
     discovery = '''SELECT nspname, true, ARRAY['toplevel','total_exec_time','stats_since'], true,
         {view_grant}, false FROM pg_catalog.pg_namespace WHERE oid=pg_catalog.pg_my_temp_schema()'''
-    monkeypatch.setattr('pugtui.engine.pg_workload._EXTENSION', discovery.format(view_grant='true'))
+    monkeypatch.setattr('datapug.engine.pg_workload._EXTENSION', discovery.format(view_grant='true'))
     e = collect_workload(s)
     assert [q.query_id for q in e.shapes] == list(range(SHAPE_LIMIT + 1, 1, -1))
     assert e.shapes_cut and e.extension_reset is None and all(q.since for q in e.shapes)
-    monkeypatch.setattr('pugtui.engine.pg_workload._EXTENSION', discovery.format(view_grant='false'))
+    monkeypatch.setattr('datapug.engine.pg_workload._EXTENSION', discovery.format(view_grant='false'))
     denied = collect_workload(s)
     assert not denied.shapes and 'permission' in denied.extension_status.lower()
 
@@ -190,7 +190,7 @@ def test_screen_collects_only_after_authorization_and_discards_on_edit(parquet_s
     def capture(source, table, *, approved_sql, timeout):
         calls.append((source, table, approved_sql))
         return evidence()
-    monkeypatch.setattr('pugtui.tui.pg_workload.collect_workload', capture)
+    monkeypatch.setattr('datapug.tui.pg_workload.collect_workload', capture)
 
     async def scenario():
         app = App()

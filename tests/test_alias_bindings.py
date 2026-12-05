@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import pytest
 
-from pugtui.dbt_analysis import analyze_file, analyze_native_sql
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.sql import ColumnDef, SchemaContext, TableDef
+from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import manifest, node, project, put
 
 pytestmark = pytest.mark.intellisense

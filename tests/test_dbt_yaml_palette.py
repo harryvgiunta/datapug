@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from pugtui.tui.app import PugTUIApp
+from datapug.tui.app import DataPugApp
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, workspace
@@ -20,7 +20,7 @@ def test_raw_linked_yaml_uses_description_provider_only(tmp_path):
                '    description: "The {{ doc(\'ord_old\') }} entry."\n'
                '    meta: {note: "SELECT"}\n')
     put(root, path, content)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
 
     async def scenario():
         async with app.run_test(size=(145, 50)) as pilot:

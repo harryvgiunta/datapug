@@ -6,17 +6,17 @@ import pytest
 import yaml
 from textual.widgets import Button, OptionList
 
-from pugtui.ai.dbt_artifact import artifact_attachment, check_artifact_references
-from pugtui.dbt import DbtError
-from pugtui.dbt_create import ArtifactFolder, create_project_file, singular_test_destination
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_profiles import DbtTargetSettings, postgres_profile_output
-from pugtui.dbt_run import prepare_dbt_run
-from pugtui.dbt_unit_tests import render_unit_test, unit_test_anchor, unit_test_at_cursor, unit_test_path, unit_test_selector
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtRunScreen
-from pugtui.tui.session import Session
+from datapug.ai.dbt_artifact import artifact_attachment, check_artifact_references
+from datapug.dbt import DbtError
+from datapug.dbt_create import ArtifactFolder, create_project_file, singular_test_destination
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTargetSettings, postgres_profile_output
+from datapug.dbt_run import prepare_dbt_run
+from datapug.dbt_unit_tests import render_unit_test, unit_test_anchor, unit_test_at_cursor, unit_test_path, unit_test_selector
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtRunScreen
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_postgres_workflow import developer_database
 from tests.test_dbt_workspace import open_home, select
@@ -136,7 +136,7 @@ async def test_real_dbt_build_rejects_invalid_row_and_single_unit_test_jumps_to_
     assert build.exit_code == 1
     assert any(n.unique_id == 'test.demo.nonnegative' and n.status == 'fail' for n in build.nodes)
     session = Session({source.id: source}, data_dir=tmp_path / 'workspace')
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 50)) as pilot:
         tree = await open_home(app, pilot, tmp_path / 'project')
         await select(tree, pilot, ('file', path))

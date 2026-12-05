@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from jinja2 import Environment
 
-from pugtui import dbt_run as runtime
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import file_revision
-from pugtui.dbt_profiles import DbtTargetSettings
+from datapug import dbt_run as runtime
+from datapug.dbt import DbtError
+from datapug.dbt_files import file_revision
+from datapug.dbt_profiles import DbtTargetSettings
 
 
 _MODEL = "models/report.sql"
@@ -243,14 +243,14 @@ def test_reviewed_state_reaches_actual_child_process(project, monkeypatch):
 
 @pytest.mark.parametrize("live", [False, pytest.param(True, marks=pytest.mark.postgres)])
 def test_freshness_preview_uses_same_sources_as_reviewed_test(project, monkeypatch, live):
-    from pugtui.dbt_setup import _profile
+    from datapug.dbt_setup import _profile
 
     route = {"HOST": "127.0.0.1", "PORT": "9", "DATABASE": "offline", "USER": "analyst", "SCHEMA": "public",
              "SSLMODE": "prefer"}
     if live:
         import psycopg
-        if not (dsn := os.environ.get("PUGTUI_TEST_POSTGRES_DSN")):
-            pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to execute the reviewed freshness selection")
+        if not (dsn := os.environ.get("DATAPUG_TEST_POSTGRES_DSN")):
+            pytest.skip("Set DATAPUG_TEST_POSTGRES_DSN to execute the reviewed freshness selection")
         params = psycopg.conninfo.conninfo_to_dict(dsn)
         with psycopg.connect(dsn, connect_timeout=5) as con:
             route.update(HOST=con.info.host, PORT=str(con.info.port), DATABASE=con.info.dbname, USER=con.info.user,

@@ -5,9 +5,9 @@ import asyncio
 
 import pytest
 
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.tui.app import PugTUIApp
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.tui.app import DataPugApp
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_argument_completion import accept, offer
 from tests.test_dbt_exchange import project, put
@@ -94,7 +94,7 @@ def test_real_editor_types_bare_var_accepts_and_undoes_once(tmp_path):
     home = project(tmp_path, extra={"vars": {"report_date": "never inserted"}})
     path = "models/report.sql"
     put(home, path, "select ")
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
 
     async def scenario():
         async with app.run_test(size=(140, 45)) as pilot:

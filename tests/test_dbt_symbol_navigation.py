@@ -6,14 +6,14 @@ import json
 
 import pytest
 
-from pugtui.dbt import DbtError
-from pugtui.dbt_analysis import DbtAnalysis
-from pugtui.dbt_compiled_mapping import counterpart
-from pugtui.dbt_files import DbtFiles, file_revision
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_references import find_references, local_symbol_at
-from pugtui.sql import SchemaContext
-from pugtui.tui.dbt_model_completion import complete_dbt, complete_description
+from datapug.dbt import DbtError
+from datapug.dbt_analysis import DbtAnalysis
+from datapug.dbt_compiled_mapping import counterpart
+from datapug.dbt_files import DbtFiles, file_revision
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_references import find_references, local_symbol_at
+from datapug.sql import SchemaContext
+from datapug.tui.dbt_model_completion import complete_dbt, complete_description
 from tests.test_dbt_exchange import node, project, put
 
 
@@ -195,8 +195,8 @@ def test_compiled_counterpart_is_bidirectional_only_for_provable_positions():
 
 
 def test_definition_navigation_to_draft_doc(tmp_path, d1_source):
-    from pugtui.tui.app import PugTUIApp
-    from pugtui.tui.session import Session
+    from datapug.tui.app import DataPugApp
+    from datapug.tui.session import Session
     from tests.test_dbt_analysis import feedback_ready
     from tests.test_dbt_workspace import open_home
 
@@ -206,7 +206,7 @@ def test_definition_navigation_to_draft_doc(tmp_path, d1_source):
     put(home, doc, 'Terms\n{% docs old %}old{% enddocs %}')
     yaml = "models:\n  - name: orders\n    description: \"{{ doc('new_term') }}\"\n"
     put(home, 'models/schema.yml', yaml)
-    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'data'))
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'data'))
 
     async def scenario():
         async with app.run_test(size=(120, 44)) as pilot:

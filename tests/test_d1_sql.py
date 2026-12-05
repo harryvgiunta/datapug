@@ -3,8 +3,8 @@ import sqlite3
 
 import pytest
 
-import pugtui.sql as sql_module
-from pugtui.sql import (
+import datapug.sql as sql_module
+from datapug.sql import (
     FnDef, OpenTable, SchemaContext, SqlError, TableDef, expand_functions,
     function_query, lex_sql, open_tables, parse_sql, relation_parts,
     split_statements, validate_function,
@@ -66,7 +66,7 @@ def test_sqlite_backticks_adjacent_to_operators_stay_opaque(sqlite_connection):
     ("$ns::field(payload)", "ns::field(payload)", 7), ("1<@field(payload)", "field(payload)", 1),
 ])
 def test_sqlite_native_parameter_suffix_is_opaque_to_formatting(sqlite_connection, expression, name, expected):
-    from pugtui.tui.sql_layout import format_sql
+    from datapug.tui.sql_layout import format_sql
 
     sql = f"select {expression} from (select 1)"
     formatted = format_sql(sql, "sqlite")

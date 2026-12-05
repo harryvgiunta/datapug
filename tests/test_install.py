@@ -32,7 +32,7 @@ def install(tmp_path):
     # A stand-in for the locked environment uv would install, not a live TUI.
     bin_dir = home / "packages" / "bin"
     bin_dir.mkdir(parents=True)
-    command(bin_dir, "pugtui", '[ "$1" = --help ] && [ ! -f "$HOME/broken-app" ]')
+    command(bin_dir, "datapug", '[ "$1" = --help ] && [ ! -f "$HOME/broken-app" ]')
     command(bin_dir, "python", '[ -f "$HOME/native-backend" ] || exit 3')
     command(tools, "uv", '''case " $* " in
         *" --check "*) [ -x .venv/bin/python ] && [ ! -f "$HOME/stale" ] ;;

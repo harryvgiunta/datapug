@@ -5,11 +5,11 @@ from dataclasses import asdict, replace
 import pytest
 from textual.widgets import OptionList
 
-from pugtui.dbt_preferences import DbtPreferences
-from pugtui.engine import DataSource
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
-from pugtui.tui.settings import SettingsScreen
+from datapug.dbt_preferences import DbtPreferences
+from datapug.engine import DataSource
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
+from datapug.tui.settings import SettingsScreen
 from tests.test_native_tui import async_test
 
 
@@ -18,7 +18,7 @@ async def test_settings_save_model_sections_per_workspace(tmp_path, parquet_sour
     offline = DataSource("offline", "Offline", "", "disconnected", "postgres")
     state = tmp_path / "state"
     session = Session({offline.id: offline, parquet_source.id: parquet_source}, data_dir=state)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(110, 36)) as pilot:
         sql = "-- authored SQL\nSELECT 1"
         app.editor.load_text(sql)

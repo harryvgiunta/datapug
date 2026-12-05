@@ -1,5 +1,5 @@
 [project]
-name = "pugtui"
+name = "datapug"
 version = "0.1.0"
 description = "A terminal IDE for dbt and native PostgreSQL, with Cloudflare D1 and local Parquet support"
 keywords = ["dbt", "postgresql", "sql", "tui"]
@@ -30,12 +30,12 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/harryvgiunta/pugtui"
-Issues = "https://github.com/harryvgiunta/pugtui/issues"
-Contributing = "https://github.com/harryvgiunta/pugtui/blob/main/CONTRIBUTING.md"
+Repository = "https://github.com/harryvgiunta/datapug"
+Issues = "https://github.com/harryvgiunta/datapug/issues"
+Contributing = "https://github.com/harryvgiunta/datapug/blob/main/CONTRIBUTING.md"
 
 [project.scripts]
-pugtui = "pugtui.tui.app:main"
+datapug = "datapug.tui.app:main"
 
 [dependency-groups]
 dev = [
@@ -48,11 +48,11 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["pugtui"]
+packages = ["datapug"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "postgres: requires an isolated PostgreSQL database (PUGTUI_TEST_POSTGRES_DSN)",
+    "postgres: requires an isolated PostgreSQL database (DATAPUG_TEST_POSTGRES_DSN)",
     "intellisense: offline completion scopes, ranked edits, and real editor typing workflows",
 ]

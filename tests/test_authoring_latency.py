@@ -1,12 +1,12 @@
 import pytest
 
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_model_overlay import model_overlay
-from pugtui.engine import DataSource
-from pugtui.sql import ColumnDef
-from pugtui.tui import session as session_module
-from pugtui.tui.session import HistoryEntry, Session
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_model_overlay import model_overlay
+from datapug.engine import DataSource
+from datapug.sql import ColumnDef
+from datapug.tui import session as session_module
+from datapug.tui.session import HistoryEntry, Session
 from tests.test_dbt_exchange import project, put
 
 

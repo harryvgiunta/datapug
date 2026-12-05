@@ -1,8 +1,8 @@
 """Offline source positions come from parser evidence in the exact authored draft."""
 import pytest
 
-from pugtui.dbt_analysis import analyze_file, analyze_native_sql
-from pugtui.sql import SchemaContext
+from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.sql import SchemaContext
 
 
 @pytest.mark.parametrize('dbt', [False, True])
@@ -37,8 +37,8 @@ def test_yaml_eof_is_not_the_previous_character():
 
 
 def test_dbt_node_warehouse_error_does_not_navigate_to_compiled_line(tmp_path):
-    from pugtui.dbt_files import DbtFiles
-    from pugtui.dbt_run import _report
+    from datapug.dbt_files import DbtFiles
+    from datapug.dbt_run import _report
     from tests.test_dbt_exchange import node, project, put
 
     root = project(tmp_path)
@@ -55,7 +55,7 @@ def test_dbt_node_warehouse_error_does_not_navigate_to_compiled_line(tmp_path):
 def test_parser_without_coordinates_marks_only_the_known_statement():
     from sqlglot import Dialect
     from sqlglot.errors import ParseError
-    from pugtui.dbt_analysis import _Shadow, _sql_problems
+    from datapug.dbt_analysis import _Shadow, _sql_problems
 
     text = "SELECT 'private';\r\nSELECT a +"
     parser = Dialect.get_or_raise('postgres')

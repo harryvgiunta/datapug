@@ -12,12 +12,12 @@ from uuid import uuid4
 import duckdb
 import pytest
 
-from pugtui.engine import (
+from datapug.engine import (
     POSTGRES_VERSION, EngineError, add_parquet_source, add_postgres_source,
     cancel_source, close_source, column_values, execute_sql, export_query_csv, load,
     refresh_source_schema, sample_rows, transaction_open,
 )
-from pugtui.sql import relation_name
+from datapug.sql import relation_name
 
 
 def test_empty_startup_is_disconnected():
@@ -240,9 +240,9 @@ def test_explicit_cancel_and_close(parquet_source):
 
 @pytest.fixture
 def postgres_source():
-    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("DATAPUG_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to exercise native PostgreSQL")
+        pytest.skip("Set DATAPUG_TEST_POSTGRES_DSN to exercise native PostgreSQL")
     import psycopg
     params = psycopg.conninfo.conninfo_to_dict(dsn)
     with psycopg.connect(dsn, autocommit=True) as probe:
@@ -290,7 +290,7 @@ def test_postgres_native_dml_ddl_and_server_function(postgres_source):
 
 
 def test_postgres_acknowledged_write_survives_returning_conversion(postgres_source):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     source = postgres_source
     execute_sql(source, "CREATE TEMP TABLE preview_receipt(n int)")
@@ -305,7 +305,7 @@ def test_postgres_acknowledged_write_survives_returning_conversion(postgres_sour
 
 
 def test_postgres_select_into_and_discard_refresh_catalog(postgres_source):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     session = Session({postgres_source.id: postgres_source})
     created = session.run("WITH seed AS (SELECT 12 AS n) SELECT n INTO TEMP TABLE discover_into FROM seed")
@@ -320,18 +320,18 @@ def test_postgres_select_into_and_discard_refresh_catalog(postgres_source):
 @pytest.mark.parametrize("fixture", [pytest.param("postgres_source", marks=pytest.mark.postgres), "parquet_source"])
 def test_session_commit_and_rollback_publish_all_writes(request, fixture):
     import psycopg
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     source = request.getfixturevalue(fixture)
     session = Session({source.id: source})
     session.update_settings(default_rows=1)
-    table = f"pugtui_tx_{uuid4().hex}"
+    table = f"datapug_tx_{uuid4().hex}"
     snapshot = f"SELECT id, n FROM {table} ORDER BY id"
     original = [(1, 0), (2, 0), (3, 0)]
     changed = [(1, 11), (3, 11), (4, 40)]
     # A DuckDB cursor is a second connection to the same in-memory database.
     reader = (source.con.cursor() if source.kind == "parquet" else
-              psycopg.connect(os.environ["PUGTUI_TEST_POSTGRES_DSN"], autocommit=True))
+              psycopg.connect(os.environ["DATAPUG_TEST_POSTGRES_DSN"], autocommit=True))
     with reader:
         reader.execute(f"CREATE TABLE {table}(id int PRIMARY KEY, n int)")
         try:
@@ -360,7 +360,7 @@ def test_session_commit_and_rollback_publish_all_writes(request, fixture):
 
 
 def test_postgres_run_does_not_evaluate_the_unfetched_tail(postgres_source):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     session = Session({postgres_source.id: postgres_source})
     # A ProjectSet can produce 300M rows lazily. A client-side fetchmany still
@@ -381,7 +381,7 @@ def test_postgres_run_does_not_evaluate_the_unfetched_tail(postgres_source):
 
 
 def test_postgres_cte_declaration_is_not_an_unsafe_call(postgres_source):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     session = Session({postgres_source.id: postgres_source})
     session.update_settings(default_rows=2)
@@ -408,7 +408,7 @@ def test_postgres_recursive_cte_set_names_a_column(postgres_source, clause):
 
 
 def test_postgres_pages_respect_authored_window(postgres_source):
-    from pugtui.tui.session import Session
+    from datapug.tui.session import Session
 
     session = Session({postgres_source.id: postgres_source})
     session.update_settings(default_rows=2)
@@ -653,7 +653,7 @@ def test_postgres_error_sanitization_deadline_and_recovery(postgres_source):
 def test_postgres_structured_error_hints_never_expose_driver_fields(state, hint):
     import psycopg
     from psycopg.pq import DiagnosticField
-    from pugtui.engine.datasources import _safe_error
+    from datapug.engine.datasources import _safe_error
 
     secret = b"private-password-value SELECT 'private-literal'"
     exc = psycopg.errors.lookup(state)(secret.decode(), info={
@@ -683,7 +683,7 @@ def test_postgres_structured_error_hints_never_expose_driver_fields(state, hint)
 def test_postgres_error_positions_require_bounded_positive_diagnostics(position):
     import psycopg
     from psycopg.pq import DiagnosticField
-    from pugtui.engine.datasources import _safe_error
+    from datapug.engine.datasources import _safe_error
 
     exc = psycopg.errors.SyntaxError("secret", info={DiagnosticField.STATEMENT_POSITION: position})
     diagnostic = _safe_error(exc, sql="SELECT 1234567890")
@@ -694,7 +694,7 @@ def test_postgres_error_positions_require_bounded_positive_diagnostics(position)
 
 
 def test_arbitrary_errors_cannot_impersonate_native_diagnostics():
-    from pugtui.engine.datasources import _safe_error
+    from datapug.engine.datasources import _safe_error
 
     class UntrustedError(Exception):
         @property

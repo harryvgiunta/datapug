@@ -1,6 +1,6 @@
-# Contributing to PUGTUI
+# Contributing to DataPug
 
-PUGTUI is an early-alpha terminal SQL workspace, built with substantial AI help.
+DataPug is an early-alpha terminal SQL workspace, built with substantial AI help.
 It is free, MIT-licensed, and will stay free. Users, bug reports, documentation fixes,
 and focused code contributions are welcome. You do not need to contribute code to help.
 
@@ -14,7 +14,7 @@ and focused code contributions are welcome. You do not need to contribute code t
   and understandable, credential-safe error hints.
 - Add a regression for a real user-visible bug that existing tests do not cover.
 
-Check [open issues](https://github.com/harryvgiunta/pugtui/issues) before starting.
+Check [open issues](https://github.com/harryvgiunta/datapug/issues) before starting.
 For a large change or a new backend, open an issue to discuss it first. The current
 scope is deliberately PostgreSQL, local Parquet through DuckDB, and Cloudflare D1.
 Do not restore the old query DSL, generic database adapters, or a local SQLite-file source.
@@ -24,13 +24,13 @@ Do not restore the old query DSL, generic database adapters, or a local SQLite-f
 Include:
 
 1. What you expected and what happened.
-2. Your OS, terminal/multiplexer, Python version, and PUGTUI commit.
+2. Your OS, terminal/multiplexer, Python version, and DataPug commit.
 3. Source type and database version, if relevant.
 4. The smallest reproducible steps, including caret position for completion bugs.
 5. Synthetic SQL/schema or a redacted screenshot when useful.
 
 Never attach connection passwords, D1 tokens, AI API keys, connection strings with
-secrets, private query results, or your entire PUGTUI state directory. SQL, page drafts,
+secrets, private query results, or your entire DataPug state directory. SQL, page drafts,
 history, and chats can contain sensitive information even when credentials are masked.
 Use a restricted database role: manual SQL can modify data and schema.
 
@@ -40,7 +40,7 @@ Install Python 3.13+ and [uv](https://docs.astral.sh/uv/). From the checkout, ru
 
 ```sh
 uv sync --locked
-uv run pugtui
+uv run datapug
 ```
 
 For a pull request, fork the repository on GitHub and push a branch to your fork.
@@ -58,7 +58,7 @@ uv build
 
 To verify installation outside the source tree, install the wheel in `dist/`
 with `uv tool install --python 3.13 <wheel-path>` and launch it from another
-directory with an empty `PUGTUI_DATA_DIR`. For a `vX.Y.Z` release, the tag must
+directory with an empty `DATAPUG_DATA_DIR`. For a `vX.Y.Z` release, the tag must
 match `pyproject.toml`. CI runs on the tagged commit, including the pinned
 PostgreSQL job. Release checks the tested SHA, installs the wheel outside the
 checkout, checks `--version` and `--help`, and opens and skips the setup guide
@@ -70,7 +70,7 @@ This covers native scopes and ranking, dbt argument and suffix edits, and actual
 keystrokes in the Textual editor. The typing traces accept visible items with
 the configured accept key and check the resulting SQL, caret, next popup, and undo behavior.
 The default CI suite collects these same tests. Optional live PostgreSQL cases
-use `PUGTUI_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
+use `DATAPUG_TEST_POSTGRES_DSN`; the dbt typing traces need no credentials.
 
 For an editor latency change, use a small synthetic key-to-render benchmark:
 
@@ -93,7 +93,7 @@ credentials.
 CI also gates the AI stream contract with the locked Pyright checker:
 
 ```sh
-uv run --locked pyright pugtui/ai/client.py pugtui/ai/dbt_setup.py pugtui/ai/page_details.py pugtui/ai/sql_completion.py tests/test_ai_client.py
+uv run --locked pyright datapug/ai/client.py datapug/ai/dbt_setup.py datapug/ai/page_details.py datapug/ai/sql_completion.py tests/test_ai_client.py
 ```
 
 This checks the transport, dbt setup, page details, inline SQL completion, and
@@ -105,7 +105,7 @@ The separate PostgreSQL job starts the isolated Compose service, which builds
 the checksummed PostgreSQL 18.7 source using `postgres.Dockerfile` rather than
 depending on a published `postgres:18.7` tag. CI checks that the running server
 reports `server_version_num = 180007` before testing. To run the same selection
-locally, set `PUGTUI_TEST_POSTGRES_DSN` to your own **isolated test database**:
+locally, set `DATAPUG_TEST_POSTGRES_DSN` to your own **isolated test database**:
 
 ```sh
 uv run --locked pytest -q -m postgres
@@ -131,4 +131,4 @@ Keep regression tests deterministic and focused on behavior, not implementation 
   behavior, and report what you actually verified; generated code is not proof.
 - Preserve the original MIT copyright and license notices.
 
-The distribution, Python package, and installed command are all named `pugtui`.
+The distribution, Python package, and installed command are all named `datapug`.

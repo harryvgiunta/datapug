@@ -8,8 +8,8 @@ from dataclasses import dataclass
 import pytest
 from textual.pilot import Pilot
 
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_completion_tui import async_test
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.intellisense
 
 @dataclass
 class Trace:
-    app: PugTUIApp
+    app: DataPugApp
     pilot: Pilot
 
     async def type(self, text):
@@ -75,7 +75,7 @@ sources:
         left, right = marked.split('|')
         path = 'models/report.sql'
         put(root, path, left + right)
-        app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+        app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
         async with app.run_test(size=(140, 45)) as pilot:
             await open_home(app, pilot, root)
             app.open_dbt_file(str(root), path)

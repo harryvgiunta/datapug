@@ -1,8 +1,8 @@
 """Original command boundaries and exact authored ranges for offline SQL errors."""
 import pytest
 
-from pugtui.dbt_analysis import analyze_file, analyze_native_sql
-from pugtui.sql import SchemaContext
+from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.sql import SchemaContext
 
 
 BAD = 'SELECT * FROM table t WHERE x.id = 5'

@@ -6,10 +6,10 @@ import asyncio
 import pytest
 from textual.widgets import TabbedContent, Tree
 
-from pugtui.ai import sql_completion
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.query_editor import RelationHover
-from pugtui.tui.session import Session
+from datapug.ai import sql_completion
+from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import RelationHover
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
@@ -31,7 +31,7 @@ def catalog_id(session):
 
 
 def test_local_alias_selection_hover_and_navigation(tmp_path, d1_source, d1_harness, monkeypatch):
-    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
     sql = 'WITH grouped AS (\n  SELECT 1 AS id\n)\nSELECT picked.id FROM grouped AS picked'
     derived = 'SELECT chosen.next_id FROM (SELECT r.id + 1 AS next_id FROM records AS r) AS chosen'
     calls = []
@@ -44,7 +44,7 @@ def test_local_alias_selection_hover_and_navigation(tmp_path, d1_source, d1_harn
         raise AssertionError('Native alias navigation opened a dbt project')
 
     monkeypatch.setattr(sql_completion, 'complete_sql', provider)
-    monkeypatch.setattr('pugtui.tui.dbt_authoring.DbtFiles', unexpected_project)
+    monkeypatch.setattr('datapug.tui.dbt_authoring.DbtFiles', unexpected_project)
 
     async def scenario():
         async with app.run_test(size=(150, 55)) as pilot:
@@ -123,7 +123,7 @@ def test_local_alias_selection_hover_and_navigation(tmp_path, d1_source, d1_harn
 
 
 def test_catalog_alias_and_no_jump_without_a_current_target(tmp_path, d1_source, d1_harness):
-    app = PugTUIApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
     sql = "SELECT rec.id, rec.label,rec.id, 'rec' FROM records rec WHERE id;"
 
     async def scenario():
@@ -243,7 +243,7 @@ sources:
     model = "SELECT landing_row.id FROM {{ source('landing', 'orders') }} AS landing_row"
     put(home, report_path, report)
     put(home, model_path, model)
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():
         async with app.run_test(size=(150, 55)) as pilot:

@@ -4,11 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from pugtui.ai.client import AIConfig
-from pugtui.engine import load
-from pugtui.migration import migrate_from_pgtui
-from pugtui.storage import MemoryStore, WorkspaceStore
-from pugtui.tui.session import Session
+from datapug.ai.client import AIConfig
+from datapug.engine import load
+from datapug.migration import migrate_from_pgtui
+from datapug.storage import MemoryStore, WorkspaceStore
+from datapug.tui.session import Session
 from tests.test_pgtui_migration import memory, provider, saved_pg, workspace_state, write_json
 
 
@@ -17,7 +17,7 @@ def test_blank_session_uses_only_its_own_directory(tmp_path, monkeypatch):
     legacy.mkdir()
     (legacy / "memory.json").write_bytes(b"unreadable legacy document")
     monkeypatch.setenv("PGTUI_DATA_DIR", str(legacy))
-    monkeypatch.setenv("PUGTUI_DATA_DIR", str(effective))
+    monkeypatch.setenv("DATAPUG_DATA_DIR", str(effective))
     read_bytes = Path.read_bytes
 
     def read_local(path):
@@ -91,7 +91,7 @@ def test_recovered_workspace_without_primary_file_is_not_first_run(tmp_path):
 def test_only_applied_import_suppresses_offer(tmp_path, monkeypatch, kind):
     old, new = tmp_path / "old", tmp_path / "new"
     old.mkdir()
-    monkeypatch.setenv("PUGTUI_DATA_DIR", str(new))
+    monkeypatch.setenv("DATAPUG_DATA_DIR", str(new))
     if kind == "connection":
         write_json(old, "memory", memory(saved_pg("analytics")))
     elif kind == "ai":

@@ -3,12 +3,12 @@ from uuid import uuid4
 
 import pytest
 
-from pugtui.completion.engine import complete
-from pugtui.dbt_analysis import analyze_native_sql
-from pugtui.engine import EngineError, transaction_open
-from pugtui.schema_cache import capture_schema
-from pugtui.sql import ColumnDef, PgVisibility, SchemaContext, TableDef, quote_identifier, relation_name
-from pugtui.tui.session import Session
+from datapug.completion.engine import complete
+from datapug.dbt_analysis import analyze_native_sql
+from datapug.engine import EngineError, transaction_open
+from datapug.schema_cache import capture_schema
+from datapug.sql import ColumnDef, PgVisibility, SchemaContext, TableDef, quote_identifier, relation_name
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -160,7 +160,7 @@ def test_scoped_refresh_dialog_returns_exact_name_only():
     import asyncio
     from textual.app import App
     from textual.widgets import Button, Input
-    from pugtui.tui.catalog import PgSchemaRefreshScreen
+    from datapug.tui.catalog import PgSchemaRefreshScreen
 
     async def scenario():
         app = App()

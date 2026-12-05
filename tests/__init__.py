@@ -1,1 +1,1 @@
-"""Test package for the PUGTUI engine."""
+"""Test package for the DataPug engine."""

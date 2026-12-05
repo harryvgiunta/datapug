@@ -4,8 +4,8 @@ import duckdb
 import pytest
 from sqlglot import parse, parse_one
 
-from pugtui.dml_diagnostics import dml_binding_problems
-from pugtui.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
+from datapug.dml_diagnostics import dml_binding_problems
+from datapug.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
 
 
 CATALOG = SchemaContext(tables=(

@@ -4,9 +4,9 @@ import json
 
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TextArea
 
-from pugtui import dbt_run
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtDepsScreen, DbtRunOptionsScreen, DbtRunScreen
+from datapug import dbt_run
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtDepsScreen, DbtRunOptionsScreen, DbtRunScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
 from tests.test_dbt_workspace import open_home, select, workspace
@@ -30,7 +30,7 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr(dbt_run, "_execute", execute)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(134, 54)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "selection"))
@@ -101,7 +101,7 @@ async def test_deps_confirmation_and_cancel_without_profiles(tmp_path, monkeypat
         await asyncio.Event().wait()
 
     monkeypatch.setattr(dbt_run, "_execute", execute)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(120, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "deps"))

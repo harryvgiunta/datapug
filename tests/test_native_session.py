@@ -9,14 +9,14 @@ from threading import Event
 
 import pytest
 
-from pugtui import credentials
-from pugtui.credentials import CredentialError
-from pugtui.completion.engine import complete
-from pugtui.ai.client import AIConfig
-from pugtui.engine import EngineError, add_parquet_source, close_source, execute_sql
-from pugtui.sql import SQLDocument
-from pugtui.tui.connection import build_connection, build_saved_source, saved_source_label
-from pugtui.tui.session import RunOutcome, Session
+from datapug import credentials
+from datapug.credentials import CredentialError
+from datapug.completion.engine import complete
+from datapug.ai.client import AIConfig
+from datapug.engine import EngineError, add_parquet_source, close_source, execute_sql
+from datapug.sql import SQLDocument
+from datapug.tui.connection import build_connection, build_saved_source, saved_source_label
+from datapug.tui.session import RunOutcome, Session
 
 
 def session_for(source):
@@ -311,7 +311,7 @@ def test_connection_labels_and_errors_do_not_leak_driver_secrets():
 
 
 def test_cancelled_connection_disposes_late_native_result(parquet_source, monkeypatch):
-    from pugtui.tui import connection
+    from datapug.tui import connection
 
     started, finish, disposed = Event(), Event(), Event()
     release = connection.release_source
@@ -375,7 +375,7 @@ def test_schema_refresh_tracks_native_ddl_and_rollback(parquet_source):
 
 
 def test_metadata_failure_warns_without_relabeling_executed_ddl(parquet_source, monkeypatch):
-    from pugtui.tui import session as session_module
+    from datapug.tui import session as session_module
 
     session = session_for(parquet_source)
 

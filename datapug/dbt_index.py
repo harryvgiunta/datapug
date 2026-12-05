@@ -1,0 +1,1586 @@
+"""Bounded offline dbt discovery and literal Jinja spans. No templates are evaluated."""
+from __future__ import annotations
+
+import ast
+import csv
+import io
+import re
+from bisect import bisect_left, bisect_right
+from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from types import MappingProxyType
+
+import yaml
+
+from datapug.dbt import (DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader,
+                        _variable_owner, _yaml, yaml_error_hint)
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_ignore import DbtIgnore
+from datapug.dbt_profiles import DbtTargetSettings
+from datapug.sql import ColumnDef, quote_identifier, relation_parts
+
+_MAX_TEXT = 2 * 1024 * 1024
+_MAX_TAGS = 8_192
+_MAX_TOKENS = 40_000
+_MAX_DEPTH = 128
+_OPEN = re.compile(r"\{[{%#]")
+_RAW_END = re.compile(r"\{%[-+]?\s*endraw\s*[-+]?%\}")
+# Match strings before punctuation so a balanced string can contain a Jinja delimiter.
+_TOKEN = re.compile(r'''\s+|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|[A-Za-z_]\w*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[^\s]''')
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
+_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_CLOSERS = frozenset(_OPEN_TO_CLOSE.values())
+_DECLARATIONS = {"macro", "snapshot", "test", "materialization", "docs"}
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    text: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Tag:
+    kind: str
+    start: int
+    end: int
+    body_start: int
+    body_end: int
+    tokens: tuple[_Token, ...] = ()
+    closed: bool = True
+    broken: bool = False
+
+
+def _tags(text: str, *, strict: bool = False) -> Iterator[_Tag]:
+    """Leave application SQL opaque; Jinja processes it even inside SQL comments."""
+    def fail(message: str) -> None:
+        if strict:
+            raise DbtError(message)
+
+    if len(text) > _MAX_TEXT:
+        fail("Jinja document exceeds the offline analysis limit.")
+        return
+    pos = total = tags = 0
+    while match := _OPEN.search(text, pos):
+        tags += 1
+        if tags > _MAX_TAGS:
+            fail("Jinja tag limit exceeded.")
+            return
+        start = match.start()
+        kind = match[0][1]
+        pos = match.end()
+        if text[pos:pos + 1] in {"-", "+"}:
+            pos += 1
+        body_start = pos
+        if kind == "#":
+            close = text.find("#}", pos)
+            end = len(text) if close < 0 else close + 2
+            if close < 0:
+                fail("Unclosed Jinja comment.")
+            yield _Tag(kind, start, end, body_start, end, closed=close >= 0)
+            pos = end
+            continue
+        delimiter = "}}" if kind == "{" else "%}"
+        stack, tokens = [], []
+        broken = closed = False
+        body_end = end = len(text)
+        while pos < len(text):
+            control = int(text[pos] in "-+")
+            if (kind == "%" or not stack or stack[-1] != "}") and text.startswith(delimiter, pos + control):
+                body_end, end = pos, pos + len(delimiter) + control
+                closed = True
+                break
+            if _OPEN.match(text, pos):
+                # Recover past an incomplete tag without losing later draft edits.
+                body_end = end = pos
+                broken = True
+                break
+            token = _TOKEN.match(text, pos)
+            assert token is not None
+            word = token[0]
+            if word in {"'", '"'}:
+                # Incomplete quote (while editing): preserve its exact prefix, and keep
+                # any existing tag delimiter out of that token for completion edits.
+                close = text.find(delimiter, token.end())
+                body_end = len(text) if close < 0 else close - int(text[close - 1] in "-+")
+                end = len(text) if close < 0 else close + 2
+                tokens.append(_Token(text[pos:body_end], pos, body_end))
+                broken, closed = True, close >= 0
+                break
+            if not word.isspace():
+                total += 1
+                if total > _MAX_TOKENS or len(stack) >= _MAX_DEPTH:
+                    fail("Jinja token or nesting limit exceeded.")
+                    return
+                if word in _OPEN_TO_CLOSE:
+                    stack.append(_OPEN_TO_CLOSE[word])
+                elif word in _CLOSERS:
+                    if not stack or stack[-1] != word:
+                        broken = True
+                    else:
+                        stack.pop()
+                tokens.append(_Token(word, pos, token.end()))
+            pos = token.end()
+        broken |= bool(stack)
+        if not closed or broken:
+            fail(f"Unclosed or unbalanced Jinja tag at character {start + 1}.")
+        if kind == "%" and len(tokens) == 1 and tokens[0].text == "raw" and closed and not broken:
+            raw_end = _RAW_END.search(text, end)
+            if raw_end is None:
+                fail("Unclosed Jinja raw block.")
+            raw_limit = raw_end.end() if raw_end else len(text)
+            yield _Tag("raw", start, raw_limit, end, raw_end.start() if raw_end else raw_limit,
+                       closed=raw_end is not None)
+            pos = raw_limit
+        else:
+            if strict and tokens and tokens[0].text in {"raw", "endraw"} and kind == "%":
+                fail("Malformed Jinja raw block.")
+            yield _Tag(kind, start, end, body_start, body_end, tuple(tokens), closed, broken)
+            pos = end
+
+
+def _string(token: _Token) -> str | None:
+    word = token.text
+    if len(word) < 2 or word[0] not in {"'", '"'} or word[-1] != word[0]:
+        return None
+    if "\\" not in word:
+        return word[1:-1]
+    try:
+        # Use a string literal decoder only, never a Jinja or Python evaluator.
+        # Triple quotes allow physical newlines as in Jinja's string tokens.
+        value = ast.literal_eval(word[0] * 2 + word + word[0] * 2)
+        return value if isinstance(value, str) else None
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _version(value: object) -> str:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        text = str(value)
+        if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}", text):
+            return text
+    return ""
+
+
+def _version_literal(tokens: tuple[_Token, ...]) -> str | int | float | None:
+    if len(tokens) != 1:
+        return None
+    node = tokens[0]
+    value = _string(node)
+    if value is not None:
+        return value if _version(value) else None
+    if not re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", node.text) or len(node.text) > 128:
+        return None
+    value = float(node.text) if any(mark in node.text for mark in ".eE") else int(node.text)
+    return value if _version(value) else None
+
+
+@dataclass(frozen=True, slots=True)
+class DbtCall:
+    kind: str
+    start: int
+    end: int
+    args: tuple[str, ...]
+    kwargs: dict[str, str | int | float]
+    dynamic: bool
+    name_span: tuple[int, int] | None
+    tag_start: int
+    tag_end: int
+    standalone: bool
+
+
+def _static_call(kind: str, tokens: tuple[_Token, ...]) -> tuple[tuple[str, ...], dict, tuple[int, int] | None] | None:
+    if not 1 <= len(tokens) <= 9:
+        return None
+    args, kwargs, spans = [], {}, []
+    cursor = 0
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if cursor + 1 < len(tokens) and tokens[cursor + 1].text == "=":
+            if kind != "ref" or kwargs or token.text not in {"v", "version"}:
+                return None
+            value = _version_literal(tokens[cursor + 2:cursor + 3])
+            if value is None:
+                return None
+            kwargs[token.text] = value
+            cursor += 3
+        else:
+            value = _string(token)
+            if kwargs or not _resource_name(value) or len(args) >= 2:
+                return None
+            args.append(value)
+            spans.append((token.start, token.end))
+            cursor += 1
+        if cursor < len(tokens):
+            if tokens[cursor].text != ",":
+                return None
+            cursor += 1
+    if not args or kind == "source" and len(args) != 2:
+        return None
+    return tuple(args), kwargs, spans[-1]
+
+
+def _calls(tags: Iterable[_Tag], *, strict: bool = False) -> Iterator[DbtCall]:
+    for tag in tags:
+        tokens = tag.tokens
+        pairs, stack = {}, []
+        for i, token in enumerate(tokens):
+            if token.text in _OPEN_TO_CLOSE:
+                stack.append(i)
+            elif token.text in _CLOSERS and stack and _OPEN_TO_CLOSE[tokens[stack[-1]].text] == token.text:
+                pairs[stack.pop()] = i
+        if strict:
+            for i, token in enumerate(tokens):
+                if token.text.startswith(("'", '"')) and ("{" in token.text or "\\" in token.text):
+                    decoded = _string(token)
+                    if decoded and _OPEN.search(decoded) and re.search(r"\b(?:ref|source)\b", decoded):
+                        raise DbtError(f"Embedded Jinja dependency at character {token.start + 1} is not editable safely.")
+                if (token.text == "[" and i and tokens[i - 1].text in {"builtins", "context"}
+                        and i + 1 < len(tokens) and _string(tokens[i + 1]) in {"ref", "source"}):
+                    raise DbtError(f"Indirect dbt function lookup at character {token.start + 1} is not editable safely.")
+        for i, token in enumerate(tokens):
+            kind = token.text
+            if kind not in {"ref", "source"}:
+                continue
+            start = i
+            if i and tokens[i - 1].text == ".":
+                if i < 2 or tokens[i - 2].text != "builtins" or i >= 3 and tokens[i - 3].text == ".":
+                    continue
+                start = i - 2
+            if i + 1 == len(tokens) or tokens[i + 1].text != "(":
+                if strict:
+                    raise DbtError(f"Indirect use of {kind} at character {token.start + 1} is not editable safely.")
+                continue
+            if tag.kind == "%" and i == 1 and tokens[0].text in _DECLARATIONS:
+                if strict:
+                    raise DbtError(f"A local declaration shadows {kind} at character {token.start + 1}.")
+                continue  # A declaration, not an invocation.
+            close = pairs.get(i + 1)
+            if close is None and strict:
+                raise DbtError(f"Unclosed {kind}() at character {token.start + 1}.")
+            static = (_static_call(kind, tokens[i + 2:close])
+                      if close is not None and close - i <= 11 else None)
+            args, kwargs, name_span = static if static is not None else ((), {}, None)
+            yield DbtCall(kind, tokens[start].start, tokens[close].end if close is not None else tag.body_end,
+                          args, kwargs, static is None, name_span, tag.start, tag.end,
+                          tag.kind == "{" and tag.closed and not tag.broken and start == 0 and close == len(tokens) - 1)
+
+
+def template_calls(text: str, *, strict: bool = False) -> tuple[DbtCall, ...]:
+    """Find literal and dynamic ref/source calls; spans use Python character offsets.
+
+    Strict mode rejects truncated, unbalanced or over-limit lexing. Unsupported
+    argument expressions are marked dynamic even in strict mode; callers making
+    edits must not treat them as provably unrelated.
+    """
+    return tuple(_calls(_tags(text, strict=strict), strict=strict))
+
+
+@dataclass(frozen=True, slots=True)
+class DbtDeclaration:
+    kind: str
+    name: str
+    start: int
+    end: int
+    name_span: tuple[int, int]
+    body_start: int
+    body_end: int
+
+
+def _declarations(tags: Iterable[_Tag], *, strict: bool = False) -> Iterator[DbtDeclaration]:
+    pending: list[tuple[str, _Tag, _Token]] = []
+    for tag in tags:
+        tokens = tag.tokens
+        if tag.kind != "%" or not tokens:
+            continue
+        command = tokens[0].text
+        if command in _DECLARATIONS:
+            if (tag.broken or not tag.closed or len(tokens) < 2 or not _IDENTIFIER.fullmatch(tokens[1].text)
+                    or command in {"snapshot", "docs"} and len(tokens) != 2
+                    or command in {"macro", "test"} and (len(tokens) < 4 or tokens[2].text != "(")):
+                if strict:
+                    raise DbtError(f"Malformed Jinja {command} declaration at character {tag.start + 1}.")
+                continue
+            pending.append((command, tag, tokens[1]))
+        elif command.startswith("end") and command[3:] in _DECLARATIONS:
+            if not pending or pending[-1][0] != command[3:] or len(tokens) != 1:
+                if strict:
+                    raise DbtError(f"Unexpected Jinja {command} at character {tag.start + 1}.")
+                continue
+            kind, opening, name = pending.pop()
+            yield DbtDeclaration(kind, name.text, opening.start, opening.end, (name.start, name.end),
+                                 opening.end, tag.start)
+    if strict and pending:
+        raise DbtError(f"Unclosed Jinja {pending[-1][0]} declaration.")
+    for kind, opening, name in pending:
+        yield DbtDeclaration(kind, name.text, opening.start, opening.end, (name.start, name.end),
+                             opening.end, opening.end)
+
+
+def template_declarations(text: str, *, strict: bool = False) -> tuple[DbtDeclaration, ...]:
+    """Return source-ordered dbt block declarations with exact name and body spans."""
+    return tuple(sorted(_declarations(_tags(text, strict=strict), strict=strict), key=lambda item: item.start))
+
+
+def _resource_name(value: object) -> bool:
+    return (_literal(value) and len(value) <= 256 and
+            not any(ord(char) < 32 for char in value))
+
+
+def _variable_calls(text: str) -> Iterator[str]:
+    """Recognize a literal first argument in a direct Jinja var(name[, default]) call."""
+    if 'var' not in text or '{' not in text:
+        return
+    for tag in _tags(text):
+        if not tag.closed or tag.broken or not tag.tokens:
+            continue
+        tokens = tag.tokens
+        # Track commas at this call's depth only: defaults can be lists, mappings or calls.
+        stack: list[tuple[int, int]] = []
+        for i, token in enumerate(tokens):
+            if token.text in _OPEN_TO_CLOSE:
+                stack.append((i, 0))
+            elif token.text == ',' and stack:
+                start, commas = stack[-1]
+                stack[-1] = start, commas + 1
+            elif token.text in _CLOSERS:
+                start, commas = stack.pop()
+                if (token.text != ')' or not start or tokens[start - 1].text != 'var'
+                        or start >= 2 and tokens[start - 2].text in {'.', '|', 'is', 'macro'}):
+                    continue
+                if not (i == start + 2 or commas == 1 and i >= start + 3 and tokens[start + 2].text == ','):
+                    continue
+                name = _string(tokens[start + 1])
+                if name is not None:
+                    yield name
+
+
+_REF_KINDS = {"model", "seed", "snapshot"}
+_NODE_KINDS = _REF_KINDS | {"test", "analysis"}
+_PATH_DEFAULTS = {
+    "model": ("model-paths", "models"), "seed": ("seed-paths", "seeds"),
+    "snapshot": ("snapshot-paths", "snapshots"), "test": ("test-paths", "tests"),
+    "analysis": ("analysis-paths", "analyses"), "macro": ("macro-paths", "macros"),
+}
+_MAX_PROJECT_TEXT = 32 * 1024 * 1024
+_MAX_RESOURCES = 10_000
+_MAX_EDGES = 40_000
+_MAX_WARNINGS = 100
+
+
+@dataclass(frozen=True, slots=True)
+class DbtResource:
+    key: str
+    kind: str
+    name: str
+    path: str = ""
+    row: int = 0
+    package: str = ""
+    version: str = ""
+    source: str = ""
+    columns: tuple[ColumnDef, ...] = ()
+    relation: str = ""
+    columns_complete: bool = False
+    properties_path: str = ""
+    properties_row: int = 0
+    latest_version: str = ""
+
+    @property
+    def label(self) -> str:
+        name = f"{self.source}.{self.name}" if self.source else self.name
+        package = f"{self.package}." if self.package else ""
+        version = f" (v{self.version})" if self.version else ""
+        return f"{package}{name}{version} [{self.kind}]"
+
+
+@dataclass(frozen=True, slots=True)
+class DbtMacro:
+    name: str
+    package: str
+    path: str = ""
+    row: int = 0
+
+
+def _latest(versions: Iterable[str]) -> str:
+    def order(value: str) -> tuple[int, Decimal | str, str]:
+        try:
+            numeric = Decimal(value)
+            if numeric.is_finite():
+                return 0, numeric, value
+        except InvalidOperation:
+            pass
+        return 1, value, value
+
+    return max(versions, key=order, default="")
+
+
+def _yaml_value(text: str, path: str) -> tuple[object, yaml.Node | None]:
+    # Retain marks from the same bounded parse that constructed these values.
+    loader = None
+    try:
+        loader = _UniqueLoader(text)
+        node = loader.get_single_node()
+        return (loader.construct_document(node) if node is not None else None), node
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError, LookupError, AttributeError) as exc:
+        # PyYAML diagnostics (including invalid explicit scalar tags) may contain the full secret-bearing line.
+        mark = getattr(exc, 'problem_mark', None)
+        where = f' at line {mark.line + 1}, column {mark.column + 1}' if mark is not None else ''
+        raise DbtError(f'Invalid YAML in {path}{where}. {yaml_error_hint(exc)}') from None
+    finally:
+        if loader is not None:
+            loader.dispose()
+
+
+def _yaml_document(text: str, path: str) -> tuple[dict, yaml.Node]:
+    data, node = _yaml_value(text, path)
+    if not isinstance(data, dict) or not isinstance(node, yaml.MappingNode):
+        raise DbtError(f'{path} must contain a YAML mapping.')
+    return data, node
+
+
+def _child(node: yaml.Node | None, name: str) -> yaml.Node | None:
+    if isinstance(node, yaml.MappingNode):
+        return next((value for key, value in node.value if isinstance(key, yaml.ScalarNode) and key.value == name), None)
+    return None
+
+
+def reserved_test_directory(directory: Path, roots: Iterable[Path]) -> bool:
+    """Core excludes the first-level generic/ and fixtures/ subtrees of each test path."""
+    return any(directory.is_relative_to(root / name) for root in roots for name in ('generic', 'fixtures'))
+
+
+def _input_name(value: object) -> str:
+    name = value.get('name') if isinstance(value, dict) else value
+    return name if _resource_name(name) else ''
+
+
+def _descriptions(root: yaml.Node, text: str) -> Iterator[tuple[int, int]]:
+    # Match source spans against YAML's decoded scalar, not header comments, escapes or arbitrary meta.
+    groups = {'models', 'seeds', 'snapshots', 'sources', 'analyses', 'macros', 'data_tests', 'unit_tests',
+              'exposures', 'metrics', 'semantic_models', 'groups', 'saved_queries', 'functions', 'tests'}
+    children = {'tables', 'columns', 'versions', 'arguments', 'measures', 'metrics', 'dimensions', 'entities'}
+    seen, pending = set(), [_child(root, key) for key in groups]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if not isinstance(key, yaml.ScalarNode):
+                    continue
+                if key.value == 'description' and isinstance(value, yaml.ScalarNode) and _OPEN.search(value.value):
+                    first, last = value.start_mark.index, value.end_mark.index
+                    if value.style in {'|', '>'}:
+                        newline = re.search(r'\r\n?|\n', text[first:last])
+                        if not newline:
+                            continue
+                        first += newline.end()
+                    raw = text[first:last]
+                    authored, decoded = tuple(_tags(raw)), tuple(_tags(value.value))
+                    if len(authored) != len(decoded) or any(raw[a.start:a.end] != value.value[b.start:b.end]
+                                                           for a, b in zip(authored, decoded)):
+                        continue  # Escaped/folded Jinja has no verified source positions.
+                    for tag in authored:
+                        if tag.kind == '{':
+                            yield first + tag.start, first + tag.end
+                elif key.value in children and isinstance(value, yaml.SequenceNode):
+                    pending.append(value)
+        elif isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+
+
+def _columns(*owners: Mapping) -> tuple[ColumnDef, ...]:
+    result: dict[str, ColumnDef] = {}
+    for owner in owners:
+        entries = owner.get("columns")
+        if isinstance(entries, dict):  # manifest nodes key the mapping by column name
+            entries = list(entries.values())
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not _resource_name(entry.get("name")):
+                continue
+            name = entry["name"]
+            before = result.get(name, ColumnDef(name, ""))
+            datatype = entry.get("data_type", before.type)
+            doc = entry.get("description", before.doc)
+            result[name] = ColumnDef(name, datatype[:256] if isinstance(datatype, str) else "",
+                                     doc[:2048] if isinstance(doc, str) else "")
+    return tuple(result.values())
+
+
+def _identity(item: DbtResource) -> tuple[str, str, str, str, str]:
+    return item.kind, item.package, item.source, item.name, item.version
+
+
+class DbtIndex:
+    """Draft-aware resource snapshot scoped to one DbtFiles project.
+
+    Edges and unresolved call spans are keyed by resource key. External artifact
+    nodes have empty paths; all nonempty paths are project-relative and navigable.
+    """
+
+    def __init__(self, project: DbtFiles, drafts: Mapping[str, str], *, dialect: str = 'postgres',
+                 include_artifact: bool = True, target_settings: DbtTargetSettings | None = None) -> None:
+        builder = _IndexBuilder(project, drafts, dialect)
+        builder.discover()
+        artifact_edges = builder.artifact(target_settings) if include_artifact else {}
+        builder.project_variables()
+        self._indexed_text_chars = builder.total_text
+        self._indexed_calls = builder.total_calls
+        self.project = project
+        self.dialect = dialect
+        self.package = builder.package
+        self.resources = MappingProxyType(builder.resources)
+        self.variables: Mapping[str, str] = MappingProxyType({name: origin for name, (_, origin) in builder.variables.items()})
+        self.macros = tuple(sorted(builder.macros.values(), key=lambda item: (item.package, item.name)))
+        self.description_ranges = MappingProxyType(builder.description_ranges)
+        self.symbols = MappingProxyType(builder.symbols)
+        self.symbol_columns = MappingProxyType(builder.symbol_columns)
+        self._texts = MappingProxyType(builder.texts)
+        self.properties_paths = builder.properties_paths
+        by_path = defaultdict(list)
+        refs, sources = defaultdict(lambda: defaultdict(list)), defaultdict(dict)
+        for item in self.resources.values():
+            for path in dict.fromkeys((item.path, item.properties_path)):
+                if path:
+                    by_path[path].append(item)
+            if item.kind in _REF_KINDS:
+                refs[item.name][item.package].append(item)
+            elif item.kind == "source":
+                owners = sources[item.source, item.name]
+                owners[item.package] = None if item.package in owners else item
+        self._by_path = {path: tuple(items) for path, items in by_path.items()}
+        self._refs = {name: {pkg: self._ref_versions(items) for pkg, items in owners.items()}
+                      for name, owners in refs.items()}
+        self._sources = dict(sources)
+        named = defaultdict(list)
+        for item in self.resources.values():
+            named[item.kind, item.package, item.name].append(item.key)
+        up: dict[str, tuple[str, ...]] = dict.fromkeys(self.resources, ())
+        down: dict[str, list[str]] = defaultdict(list)
+        unresolved = {}
+        total = 0
+        for key in self.resources:
+            targets: dict[str, None] = {}
+            for call in builder.calls.get(key, ()):
+                owner = self.resources[key]
+                target = None if call.dynamic else self.resolve(call.kind, call.args, call.kwargs, package=owner.package)
+                if target is None:
+                    unresolved.setdefault(key, []).append(call)
+                else:
+                    targets[target.key] = None
+            for kind, args, version in builder.named_inputs.get(key, ()):
+                if kind == 'unit_models':
+                    versions = self._refs.get(args[0], {}).get(self.package, {})
+                    excluded = frozenset(args[1:])
+                    enabled = [item.key for v, item in versions.items() if item is not None and item.kind == 'model'
+                               and v == item.version and v not in excluded and (v or not excluded)]
+                    if enabled:
+                        targets.update(dict.fromkeys(enabled))
+                    else:
+                        builder.warn(f'{self.resources[key].path}: no indexed model version for unit test.')
+                    continue
+                if kind in {"ref", "source"}:
+                    target = self.resolve(kind, args, {"v": version} if version else {})
+                    matches = [target.key] if target else []
+                elif kind == "measure":
+                    matches = builder.measures.get(args[-1], ())
+                else:
+                    matches = named.get((kind, args[0] if len(args) == 2 else self.package, args[-1]), ())
+                if len(matches) == 1:
+                    targets[matches[0]] = None
+                else:
+                    builder.warn(f"{self.resources[key].path}: unresolved {kind} dependency {args[-1]!r}.")
+            targets.update(dict.fromkeys(artifact_edges.get(key, ())))
+            total += len(targets)
+            if total > _MAX_EDGES:
+                builder.warn("dbt dependency edge limit exceeded; some graph edges are omitted.")
+                break
+            up[key] = tuple(targets)
+            for target in targets:
+                down[target].append(key)
+        self.upstream = MappingProxyType(up)
+        self.downstream = MappingProxyType({key: tuple(down[key]) for key in self.resources})
+        self.unresolved = MappingProxyType({key: tuple(calls) for key, calls in unresolved.items()})
+        self.warnings = tuple(builder.warnings)
+
+    def for_path(self, path: str) -> tuple[DbtResource, ...]:
+        return self._by_path.get(path, ())
+
+    def read(self, path: str) -> str:
+        """Return the indexed version, never a new disk read."""
+        try:
+            return self._texts[path]
+        except KeyError:
+            raise DbtError(f"No indexed text for {path}.") from None
+
+    def sql_files(self) -> Iterator[tuple[str, str]]:
+        return ((path, text) for path, text in self._texts.items() if path.lower().endswith('.sql'))
+
+    def missing_source(self, group: str, table: str) -> bool:
+        return (_resource_name(group) and _resource_name(table) and bool(group.strip() and table.strip())
+                and (group, table) not in self._sources)
+
+    def resolve(self, kind: str, args: list | tuple, kwargs: dict, *, package: str | None = None) -> DbtResource | None:
+        """Resolve literal names in project scope; return None for missing/ambiguous calls."""
+        if not all(_resource_name(arg) for arg in args):
+            return None
+        owner = self.package if package is None else package
+        if kind == "source" and len(args) == 2 and not kwargs:
+            candidates = self._sources.get(tuple(args), {})
+            for namespace in dict.fromkeys((self.package, owner)):
+                if namespace in candidates:
+                    return candidates[namespace]
+            return next(iter(candidates.values())) if len(candidates) == 1 else None
+        if kind != "ref" or len(args) not in {1, 2} or len(kwargs) > 1 or set(kwargs) - {"v", "version"}:
+            return None
+        requested = _version(next(iter(kwargs.values()))) if kwargs else ""
+        if kwargs and not requested:
+            return None
+        matching = self._refs.get(args[-1], {})
+        if len(args) == 2:
+            return matching.get(args[0], {}).get(requested)
+        for namespace in dict.fromkeys((self.package, owner)):
+            versions = matching.get(namespace)
+            if versions is not None and requested in versions:
+                return versions[requested]
+        if len(matching) == 1:
+            return next(iter(matching.values())).get(requested)
+        return None
+
+    @staticmethod
+    def _ref_versions(entries: list[DbtResource]) -> dict[str, DbtResource | None]:
+        versions: dict[str, DbtResource | None] = {}
+        for item in entries:
+            versions[item.version] = None if item.version in versions else item
+        configured = {item.latest_version for item in entries if item.latest_version}
+        if len(configured) > 1 or "" in versions and len(versions) > 1:
+            versions[""] = None
+        elif "" not in versions:
+            latest = next(iter(configured)) if configured else _latest(versions)
+            versions[""] = versions.get(latest)
+        return versions
+
+    def dependencies(self, key: str, *, direction: str = "upstream", transitive: bool = False) -> tuple[DbtResource, ...]:
+        """Follow a directional graph in breadth-first order, terminating on cycles."""
+        if direction not in {"upstream", "downstream"}:
+            raise ValueError("direction must be upstream or downstream")
+        graph = self.upstream if direction == "upstream" else self.downstream
+        if not transitive:
+            return tuple(self.resources[item] for item in graph.get(key, ()))
+        visited, result = {key}, []
+        pending = deque(graph.get(key, ()))
+        while pending:
+            item = pending.popleft()
+            if item not in visited:
+                visited.add(item)
+                result.append(self.resources[item])
+                pending.extend(graph[item])
+        return tuple(result)
+
+
+class _IndexBuilder:
+    def __init__(self, project: DbtFiles, drafts: Mapping[str, str], dialect: str) -> None:
+        self.project, self.drafts, self.dialect = project, drafts, dialect
+        self.warnings: dict[str, None] = {}
+        self.resources: dict[str, DbtResource] = {}
+        self.macros: dict[tuple[str, str], DbtMacro] = {}
+        self.symbols: dict[tuple[str, str], DbtResource | None] = {}
+        self.symbol_columns: dict[str, int] = {}
+        self.description_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
+        self.named_inputs: dict[str, tuple] = {}
+        self.measures: dict[str, list[str]] = defaultdict(list)
+        self.variables: dict[str, tuple[int, str]] = {}
+        self.variable_scopes: set[str] = set()
+        self.variable_owner: tuple[str, dict] | None = None
+        self.texts: dict[str, str] = {}
+        self.calls: dict[str, tuple[DbtCall, ...]] = {}
+        self.properties_paths: tuple[str, ...] = ()
+        self.total_text = self.total_calls = 0
+        self.config: dict = {}
+        if (text := self.read("dbt_project.yml")) is not None:
+            try:
+                self.config, _ = _yaml_document(text, "dbt_project.yml")
+            except DbtError as exc:
+                self.warn(str(exc))
+        name = self.config.get("name")
+        self.package = name if isinstance(name, str) and _IDENTIFIER.fullmatch(name) else ""
+        if not self.package:
+            self.warn("dbt_project.yml needs a literal package name; local unqualified references remain available.")
+        self.excluded = set(project.excluded)
+        for key in ("target-path", "log-path", "packages-install-path"):
+            if key in self.config:
+                try:
+                    self.excluded.add(self.directory(self.config[key]))
+                except (DbtError, OSError) as exc:
+                    self.warn(f"Invalid {key}: {exc}")
+
+    def warn(self, message: str) -> None:
+        if len(self.warnings) < _MAX_WARNINGS:
+            self.warnings[message[:500]] = None
+        else:
+            self.warnings.setdefault("Additional dbt index warnings omitted.", None)
+
+    def read(self, path: str) -> str | None:
+        if path in self.texts:
+            return self.texts[path]
+        if self.total_text >= _MAX_PROJECT_TEXT:
+            self.warn("dbt index text limit exceeded; some files were omitted.")
+            return None
+        try:
+            self.project.editable_path(path)
+            text = self.drafts[path] if path in self.drafts else self.project.read(path).text
+            if len(text) > _MAX_TEXT:
+                raise DbtError(f"{path} exceeds the dbt index file limit.")
+        except (DbtError, OSError) as exc:
+            self.warn(str(exc))
+            return None
+        if self.total_text + len(text) > _MAX_PROJECT_TEXT:
+            self.warn("dbt index text limit exceeded; some files were omitted.")
+            return None
+        self.total_text += len(text)
+        self.texts[path] = text
+        return text
+
+    def directory(self, value: str) -> Path:
+        path = self.project._path(value)
+        if path.exists() and not path.is_dir():
+            raise DbtError(f"Not a directory: {value}")
+        return path.relative_to(self.project.root)
+
+    def roots(self, key: str, default: str) -> tuple[Path, ...]:
+        configured = self.config.get(key, [default])
+        if not isinstance(configured, list):
+            self.warn(f"{key} must be a list of relative directories; using {default!r}.")
+            configured = [default]
+        if len(configured) > 128:
+            self.warn(f"{key} exceeds the configured directory limit.")
+            configured = configured[:128]
+        result = []
+        for value in configured:
+            try:
+                path = self.directory(value)
+                if not self.project._visible(self.project.root / path / "_") or any(
+                        path.is_relative_to(excluded) for excluded in self.excluded):
+                    raise DbtError(f"Directory is outside editable project paths: {value}")
+            except (DbtError, OSError) as exc:
+                self.warn(f"Invalid {key}: {exc}")
+                continue
+            if path not in result:
+                result.append(path)
+        if not result and configured and configured != [default]:
+            return self.roots_default(key, default)
+        return tuple(result)
+
+    def roots_default(self, key: str, default: str) -> tuple[Path, ...]:
+        try:
+            path = self.directory(default)
+            if not any(path.is_relative_to(ignore) for ignore in self.excluded):
+                return (path,)
+        except (DbtError, OSError) as exc:
+            self.warn(f"Invalid default {key}: {exc}")
+        return ()
+
+    def entries(self, data: dict, node: yaml.Node | None, group: str, path: str) -> Iterator[tuple[dict, yaml.Node | None]]:
+        if group not in data:
+            return
+        items, marks = data[group], _child(node, group)
+        if not isinstance(items, list):
+            self.warn(f"{path}: {group} must be a list of mappings.")
+            return
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
+                self.warn(f"{path}: invalid {group} entry #{i + 1}.")
+                continue
+            yield item, marks.value[i] if isinstance(marks, yaml.SequenceNode) and i < len(marks.value) else None
+
+    def enabled(self, owner: dict, path: str, inherit: bool = True) -> bool:
+        config = owner.get("config", {})
+        if not isinstance(config, dict):
+            self.warn(f"{path}: resource config must be a mapping.")
+            config = {}
+        enabled = config.get("enabled", owner.get("enabled", inherit))
+        if not isinstance(enabled, bool):
+            self.warn(f"{path}: dynamic or invalid enabled flag; using inherited value.")
+            return inherit
+        return enabled
+
+    def add(self, kind: str, name: str, path: str, *, row: int = 0, source: str = "", version: str = "",
+            props: tuple[str, int] = ("", 0), columns: tuple[ColumnDef, ...] = (), latest: str = "",
+            relation: str = "", columns_complete: bool = False, calls: Iterable[DbtCall] = (),
+            inputs: Iterable[tuple[str, tuple[str, ...], str]] = ()) -> str | None:
+        key = f"{kind}:{path}:{row}:{(source, name, version)!r}"
+        if key in self.resources:
+            self.warn(f"{path}: duplicate {kind} {name!r}.")
+            return
+        if len(self.resources) >= _MAX_RESOURCES:
+            self.warn("dbt resource limit exceeded; some resources were omitted.")
+            return
+        self.resources[key] = DbtResource(key, kind, name, path, row, self.package, version, source,
+                                          columns, relation, columns_complete, *props, latest)
+        remaining = _MAX_EDGES - self.total_calls
+        recorded = []
+        for call in calls:
+            if not remaining:
+                self.warn("dbt call limit exceeded; some dependencies were omitted.")
+                break
+            recorded.append(call)
+            remaining -= 1
+        if recorded:
+            self.total_calls += len(recorded)
+            self.calls[key] = tuple(recorded)
+        named = []
+        for dependency in inputs:
+            if self.total_calls >= _MAX_EDGES:
+                self.warn("dbt call limit exceeded; some dependencies were omitted.")
+                break
+            named.append(dependency)
+            self.total_calls += 1
+        if named:
+            self.named_inputs[key] = tuple(named)
+        return key
+
+    def variable(self, name: object, path: str, priority: int) -> None:
+        if not isinstance(name, str) or not _resource_name(name) or not name.isprintable() or not name.strip():
+            return
+        origin = priority, path
+        previous = self.variables.get(name)
+        if previous is None and len(self.variables) >= _MAX_RESOURCES:
+            self.warn('dbt variable limit exceeded; some variables were omitted.')
+        elif previous is None or origin < previous:
+            self.variables[name] = origin
+
+    def yaml_variables(self, path: str, data: object) -> None:
+        # The loader bounded the graph. Visit aliases once per context; a dictionary-valued
+        # variable may itself contain a key named "vars" without declaring more variables.
+        seen: set[tuple[int, bool]] = set()
+
+        def visit(value: object, declarations: bool) -> None:
+            key = id(value), declarations
+            if key in seen:
+                return
+            seen.add(key)
+            if isinstance(value, str):
+                for name in _variable_calls(value):
+                    self.variable(name, path, 2)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item, declarations)
+            elif isinstance(value, dict):
+                for name, item in value.items():
+                    visit(name, False)
+                    if declarations and name == 'vars' and isinstance(item, dict):
+                        for declared in item:
+                            self.variable(declared, path, 1)
+                    else:
+                        visit(item, declarations)
+
+        # A standalone vars.yml can be passed directly to dbt's --vars option.
+        flat_vars = isinstance(data, dict) and 'vars' not in data and Path(path).stem.casefold() in {'vars', 'variables'}
+        if flat_vars:
+            for name in data:
+                self.variable(name, path, 1)
+        if not flat_vars:
+            visit(data, path != 'dbt_project.yml')
+
+    @staticmethod
+    def dependency_scopes(data: object, locals_: set[Path]) -> Iterator[str]:
+        if not isinstance(data, dict):
+            return
+        for group in ('projects', 'packages'):
+            entries = data.get(group)
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get('name')
+                if name is None and isinstance(registry := item.get('package'), str):
+                    name = registry.rsplit('/', 1)[-1]
+                if name is None and isinstance(local := item.get('local'), str):
+                    locals_.add(Path(local))
+                if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
+                    yield name
+
+    def discover(self) -> None:
+        roots = {kind: self.roots(*settings) for kind, settings in _PATH_DEFAULTS.items()}
+        root_kinds: dict[Path, set[str]] = defaultdict(set)
+        for kind, directories in roots.items():
+            for directory in directories:
+                root_kinds[directory].add(kind)
+        docs_roots = (set(self.roots('docs-paths', 'models')) if 'docs-paths' in self.config else
+                      set(root_kinds) | set(self.roots('function-paths', 'functions')))
+        ignored = DbtIgnore(self.project, self.drafts, warn=self.warn)
+        try:
+            paths = set(self.project.paths(ignore_directory=ignored.git_ignored))
+        except DbtError as exc:
+            self.warn(str(exc))
+            paths = set()
+        if len(self.drafts) > _MAX_RESOURCES:
+            self.warn("Too many dbt drafts; new draft-only files were omitted.")
+        else:
+            paths.update(self.drafts)
+        nested = {Path(p).parent for p in paths if p.endswith('/dbt_project.yml') and Path(p).as_posix() == p
+                  and not Path(p).is_absolute() and '..' not in Path(p).parts}
+        other_yaml = []
+        files: dict[str, list[str]] = defaultdict(list)
+        props = []
+        order = ("snapshot", "seed", "macro", "test", "analysis", "model")
+        for value in sorted(paths):
+            if value in {"dbt_project.yml", "vars.yml"}:
+                continue
+            path = Path(value)
+            suffix = path.suffix.lower()
+            if suffix not in {".sql", ".py", ".md", ".csv", ".yml", ".yaml"} or any(
+                    path.is_relative_to(ignore) for ignore in self.excluded):
+                continue
+            kinds = {kind: len(parent.parts) for parent in reversed(path.parents) for kind in root_kinds.get(parent, ())}
+            is_doc = suffix == '.md' and any(parent in docs_roots for parent in path.parents)
+            if not kinds and not is_doc and suffix not in {'.yml', '.yaml'}:
+                continue
+            if any(parent in nested for parent in path.parents):
+                continue
+            try:
+                if value != self.project.editable_path(value).relative_to(self.project.root).as_posix():
+                    raise DbtError(f"Use the canonical project-relative path: {value}")
+            except (DbtError, OSError) as exc:
+                self.warn(str(exc))
+                continue
+            if ignored.match_file(value):
+                continue
+            if suffix in {".yml", ".yaml"}:
+                (props if kinds else other_yaml).append(value)
+            elif is_doc:
+                files['doc'].append(value)
+            elif suffix == ".csv" and "seed" in kinds:
+                files["seed"].append(value)
+            elif suffix == ".py" and "model" in kinds:
+                files["model"].append(value)
+            elif suffix == ".sql":
+                kind = max((kind for kind in order if kind in kinds and kind != "seed"), key=kinds.get, default=None)
+                if kind and not (kind == 'test' and reserved_test_directory(path.parent, roots['test'])):
+                    files[kind].append(value)
+
+        self.properties_paths = tuple(props)
+        scopes = self.variable_scopes
+        scopes.add(self.package)
+        local_dependencies: set[Path] = set()
+        dependency_files = {'packages.yml', 'dependencies.yml', 'package-lock.yml'}
+        model_stems: dict[str, list[str]] = defaultdict(list)
+        for path in files["model"]:
+            model_stems[Path(path).stem].append(path)
+        claimed: set[str] = set()
+        model_specs = []
+        properties: dict[tuple[str, str], tuple[str, int, dict]] = {}
+        for path in props:
+            if (text := self.read(path)) is None:
+                continue
+            try:
+                data, node = _yaml_value(text, path)
+            except DbtError as exc:
+                self.warn(str(exc))
+                continue
+            self.yaml_variables(path, data)
+            if path in dependency_files:
+                scopes.update(self.dependency_scopes(data, local_dependencies))
+            if not isinstance(data, dict) or not isinstance(node, yaml.MappingNode):
+                self.warn(f'{path} must contain a YAML mapping.')
+                continue
+            self.add_sources(path, data, node)
+            self.description_ranges[path] = tuple(_descriptions(node, text))
+            self.add_consumers(path, data, node)
+            for item, mark in self.entries(data, node, "models", path):
+                name = item.get("name")
+                if not _resource_name(name):
+                    self.warn(f"{path}: model names must be literal strings.")
+                    continue
+                row = mark.start_mark.line if mark else 0
+                versions = list(self.entries(item, mark, "versions", path))
+                if not versions:
+                    versions = [(None, mark)]
+                latest = _version(item.get("latest_version"))
+                declared = {_version(version.get("v")) for version, _ in versions if version is not None} - {""}
+                if declared and not latest:
+                    if "latest_version" in item:
+                        self.warn(f"{path}: invalid latest_version on {name!r}.")
+                    latest = _latest(declared)
+                if latest and latest not in declared:
+                    self.warn(f"{path}: latest_version {latest!r} for {name!r} is not declared.")
+                for spec, _ in versions:
+                    version = _version(spec.get("v")) if spec is not None else ""
+                    if spec is not None and not version:
+                        self.warn(f"{path}: invalid version on {name!r}.")
+                        continue
+                    defined = spec.get("defined_in", f"{name}_v{version}") if spec is not None else name
+                    model = self.find_model(defined, path, model_stems)
+                    if model is None and spec is not None and "defined_in" not in spec and version == latest:
+                        model = self.find_model(name, path, model_stems)
+                    if model is None:
+                        self.warn(f"{path}: no unique file for model {name!r} (defined in {defined!r}).")
+                        continue
+                    if model in claimed:
+                        self.warn(f"{path}: multiple model declarations claim {model}.")
+                    claimed.add(model)
+                    if self.enabled(spec or {}, path, self.enabled(item, path)):
+                        if len(model_specs) < _MAX_RESOURCES:
+                            model_specs.append((model, name, path, row, version, latest, item, spec or {}))
+                        else:
+                            self.warn("dbt resource limit exceeded; some model versions were omitted.")
+
+            for group, kind in (("seeds", "seed"), ("snapshots", "snapshot"), ("analyses", "analysis"),
+                                ("data_tests", "test"), ("tests", "test")):
+                for item, mark in self.entries(data, node, group, path):
+                    name = item.get("name")
+                    if not _resource_name(name):
+                        self.warn(f"{path}: {kind} names must be literal strings.")
+                        continue
+                    row = mark.start_mark.line if mark else 0
+                    if kind == "snapshot" and "relation" in item:
+                        if not self.enabled(item, path):
+                            continue
+                        relation = item["relation"]
+                        calls = ()
+                        if isinstance(relation, str) and len(relation) <= 8192:
+                            # YAML-decoded relation expressions are dependencies, not editable SQL spans.
+                            calls = template_calls(relation if _OPEN.search(relation) else "{{ " + relation + " }}")
+                        else:
+                            self.warn(f"{path}: invalid relation on snapshot {name!r}.")
+                        self.add(kind, name, path, row=row, columns=_columns(item), calls=calls)
+                    elif (kind, name) not in properties:
+                        properties[kind, name] = path, row, item
+                    else:
+                        self.warn(f"{path}: multiple properties entries for {kind} {name!r}.")
+
+        scanned: dict[str, tuple[DbtCall, ...]] = {}
+        base_columns: dict[int, tuple[ColumnDef, ...]] = {}
+        for model, name, props_path, row, version, latest, item, spec in model_specs:
+            if not spec.get("columns"):
+                # Versions normally inherit the same declared column metadata.
+                columns = base_columns.get(id(item))
+                if columns is None:
+                    columns = base_columns[id(item)] = _columns(item)
+            else:
+                columns = _columns(item, spec)
+            if model not in scanned:
+                scanned[model] = self.file_calls(model)
+            self.add("model", name, model, version=version, latest=latest, props=(props_path, row),
+                     columns=columns, calls=scanned[model])
+        for path in files["model"]:
+            if path not in claimed:
+                name = Path(path).stem
+                if _resource_name(name):
+                    self.add("model", name, path, calls=self.file_calls(path))
+
+        for path in files["seed"]:
+            name = Path(path).stem
+            props_path, row, item = properties.get(("seed", name), ("", 0, {}))
+            if _resource_name(name) and self.enabled(item, props_path):
+                header = self.seed_header(path, item, roots["seed"])
+                described = {col.name: col for col in _columns(item)}
+                columns = tuple(described.get(col, ColumnDef(col, "")) for col in header) or tuple(described.values())
+                self.add("seed", name, path, props=(props_path, row), columns=columns, columns_complete=bool(header))
+
+        for kind in ("macro", "doc", "snapshot", "test", "analysis"):
+            for path in files[kind]:
+                self.add_sql(kind, path, properties)
+
+        # Index standalone YAML after resources so an unrelated large file cannot displace model text.
+        for path in other_yaml:
+            if (text := self.read(path)) is None:
+                continue
+            try:
+                data, _ = _yaml_value(text, path)
+            except DbtError as exc:
+                self.warn(str(exc))
+                continue
+            self.yaml_variables(path, data)
+            if path in dependency_files:
+                scopes.update(self.dependency_scopes(data, local_dependencies))
+        # Only a confined, declared local dependency's project name identifies a package scope.
+        for directory in sorted(local_dependencies & nested):
+            path = (directory / 'dbt_project.yml').as_posix()
+            if (any(directory.is_relative_to(excluded) for excluded in self.excluded) or ignored.match_file(path)
+                    or (text := self.read(path)) is None):
+                continue
+            try:
+                name = _yaml_document(text, path)[0].get('name')
+            except DbtError as exc:
+                self.warn(str(exc))
+                continue
+            if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
+                scopes.add(name)
+        config = {} if ignored.match_file('dbt_project.yml') else self.config
+        # Never mine variable values for names. Project hooks outside vars remain useful hints.
+        self.yaml_variables('dbt_project.yml', {k: v for k, v in config.items() if k != 'vars'})
+        separate = None
+        try:
+            if 'vars.yml' in paths and not ignored.match_file('vars.yml'):
+                text = self.read('vars.yml')
+                if text is None:
+                    return
+                separate = _yaml(text, Path('vars.yml'), allow_empty=True)
+            self.variable_owner = _variable_owner(config, separate)
+        except DbtError as exc:
+            self.warn(str(exc))
+
+    def project_variables(self) -> None:
+        if self.variable_owner is None:
+            return
+        path, variables = self.variable_owner
+        scopes = self.variable_scopes
+        scopes.update(item.package for item in self.resources.values())
+        scopes.update(item.package for item in self.macros.values())
+        for name, value in variables.items():
+            if name == self.package and isinstance(value, dict):
+                for declared in value:
+                    self.variable(declared, path, 0)
+            elif name not in scopes or not isinstance(value, dict):
+                self.variable(name, path, 0)
+        # An inferred reference is not evidence that another package's var is in scope.
+        for name, value in variables.items():
+            if name in scopes and isinstance(value, dict):
+                if name in self.variables and self.variables[name][0] != 0:
+                    del self.variables[name]
+                if name != self.package:
+                    for declared in value:
+                        if declared in self.variables and self.variables[declared][0] != 0:
+                            del self.variables[declared]
+
+    def find_model(self, value: object, props: str, stems: Mapping[str, list[str]]) -> str | None:
+        try:
+            if not _resource_name(value):
+                return None
+            requested = self.project._path(value).relative_to(self.project.root)
+        except (DbtError, OSError):
+            return None
+        stem = requested.stem if requested.suffix.lower() in {".sql", ".py"} else requested.name
+        matches = stems.get(stem, ())
+        if len(matches) == 1 and requested.parent == Path(".") and requested.suffix.lower() not in {".sql", ".py"}:
+            return matches[0]
+        if requested.parent != Path("."):
+            parents = {requested.parent, Path(props).parent / requested.parent}
+            matches = [path for path in matches if Path(path).parent in parents]
+        if requested.suffix.lower() in {".sql", ".py"}:
+            matches = [path for path in matches if Path(path).suffix.lower() == requested.suffix.lower()]
+        local = [path for path in matches if Path(path).parent == Path(props).parent]
+        return local[0] if len(local) == 1 else matches[0] if len(matches) == 1 else None
+
+    def add_sources(self, path: str, data: dict, node: yaml.Node) -> None:
+        for source, mark in self.entries(data, node, "sources", path):
+            group = source.get("name")
+            if not _resource_name(group):
+                self.warn(f"{path}: source names must be literal strings.")
+                continue
+            source_enabled = self.enabled(source, path)
+            for table, table_mark in self.entries(source, mark, "tables", path):
+                name = table.get("name")
+                if not _resource_name(name):
+                    self.warn(f"{path}: source table names must be literal strings.")
+                    continue
+                if not self.enabled(table, path, source_enabled):
+                    continue
+                row = table_mark.start_mark.line if table_mark else mark.start_mark.line if mark else 0
+                self.add("source", name, path, row=row, source=group, columns=_columns(table),
+                         relation=self.source_relation(source, table, path))
+                self.add_tests(table, table_mark, path, ('source', (group, name), ''))
+
+    def add_consumers(self, path: str, data: dict, node: yaml.Node) -> None:
+        def add_metric(item, mark, semantic=''):
+            name = item.get('name')
+            if not _resource_name(name) or not self.enabled(item, path):
+                return
+            params = item.get('type_params', item)
+            inputs = []
+            if semantic and item.get('type', 'simple') == 'simple':
+                inputs.append(('semantic_model', (semantic,), ''))
+            if isinstance(params, dict):
+                for field, kind in (('measure', 'measure'), ('numerator', 'metric'), ('denominator', 'metric'),
+                                    ('base_metric', 'metric'), ('conversion_metric', 'metric')):
+                    if dep := _input_name(params.get(field)):
+                        inputs.append((kind, (dep,), ''))
+                conversion = params.get('conversion_type_params')
+                if isinstance(conversion, dict):
+                    for field in ('base_measure', 'conversion_measure'):
+                        if dep := _input_name(conversion.get(field)):
+                            inputs.append(('measure', (dep,), ''))
+                metrics = params.get('metrics', params.get('input_metrics', []))
+                if isinstance(metrics, list):
+                    inputs.extend(('metric', (dep,), '') for metric in metrics if (dep := _input_name(metric)))
+            if 'model' in item:
+                inputs.extend(self.literal_inputs([item['model']], path))
+            self.add('metric', name, path, row=mark.start_mark.line, inputs=inputs)
+
+        for item, mark in self.entries(data, node, 'exposures', path):
+            if _resource_name(item.get('name')) and self.enabled(item, path):
+                self.add('exposure', item['name'], path, row=mark.start_mark.line,
+                         inputs=self.literal_inputs(item.get('depends_on', []), path))
+        for item, mark in self.entries(data, node, 'semantic_models', path):
+            if not _resource_name(item.get('name')) or not self.enabled(item, path):
+                continue
+            key = self.add('semantic_model', item['name'], path, row=mark.start_mark.line,
+                           inputs=self.literal_inputs([item.get('model')], path))
+            if key:
+                for measure, place in self.entries(item, mark, 'measures', path):
+                    if name := _input_name(measure):
+                        self.measures[name].append(key)
+                        if measure.get('create_metric') is True:
+                            self.add('metric', name, path, row=place.start_mark.line,
+                                     inputs=[('semantic_model', (item['name'],), '')])
+        for item, mark in self.entries(data, node, 'metrics', path):
+            add_metric(item, mark)
+        for group in ('models', 'seeds', 'snapshots'):
+            for item, mark in self.entries(data, node, group, path):
+                if not _resource_name(item.get('name')) or not self.enabled(item, path):
+                    continue
+                owner = ('ref', (self.package, item['name']), '')
+                versions = list(self.entries(item, mark, 'versions', path))
+                if not versions:
+                    self.add_tests(item, mark, path, owner)
+                for spec, place in versions:
+                    if (version := _version(spec.get('v'))) and self.enabled(spec, path):
+                        self.add_tests(spec, place, path, (*owner[:2], version), inherited=(item, mark))
+                semantic = item.get('semantic_model')
+                if group == 'models' and (semantic is True or isinstance(semantic, dict)):
+                    name = semantic.get('name', item['name']) if isinstance(semantic, dict) else item['name']
+                    if _resource_name(name) and (not isinstance(semantic, dict) or self.enabled(semantic, path)):
+                        self.add('semantic_model', name, path, row=mark.start_mark.line, inputs=[owner])
+                        for metric, place in self.entries(item, mark, 'metrics', path):
+                            add_metric(metric, place, name)
+        for item, mark in self.entries(data, node, 'unit_tests', path):
+            if not (_resource_name(item.get('name')) and _resource_name(item.get('model')) and self.enabled(item, path)):
+                continue
+            model, rule = item['model'], item.get('versions')
+            if rule is None:
+                inputs = [('unit_models', (model,), '')]
+            elif (isinstance(rule, dict) and len(rule) == 1 and (mode := next(iter(rule))) in {'include', 'exclude'}
+                  and isinstance(rule[mode], list) and rule[mode] and all(_version(v) for v in rule[mode])):
+                versions = tuple(_version(v) for v in rule[mode])
+                inputs = ([('ref', (self.package, model), v) for v in versions] if mode == 'include' else
+                          [('unit_models', (model, *versions), '')])
+            else:
+                self.warn(f'{path}: unsupported model version selection for unit test.')
+                continue
+            inputs.extend(self.literal_inputs([entry.get('input') for entry, _ in
+                                               self.entries(item, mark, 'given', path) if entry.get('input') != 'this'], path))
+            self.add('unit_test', item['name'], path, row=mark.start_mark.line, inputs=inputs)
+
+    def literal_inputs(self, values: object, path: str) -> Iterator[tuple[str, tuple[str, ...], str]]:
+        if not isinstance(values, list):
+            self.warn(f'{path}: dynamic dependency list; lineage is partial.')
+            return
+        for value in values:
+            if isinstance(value, str) and len(value) <= 8192:
+                expression = value.strip()
+                if not _OPEN.search(expression):
+                    expression = '{{ ' + expression + ' }}'
+                tags = tuple(_tags(expression))
+                if len(tags) == 1:
+                    tag = tags[0]
+                    t = tag.tokens
+                    if (tag.start == 0 and tag.end == len(expression) and tag.closed and not tag.broken
+                            and tag.kind == '{' and len(t) >= 4 and t[0].text in {'ref', 'source', 'metric'}
+                            and t[1].text == '(' and t[-1].text == ')'):
+                        parsed = _static_call(t[0].text, t[2:-1])
+                        if parsed:
+                            args, kwargs, _ = parsed
+                            yield t[0].text, args, _version(next(iter(kwargs.values()))) if kwargs else ''
+                            continue
+            self.warn(f'{path}: nonliteral or unsupported dependency; lineage is partial.')
+
+    def add_tests(self, item: dict, mark: yaml.Node, path: str, owner: tuple,
+                  *, inherited: tuple[dict, yaml.Node] | None = None) -> None:
+        def tests(container, place, column=''):
+            for field in ('tests', 'data_tests'):
+                values, marks = container.get(field), _child(place, field)
+                if not isinstance(values, list) or not isinstance(marks, yaml.SequenceNode):
+                    continue
+                for value, loc in zip(values, marks.value):
+                    name, options = value, {}
+                    if isinstance(value, dict) and len(value) == 1:
+                        name, options = next(iter(value.items()))
+                        options = {} if options is None else options
+                    if not _resource_name(name) or not isinstance(options, dict) or not self.enabled(options, path):
+                        continue
+                    args = options.get('arguments', options)
+                    dependencies = [owner]
+                    if name == 'relationships' and isinstance(args, dict) and 'to' in args:
+                        dependencies.extend(self.literal_inputs([args['to']], path))
+                    label = options.get('name') or f"{name} on {'.'.join(owner[1])}{'.' + column if column else ''}"
+                    if owner[2] and _resource_name(label):
+                        label += f' (v{owner[2]})'
+                    if _resource_name(label):
+                        self.add('test', label, path, row=loc.start_mark.line, inputs=dependencies)
+
+        if inherited is not None:
+            base, base_mark = inherited
+            if not {'data_tests', 'tests'} & item.keys():
+                tests(base, base_mark)
+            columns = item.get('columns', [])
+            filters = ([entry for entry in columns if isinstance(entry, dict) and {'include', 'exclude'} & entry.keys()]
+                       if isinstance(columns, list) else [])
+            rule = filters[0] if len(filters) == 1 else {}
+            include = rule.get('include', '*') if len(filters) <= 1 and isinstance(columns, list) else None
+            exclude = rule.get('exclude', [])
+            if (include == '*' or isinstance(include, list)) and isinstance(exclude, list):
+                for col, place in self.entries(base, base_mark, 'columns', path):
+                    name = col.get('name')
+                    if _resource_name(name) and (include == '*' or name in include) and name not in exclude:
+                        tests(col, place, name)
+            else:
+                self.warn(f'{path}: unsupported version column selection; test lineage is partial.')
+        tests(item, mark)
+        for col, place in self.entries(item, mark, 'columns', path):
+            if _resource_name(col.get('name')):
+                tests(col, place, col['name'])
+
+    def source_relation(self, source: dict, table: dict, path: str) -> str:
+        parts = {"database": source.get("database"), "schema": source.get("schema", source["name"]),
+                 "identifier": table.get("identifier", table["name"])}
+        quoting = {}
+        for owner in (self.config, source, table):
+            policy = owner.get("quoting", {})
+            if not isinstance(policy, dict) or any(not isinstance(value, bool) for value in policy.values()):
+                self.warn(f"{path}: source quoting must use literal booleans.")
+                return ""
+            quoting.update(policy)
+        result = []
+        for key, value in parts.items():
+            if value is None and key == "database":
+                continue
+            if not _resource_name(value):
+                return ""
+            identifier = quote_identifier(value) if quoting.get(key, True) else value
+            if len(relation_parts(identifier, dialect=self.dialect) or ()) != 1:
+                return ""
+            result.append(identifier)
+        return ".".join(result)
+
+    def seed_header(self, path: str, item: dict, roots: tuple[Path, ...]) -> tuple[str, ...]:
+        text = self.read(path)
+        if text is None:
+            return ()
+        settings = self.config.get("seeds")
+        delimiter = ","
+        if isinstance(settings, dict):
+            relative = Path(path)
+            root = max((root for root in roots if relative.is_relative_to(root)), key=lambda root: len(root.parts))
+            for part in (self.package, *relative.relative_to(root).with_suffix("").parts):
+                delimiter = settings.get("+delimiter", delimiter)
+                settings = settings.get(part)
+                if not isinstance(settings, dict):
+                    break
+            if isinstance(settings, dict):
+                delimiter = settings.get("+delimiter", delimiter)
+        if isinstance(item.get("config"), dict):
+            delimiter = item["config"].get("delimiter", delimiter)
+        if not isinstance(delimiter, str) or len(delimiter) != 1:
+            self.warn(f"{path}: seed delimiter is not a literal character.")
+            return ()
+        try:
+            sample = io.StringIO(text[:65_537], newline="")
+            header = next(csv.reader(sample, delimiter=delimiter, strict=True), [])
+            if sample.tell() >= 65_536 and len(text) > 65_536:
+                raise csv.Error("seed header exceeds the analysis limit")
+        except (TypeError, csv.Error):
+            self.warn(f"{path}: cannot parse the seed CSV header.")
+            return ()
+        if (len(header) > 2_000 or not all(_resource_name(name) for name in header)
+                or len(set(header)) != len(header)):
+            self.warn(f"{path}: invalid or duplicate seed column names.")
+            return ()
+        return tuple(header)
+
+    def file_calls(self, path: str) -> tuple[DbtCall, ...]:
+        if Path(path).suffix.lower() != ".sql" or (text := self.read(path)) is None:
+            return ()
+        return tuple(_calls(self.sql_tags(path, text)))
+
+    def sql_tags(self, path: str, text: str) -> tuple[_Tag, ...]:
+        try:
+            return tuple(_tags(text, strict=True))
+        except DbtError as exc:
+            self.warn(f"{path}: {exc} Dependencies may be incomplete.")
+            return tuple(_tags(text))
+
+    def add_sql(self, kind: str, path: str, properties: Mapping[tuple[str, str], tuple[str, int, dict]]) -> None:
+        text = self.read(path)
+        if text is None:
+            return
+        tags = self.sql_tags(path, text)
+        decls = sorted(_declarations(tags), key=lambda item: item.start)
+        newlines = [match.end() for match in re.finditer(r"\r\n?|\n", text)] if decls else []
+        if kind in {'macro', 'doc'}:
+            closing = {tag.start for tag in tags if tag.kind == '%' and tag.tokens and
+                       tag.tokens[0].text in {'endmacro', 'enddocs'}}
+            for decl in decls:
+                if decl.kind == ('docs' if kind == 'doc' else 'macro') and decl.body_end in closing:
+                    row = bisect_right(newlines, decl.name_span[0])
+                    symbol = kind, decl.name
+                    if symbol in self.symbols:
+                        self.symbols[symbol] = None
+                        if kind == 'macro':
+                            self.macros.pop((self.package, decl.name), None)
+                        self.warn(f'{path}: ambiguous {kind} {decl.name!r}.')
+                    elif key := self.add(kind, decl.name, path, row=row):
+                        self.symbols[symbol] = self.resources[key]
+                        self.symbol_columns[key] = decl.name_span[0] - (newlines[row - 1] if row else 0)
+                        if kind == 'macro':
+                            self.add_macro(decl.name, self.package, path, row)
+            return
+        calls = tuple(_calls(tags))
+        starts = [call.start for call in calls]
+        matching = [decl for decl in decls if decl.kind == kind]
+        for decl in matching:
+            props_path, row, item = properties.get((kind, decl.name), ("", 0, {}))
+            if self.enabled(item, props_path):
+                lo = bisect_left(starts, decl.body_start)
+                hi = bisect_left(starts, decl.body_end)
+                self.add(kind, decl.name, path, row=bisect_right(newlines, decl.start), props=(props_path, row),
+                         columns=_columns(item), calls=calls[lo:hi])
+        if not matching:
+            name = Path(path).stem
+            props_path, row, item = properties.get((kind, name), ("", 0, {}))
+            if _resource_name(name) and self.enabled(item, props_path):
+                self.add(kind, name, path, props=(props_path, row), columns=_columns(item), calls=calls)
+
+    def add_macro(self, name: str, package: str, path: str = "", row: int = 0) -> None:
+        if len(self.macros) < _MAX_RESOURCES:
+            self.macros.setdefault((package, name), DbtMacro(name, package, path, row))
+        else:
+            self.warn("dbt macro limit exceeded; some macros were omitted.")
+
+    def artifact(self, settings: DbtTargetSettings | None) -> dict[str, tuple[str, ...]]:
+        if not self.package:
+            return {}
+        target = directory = None
+        try:
+            if settings is not None:
+                target = settings.resolve(self.project.root, self.config, for_artifacts=True)
+            directory = _artifact_directory(self.config, target)
+            value = _load_manifest(directory, self.project._path, self.package, target)
+            if not value:
+                return {}
+            manifest_project = value.get("metadata", {}).get("project_name")
+        except (DbtError, OSError, ValueError, RecursionError) as exc:
+            hint = f" {target.compile_hint(directory)}" if target and directory is not None else ""
+            self.warn(f"Artifact ignored: {str(exc)[:350]}{hint}")
+            return {}
+
+        live: dict[tuple[str, str, str, str, str], list[str]] = defaultdict(list)
+        for item in self.resources.values():
+            live[_identity(item)].append(item.key)
+        ids = {}
+        external = []
+        malformed = False
+        collections = {'nodes': _NODE_KINDS, 'sources': {'source'}, 'exposures': {'exposure'},
+                       'metrics': {'metric'}, 'semantic_models': {'semantic_model'}, 'unit_tests': {'unit_test'}}
+        for group, permitted in collections.items():
+            entries = value.get(group, {})
+            if not isinstance(entries, dict):
+                malformed = True
+                continue
+            for uid, node in entries.items():
+                if not isinstance(node, dict):
+                    malformed = True
+                    continue
+                kind = node.get('resource_type', next(iter(permitted)) if len(permitted) == 1 else '')
+                if not isinstance(kind, str) or kind not in permitted:
+                    continue
+                package, name = node.get("package_name"), node.get("name")
+                source = node.get("source_name") if kind == "source" else ""
+                node_version = _version(node.get("version")) if kind == "model" else ""
+                latest = _version(node.get("latest_version")) if node_version else ""
+                if (not isinstance(package, str) or not _IDENTIFIER.fullmatch(package) or not _resource_name(name) or
+                        kind == "source" and not _resource_name(source) or
+                        kind == "model" and node.get("version") is not None and not node_version):
+                    malformed = True
+                    continue
+                qualified = f"{kind}.{package}." + (source + "." if source else "") + name
+                if node_version:
+                    qualified += f".v{node_version}"
+                # dbt's tests include a digest in their IDs, unlike relation nodes.
+                if kind == 'unit_test' and _resource_name(node.get('model')):
+                    qualified = f"unit_test.{package}.{node['model']}.{name}"
+                if node.get('unique_id', uid) != uid or not (uid == qualified or kind == 'test' and uid.startswith(qualified + '.')):
+                    malformed = True
+                    continue
+                config = node.get("config", {})
+                if not isinstance(config, dict):
+                    malformed = True
+                    continue
+                if config.get("enabled") is False:
+                    continue
+                if package == self.package:
+                    matching = live.get((kind, package, source, name, node_version), ())
+                    if len(matching) == 1:
+                        ids[uid] = matching[0]
+                    continue  # Never reintroduce deleted/renamed local resources or stale edges.
+                if len(self.resources) + len(external) >= _MAX_RESOURCES:
+                    self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
+                    continue
+                relation = node.get("relation_name")
+                parts = relation_parts(relation, dialect=self.dialect) if _resource_name(relation) else None
+                if not parts or config.get("materialized") == "ephemeral":
+                    relation = ""
+                elif self.dialect == "postgres" and (database := node.get("database")):
+                    # Do not match a relation from another database to a local schema.table.
+                    if not _resource_name(database) or len(parts) == 1 or len(parts) == 3 and parts[0] != database:
+                        relation = ""
+                    elif len(parts) == 2:
+                        relation = quote_identifier(database) + "." + relation
+                item = DbtResource(uid, kind, name, package=package, version=node_version, source=source,
+                                   columns=_columns(node), relation=relation, latest_version=latest)
+                external.append((item, node.get("depends_on")))
+
+        # Older/minimal artifacts may not name the root project. Only accept them
+        # when a node independently matches the live local project namespace.
+        if manifest_project is None and not ids:
+            self.warn("Artifact ignored: manifest.json has no matching local project metadata.")
+            return {}
+        for item, _ in external:
+            self.resources[item.key] = item
+            ids[item.key] = item.key
+        edges = {}
+        total_edges = 0
+        for item, depends in external:
+            if depends is None:
+                continue
+            if not isinstance(depends, dict) or not isinstance(depends.get("nodes", []), list):
+                malformed = True
+                continue
+            targets = {}
+            for uid in depends.get("nodes", []):
+                if isinstance(uid, str) and uid in ids and ids[uid] not in targets:
+                    if total_edges >= _MAX_EDGES:
+                        self.warn("dbt dependency edge limit exceeded; some artifact edges were omitted.")
+                        break
+                    targets[ids[uid]] = None
+                    total_edges += 1
+            if targets:
+                edges[item.key] = tuple(targets)
+
+        macros = value.get("macros", {})
+        if isinstance(macros, dict):
+            for uid, entry in macros.items():
+                if not isinstance(entry, dict):
+                    malformed = True
+                    continue
+                package, name = entry.get("package_name"), entry.get("name")
+                if (not isinstance(package, str) or not _IDENTIFIER.fullmatch(package) or not isinstance(name, str)
+                        or not _IDENTIFIER.fullmatch(name) or uid != f"macro.{package}.{name}"
+                        or entry.get("unique_id", uid) != uid or entry.get("resource_type", "macro") != "macro"):
+                    malformed = True
+                    continue
+                if package != self.package:
+                    self.add_macro(name, package)
+        else:
+            malformed = True
+        if malformed:
+            self.warn("Some invalid dbt manifest entries were ignored.")
+        return edges

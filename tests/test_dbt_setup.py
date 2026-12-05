@@ -9,13 +9,13 @@ import httpx
 import pytest
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
-from pugtui.ai import client
-from pugtui.dbt import DbtError, DbtProject
-from pugtui.dbt_setup import SetupInput, plan_scaffold, write_scaffold
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt_setup import DbtSetupScreen
-from pugtui.tui.session import Session
+from datapug.ai import client
+from datapug.dbt import DbtError, DbtProject
+from datapug.dbt_setup import SetupInput, plan_scaffold, write_scaffold
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug.tui.session import Session
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_NAME
 
 
@@ -72,7 +72,7 @@ def test_setup_with_d1_keeps_secure_credentials_out_of_advice_and_requires_appro
     session.update_settings(ai_auto_accept=True)
 
     async def interview() -> None:
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(120, 42)) as pilot:
             app.action_settings()
             await pilot.pause()

@@ -6,11 +6,11 @@ from pathlib import Path
 import pytest
 from textual.widgets import Button, Input, Select, Static, TextArea
 
-from pugtui.ai.client import AIConfig, AIError
-from pugtui.dbt_create import ArtifactFolder
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtCreateScreen
-from pugtui.tui.session import Session
+from datapug.ai.client import AIConfig, AIError
+from datapug.dbt_create import ArtifactFolder
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtCreateScreen
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
@@ -26,7 +26,7 @@ from tests.test_native_tui import async_test
 async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, model_dir, destination, relative, body):
     root = project(tmp_path, model_path=model_dir)
     session = workspace(tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         node = tree_node(tree.root, ("action", action))
@@ -68,7 +68,7 @@ async def test_existing_file_survives_failed_create_and_cancel(tmp_path):
     root = project(tmp_path)
     existing = put(root, "models/payments.sql", "-- authored elsewhere\r\n")
     original = existing.read_bytes()
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         active = app._document_identity
@@ -97,7 +97,7 @@ async def test_stale_create_dialog_cannot_write(tmp_path, monkeypatch, change):
     other.mkdir()
     other_root = project(other)
     session = workspace(tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "new-file"))
@@ -145,7 +145,7 @@ async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, pa
     note = put(root, "quality/checks/daily/note.md", "notes")
     test_file = put(root, "quality/checks/daily/prior.sql", "select 0")
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         actions = tree_node(tree.root, "actions")
@@ -203,8 +203,8 @@ async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parq
         on_usage("request", None)
         return "{% macro proposed() %}1{% endmacro %}" if kind == "macro" else "select 1 as proposed"
 
-    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
-    app = PugTUIApp(session)
+    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
+    app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         for index, (kind, folder) in enumerate((("model", "warehouse/core"), ("test", "checks/sql"),
@@ -251,8 +251,8 @@ async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, cha
         finished.set()
         return "select 'obsolete'"
 
-    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
-    app = PugTUIApp(session)
+    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
+    app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         before = set(root.rglob("*"))
@@ -310,8 +310,8 @@ async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_pat
         calls.append(path)
         return "{% macro picked() %}1{% endmacro %}"
 
-    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
-    app = PugTUIApp(session)
+    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
+    app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         form = await open_folder(app, pilot, tree, "macro", "lib/macros")
@@ -348,13 +348,13 @@ async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_pat
 async def test_folder_ai_errors_preserve_manual_draft(tmp_path, monkeypatch):
     root = project(tmp_path)
     session = workspace(tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     errors = [AIError("The generated file does not define a dbt macro."), RuntimeError("private provider details")]
 
     async def generate(*args, **kwargs):
         raise errors.pop(0)
 
-    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
+    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         form = await open_folder(app, pilot, tree, "macro", "macros")
@@ -395,8 +395,8 @@ async def test_actions_new_model_ai_uses_manual_root_resolution(tmp_path, monkey
         calls.append((kind, path))
         return "select 1 as nightly"
 
-    monkeypatch.setattr("pugtui.tui.dbt.generate_dbt_artifact", generate)
-    app = PugTUIApp(session)
+    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
+    app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         for filename, expected in (("warehouse/marts/nightly", "warehouse/marts/nightly.sql"),
@@ -427,7 +427,7 @@ async def test_reserved_test_tree_and_manual_unit_fixture_editor(tmp_path):
     put(root, 'models/report.sql', "select * from {{ ref('raw') }}")
     for group in ('fixtures', 'generic', 'sub/fixtures'):
         put(root, f'custom/checks/{group}/note.md', 'authored')
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(130, 50)) as pilot:
         tree = await open_home(app, pilot, root)
         for group in ('generic', 'fixtures'):
@@ -462,8 +462,8 @@ async def test_ai_attachment_revalidates_target_and_edited_literal_refs(tmp_path
         seen.append(attachment)
         return "select id from {{ ref('missing') }} where id is null"
 
-    monkeypatch.setattr('pugtui.tui.dbt.generate_dbt_artifact', generate)
-    app = PugTUIApp(session)
+    monkeypatch.setattr('datapug.tui.dbt.generate_dbt_artifact', generate)
+    app = DataPugApp(session)
     async with app.run_test(size=(130, 50)) as pilot:
         tree = await open_home(app, pilot, root)
         form = await open_folder(app, pilot, tree, 'test', 'tests')

@@ -3,9 +3,9 @@ import asyncio
 
 import pytest
 
-from pugtui.completion.engine import complete
-from pugtui.sql import SchemaContext
-from pugtui.tui.app import PugTUIApp
+from datapug.completion.engine import complete
+from datapug.sql import SchemaContext
+from datapug.tui.app import DataPugApp
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, workspace
@@ -44,7 +44,7 @@ async def accept_case(app, pilot, key):
 def test_custom_accept_edits_and_revisits_shifted_fields(tmp_path, key):
     session = workspace(tmp_path)
     session.update_settings(completion_keys={'completion_accept': key})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     doc = '-- keep\r\nSELECT casXYZ AS untouched'
 
     async def scenario():
@@ -73,7 +73,7 @@ def test_custom_accept_edits_and_revisits_shifted_fields(tmp_path, key):
 def test_stale_snippet_cannot_capture_ordinary_tab(tmp_path, cancel):
     session = workspace(tmp_path)
     session.update_settings(completion_keys={'completion_toggle': 'ctrl+g'})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     original = 'SELECT cas_suffix'
 
     async def scenario():
@@ -115,7 +115,7 @@ def test_dbt_snippet_preserves_authored_template_and_undo(tmp_path):
     path = 'models/report.sql'
     doc = "SELECT cas_old\nFROM {{ ref('base') }} AS b"
     put(home, path, doc)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
 
     async def scenario():
         async with app.run_test(size=(145, 50)) as pilot:

@@ -1,10 +1,10 @@
 """Token-level field inspection is a display proof, not a navigation or rename binding."""
 import pytest
 
-from pugtui.dbt_analysis import analyze_file, analyze_native_sql
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.sql import ColumnDef, SchemaContext, TableDef
+from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import project, put
 
 
@@ -25,7 +25,7 @@ def hints(sql, dialect='postgres', schema=SCHEMA, *, index=None):
             continue
         assert 0 <= item.column_reference_start <= item.start < item.end <= len(sql)
         assert item.definition is None and not (item.alias or item.resource_key or item.catalog_name)
-        assert '__pugtui_relation_' not in item.text and '__missing_field' not in item.text
+        assert '__datapug_relation_' not in item.text and '__missing_field' not in item.text
         assert item.title and item.note and item.note in item.text
         assert item.start not in fields
         fields[item.start] = item

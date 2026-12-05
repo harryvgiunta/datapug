@@ -5,10 +5,10 @@ import stat
 
 import pytest
 
-from pugtui.dbt import DbtError
-from pugtui.dbt_edits import DbtDraft, save_dbt_drafts
-from pugtui.dbt_files import DbtFile, DbtFiles
-from pugtui.dbt_rename import apply_rename, plan_rename
+from datapug.dbt import DbtError
+from datapug.dbt_edits import DbtDraft, save_dbt_drafts
+from datapug.dbt_files import DbtFile, DbtFiles
+from datapug.dbt_rename import apply_rename, plan_rename
 from tests.test_dbt_exchange import project, put
 
 
@@ -157,7 +157,7 @@ def test_successful_save_and_rename_keep_bom_and_mode_and_remove_backups(tmp_pat
     apply_rename(files, plan)
     new = root / plan.new_path
     assert new.read_bytes() == expected and stat.S_IMODE(new.stat().st_mode) == mode
-    assert not model.exists() and not list(root.rglob('.pugtui-*'))
+    assert not model.exists() and not list(root.rglob('.datapug-*'))
 
 
 def test_missing_read_only_guard_is_not_created_and_detects_intervening_creation(tmp_path, monkeypatch):

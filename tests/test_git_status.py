@@ -7,9 +7,9 @@ import subprocess
 
 import pytest
 
-from pugtui import dbt_git
-from pugtui.dbt import DbtError
-from pugtui.dbt_git import GitChange, create_git_branch, git_change_diff, git_status
+from datapug import dbt_git
+from datapug.dbt import DbtError
+from datapug.dbt_git import GitChange, create_git_branch, git_change_diff, git_status
 
 
 def put(root, name, text):

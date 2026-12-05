@@ -4,10 +4,10 @@ import json
 import pytest
 import yaml
 
-from pugtui.dbt_profiles import DbtTargetSettings
-from pugtui.formatting import DEFAULT_FORMATTING
-from pugtui.sql import SchemaContext
-from pugtui.tui.dbt_maintenance_plan import build_maintenance_plan
+from datapug.dbt_profiles import DbtTargetSettings
+from datapug.formatting import DEFAULT_FORMATTING
+from datapug.sql import SchemaContext
+from datapug.tui.dbt_maintenance_plan import build_maintenance_plan
 from tests.test_dbt_exchange import project, put
 
 

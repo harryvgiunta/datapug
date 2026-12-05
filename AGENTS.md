@@ -1,16 +1,17 @@
-# PUGTUI — repository guide
+# DataPug — repository guide
 
 ## Product and boundaries
 
-PUGTUI is the PostgreSQL-first Textual terminal IDE forked from anyql.
+DataPug is the PostgreSQL-first Textual terminal IDE forked from anyql.
 The user explicitly replaced the former query DSL and expression compiler with
 **native PostgreSQL SQL**, retaining **native DuckDB SQL only for local Parquet**.
 The user subsequently authorized **Cloudflare D1 with native SQLite SQL**. These
 are the only three source types. Do not restore the old DSL, compiler, generic
 adapters, compatibility matrices, demos or a local SQLite-file source.
 
-The Python package, public command, project and storage namespace are `pugtui`.
-Use `PUGTUI` for the display name. Preserve original MIT attribution. The source checkout at
+The repository, Python distribution, import package, CLI and storage namespace are `datapug`.
+Use `DataPug` for display and `DATAPUG_` for environment variables. Do not introduce aliases for a former name.
+Preserve original MIT attribution. The source checkout at
 `C:/tmp/anyql` is independent and must not be modified by work in this fork.
 
 - The TUI is the application: no browser, HTTP application server or login system.
@@ -29,12 +30,12 @@ Use `PUGTUI` for the display name. Preserve original MIT attribution. The source
 
 ## Architecture
 
-- `pugtui/sql.py`: immutable schema/function metadata, lossless SQL lexer, statement
+- `datapug/sql.py`: immutable schema/function metadata, lossless SQL lexer, statement
   boundaries and local function expansion. This is not a server SQL parser or
   schema/type validator. Keep native PostgreSQL, DuckDB and D1 SQLite syntax untouched
   except explicit local template expansion. Source-bound lexical rules cover comments,
   quoting, dollar bodies, rule actions, BEGIN ATOMIC routines and SQLite trigger bodies.
-- `pugtui/completion/`: completion-only tolerant scope analysis, immutable proposal
+- `datapug/completion/`: completion-only tolerant scope analysis, immutable proposal
   models, native syntax/signature aids and bounded candidate ranking. Never reuse
   this inferred model to execute or validate runtime SQL. Respect active statement,
   CTE/derived/local-function fields, alias shadowing and legal correlation; unknown
@@ -42,28 +43,28 @@ Use `PUGTUI` for the display name. Preserve original MIT attribution. The source
   except native grammar expressions which do not appear in server catalogs.
   Popup and explorer edits share these scope rules and physical table identities;
   do not reintroduce Session's retired global completion lists or alias helpers.
-- `pugtui/engine/datasources.py`: PostgreSQL connections, safe errors and catalog-only
+- `datapug/engine/datasources.py`: PostgreSQL connections, safe errors and catalog-only
   metadata, including native types, paired composite foreign keys and routine
   signatures/output columns. Discovery never scans user rows or executes routines.
   Session schema capture must not acquire the execution lock or wait on database I/O.
-- `pugtui/engine/parquet.py`: validated canonical local file identity and lazy DuckDB
+- `datapug/engine/parquet.py`: validated canonical local file identity and lazy DuckDB
   view, locked external-access configuration.
-- `pugtui/engine/d1api.py`: fixed-origin Cloudflare HTTP client, canonical database
+- `datapug/engine/d1api.py`: fixed-origin Cloudflare HTTP client, canonical database
   identity, metadata-only schema/FKs, bounded responses and read-only EXPLAIN guards.
   No automatic retries; cancellation/timeout cannot guarantee remote rollback.
-- `pugtui/engine/execute.py`: one native statement, bounded Python result buffers,
+- `datapug/engine/execute.py`: one native statement, bounded Python result buffers,
   deadlines, cancellation, read-only tools, quoted registered-table sampling.
-- `pugtui/tui/session.py`: source-scoped functions/history/workspace/schema/cache,
+- `datapug/tui/session.py`: source-scoped functions/history/workspace/schema/cache,
   native Run and offline expanded-SQL preview. Successful DDL refreshes native
   metadata in the worker; metadata/autosave failure must not relabel executed SQL
   as failed. Earlier successful statements are not implicitly rolled back.
-- `pugtui/tui/app.py` and widgets: retained workspace/pages/results/functions/AI,
+- `datapug/tui/app.py` and widgets: retained workspace/pages/results/functions/AI,
   consuming Session rather than reimplementing SQL semantics. Completion uses
   cached metadata only; no synchronous I/O per keystroke.
-- `pugtui/ai/`: bounded OpenAI-compatible client, native SQL context and guarded tools.
+- `datapug/ai/`: bounded OpenAI-compatible client, native SQL context and guarded tools.
   `ai/sql_completion.py` is a separate, tool-free inline proposal request using the
   same configured transport. It sends no sampled/cache values or unrelated pages.
-- `pugtui/storage.py`, `pugtui/credentials.py`: atomic durable JSON plus OS-native keyring.
+- `datapug/storage.py`, `datapug/credentials.py`: atomic durable JSON plus OS-native keyring.
 
 There is no independent compilation dialect: the source determines SQL. Session
 `compile()` returns a RunOutcome containing expanded native SQL without execution.
@@ -152,7 +153,7 @@ quote/suffix preservation, existing-call parenthesis behavior and single-step un
 Signature help and scrollable details must not steal focus; Alt+Up/Down scroll them.
 Keep arbitrary model/driver errors and provider credentials out of status surfaces.
 
-Configuration is isolated under `~/.pugtui` or `PUGTUI_DATA_DIR`; explicit Session
+Configuration is isolated under `~/.datapug` or `DATAPUG_DATA_DIR`; explicit Session
 `data_dir` wins. Do not load/migrate original anyql files. PostgreSQL passwords,
 D1 tokens and AI keys persist only in the OS-native keyring; JSON holds references.
 Remember-off remains session-only across later preference/function saves. Never
@@ -183,7 +184,7 @@ No seed schema/data. `.env.postgres` is private; build context excludes secrets.
 ## Commands and verification
 
 - `uv sync --locked`
-- `uv run pugtui`
+- `uv run datapug`
 - `uv run pytest -q`
 - `uv build`
 - `docker compose --env-file .env.postgres up -d --build` (optional local database)
@@ -191,7 +192,7 @@ No seed schema/data. `.env.postgres` is private; build context excludes secrets.
 Use the project `.venv`, dependency declarations in `pyproject.toml` and `uv.lock`.
 Do not add alternate dependency records, linters, formatters, browser automation
 or a server. Real UI verification uses Textual `App.run_test()`/Pilot against real
-native engine sources. PostgreSQL tests accept `PUGTUI_TEST_POSTGRES_DSN` for an
+native engine sources. PostgreSQL tests accept `DATAPUG_TEST_POSTGRES_DSN` for an
 isolated test database. Generate tiny temporary Parquet files at runtime; never
 bundle production data, synthetic demo databases or SQL examples.
 D1 tests use the actual HTTP adapter with a test-only Cloudflare envelope harness

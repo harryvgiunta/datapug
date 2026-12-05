@@ -4,11 +4,11 @@ import asyncio
 import pytest
 from textual.widgets import Button, Input, Select, Static
 
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_move import apply_file_move, plan_file_move
-from pugtui.dbt_run import DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_move import apply_file_move, plan_file_move
+from datapug.dbt_run import DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put, source
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
@@ -21,7 +21,7 @@ async def test_move_open_python_model_retargets_autosave_and_saved_page(tmp_path
     text = "def model(dbt, session):\r\n    return dbt.ref('responses')\r\n"
     original = put(root, old, "\ufeff" + text)
     session = workspace(tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", old))
@@ -63,7 +63,7 @@ async def test_move_from_query_refuses_late_collision_and_leaves_query_alone(tmp
     old = "transform/core/votes.sql"
     new = "transform/core/review/votes.sql"
     original = put(root, old, "select 1 as votes\n")
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         page = app._document_identity
@@ -99,7 +99,7 @@ async def test_move_discards_converted_view_without_writing_it(tmp_path, round_t
     old, new = "models/orders.sql", "models/survey/orders.sql"
     template = "select * from {{ source('landing', 'orders') }}\n"
     original = put(root, old, template)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", old))
@@ -129,7 +129,7 @@ async def test_move_preserves_mixed_file_bytes_and_clean_native_undo(tmp_path, n
     path = "models/activity.sql"
     original = put(root, path, "\ufeff-- original\r\nselect * from raw.orders\n")
     content = original.read_bytes()
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -157,7 +157,7 @@ async def test_move_refuses_edited_sql_preview_and_keeps_template_as_project_inp
     path = "models/activity.sql"
     template = "select * from {{ source('landing', 'orders') }}\n"
     original = put(root, path, template)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -183,7 +183,7 @@ async def test_moving_source_yaml_keeps_consumer_preview_stale_and_reversible(tm
     path = "models/activity.sql"
     template = "select * from {{ source('landing', 'orders') }}\n"
     original = put(root, path, template)
-    app = PugTUIApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace"))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace"))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -217,9 +217,9 @@ async def test_moved_project_retains_report_without_jump_or_rerun(tmp_path, monk
         calls.append((self.selector, self.verb))
         return DbtRunResult(0, (DbtNodeResult("model.demo.activity", "success", "", path),))
 
-    monkeypatch.setattr("pugtui.tui.app.prepare_dbt_run", prepare)
+    monkeypatch.setattr("datapug.tui.app.prepare_dbt_run", prepare)
     monkeypatch.setattr(DbtRun, "execute", execute)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -250,11 +250,11 @@ async def test_move_picker_prunes_ignored_subtree_before_entry_limit(tmp_path, m
     put(root, ".gitignore", "models/generated/\n")
     for i in range(12):
         put(root, f"models/generated/model{i}.sql", "select 2\n")
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", visible))
-        monkeypatch.setattr("pugtui.dbt_files._TREE_LIMIT", 8)
+        monkeypatch.setattr("datapug.dbt_files._TREE_LIMIT", 8)
         await select(tree, pilot, ("action", "dbt-move-model"))
         assert app.screen.query_one(Select).value == visible
 
@@ -265,7 +265,7 @@ async def test_move_refuses_stale_link_from_another_source_workspace(tmp_path, p
     path = "models/activity.sql"
     put(root, path, "select 1\n")
     sources = {src.id: src for src in (parquet_source, d1_source)}
-    app = PugTUIApp(Session(sources, data_dir=tmp_path / "workspace"))
+    app = DataPugApp(Session(sources, data_dir=tmp_path / "workspace"))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
@@ -290,7 +290,7 @@ async def test_typing_after_another_session_moves_the_open_file_stays_unlinked(t
     root = project(tmp_path)
     old, new = "models/activity.sql", "models/moved/activity.sql"
     put(root, old, "select 1\n")
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", old))
@@ -318,7 +318,7 @@ async def test_move_reports_failure_to_publish_workspace_links(tmp_path, monkeyp
     root = project(tmp_path)
     old, new = "models/activity.sql", "models/moved/activity.sql"
     put(root, old, "select 1\n")
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", old))

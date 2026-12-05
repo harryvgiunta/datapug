@@ -1,33 +1,33 @@
-# PugTUI User Guide
+# DataPug User Guide
 
 ## Run
 
-**Install a release without a checkout.** From [PugTUI releases](https://github.com/harryvgiunta/pugtui/releases),
+**Install a release without a checkout.** From [DataPug releases](https://github.com/harryvgiunta/datapug/releases),
 download the versioned `.whl`. In the download directory, install it with
 [`uv`](https://docs.astral.sh/uv/) (example filename for 0.1.0):
 
 ```sh
-uv tool install --python 3.13 ./pugtui-0.1.0-py3-none-any.whl
+uv tool install --python 3.13 ./datapug-0.1.0-py3-none-any.whl
 ```
 
-Run `pugtui --version`, then `pugtui .` in your dbt project. Add `uv tool dir --bin`
+Run `datapug --version`, then `datapug .` in your dbt project. Add `uv tool dir --bin`
 to your `PATH` if the launcher is not found. If no tag has been published yet,
-build the same wheel from the PugTUI checkout with `uv build`, or use the checkout
+build the same wheel from the DataPug checkout with `uv build`, or use the checkout
 instructions below. The PyPI project named `pgtui` is a different application.
 
-From the root of the [PugTUI checkout](https://github.com/harryvgiunta/pugtui) on **Linux**,
-run the installer as the user who will run PugTUI (not with `sudo`):
+From the root of the [DataPug checkout](https://github.com/harryvgiunta/datapug) on **Linux**,
+run the installer as the user who will run DataPug (not with `sudo`):
 
 ```sh
 sh install.sh
-.venv/bin/pugtui
+.venv/bin/datapug
 ```
 
 The installer reuses `uv` or bootstraps a checksum-pinned installer with `curl`
 into `~/.local/bin`. `uv sync --locked` gets the pinned Python version and missing
-project packages. The script then smoke-tests `pugtui --help` and checks native
+project packages. The script then smoke-tests `datapug --help` and checks native
 keyring discovery without reading, writing or unlocking credentials.
-The installed `.venv/bin/pugtui` never invokes the installer or `sudo`.
+The installed `.venv/bin/datapug` never invokes the installer or `sudo`.
 
 - `sh install.sh --check` runs the checks without downloading or installing anything.
   A missing keyring is a warning: uncheck **Remember** for session-only use.
@@ -42,10 +42,10 @@ already set up, run these commands from the same checkout:
 
 ```sh
 uv sync --locked
-uv run pugtui
+uv run datapug
 ```
 
-To install or update the global `pugtui` command from this checkout with `uv tool`,
+To install or update the global `datapug` command from this checkout with `uv tool`,
 close any running instances and run:
 
 ```sh
@@ -58,8 +58,8 @@ the launcher before treating `workspace.json` as corrupt or moving it aside.
 
 ### First-run setup
 
-Run `pugtui` without a project directory in an interactive terminal. With a new,
-empty PugTUI data home, the **Setup guide** opens in place of the entry animation.
+Run `datapug` without a project directory in an interactive terminal. With a new,
+empty DataPug data home, the **Setup guide** opens in place of the entry animation.
 Use **Next** to continue without changing a setting, **Back** to revisit a step,
 or **Skip guide** (Escape) to leave. Choices already saved in a form stay saved;
 skipping does not discard them. The guide itself never runs a query or dbt command.
@@ -86,34 +86,34 @@ for the plain guide. The show is silent, and its souvenirs last only for this vi
    does not contact a provider or enable sample sharing, execution, or auto-accept.
 6. **Review:** Check the current configuration and finish in the workspace.
 
-To replay setup on any installation, including a migrated one, run **`pugtui --setup`**.
-From the checkout use `uv run --locked pugtui --setup`. This bypasses the splash and
+To replay setup on any installation, including a migrated one, run **`datapug --setup`**.
+From the checkout use `uv run --locked datapug --setup`. This bypasses the splash and
 the automatic connection attempt for this launch. It does not reset your settings;
 choices saved in a form are real. Do not combine it with a project path or migration.
 Inside the IDE use **Settings → General → Setup guide** or accept **Setup guide** from
-the `\setup` editor action search. `pugtui <project-directory>` opens the project directly.
+the `\setup` editor action search. `datapug <project-directory>` opens the project directly.
 
 For an isolated walkthrough, start a new PowerShell window in the checkout and run:
 
 ```powershell
-$env:PUGTUI_DATA_DIR = Join-Path ([IO.Path]::GetTempPath()) ("pugtui-setup-" + [guid]::NewGuid())
-uv run --locked pugtui --setup
+$env:DATAPUG_DATA_DIR = Join-Path ([IO.Path]::GetTempPath()) ("datapug-setup-" + [guid]::NewGuid())
+uv run --locked datapug --setup
 ```
 
 Close that PowerShell window when finished to leave your normal data home unchanged.
-On macOS/Linux use `PUGTUI_DATA_DIR="$(mktemp -d)" uv run --locked pugtui --setup`.
+On macOS/Linux use `DATAPUG_DATA_DIR="$(mktemp -d)" uv run --locked datapug --setup`.
 The temporary directory isolates local app state, not external targets: choose **Continue
 offline** to try the controls without connecting. Use a disposable project if testing file creation.
 
 ### Returning to the workspace
 
-Subsequent interactive `pugtui` launches briefly show the winking black pug drawn
+Subsequent interactive `datapug` launches briefly show the winking black pug drawn
 from SQL. Its grin follows [Luna's photo](assets/luna.png): two close-set rows
 of diamonds in gold settings. None of the SQL is executed. Start typing to enter
 the editor, or press Escape to skip without editing. The animation is on by default.
 Turn it off under
 **Settings → General → Entry screen** to go straight to the workspace on future
-launches. An explicit project launch (`pugtui .` or `pugtui <project-directory>`)
+launches. An explicit project launch (`datapug .` or `datapug <project-directory>`)
 always opens the project directly.
 
 A new workspace starts blank and disconnected. **Ctrl+O** opens the source form:
@@ -135,9 +135,9 @@ Missing credentials leave the target disconnected. Use **Cancel connection** or
 If Add reports “Secure system keyring unavailable or locked”, uncheck **Remember
 credentials in system keyring** and retry **Add**. For an AI provider, uncheck
 **Remember API key and headers in system keyring** before **Save & use**. Re-enter
-the required secrets next time you start PUGTUI; there is no plaintext fallback.
+the required secrets next time you start DataPug; there is no plaintext fallback.
 If you do want persistence, a full desktop is not required: run an unlocked Secret
-Service provider such as GNOME Keyring in the same user D-Bus session as PUGTUI.
+Service provider such as GNOME Keyring in the same user D-Bus session as DataPug.
 See [python-keyring’s headless Linux setup](https://keyring.readthedocs.io/en/latest/#using-keyring-on-headless-linux-systems).
 
 Run it with a restricted database role while trying the alpha. Manual Run sends
@@ -231,7 +231,7 @@ PostgreSQL finishes native reads even if a view updates rows beyond the preview.
 a rejected paged read is never automatically retried as a native command.
 
 Highlight a top-level CTE name, declaration, complete body, or several consecutive
-declarations, then press **Ctrl+Enter**. PUGTUI reads the **last highlighted CTE**
+declarations, then press **Ctrl+Enter**. DataPug reads the **last highlighted CTE**
 and includes only the definitions it depends on, directly or indirectly. An
 unrelated earlier CTE is skipped even if you highlighted it too. The final
 statement does not run, and your draft stays unchanged. A dependency containing a
@@ -242,7 +242,7 @@ Before sending SQL on an idle PostgreSQL connection, Run checks that the server
 still answers. If the connection has expired, the same Run reconnects to the saved
 target and submits the captured SQL once. A lost transaction is not resumed on a
 fresh connection. If the connection breaks *after* SQL was sent, check its outcome
-before retrying: PUGTUI does not replay it.
+before retrying: DataPug does not replay it.
 
 **Cancel query** or **F8** requests a driver interrupt and stops the remaining
 statements in the batch. It does not undo earlier commits or guarantee rollback
@@ -432,9 +432,9 @@ SQLite database or `dbt-sqlite` is not a substitute.
 
 ### Open and edit an existing project
 
-With `pugtui` installed, run **`pugtui .`** from a dbt checkout or any of its
-subdirectories. From the PUGTUI checkout use `uv run pugtui <project-directory>`.
-PUGTUI finds the nearest `dbt_project.yml`, opens the dbt explorer, and restores
+With `datapug` installed, run **`datapug .`** from a dbt checkout or any of its
+subdirectories. From the DataPug checkout use `uv run datapug <project-directory>`.
+DataPug finds the nearest `dbt_project.yml`, opens the dbt explorer, and restores
 that project's own workspace and drafts. It starts without a native SQL
 connection and does not run dbt at startup.
 
@@ -466,13 +466,13 @@ environment with dbt installed. Absolute paths and paths relative to the
 project are supported. Leave it blank to try the project's `.venv` or `venv`,
 then the active virtualenv or Conda environment, then `PATH`, and finally the
 bundled dbt Core environment. An invalid override does not fall back to another
-runtime. Commands inherit your shell environment; PUGTUI does not source
+runtime. Commands inherit your shell environment; DataPug does not source
 activation scripts or implicitly load `.env` files for reviewed dbt runs. Set
 credentials and routing variables in the process environment before starting
-PUGTUI, or configure your private `profiles.yml`. A parent directory's `.env`
+DataPug, or configure your private `profiles.yml`. A parent directory's `.env`
 cannot silently replace the reviewed state or selection flags.
 
-If PUGTUI reports a missing or mismatched `manifest.json`, open **dbt → Files →
+If DataPug reports a missing or mismatched `manifest.json`, open **dbt → Files →
 Actions → Compile Project** (`\dbt-compile-project`). No model needs to be open.
 Review the profile, target, and artifact directory, then confirm **Compile Project**.
 dbt compiles the saved project and writes `manifest.json` and `run_results.json`
@@ -524,7 +524,7 @@ project macros; it does not run or build the models or change the native connect
   every 15 seconds; **Refresh** in the dialog checks immediately.
 - In that dialog, enter a new branch name and choose **Create and switch**.
   The new branch starts at the current HEAD and keeps staged changes, edits,
-  and untracked files. PUGTUI does not stage, commit, or contact a remote.
+  and untracked files. DataPug does not stage, commit, or contact a remote.
 - **Actions → Git Diff** shows staged, working-tree, and unsaved changes.
   Toggle inline diff in **Actions** (**Alt+Shift+G**) to compare the editable draft with HEAD:
   removed lines appear in red above green additions. Removed text is visual only;
@@ -645,7 +645,7 @@ Use `\dbt-compiled-counterpart` to jump between matching authored and compiled
 text. Generated expressions without a reliable match have no jump destination.
 
 In the Run dropdown, **Preview Model** (`\dbt-preview`) and **Preview CTE** (`\dbt-preview-cte`)
-use `dbt show` against the dbt target, not PUGTUI's native SQL connection. Use
+use `dbt show` against the dbt target, not DataPug's native SQL connection. Use
 **Actions → Close compiled SQL** to dismiss the compiled pane.
 For a CTE, place the caret inside its declaration in the source model. Preview
 requires an unambiguous top-level CTE and compiles first if there is no current
@@ -660,7 +660,7 @@ On an open model, choose the dbt model run option from the Run dropdown and pres
 Review the profile, target and scope, then choose **Run model** to materialize
 the selection. **Run SQL** still executes SQL on the native connection.
 Changing `profiles.yml` or `dbt_project.yml` after review requires a fresh Run,
-even when the profile and target names stay the same. PUGTUI rechecks those files
+even when the profile and target names stay the same. DataPug rechecks those files
 before launch; it does not lock project files while dbt runs.
 The editor also supports these commands:
 
@@ -671,9 +671,9 @@ The editor also supports these commands:
 | `\dbt-build` | Build the selected model, including its applicable tests. |
 | `\dbt-test` | Run the tests selected for this model. |
 
-PUGTUI saves the open model before running dbt Core in the workspace's selected
+DataPug saves the open model before running dbt Core in the workspace's selected
 runtime. dbt uses the workspace target override, or the profile default, without
-switching PUGTUI's native SQL connection. These actions can write to the target
+switching DataPug's native SQL connection. These actions can write to the target
 and execute hooks. Use `\dbt-debug` to check the project setup and connection.
 
 The dialog shows progress, the runtime and target, and per-node results from the
@@ -739,11 +739,11 @@ names visible to the model's package. Saving does not run dbt.
 
 Model run, build, test, and compile dialogs and `\dbt-selection` accept an optional
 **Variable overrides** YAML mapping, for example `{lookback_days: 7}`. Leave it blank
-to use project defaults. PUGTUI passes overrides as `--vars` without saving them to
+to use project defaults. DataPug passes overrides as `--vars` without saving them to
 the project or carrying them into a new run. **Ctrl+R** retains the overrides when
 rerunning a report. Do not enter secrets: dbt can record values in its logs and artifacts.
 
-Runs with overrides write artifacts under `<target-path>/<target>/.pugtui-vars` so
+Runs with overrides write artifacts under `<target-path>/<target>/.datapug-vars` so
 they do not replace the default artifacts. Model and CTE previews use the same
 variables as their compiled SQL; recompile to change them. The offline SQL switch
 and native Run continue to use project defaults.
@@ -776,15 +776,15 @@ retain the linked file badge and show the read-only draft.
 ### Assistant skills
 
 With your AI provider configured, open a model and choose **Ask AI**. The assistant
-uses three bundled skills: [Edit Model](pugtui/ai/skills/dbt-edit-model/SKILL.md),
-[Create Data Test](pugtui/ai/skills/dbt-create-data-test/SKILL.md), and
-[Add Documentation](pugtui/ai/skills/dbt-add-documentation/SKILL.md). For example, ask
+uses three bundled skills: [Edit Model](datapug/ai/skills/dbt-edit-model/SKILL.md),
+[Create Data Test](datapug/ai/skills/dbt-create-data-test/SKILL.md), and
+[Add Documentation](datapug/ai/skills/dbt-add-documentation/SKILL.md). For example, ask
 “Make me 10 tests for this model.” The assistant groups the requested changes into
 one diff. With **Automatically Apply AI Edits** off, nothing is written until you
-choose **Apply all changes**. With it on, PUGTUI saves the whole proposal without
+choose **Apply all changes**. With it on, DataPug saves the whole proposal without
 a click. Neither mode runs models, tests, or dbt.
 
-PUGTUI parses proposed dbt SQL's Jinja before offering Apply. A standalone
+DataPug parses proposed dbt SQL's Jinja before offering Apply. A standalone
 `{{ ref('orders') }}` or `{{ var('days') }}` wrapped in SQL quotes is rejected;
 either quote style inside the call is valid. For an intentional SQL string,
 escape the variable explicitly. These checks do not run dbt or validate the warehouse SQL.
@@ -904,7 +904,7 @@ to build the documentation from saved files and serve it at `http://127.0.0.1:<p
 This uses an offline PostgreSQL profile: lineage, descriptions, and tests are
 included, but there is no warehouse catalog or query execution. Projects with dbt
 package dependencies need their packages already installed. **Stop Documentation
-Server** or exiting PUGTUI stops the server. Only the documentation artifacts and
+Server** or exiting DataPug stops the server. Only the documentation artifacts and
 configured docs assets are served, not profiles, logs, or the project directory.
 
 
@@ -1082,7 +1082,7 @@ The analysis runs offline, with or without dbt, and never blocks Run. The databa
 is still authoritative for dynamic SQL, extensions, and uncached metadata.
 
 Direct kitty, Ghostty and WezTerm sessions show a wavy underline. Other terminals
-use a straight underline. Set `PUGTUI_UNDERCURL=1` for another terminal that supports
+use a straight underline. Set `DATAPUG_UNDERCURL=1` for another terminal that supports
 curved underlines, or `=0` to force the straight fallback.
 
 In native SQL and dbt drafts, hover over or select a CTE name at its declaration
@@ -1132,7 +1132,7 @@ of squeezing rows below the editor. **Alt+2** switches between output and the
 editor without losing the caret; **Alt+1** opens or closes Explorer as a drawer.
 At larger sizes Explorer and output can stay visible alongside your work, and
 **Alt+2** switches focus. Resize the panes when you want a different split.
-In Ghostty on macOS and Linux, PUGTUI uses row-and-column mouse coordinates rather
+In Ghostty on macOS and Linux, DataPug uses row-and-column mouse coordinates rather
 than pixel coordinates. Click a schema row to browse it or **[x]** to close
 Explorer. Type `\schema` in the editor to toggle it back on.
 Drag the vertical dividers to resize Explorer or Conversations. Drag the horizontal
@@ -1254,8 +1254,8 @@ the 18.7 checks do not establish compatibility with 19. The workspace and AI con
 report the version of the connected server.
 
 `compose.yaml` provides an optional, isolated development service on
-`127.0.0.1:55434`, with database/user `pugtui` and a dedicated named volume. Set
-`PUGTUI_POSTGRES_PASSWORD` in a private `.env.postgres`, then run:
+`127.0.0.1:55434`, with database/user `datapug` and a dedicated named volume. Set
+`DATAPUG_POSTGRES_PASSWORD` in a private `.env.postgres`, then run:
 
 ```powershell
 docker compose --env-file .env.postgres up -d --build
@@ -1280,23 +1280,23 @@ extensions; the server remains PostgreSQL 18.7. Seeding is explicit, never part 
 application startup or the default container image.
 
 On a fresh service, create a `postgres NOLOGIN` role for the dump's object ownership,
-then create `pagila` owned by `pugtui`. Download `pagila-schema.sql` and
+then create `pagila` owned by `datapug`. Download `pagila-schema.sql` and
 `pagila-data.sql` from the pinned revision into a temporary directory outside the
 checkout. Copy them into the container's `/tmp` directory with
 `docker compose --env-file .env.postgres cp`, then import schema and data together:
 
 ```powershell
-docker compose --env-file .env.postgres exec -T postgres psql -X -U pugtui -d pagila -v ON_ERROR_STOP=1 --single-transaction -f /tmp/pagila-schema.sql -f /tmp/pagila-data.sql
+docker compose --env-file .env.postgres exec -T postgres psql -X -U datapug -d pagila -v ON_ERROR_STOP=1 --single-transaction -f /tmp/pagila-schema.sql -f /tmp/pagila-data.sql
 ```
 
 Do not also import `pagila-insert-data.sql`; it contains the same data.
 Run `ANALYZE` after import.
 
-Connect from PUGTUI with host `127.0.0.1`, port `55434`, database `pagila`, user
-`pugtui`, schema `public`, SSL mode `disable`, and the password from `.env.postgres`.
+Connect from DataPug with host `127.0.0.1`, port `55434`, database `pagila`, user
+`datapug`, schema `public`, SSL mode `disable`, and the password from `.env.postgres`.
 The dataset includes 1,000 films, 200 actors, 599 customers, 16,044 rentals,
 16,049 payments, views, foreign keys and server routines. Data stays in the
-`pugtui_postgres-data` volume across container stops; removing that volume deletes it.
+`datapug_postgres-data` volume across container stops; removing that volume deletes it.
 
 ## AI assistance and privacy
 
@@ -1378,7 +1378,7 @@ columns. The `schema` tool takes `query` to find tables or `table` to retrieve
 typed columns. With `table` set, `query` filters column names. A `next_offset`
 can be passed back as `offset` with the same filters to read the next page.
 Chat and SQL repair requests send `max_tokens: 8192`. Logs distinguish a provider
-stopping at its length limit from PUGTUI stopping an oversized response stream.
+stopping at its length limit from DataPug stopping an oversized response stream.
 Neither can make an incomplete response applicable. Inline completion retains
 its separate, smaller response budget.
 
@@ -1392,11 +1392,11 @@ chat is instructed to write the query directly. No template installation is need
 for the fallback.
 
 **Test AI Queries is on by default.** Before a chat query draft can be applied,
-PUGTUI checks the exact final SQL on its source, expanding saved functions first.
+DataPug checks the exact final SQL on its source, expanding saved functions first.
 It checks every page of a multi-page proposal, even if the model calls no tools.
 By default it uses native `EXPLAIN` without `ANALYZE`: a pass means the database
 could plan the query, not that it ran successfully. If SQL fails a lexical or
-database syntax/type check, PUGTUI sends the model the check error and gives it
+database syntax/type check, DataPug sends the model the check error and gives it
 up to **two repair attempts**. Each corrected draft is checked again. Repairs
 cannot call tools or change pages that already passed. Connection and permission
 failures are not reasons to rewrite SQL.
@@ -1480,13 +1480,13 @@ run dbt or make changes on your behalf.
 
 ### Local state
 
-PugTUI uses `~/.pugtui` unless `PUGTUI_DATA_DIR` is set. Startup never imports
+DataPug uses `~/.datapug` unless `DATAPUG_DATA_DIR` is set. Startup never imports
 an older application's files or credentials. PostgreSQL passwords, D1 tokens
 and remembered AI keys and headers use the native OS keyring. JSON stores
 credential references only. Preferences, source metadata (including cached
 catalog names, types, documentation and enum labels), SQL drafts, functions, history
 and chats remain sensitive plaintext. Protect the data directory and
-backups. Separate PUGTUI sessions can
+backups. Separate DataPug sessions can
 save different pages in the same workspace. If both change the same query draft, look in
 **Pages** for the recovered version. It is a separate page, not a second link that can
 overwrite a dbt file. Invalid files and conflicting credential or settings saves still block
@@ -1499,15 +1499,15 @@ the keyring. Leave the old `~/.pgtui` directory in place: its original absolute
 path is part of the keyring identity. Preview, then apply explicitly:
 
 ```sh
-pugtui --migrate-from-pgtui
-pugtui --migrate-from-pgtui --apply
+datapug --migrate-from-pgtui
+datapug --migrate-from-pgtui --apply
 ```
 
 Preview counts connections, Parquet bookmarks, dbt workspace configurations,
 project-only bookmarks, protected dbt targets and AI providers without opening
 the keyring. Apply imports missing records. Remembered PostgreSQL
 passwords, D1 tokens, AI keys and custom headers are copied directly to new OS
-keyring entries. Existing PugTUI records win; the original files and keyring
+keyring entries. Existing DataPug records win; the original files and keyring
 entries are unchanged. Re-enter session-only or deleted connection credentials.
 dbt settings follow the workspace, including cloned connections and project-only
 workspaces. The import preserves the enabled switch (even for a disabled project),
@@ -1522,9 +1522,9 @@ are imported: neither project files nor `profiles.yml` are opened or copied.
 Drafts, history, functions and chats stay put.
 
 For a custom old data home, pass `--migrate-from-pgtui "path/to/old/data"`, or
-set `PGTUI_DATA_DIR`. The destination uses `PUGTUI_DATA_DIR`. To import connections
+set `PGTUI_DATA_DIR`. The destination uses `DATAPUG_DATA_DIR`. To import connections
 and Parquet bookmarks but skip dbt and AI settings, add `--connections-only` to both commands.
-Providers with a missing referenced secret are skipped. Existing PugTUI AI
+Providers with a missing referenced secret are skipped. Existing DataPug AI
 permissions and the selected provider are preserved.
 Each destination file is saved atomically; if a later file fails, the command
 reports earlier completed files. Rerun after correcting the problem.
@@ -1532,11 +1532,11 @@ reports earlier completed files. Rerun after correcting the problem.
 ## Development
 
 `uv run pytest -q` runs the suite with generated temporary Parquet data and an
-isolated credential backend. Set `PUGTUI_TEST_POSTGRES_DSN` to an isolated PostgreSQL
+isolated credential backend. Set `DATAPUG_TEST_POSTGRES_DSN` to an isolated PostgreSQL
 database to include live engine checks. No bundled data fixtures or example databases ship.
 D1 tests exercise the native HTTP adapter against a Cloudflare-protocol harness
 backed by temporary SQLite, not a live Cloudflare account. No tokens are required.
-The Python package, distribution, and installed command are all named `pugtui`.
+The Python package, distribution, and installed command are all named `datapug`.
 
 ## License
 

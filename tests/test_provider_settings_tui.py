@@ -10,13 +10,13 @@ import httpx
 import pytest
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 
-from pugtui import credentials
-from pugtui.ai import client
-from pugtui.ai.client import AIConfig
-from pugtui.credentials import CredentialError
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
-from pugtui.tui.settings import AIProviderScreen, SettingsScreen
+from datapug import credentials
+from datapug.ai import client
+from datapug.ai.client import AIConfig
+from datapug.credentials import CredentialError
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
+from datapug.tui.settings import AIProviderScreen, SettingsScreen
 from tests.test_ai_client import completed, stream_response
 
 
@@ -47,7 +47,7 @@ async def test_chat_history_toggle_never_includes_history_in_inline_requests(par
     session = Session({parquet_source.id: parquet_source})
     session.update_settings(ai=AIConfig("https://provider.invalid/v1", "test", "test-only-key"), remember_ai_key=False)
     assert session.run("SELECT 'private_inline_history_marker'").ok
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(SettingsScreen(app, menu="ai"))
         await pilot.pause()
@@ -79,7 +79,7 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
                       max_attempts=4, timeout=75, max_tool_rounds=12, max_tool_calls=7, sample_rows=9,
                       headers="X-Device: synthetic-device-token", thinking_level="high", reasoning_effort="minimal", request_usage=True)
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -117,7 +117,7 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
 @async_test
 async def test_limits_save_before_provider_is_configured():
     session = Session()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
         await pilot.pause()
@@ -142,7 +142,7 @@ async def test_locked_keyring_keeps_reference_but_saves_provider_options(monkeyp
         context.setattr(credentials, "_secure_backend", locked)
         session = Session()
         assert session.ai_credentials_missing
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(120, 45)) as pilot:
             app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
             await pilot.pause()
@@ -165,7 +165,7 @@ async def test_session_key_saves_provider_without_accessing_unavailable_vault(mo
         raise CredentialError("Secure system keyring unavailable or locked.")
 
     monkeypatch.setattr(credentials, "_secure_backend", locked)
-    app = PugTUIApp(Session())
+    app = DataPugApp(Session())
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -207,7 +207,7 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     session = Session({parquet_source.id: parquet_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -284,7 +284,7 @@ async def test_discovery_discards_late_results_after_retarget_or_cancel(monkeypa
     first = session.save_ai_provider("First", AIConfig("https://first.invalid/v1", "keep-model"), remember=False)
     second = session.save_ai_provider("Second", AIConfig("https://second.invalid/v1", "keep-model"), remember=False)
     session.select_ai_provider(first)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -336,7 +336,7 @@ async def test_discovery_requires_missing_header_reentry(monkeypatch):
         return ("available",)
 
     monkeypatch.setattr(client, "discover_models", discover)
-    app = PugTUIApp(Session())
+    app = DataPugApp(Session())
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
@@ -361,7 +361,7 @@ async def test_provider_delete_requires_confirmation_and_cancel_never_commits_dr
     session = Session()
     first = session.save_ai_provider("First", AIConfig("https://first.invalid/v1", "first"), remember=False)
     second = session.save_ai_provider("Second", AIConfig("https://second.invalid/v1", "second"), remember=False)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()

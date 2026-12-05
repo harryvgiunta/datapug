@@ -6,12 +6,12 @@ from unittest.mock import Mock
 from psycopg.pq import TransactionStatus
 from textual.widgets import Button, Checkbox, Input, Select, Static
 
-from pugtui.dbt_run import DbtRun
-from pugtui.engine import DataSource
-from pugtui.source_keys import POSTGRES_FIELDS, profile_key
-from pugtui.tui.add_source import AddSourceModal
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.dbt_run import DbtRun
+from datapug.engine import DataSource
+from datapug.source_keys import POSTGRES_FIELDS, profile_key
+from datapug.tui.add_source import AddSourceModal
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_chat_and_model_run import choose_run
 from tests.test_dbt_exchange import project, put
 from tests.test_edit_connection import choose_connection
@@ -72,7 +72,7 @@ async def test_project_links_only_after_choice_and_restores_independent_drafts(t
                           postgres={k: str(fields[k]) for k in POSTGRES_FIELDS})
 
     monkeypatch.setattr(session, "build_postgres_source", connect)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(145, 52)) as pilot:
         await settle(app, pilot)
         assert session.source_key() == project_key and not connects
@@ -98,7 +98,7 @@ async def test_project_links_only_after_choice_and_restores_independent_drafts(t
 
     reopened = Session(dbt_root=home)
     monkeypatch.setattr(reopened, "build_postgres_source", connect)
-    again = PugTUIApp(reopened)
+    again = DataPugApp(reopened)
     async with again.run_test(size=(145, 52)) as pilot:
         await settle(again, pilot)
         assert reopened.source_key() == project_key and again.editor.text == "select 'project draft'"
@@ -115,7 +115,7 @@ async def test_missing_credential_cancel_keeps_project_and_link_unchanged(tmp_pa
     credential_backend.values.clear()
     session = Session(dbt_root=home)
     origin = session.source_key()
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(135, 48)) as pilot:
         await settle(app, pilot)
         await choose_project_database(app, pilot)
@@ -139,7 +139,7 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
     exec_dbt = Mock(side_effect=AssertionError("protected dbt output ran"))
     monkeypatch.setattr(DbtRun, "execute", exec_dbt)
     con.wait_expired = False
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(154, 54)) as pilot:
         assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
         await settle(app, pilot)

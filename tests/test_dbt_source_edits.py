@@ -4,11 +4,11 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from pugtui.dbt import DbtError
-from pugtui.dbt_edits import DbtDraft, add_description, save_dbt_drafts
-from pugtui.dbt_files import DbtFile, DbtFiles, DbtModel
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_source_edits import MissingSource, plan_source_table, scan_missing_sources
+from datapug.dbt import DbtError
+from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
+from datapug.dbt_files import DbtFile, DbtFiles, DbtModel
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_source_edits import MissingSource, plan_source_table, scan_missing_sources
 from tests.test_dbt_exchange import project, put
 
 

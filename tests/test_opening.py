@@ -4,10 +4,10 @@ import asyncio
 import pytest
 from textual import events
 
-from pugtui.tui.app import PugTUIApp, main
-from pugtui.tui.session import Session
-from pugtui.tui.setup_guide import SetupGuide
-from pugtui.tui.splash import PugSplash
+from datapug.tui.app import DataPugApp, main
+from datapug.tui.session import Session
+from datapug.tui.setup_guide import SetupGuide
+from datapug.tui.splash import PugSplash
 
 
 @pytest.mark.parametrize("gesture", ["type", "paste", "run key", "click over Run"])
@@ -17,7 +17,7 @@ def test_dismissal_preserves_intended_input_without_running(parquet_source, monk
     session = Session({parquet_source.id: parquet_source})
     draft = "SELECT 1 FROM data;"
     session.save_workspace(document=draft, cursor=[0, 7], source=session.source_key(), dialect="duckdb")
-    app = PugTUIApp(session, show_opening=True)
+    app = DataPugApp(session, show_opening=True)
 
     async def exercise():
         async with app.run_test(size=(100, 32)) as pilot:
@@ -51,14 +51,14 @@ def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monke
     async def exercise():
         Session(data_dir=tmp_path).save_workspace(document="returning draft")
         session = Session(data_dir=tmp_path)
-        app = PugTUIApp(session, show_opening=True)
+        app = DataPugApp(session, show_opening=True)
         async with app.run_test(size=(40, 16)) as pilot:
             await pilot.pause(0.2)
             assert not list(app.query(PugSplash))
             assert app.editor.has_focus and app.editor.text == "returning draft" and not session.history
         session.update_settings(entry_screen=False)
         session = Session(data_dir=tmp_path)
-        app = PugTUIApp(session, show_opening=True)
+        app = DataPugApp(session, show_opening=True)
         async with app.run_test(size=(40, 16)):
             assert not list(app.query(PugSplash)) and app.editor.has_focus
 
@@ -66,7 +66,7 @@ def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monke
 
 
 def test_setup_cli_reopens_saved_workspace_without_connecting(tmp_path, parquet_source, monkeypatch):
-    monkeypatch.setenv('PUGTUI_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('DATAPUG_DATA_DIR', str(tmp_path))
     saved = Session({parquet_source.id: parquet_source})
     saved.update_settings(entry_screen=False, setup_guide='completed')
     saved.save_workspace(document='preserved draft', source=saved.source_key(), dialect='duckdb')
@@ -79,8 +79,8 @@ def test_setup_cli_reopens_saved_workspace_without_connecting(tmp_path, parquet_
             assert app.editor.has_focus and app.editor.text == 'preserved draft'
             assert not app.session.source_connected() and not app.session.history
 
-    monkeypatch.setattr(PugTUIApp, 'reconnect_source', lambda *a, **kw: pytest.fail('setup attempted reconnect'))
-    monkeypatch.setattr(PugTUIApp, 'run', lambda app: asyncio.run(exercise(app)))
+    monkeypatch.setattr(DataPugApp, 'reconnect_source', lambda *a, **kw: pytest.fail('setup attempted reconnect'))
+    monkeypatch.setattr(DataPugApp, 'run', lambda app: asyncio.run(exercise(app)))
     main(['--setup'])
 
 

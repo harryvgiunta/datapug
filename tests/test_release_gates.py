@@ -12,8 +12,8 @@ from psycopg import sql
 import pytest
 import yaml
 
-from pugtui.engine import DataSource, EngineError, postgres_definition, refresh_source_schema
-from pugtui.sql import relation_name
+from datapug.engine import DataSource, EngineError, postgres_definition, refresh_source_schema
+from datapug.sql import relation_name
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -52,9 +52,9 @@ def test_remote_tag_must_still_resolve_to_tested_commit(repo, annotated):
 
 @pytest.mark.postgres
 def test_catalog_visibility_with_restricted_effective_role():
-    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("DATAPUG_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to an isolated bootstrap database")
+        pytest.skip("Set DATAPUG_TEST_POSTGRES_DSN to an isolated bootstrap database")
     suffix = uuid4().hex
     schema, private, reader = (prefix + suffix for prefix in ("visible_", "private_", "reader_"))
     names = {k: sql.Identifier(v) for k, v in dict(s=schema, p=private, r=reader).items()}

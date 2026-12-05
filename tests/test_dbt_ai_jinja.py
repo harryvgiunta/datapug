@@ -8,11 +8,11 @@ import json
 import pytest
 from textual.widgets import Button
 
-from pugtui.ai.context import AIProposal
-from pugtui.ai.dbt import DbtAIContext
-from pugtui.ai.dbt_validation import DbtJinjaError, validate_dbt_sql
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFiles
+from datapug.ai.context import AIProposal
+from datapug.ai.dbt import DbtAIContext
+from datapug.ai.dbt_validation import DbtJinjaError, validate_dbt_sql
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles
 from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_ai_create import creation_context
 from tests.test_dbt_ai_yaml import invoke, project_app, provider, scratch, send

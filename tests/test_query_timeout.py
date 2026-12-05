@@ -6,11 +6,11 @@ from io import StringIO
 import pytest
 from textual.widgets import Input, OptionList, Static
 
-from pugtui.engine import DataSource
-from pugtui.source_keys import profile_key
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
-from pugtui.tui.settings import QueryTimeoutScreen, SettingsScreen
+from datapug.engine import DataSource
+from datapug.source_keys import profile_key
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
+from datapug.tui.settings import QueryTimeoutScreen, SettingsScreen
 from tests.test_native_engine import postgres_source
 
 
@@ -22,7 +22,7 @@ def test_timeout_editor_persists_only_the_chosen_workspace(tmp_path):
     dev, other = offline("dev"), offline("other")
     sources = {source.id: source for source in (dev, other)}
     session = Session(sources, data_dir=tmp_path)
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def edit():
         async with app.run_test(size=(105, 34)) as pilot:

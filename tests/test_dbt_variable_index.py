@@ -6,13 +6,13 @@ import pytest
 import yaml
 from textual.widgets import TextArea
 
-from pugtui.dbt import DbtCompileRequired, DbtError, DbtProject
-from pugtui.dbt_edits import DbtDraft
-from pugtui.dbt_files import DbtFile, DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_vars import read_project_vars, save_project_vars
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtVarsScreen
+from datapug.dbt import DbtCompileRequired, DbtError, DbtProject
+from datapug.dbt_edits import DbtDraft
+from datapug.dbt_files import DbtFile, DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_vars import read_project_vars, save_project_vars
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtVarsScreen
 from tests.test_dbt_ai_create import offline_manifest
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, workspace
@@ -122,7 +122,7 @@ def test_editor_synchronizes_the_linked_owner_only(tmp_path):
     put(home, 'vars.yml', 'vars: {days: 1}')
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(140, 50)) as pilot:
             await open_home(app, pilot, home)
             app.open_dbt_file(str(home), 'dbt_project.yml')
@@ -244,7 +244,7 @@ def test_opened_new_yaml_and_unsaved_draft_refresh_cached_snapshot(tmp_path):
     home = project(tmp_path, extra={'vars': {'base': 1}})
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(140, 52)) as pilot:
             async def expect(*names):
                 async with asyncio.timeout(5):

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from pugtui.tui.session import RunDiagnostic, Session
+from datapug.tui.session import RunDiagnostic, Session
 from tests.test_native_engine import postgres_source
 
 
@@ -176,7 +176,7 @@ def test_generated_dbt_relation_has_only_an_expanded_location(postgres_source, t
     models = tmp_path / "models"
     models.mkdir()
     (models / "sources.yml").write_text(
-        "sources: [{name: raw, schema: public, tables: [{name: rows, identifier: pugtui_absent_diag_relation}]}]\n",
+        "sources: [{name: raw, schema: public, tables: [{name: rows, identifier: datapug_absent_diag_relation}]}]\n",
         encoding="utf-8",
     )
     doc = "select * from {{ source('raw', 'rows') }}"
@@ -227,7 +227,7 @@ def test_rendered_lexical_error_only_highlights_a_copied_delimiter(parquet_sourc
 
 def test_template_errors_are_private_in_compile_and_explain(parquet_source, tmp_path):
     from threading import Event
-    from pugtui.engine import EngineError
+    from datapug.engine import EngineError
 
     session = session_for(parquet_source)
     enable_dbt(session, tmp_path)
@@ -256,7 +256,7 @@ def test_run_and_preview_malformed_jinja_share_authored_range(parquet_source, tm
 
 def test_explain_restores_qualified_position_in_selected_render(postgres_source, tmp_path):
     from threading import Event
-    from pugtui.tui.session import ExplainQueryError
+    from datapug.tui.session import ExplainQueryError
 
     session = session_for(postgres_source)
     enable_dbt(session, tmp_path)

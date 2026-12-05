@@ -8,16 +8,16 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, Static
 
-from pugtui import dbt_run
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_impact import DataChange, compare_materializations, model_impact
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_profiles import DbtTargetSettings, postgres_route
-from pugtui.engine import execute_sql
-from pugtui.sql import SchemaContext, relation_name
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt_impact import DbtImpactScreen, open_dbt_impact
+from datapug import dbt_run
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_impact import DataChange, compare_materializations, model_impact
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTargetSettings, postgres_route
+from datapug.engine import execute_sql
+from datapug.sql import SchemaContext, relation_name
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_impact import DbtImpactScreen, open_dbt_impact
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
 from tests.test_dbt_workspace import workspace
@@ -104,7 +104,7 @@ def test_incomplete_projections_and_missing_model_do_not_prove_removal(tmp_path)
 def test_pilot_explicit_baseline_and_invalidation(tmp_path):
     root = make_project(tmp_path)
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(110, 45)) as pilot:
             app.set_dbt_enabled(True)
             app.set_dbt_project_dir(str(root))

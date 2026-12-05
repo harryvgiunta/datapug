@@ -5,11 +5,11 @@ from threading import Event
 
 import pytest
 
-from pugtui.ai.context import AIContext
-from pugtui.completion.engine import complete
-from pugtui.sql import relation_name
-from pugtui.tui import session as session_module
-from pugtui.tui.session import Session
+from datapug.ai.context import AIContext
+from datapug.completion.engine import complete
+from datapug.sql import relation_name
+from datapug.tui import session as session_module
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 

@@ -1,4 +1,4 @@
-name: Release PugTUI
+name: Release DataPug
 
 on:
   push:
@@ -37,23 +37,23 @@ jobs:
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
       - name: Install and launch outside the checkout
         run: |
-          work=$(mktemp -d "$RUNNER_TEMP/pugtui-wheel.XXXXXX")
+          work=$(mktemp -d "$RUNNER_TEMP/datapug-wheel.XXXXXX")
           cd "$work"
-          export PUGTUI_DATA_DIR="$work/state" PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
+          export DATAPUG_DATA_DIR="$work/state" PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
           uv venv --python 3.13 "$work/env"
           uv pip install --python "$work/env/bin/python" "$GITHUB_WORKSPACE"/dist/*.whl
-          test "$(env/bin/pugtui --version)" = "PugTUI ${GITHUB_REF_NAME#v}"
-          env/bin/pugtui --help
+          test "$(env/bin/datapug --version)" = "DataPug ${GITHUB_REF_NAME#v}"
+          env/bin/datapug --help
           env/bin/python -I - <<'PY'
           import asyncio
           import sys
           from pathlib import Path
-          from pugtui.tui import app
-          from pugtui.tui.setup_guide import SetupGuide
+          from datapug.tui import app
+          from datapug.tui.setup_guide import SetupGuide
 
           async def mount():
               assert Path(app.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-              ide = app.PugTUIApp(show_opening=True)
+              ide = app.DataPugApp(show_opening=True)
               async with ide.run_test(size=(100, 36)) as pilot:
                   assert isinstance(ide.screen, SetupGuide)
                   assert await pilot.click("#guide-skip")
@@ -71,4 +71,4 @@ jobs:
       - name: Publish verified release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes --title "PugTUI ${GITHUB_REF_NAME#v}"
+        run: gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes --title "DataPug ${GITHUB_REF_NAME#v}"

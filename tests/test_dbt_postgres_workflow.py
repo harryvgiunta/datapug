@@ -17,13 +17,13 @@ from psycopg import sql
 from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, Tree
 from textual.widgets.text_area import Selection
 
-from pugtui.engine import add_postgres_source, close_source
-from pugtui.sql import relation_name
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtRunOptionsScreen, DbtRunScreen
-from pugtui.tui.dbt_investigation import InvestigationScreen
-from pugtui.tui.dbt_setup import DbtSetupScreen
-from pugtui.tui.session import Session
+from datapug.engine import add_postgres_source, close_source
+from datapug.sql import relation_name
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtRunOptionsScreen, DbtRunScreen
+from datapug.tui.dbt_investigation import InvestigationScreen
+from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_workspace import select
 from tests.test_intellisense_typing import Trace
@@ -38,9 +38,9 @@ TEST_ID = "test.workflow.valid_row_count"
 
 @pytest.fixture
 def developer_database(tmp_path, monkeypatch):
-    dsn = os.environ.get("PUGTUI_TEST_POSTGRES_DSN")
+    dsn = os.environ.get("DATAPUG_TEST_POSTGRES_DSN")
     if not dsn:
-        pytest.skip("Set PUGTUI_TEST_POSTGRES_DSN to an isolated PostgreSQL bootstrap database")
+        pytest.skip("Set DATAPUG_TEST_POSTGRES_DSN to an isolated PostgreSQL bootstrap database")
     tag = uuid4().hex
     role, upstream, dev = (prefix + tag for prefix in ("wf_role_", "wf_raw_", "wf_dev_"))
     user, raw, output = map(sql.Identifier, (role, upstream, dev))
@@ -62,7 +62,7 @@ def developer_database(tmp_path, monkeypatch):
             # Do not let external dbt configuration, selectors or libpq session options
             # change which project, roles or relations are built in the subprocess.
             for key in tuple(os.environ):
-                if key.startswith(("DBT_", "PG")) or key == "PUGTUI_TEST_POSTGRES_DSN":
+                if key.startswith(("DBT_", "PG")) or key == "DATAPUG_TEST_POSTGRES_DSN":
                     monkeypatch.delenv(key)
             profiles = tmp_path / "private-profiles"
             profiles.mkdir()
@@ -160,7 +160,7 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
     source, relation, profiles = developer_database
     root = tmp_path / "warehouse"
     session = Session({source.id: source}, data_dir=tmp_path / "workspace")
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
     async with app.run_test(size=(138, 48)) as pilot:
         await create_project(app, pilot, root, relation)
         template = root / "profiles.yml.example"

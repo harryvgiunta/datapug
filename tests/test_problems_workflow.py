@@ -2,13 +2,13 @@
 from textual.widgets import OptionList, TabbedContent
 from textual.widgets.text_area import Selection
 
-from pugtui.dbt_analysis import analyze_file, analyze_native_sql
-from pugtui.dbt_files import DbtFiles
-from pugtui.project_tools import CheckedFile, ToolFinding, ToolReport
-from pugtui.sql import SchemaContext
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt_authoring import DbtProblems
-from pugtui.tui.session import Session
+from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.dbt_files import DbtFiles
+from datapug.project_tools import CheckedFile, ToolFinding, ToolReport
+from datapug.sql import SchemaContext
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_authoring import DbtProblems
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_query_diagnostic_tui import pilot_test
@@ -32,12 +32,12 @@ def test_coverage_distinguishes_opaque_statements_from_static_ones():
 
 @pilot_test
 async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_revision(tmp_path, monkeypatch):
-    app = PugTUIApp(Session(data_dir=tmp_path))
+    app = DataPugApp(Session(data_dir=tmp_path))
 
     def no_project(*args, **kwargs):
         raise AssertionError('Native Problems must not read the dbt project')
 
-    monkeypatch.setattr('pugtui.tui.dbt_authoring.DbtFiles', no_project)
+    monkeypatch.setattr('datapug.tui.dbt_authoring.DbtFiles', no_project)
     async with app.run_test(size=(96, 27)) as pilot:
         assert not app.session.dbt_enabled
         editor = app.editor
@@ -89,7 +89,7 @@ async def test_checked_project_scope_jumps_by_authored_revision_and_discards_on_
     report = ToolReport(root, 'sqlfluff', (CheckedFile(path, files.read(path), True),
                         CheckedFile(other, checked, True, (issue,)),
                         CheckedFile(ignored, files.read(ignored), note='excluded by project')), {})
-    app = PugTUIApp(Session(data_dir=tmp_path / 'workspace'))
+    app = DataPugApp(Session(data_dir=tmp_path / 'workspace'))
     async with app.run_test(size=(122, 46)) as pilot:
         assert app.set_dbt_enabled(True)
         assert app.set_dbt_project_dir(str(root))
@@ -136,7 +136,7 @@ async def test_problems_identifies_cached_catalog(tmp_path, d1_source):
     restored = Session(data_dir=home)
     info = restored.schema_cache_info()
     assert info
-    app = PugTUIApp(restored)
+    app = DataPugApp(restored)
     async with app.run_test() as pilot:
         await feedback_ready(app, pilot)
         assert info in app.query_one(DbtProblems).status
@@ -144,7 +144,7 @@ async def test_problems_identifies_cached_catalog(tmp_path, d1_source):
 
 @pilot_test
 async def test_function_problems_preserves_query_and_selection_on_cancel(tmp_path):
-    app = PugTUIApp(Session(data_dir=tmp_path))
+    app = DataPugApp(Session(data_dir=tmp_path))
     async with app.run_test(size=(108, 36)) as pilot:
         app.editor.load_text('select 7')
         page = app._document_identity

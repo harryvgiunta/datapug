@@ -8,10 +8,10 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.widgets import Input, TextArea
 
-from pugtui.engine import postgres_definition
-from pugtui.tui.plans import IMPORT_LIMIT, ImportActualPlan, PlanComparison, PlanSnapshot, import_actual_plan
-from pugtui.tui.results import PlanTree
-from pugtui.tui.session import RunOutcome
+from datapug.engine import postgres_definition
+from datapug.tui.plans import IMPORT_LIMIT, ImportActualPlan, PlanComparison, PlanSnapshot, import_actual_plan
+from datapug.tui.results import PlanTree
+from datapug.tui.session import RunOutcome
 from tests.test_native_engine import postgres_source
 from tests.test_results import run_grid
 

@@ -5,13 +5,13 @@ import os
 
 import pytest
 
-from pugtui.dbt import DbtError
-from pugtui.dbt_analysis import analyze_file
-from pugtui.dbt_column_rename import plan_column_rename
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_rename import apply_rename, plan_rename
-from pugtui.sql import SchemaContext
+from datapug.dbt import DbtError
+from datapug.dbt_analysis import analyze_file
+from datapug.dbt_column_rename import plan_column_rename
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_rename import apply_rename, plan_rename
+from datapug.sql import SchemaContext
 from tests.test_dbt_exchange import project, put
 
 
@@ -126,8 +126,8 @@ def test_unfinished_qualifier_hint_does_not_mask_other_errors(sql, source):
 
 
 def test_yaml_alias_budget_precedes_project_and_variable_mapping_construction(tmp_path, monkeypatch):
-    from pugtui import dbt
-    from pugtui.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
+    from datapug import dbt
+    from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 
     home = project(tmp_path)
     text = 'name: demo\nbase: &base {a: 1, b: 2}\nvars: {<<: [*base, *base, *base]}\n'

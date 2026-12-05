@@ -8,11 +8,11 @@ import sqlite3
 import duckdb
 import pytest
 
-from pugtui.ai.context import AIContext
-from pugtui.quality import quality_functions
-from pugtui.sql import (FnDef, SqlError, expand_functions, format_parameters, function_query,
+from datapug.ai.context import AIContext
+from datapug.quality import quality_functions
+from datapug.sql import (FnDef, SqlError, expand_functions, format_parameters, function_query,
                      parse_parameters, validate_function)
-from pugtui.tui.session import Session
+from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
 
 
@@ -274,7 +274,7 @@ def test_postgres_statistical_regex_freshness_and_schema_results(postgres_qualit
 
 
 def test_quality_install_is_opt_in_atomic_source_local_and_persistent(parquet_source, d1_source, tmp_path, monkeypatch):
-    import pugtui.tui.session as session_module
+    import datapug.tui.session as session_module
 
     def forbidden(*args, **kwargs):
         pytest.fail("Installing definitions must not execute SQL")

@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from pugtui import credentials, storage
-from pugtui.credentials import CredentialError, CredentialVault
-from pugtui.storage import MemoryStore, WorkspaceStore
+from datapug import credentials, storage
+from datapug.credentials import CredentialError, CredentialVault
+from datapug.storage import MemoryStore, WorkspaceStore
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID
 
 

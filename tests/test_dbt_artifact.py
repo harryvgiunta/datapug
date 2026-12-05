@@ -5,9 +5,9 @@ import json
 import httpx
 import pytest
 
-from pugtui.ai import client
-from pugtui.ai.dbt_artifact import ArtifactAttachment, generate_dbt_artifact
-from pugtui.dbt_preferences import DbtPreferences
+from datapug.ai import client
+from datapug.ai.dbt_artifact import ArtifactAttachment, generate_dbt_artifact
+from datapug.dbt_preferences import DbtPreferences
 from tests.test_ai_client import CONFIG, completed, delta, event, stream_response
 
 

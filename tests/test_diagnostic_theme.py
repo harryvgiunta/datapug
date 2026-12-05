@@ -4,9 +4,9 @@ import asyncio
 from textual.app import App, ComposeResult
 from textual.widgets.text_area import Selection
 
-from pugtui.dbt_analysis import Diagnostic
-from pugtui.themes import COZY_PASTEL
-from pugtui.tui.query_editor import QueryTextArea
+from datapug.dbt_analysis import Diagnostic
+from datapug.themes import COZY_PASTEL
+from datapug.tui.query_editor import QueryTextArea
 
 
 class Editor(App):

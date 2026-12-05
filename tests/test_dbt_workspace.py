@@ -11,19 +11,19 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, OptionList, Static, Switch, TabbedContent, TextArea, Tree
 
-from pugtui.ai import client
-from pugtui.ai.client import AIConfig, AIEvent
-from pugtui.dbt import DbtError
-from pugtui.dbt_analysis import analyze_file
-from pugtui.dbt_files import DbtFiles
-from pugtui.dbt_index import DbtIndex
-from pugtui.dbt_profiles import DbtTargetSettings
-from pugtui.dbt_rename import apply_rename, plan_rename
-from pugtui.engine import DataSource
-from pugtui.sql import SchemaContext
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.dbt import DbtExplorer, DbtRunScreen
-from pugtui.tui.session import Session
+from datapug.ai import client
+from datapug.ai.client import AIConfig, AIEvent
+from datapug.dbt import DbtError
+from datapug.dbt_analysis import analyze_file
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_rename import apply_rename, plan_rename
+from datapug.engine import DataSource
+from datapug.sql import SchemaContext
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtExplorer, DbtRunScreen
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.toolbar_support import choose_action
 
@@ -111,7 +111,7 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
     put(root, "target/compiled/demo/generated.sql", "select 1\n")
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             assert tree_node(tree.root, ("file", "profiles.yml")) is None
@@ -141,9 +141,9 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
             await pilot.press("tab")
             assert app.editor.text.endswith("\n  ")
             app.editor.action_undo()
-            app.editor.load_text(app.editor.text.replace("Initial", "Edited from PUGTUI"))
+            app.editor.load_text(app.editor.text.replace("Initial", "Edited from DataPug"))
             async with asyncio.timeout(5):
-                while "description: Edited from PUGTUI" not in properties.read_text():
+                while "description: Edited from DataPug" not in properties.read_text():
                     await pilot.pause(.02)
             assert properties.read_text().startswith("# Keep my comment")
             await pilot.press("alt+w")
@@ -151,7 +151,7 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
             app.editor.load_text(sql + "-- autosaved on page switch\n")
             await pilot.press("ctrl+n")
             assert model.read_text() == sql + "-- autosaved on page switch\n"
-        restored = PugTUIApp(workspace(tmp_path))
+        restored = DataPugApp(workspace(tmp_path))
         async with restored.run_test(size=(145, 55)) as pilot:
             tabs = restored.query_one("#explorer-tabs", TabbedContent)
             await pilot.click(tabs.get_tab("tab-pages"))
@@ -171,7 +171,7 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
     put(root, "config/checks.yaml", "checks: [\n")
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(120, 40)) as pilot:
             files = await open_home(app, pilot, root)
             query_page = app._document_identity
@@ -241,7 +241,7 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
     file = put(root, "models/sources.yml", original)
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(120, 40)) as pilot:
             files = await open_home(app, pilot, root)
             await select(files, pilot, ("file", "models/sources.yml"))
@@ -282,7 +282,7 @@ def test_adding_a_column_to_a_legacy_text_table_preserves_its_name_and_undo(tmp_
     put(home, "models/sources.yml", original)
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(100, 36)) as pilot:
             files = await open_home(app, pilot, home)
             await select(files, pilot, ("file", "models/sources.yml"))
@@ -310,7 +310,7 @@ def test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace(tmp_p
     put(root, "models/sources.yml", original)
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(120, 40)) as pilot:
             files = await open_home(app, pilot, root)
             await select(files, pilot, ("file", "models/sources.yml"))
@@ -361,7 +361,7 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
     model = put(root, "models/current.sql", sql)
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", "models/current.sql"))
@@ -403,7 +403,7 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             preview = app.editor.text
             assert "SQL preview" in str(path.content)
             app._flush_workspace()
-        restored = PugTUIApp(workspace(tmp_path))
+        restored = DataPugApp(workspace(tmp_path))
         async with restored.run_test(size=(145, 55)) as pilot:
             await pilot.pause()
             assert restored._document_identity == page and restored.editor.text == preview
@@ -437,7 +437,7 @@ def test_project_action_recovers_missing_manifest_without_an_open_model(tmp_path
     output = root / "build artifacts" / "stage"
 
     async def scenario():
-        app = PugTUIApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
         async with app.run_test(size=(145, 55)) as pilot:
             assert app.set_dbt_project_dir(str(root), target_settings=DbtTargetSettings(str(profiles), "stage"),
                                            runtime_path=sys.prefix)
@@ -508,7 +508,7 @@ def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkey
     artifact = root / "target/dev/manifest.json"
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             assert app.set_dbt_project_dir(str(root), runtime_path=sys.prefix)
@@ -567,7 +567,7 @@ def test_open_model_previews_and_runs_jinja_without_rewriting_file(tmp_path, par
 
     async def scenario():
         session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", path))
@@ -617,7 +617,7 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkey
     model.write_text("select 3\n", newline="\n")
 
     async def scenario():
-        app = PugTUIApp(workspace(tmp_path))
+        app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", "models/current.sql"))
@@ -666,7 +666,7 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
         session = workspace(tmp_path)
         session.update_settings(ai=AIConfig(base_url="http://127.0.0.1:9999/v1", model="synthetic"),
                                 remember_ai_key=False, ai_auto_accept=False)
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(155, 60)) as pilot:
             tree = await open_home(app, pilot, root)
             tests = tree_node(tree.root, ("group", "tests"))

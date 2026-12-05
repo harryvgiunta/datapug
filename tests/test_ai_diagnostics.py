@@ -2,8 +2,8 @@
 import json
 from urllib.parse import quote
 
-from pugtui.ai import diagnostics
-from pugtui.ai.diagnostics import AIDiagnostics
+from datapug.ai import diagnostics
+from datapug.ai.diagnostics import AIDiagnostics
 
 
 def test_known_credentials_are_redacted_before_truncation_and_copy():

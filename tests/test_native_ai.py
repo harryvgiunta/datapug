@@ -10,13 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from pugtui.ai import context as context_module
-from pugtui.ai.client import AIConfig, AIError, AIEvent
-from pugtui.ai.context import AIContext, AIProposal
-from pugtui.ai.page_details import generate_details
-from pugtui.sql import ColumnDef, FnDef
-from pugtui.tui.ai import AIChat, AIChats, AITarget
-from pugtui.tui.session import Session
+from datapug.ai import context as context_module
+from datapug.ai.client import AIConfig, AIError, AIEvent
+from datapug.ai.context import AIContext, AIProposal
+from datapug.ai.page_details import generate_details
+from datapug.sql import ColumnDef, FnDef
+from datapug.tui.ai import AIChat, AIChats, AITarget
+from datapug.tui.session import Session
 
 
 def run_async(function):
@@ -397,7 +397,7 @@ async def test_sample_permission_revoked_during_read_discards_data(session, monk
 
 @run_async
 async def test_page_details_preserves_sql_and_disables_tools(monkeypatch):
-    from pugtui.ai import page_details
+    from datapug.ai import page_details
 
     async def run_turn(config, messages, tools, callback, *, on_usage=None):
         assert tools == []

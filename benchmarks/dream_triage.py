@@ -15,7 +15,7 @@ from time import monotonic
 
 import duckdb
 
-from pugtui.dreams import DreamStore
+from datapug.dreams import DreamStore
 
 _SCOPE = ("triage", "temporary", "local")
 # Both required outputs matter: deduplicating the projection can lose actual order lines.

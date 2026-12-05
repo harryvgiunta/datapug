@@ -1,10 +1,10 @@
 """Editor errors for a fixed select list versus the actual engine's bind decisions."""
 import pytest
 
-from pugtui.dbt_analysis import analyze_native_sql
-from pugtui.engine import EngineError, execute_sql
-from pugtui.sql import SchemaContext
-from pugtui.tui.session import Session
+from datapug.dbt_analysis import analyze_native_sql
+from datapug.engine import EngineError, execute_sql
+from datapug.sql import SchemaContext
+from datapug.tui.session import Session
 from tests import test_native_engine
 
 isolated_pg = test_native_engine.postgres_source

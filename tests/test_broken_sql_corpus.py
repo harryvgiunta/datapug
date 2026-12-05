@@ -9,12 +9,12 @@ import duckdb
 import psycopg
 import pytest
 
-from pugtui.completion.engine import complete
-from pugtui.dbt_analysis import analyze_native_sql
-from pugtui.engine import EngineError, refresh_source_schema
-from pugtui.sql import ColumnDef, SchemaContext, TableDef
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.completion.engine import complete
+from datapug.dbt_analysis import analyze_native_sql
+from datapug.engine import EngineError, refresh_source_schema
+from datapug.sql import ColumnDef, SchemaContext, TableDef
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_query_diagnostic_tui import rendered_at
 
@@ -132,9 +132,9 @@ def sqlite_plan(d1_source):
 
 @pytest.fixture(scope='module')
 def postgres_plan():
-    dsn = os.environ.get('PUGTUI_TEST_POSTGRES_DSN')
+    dsn = os.environ.get('DATAPUG_TEST_POSTGRES_DSN')
     if not dsn:
-        pytest.skip('Set PUGTUI_TEST_POSTGRES_DSN for native PostgreSQL plan verification')
+        pytest.skip('Set DATAPUG_TEST_POSTGRES_DSN for native PostgreSQL plan verification')
     with psycopg.connect(dsn, autocommit=True) as connection:
         connection.execute('SET search_path TO pg_temp')
         for table in TABLES:
@@ -158,7 +158,7 @@ def test_native_engine_rejects_original_and_plans_repair(case, request):
 
 @pytest.mark.postgres
 def test_postgres_plans_identifier_dollars_but_rejects_a_separate_unclosed_tag(postgres_plan):
-    from pugtui.sql import parse_sql
+    from datapug.sql import parse_sql
 
     plan, rejection = postgres_plan
     valid = 'SELECT cafe\u0301$$ FROM (SELECT 1 AS cafe\u0301$$) x'
@@ -173,7 +173,7 @@ def test_postgres_plans_identifier_dollars_but_rejects_a_separate_unclosed_tag(p
 @pytest.mark.parametrize('join', ['SEMI', 'ANTI'])
 @pytest.mark.parametrize('lateral', ['', 'LATERAL '])
 def test_duckdb_lateral_namespace_matches_binder(duckdb_plan, join, lateral):
-    from pugtui.completion.context import analyze
+    from datapug.completion.context import analyze
 
     plan, rejection = duckdb_plan
     source = f' FROM items {join} JOIN batches AS b ON b.item_id = items.id'
@@ -221,7 +221,7 @@ def test_unterminated_dollar_body_cannot_offer_sql_or_editor_commands():
     tail = '\nSELECT b.it FROM batches b'
     inside = complete(broken + tail, len(broken) + len('\nSELECT b.it'), SCHEMA, dialect=case.dialect, manual=True)
     assert inside.context.blocked and not inside.items
-    from pugtui.completion.context import command_span
+    from datapug.completion.context import command_span
     command = broken + '\n\\setup'
     assert command_span(command, len(command), dialect=case.dialect) is None
     outside = complete(repaired + ';' + tail, len(repaired) + 1 + len('\nSELECT b.it'), SCHEMA,
@@ -236,7 +236,7 @@ def test_editor_accepts_mid_token_repair_and_undo_restores_error(d1_source, d1_h
         d1_harness.connection.execute('CREATE TABLE ' + table)
     refresh_source_schema(d1_source)
     session = Session({d1_source.id: d1_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def exercise():
         async with app.run_test(size=(130, 42)) as pilot:

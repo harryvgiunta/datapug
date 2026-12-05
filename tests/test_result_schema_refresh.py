@@ -10,11 +10,11 @@ from psycopg import sql as pg
 from textual.widgets import TabbedContent, Tree
 from textual.widgets.text_area import Selection
 
-from pugtui.engine import EngineError
-from pugtui.sql import TableDef
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.query_editor import RelationHover
-from pugtui.tui.session import Session
+from datapug.engine import EngineError
+from datapug.sql import TableDef
+from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import RelationHover
+from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests import test_native_engine
 
@@ -34,7 +34,7 @@ def test_query_refreshes_highlight_and_samples_from_the_same_run(d1_source, d1_h
     draft = sql + ';\nSELECT r.added_9, x.id FROM main."records" r'
     fields = [f'added_{i}' for i in range(10)]
     dataset = table_for(session, 'records').name
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def scenario():
         async with app.run_test(size=(145, 48)) as pilot:
@@ -67,7 +67,7 @@ def test_query_refreshes_highlight_and_samples_from_the_same_run(d1_source, d1_h
 @pytest.mark.parametrize('button', ['refresh-schema', 'dbt-refresh'])
 def test_refresh_buttons_update_the_catalog_without_executing_the_draft(button, d1_source, d1_harness):
     session = Session({d1_source.id: d1_source})
-    app = PugTUIApp(session)
+    app = DataPugApp(session)
 
     async def scenario():
         async with app.run_test(size=(155, 50)) as pilot:
@@ -100,7 +100,7 @@ def test_postgres_external_ddl_reconciles_wire_names_types_and_empty_results(iso
     source = isolated_pg
     session = Session({source.id: source})
     identifier = pg.Identifier('public', 'drift_' + uuid4().hex)
-    with psycopg.connect(os.environ['PUGTUI_TEST_POSTGRES_DSN'], autocommit=True) as external:
+    with psycopg.connect(os.environ['DATAPUG_TEST_POSTGRES_DSN'], autocommit=True) as external:
         table = identifier.as_string(external)
 
         def change(command: LiteralString):

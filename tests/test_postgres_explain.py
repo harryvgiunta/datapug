@@ -10,11 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from pugtui.ai import context as context_module
-from pugtui.ai.context import AIContext
-from pugtui.engine import EngineError, cancel_source, execute_sql, explain_sql, transaction_open
-from pugtui.tui.ai import AIChat, AIChats
-from pugtui.tui.session import Session
+from datapug.ai import context as context_module
+from datapug.ai.context import AIContext
+from datapug.engine import EngineError, cancel_source, execute_sql, explain_sql, transaction_open
+from datapug.tui.ai import AIChat, AIChats
+from datapug.tui.session import Session
 from tests.test_native_ai import run_async, tool
 from tests.test_native_engine import postgres_source
 

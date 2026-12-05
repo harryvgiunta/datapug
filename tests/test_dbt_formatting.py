@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from pugtui.formatting import DEFAULT_FORMATTING
-from pugtui.tui.dbt_layout import DbtFormatError, dbt_layout_edits
-from pugtui.tui.sql_layout import format_sql
+from datapug.formatting import DEFAULT_FORMATTING
+from datapug.tui.dbt_layout import DbtFormatError, dbt_layout_edits
+from datapug.tui.sql_layout import format_sql
 
 
 PROFILE = replace(DEFAULT_FORMATTING, keyword_case="upper", predicate_break="preserve")

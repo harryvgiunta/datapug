@@ -13,11 +13,11 @@ import sys
 import pytest
 from textual.widgets import Button, Input, Select, TextArea
 
-from pugtui import project_tools as tools
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFiles
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.project_tools import ProjectToolsScreen
+from datapug import project_tools as tools
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles
+from datapug.tui.app import DataPugApp
+from datapug.tui.project_tools import ProjectToolsScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
 from tests.test_native_tui import async_test
@@ -137,7 +137,7 @@ def test_transport_exact_bytes_output_budget_and_cancellation(tmp_path, monkeypa
 
 
 def _installed(tool):
-    path = os.getenv(f'PUGTUI_TEST_{tool.upper()}') or shutil.which(tool)
+    path = os.getenv(f'DATAPUG_TEST_{tool.upper()}') or shutil.which(tool)
     if not path:
         pytest.skip(f'{tool} not selected or installed')
     return str(Path(path).absolute())
@@ -185,7 +185,7 @@ def test_installed_sqlfmt_respects_project_config_and_exclusion(tmp_path):
 
 def test_installed_pgformatter_stdout_only_even_with_project_output(tmp_path):
     executable = _installed('pg_format')
-    perl = os.getenv('PUGTUI_TEST_PERL', '')
+    perl = os.getenv('DATAPUG_TEST_PERL', '')
     root = project(tmp_path)
     put(root, '.pg_format', 'keyword-case=1\ninplace=1\noutput=should-not-exist.sql\n')
     path = 'ddl/setup.sql'
@@ -214,7 +214,7 @@ async def test_modal_explicit_run_review_and_apply(tmp_path, monkeypatch):
         return 0, data.decode().upper()
     monkeypatch.setattr(tools, '_invoke', invoked)
     monkeypatch.setattr(tools, '_native_dbt', lambda _: True)
-    app = PugTUIApp(workspace(tmp_path))
+    app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(110, 36)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ('file', path))

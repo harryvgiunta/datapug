@@ -11,14 +11,14 @@ import sys
 import pytest
 from textual.widgets import Button, TextArea, Tree
 
-from pugtui.ai import client
-from pugtui.ai.dbt import DbtAIContext
-from pugtui.ai.dbt_move import requested_file_move
-from pugtui.dbt import DbtError
-from pugtui.dbt_files import DbtFile
-from pugtui.dbt_run import find_dbt_runtime
-from pugtui.tui.app import PugTUIApp
-from pugtui.tui.session import Session
+from datapug.ai import client
+from datapug.ai.dbt import DbtAIContext
+from datapug.ai.dbt_move import requested_file_move
+from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFile
+from datapug.dbt_run import find_dbt_runtime
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, send
 from tests.test_dbt_exchange import project, put
@@ -167,7 +167,7 @@ def test_make_a_model_without_project_keeps_query_and_prompt(tmp_path, parquet_s
     monkeypatch.setattr(client, 'create_client', lambda *_: pytest.fail('Sent a file request without a project'))
 
     async def scenario():
-        app = PugTUIApp(session)
+        app = DataPugApp(session)
         async with app.run_test(size=(150, 54)) as pilot:
             app.editor.load_text('select id from data')
             await send(app, pilot, 'make a model')
