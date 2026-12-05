@@ -1,2 +1,3 @@
 # Keep source text LF on every platform; leave binary files untouched.
 * text=auto eol=lf
+/examples/pagila-sqlite/pagila.sqlite3 binary

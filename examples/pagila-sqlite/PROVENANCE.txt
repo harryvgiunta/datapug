@@ -1,0 +1,79 @@
+Pagila v3.1.0 for SQLite
+=======================
+
+pagila.sqlite3 is a read-oriented conversion of the full DVD-rental database
+used in DataPug's PostgreSQL example. It is included in the checkout: using it
+requires neither a server nor a download. Do not use the tracked file as your
+dbt build target; work on a copy.
+
+Source and permission
+---------------------
+
+Pagila by Devrim Gunduz is a PostgreSQL port of Sakila, originally developed
+by Mike Hillyer of the MySQL AB documentation team. The upstream copyright
+and permission notice are reproduced verbatim in LICENSE.txt. Source revision:
+https://github.com/devrimgunduz/pagila/tree/fef9675714cfba1756df4719b5e36075a7ddf90e
+
+Exact inputs (SHA-256):
+  pagila-schema.sql  8ce358e4c8014087b85296694a0893887bd7a4190e3ce407f2721b86b98e5707
+  pagila-data.sql    fb81bec377687c83e11d2a24916ae28656d85550bf0ada798305bf7e2af9823b
+
+These are the same two files used by the documented PostgreSQL import. The
+INSERT file duplicates the COPY data and is not an input. Upstream's separate
+optional APT/YUM JSONB package examples are not part of either DVD-rental DB.
+
+Verification and regeneration
+-----------------------------
+
+From the repository root, using Python 3.10+ (standard library only):
+
+  python examples/pagila-sqlite/replicate.py verify
+  python examples/pagila-sqlite/replicate.py build
+
+Both commands retrieve the two inputs at the pinned commit and check both
+hashes before parsing. For offline maintenance, add --source-dir DIR naming a
+directory containing those exact bytes. Add --database PATH to check or write
+another file. Build verifies a new file before replacing its destination.
+
+Verification compares the stored schema, checks SQLite integrity and foreign
+keys, and compares every output row to the input, including multiplicities:
+it encodes values read from SQLite back to their COPY spelling, independently
+of the loader. It also compares all rows from the payment parent to all rows
+from its seven source partitions, and queries each translated upstream view.
+
+Checked file (Python 3.13.2, SQLite 3.45.3, 4,096-byte pages):
+  pagila.sqlite3   5,771,264 bytes
+  SHA-256          aa1d16617a4313b50d28ee0eaa1b00e94b3dd8181195ace6d86da2e101d13e60
+
+SQLite versions may write different file-level bytes. Use the hash to identify
+this exact artifact and the verify command to establish logical equivalence.
+There are 46,273 rows across the 21 COPY inputs, including 1,000 films, 16,044
+rentals and 16,049 payments. For January through July 2022 the payment counts
+are 723, 2,401, 2,713, 2,547, 2,677, 2,654 and 2,334 respectively.
+
+What differs from PostgreSQL
+----------------------------
+
+* public relations are in SQLite's main schema. The seven payment partitions
+  are physical tables with the inherited compound primary key. The payment
+  parent is a read-only UNION ALL view: no payment is stored twice. There is
+  no write routing or enforcement of PostgreSQL partition boundaries.
+* Integers and booleans use INTEGER (true = 1, false = 0); bytea uses BLOB.
+  NULL is distinct from empty text and empty BLOB. NUMERIC uses SQLite's
+  numeric affinity (integer or binary floating point); every original numeric
+  value round-trips to its original decimal cents. The sales views sum integer
+  cents before returning dollars.
+* Dates and timestamps are TEXT with their original offset and fractional
+  precision; SQLite date functions may require expanding +HH to +HH:00.
+  Language names retain all character(20) padding. Arrays and tsvectors are
+  their PostgreSQL text serializations; enum labels are text. There are no
+  PostgreSQL array or full-text operators in SQLite.
+* All seven ordinary upstream views are present, including both film lists
+  and actor_info. The upstream WITH NO DATA materialization rental_by_category
+  becomes an eighth live view (equivalent to querying after REFRESH). Ordering
+  within concatenated name/title lists, unspecified upstream, is not promised.
+* Source primary and foreign keys, NOT NULL constraints, and ordinary B-tree
+  indexes on physical tables are retained. There is no GiST full-text index
+  or index on a materialized view. Server functions, write-time triggers,
+  sequences, roles and grants are not emulated. New SQLite connections must
+  enable PRAGMA foreign_keys themselves to enforce keys when writing a copy.
