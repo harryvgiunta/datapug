@@ -4,18 +4,34 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from zlib import crc32
 
 import pytest
 from keyring.errors import PasswordDeleteError
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(items):
+def pytest_collection_modifyitems(config, items):
     # Static fixture dependencies include fixtures requested transitively. Mixed-backend
     # parameterizations mark just their PostgreSQL parameter at the declaration.
     for item in items:
         if "postgres_source" in item.fixturenames or "postgres_routine_source" in item.fixturenames:
             item.add_marker(pytest.mark.postgres)
+
+    shard = os.environ.get("DATAPUG_TEST_SHARD")
+    if shard is not None:
+        try:
+            worker, total = map(int, shard.split("/"))
+            if not 1 <= worker <= total:
+                raise ValueError
+        except ValueError:
+            raise pytest.UsageError("DATAPUG_TEST_SHARD requires worker/total, with 1 <= worker <= total") from None
+        selected, deselected = [], []
+        for item in items:
+            bucket = crc32(item.nodeid.encode()) % total + 1
+            (selected if bucket == worker else deselected).append(item)
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 class MemoryKeyring:
