@@ -14,6 +14,8 @@ Suggestions use the active statement and scope, including nested queries, alias 
 
 The popup shows the kind, type, source and documentation for a choice. **Alt+Up/Down** scrolls details without moving focus. **Esc** in the query editor pauses suggestions across typing, new lines and page changes. Press it again to resume if IntelliSense is enabled. Backslash commands still work while paused; neither press requests AI.
 
+The arrow and accept keys act on a visible list. If the caret scrolls out of view, those keys return to the editor. A schema refresh updates an open SQL list without reopening one you dismissed; if the highlighted choice changes before acceptance, the old keystroke cannot insert the new choice.
+
 ### Choose what gets inserted
 
 Use **Settings → Auto Complete** to change these defaults:

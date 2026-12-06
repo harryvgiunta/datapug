@@ -42,7 +42,9 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             await select(tree, pilot, ("file", "models/current.sql"))
             page = app._document_identity
             app.editor.load_text("select 3\n")
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            async with asyncio.timeout(5):
+                while model.read_text() != "select 3\n":
+                    await pilot.pause()
             await app.workers.wait_for_complete()
             assert model.read_text() == "select 3\n" and "dirty" in str(badge.label)
             before = git("status", "--porcelain=v1", "-z")
@@ -67,7 +69,8 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             name.focus()
             await pilot.press("enter")
             await app.workers.wait_for_complete()
-            assert name.value == "trunk" and str(app.screen.query_one("#dbt-message", Static).content)
+            assert name.value == "trunk"
+            assert str(app.screen.query_one("#dbt-message", Static).content) == "A branch with that name already exists."
             assert git("branch", "--show-current").strip() == b"trunk"
             name.value = "review/changes"
             assert await pilot.click("#git-create-branch")
@@ -144,7 +147,9 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             put(root, "models/new.sql", "select 4\n")
             await pilot.press("f5")
             await app.workers.wait_for_complete()
-            assert "dirty" in str(badge.label) and form.query_one("#git-changes", OptionList).option_count == 1
+            changes = form.query_one("#git-changes", OptionList)
+            assert "dirty" in str(badge.label)
+            assert [str(option.prompt) for option in changes.options] == ["Untracked  project/models/new.sql"]
             assert app.set_dbt_project_dir(str(plain_project))
             await app.workers.wait_for_complete()
             assert not badge.display
@@ -156,6 +161,8 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             await pilot.press("enter")
             await app.workers.wait_for_complete()
             assert not git("branch", "--list", "stale-form")
+            assert str(form.query_one("#dbt-message", Static).content) == (
+                "The active project changed. Close this dialog and reopen Git status.")
             assert form.query_one("#git-create-branch", Button).disabled
             await pilot.press("escape")
             assert app.set_dbt_enabled(False) and not badge.display

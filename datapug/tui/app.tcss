@@ -242,6 +242,12 @@ Tabs Tab:disabled {
     background: $panel;
 }
 
+#document-header.single-line, #document-header.single-line #brand-tools,
+#document-header.single-line #page-pin-bar { height: 1; }
+#document-header.single-line #workspace-brand { display: none; }
+#document-header.single-line #show-sidebar { margin-top: 0; }
+#document-header.single-line #page-pin-bar .document-tab { border: none; }
+#body.short-native-output #editor-context { display: none; }
 
 #query-targets {
     height: 3;

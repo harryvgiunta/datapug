@@ -71,11 +71,9 @@ def read_csv(path) -> list[list[str]]:
 
 
 async def save(pilot, app, button="#export-save") -> None:
-    # Textual ignores clicks during its previous button-press effect. Waiting
-    # for workers/idle does not wait for this timer, so rapid retries must do so.
-    target = app.screen.query_one(button, Button)
-    if target.has_class("-active"):
-        await pilot.pause(target.active_effect_duration)
+    # The click effect debounces repeated clicks. Disable the cosmetic animation
+    # for this control; real click dispatch and the export worker still run.
+    app.screen.query_one(button, Button).active_effect_duration = 0
     await pilot.click(button)
     await app.workers.wait_for_complete()
     await pilot.pause()
@@ -401,10 +399,14 @@ def test_full_export_failing_on_later_page_preserves_destination(tmp_path, d1_so
 def test_no_result_has_no_export_and_copy_does_not_destroy_clipboard():
     async def scenario(app, pilot, table):
         app.copy_to_clipboard("keep clipboard")
-        table.action_copy_selection()
+        await pilot.press("shift+space", "ctrl+space", "space", "shift+left", "shift+right",
+                          "shift+up", "shift+down", "ctrl+a", "alt+left", "alt+right",
+                          "ctrl+f", "f3", "shift+f3", "ctrl+c")
         table.action_export()
         await pilot.pause()
-        assert not isinstance(app.screen, ExportModal)
+        assert app.screen.focused is table and table.row_count == 0
+        assert not table.ordered_columns and not table.selected_rows
+        assert table.cursor_coordinate == (0, 0)
         assert app.clipboard == "keep clipboard"
 
     run_grid(scenario, RunOutcome(status="Transaction committed", ok=True))

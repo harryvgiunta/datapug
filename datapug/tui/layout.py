@@ -129,6 +129,10 @@ class WorkspaceLayout:
         editor.display = not compact or not self._output
         output.display = available and (not compact or self._output)
         handle.display = output.display
+        # Keep both the column header and a data row above the horizontal scrollbar.
+        short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
+        body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
+        header.set_class(short_output, "single-line")
         if not output.display:
             editor.styles.height = "1fr"
 

@@ -126,8 +126,12 @@ class _CompiledDbt:
     runtime_path: str
     run: DbtRun
     result: DbtRunResult
-    stale: bool = False
+    invalidated: bool = False
+    draft_dirty: bool = False
 
+    @property
+    def stale(self) -> bool:
+        return self.invalidated or self.draft_dirty
 
 @dataclass
 class _DbtReport:
@@ -346,7 +350,7 @@ class DataPugApp(App):
         Binding("escape", "close_output", "Hide results window", show=False),
         Binding("f6", "compile", "SQL preview", priority=True, show=False),
         Binding("ctrl+r", "preview_function", "Preview function", show=False),
-        Binding("ctrl+d", "delete_function", "Delete function", show=False),
+        Binding("ctrl+d", "delete_function", "Delete function", priority=True, show=False),
         Binding("ctrl+o", "add_source", "Data source", priority=True),
         Binding("ctrl+n", "new_query", "New query", priority=True),
         Binding("alt+p", "toggle_page_pin", "Pin / unpin page", show=False),
@@ -786,7 +790,11 @@ class DataPugApp(App):
             self._workspace_timer = None
         self._capture_workspace()
         if (self.session.dbt_enabled and self._dbt_file
-                and self._workspace_snapshot["document"] != self._dbt_autosave_text):
+                and self._workspace_snapshot["document"] != self._dbt_autosave_text
+                # A command is transient editor input. Keep the workspace draft,
+                # but don't publish a half-entered command to the project file.
+                and not (background and self.palette.view and self.palette.view.phase == "command"
+                         and self.palette.suggestions_visible)):
             self._save_active_dbt_file(self._workspace_snapshot["document"])
             self._capture_workspace()
         if self._workspace_snapshot:
@@ -1450,7 +1458,12 @@ class DataPugApp(App):
 
     def _schema_updated(self, source: DataSource) -> None:
         for palette in self.query(CommandPalette):
+            resume_local = (palette.suggestions_visible and palette.view is not None
+                            and palette.view.phase == "argument" and self.focused is palette.editor
+                            and self.session.sources.get(palette.source_id or self.session.active_id) is source)
             palette.close()
+            if resume_local:
+                palette.sync()
         if self.session.source is source:
             self._refresh_tree()
         if self._workspace_ready:
@@ -1749,7 +1762,9 @@ class DataPugApp(App):
                 isinstance(widget, ConversationTabs) for widget in (focused, *focused.ancestors)
             )
             return not self._modal_open() and not in_conversations
-        if action in {"preview_function", "delete_function"}:
+        if action == "delete_function":
+            return self.function_mode and not self._modal_open() and self.function_editor.has_focus_within
+        if action == "preview_function":
             return self.function_mode and not self._modal_open() and not self.ai_panel.has_focus_within
         return super().check_action(action, parameters)
 
@@ -3322,29 +3337,36 @@ class DataPugApp(App):
         if not pane.display or snapshot is None:
             return
         draft = self._active_dbt_draft()
-        snapshot.stale |= (snapshot.settings != self.session.dbt_target_settings(home)
-                           or snapshot.runtime_path != self.session.dbt_runtime_path
-                           or draft.dirty or link["revision"] != snapshot.revision)
+        snapshot.invalidated |= (snapshot.settings != self.session.dbt_target_settings(home)
+                                 or snapshot.runtime_path != self.session.dbt_runtime_path
+                                 or link["revision"] != snapshot.revision)
+        snapshot.draft_dirty = draft.dirty
         target = snapshot.run.target
         self.query_one("#dbt-compiled-status", Static).update(
             "Compiled SQL · " + (f"{target.profile}/{target.name}" if target else "dbt target")
             + (" · variable overrides" if snapshot.run.vars_override else "")
             + (" · stale — recompile" if snapshot.stale else ""))
 
-    async def _check_dbt_compile_view(self) -> None:
+    def _compile_view_active(self, snapshot: _CompiledDbt) -> bool:
+        # Textual stops the app before pruning its screen, but sends Unmount afterwards.
+        return (self.is_running and not self._closing and self._compiled_dbt is snapshot and not snapshot.stale
+                and not self.function_mode and not self._modal_open() and self.query_one("#dbt-compiled-pane").display)
+
+    async def _check_dbt_compile_view(self) -> bool:
         snapshot = self._compiled_dbt
-        if not snapshot or snapshot.stale or self.function_mode or self._modal_open() or self._closing:
-            return
-        if not self.query_one("#dbt-compiled-pane", Vertical).display:
-            return
+        if snapshot is None or not self._compile_view_active(snapshot):
+            return False
         current = await asyncio.to_thread(dbt_artifact_current, snapshot.run, snapshot.result.artifact_revision)
-        if not self._closing and self._compiled_dbt is snapshot and not current:
-            snapshot.stale = True
+        if not self._compile_view_active(snapshot):
+            return False
+        if not current:
+            snapshot.invalidated = True
             self._sync_dbt_compile_view()
+        return current
 
     def _mark_dbt_compile_stale(self, home: str) -> None:
         if (snapshot := self._compiled_dbt) is not None and str(snapshot.run.root) == home:
-            snapshot.stale = True
+            snapshot.invalidated = True
 
     def _close_dbt_compile_view(self) -> None:
         self._set_compiled_dbt(None)

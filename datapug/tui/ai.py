@@ -1238,10 +1238,11 @@ class ConversationTabs(Horizontal, can_focus=True):
     """Source-isolated recent chats, independent of request lifetime."""
 
     BINDINGS = [
-        Binding("left", "previous_chat", "Previous chat", show=False),
-        Binding("right", "next_chat", "Next chat", show=False),
-        Binding("home", "first_chat", "First chat", show=False),
-        Binding("end", "last_chat", "Last chat", show=False),
+        # A focused tab is inside HorizontalScroll, which otherwise consumes these keys.
+        Binding("left", "previous_chat", "Previous chat", show=False, priority=True),
+        Binding("right", "next_chat", "Next chat", show=False, priority=True),
+        Binding("home", "first_chat", "First chat", show=False, priority=True),
+        Binding("end", "last_chat", "Last chat", show=False, priority=True),
         Binding("ctrl+w,delete", "close_chat", "Close chat", show=False),
         Binding("ctrl+n", "new_chat", "New chat", show=False),
     ]

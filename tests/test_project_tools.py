@@ -21,6 +21,7 @@ from datapug.tui.project_tools import ProjectToolsScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
 from tests.test_native_tui import async_test
+from tests.toolbar_support import choose_action
 
 
 def test_tool_selection_requires_trust_and_user_chosen_installation(tmp_path):
@@ -218,9 +219,9 @@ async def test_modal_explicit_run_review_and_apply(tmp_path, monkeypatch):
     async with app.run_test(size=(110, 36)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ('file', path))
-        form = ProjectToolsScreen(app)
-        app.push_screen(form)
-        await pilot.pause()
+        await choose_action(app, pilot, 'dbt-project-tools')
+        form = app.screen
+        assert isinstance(form, ProjectToolsScreen)
         assert not calls and not form.query_one('#tool-apply').display
         form.query_one('#tool-executable', Input).value = str(tmp_path / ('sqlfluff.exe' if os.name == 'nt' else 'sqlfluff'))
         form.query_one('#tool-operation', Select).value = 'fix'

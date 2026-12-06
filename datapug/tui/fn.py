@@ -689,6 +689,9 @@ class FnEditor(Vertical):
         if name not in self.session.functions_for(self.source_id):
             self._status("nothing to delete — this function is not saved", error=True)
             return
+        if name != self.selected:
+            self._status("Select the saved function to delete it; the draft name has changed.", error=True)
+            return
         try:
             with self.session.target_source(self.source_id):
                 self.session.delete_fn(name)

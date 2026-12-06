@@ -14,6 +14,12 @@ from tests.test_native_tui import async_test
 
 
 @async_test
+        port = app.screen.query_one("#dbt-docs-port", Input)
+        port.value = "65536"
+        port.focus()
+        await pilot.press("enter")
+        assert str(app.screen.query_one("#dbt-message", Static).content) == "Choose a port between 1 and 65535."
+        assert app.screen.query_one("#dbt-docs-port") is port and port.value == "65536"
 async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
     root = project(tmp_path, extra={"profile": "demo"})
     put(root, "profiles.yml", "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, dbname: analytics, schema: stage}\n")

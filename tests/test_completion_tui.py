@@ -231,25 +231,26 @@ async def test_nested_with_opens_completion_in_next_cte_body(parquet_source, bod
 
 @async_test
 async def test_local_only_signature_and_stable_highlight(parquet_source, monkeypatch):
-    requests = []
+    requested = asyncio.Event()
 
     async def provider(*args, **kwargs):
-        requests.append(args)
+        requested.set()
         return ()
 
     monkeypatch.setattr(sql_completion, "complete_sql", provider)
     app = DataPugApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
-        await load_editor(app, pilot, "SELECT l FROM data", (0, 8))
-        await pilot.press("a")
-        await pilot.pause(0.85)
-        assert not requests  # Real typing remains local while automatic AI is off.
+        await load_editor(app, pilot, "SELECT d FROM data d", (0, 8))
+        await pilot.press(".")
+        # An accidental automatic request must have time to cross the real 750 ms debounce.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(requested.wait(), 1)
         await pilot.press("ctrl+space")
-        assert app.palette.view is not None
-        app.palette.highlighted = min(1, len(app.palette.view.entries) - 1)
-        chosen = app.palette.view.entries[app.palette.highlighted].identity
-        app.palette.sync(manual=True)
-        assert app.palette.view.entries[app.palette.highlighted].identity == chosen
+        assert app.palette.suggestions_visible and set(app.palette.view.labels) == {"d.id", "d.label"}
+        await pilot.press("down")
+        assert app.palette.view.labels[app.palette.highlighted] == "d.label"
+        await pilot.press("ctrl+space", "enter")
+        assert app.editor.text == "SELECT d.label FROM data d"
         await load_editor(app, pilot, "SELECT coalesce(1, ", (0, 19))
         await pilot.press("ctrl+space")
         assert app.palette.view is not None and app.palette.view.signature is not None
@@ -257,10 +258,10 @@ async def test_local_only_signature_and_stable_highlight(parquet_source, monkeyp
         assert "coalesce" in app.palette.details.content.plain.casefold()
         await pilot.press("escape", "left", "right")
         assert not app.palette.is_open
-        assert not requests
+        assert not requested.is_set()
         app.update_settings(intellisense=False)
         await pilot.press("escape", "ctrl+space", "ctrl+shift+space")
-        assert not app.palette.is_open and not requests and not app.session.intellisense
+        assert not app.palette.is_open and not requested.is_set() and not app.session.intellisense
 
 
 @async_test
@@ -559,7 +560,8 @@ async def test_late_ai_response_is_never_published(parquet_source, monkeypatch, 
         elif change == "headers":
             session.update_settings(ai=replace(session.ai_config, headers="X-Device: changed"))
         elif change == "page":
-            app._document_identity = "different-page-with-identical-text"
+            await pilot.press("ctrl+n")
+            await load_editor(app, pilot, "SELECT la FROM data", (0, 9))
         elif change == "mode":
             app.action_query_to_fn()
         elif change == "off":
@@ -569,13 +571,12 @@ async def test_late_ai_response_is_never_published(parquet_source, monkeypatch, 
         elif change == "blur":
             app.query_one("#results-table").focus()
         expected = app.editor.text
-        await pilot.pause(0.15)
         release.set()
         await asyncio.wait_for(completed.wait(), 2)
         await pilot.pause()
         assert app.editor.text == expected
         assert app.palette.view is None or app.palette.view.phase != "ai"
-        assert "obsolete provider response" not in app.palette._detail_content().plain
+        assert "obsolete provider response" not in app.palette.details.content.plain
         assert not session.history
         if change == "escape-after-rebind":
             await pilot.press("ctrl+space")
@@ -852,9 +853,9 @@ async def test_typed_join_keyword_and_default_alias_acceptance(parquet_source):
         await load_editor(app, pilot, document, (0, len(document)))
         await pilot.press("i", "n", "n", "enter", "d", "a", "enter")
         assert app.editor.text == document + "INNER JOIN data AS d2"
-        app.editor.insert(" ON d.id = d2.id")
+        app.editor.insert(" ON d.id = d2.id ORDER BY d.id")
         result = app.session.run(app.editor.text, record=False)
-        assert result.ok and len(result.rows) == 3
+        assert result.ok and result.rows == [[1, "alpha", 1, "alpha"], [2, "beta", 2, "beta"], [3, None, 3, None]]
 
 
 @async_test

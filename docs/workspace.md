@@ -61,6 +61,7 @@ Fold arrows beside line numbers also toggle sections. Folding changes only the v
 | **Ctrl+J** | Open [Conversations](ai.md#manage-conversations) and focus its tabs. **Ctrl+N** there starts a conversation. |
 | **Esc** in Explorer or chat | Hide that pane and return to the query editor without losing the caret or chat draft. |
 | **Ctrl+R** in a function | Save and run the function preview. |
+| **Ctrl+D** in the function editor | Delete the selected saved function. Changing the draft name to another function does not select it for deletion. |
 | **Esc** in a function (default bindings) | Return to the query and previous Explorer tab, even with suggestions open. The function draft stays. |
 | **Ctrl+Q** | Return from function mode; otherwise quit. |
 

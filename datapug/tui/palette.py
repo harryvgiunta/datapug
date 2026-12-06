@@ -24,7 +24,7 @@ from datapug.completion.engine import complete, distinct_choices, distinct_field
 from datapug.completion.context import analyze, command_span
 from datapug.completion.models import Completion, Field, Signature
 from datapug.engine import DataSource
-from datapug.keybindings import DEFAULT_COMPLETION_KEYS, is_typing_key, key_label
+from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_label
 from datapug.sql import SchemaContext
 from .query_editor import QueryTextArea
 from .session import Session
@@ -835,15 +835,15 @@ class CommandPalette(OptionList):
             return view.entries[index]
         return None
 
-    def accept_highlighted(self, *, visible_only: bool = False) -> bool:
+    def accept_highlighted(self) -> bool:
         self._guard_popups()
-        # A typing key must not accept an entry that was hidden or not yet shown.
-        shown = self._visible_highlight() if visible_only else None
-        if visible_only and shown is None:
+        # A refresh can change the first candidate even between painting and Enter.
+        shown = self._visible_highlight()
+        if shown is None:
             return False
         if self._sync_pending or (self._view is not None and self._view.phase != "ai"):
             self.sync()
-        if visible_only and self._visible_highlight() != shown:
+        if self._visible_highlight() != shown:
             return False
         return self._accept(self.highlighted) if self.highlighted is not None else False
 
@@ -871,6 +871,14 @@ class CommandPalette(OptionList):
         start = view.start if entry.start is None else entry.start
         end = view.end if entry.end is None else entry.end
         end = _offset(document, editor.cursor_location) if end is None else end
+        if view.phase == "command":
+            caret = view.start + 1 + len(view.token)
+            if end > caret:
+                # A command pasted before an identifier must not take that identifier
+                # with it. Consume a word suffix only if it matches the chosen command.
+                word = document[start + 1:end].casefold()
+                if word not in entry.action.casefold() and word not in entry.label.casefold():
+                    end = caret
         if entry.replace_document:
             start, end = 0, len(document)
         insert = "" if entry.action else entry.insert
@@ -996,26 +1004,23 @@ class EditorPane(Vertical):
             self.palette.accept(event.option_index)
         self.editor.focus()
 
-    def _move_suggestion(self, action: str, delta: int) -> None:
+    def _move_suggestion(self, delta: int) -> None:
         palette = self.palette
-        visible_only = is_typing_key(palette.session.completion_keys[action])
-        if visible_only and not palette.suggestions_visible:
+        if not palette.suggestions_visible:
             raise SkipAction()
         palette.flush_sync()
-        if not palette.is_open or not palette.option_count or (visible_only and not palette.suggestions_visible):
+        if not palette.suggestions_visible or not palette.option_count:
             raise SkipAction()
         palette.move(delta)
 
     def action_completion_previous(self) -> None:
-        self._move_suggestion("completion_previous", -1)
+        self._move_suggestion(-1)
 
     def action_completion_next(self) -> None:
-        self._move_suggestion("completion_next", 1)
+        self._move_suggestion(1)
 
     def action_completion_accept(self) -> None:
-        palette = self.palette
-        visible_only = is_typing_key(palette.session.completion_keys["completion_accept"])
-        if not palette.accept_highlighted(visible_only=visible_only):
+        if not self.palette.accept_highlighted():
             raise SkipAction()
 
     def action_completion_toggle(self) -> None:

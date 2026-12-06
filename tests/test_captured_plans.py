@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 
 import pytest
@@ -138,7 +140,8 @@ def test_search_captured_cells_wraps_without_changing_raw_arrays_or_selection():
         app.screen.query_one(Input).value = "null"
         await pilot.press("enter")
         assert (table.cursor_row, table.cursor_column) == (0, 1)
-        assert table._cell_bounds == (0, 0, 1, 0)
+        await pilot.press("ctrl+c")
+        assert list(csv.reader(io.StringIO(app.clipboard), delimiter="\t")) == [["list"], ["['Straße']"], ["[2]"]]
         # A pending search must not target a newer result, even on the same table.
         await pilot.press("ctrl+f")
         app.screen.query_one(Input).value = "new"

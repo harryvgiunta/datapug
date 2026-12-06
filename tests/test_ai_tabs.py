@@ -842,6 +842,14 @@ async def test_streamed_key_never_reaches_chat_widgets_proposal_or_storage(sessi
         assert not app.applied and not chat.messages
         assert secret not in chat.diagnostics.text + chat.transcript + str(app.query_one("#ai-transcript", Static).content)
         assert secret not in json.dumps(session.load_chats())
+        assert await pilot.click("#ai-logs")
+        view = app.screen.query_one("#ai-log-text", TextArea)
+        assert view.read_only and "Turn 1 started" in view.text and secret not in view.text
+        assert await pilot.click("#ai-log-refresh")
+        assert await pilot.click("#ai-log-copy")
+        assert app.clipboard == view.text and "Turn 1 started" in app.clipboard and secret not in app.clipboard
+        await pilot.press("escape")
+        assert not app.applied and not session.history
 
 
 @async_test

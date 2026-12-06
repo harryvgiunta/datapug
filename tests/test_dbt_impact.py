@@ -17,11 +17,12 @@ from datapug.dbt_profiles import DbtTargetSettings, postgres_route
 from datapug.engine import execute_sql
 from datapug.sql import SchemaContext, relation_name
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_impact import DbtImpactScreen, open_dbt_impact
+from datapug.tui.dbt_impact import DbtImpactScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
 from tests.test_dbt_workspace import workspace
 from tests.test_native_engine import postgres_source
+from tests.toolbar_support import choose_action
 
 PATH = 'models/orders.sql'
 MODEL = 'model.demo.orders'
@@ -109,9 +110,8 @@ def test_pilot_explicit_baseline_and_invalidation(tmp_path):
             app.set_dbt_enabled(True)
             app.set_dbt_project_dir(str(root))
             app.open_dbt_file(str(root), PATH)
-            await pilot.pause()
-            open_dbt_impact(app)
-            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await choose_action(app, pilot, 'dbt-impact')
             screen = app.screen
             assert isinstance(screen, DbtImpactScreen) and screen.impact is None
             screen.query_one('#impact-baseline', Input).value = 'state'
