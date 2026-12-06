@@ -61,10 +61,14 @@ def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
             await wait_for_missing_sources(pilot, 2)
             popup = app.editor.parent.query_one(RelationHover)
             await pilot.hover(app.editor, offset=cell(app.editor, sql.index('new_group')))
-            await pilot.pause()
-            assert popup.display and popup._add_source.display
-            assert await pilot.hover(popup._add_source)
-            assert await pilot.click(popup._add_source)
+            link = popup._add_source
+            # display flips before the compositor assigns the link a clickable region.
+            async with asyncio.timeout(5):
+                while not link.region or app.get_widget_at(*link.region.offset)[0] is not link:
+                    await pilot.pause(0.03)
+            assert popup.display and link.display
+            assert await pilot.hover(link)
+            assert await pilot.click(link)
             await wait_for_missing_sources(pilot, 1)
             assert yaml.safe_load((home / default).read_text())['sources'] == [{'name': 'new_group', 'tables': [{'name': 'orders'}]}]
 
