@@ -181,6 +181,13 @@ The final container explicitly listens on all container interfaces; Compose expo
 only `127.0.0.1:55434`. PostgreSQL 18's volume mount is `/var/lib/postgresql`.
 No seed schema/data. `.env.postgres` is private; build context excludes secrets.
 
+## Branch workflow
+
+Work on `dev`. Run targeted tests for the change, then commit and push to `dev`.
+Topic branches may merge freely into `dev`. Never push directly to `main`.
+Only open a `dev` to `main` PR when the maintainer explicitly requests one.
+The full suite runs in CI after merge to `main`, not on routine `dev` pushes or PRs.
+
 ## Commands and verification
 
 - `uv sync --locked`

@@ -2,10 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
-    # Release tags call this workflow from release.yml instead of running it twice.
-    tags-ignore: ['v[0-9]*']
-  pull_request:
+    branches: [main]
   workflow_call:
     outputs:
       tested_sha:

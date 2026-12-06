@@ -25,7 +25,13 @@ uv sync --locked
 uv run datapug
 ```
 
-For a pull request, push a branch to your fork. Use a restricted role in an isolated database; manual SQL can change data and schema.
+## Branch workflow
+
+Use `dev` as the integration branch. Commit, merge topic branches, and push to `dev` after running the targeted tests for the change. Do not run the full suite for routine development pushes.
+
+`main` is protected: no direct pushes, force pushes, or deletion. Open a `dev` to `main` pull request only when the maintainer explicitly asks. After the PR merges, GitHub Actions runs the full suite on the merged `main` commit. Release tags retain their own verification before publication.
+
+Use a restricted role in an isolated database; manual SQL can change data and schema.
 
 ## Verification
 
