@@ -27,6 +27,13 @@ def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
     put(home, model, sql)
     app = DataPugApp(workspace(tmp_path))
 
+    async def wait_for_missing_sources(pilot, count):
+        # The previous analysis is still current until the Add worker publishes the YAML.
+        async with asyncio.timeout(5):
+            while not (app.dbt_authoring.current and
+                       sum('literal source()' in d.message for d in app.editor._dbt_diagnostics) == count):
+                await pilot.pause(0.03)
+
     async def scenario():
         async with app.run_test(size=(150, 54)) as pilot:
             assert app.set_dbt_enabled(True)
@@ -51,28 +58,26 @@ def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
                      for p in app.session.workspace['pages']]
             assert app.save_workspace(pages=pages)
             app.dbt_authoring.invalidate()
-            await feedback_ready(app, pilot)
-            assert len([d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]) == 2
+            await wait_for_missing_sources(pilot, 2)
             popup = app.editor.parent.query_one(RelationHover)
             await pilot.hover(app.editor, offset=cell(app.editor, sql.index('new_group')))
             await pilot.pause()
             assert popup.display and popup._add_source.display
+            assert await pilot.hover(popup._add_source)
             assert await pilot.click(popup._add_source)
-            await feedback_ready(app, pilot)
+            await wait_for_missing_sources(pilot, 1)
             assert yaml.safe_load((home / default).read_text())['sources'] == [{'name': 'new_group', 'tables': [{'name': 'orders'}]}]
-            assert len([d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]) == 1
 
             app.editor.move_cursor(app.editor.document.get_location_from_index(sql.index('teams')))
             await pilot.press('f9')
             assert popup.display and popup._add_source.display and app.editor.has_focus
             await pilot.press('alt+enter')
-            await feedback_ready(app, pilot)
+            await wait_for_missing_sources(pilot, 0)
             text = file.read_text()
             assert text.startswith('# owners: keep this unsaved note')
             assert yaml.safe_load(text)['sources'] == [{'name': 'people', 'schema': 'workforce',
                                                        'tables': [{'name': 'staff'}, {'name': 'teams'}]}]
             assert app._dbt_page(str(home), existing)['document'] == text
-            assert not [d for d in app.editor._dbt_diagnostics if 'literal source()' in d.message]
             await pilot.press('f9')
             assert not popup._add_source.display and app.editor.text == sql
         assert workspace(tmp_path).dbt_sources_path == default

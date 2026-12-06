@@ -43,32 +43,37 @@ def test_ghostty_cell_clicks_navigate_and_close_explorer(parquet_source, monkeyp
 
         async def exercise():
             app = DataPugApp(Session({parquet_source.id: parquet_source}))
-            released = asyncio.Event()
+            clicked = asyncio.Event()
+            target = None
 
             def observe(message):
-                if isinstance(message, events.MouseUp):
-                    released.set()
+                if isinstance(message, events.Click) and message.widget is target:
+                    clicked.set()
 
-            async with app.run_test(headless=False, message_hook=observe) as pilot:
-                async def click(point):
-                    x, y = map(int, point)
-                    released.clear()
+            # Mount at the size the Linux driver will report, not the compact 80x24 default.
+            async with app.run_test(headless=False, size=(110, 35), message_hook=observe) as pilot:
+                async def click(widget, point=None):
+                    nonlocal target
+                    target = widget
+                    x, y = map(int, point if point is not None else widget.region.center)
+                    assert app.get_widget_at(x, y)[0] is widget
+                    clicked.clear()
                     terminal.write(f"\x1b[<0;{x+1};{y+1}M\x1b[<0;{x+1};{y+1}m".encode())
-                    await asyncio.wait_for(released.wait(), timeout=3)
+                    await asyncio.wait_for(clicked.wait(), timeout=3)
                     await pilot.pause()
 
                 tabs = app.query_one("#explorer-tabs", TabbedContent)
-                await click(tabs.get_tab("tab-pages").region.center)
+                await click(tabs.get_tab("tab-pages"))
                 assert tabs.active == "tab-pages"
-                await click(tabs.get_tab("tab-schema").region.center)
+                await click(tabs.get_tab("tab-schema"))
                 tree = app.query_one("#schema-tree", Tree)
                 table = tree.root.children[0]
-                await click((tree.content_region.x + 8, tree.content_region.y + table.line))
+                await click(tree, (tree.content_region.x + 8, tree.content_region.y + table.line))
                 assert tree.has_focus and table.is_expanded
                 await pilot.press("down")
                 assert tree.cursor_node is table.children[0]
 
-                await click(app.query_one("#explorer-close").region.center)
+                await click(app.query_one("#explorer-close"))
                 assert not app.query_one("#explorer-slot").display and app.editor.has_focus
                 await pilot.press(*r"\schema", "enter")
                 assert app.query_one("#explorer-slot").display

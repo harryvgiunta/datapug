@@ -141,6 +141,8 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
             await app.workers.wait_for_complete()
             badge = app.query_one("#git-status", Button)
+            # The worker reveals the badge; the next layout gives it a click target.
+            await badge.wait_for_refresh()
             assert await pilot.click(badge)
             await app.workers.wait_for_complete()
             form = app.screen
