@@ -17,7 +17,7 @@ import yaml
 
 from datapug.dbt import (DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader,
                         _variable_owner, _yaml, yaml_error_hint)
-from datapug.dbt_files import DbtFiles
+from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.sql import ColumnDef, quote_identifier, relation_parts
@@ -418,6 +418,12 @@ def _latest(versions: Iterable[str]) -> str:
     return max(versions, key=order, default="")
 
 
+class _YamlProblem(DbtError):
+    def __init__(self, message: str, offset: int | None) -> None:
+        super().__init__(message)
+        self.offset = offset
+
+
 def _yaml_value(text: str, path: str) -> tuple[object, yaml.Node | None]:
     # Retain marks from the same bounded parse that constructed these values.
     loader = None
@@ -429,7 +435,8 @@ def _yaml_value(text: str, path: str) -> tuple[object, yaml.Node | None]:
         # PyYAML diagnostics (including invalid explicit scalar tags) may contain the full secret-bearing line.
         mark = getattr(exc, 'problem_mark', None)
         where = f' at line {mark.line + 1}, column {mark.column + 1}' if mark is not None else ''
-        raise DbtError(f'Invalid YAML in {path}{where}. {yaml_error_hint(exc)}') from None
+        raise _YamlProblem(f'Invalid YAML in {path}{where}. {yaml_error_hint(exc)}',
+                           mark.index if mark is not None else None) from None
     finally:
         if loader is not None:
             loader.dispose()
@@ -518,6 +525,18 @@ def _identity(item: DbtResource) -> tuple[str, str, str, str, str]:
     return item.kind, item.package, item.source, item.name, item.version
 
 
+@dataclass(frozen=True, slots=True)
+class IndexNote:
+    message: str
+    path: str = ''
+    revision: str = ''
+    start: int | None = None
+
+    @property
+    def label(self) -> str:
+        return f'dbt index  {self.message}'
+
+
 class DbtIndex:
     """Draft-aware resource snapshot scoped to one DbtFiles project.
 
@@ -584,7 +603,7 @@ class DbtIndex:
                     if enabled:
                         targets.update(dict.fromkeys(enabled))
                     else:
-                        builder.warn(f'{self.resources[key].path}: no indexed model version for unit test.')
+                        builder.warn(f'{self.resources[key].path}: no indexed model version for unit test.', self.resources[key].path)
                     continue
                 if kind in {"ref", "source"}:
                     target = self.resolve(kind, args, {"v": version} if version else {})
@@ -596,7 +615,7 @@ class DbtIndex:
                 if len(matches) == 1:
                     targets[matches[0]] = None
                 else:
-                    builder.warn(f"{self.resources[key].path}: unresolved {kind} dependency {args[-1]!r}.")
+                    builder.warn(f"{self.resources[key].path}: unresolved {kind} dependency {args[-1]!r}.", self.resources[key].path)
             targets.update(dict.fromkeys(artifact_edges.get(key, ())))
             total += len(targets)
             if total > _MAX_EDGES:
@@ -609,6 +628,10 @@ class DbtIndex:
         self.downstream = MappingProxyType({key: tuple(down[key]) for key in self.resources})
         self.unresolved = MappingProxyType({key: tuple(calls) for key, calls in unresolved.items()})
         self.warnings = tuple(builder.warnings)
+        revisions = {path: file_revision(builder.texts[path]) for path in {p for p, _ in builder.warnings.values()}
+                     if path in builder.texts}
+        self.warning_notes = tuple(IndexNote(message, path, revisions[path], offset) if path in revisions else IndexNote(message)
+                                   for message, (path, offset) in builder.warnings.items())
 
     def for_path(self, path: str) -> tuple[DbtResource, ...]:
         return self._by_path.get(path, ())
@@ -688,7 +711,7 @@ class DbtIndex:
 class _IndexBuilder:
     def __init__(self, project: DbtFiles, drafts: Mapping[str, str], dialect: str) -> None:
         self.project, self.drafts, self.dialect = project, drafts, dialect
-        self.warnings: dict[str, None] = {}
+        self.warnings: dict[str, tuple[str, int | None]] = {}
         self.resources: dict[str, DbtResource] = {}
         self.macros: dict[tuple[str, str], DbtMacro] = {}
         self.symbols: dict[tuple[str, str], DbtResource | None] = {}
@@ -708,24 +731,24 @@ class _IndexBuilder:
             try:
                 self.config, _ = _yaml_document(text, "dbt_project.yml")
             except DbtError as exc:
-                self.warn(str(exc))
+                self.warn(exc, 'dbt_project.yml')
         name = self.config.get("name")
         self.package = name if isinstance(name, str) and _IDENTIFIER.fullmatch(name) else ""
         if not self.package:
-            self.warn("dbt_project.yml needs a literal package name; local unqualified references remain available.")
+            self.warn('dbt_project.yml needs a literal package name; local unqualified references remain available.', 'dbt_project.yml')
         self.excluded = set(project.excluded)
         for key in ("target-path", "log-path", "packages-install-path"):
             if key in self.config:
                 try:
                     self.excluded.add(self.directory(self.config[key]))
                 except (DbtError, OSError) as exc:
-                    self.warn(f"Invalid {key}: {exc}")
+                    self.warn(f"Invalid {key}: {exc}", 'dbt_project.yml')
 
-    def warn(self, message: str) -> None:
+    def warn(self, message: str | DbtError, path: str = '', offset: int | None = None) -> None:
         if len(self.warnings) < _MAX_WARNINGS:
-            self.warnings[message[:500]] = None
+            self.warnings[str(message)[:500]] = path, message.offset if isinstance(message, _YamlProblem) else offset
         else:
-            self.warnings.setdefault("Additional dbt index warnings omitted.", None)
+            self.warnings.setdefault('Additional dbt index warnings omitted.', ('', None))
 
     def read(self, path: str) -> str | None:
         if path in self.texts:
@@ -757,10 +780,10 @@ class _IndexBuilder:
     def roots(self, key: str, default: str) -> tuple[Path, ...]:
         configured = self.config.get(key, [default])
         if not isinstance(configured, list):
-            self.warn(f"{key} must be a list of relative directories; using {default!r}.")
+            self.warn(f"{key} must be a list of relative directories; using {default!r}.", 'dbt_project.yml')
             configured = [default]
         if len(configured) > 128:
-            self.warn(f"{key} exceeds the configured directory limit.")
+            self.warn(f"{key} exceeds the configured directory limit.", 'dbt_project.yml')
             configured = configured[:128]
         result = []
         for value in configured:
@@ -770,7 +793,7 @@ class _IndexBuilder:
                         path.is_relative_to(excluded) for excluded in self.excluded):
                     raise DbtError(f"Directory is outside editable project paths: {value}")
             except (DbtError, OSError) as exc:
-                self.warn(f"Invalid {key}: {exc}")
+                self.warn(f"Invalid {key}: {exc}", 'dbt_project.yml')
                 continue
             if path not in result:
                 result.append(path)
@@ -784,7 +807,7 @@ class _IndexBuilder:
             if not any(path.is_relative_to(ignore) for ignore in self.excluded):
                 return (path,)
         except (DbtError, OSError) as exc:
-            self.warn(f"Invalid default {key}: {exc}")
+            self.warn(f"Invalid default {key}: {exc}", 'dbt_project.yml')
         return ()
 
     def entries(self, data: dict, node: yaml.Node | None, group: str, path: str) -> Iterator[tuple[dict, yaml.Node | None]]:
@@ -792,22 +815,23 @@ class _IndexBuilder:
             return
         items, marks = data[group], _child(node, group)
         if not isinstance(items, list):
-            self.warn(f"{path}: {group} must be a list of mappings.")
+            self.warn(f"{path}: {group} must be a list of mappings.", path, marks.start_mark.index if marks else None)
             return
         for i, item in enumerate(items):
             if not isinstance(item, dict):
-                self.warn(f"{path}: invalid {group} entry #{i + 1}.")
+                self.warn(f"{path}: invalid {group} entry #{i + 1}.", path,
+                          marks.value[i].start_mark.index if isinstance(marks, yaml.SequenceNode) else None)
                 continue
             yield item, marks.value[i] if isinstance(marks, yaml.SequenceNode) and i < len(marks.value) else None
 
     def enabled(self, owner: dict, path: str, inherit: bool = True) -> bool:
         config = owner.get("config", {})
         if not isinstance(config, dict):
-            self.warn(f"{path}: resource config must be a mapping.")
+            self.warn(f"{path}: resource config must be a mapping.", path)
             config = {}
         enabled = config.get("enabled", owner.get("enabled", inherit))
         if not isinstance(enabled, bool):
-            self.warn(f"{path}: dynamic or invalid enabled flag; using inherited value.")
+            self.warn(f"{path}: dynamic or invalid enabled flag; using inherited value.", path)
             return inherit
         return enabled
 
@@ -817,7 +841,7 @@ class _IndexBuilder:
             inputs: Iterable[tuple[str, tuple[str, ...], str]] = ()) -> str | None:
         key = f"{kind}:{path}:{row}:{(source, name, version)!r}"
         if key in self.resources:
-            self.warn(f"{path}: duplicate {kind} {name!r}.")
+            self.warn(f"{path}: duplicate {kind} {name!r}.", path)
             return
         if len(self.resources) >= _MAX_RESOURCES:
             self.warn("dbt resource limit exceeded; some resources were omitted.")
@@ -984,13 +1008,13 @@ class _IndexBuilder:
             try:
                 data, node = _yaml_value(text, path)
             except DbtError as exc:
-                self.warn(str(exc))
+                self.warn(exc, path)
                 continue
             self.yaml_variables(path, data)
             if path in dependency_files:
                 scopes.update(self.dependency_scopes(data, local_dependencies))
             if not isinstance(data, dict) or not isinstance(node, yaml.MappingNode):
-                self.warn(f'{path} must contain a YAML mapping.')
+                self.warn(f'{path} must contain a YAML mapping.', path)
                 continue
             self.add_sources(path, data, node)
             self.description_ranges[path] = tuple(_descriptions(node, text))
@@ -998,7 +1022,7 @@ class _IndexBuilder:
             for item, mark in self.entries(data, node, "models", path):
                 name = item.get("name")
                 if not _resource_name(name):
-                    self.warn(f"{path}: model names must be literal strings.")
+                    self.warn(f"{path}: model names must be literal strings.", path, mark.start_mark.index if mark else None)
                     continue
                 row = mark.start_mark.line if mark else 0
                 versions = list(self.entries(item, mark, "versions", path))
@@ -1008,24 +1032,24 @@ class _IndexBuilder:
                 declared = {_version(version.get("v")) for version, _ in versions if version is not None} - {""}
                 if declared and not latest:
                     if "latest_version" in item:
-                        self.warn(f"{path}: invalid latest_version on {name!r}.")
+                        self.warn(f"{path}: invalid latest_version on {name!r}.", path, mark.start_mark.index if mark else None)
                     latest = _latest(declared)
                 if latest and latest not in declared:
-                    self.warn(f"{path}: latest_version {latest!r} for {name!r} is not declared.")
-                for spec, _ in versions:
+                    self.warn(f"{path}: latest_version {latest!r} for {name!r} is not declared.", path, mark.start_mark.index if mark else None)
+                for spec, spec_mark in versions:
                     version = _version(spec.get("v")) if spec is not None else ""
                     if spec is not None and not version:
-                        self.warn(f"{path}: invalid version on {name!r}.")
+                        self.warn(f"{path}: invalid version on {name!r}.", path, spec_mark.start_mark.index if spec_mark else None)
                         continue
                     defined = spec.get("defined_in", f"{name}_v{version}") if spec is not None else name
                     model = self.find_model(defined, path, model_stems)
                     if model is None and spec is not None and "defined_in" not in spec and version == latest:
                         model = self.find_model(name, path, model_stems)
                     if model is None:
-                        self.warn(f"{path}: no unique file for model {name!r} (defined in {defined!r}).")
+                        self.warn(f"{path}: no unique file for model {name!r} (defined in {defined!r}).", path, mark.start_mark.index if mark else None)
                         continue
                     if model in claimed:
-                        self.warn(f"{path}: multiple model declarations claim {model}.")
+                        self.warn(f"{path}: multiple model declarations claim {model}.", path, mark.start_mark.index if mark else None)
                     claimed.add(model)
                     if self.enabled(spec or {}, path, self.enabled(item, path)):
                         if len(model_specs) < _MAX_RESOURCES:
@@ -1038,7 +1062,7 @@ class _IndexBuilder:
                 for item, mark in self.entries(data, node, group, path):
                     name = item.get("name")
                     if not _resource_name(name):
-                        self.warn(f"{path}: {kind} names must be literal strings.")
+                        self.warn(f"{path}: {kind} names must be literal strings.", path, mark.start_mark.index if mark else None)
                         continue
                     row = mark.start_mark.line if mark else 0
                     if kind == "snapshot" and "relation" in item:
@@ -1050,12 +1074,12 @@ class _IndexBuilder:
                             # YAML-decoded relation expressions are dependencies, not editable SQL spans.
                             calls = template_calls(relation if _OPEN.search(relation) else "{{ " + relation + " }}")
                         else:
-                            self.warn(f"{path}: invalid relation on snapshot {name!r}.")
+                            self.warn(f"{path}: invalid relation on snapshot {name!r}.", path, mark.start_mark.index if mark else None)
                         self.add(kind, name, path, row=row, columns=_columns(item), calls=calls)
                     elif (kind, name) not in properties:
                         properties[kind, name] = path, row, item
                     else:
-                        self.warn(f"{path}: multiple properties entries for {kind} {name!r}.")
+                        self.warn(f"{path}: multiple properties entries for {kind} {name!r}.", path, mark.start_mark.index if mark else None)
 
         scanned: dict[str, tuple[DbtCall, ...]] = {}
         base_columns: dict[int, tuple[ColumnDef, ...]] = {}
@@ -1097,7 +1121,7 @@ class _IndexBuilder:
             try:
                 data, _ = _yaml_value(text, path)
             except DbtError as exc:
-                self.warn(str(exc))
+                self.warn(exc, path)
                 continue
             self.yaml_variables(path, data)
             if path in dependency_files:
@@ -1111,7 +1135,7 @@ class _IndexBuilder:
             try:
                 name = _yaml_document(text, path)[0].get('name')
             except DbtError as exc:
-                self.warn(str(exc))
+                self.warn(exc, path)
                 continue
             if isinstance(name, str) and _IDENTIFIER.fullmatch(name):
                 scopes.add(name)
@@ -1119,15 +1143,19 @@ class _IndexBuilder:
         # Never mine variable values for names. Project hooks outside vars remain useful hints.
         self.yaml_variables('dbt_project.yml', {k: v for k, v in config.items() if k != 'vars'})
         separate = None
-        try:
-            if 'vars.yml' in paths and not ignored.match_file('vars.yml'):
-                text = self.read('vars.yml')
-                if text is None:
-                    return
+        if 'vars.yml' in paths and not ignored.match_file('vars.yml'):
+            text = self.read('vars.yml')
+            if text is None:
+                return
+            try:
                 separate = _yaml(text, Path('vars.yml'), allow_empty=True)
+            except DbtError as exc:
+                self.warn(exc, 'vars.yml')
+                return
+        try:
             self.variable_owner = _variable_owner(config, separate)
         except DbtError as exc:
-            self.warn(str(exc))
+            self.warn(exc, 'vars.yml' if separate is not None else 'dbt_project.yml')
 
     def project_variables(self) -> None:
         if self.variable_owner is None:
@@ -1175,13 +1203,13 @@ class _IndexBuilder:
         for source, mark in self.entries(data, node, "sources", path):
             group = source.get("name")
             if not _resource_name(group):
-                self.warn(f"{path}: source names must be literal strings.")
+                self.warn(f"{path}: source names must be literal strings.", path, mark.start_mark.index if mark else None)
                 continue
             source_enabled = self.enabled(source, path)
             for table, table_mark in self.entries(source, mark, "tables", path):
                 name = table.get("name")
                 if not _resource_name(name):
-                    self.warn(f"{path}: source table names must be literal strings.")
+                    self.warn(f"{path}: source table names must be literal strings.", path, table_mark.start_mark.index if table_mark else None)
                     continue
                 if not self.enabled(table, path, source_enabled):
                     continue
@@ -1264,7 +1292,7 @@ class _IndexBuilder:
                 inputs = ([('ref', (self.package, model), v) for v in versions] if mode == 'include' else
                           [('unit_models', (model, *versions), '')])
             else:
-                self.warn(f'{path}: unsupported model version selection for unit test.')
+                self.warn(f'{path}: unsupported model version selection for unit test.', path, mark.start_mark.index)
                 continue
             inputs.extend(self.literal_inputs([entry.get('input') for entry, _ in
                                                self.entries(item, mark, 'given', path) if entry.get('input') != 'this'], path))
@@ -1272,7 +1300,7 @@ class _IndexBuilder:
 
     def literal_inputs(self, values: object, path: str) -> Iterator[tuple[str, tuple[str, ...], str]]:
         if not isinstance(values, list):
-            self.warn(f'{path}: dynamic dependency list; lineage is partial.')
+            self.warn(f'{path}: dynamic dependency list; lineage is partial.', path)
             return
         for value in values:
             if isinstance(value, str) and len(value) <= 8192:
@@ -1291,7 +1319,7 @@ class _IndexBuilder:
                             args, kwargs, _ = parsed
                             yield t[0].text, args, _version(next(iter(kwargs.values()))) if kwargs else ''
                             continue
-            self.warn(f'{path}: nonliteral or unsupported dependency; lineage is partial.')
+            self.warn(f'{path}: nonliteral or unsupported dependency; lineage is partial.', path)
 
     def add_tests(self, item: dict, mark: yaml.Node, path: str, owner: tuple,
                   *, inherited: tuple[dict, yaml.Node] | None = None) -> None:
@@ -1333,7 +1361,7 @@ class _IndexBuilder:
                     if _resource_name(name) and (include == '*' or name in include) and name not in exclude:
                         tests(col, place, name)
             else:
-                self.warn(f'{path}: unsupported version column selection; test lineage is partial.')
+                self.warn(f'{path}: unsupported version column selection; test lineage is partial.', path, mark.start_mark.index)
         tests(item, mark)
         for col, place in self.entries(item, mark, 'columns', path):
             if _resource_name(col.get('name')):
@@ -1346,7 +1374,7 @@ class _IndexBuilder:
         for owner in (self.config, source, table):
             policy = owner.get("quoting", {})
             if not isinstance(policy, dict) or any(not isinstance(value, bool) for value in policy.values()):
-                self.warn(f"{path}: source quoting must use literal booleans.")
+                self.warn(f"{path}: source quoting must use literal booleans.", path)
                 return ""
             quoting.update(policy)
         result = []
@@ -1380,7 +1408,7 @@ class _IndexBuilder:
         if isinstance(item.get("config"), dict):
             delimiter = item["config"].get("delimiter", delimiter)
         if not isinstance(delimiter, str) or len(delimiter) != 1:
-            self.warn(f"{path}: seed delimiter is not a literal character.")
+            self.warn(f"{path}: seed delimiter is not a literal character.", path)
             return ()
         try:
             sample = io.StringIO(text[:65_537], newline="")
@@ -1388,11 +1416,11 @@ class _IndexBuilder:
             if sample.tell() >= 65_536 and len(text) > 65_536:
                 raise csv.Error("seed header exceeds the analysis limit")
         except (TypeError, csv.Error):
-            self.warn(f"{path}: cannot parse the seed CSV header.")
+            self.warn(f"{path}: cannot parse the seed CSV header.", path, 0)
             return ()
         if (len(header) > 2_000 or not all(_resource_name(name) for name in header)
                 or len(set(header)) != len(header)):
-            self.warn(f"{path}: invalid or duplicate seed column names.")
+            self.warn(f"{path}: invalid or duplicate seed column names.", path, 0)
             return ()
         return tuple(header)
 
@@ -1405,7 +1433,7 @@ class _IndexBuilder:
         try:
             return tuple(_tags(text, strict=True))
         except DbtError as exc:
-            self.warn(f"{path}: {exc} Dependencies may be incomplete.")
+            self.warn(f"{path}: {exc} Dependencies may be incomplete.", path)
             return tuple(_tags(text))
 
     def add_sql(self, kind: str, path: str, properties: Mapping[tuple[str, str], tuple[str, int, dict]]) -> None:
@@ -1426,7 +1454,7 @@ class _IndexBuilder:
                         self.symbols[symbol] = None
                         if kind == 'macro':
                             self.macros.pop((self.package, decl.name), None)
-                        self.warn(f'{path}: ambiguous {kind} {decl.name!r}.')
+                        self.warn(f'{path}: ambiguous {kind} {decl.name!r}.', path, decl.name_span[0])
                     elif key := self.add(kind, decl.name, path, row=row):
                         self.symbols[symbol] = self.resources[key]
                         self.symbol_columns[key] = decl.name_span[0] - (newlines[row - 1] if row else 0)

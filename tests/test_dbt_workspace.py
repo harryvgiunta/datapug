@@ -754,6 +754,43 @@ def test_paths_exclude_credentials_and_refuse_external_changes(tmp_path):
         files.save("models/utf8.yml", "version: 2", baseline.revision)
 
 
+@pytest.mark.parametrize("entered", ["top_5_custies", "top_5_custies.sql"])
+def test_rename_model_with_private_profiles(tmp_path, entered):
+    home = project(tmp_path)
+    old = put(home, "models/new_model.sql", "select 1 as customer_id\n")
+    new = home / "models/top_5_custies.sql"
+    ref = put(home, "models/report.sql", "select * from {{ ref('new_model') }}\n")
+    profile = put(home, "profiles.yml", "# Private dbt connection settings\n")
+    nested = put(home, "models/private/Profiles.YAML", "# {{ ref('new_model') }}\n")
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
+        async with app.run_test(size=(135, 50)) as pilot:
+            app.open_dbt_file(str(home), "models/new_model.sql")
+            await pilot.press("f2")
+            dialog = app.screen
+            dialog.query_one("#dbt-rename-name", Input).value = entered
+            assert await pilot.click("#dbt-rename-submit")
+            await app.workers.wait_for_complete()
+            diff = dialog.query_one("#dbt-rename-diff", TextArea).text
+            assert "models/top_5_custies.sql" in diff, str(dialog.query_one("#dbt-message", Static).content)
+            assert "ref('top_5_custies')" in diff and "profiles.y" not in diff.casefold()
+            assert old.exists() and not new.exists()
+            profile.write_bytes(b"# Updated private settings\n")
+            # Preview and Apply share a button; don't send Apply during its first press animation.
+            await pilot.pause(dialog.query_one('#dbt-rename-submit', Button).active_effect_duration)
+            assert await pilot.click("#dbt-rename-submit")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen is not dialog and app._dbt_file["path"] == "models/top_5_custies.sql"
+            assert not old.exists() and new.read_bytes() == b"select 1 as customer_id\n"
+            assert ref.read_bytes() == b"select * from {{ ref('top_5_custies') }}\n"
+            assert profile.read_bytes() == b"# Updated private settings\n"
+            assert nested.read_bytes() == b"# {{ ref('new_model') }}\n"
+
+    asyncio.run(scenario())
+
+
 def test_rename_refuses_new_project_reference_after_review(tmp_path):
     home = project(tmp_path)
     model = put(home, "models/base.sql", "select 1 as id\n")

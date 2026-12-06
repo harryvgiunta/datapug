@@ -218,6 +218,8 @@ def negative_receipt(name: str) -> dict:
 class AIContext:
     """Source-pinned reads and mutations authorized by a live workspace guard."""
 
+    _query_text_limit = 64_000
+
     def __init__(self, session: Session, source_id: str, document: str,
                  parameters: tuple[str, ...] | list[str] | None = None,
                  function_name: str = "", *, save_guard: Callable[[], str | None] | None = None,
@@ -312,8 +314,8 @@ class AIContext:
             return "Schema refreshes are disabled in AI settings."
         return None
 
-    def ensure_history_grant(self) -> None:
-        """Do not continue a provider turn after its workspace history grant changes."""
+    def ensure_request_grants(self) -> None:
+        """Recheck permissions for data already present in this provider turn."""
         if self._history_grant is not None and (self.session.sources.get(self.source_id) is not self.source
                                                 or self._read_permission_error("query_history")):
             raise AIError("Workspace query history access changed. Start a new chat.")
@@ -368,8 +370,8 @@ class AIContext:
     def validate_proposal(self, text: str, *, draft_only: bool = False) -> str | None:
         if not isinstance(text, str) or not text.strip():
             return "The proposal is empty."
-        if len(text) > 64000:
-            return "The proposal exceeds 64,000 characters."
+        if len(text) > self._query_text_limit:
+            return f"The proposal exceeds {self._query_text_limit:,} characters."
         if self.session.sources.get(self.source_id) is not self.source:
             return "The source changed; start a new chat."
         if self.parameters is not None:

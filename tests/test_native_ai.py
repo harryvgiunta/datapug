@@ -141,7 +141,7 @@ async def test_history_consent_pins_workspace_and_revokes_outstanding_grants(ses
         context_for(session).guard_result("query_history", receipt)  # Saved exchange.
     session.set_chat_history_access(True)
     with pytest.raises(AIError, match="new chat"):
-        on.ensure_history_grant()
+        on.ensure_request_grants()
     assert on.replacement_guard(AIProposal("SELECT 1"))
     assert "error" in await tool(on, "query_history")
     assert "history" in await tool(context_for(session), "query_history")

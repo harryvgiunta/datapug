@@ -50,6 +50,17 @@ def test_column_rename_rolls_back_if_a_consumer_cannot_publish(tmp_path, monkeyp
     assert report.read_bytes() == original_report
 
 
+def test_model_rename_preserves_kind_and_accepts_only_a_filename(tmp_path):
+    home = project(tmp_path)
+    put(home, 'models/base.py', 'def model(dbt, session):\n    return dbt.ref("orders")\n')
+    files = DbtFiles(home)
+    for invalid in ('other.sql', 'other.py.py', '../other.py', 'folder/other.py'):
+        with pytest.raises(DbtError, match='model name'):
+            plan_rename(files, 'models/base.py', invalid)
+    plan = plan_rename(files, 'models/base.py', 'other.PY')
+    assert plan.new_name == 'other' and plan.new_path == 'models/other.py'
+
+
 def test_rename_preview_stales_when_nested_gitignore_changes(tmp_path):
     home = project(tmp_path)
     put(home, 'models/base.sql', 'select 1 as id\n')

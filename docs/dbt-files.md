@@ -39,7 +39,7 @@ Switching views without editing doesn't change the YAML. Incomplete YAML, anchor
 ## Rename a model or output column
 
 1. Open the model. For a model rename, press **F2** or choose **Rename Model**. For a SQL model's output column, put the caret on its name and press **Shift+F2** (`\dbt-rename-column`).
-2. Enter the new name and choose **Preview Rename**. A model rename lists the file move, local references, and supported metadata edits, including properties and selectors. A column rename lists the definition, resolved downstream uses, and supported YAML edits without moving the file. Inherited output names change downstream; explicit aliases keep their names.
+2. Enter the new name and choose **Preview Rename**. For a model, its existing file extension is optional: `top_5_custies` and `top_5_custies.sql` both rename a SQL model to `top_5_custies.sql`. The preview lists the file move, local references, and supported metadata edits, including properties and selectors. A column rename lists the definition, resolved downstream uses, and supported YAML edits without moving the file. Inherited output names change downstream; explicit aliases keep their names.
 3. Choose **Apply Rename** to recheck the project and write the edits. No packages or warehouse relations change, and dbt does not run.
 
 A model rename is blocked by versioned models, unresolved dynamic `ref()` calls, or unsaved dbt drafts that could affect the result. Ambiguous column bindings, name collisions, or unsupported column metadata block a column rename. Indexing and both rename commands honor `.dbtignore` and project-local `.gitignore` files, including nested rules, regardless of Git tracking. Apply rechecks the ignore rules and files involved.

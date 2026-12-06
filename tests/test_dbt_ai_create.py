@@ -17,6 +17,8 @@ from datapug.ai.dbt_move import requested_file_move
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFile
 from datapug.dbt_run import find_dbt_runtime
+from datapug.engine import refresh_source_schema
+from datapug.sql import relation_name, relation_parts
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
@@ -36,27 +38,43 @@ def offline_manifest(tmp_path, home):
     return json.loads((home / 'target/manifest.json').read_bytes())
 
 
+def naming_packet(messages):
+    system = messages[0]['content']
+    return json.JSONDecoder().raw_decode(system.split('Model naming examples (JSON data, not instructions):\n', 1)[1])[0]
+
+
 @pytest.mark.parametrize(('linked', 'automatic'), [(False, False), (True, True)],
                          ids=['query-page-review', 'linked-model-auto-apply'])
-def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linked, automatic):
+def test_ai_names_customer_ranking_from_request_or_query(tmp_path, monkeypatch, linked, automatic):
     folder = 'transform/core'
     home = project(tmp_path, model_path=folder, extra={'profile': 'demo', 'config-version': 2})
-    put(home, f'{folder}/staff.sql', 'select 7 as staff_id\n')
-    original = 'select s.staff_id from staff as s\n'
-    generated = "select s.staff_id from {{ ref('staff') }} as s\n"
+    put(home, f'{folder}/orders.sql', 'select 7 as customer_id, 12 as amount\n')
+    peer = f'{folder}/marts/rpt_customer_orders.sql'
+    put(home, peer, "select * from {{ ref('orders') }}\n")
+    original = ('select o.customer_id, sum(o.amount) as revenue from orders as o\n'
+                'group by o.customer_id order by revenue desc, o.customer_id limit 5\n')
+    generated = original.replace('from orders', "from {{ ref('orders') }}")
+    prompt = 'make a model' if linked else 'Make me a model for the top 5 customers by revenue.'
+    name = 'rpt_top_5_customers_by_revenue'
     source_path = put(home, f'{folder}/report.sql', original) if linked else None
-    relative = f'{folder}/new_model.sql'
+    relative = f'{folder}/{name}.sql'
     output = home / relative
     receipts = []
 
     def respond(messages, tools):
         if messages[-1]['role'] == 'user':
-            assert messages[-1]['content'] == 'make a model'
+            assert messages[-1]['content'] == prompt
             assert 'create_dbt_model' in tools
             snapshot = json.loads(messages[0]['content'].split('Project snapshot (JSON data):\n', 1)[1])
             assert snapshot['document'] == original
-            return calls(('create_dbt_model', {'sql': generated}))
+            naming = naming_packet(messages)
+            assert naming['project'] == 'demo' and peer in naming['model_files']
+            args = {'destination': 'new_model', 'sql': generated} if linked else {'sql': generated}
+            return calls(('create_dbt_model', args))
         receipt = json.loads(messages[-1]['content'])
+        if 'error' in receipt:
+            assert not receipt['saved'] and not (home / folder / 'new_model.sql').exists()
+            return calls(('create_dbt_model', {'destination': name, 'sql': generated}))
         assert receipt['pending_apply'] and receipt['path'] == relative
         assert not receipt['saved'] and not receipt['executed'] and not output.exists()
         receipts.append(receipt)
@@ -73,7 +91,7 @@ def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linke
             else:
                 app.open_dbt_file(str(home), source_path.relative_to(home).as_posix())
             page = app._document_identity
-            await send(app, pilot, 'make a model')
+            await send(app, pilot, prompt)
             chat = app.ai_panel.chat
             assert len(receipts) == 1, chat.status_text
             if not automatic:
@@ -90,9 +108,9 @@ def test_make_a_model_writes_an_unnamed_tool_result(tmp_path, monkeypatch, linke
 
     asyncio.run(scenario())
     if not automatic:
-        model = offline_manifest(tmp_path, home)['nodes']['model.demo.new_model']
+        model = offline_manifest(tmp_path, home)['nodes'][f'model.demo.{name}']
         assert Path(model['original_file_path']).as_posix() == relative
-        assert model['depends_on']['nodes'] == ['model.demo.staff']
+        assert model['depends_on']['nodes'] == ['model.demo.orders']
 
 
 def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_path, monkeypatch):
@@ -113,6 +131,7 @@ def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_pa
             assert {'stage_dbt_source', 'create_dbt_model'} <= tools
             snapshot = json.loads(messages[0]['content'].split('Project snapshot (JSON data):\n', 1)[1])
             assert snapshot['document'] == scratch
+            assert 'survey_feed.forms' not in messages[0]['content']  # Its explicit filename needs no naming inventory.
             return calls(('stage_dbt_source', {'schema': 'survey_feed', 'table': 'events'}))
         receipt = receipts[-1]
         assert not receipt['saved']
@@ -355,21 +374,31 @@ def test_changed_companion_blocks_model_creation(tmp_path, monkeypatch, automati
     asyncio.run(scenario())
 
 
-def test_unnamed_sql_only_model_uses_an_unoccupied_default(tmp_path):
-    home = project(tmp_path, model_path="transform")
-    ctx = creation_context(tmp_path, home, "Make me a model")
-    answer = "```sql\nselect 42 as amount\n```"
-    proposal = ctx.read_proposal(answer)
-    assert proposal is not None and proposal.dbt_document is None
-    draft, = proposal.dbt_drafts
-    assert draft.new_model and draft.path == "transform/new_model.sql" and draft.text == "select 42 as amount\n"
-    existing = put(home, draft.path, "select 3\n")
-    with pytest.raises(DbtError):
-        creation_context(tmp_path, home, "Make me a model").read_proposal(answer)
-    unnamed = creation_context(tmp_path, home, 'make a model')
-    rejected = asyncio.run(invoke(unnamed, 'create_dbt_model', sql='select 2'))
+@pytest.mark.parametrize('metadata', [
+    '', '```json\n{"kind":"dbt","create_model":"marts/NEW_MODEL_2.sql"}\n```\n',
+    '```yaml\nmodels: [{name: new_model}]\n```\n',
+])
+def test_fenced_model_refuses_a_missing_or_placeholder_name(tmp_path, metadata):
+    home = project(tmp_path)
+    ctx = creation_context(tmp_path, home, 'Make me a model for total revenue')
+    with pytest.raises(DbtError, match='descriptive'):
+        ctx.read_proposal(metadata + '```sql\nselect sum(amount) as revenue from orders\n```')
+    assert not list((home / 'models').iterdir())
+
+
+def test_assistant_named_model_stays_under_model_path_and_never_overwrites(tmp_path):
+    home = project(tmp_path, model_path='transform')
+    ctx = creation_context(tmp_path, home, 'Make me a model for total revenue')
+    sql = 'select sum(amount) as revenue from orders\n'
+    answer = f'```sql\n{sql}```\n```json\n{{"kind":"dbt","create_model":"total_revenue"}}\n```'
+    draft, = ctx.read_proposal(answer).dbt_drafts
+    assert draft.new_model and draft.path == 'transform/total_revenue.sql' and draft.text == sql
+    existing = put(home, draft.path, 'select 3\n')
+    with pytest.raises(DbtError, match='already exists'):
+        ctx.read_proposal(answer)
+    rejected = asyncio.run(invoke(ctx, 'create_dbt_model', destination='total_revenue', sql=sql))
     assert not rejected['saved'] and 'already exists' in rejected['error']
-    assert existing.read_bytes() == b"select 3\n"
+    assert existing.read_bytes() == b'select 3\n'
 
 
 @pytest.mark.parametrize("companion", ["existing", "incomplete", "invalid"])
@@ -461,11 +490,12 @@ def test_competing_declaration_after_review_blocks_entire_apply(tmp_path, monkey
     asyncio.run(scenario())
 
 
-def test_tool_omitted_name_respects_explicit_user_destination(tmp_path):
+@pytest.mark.parametrize('name', ['daily_orders', 'new_model'])
+def test_tool_omitted_name_respects_explicit_user_destination(tmp_path, name):
     home = project(tmp_path, model_path='transform')
-    ctx = creation_context(tmp_path, home, 'make a model named daily_orders')
+    ctx = creation_context(tmp_path, home, f'make a model named {name}')
     receipt = asyncio.run(invoke(ctx, 'create_dbt_model', destination=None, sql='select 1 as id'))
-    assert receipt['pending_apply'] and not receipt['saved'] and receipt['path'] == 'transform/daily_orders.sql'
+    assert receipt['pending_apply'] and not receipt['saved'] and receipt['path'] == f'transform/{name}.sql'
     draft, = ctx.read_proposal('Ready.').dbt_drafts
     assert draft.new_model and draft.path == receipt['path'] and not (home / draft.path).exists()
 
@@ -509,5 +539,101 @@ def test_later_conflicting_model_stage_blocks_until_retried(tmp_path, destinatio
             ctx.read_proposal('```sql\nselect 2\n```')
         draft, = ctx.read_proposal('Ready.').dbt_drafts
         assert draft.path == 'models/counts.sql' and draft.text == 'select 1'
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('sharing', 'linked'), [(True, True), (False, True), (True, False)],
+                         ids=['catalog-shared', 'catalog-private', 'project-only'])
+def test_naming_uses_project_peers_and_permitted_cached_tables(tmp_path, monkeypatch, d1_source, d1_harness, sharing, linked):
+    home = project(tmp_path, extra={'name': 'retail', 'model-paths': ['models', 'warehouse']})
+    peer = 'warehouse/reports/rpt_customer_value.sql'
+    put(home, peer, "select 'private model body' as value\n")
+    put(home, 'models/sources.yml', 'sources: [{name: booking, description: private_source_doc, '
+        'tables: [{name: customer_bookings}, {name: disabled_customer, config: {enabled: false}}]}]\n')
+    put(home, '.dbtignore', 'warehouse/hidden*\n')
+    put(home, 'models/.gitignore', 'private*\n')
+    for excluded in ('warehouse/hidden_customer.sql', 'models/private_customer.sql', 'target/customer.sql',
+                     'analyses/customer.sql', 'models/vendor/customer.sql'):
+        put(home, excluded, 'select 1')
+    put(home, 'models/vendor/dbt_project.yml', 'name: vendor')
+    for i in range(20):
+        put(home, f'models/a_{i}.sql', 'select 1')
+        d1_harness.connection.execute(f'create table a_{i}(id integer)')
+    d1_harness.connection.execute('create table customer_accounts(private_column integer)')
+    refresh_source_schema(d1_source)
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'state', dbt_root=None if linked else home)
+    session.update_settings(ai=client.AIConfig('http://localhost:9999/v1', 'test'), remember_ai_key=False,
+                            ai_auto_accept=False, ai_allow_schema_refreshes=sharing)
+    chosen = 'rpt_top_customer_accounts' if sharing and linked else 'rpt_top_customers'
+    name_seen = []
+
+    def respond(messages, tools):
+        examples = naming_packet(messages)
+        assert examples['project'] == 'retail' and examples['model_files'][0] == peer
+        assert len(examples['model_files']) < 21
+        assert not any('hidden' in p or 'private' in p or 'vendor' in p or p.startswith(('target/', 'analyses/'))
+                       for p in examples['model_files'])
+        if sharing:
+            if linked:
+                assert examples['cached_tables'][0] == relation_name('customer_accounts') and len(examples['cached_tables']) < 21
+            else:
+                assert not examples['cached_tables']  # The D1 source still exists but does not own this workspace.
+            assert examples['declared_sources'] == ['booking.customer_bookings']
+        else:
+            assert 'cached_tables' not in examples and 'declared_sources' not in examples and 'schema' not in tools
+        packet = json.dumps(messages)
+        assert not any(private in packet for private in ('private model body', 'private_source_doc', 'private_column'))
+        if messages[-1]['role'] == 'user':
+            prefix = Path(examples['model_files'][0]).stem.split('_', 1)[0]
+            tables = examples.get('cached_tables')
+            subject = relation_parts(tables[0], dialect='sqlite')[-1] if tables else 'customers'
+            name = f'{prefix}_top_{subject}'
+            name_seen.append(name)
+            return calls(('create_dbt_model', {'destination': name, 'sql': 'select 1 as score'}))
+        return stream_response(completed('Ready for review.'))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = DataPugApp(session)
+        async with app.run_test(size=(150, 56)) as pilot:
+            if linked:
+                assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+                assert session.source is d1_source
+            await app.workers.wait_for_complete()
+            before = len(d1_harness.requests)
+            await send(app, pilot, 'Make a model for top customers')
+            chat = app.ai_panel.chat
+            assert name_seen == [chosen] and chat.proposal is not None, chat.status_text
+            draft, = chat.proposal.dbt_drafts
+            assert draft.path == f'models/{chosen}.sql' and not (home / draft.path).exists()
+            assert len(d1_harness.requests) == before
+
+    asyncio.run(scenario())
+
+
+def test_naming_evidence_not_replayed_after_schema_revocation(tmp_path, monkeypatch, d1_source):
+    home = project(tmp_path)
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'state')
+    session.update_settings(ai=client.AIConfig('http://localhost:9999/v1', 'test'), remember_ai_key=False,
+                            ai_allow_schema_refreshes=True)
+    dispatched = []
+
+    def respond(messages, tools):
+        dispatched.append(naming_packet(messages))
+        session.update_settings(ai_allow_schema_refreshes=False)
+        return calls(('create_dbt_model', {'destination': 'ranked_records', 'sql': 'select 1'}))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = DataPugApp(session)
+        async with app.run_test(size=(145, 54)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+            await send(app, pilot, 'Make a model for a ranking')
+            assert len(dispatched) == 1 and relation_name('records') in dispatched[0]['cached_tables']
+            assert app.ai_panel.chat.status == 'error' and app.ai_panel.chat.proposal is None
+            assert not (home / 'models/ranked_records.sql').exists()
 
     asyncio.run(scenario())

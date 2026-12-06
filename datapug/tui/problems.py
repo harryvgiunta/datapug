@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rich.style import Style
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
+from textual.strip import Strip
 from textual.widgets import Button, OptionList, Static, TabbedContent
 from textual.widgets.option_list import Option
 
 from datapug.dbt_analysis import DbtAnalysis, Diagnostic
 from datapug.dbt_files import file_revision
+from datapug.dbt_index import IndexNote
 
 if TYPE_CHECKING:
     from datapug.project_tools import ToolReport
@@ -26,11 +30,13 @@ _PAGE = 100
 
 
 @dataclass(frozen=True)
-class _Lint:
+class _ReportRow:
     path: str
     revision: str
     start: int | None
+    end: int | None
     label: str
+    kind: str = 'finding'
 
 
 @dataclass(frozen=True)
@@ -38,7 +44,7 @@ class _Checked:
     revision: str
     checked: bool
     note: str
-    findings: tuple[_Lint, ...]
+    rows: tuple[_ReportRow, ...]
 
 
 class ProblemsDock(Vertical):
@@ -69,9 +75,9 @@ class ProblemsDock(Vertical):
                          tooltip='Switch between current file and explicitly checked project files')
             yield Button('Prev', name='previous_issue', compact=True, tooltip='Jump to previous issue')
             yield Button('Next', name='next_issue', compact=True, tooltip='Jump to next issue')
-            yield Button('Fix', name='fix', compact=True, tooltip='Apply the selected single-edit quick fix')
+            yield Button('Quick fix', name='fix', compact=True, tooltip='Apply the selected single-edit quick fix (f)')
         yield Static('Not analyzed', markup=False)
-        yield OptionList(id=self.list_id, markup=False)
+        yield _ProblemList(id=self.list_id, markup=False)
 
     def draw(self) -> None:
         owner = self.owner
@@ -85,13 +91,17 @@ class ProblemsDock(Vertical):
             if isinstance(row, Diagnostic):
                 label = owner.label_diagnostic(row)
                 if row.replacement is not None:
-                    label.append('  [Fix: remove extra closing parenthesis]')
+                    label.append('  [Quick fix: remove extra closing parenthesis]')
             else:
-                label = Text(row.label if isinstance(row, _Lint) else row)
+                label = Text(row.label)
+            if owner.can_request_fix(i):
+                label = Text.assemble(('[FIX]', _ProblemList.FIX_STYLE), ' ', label)
             options.append(Option(label, id=str(i)))
         if end < len(rows):
             options.append(Option('Next page', id='next'))
-        listing = self.query_one(OptionList)
+        listing = self.query_one(_ProblemList)
+        self._page_start = first
+        listing.publication += 1
         listing.set_options(options)
         if rows:
             listing.highlighted = int(bool(first)) + selected - first
@@ -124,25 +134,36 @@ class ProblemsDock(Vertical):
 
     @on(OptionList.OptionHighlighted)
     def _highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        if event.option_list.has_focus and event.option_index == event.option_list.highlighted:
-            if (index := self.selected_index()) is not None:
-                self.owner.selected = index
+        if (event.option_list.has_focus and event.option_index == event.option_list.highlighted
+                and self._current_option(event)):
+            if event.option_id and event.option_id.isdecimal():
+                self.owner.selected = int(event.option_id)
             self.update_fix()
+
+    @staticmethod
+    def _current_option(event: OptionList.OptionMessage) -> bool:
+        listing = event.option_list
+        return (0 <= event.option_index < listing.option_count
+                and listing.get_option_at_index(event.option_index) is event.option)
 
     @on(OptionList.OptionSelected)
     def _jump(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        listing = event.option_list
-        if (event.option_index >= listing.option_count or
-                listing.get_option_at_index(event.option_index) is not event.option):
-            return  # A publication replaced this row before its message was delivered.
+        if not self._current_option(event):
+            return
         owner = self.owner
-        if event.option_id in ('previous', 'next'):
-            first = owner.selected // _PAGE * _PAGE
-            owner.select(first + (_PAGE if event.option_id == 'next' else -_PAGE))
-        elif (index := self.selected_index()) is not None:
-            owner.select(index, redraw=False)
-            owner.activate()
+        key = event.option_id
+        if key in ('previous', 'next'):
+            owner.select(self._page_start + (_PAGE if key == 'next' else -_PAGE))
+        elif key and key.isdecimal():
+            index = int(key)
+            if isinstance(event, _ProblemList.FixRequested):
+                if owner.can_request_fix(index):
+                    owner.select(index, redraw=False)
+                    owner.activate(ai=True)
+            else:
+                owner.select(index, redraw=False)
+                owner.activate()
 
     @on(Button.Pressed)
     def _pressed(self, event: Button.Pressed) -> None:
@@ -167,7 +188,43 @@ class ProblemsDock(Vertical):
         self.owner.step(-1)
 
     def action_fix(self) -> None:
-        self.owner.quick_fix()
+        if (index := self.selected_index()) is not None:
+            self.owner.select(index, redraw=False)
+            self.owner.quick_fix()
+
+
+class _ProblemList(OptionList):
+    """A single keyboard stop with distinct label and FIX hit regions."""
+
+    FIX_STYLE = Style(bold=True, underline=True, meta={'problem_fix': True})
+    BINDINGS = [Binding('shift+f', 'request_fix', 'AI fix')]
+    publication = 0
+
+    class FixRequested(OptionList.OptionSelected):
+        """Select this exact option for AI review instead of navigation."""
+
+    def render_line(self, y: int) -> Strip:
+        # A queued click carries the painted page, not merely a reusable row number.
+        return super().render_line(y).apply_meta({'problem_publication': self.publication})
+
+    def on_click(self, event: events.Click) -> None:
+        event.prevent_default()  # Don't also trigger OptionList's ordinary selection.
+        event.stop()
+        meta = event.style.meta
+        index = meta.get('option')
+        if meta.get('problem_publication') != self.publication or index is None:
+            return
+        self.highlighted = index
+        if meta.get('problem_fix'):
+            self.action_request_fix()
+        else:
+            self.action_select()
+
+    def action_request_fix(self) -> None:
+        if (index := self.highlighted) is not None:
+            option = self.get_option_at_index(index)
+            if option.id and option.id.isdecimal():
+                self.post_message(self.FixRequested(self, option, index))
 
 
 class _FunctionProblems(ModalScreen):
@@ -203,6 +260,36 @@ class _FunctionProblems(ModalScreen):
             self.origin_screen.set_focus(focus, scroll_visible=False)
 
 
+class _ProblemResolution(ModalScreen[str | None]):
+    BINDINGS = [Binding('escape', 'close', 'Close')]
+    DEFAULT_CSS = '''
+    _ProblemResolution { align: center middle; }
+    _ProblemResolution > Vertical { width: 80; max-width: 96%; height: auto; max-height: 90%;
+        overflow-y: auto; padding: 1 2; border: thick $primary; background: $surface; }
+    _ProblemResolution Static { height: auto; margin-bottom: 1; }
+    _ProblemResolution Button { height: 1; width: auto; min-width: 6; }
+    '''
+
+    def __init__(self, label: str, detail: str, actions: tuple[tuple[str, str], ...]) -> None:
+        super().__init__()
+        self.label, self.detail, self.actions = label, detail, actions
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.label, markup=False)
+            yield Static(self.detail, markup=False)
+            for name, label in self.actions:
+                yield Button(label, id=f'problem-{name}', name=name, compact=True)
+            yield Button('Close', name='close', compact=True)
+
+    @on(Button.Pressed)
+    def _choose(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.name)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class ProblemsPanel(ProblemsDock):
     """Holds one live revision and the last explicitly inspected project scope."""
 
@@ -210,18 +297,18 @@ class ProblemsPanel(ProblemsDock):
         super().__init__(ide, list_id='dbt-problems-list')
         self.diagnostics: tuple[Diagnostic, ...] = ()
         self.site: _Site | None = None
-        self._notes: tuple[str, ...] = ()
+        self._notes: tuple[IndexNote, ...] = ()
         self._live_status = 'Not analyzed'
         self._report_scope: tuple | None = None
         self._files: dict[str, _Checked] = {}
-        self._project_rows: tuple[_Lint | str, ...] = ()
+        self._project_rows: tuple[_ReportRow, ...] = ()
         self._project_status = 'Project not analyzed · No explicit check in this workspace'
         self._current_file: _Checked | None = None
         self.project = False
         self.selected = 0
         self._positions = [0, 0]
         self._document = None
-        self.rows: tuple[Diagnostic | _Lint | str, ...] = ()
+        self.rows: tuple[Diagnostic | _ReportRow | IndexNote, ...] = ()
         self.status = self._live_status
 
     @property
@@ -243,7 +330,7 @@ class ProblemsPanel(ProblemsDock):
         self._live_status = message if message.startswith('Checking') else 'Not analyzed · ' + message
         self._update()
 
-    def publish(self, site: _Site, analysis: DbtAnalysis, index_notes: tuple[str, ...]) -> None:
+    def publish(self, site: _Site, analysis: DbtAnalysis, index_notes: tuple[IndexNote, ...]) -> None:
         self.site = site
         document = (site.workspace, site.page, site.source_identity, site.path)
         if document != self._document:
@@ -252,7 +339,7 @@ class ProblemsPanel(ProblemsDock):
             if not self.project:
                 self.selected = 0
         self.diagnostics = analysis.diagnostics
-        self._notes = tuple(f'dbt index  {note}' for note in index_notes)
+        self._notes = index_notes
         status = analysis.coverage_note
         if not site.path:
             status = 'Not analyzed: no supported draft.'
@@ -273,23 +360,24 @@ class ProblemsPanel(ProblemsDock):
 
     def set_project_report(self, workspace: str, home: str, report: ToolReport) -> None:
         scope = self._project_scope()
-        if not self.project_available or scope is None or scope[:2] != (workspace, home) or report.tool != 'sqlfluff':
+        if (not self.project_available or scope is None or scope[:2] != (workspace, home)
+                or report.root != Path(home) or report.tool != 'sqlfluff'):
             return
         files = {}
-        rows: list[_Lint | str] = []
+        rows: list[_ReportRow] = []
         for item in report.files:
             findings = []
             for f in item.findings:
                 loc = f':{f.line}:{f.column}' if f.line is not None and f.column is not None else ''
                 severity = 'warning' if f.warning else 'error'
                 label = f'{item.path}{loc} SQLFluff {f.code} {severity}  {f.description}'
-                findings.append(_Lint(item.path, item.before.revision, f.start, label))
+                findings.append(_ReportRow(item.path, item.before.revision, f.start, f.end, label))
+            if not item.checked or not findings:
+                status = f'Not analyzed: {item.note or "skipped by project tool"}' if not item.checked else 'No SQLFluff findings'
+                findings.append(_ReportRow(item.path, item.before.revision, None, None, f'{item.path} · {status}',
+                                           'skipped' if not item.checked else 'clean'))
             files[item.path] = _Checked(item.before.revision, item.checked, item.note, tuple(findings))
             rows.extend(findings)
-            if not item.checked:
-                rows.append(f'{item.path} · Not analyzed: {item.note or "skipped by project tool"}')
-            elif not findings:
-                rows.append(f'{item.path} · No SQLFluff findings')
         self._project_rows = tuple(rows)
         checked = sum(file.checked for file in files.values())
         self._project_status = f'Explicit project check · Cached SQLFluff results · {checked}/{len(files)} files checked'
@@ -314,11 +402,11 @@ class ProblemsPanel(ProblemsDock):
             self.status = 'Current file · ' + self._live_status
             file = self._current_file
             if file is not None and self.site is not None:
-                if not file.checked:
-                    self.status += f' · SQLFluff not analyzed: {file.note or "skipped"}'
-                elif file_revision(self.site.text) == file.revision:
-                    self.rows += file.findings
-                    self.status += f' · Cached SQLFluff: {len(file.findings)} finding(s)'
+                if file_revision(self.site.text) == file.revision:
+                    findings = tuple(row for row in file.rows if row.kind != 'clean')
+                    self.rows += findings
+                    self.status += (f' · Cached SQLFluff: {len(findings)} finding(s)' if file.checked else
+                                    f' · SQLFluff not analyzed: {file.note or "skipped"}')
                 else:
                     self.status += ' · Cached SQLFluff is stale; recheck this draft'
         if self.rows:
@@ -372,69 +460,148 @@ class ProblemsPanel(ProblemsDock):
     def step(self, direction: int) -> None:
         for delta in range(1, len(self.rows) + 1):
             index = (self.selected + direction * delta) % len(self.rows)
-            row = self.rows[index]
-            if isinstance(row, Diagnostic) or isinstance(row, _Lint) and row.start is not None:
+            if self.can_request_fix(index):
                 self.select(index)
                 self.activate()
                 return
 
+    def can_request_fix(self, index: int) -> bool:
+        return (0 <= index < len(self.rows) and
+                not (isinstance(row := self.rows[index], _ReportRow) and row.kind == 'clean'))
+
     def quick_fix(self) -> None:
         self.activate(fix=True)
 
-    def activate(self, *, fix: bool = False) -> None:
+    def activate(self, *, fix: bool = False, ai: bool = False) -> None:
         if not 0 <= self.selected < len(self.rows):
             return
         row, site = self.rows[self.selected], self.site
-        if isinstance(row, str):
+        if ai and not self.can_request_fix(self.selected):
             return
         if fix and (not isinstance(row, Diagnostic) or row.replacement is None):
             self.ide.notify('No single-edit fix for this issue.')
             return
         if isinstance(self.ide.screen, _FunctionProblems):
             self.ide.screen.dismiss()
-            self.ide.call_after_refresh(self._apply, row, site, fix)
+            self.ide.call_after_refresh(self._apply, row, site, fix, ai)
         elif not self.ide._modal_open():
-            self._apply(row, site, fix)
+            self._apply(row, site, fix, ai)
 
-    def _apply(self, row: Diagnostic | _Lint, site: _Site | None, fix: bool) -> None:
+    def _apply(self, row: Diagnostic | _ReportRow | IndexNote, site: _Site | None, fix: bool, ai: bool = False) -> None:
         ide = self.ide
         if ide._modal_open():
             return
-        if isinstance(row, _Lint):
+        if isinstance(row, _ReportRow):
             file = self._files.get(row.path)
-            if (not self.project_available or self._project_scope() != self._report_scope
-                    or file is None or not file.checked or row not in file.findings):
+            if (self.project_available and self._project_scope() == self._report_scope and file is not None
+                    and any(item is row for item in file.rows)):
+                self._open_file_problem(row, ai)
+            return
+        if site is None or self.site is not site or not ide.dbt_authoring.current:
+            ide.notify('Draft changed; wait for the current diagnostics.')
+            return
+        if isinstance(row, IndexNote):
+            if row not in self._notes:
                 return
-            if row.start is None:
-                ide.notify('No verified authored location for this finding.')
+            if row.path:
+                self._open_file_problem(row, ai)
+            elif ai:
+                ide.fix_problem(row.label, advice_only=True)
+            else:
+                self._resolution(row.label, 'Project-wide index finding; no authored location was reported.', tools=False)
+            return
+        if row not in self.diagnostics:
+            return
+        editor = ide.active_sql_editor()
+        start, end = row.start, row.end
+        if not 0 <= start <= end <= len(site.text):
+            return
+        label = self.label_diagnostic(row).plain if ai else ''
+        if fix:
+            if editor.read_only or row.replacement is None:
                 return
-            home = ide.session.dbt_project_dir
-            link = ide._dbt_file or {}
-            if (link.get('project_dir'), link.get('path')) != (home, row.path):
-                ide.open_dbt_file(home, row.path)
-            editor = ide.active_sql_editor()
-            link = ide._dbt_file or {}
-            if ((link.get('project_dir'), link.get('path')) != (home, row.path)
-                    or file_revision(editor.text) != row.revision or not 0 <= row.start <= len(editor.text)):
-                ide.notify('Finding is stale or not in the authored view; recheck the file.')
-                return
-            start, end = row.start, min(row.start + 1, len(editor.text))
+            doc = editor.document
+            editor.history.checkpoint()
+            editor.replace(row.replacement, doc.get_location_from_index(start), doc.get_location_from_index(end))
+            editor.history.checkpoint()
+            end = start
+        self._reveal(start, end)
+        if ai:
+            if editor.read_only:
+                ide.fix_problem(label, advice_only=True)
+            else:
+                ide.fix_problem(label)
+
+    def open_index_note(self, note: IndexNote) -> None:
+        self._apply(note, self.site, False)
+
+    def _open_file_problem(self, row: _ReportRow | IndexNote, ai: bool) -> None:
+        ide = self.ide
+        home = ide.session.dbt_project_dir
+        report = isinstance(row, _ReportRow)
+        if report and row.kind == 'skipped' and ai:
+            ide.fix_problem(row.label, advice_only=True)
+            return
+        link = ide._dbt_file or {}
+        if (link.get('project_dir'), link.get('path')) != (home, row.path):
+            ide.open_dbt_file(home, row.path)
+        link = ide._dbt_file or {}
+        editor = ide.active_sql_editor()
+        if (link.get('project_dir'), link.get('path')) != (home, row.path) or file_revision(editor.text) != row.revision:
+            self._resolution(row.label, 'This file changed, is unavailable, or is not in its authored view. '
+                             'Recheck the current source before applying a fix.', tools=report, stale=True)
+            return
+        if report and row.kind == 'skipped':
+            self._resolution(row.label, 'SQLFluff did not check this file. Review the tool settings and exclusions.', tools=True)
+            return
+        start = row.start
+        end = row.end if report else None
+        if start is None:
+            ide.workspace_layout.show_editor()
+            ide.focus_raw_editor()
+            ide._set_status(row.label)
         else:
-            if site is None or self.site is not site or not ide.dbt_authoring.current or row not in self.diagnostics:
-                ide.notify('Draft changed; wait for the current diagnostics.')
+            end = min(start + 1, len(editor.text)) if end is None else end
+            if not 0 <= start <= end <= len(editor.text):
+                self._resolution(row.label, 'The reported position does not match this draft. Recheck the file.', tools=report, stale=True)
                 return
-            editor = ide.active_sql_editor()
-            start, end = row.start, row.end
-            if not 0 <= start <= end <= len(site.text):
+            self._reveal(start, end)
+        if ai and (not report or row.kind != 'clean'):
+            if editor.read_only:
+                ide.fix_problem(row.label, advice_only=True)
+            else:
+                ide.fix_problem(row.label)
+
+    def _resolution(self, label: str, detail: str, *, tools: bool, stale: bool = False) -> None:
+        ide, scope = self.ide, self._project_scope()
+        if tools:
+            actions = [('tools', 'Project SQL tools')]
+        else:
+            actions = [('refresh', 'Refresh project index'), ('config', 'Open dbt_project.yml')]
+            if 'manifest.json' in label or 'Artifact ignored:' in label:
+                actions.insert(0, ('compile', 'Review Compile Project'))
+        if not stale:
+            actions.append(('advice', 'FIX'))
+
+        def choose(action: str | None) -> None:
+            if not self.project_available or scope != self._project_scope():
                 return
-            if fix:
-                if editor.read_only or row.replacement is None:
-                    return
-                doc = editor.document
-                editor.history.checkpoint()
-                editor.replace(row.replacement, doc.get_location_from_index(start), doc.get_location_from_index(end))
-                editor.history.checkpoint()
-                end = start
+            if action == 'advice':
+                ide.fix_problem(label, advice_only=True)
+            elif action == 'tools':
+                ide.action_dbt_project_tools()
+            elif action == 'refresh':
+                ide.dbt_authoring.invalidate()
+            elif action == 'config':
+                ide.open_dbt_file(ide.session.dbt_project_dir, 'dbt_project.yml')
+            elif action == 'compile':
+                ide.action_dbt_compile_project()
+
+        ide.push_screen(_ProblemResolution(label, detail, tuple(actions)), choose)
+
+    def _reveal(self, start: int, end: int) -> None:
+        ide = self.ide
+        editor = ide.active_sql_editor()
         ide.workspace_layout.show_editor()
         if not ide.function_mode:
             ide.focus_raw_editor()

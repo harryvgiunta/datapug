@@ -468,7 +468,7 @@ FROM {{ ref('base') }} a JOIN {{ ref('labels') }} b ON a."KEYID" = b."KEYID"
             await feedback_ready(app, pilot)
             listing = app.query_one('#dbt-problems-list', OptionList)
             prompts = [str(listing.get_option_at_index(i).prompt) for i in range(listing.option_count)]
-            assert prompts == [n.label.plain for n in diagnostics.children] + [f'dbt index  {note}' for note in notes]
+            assert [text.removeprefix('[FIX] ') for text in prompts] == [n.label.plain for n in diagnostics.children] + [f'dbt index  {note}' for note in notes]
             app.action_dbt_lineage()
             await feedback_ready(app, pilot)
             notes_group = next(n for n in tree.root.children if n.label.plain.startswith('Project index notes'))

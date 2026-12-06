@@ -18,8 +18,8 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 from yaml.tokens import ScalarToken
 
 from datapug.dbt import DbtError, _linked, _yaml
-from datapug.dbt_files import (DbtFile, DbtFiles, _FILE_LIMIT, _TREE_LIMIT, _RecoveryError, _same_entry,
-                              _save_bytes, file_revision)
+from datapug.dbt_files import (DbtFile, DbtFiles, _EXCLUDED, _FILE_LIMIT, _TREE_LIMIT, _RecoveryError,
+                              _same_entry, _save_bytes, file_revision)
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import template_calls, template_declarations
 
@@ -619,8 +619,8 @@ def _file_kind(project: DbtFiles, relative: str, roots: dict[str, tuple[Path, ..
         return (relative,)
     absolute = project.root / relative
     suffix = absolute.suffix.lower()
-    if (absolute.name.startswith((".", "!", "#", "~")) or not project._visible(absolute)
-            or absolute.name.casefold() in {"profiles.yml", "profiles.yaml"}):
+    if (absolute.name.startswith((".", "!", "#", "~")) or absolute.name.casefold() in _EXCLUDED
+            or not project._visible(absolute)):
         return ()
     return tuple(group for group, directories in roots.items() if
                  (suffix in _YAML or suffix == ".sql" and group != "seeds" or
@@ -647,6 +647,8 @@ def _inventory(project: DbtFiles, roots: dict[str, tuple[Path, ...]], ignore: Db
                 raise DbtError('Too many project entries to safely preview the rename.')
             keep = []
             for name in subfolders:
+                if name.casefold() in _EXCLUDED:
+                    continue
                 child = folder / name
                 if not relevant(child):
                     continue
@@ -660,16 +662,17 @@ def _inventory(project: DbtFiles, roots: dict[str, tuple[Path, ...]], ignore: Db
                     keep.append(name)
             subfolders[:] = keep
             for name in files:
+                # Private profiles are not project inputs, even for ignore-rule lookup.
+                if name.startswith('.') or name.casefold() in _EXCLUDED:
+                    continue
                 child = folder / name
                 relative = child.relative_to(project.root).as_posix()
-                if name.startswith('.') or ignore.match_file(relative):
+                if ignore.match_file(relative):
                     continue
                 if _file_kind(project, relative, roots):
-                    if relative == 'dbt_project.yml' and ignore.match_file(relative):
-                        raise DbtError('Cannot rename when dbt_project.yml is ignored.')
                     _stat(project.editable_path(relative))
                     candidates.append(relative)
-                elif relevant(child) and name.casefold() not in {"profiles.yml", "profiles.yaml"} and _linked(child):
+                elif relevant(child) and _linked(child):
                     # Path.walk lists symlinked directories as file entries.
                     if not ignore.match_file(relative + "/"):
                         raise DbtError(f"A possible dbt resource directory is a symlink/junction: {relative}")
@@ -724,8 +727,6 @@ def _unoccupied(project: DbtFiles, relative: str) -> None:
 
 def plan_rename(project: DbtFiles, path: str, name: str, *, dirty: Collection[str] = ()) -> DbtRenamePlan:
     """Preview a local model rename. No disk writes or evaluation of project code."""
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise DbtError("Use a model name with 1–128 ASCII letters, digits or underscores, starting with a letter or underscore.")
     # Refresh path configuration and exclusions, even when the editor object was
     # opened before an external dbt_project.yml change.
     project = DbtFiles(project.root)
@@ -734,17 +735,23 @@ def plan_rename(project: DbtFiles, path: str, name: str, *, dirty: Collection[st
     if not isinstance(project.name, str) or not _NAME.fullmatch(project.name):
         raise DbtError("The dbt project must have a literal project name before renaming a model.")
     source = project.editable_path(path)
+    suffix = source.suffix
+    if suffix.lower() not in {".sql", ".py"}:
+        raise DbtError("Select a SQL or Python model file.")
+    if isinstance(name, str) and name.lower().endswith(suffix.lower()):
+        name = name[:-len(suffix)]
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise DbtError(f"Use a model name with 1–128 ASCII letters, digits or underscores, starting with a letter "
+                       f"or underscore. The {suffix} extension is optional.")
     path = source.relative_to(project.root).as_posix()
     old = source.stem
     if old.casefold() == name.casefold():
         raise DbtError("Choose a different model name; case-only renames are not supported.")
-    destination = source.with_name(name + source.suffix).relative_to(project.root).as_posix()
+    destination = source.with_name(name + suffix).relative_to(project.root).as_posix()
     roots = _roots(project)
     model_roots = [folder for folder in roots["models"] if source.is_relative_to(folder)]
     if len(model_roots) != 1 or _file_kind(project, path, roots) != ("models",):
         raise DbtError("Select an unambiguous SQL or Python model in a configured model directory.")
-    if source.suffix.lower() not in {".sql", ".py"}:
-        raise DbtError("Select a SQL or Python model file.")
     _unoccupied(project, destination)
     ignored = _ignore(project)
     if ignored.match_file(path) or ignored.match_file(destination):

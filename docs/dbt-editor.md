@@ -33,9 +33,9 @@ An existing alias, variable default, or Jinja filter is preserved. PostgreSQL an
 
 ## Jump to a problem
 
-1. Use `\problems` in dbt or native SQL. **Enter** on a file diagnostic opens the affected text. **N** and **P** move to the next and previous issues.
-2. Choose **Fix** only when a single supported edit is offered. **S** switches scope to explicitly checked project files.
-3. In **Lineage**, expand **File diagnostics** for the same findings. **Project index notes** describe the wider project, not errors at the caret.
+1. Open `\problems` and click a finding, or press **Enter**. DataPug opens the affected text when the checker supplied a position; a file-level finding opens the file. Project-wide or stale findings offer recovery actions instead of guessing a location. **N** and **P** move between issues; **S** switches to explicitly checked project files.
+2. Click **FIX** beside the finding, or press **Shift+F**. The configured AI proposes a repair for that target. Review and **Apply** as in chat, unless you enabled automatic apply. For a skipped check or project-wide limitation, the AI gives guidance without editing a file. A clean file summary has no **FIX** action.
+3. **Quick fix** (**F**) still applies a known single edit locally without AI. In **Lineage**, file diagnostics and project index notes also navigate to their source or recovery actions.
 
 The editor checks known columns, types, function arguments, joins, and grouping. PostgreSQL and DuckDB flag ungrouped fields; D1 can warn that SQLite may pick a value from any row in the group. Missing type information isn't a mismatch.
 

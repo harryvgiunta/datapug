@@ -4042,6 +4042,18 @@ class DataPugApp(App):
         self.ai_panel.open()
         self.call_after_refresh(self._refresh_splitters)
 
+    def fix_problem(self, message: str, *, advice_only: bool = False) -> None:
+        """Start a fresh request on the verified target, without steering its existing chat."""
+        if self._modal_open():
+            return
+        config = self.session.ai_config
+        if not config.base_url or not config.model:
+            self.notify("Configure the AI provider, then choose FIX again. Nothing was sent.")
+            self.push_screen(AIProviderScreen(self))
+            return
+        self.palette.close()
+        self.ai_panel.fix_problem(message, advice_only=advice_only)
+
     def action_open_chat_model(self) -> None:
         target = self._ai_target()
         if not target.dbt_home or self._modal_open() or self._navigation_busy("Open dbt model"):

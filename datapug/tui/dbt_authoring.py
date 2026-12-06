@@ -19,7 +19,7 @@ from datapug.dbt import DbtError
 from datapug.dbt_analysis import ColumnOrigin, DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
 from datapug.dbt_compiled_mapping import counterpart
 from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_index import DbtIndex
+from datapug.dbt_index import DbtIndex, IndexNote
 from datapug.dbt_model_overlay import model_overlay
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_references import DbtReference, find_references, local_symbol_at
@@ -69,7 +69,7 @@ class _Feedback:
     analysis: DbtAnalysis
     graph: ColumnGraph | None = None
     trace_limited: bool = False
-    index_notes: tuple[str, ...] = ()
+    index_notes: tuple[IndexNote, ...] = ()
     source_scan: _SourceScan | None = None
 
 
@@ -122,7 +122,7 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
             pending.extend((child, edges) for child in islice(children, count))
             remaining -= count
         graph = ColumnGraph(index, related, roots)
-    return _Feedback(analysis, graph, limited, index.warnings if index is not None else ())
+    return _Feedback(analysis, graph, limited, index.warning_notes if index is not None else ())
 
 
 class DbtAuthoring:
@@ -271,7 +271,7 @@ class DbtAuthoring:
                     replace(h, missing_source=None) if h.missing_source is not None and h.missing_source not in available else h
                     for h in feedback.analysis.hovers))
             if index_error:
-                feedback.index_notes = (index_error,)
+                feedback.index_notes = (IndexNote(index_error),)
             return index, feedback
 
         cached = self._index if key == self._index_key else None
@@ -694,17 +694,7 @@ class DbtLineage(Vertical):
         if feedback.index_notes:
             group = tree.root.add(f'Project index notes ({len(feedback.index_notes)})')
             for note in feedback.index_notes:
-                # Only an exact indexed filename is an authored destination.
-                note_path, _, _ = note.partition(': ')
-                location = None
-                if index is not None and note_path != note:
-                    try:
-                        index.read(note_path)
-                    except DbtError:
-                        pass
-                    else:
-                        location = (note_path, 0)
-                group.add_leaf(Text(note), data=location)
+                group.add_leaf(Text(note.message), data=note)
         if not roots or index is None:
             tree.root.set_label("No lineage for the open file" if path else "Open a dbt resource")
             return
@@ -788,6 +778,9 @@ class DbtLineage(Vertical):
 
     @on(Tree.NodeSelected)
     def _open(self, event: Tree.NodeSelected) -> None:
+        if isinstance(event.node.data, IndexNote):
+            self.ide.query_one(DbtProblems).open_index_note(event.node.data)
+            return
         if isinstance(event.node.data, Diagnostic):
             self.ide.dbt_authoring.jump_to_diagnostic(event.node.data)
             return

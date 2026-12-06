@@ -1,5 +1,5 @@
 """Problems scope, authored navigation and edit authority are independent of Run."""
-from textual.widgets import OptionList, TabbedContent
+from textual.widgets import Button, OptionList, TabbedContent
 from textual.widgets.text_area import Selection
 
 from datapug.dbt_analysis import analyze_file, analyze_native_sql
@@ -11,6 +11,7 @@ from datapug.tui.dbt_authoring import DbtProblems
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
+from tests.test_problem_row_controls import click_cell, visible_lines
 from tests.test_query_diagnostic_tui import pilot_test
 
 
@@ -121,6 +122,9 @@ async def test_checked_project_scope_jumps_by_authored_revision_and_discards_on_
         panel.select(lint)
         panel.activate()
         assert app.editor.cursor_location == (0, 6)
+        await pilot.pause()
+        assert str(app.screen.query_one('#problem-tools', Button).label) == 'Project SQL tools'
+        await pilot.press('escape')
         assert app.set_dbt_enabled(False)
         await feedback_ready(app, pilot)
         panel.set_project_report(app._workspace_key, str(root), report)
@@ -166,3 +170,75 @@ async def test_function_problems_preserves_query_and_selection_on_cancel(tmp_pat
         await pilot.pause()
         assert app.function_mode and body.has_focus and body.cursor_location == (0, 8)
         assert app._document_identity == page and app.editor.text == 'select 7'
+
+
+async def click_problem(pilot, listing, text):
+    index = next(i for i in range(listing.option_count) if text in str(listing.get_option_at_index(i).prompt))
+    line, painted = visible_lines(listing, index)[0]
+    await click_cell(pilot, listing, line, painted.index('[FIX]') + 6 if '[FIX]' in painted else len(painted) // 2)
+
+
+@pilot_test
+async def test_file_level_skipped_and_clean_report_rows_open_their_own_targets(tmp_path):
+    root = project(tmp_path)
+    clean, unmapped, skipped = ('models/clean.sql', 'models/unmapped.sql', 'models/skipped.sql')
+    for path in (clean, unmapped, skipped):
+        put(root, path, 'select\n  1\n')
+    files = DbtFiles(root)
+    finding = ToolFinding(unmapped, 'TMP', 'Templater failed', False, None, None, None, None)
+    report = ToolReport(root, 'sqlfluff', (CheckedFile(clean, files.read(clean), True),
+                        CheckedFile(unmapped, files.read(unmapped), True, (finding,)),
+                        CheckedFile(skipped, files.read(skipped), note='Ignored by tool')), {})
+    app = DataPugApp(Session(data_dir=tmp_path / 'state', dbt_root=root))
+    async with app.run_test(size=(124, 48)) as pilot:
+        app.open_dbt_file(str(root), unmapped)
+        await feedback_ready(app, pilot)
+        app.editor.move_cursor((1, 2))
+        panel = app.query_one(DbtProblems)
+        panel.set_project_report(app._workspace_key, str(root), report)
+        app.action_dbt_problems()
+        await pilot.pause()
+        await pilot.press('s')
+        listing = app.query_one('#problems-output-list', OptionList)
+        await click_problem(pilot, listing, 'No SQLFluff findings')
+        assert app._dbt_file['path'] == clean and app.editor.has_focus
+        app.action_dbt_problems()
+        await pilot.pause()
+        await click_problem(pilot, listing, 'Templater failed')
+        assert app._dbt_file['path'] == unmapped and app.editor.has_focus
+        assert app.editor.cursor_location == (1, 2)  # A file-level result has no verified token.
+        app.action_dbt_problems()
+        await pilot.pause()
+        await click_problem(pilot, listing, 'Not analyzed')
+        assert app._dbt_file['path'] == skipped
+        assert await pilot.click('#problem-tools')
+        await pilot.pause()
+        assert app.screen.query_one('#tool-scope').value == 'current' and not app.session.history
+
+
+@pilot_test
+async def test_index_warning_opens_verified_yaml_mark_or_project_resolution(tmp_path):
+    root = project(tmp_path)
+    props = 'models/properties.yml'
+    yaml = 'models:\r\n  - name: customers\r\n    columns: [id}\r\n'
+    put(root, props, yaml)
+    put(root, 'target/manifest.json', '{incomplete')
+    app = DataPugApp(Session(data_dir=tmp_path / 'state', dbt_root=root))
+    async with app.run_test(size=(130, 48)) as pilot:
+        app.editor.load_text('select 9 as unrelated')
+        await feedback_ready(app, pilot)
+        app.action_dbt_problems()
+        await pilot.pause()
+        listing = app.query_one('#problems-output-list', OptionList)
+        await click_problem(pilot, listing, 'Invalid YAML')
+        assert app._dbt_file['path'] == props and app.editor.has_focus
+        assert app.editor.cursor_location == app.editor.document.get_location_from_index(yaml.index('}'))
+        await feedback_ready(app, pilot)
+        app.action_dbt_problems()
+        await pilot.pause()
+        await click_problem(pilot, listing, 'manifest.json')
+        assert app.screen.query_one('#problem-compile', Button).display
+        assert await pilot.click('#problem-config')
+        await pilot.pause()
+        assert app._dbt_file['path'] == 'dbt_project.yml' and app.editor.has_focus
+        assert (root / props).read_bytes() == yaml.encode() and not app.session.history
