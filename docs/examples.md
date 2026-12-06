@@ -10,9 +10,15 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 2. Pick an empty or new directory and choose **Create**. Save or skip optional AI setup. You now have a project with its own writable copy of Pagila and no native SQL connection.
 3. Open `models/stg_film.sql` under **dbt → Files**. You can inspect the project without a build. To reopen it later, run `datapug .` in its directory.
 
-**To build the example:** With `uv` on `PATH`, open `\dbt-selection`. Choose **build**, enter `package:pagila_analytics` under **Select**, choose **Preview nodes**, then **Run selection**. The first explicit dbt command can download the isolated SQLite adapter and Python runtime.
+**To build the example:** With `uv` on `PATH`, click **Run** from the project README. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
+
+**To run a model:** Open **Run Model** above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
+
+**To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
 A successful build creates two views, `stg_film` and `pagila_analytics_row_count`, and passes two SQL tests. The count is 1,000 films. The generated project README gives the equivalent terminal commands.
+
+**To query the example:** Press **Alt+W** to leave the README. Enter `select count(*) as films from main.film` and press **Ctrl+Enter**. The SQLite dbt target returns `1000` even before a build. After building, you can also query `pagila_analytics_row_count`. No PostgreSQL connection is involved.
 
 The checkout includes the [SQLite database](../examples/pagila-sqlite/pagila.sqlite3); an installed copy downloads that pinned file only on **Create** and verifies its size and checksum. The dbt example does not add a general SQLite-file connection to DataPug. See the [data source and conversion notes](../examples/pagila-sqlite/PROVENANCE.txt).
 

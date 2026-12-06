@@ -5,8 +5,9 @@ from dataclasses import replace
 from textual.widgets import TabbedContent, TextArea
 from textual.widgets.text_area import Selection
 
-from datapug.tui.app import DataPugApp, _CompiledDbt, _DbtReport
-from datapug.tui.results import ResultsTable
+from datapug.run_history import RunHistory, RunRecord
+from datapug.tui.app import DataPugApp, _CompiledDbt
+from datapug.tui.results import ExportModal, ResultsTable
 from datapug.tui.session import Session
 from tests.test_dbt_investigation import report
 from tests.test_native_tui import async_test
@@ -31,12 +32,16 @@ async def test_compact_run_renders_header_and_value_then_restores_selection(parq
         rendered = app.export_screenshot(simplify=True)
         assert "VISIBLE_VALUE" in rendered and "rendered_header" in rendered
         assert output.region.width == 80 and table.has_focus and not app.query_one("#editor-slot").display
+        assert not app.query_one("#run-query").is_on_screen
         await pilot.press("alt+1")
         assert explorer.display and not bench.display and app.query_one("#native-destination").is_on_screen
+        assert not app.query_one("#run-query").is_on_screen
         await pilot.press("escape")
         assert table.has_focus and not explorer.display
         await pilot.press("alt+2")
         assert editor.has_focus and editor.selection == selection and not output.display
+        toolbar = app.query_one("#query-toolbar").region
+        assert toolbar.contains_region(app.query_one("#run-query").region) and toolbar.bottom <= editor.region.y
         assert editor.text == sql + ";\nselect 2"
         assert preferences == (session.pane_visibility, session.pane_sizes)
 
@@ -73,32 +78,105 @@ async def test_resize_keeps_result_cursor_and_restores_explicit_geometry(parquet
 
 
 @async_test
-async def test_read_only_report_dock_is_scoped_to_project(tmp_path):
-    run, result, _, _ = report(tmp_path)
-    session = Session(dbt_root=run.root, data_dir=tmp_path / "workspace")
+async def test_query_results_stay_below_editor_across_wide_resizes(parquet_source, tmp_path):
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    session.update_settings(pane_sizes={"explorer": 37, "editor": 15})
+    app = DataPugApp(session)
+    async with app.run_test(size=(150, 40)) as pilot:
+        app.editor.load_text("select i from range(3) t(i) order by i")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        bench, editor = app.query_one("#work-bench"), app.query_one("#editor-slot")
+        output, handle = app.query_one("#output-slot"), app.query_one("#editor-splitter")
+        table = app.query_one("#results-table", ResultsTable)
+
+        def assert_stacked(width, height):
+            assert editor.is_on_screen and table.is_on_screen
+            assert editor.region.x == output.region.x == bench.region.x
+            assert editor.region.width == output.region.width == width
+            context = app.query_one("#editor-context").region
+            assert editor.region.bottom == context.y and context.bottom == handle.region.y
+            assert handle.region.bottom == output.region.y
+            assert editor.region.height == session.pane_sizes["editor"] == height
+
+        assert_stacked(112, 15)
+        table.focus()
+        await pilot.press("shift+down")
+        assert table.cursor_row == 1
+
+        # Shrinking the workbench by one column crosses the former layout threshold.
+
+        explorer_handle = app.query_one("#explorer-splitter")
+        explorer_handle.focus()
+        await pilot.press("right")
+        assert_stacked(111, 15)
+        await pilot.resize_terminal(200, 40)
+        await pilot.pause()
+        assert_stacked(161, 15)
+
+        handle.focus()
+        await pilot.press("shift+up")
+        assert_stacked(161, 10)
+        x, y = handle.region.x + 2, handle.region.y
+        await pilot.mouse_down(offset=(x, y))
+        await pilot.mouse_up(offset=(x, y + 2))
+        assert_stacked(161, 12)
+        assert table.cursor_row == 1
+        assert await pilot.click("#results-export")
+        assert isinstance(app.screen, ExportModal) and app.screen.snapshot.rows == ((0,), (1,), (2,))
+        assert app.screen.snapshot.selected == (0, 1)
+        await pilot.press("escape")
+        app.action_query_to_fn()
+        await pilot.pause()
+        assert app.function_mode and editor.region.bottom <= output.region.y
+
+
+@async_test
+async def test_runs_sidebar_is_scoped_and_returns_to_compact_editor(tmp_path):
+    run, _, _, _ = report(tmp_path)
+    data = tmp_path / "workspace"
+    session = Session(dbt_root=run.root, data_dir=data)
     session.save_workspace(protected_dbt_outputs={run.target.protection_key: True})
+    record = RunRecord("run-1", session.source_key(), session.dbt_project_dir, "Build & test", "dev", 1.0,
+                       status="failed", finished=2.0, exit_code=1)
+    RunHistory(session.storage_path.parent).save(record)
     app = DataPugApp(session)
     async with app.run_test(size=(120, 36)) as pilot:
-        app._last_dbt_run = _DbtReport(app._workspace_key, run, result, None)
-        app.workspace_layout.show_report()
-        await pilot.pause()
         tabs = app.query_one("#result-tabs", TabbedContent)
-        view = app.query_one("#dbt-report-text", TextArea)
-        assert tabs.active == "tab-dbt-report" and app.editor.is_on_screen and view.is_on_screen
-        assert view.read_only and "model.demo.orders" in view.text and "Exit 1" in view.text
+        active = tabs.active
+        preferences = dict(session.pane_visibility)
+        await pilot.press("alt+3")
         await app.workers.wait_for_complete()
-        view.focus()
+        await pilot.pause()
+        assert app.runs.available and app.runs_panel.is_on_screen
+        sidebar = app.query_one("#show-sidebar")
+        assert not sidebar.is_on_screen
+        assert app.runs.records[0].id == record.id
+        assert tabs.active == active and tabs.region.right <= app.runs_panel.region.x
+        assert app.editor.is_on_screen and app.editor.region.bottom <= tabs.region.y
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
-        native, dbt = app.query_one("#native-destination"), app.query_one("#dbt-destination")
-        assert native.is_on_screen and dbt.is_on_screen and view.is_on_screen
-        assert "project-only workspace" in str(native.content)
+        assert app.query_one("#assistant-slot").region.width == 80 and not app.editor.is_on_screen
+        native, dbt = app.query_one("#native-destination"), app.query_one("#compact-dbt-target")
+        assert native.is_on_screen and dbt.is_on_screen and app.runs_panel.is_on_screen
+        assert str(native.content) == "Native SQL · Offline" and "project-only workspace" in str(native.tooltip)
         assert "PROTECTED BLOCKED" in str(dbt.content) and "demo / dev" in str(dbt.content)
-        assert not app.session.history
-        assert app.set_dbt_enabled(False)
+        assert await pilot.click("#show-explorer")
+        assert not app.runs_panel.is_on_screen and sidebar.is_on_screen
+        assert await pilot.click(sidebar)
+        assert app.runs_panel.is_on_screen and not sidebar.is_on_screen
+        assert await pilot.click("#assistant-close")
         await pilot.pause()
-        assert not app.workspace_layout.report_available
-        assert not tabs.get_tab("tab-dbt-report").display and not view.text
+        assert app.editor.is_on_screen and app.editor.has_focus and not app.runs_panel.is_on_screen
+        assert await pilot.click(sidebar)
+        assert app.runs_panel.is_on_screen and not sidebar.is_on_screen
+        assert await pilot.click("#assistant-close")
+        assert not app.ai_chats.chats and not session.load_chats() and not session.history
+        assert session.pane_visibility == preferences
+        assert app.set_dbt_enabled(False)
+        await pilot.press("alt+3")
+        assert app.runs_panel.is_on_screen and not app.runs.available and not app.runs.records
 
 
 @async_test
@@ -136,12 +214,16 @@ async def test_wide_compare_restores_authored_view_and_explorer_width(tmp_path):
                                            replace(result, compiled_sql=compiled_sql)))
         await pilot.pause()
         compiled = app.query_one("#dbt-compiled-sql", TextArea)
+        assert app.query_one("#editor-slot").region.bottom <= app.query_one("#output-slot").region.y
         assert compiled.is_on_screen and app.editor.region.right <= compiled.region.x
+        toolbar = app.query_one("#query-toolbar").region
+        assert explorer.region.right <= toolbar.x == app.editor.region.x and toolbar.bottom <= app.editor.region.y
         assert compiled.max_scroll_x == 0 and explorer.region.width < initial_width
         assert not app.query_one("#assistant-slot").display
         app._close_dbt_compile_view()
         await pilot.pause()
         assert not app.query_one("#dbt-compiled-pane").display
+        assert app.query_one("#query-toolbar").region.x == app.editor.region.x > toolbar.x
         assert app.editor.selection == selection and explorer.region.width == initial_width
 
 
@@ -153,10 +235,12 @@ async def test_medium_explorer_tabs_fit_and_user_narrowed_tabs_scroll(tmp_path):
         assert app.set_dbt_enabled(True)
         await pilot.pause()
         explorer, tabs = app.query_one("#explorer-slot"), app.query_one("#explorer-tabs", TabbedContent)
-        assert explorer.region.width == 26
+        close = app.query_one("#explorer-close")
+        assert explorer.region.width < session.pane_sizes["explorer"]
         for name in ("dbt", "schema", "pages", "functions", "dbt"):
             tab = tabs.get_tab("tab-" + name)
             assert explorer.region.contains_region(tab.region)
+            assert tab.region.right <= close.region.x
             assert await pilot.click(tab)
             assert tabs.active == "tab-" + name
         assert await pilot.click("#dbt-home")
@@ -165,7 +249,7 @@ async def test_medium_explorer_tabs_fit_and_user_narrowed_tabs_scroll(tmp_path):
         assert await pilot.click(tabs.get_tab("tab-schema"))
         handle = app.query_one("#explorer-splitter")
         handle.focus()
-        await pilot.press("shift+left", "shift+left")
+        await pilot.press("shift+left", "shift+left", "shift+left")
         assert explorer.region.width == 16
         assert await pilot.click(tabs.get_tab("tab-schema"))
         await pilot.press("right", "right", "right")

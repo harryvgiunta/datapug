@@ -12,6 +12,8 @@ Open or create a model, edit its YAML, and review local changes without running 
 
 ### Explorer actions for other files
 
+From any page in the active dbt project, including `README.md`, open **Actions → Project Actions** to create a file, edit variables, open Project Home, or use the project tools listed under **dbt → Files → Actions**. You don't need to switch to a SQL page or type a backslash command. Opening the menu doesn't run anything.
+
 Use **New File** (`\dbt-new-file`) for a project-relative filename. To create a file in a specific folder, expand it and choose **Add new model**, **Add new test**, or **Add new macro**. These create `.sql` files and accept subfolders. Existing analysis, snapshot, and seed folders also offer manual creation.
 
 For an AI-drafted model, singular test, or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**; generation alone neither writes nor runs it. See [AI assistance](ai.md) for other ways to draft changes.
@@ -25,11 +27,11 @@ SQL models, data tests, and project YAML autosave after a short pause or when yo
 | SQL model | **Actions → Show Page Details** opens properties YAML at the model entry, or a new YAML draft beside the model if none exists. |
 | A literal `source()` or `ref()` | **Ctrl+click** opens its local source YAML or model. Use **F12** at the caret if the terminal doesn't forward modified clicks. |
 | A reference or model output column | **Shift+F12** (`\dbt-references`) finds statically resolved uses of a `ref()`, `source()`, macro, `doc()` block, or column. On an output column it follows downstream uses. **Enter** opens the selected usage. Dynamic or unresolved calls do not count as references to the enclosing model. |
-| YAML file | **Actions → Close File** or **Alt+W** with the editor focused returns to the previous query or model, or opens a blank query if none remains. The draft stays in **Pages**. |
+| Any linked project file, including `README.md` | Click **[x]** beside the filename, choose **Actions → Close File**, or press **Alt+W** in the editor. Close returns to the most recently used query or file still open in this workspace. If none remain, the editor shows **No files open**. Reopen the draft from **Pages** or the file from **dbt → Files**. |
 
 ## Edit YAML and add source tables
 
-1. Open `sources.yml` or another project `.yml` or `.yaml` file in **dbt → Files**. Press **Alt+Y** or use the YAML option in **Actions** to switch between raw text and the form. Groups start expanded; list rows show their contents, such as `- name: orders`.
+1. Open `sources.yml` or another project `.yml` or `.yaml` file in **dbt → Files**. Choose **View → Raw** or **Form** on the editor toolbar, press **Alt+Y**, or switch via **Actions**. Groups start expanded; list rows show their contents, such as `- name: orders`.
 2. Click a row's name or value to edit it. **Enter** applies, **Esc** cancels, and **Shift+Enter** inserts a line break in a value. Selecting another field or returning to raw text also applies valid edits. Use the disclosure arrow or **Space** to fold a group, **A** to add an entry, or **Delete** to request removal.
 3. To add a source table, select the source and choose **Add Table** (**C**), or select its `tables` list and press **A**. Enter a name and press **Enter** for a name-only table.
 4. For more than a name, tab to **Optional table details** and enter a YAML mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On an existing table, **A** adds a field and **C** adds a named column.
@@ -38,7 +40,7 @@ Switching views without editing doesn't change the YAML. Incomplete YAML, anchor
 
 ## Rename a model or output column
 
-1. Open the model. For a model rename, press **F2** or choose **Rename Model**. For a SQL model's output column, put the caret on its name and press **Shift+F2** (`\dbt-rename-column`).
+1. Open the model. For a model rename, press **F2** or choose **Actions → Rename Model**. For a SQL model's output column, put the caret on its name and choose **Actions → Rename output column at caret**, or press **Shift+F2** (`\dbt-rename-column`).
 2. Enter the new name and choose **Preview Rename**. For a model, its existing file extension is optional: `top_5_custies` and `top_5_custies.sql` both rename a SQL model to `top_5_custies.sql`. The preview lists the file move, local references, and supported metadata edits, including properties and selectors. A column rename lists the definition, resolved downstream uses, and supported YAML edits without moving the file. Inherited output names change downstream; explicit aliases keep their names.
 3. Choose **Apply Rename** to recheck the project and write the edits. No packages or warehouse relations change, and dbt does not run.
 

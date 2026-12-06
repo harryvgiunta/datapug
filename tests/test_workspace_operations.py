@@ -19,7 +19,7 @@ from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
 from tests.test_native_engine import postgres_source
 from tests.test_native_tui import async_test
-from tests.toolbar_support import action_available, choose_action
+from tests.toolbar_support import action_available, assert_empty_editor, choose_action
 
 
 @async_test
@@ -74,17 +74,34 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         sql = "SELECT id FROM data"
         app.editor.load_text(sql)
         app.editor.move_cursor((0, 7))
+        pin = app.query_one("#page-pin", Button)
+        original_icon = pin.label.plain
         assert await pilot.click("#page-pin")
+        await pilot.pause()
+        current = app.query_one("#active-page-tab")
+        assert current.is_on_screen
+        assert not list(app.query(".pinned-page")) and str(app.query_one("#page-title", Static).content) == sql
         app.open_dbt_file(str(root), model_path)
         model_id = app._document_identity
         app.editor.move_cursor((0, 9))
         await pilot.press("alt+p")
         await pilot.pause()
         tabs = list(app.query(".pinned-page"))
-        assert [(tab.name, str(tab.label)) for tab in tabs] == [(raw_id, sql), (model_id, "check.sql")]
-        assert app.query_one("#page-pin-bar").region.y == app.query_one("#query-toolbar").region.bottom
-        assert tabs[1].has_class("selected") and str(app.query_one("#page-pin", Button).label) == "Unpin Page"
-        assert await pilot.click(tabs[0])
+        assert [(tab.name, str(tab.label)) for tab in tabs] == [(raw_id, sql)]
+        assert app.query_one("#file-mark").is_on_screen and str(app.query_one("#dbt-file-path", Static).content) == model_path
+        tab, = tabs
+        assert tab.region.y == current.region.y and tab.region.height == current.region.height == 2
+        assert tab.parent.region.right <= current.region.x
+        y = current.region.bottom - 1
+        active_rule = app.screen.get_style_at(current.region.x + 1, y)
+        inactive_rule = app.screen.get_style_at(tab.region.x + 1, y)
+        assert active_rule.color is not None and inactive_rule.color is not None and active_rule.color != inactive_rule.color
+        assert app.query_one("#page-pin-bar").region.bottom == app.query_one("#query-toolbar").region.y
+        assert pin.label.plain != original_icon and "Unpin Page" in str(pin.tooltip)
+        assert await pilot.click(tab, offset=(1, 1))  # The underline is part of the tab's hit target.
+        other, = app.query(".pinned-page").results(Button)
+        assert other.name == model_id and other.label.plain == "check" and str(other.tooltip) == model_path
+        assert current.region.right <= other.parent.region.x
         assert app.editor.text == sql and app.editor.cursor_location == (0, 7)
         assert app.query_one("#explorer-tabs", TabbedContent).active == "tab-dbt"
         assert await pilot.click("#explorer-close")
@@ -100,15 +117,196 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
     restored = DataPugApp(Session(sources, data_dir=home))
     async with restored.run_test(size=(145, 50)) as pilot:
         await pilot.pause()
-        assert [tab.name for tab in restored.query(".pinned-page")] == [raw_id, model_id]
+        assert restored._document_identity == model_id and [tab.name for tab in restored.query(".pinned-page")] == [raw_id]
         await pilot.press("ctrl+pageup")
         assert restored._document_identity == raw_id and restored.editor.cursor_location == (0, 7)
         assert await pilot.click("#page-pin")
         await pilot.pause()
         assert [tab.name for tab in restored.query(".pinned-page")] == [model_id]
         assert restored._document_identity == raw_id and restored.editor.text == sql
+        assert restored.query_one("#page-pin", Button).label.plain == original_icon
         assert restored.query_one("#pages-list", OptionList).get_option(raw_id) is not None
         assert not restored.session.history
+        assert await pilot.click(restored.query_one(".pinned-page", Button))
+        await pilot.press("alt+p")
+        assert restored.query_one("#active-page-tab").is_on_screen and not list(restored.query(".pinned-page"))
+        assert restored._document_identity == model_id and restored.editor.text == model.read_text()
+    saved = {page["id"]: page for page in Session(sources, data_dir=home).workspace["pages"]}
+    assert not saved[raw_id]["pinned"] and not saved[model_id]["pinned"]
+
+
+@async_test
+async def test_selecting_middle_or_last_file_expands_only_its_slot(tmp_path):
+    root = project(tmp_path)
+    paths = ("models/first.sql", "tests/middle.sql", "tests/last.sql")
+    for path in paths:
+        put(root, path, "select 1\n")
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / "workspace"))
+    async with app.run_test(size=(150, 40)) as pilot:
+        for path in paths:
+            app.open_dbt_file(str(root), path)
+            await pilot.press("alt+p")
+        current = app.query_one("#active-page-tab")
+
+        def check_order(selected):
+            assert str(app.query_one("#dbt-file-path", Static).content) == selected
+            tabs = {str(button.tooltip): button.parent for button in app.query(".pinned-page")}
+            assert selected not in tabs
+            tabs[selected] = current
+            assert tuple(sorted(tabs, key=lambda path: tabs[path].region.x)) == paths
+            assert all(tabs[path].region.width < current.region.width for path in tabs if path != selected)
+            assert all(app.screen.get_widget_at(*tab.region.center)[0] in (tab, *tab.walk_children()) for tab in tabs.values())
+
+        check_order(paths[2])
+        middle = next(button for button in app.query(".pinned-page") if str(button.tooltip) == paths[1])
+        assert await pilot.click(middle)
+        check_order(paths[1])
+        await pilot.press("ctrl+pageup")
+        check_order(paths[0])
+        await pilot.press("ctrl+pageup")  # Wrap from first to last without reordering.
+        check_order(paths[2])
+        await pilot.press("ctrl+n")
+        pins = list(app.query(".pinned-page"))
+        assert tuple(str(button.tooltip) for button in sorted(pins, key=lambda b: b.region.x)) == paths
+        assert pins[-1].parent.region.right <= current.region.x
+        assert await pilot.click("#dbt-close-file")
+        check_order(paths[2])
+
+
+@async_test
+async def test_close_background_pin_preserves_drafts_and_skips_it_on_restore(parquet_source, tmp_path):
+    sources = {parquet_source.id: parquet_source}
+    app = DataPugApp(Session(sources, data_dir=tmp_path))
+    async with app.run_test(size=(130, 40)) as pilot:
+        first = app._document_identity
+        app.editor.load_text("select 'first'")
+        await pilot.press("alt+p", "ctrl+n")
+        closed = app._document_identity
+        app.editor.load_text("select 'keep this draft'")
+        app.editor.move_cursor((0, 5))
+        await pilot.press("alt+p", "ctrl+n")
+        current = app._document_identity
+        app.editor.load_text("select 'current'")
+        await pilot.press("alt+p")
+        app.editor.insert(" -- editing", (0, len(app.editor.text)))
+        app.editor.move_cursor((0, 7))
+        close = next(button for button in app.query(".pinned-page-close") if button.name == closed)
+        assert await pilot.click(close)
+        assert app._document_identity == current and app.editor.has_focus
+        assert app.editor.text == "select 'current' -- editing" and app.editor.cursor_location == (0, 7)
+        assert [tab.name for tab in app.query(".pinned-page")] == [first]
+        assert not app.session.history
+
+    restored = DataPugApp(Session(sources, data_dir=tmp_path))
+    async with restored.run_test(size=(130, 40)) as pilot:
+        assert restored._document_identity == current and [tab.name for tab in restored.query(".pinned-page")] == [first]
+        assert await pilot.click("#dbt-close-file")
+        assert restored._document_identity == first  # The closed background tab is not a fallback.
+        assert restored.query_one("#pages-list", OptionList).get_option(closed) is not None
+        restored.open_page(closed)
+        assert restored.editor.text == "select 'keep this draft'" and restored.editor.cursor_location == (0, 5)
+        assert not restored._active_page()["pinned"]
+
+
+@async_test
+async def test_closed_query_stays_empty_across_sources_and_restart(parquet_source, d1_source, tmp_path):
+    sources = {src.id: src for src in (parquet_source, d1_source)}
+    draft = "SELECT 'reopen this draft'"
+    app = DataPugApp(Session(sources, data_dir=tmp_path))
+    async with app.run_test(size=(130, 44)) as pilot:
+        assert app.select_source(d1_source.id)
+        app.editor.load_text("SELECT 'other connection'")
+        assert app.select_source(parquet_source.id)
+        app.editor.load_text(draft)
+        await pilot.press("alt+p")
+        listing = app.query_one("#pages-list", OptionList)
+        archived = [option.id for option in listing.options]
+        draft_id = app._document_identity
+        assert app._active_page()["pinned"] and app.query_one("#active-page-tab").is_on_screen
+        assert not list(app.query(".pinned-page"))
+        await choose_action(app, pilot, "dbt-close-file")
+        assert_empty_editor(app)
+        assert not any(tab.is_on_screen for tab in app.query(".pinned-page"))
+        await pilot.press("x", "f5", "ctrl+enter", "alt+w")
+        await app.workers.wait_for_complete()
+        assert_empty_editor(app)
+        assert [option.id for option in listing.options] == archived and not app.session.history
+
+        assert app.select_source(d1_source.id)
+        await pilot.pause()
+        assert app.editor.is_on_screen and app.editor.text == "SELECT 'other connection'"
+        assert app.select_source(parquet_source.id)
+        await pilot.pause()
+        assert_empty_editor(app)
+
+    restored = DataPugApp(Session(sources, data_dir=tmp_path))
+    async with restored.run_test(size=(130, 44)) as pilot:
+        assert_empty_editor(restored)
+        tabs = restored.query_one("#explorer-tabs", TabbedContent)
+        assert await pilot.click(tabs.get_tab("tab-pages"))
+        listing = restored.query_one("#pages-list", OptionList)
+        assert [option.id for option in listing.options] == archived
+        listing.highlighted = listing.get_option_index(draft_id)
+        listing.focus()
+        await pilot.press("enter")
+        assert restored.editor.has_focus and restored.editor.text == draft
+        assert not any(tab.is_on_screen for tab in restored.query(".pinned-page"))
+        assert not restored.session.history
+
+
+@async_test
+async def test_single_file_pin_and_overflow_remain_clickable_in_narrow_header(tmp_path):
+    root = project(tmp_path)
+    path = "models/accounting/monthly_revenue_breakdown.sql"
+    put(root, path, "select 1 as revenue\n")
+    others = ("tests/monthly_revenue_breakdown.sql", "tests/valid_row_count.sql", "tests/valid_input_key.sql")
+    for other in others:
+        put(root, other, "select 1 where false\n")
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / "workspace"))
+    async with app.run_test(size=(40, 16)) as pilot:
+        app.open_dbt_file(str(root), path)
+        await pilot.pause()
+        assert await pilot.click("#page-pin")
+        await pilot.pause()
+        file_id = app._document_identity
+        strip = app.query_one("#pinned-pages")
+
+        current = app.query_one("#active-page-tab")
+        assert strip.content_region.contains_region(current.region) and current.region.height == 2
+        for other in others:
+            app.open_dbt_file(str(root), other)
+            await pilot.press("alt+p")
+            await pilot.pause()
+            assert app.query_one("#dbt-close-file").is_on_screen and app.query_one("#tab-new").is_on_screen
+            assert strip.content_region.contains_region(current.region)
+            assert app._document_identity not in {tab.name for tab in strip.query(".pinned-page")}
+
+        tabs = list(strip.query(".pinned-page").results(Button))
+        assert [(tab.label.plain, str(tab.tooltip)) for tab in tabs] == [
+            ("monthly_revenue_breakdown", path), ("monthly_revenue_breakdown", others[0]), ("valid_row_count", others[1]),
+        ]
+        assert strip.max_scroll_x > 0 and all(tab.region.height == current.region.height == 2 for tab in tabs)
+        twin = tabs[1].parent
+        twin.scroll_visible(animate=False, immediate=True)
+        await pilot.pause()
+        assert strip.content_region.contains_region(twin.region)
+        assert await pilot.click(twin.query_one(".pinned-page-close"))
+        assert app._dbt_file["path"] == others[-1]
+        tabs = list(strip.query(".pinned-page").results(Button))
+        assert [str(tab.tooltip) for tab in tabs] == [path, others[1]]
+        last = tabs[-1]
+        last.scroll_visible(animate=False, immediate=True)
+        await pilot.pause()
+        assert strip.content_region.contains_region(last.region) and await pilot.click(last, offset=(1, 1))
+        assert app._dbt_file["path"] == others[1] and app.editor.has_focus
+        await pilot.press("ctrl+pagedown", "ctrl+pagedown")
+        assert app._document_identity == file_id and app._dbt_file["path"] == path
+        assert strip.content_region.contains_region(current.region)
+        app.query_one("#page-pin").focus()
+        assert await pilot.click(current, offset=(1, 1)) and app.editor.has_focus
+        await pilot.press("alt+p")
+        assert not app._active_page()["pinned"]
+        assert app._dbt_file["path"] == path and app.editor.text == "select 1 as revenue\n"
 
 
 @async_test

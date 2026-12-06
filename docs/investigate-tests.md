@@ -6,7 +6,7 @@ Use this workflow when a dbt test fails and you need to find where a particular 
 
 ## Find a failing key
 
-1. Open a build or test report (`\dbt-results` reopens the last one). Highlight a failing **local data test** and choose **Investigate test**.
+1. Open **Runs** (**Alt+3**), select a build or test from the current session, highlight a failing **local data test**, and choose **Investigate**. For navigation alone, **Ctrl+click** the test row.
 2. Check the displayed target. The native PostgreSQL connection must match the host, port, database, user, and schema recorded for the run.
 3. Choose how to get the rows, then select a cell containing the key you want to follow.
 

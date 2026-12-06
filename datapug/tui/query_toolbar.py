@@ -8,10 +8,13 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import HorizontalScroll
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, OptionList, Select, Static
 from textual.widgets._select import SelectCurrent, SelectOverlay
 from textual.widgets.option_list import Option
+
+from datapug.dbt_run import MODEL_RUN_SCOPES, DbtModelCommand
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -23,7 +26,10 @@ _PG_TRANSACTION = {
     TransactionStatus.UNKNOWN: "TX unknown",
 }
 _DBT_ACTION = {"dbt-compile": "Compile", "dbt-run": "Run model", "dbt-preview": "Preview model",
-               "dbt-preview-cte": "Preview CTE"}
+               "dbt-preview-cte": "Preview CTE", "dbt-query": "Preview SQL", "dbt-selection": "Run selection",
+               "dbt-build": "Build model", "dbt-test": "Test model", "dbt-compile-project": "Compile project",
+               "dbt-build-test": "Build & test", "dbt-test-file": "Test file",
+               "dbt-debug": "Debug connection"}
 
 
 def execution_destinations(app: DataPugApp) -> None:
@@ -31,32 +37,59 @@ def execution_destinations(app: DataPugApp) -> None:
     session = app.session
     source = session.source
     native = app.query_one("#native-destination", Static)
+    native.display = not app._sqlite_project
     mode = app.query_one(RunMode).selection
-    tx = ""
-    if source.dialect == "postgres":
-        connection = source.con
-        if connection is None or connection.closed:
-            tx = "offline"
-        else:
-            tx = _PG_TRANSACTION.get(connection.info.transaction_status, "TX unknown")
-    elif source.kind == "parquet":
+    project_only = app._workspace_key.startswith("dbt:")
+    connect = mode == "sql" and app._project_link_available
+    run = app.query_one("#run-query", Button)
+    run.label = ("Connect to run" if connect else _DBT_ACTION[mode]
+                 if mode in {"dbt-build-test", "dbt-test-file"} and not run.disabled else "Run")
+
+    connection = source.con
+    if project_only or connection is None or getattr(connection, "closed", False):
+        tx = "Offline"
+    elif source.dialect == "postgres":
+        tx = _PG_TRANSACTION.get(connection.info.transaction_status, "TX unknown")
+    elif source.kind == "d1-live":
+        tx = "TX stateless"
+    else:
         tx = "TX open" if source._transaction else "TX idle"
+
     protected = session.native_protected()
-    guard = " · PROTECTED READ ONLY" if protected else ""
-    action = "Run SQL / Explain" if mode == "explain" else "Run SQL"
-    native.update(f"Native {action}{guard}" + (f" · {tx}" if tx else "") + f" · {session.native_destination()}")
-    native.set_class(protected or tx == "TX FAILED", "guarded-destination")
-    native.tooltip = str(native.content)
+    failed = tx == "TX FAILED"
+    destination = session.native_destination()
+    parts: list[str | tuple[str, str]] = []
+    if failed:
+        parts.extend([("TX FAILED", "bold $text-error"), " · "])
+    if protected:
+        parts.extend([("PROTECTED READ ONLY", "bold $text-warning"), " · "])
+    parts.append("Native SQL / Explain" if mode == "explain" else "Native SQL")
+    if not failed:
+        parts.extend([" · ", (tx, "$text-warning" if tx == "Offline" else "$text")])
+    if not project_only:
+        parts.extend([" · ", (destination, "$text")])
+    content = Content.assemble(*parts)
+    native.update(content)
+    native.set_class(protected or failed, "guarded-destination")
+    native.tooltip = (Content(f"{content.plain} · Native target: {destination}. Link / open PostgreSQL to run native SQL.")
+                      if app._project_link_available else content)
     dbt = app.query_one("#dbt-destination", Static)
     dbt.display = session.dbt_enabled and bool(session.dbt_project_dir)
     if dbt.display:
         target = app._destination_target
         blocked = target is not None and target.protection_key in session.workspace["protected_dbt_outputs"]
-        guard = " · PROTECTED BLOCKED" if blocked else ""
-        action = _DBT_ACTION.get(mode, "Run / Preview")
-        dbt.update(f"dbt {action}{guard} · {target.destination if target else 'target unknown · schema unknown'}")
-        dbt.set_class(blocked, "guarded-destination")
-        dbt.tooltip = str(dbt.content)
+        command = _DBT_ACTION.get(mode) if target else None
+        destination = (target.destination if target else "Not resolved" if app._destination_resolved
+                       else "Checking profile…")
+        content = Content.assemble(
+            ("PROTECTED BLOCKED · " if blocked else "", "bold $text-warning"),
+            "dbt target · ", "SQLite · " if target and target.adapter == "sqlite" else "",
+            (f"{command} · " if command else "", "bold"), (destination, "$text"),
+        )
+        for strip in (dbt, app.query_one("#compact-dbt-target", Static)):
+            strip.update(content)
+            strip.set_class(blocked, "guarded-destination")
+            strip.tooltip = content
 
 
 class WorkspaceSelectOverlay(SelectOverlay):
@@ -67,17 +100,38 @@ class WorkspaceSelectOverlay(SelectOverlay):
             super().suppress_click()
 
 
+class DbtModelRun(Select[str]):
+    """One-shot model commands, distinct from the persistent Run mode."""
+
+    COMMANDS: dict[DbtModelCommand, str] = {**MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model"}
+
+    def __init__(self) -> None:
+        super().__init__([*((label, command) for command, label in self.COMMANDS.items()), ("Custom selection…", "selection")],
+                         prompt="Run Model", compact=True, id="dbt-model-run", tooltip="Run a model scope, build, test, or custom selection")
+
+    def compose(self) -> ComposeResult:
+        yield SelectCurrent(self.prompt)
+        yield WorkspaceSelectOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
+
+
 class _ModeCurrent(SelectCurrent):
     # Keep the resting label legible beside the explorer; the menu uses full names.
     def update(self, label) -> None:
         short = {"Run SQL": "SQL", "Explain": "Explain", "dbt Compile": "Compile", "Run dbt model": "Model",
-                 "Preview Model": "Preview", "Preview CTE": "CTE"}
+                 "Preview Model": "Preview", "Preview CTE": "CTE", "Preview SQLite SQL": "SQLite",
+                 "Build & test": "Build", "Test file": "Test",
+                 "Run dbt selection…": "Select…", "Build dbt model": "Build", "Test dbt model": "Test",
+                 "Compile dbt project": "Project", "Debug dbt connection": "Debug"}
         super().update(short.get(label, label))
 
 
 class RunMode(Select[str]):
     LABELS = {"sql": "Run SQL", "explain": "Explain", "dbt-compile": "dbt Compile", "dbt-run": "Run dbt model",
-              "dbt-preview": "Preview Model", "dbt-preview-cte": "Preview CTE"}
+              "dbt-preview": "Preview Model", "dbt-preview-cte": "Preview CTE",
+              "dbt-query": "Preview SQLite SQL", "dbt-selection": "Run dbt selection…",
+              "dbt-build-test": "Build & test", "dbt-test-file": "Test file",
+              "dbt-build": "Build dbt model", "dbt-test": "Test dbt model",
+              "dbt-compile-project": "Compile dbt project", "dbt-debug": "Debug dbt connection"}
 
     def __init__(self) -> None:
         self.modes = ("sql",)
@@ -92,7 +146,7 @@ class RunMode(Select[str]):
     def sync(self, modes: tuple[str, ...], context: tuple[str, str]) -> None:
         if modes == self.modes and context == self.context:
             return
-        previous = self.selection if context == self.context else None
+        previous = self.selection if context == self.context and self.selection != self.modes[0] else None
         self.context = context
         self.expanded = False
         with self.prevent(Select.Changed):
@@ -104,12 +158,43 @@ class RunMode(Select[str]):
 
 class QueryToolbar(HorizontalScroll):
     can_focus = False
+    DEFAULT_CSS = """
+    QueryToolbar {
+        width: 1fr; height: 1; background: $panel;
+        scrollbar-size-horizontal: 0; overflow-y: hidden;
+    }
+    QueryToolbar #run-tools { width: auto; height: 1; }
+    QueryToolbar #query-tools { width: 1fr; height: 1; }
+    QueryToolbar #document-tools { width: auto; height: 1; }
+    QueryToolbar #editor-actions { width: 1fr; height: 1; align-horizontal: right; }
+    QueryToolbar #editor-actions Button, QueryToolbar #page-pin {
+        width: 3; min-width: 0; height: 1; padding: 0; line-pad: initial;
+    }
+    QueryToolbar #page-pin { width: 4; }
+    QueryToolbar #run-query { width: auto; min-width: 0; height: 1; padding: 0 1; text-style: bold; }
+    QueryToolbar #run-query.-default { background: $primary 18%; color: $text-accent; }
+    QueryToolbar #run-mode { width: 9; height: 1; margin: 0 1; }
+    QueryToolbar #dbt-model-run { width: 12; height: 1; margin-right: 1; }
+    QueryToolbar Select SelectCurrent .arrow { padding: 0; }
+    QueryToolbar Select SelectOverlay { width: 28; constrain: inside inside; }
+    QueryToolbar.narrow #run-query { padding: 0; margin-right: 1; }
+    QueryToolbar.narrow #run-mode { margin: 0 1 0 0; }
+    QueryToolbar.stacked { layout: vertical; height: auto; }
+    QueryToolbar.stacked #run-tools, QueryToolbar.stacked #query-tools { width: 100%; }
+    QueryToolbar.tiny #run-tools {
+        layout: grid; grid-size: 2; grid-columns: 1fr 1fr; grid-rows: 1; height: auto;
+    }
+    QueryToolbar.tiny #run-query, QueryToolbar.tiny Select { max-width: 100%; margin: 0; }
+    QueryToolbar.split-tools #query-tools { layout: vertical; height: auto; }
+    """
 
     def on_resize(self, event: events.Resize) -> None:
-        narrow = event.size.width < 43
-        self.set_class(narrow, "narrow")
-        self.query_one("#query-actions", Button).label = "⋯" if narrow else "Actions…"
-        self.query_one("#format-query", Button).label = "Fmt" if narrow else "Format"
+        width = event.size.width
+        # Size to the actual editor column, including when either side pane moves.
+        self.set_class(width < 70, "stacked")
+        self.set_class(width < 39, "tiny")
+        self.set_class(width < 80, "narrow")
+        self.set_class(width < 28, "split-tools")  # Pin, View segments and three icon buttons share 28 cells.
 
 
 class QueryActions(ModalScreen[str | None]):

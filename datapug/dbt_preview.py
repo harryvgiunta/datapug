@@ -1,32 +1,132 @@
 """Select a bounded dbt preview query without re-rendering or translating SQL."""
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
+from uuid import uuid4
+
+from jinja2 import TemplateError
 
 from datapug.cte_selection import cte_spans
-from datapug.dbt import DbtError
-from datapug.dbt_index import _tags
-from datapug.sql import SqlError, Token, lex_sql, relation_parts, split_statements
+from datapug.dbt import DbtError, _JINJA_OPEN, _render_project_template, _variable_owner, _yaml, has_query_jinja
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_index import _calls, _tags
+from datapug.dbt_profiles import DbtTarget
+from datapug.sql import SqlError, Token, _relation_sites, lex_sql, relation_parts, statement_ranges
 
 _READ = frozenset({"SELECT", "WITH", "VALUES", "TABLE"})
 _WRITE = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE", "INTO"})
+
+
+def _literal_sql(sql: str) -> str:
+    # The string value is emitted once; even '{% endraw %}' stays SQL data.
+    return "{{ " + json.dumps(sql, ensure_ascii=False) + " }}"
 
 
 def _tokens(sql: str, dialect: str) -> tuple[Token, ...]:
     return tuple(token for token in lex_sql(sql, dialect=dialect) if token.kind not in {"comment", "whitespace"})
 
 
+def _read_bounds(sql: str, dialect: str) -> tuple[int, int, tuple[Token, ...]]:
+    spans = iter(statement_ranges(sql, dialect=dialect))
+    span = next(spans, None)
+    if span is None or next(spans, None) is not None:
+        raise DbtError("dbt preview requires one compiled query.")
+    start, end = span
+    tokens = _tokens(sql[start:end], dialect)
+    if (not tokens or tokens[0].text.upper() not in _READ or
+            any(t.text == ";" or t.kind == "word" and t.text.upper() in _WRITE for t in tokens)):
+        raise DbtError("dbt preview requires a query without SQL writes. Use Run or Build for materialization.")
+    return start, end, tokens
+
+
+# A ref to an ephemeral model would compile its project SQL. Preview only an
+# existing relation, and refuse a project alias that renders as SQL syntax.
+_IDENT = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")'
+_RELATION_PATTERN = json.dumps(rf'{_IDENT}(?:\.{_IDENT}){{0,2}}')
+_RELATION_OUTPUT = ("{{ r if not execute or (not r.is_cte and modules.re.fullmatch(" + _RELATION_PATTERN +
+                    ", r|string)) else exceptions.raise_compiler_error('Preview requires an existing SQL relation') }}")
+
+
+def test_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_override: str) -> str:
+    """Generate dbt's inline argument. Only canonical built-in relation calls reach Core."""
+    dialect = target.adapter
+    if dialect not in {"postgres", "sqlite", "duckdb"}:
+        raise DbtError("Singular test preview supports PostgreSQL, SQLite and DuckDB targets only.")
+    try:
+        # dbt normally processes template syntax even inside SQL literals and
+        # comments. Hide their opening markers from our Jinja scanner only.
+        masked = query
+        hidden = [t for t in lex_sql(query, dialect=dialect, allow_incomplete=True)
+                  if t.kind in {"comment", "string", "quoted_identifier", "dollar_string"} and _JINJA_OPEN.search(t.text)]
+        if hidden:
+            chars = list(query)
+            for token in hidden:
+                chars[token.start:token.end] = _JINJA_OPEN.sub("__", token.text)
+            masked = "".join(chars)
+        tags = tuple(_tags(masked, strict=True))
+        calls = {c.tag_start: c for c in _calls(tags) if c.standalone and not c.dynamic}
+        prefix = f"datapug_ref_{uuid4().hex}_" if calls else ""
+        substitutions = {}
+        pieces = []
+        cursor = 0
+        for tag in tags:
+            call = calls.get(tag.start)
+            if not call:
+                continue
+            if (tag.body_start != tag.start + 2 or tag.body_end != tag.end - 2 or
+                    query[tag.start:tag.end] != masked[tag.start:tag.end]):
+                raise DbtError("Use a literal ref() or source() without nested templates or whitespace controls.")
+            marker = prefix + str(len(substitutions))
+            args = [json.dumps(a, ensure_ascii=False) for a in call.args]
+            args.extend(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in call.kwargs.items())
+            substitutions[marker] = "{% set r = builtins." + call.kind + "(" + ", ".join(args) + ") %}" + _RELATION_OUTPUT
+            pieces.extend((query[cursor:tag.start], f" {marker} "))
+            cursor = tag.end
+        pieces.append(query[cursor:])
+        sql = "".join(pieces)
+        if len(calls) != len(tags):
+            if hidden:
+                raise DbtError("Cannot combine dynamic Jinja with Jinja markers inside SQL strings or comments in test preview.")
+            separate = project.read("vars.yml", missing=True)
+            _, variables = _variable_owner(project.config, _yaml(separate.text, Path("vars.yml"), allow_empty=True)
+                                           if separate.revision else None)
+            overrides = _yaml(vars_override, Path("variable overrides")) if vars_override else None
+            try:
+                # No project macros, adapter or ref/source functions are exposed.
+                sql = _render_project_template(sql, project.name, variables, overrides)
+            except (TemplateError, ArithmeticError, LookupError, RecursionError, TypeError, ValueError) as exc:
+                raise DbtError("Cannot preview this test template offline. Use literal ref()/source() or select native SQL.") from exc
+            if has_query_jinja(sql, dialect=dialect):
+                raise DbtError("The rendered test still contains unsupported Jinja.")
+        if len(sql) > 24_000 or "\0" in sql:
+            raise DbtError("Rendered SQL must fit the inline dbt preview limit and contain no NUL characters.")
+        start, end, tokens = _read_bounds(sql, dialect)
+        sql = sql[start:end]
+        if not substitutions:
+            return _literal_sql(sql)
+        pieces.clear()
+        cursor = matches = 0
+        for index in _relation_sites(tokens, dialect=dialect):
+            token = tokens[index]
+            if template := substitutions.get(token.text):
+                pieces.extend((_literal_sql(sql[cursor:token.start]), template))
+                cursor = token.end
+                matches += 1
+        if matches != sql.count(prefix):
+            raise DbtError("A test preview ref() or source() must be a standalone FROM or JOIN relation.")
+        pieces.append(_literal_sql(sql[cursor:]))
+        return "".join(pieces)
+    except SqlError:
+        raise DbtError("Cannot find safe SQL preview boundaries in this test.") from None
+
+
 def dbt_preview_query(compiled: str, dialect: str, *, source: str, caret: int | None) -> tuple[str, str]:
     """Return one query and its label; map a literal top-level CTE by name, not by line number."""
     try:
-        statements = split_statements(compiled, dialect=dialect)
-        if len(statements) != 1:
-            raise DbtError("dbt preview requires one compiled query.")
-        query = statements[0]
-        tokens = _tokens(query, dialect)
-        words = {token.text.upper() for token in tokens if token.kind == "word"}
-        if not tokens or tokens[0].text.upper() not in _READ or words & _WRITE:
-            raise DbtError("dbt preview requires a query without SQL writes. Use Run or Build for materialization.")
+        start, end, tokens = _read_bounds(compiled, dialect)
+        query = compiled[start:end]
         if caret is None:
             return query, "Model"
 

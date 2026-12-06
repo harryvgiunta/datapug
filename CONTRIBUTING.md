@@ -56,6 +56,7 @@ The benchmark reports time to the visible suggestion or diagnostic, plus wrong s
 
 - **Default suite:** Python 3.13, `uv sync --locked`, and `uv run --locked pytest -q`. Tests use temporary Parquet files and a local D1 HTTP test harness, not Cloudflare or live AI credentials.
 - **PostgreSQL:** CI builds the pinned 18.7 server and checks `server_version_num = 180007` before running PostgreSQL tests. **Windows** also checks case-insensitive paths, junctions, and workspace locking.
+- **SQLite example:** Windows CI opens a generated Pagila project with fresh workspace settings and runs the editor against the pinned SQLite dbt adapter. To run the same test locally after using the adapter once, set `DATAPUG_TEST_SQLITE_DBT=1` and run `uv run --locked pytest -q tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file`.
 - **AI transport types:** To run the same type check as CI:
 
   ```sh

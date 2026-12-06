@@ -2,11 +2,14 @@
 
 Keep a draft handy, compare results across runs, and find the shortcut for the pane you're using. [User guide](../GUIDE.md)
 
-## Open and pin a page
+## Open, pin or close a page
 
-1. Press **Alt+1** to open Explorer and choose **Pages**, or press **Ctrl+N** in the query editor for a new query. The old draft stays in Pages. Pages, functions, history and conversations belong to the current connection.
+1. Choose **+** in the file-tab bar or press **Ctrl+N** for a new query. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
 2. Select a page. Pages stay in creation order, oldest first, even when filtered. Press **Up** on the first row or in an empty list to focus search; **Down** returns to the list.
-3. Choose **Pin Page** (**Alt+P**) below the editor to keep a query or dbt file on the tab strip. Switch pins with **Ctrl+PageUp** and **Ctrl+PageDown**. Each keeps its draft and cursor, including after a restart. **Unpin Page** removes only the tab.
+3. Click the toolbar’s pushpin (**Alt+P**) to keep a query or file in the tab bar. Tabs stay in page creation order. Click a tab or use **Ctrl+PageUp** and **Ctrl+PageDown**: the selected tab expands in place with a bright underline and, for files, its full project-relative path. Other pinned files show their name without the extension; hover for the full path. Pins, drafts, and cursor positions survive a restart. Click the pin marked with an **×** to unpin without closing the page.
+4. Click **×** on a tab to close it and remove its pin. Closing a background tab leaves the current editor and caret alone. Closing the current tab (**Alt+W** in the editor) returns to the most recently used tab still open on this connection. The draft stays in **Pages**, where you can reopen it.
+
+After the last page closes, the editor shows **No files open**, even if you switch connections or restart. Select a saved page or use **+** or **Ctrl+N** to start a new query. An untouched startup scratch does not count as an open page after you open a file.
 
 ## Keep or close a result
 
@@ -16,9 +19,13 @@ Keep a draft handy, compare results across runs, and find the shortcut for the p
 
 ## Arrange the workspace
 
-In a small terminal such as 80×24, running a query opens full-width output. **Alt+2** switches back to the editor at the same caret; **Alt+1** toggles Explorer as a drawer. With more room, both panes can stay visible and **Alt+2** switches focus.
+The file-tab bar shows the current document. On the editor toolbar, the page pin and **View** selector sit between the run controls and the **Find** (⌕), **Format** (¶), and **Actions** (☰) icons. Native SQL uses the selected connection, not the dbt target shown above **Output**. Use the source picker in the footer to switch workspaces.
 
-Drag a vertical divider to resize Explorer or Conversations. Drag **Query results** or the horizontal line beside it to resize output. Click a schema row to browse it; **[x]** closes Explorer and `\schema` reopens it. Hover over a button to see its shortcut.
+Query output opens below the SQL editor, even in a wide terminal. When you compare authored and compiled SQL side by side, output stays below both. In a small terminal such as 80×24, running a query opens full-width output instead. **Alt+2** switches between editor and output without losing the caret or result selection; **Alt+1** toggles Explorer.
+
+Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
+
+To adjust the editor height, drag the **Output** heading up or down, or focus it and press **Up** or **Down**. Hold **Shift** with an arrow key to resize by five rows. Click a schema row to browse it.
 
 Backslash commands are editor actions, not SQL clauses. You can use one mid-query: only the command is removed. Text inside SQL strings and comments is left alone.
 
@@ -30,6 +37,7 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | --- | --- |
 | **Ctrl+K** or **F6** | Preview expanded SQL without executing it. |
 | **Ctrl+Enter** or **F5** | Run SQL; reads are paged by default. |
+| **Shift+Enter** in a dbt singular SQL test | Preview the selected query or the whole test on its dbt target; show rows in Results without building models. |
 | **Shift+F5** | Run one guarded read-only statement. |
 | **Ctrl+Shift+Enter** | Run the native statement at the caret. |
 | **Ctrl+Shift+F5** | Request native execution instead of guarded paging. |
@@ -59,6 +67,7 @@ Fold arrows beside line numbers also toggle sections. Folding changes only the v
 | --- | --- |
 | **Ctrl+O** / **Ctrl+,** | Add PostgreSQL, Cloudflare D1 or local Parquet / open Settings. |
 | **Ctrl+J** | Open [Conversations](ai.md#manage-conversations) and focus its tabs. **Ctrl+N** there starts a conversation. |
+| **Alt+3** | Open [Runs](dbt-runs.md#read-a-run-report). Switching between Runs and Conversations keeps live output and chat drafts. |
 | **Esc** in Explorer or chat | Hide that pane and return to the query editor without losing the caret or chat draft. |
 | **Ctrl+R** in a function | Save and run the function preview. |
 | **Ctrl+D** in the function editor | Delete the selected saved function. Changing the draft name to another function does not select it for deletion. |
@@ -101,5 +110,7 @@ Formatting preserves literal text, quoted names, comment contents and the spelli
 DataPug stores local state in `~/.datapug` unless you set `DATAPUG_DATA_DIR`. Startup does not import files or credentials from an older application.
 
 PostgreSQL passwords, D1 tokens and remembered AI keys and headers use the native OS keyring; JSON stores only credential references. **The data directory and its backups are sensitive plaintext**: they can contain preferences, cached catalog names, types, documentation, enum labels, drafts, functions, history and chats. [Reporting a bug](../CONTRIBUTING.md#reporting-a-bug) explains what you can share safely.
+
+`dbt-runs.json` stores bounded display history for each source workspace and project. It retains up to 30 runs per scope (120 overall), with up to 128 node rows and 32 classified messages per run and a 2,048-node limit across the journal. It does not store executable commands, model SQL, returned data, or private variable overrides.
 
 Separate sessions can save different pages in one workspace. If both edit the same draft, look in **Pages** for a recovered copy. It is a separate page, not another link that can overwrite a dbt file. Invalid files or conflicting settings or credential saves block unsafe writes.

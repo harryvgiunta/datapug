@@ -159,7 +159,8 @@ async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source,
         assert picker.expanded
         menu = picker.query_one("SelectOverlay", OptionList)
         assert menu.region.x == picker.region.x
-        # Click visible SQL to the right of the list.
+        assert menu.region.bottom <= picker.region.y  # The footer trigger stays clickable.
+        # Click visible SQL outside the list.
         column = editor.text.index("answer")
         await _click_at(pilot, (editor.content_region.x + editor.gutter_width + column, editor.content_region.y))
         assert not picker.expanded
@@ -447,12 +448,15 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
 async def test_zero_row_summary_appears_only_in_results(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(140, 45)) as pilot:
+        status = app.query_one("#results-status", Static)
+        assert str(status.content) == "No query results" and not app.session.history
         app.editor.load_text("SELECT id FROM data WHERE false")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        summary = str(app.query_one("#results-status", Static).content)
+        summary = str(status.content)
         assert "0 rows" in summary and " ms" in summary
+        assert app.query_one("#results-table", ResultsTable).raw_columns == ("id",)
         footer = str(app.query_one("#status", Static).content)
         assert "0 rows" not in footer and " ms" not in footer
         assert "running" not in footer.lower()

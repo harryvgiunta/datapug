@@ -424,6 +424,29 @@ def _expression_end(text: str, start: int) -> int:
                               run_message="Unclosed dbt expression. Close its quotes, parentheses and }} delimiter.")
 
 
+def _render_project_template(jinja: str, package: str, variables: dict, overrides: dict | None = None, **relations) -> str:
+    def var(name: str, default=_NO_DEFAULT):
+        local = variables.get(package, {})
+        value = variables.get(name, default)
+        if isinstance(local, dict):
+            value = local.get(name, value)
+        if overrides:
+            value = overrides.get(name, value)
+        if value is _NO_DEFAULT:
+            raise _NeedsCompiled(f"No project value for var({name!r}).",
+                                 run_message="Missing dbt variable. Define it under project vars or supply a default to var().")
+        if isinstance(value, str) and _JINJA_OPEN.search(value):
+            raise _NeedsCompiled(f"var({name!r}) requires dbt to render its value.",
+                                 run_message="The dbt variable contains Jinja. Compile the model for the selected target.")
+        return value
+
+    def config(*args, **kwargs):
+        DbtProject._config_values(args, kwargs)
+        return ""
+
+    return render_template(jinja, var=var, config=config, execute=True, **relations)
+
+
 class DbtProject:
     """A user-opened local project snapshot. Construction performs file reads only."""
 
@@ -675,29 +698,12 @@ class DbtProject:
         return sql, reversible
 
     def _render_advanced(self, jinja: str, database: str, path: str, first_error: _NeedsCompiled) -> str:
-        def var(name: str, default=_NO_DEFAULT):
-            local = self._variables.get(self.name, {})
-            value = self._variables.get(name, default)
-            if isinstance(local, dict):
-                value = local.get(name, value)
-            if value is _NO_DEFAULT:
-                raise _NeedsCompiled(f"No project value for var({name!r}).",
-                                     run_message="Missing dbt variable. Define it under project vars or supply a default to var().")
-            if isinstance(value, str) and _JINJA_OPEN.search(value):
-                raise _NeedsCompiled(f"var({name!r}) requires dbt to render its value.",
-                                     run_message="The dbt variable contains Jinja. Compile the model for the selected target.")
-            return value
-
-        def config(*args, **kwargs):
-            self._config_values(args, kwargs)
-            return ""
-
         run_message = ""
         run_span = None
         line_only = False
         try:
-            return render_template(
-                jinja, var=var, config=config, execute=True,
+            return _render_project_template(
+                jinja, self.name, self._variables,
                 ref=lambda *args, **kwargs: self._resolve("ref", args, kwargs, database=database),
                 source=lambda *args, **kwargs: self._resolve("source", args, kwargs, database=database),
             )

@@ -47,6 +47,23 @@ def test_two_sessions_keep_private_navigation_and_independent_durable_pages(tmp_
     assert (restored["document"], restored["explorer_tab"]) == ("b!!", "pages")
 
 
+def test_closed_selection_survives_unrelated_concurrent_draft_and_setting(tmp_path):
+    setup, _ = _two_pages(tmp_path)
+    setup.save_workspace(open_pages=["b"])
+    closer, editor = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
+    closer.save_workspace(document=None, document_id="", cursor=[0, 0], open_pages=[])
+    key = editor.source_key()
+    states = deepcopy(editor.workspace["source_workspaces"])
+    states[key]["query_timeout_seconds"] = 72
+    editor.save_workspace(source_workspaces=states, document="concurrent draft")
+
+    restored = Session(data_dir=tmp_path)
+    assert restored.workspace["document_id"] == "" and restored.workspace["document"] is None
+    assert restored.open_page_ids() == []
+    assert restored.workspace["source_workspaces"][key]["query_timeout_seconds"] == 72
+    assert _pages(restored.workspace)["b"]["document"] == "concurrent draft"
+
+
 def test_same_page_draft_collision_keeps_an_unlinked_recoverable_page(tmp_path):
     a, b = _two_pages(tmp_path)
     link = {"project_dir": str(tmp_path), "path": "models/model.sql", "revision": ""}
@@ -223,7 +240,7 @@ def test_stale_linked_edit_after_move_keeps_canonical_path_and_reuses_unlinked_d
     old, new = "models/old.sql", "models/new.sql"
     home = str(tmp_path)
     link = {"project_dir": home, "path": old, "revision": "a" * 64}
-    setup.save_workspace(document_id="model", document="authored", dbt_file=link)
+    setup.save_workspace(document_id="model", document="authored", dbt_file=link, open_pages=["model"])
     mover, stale = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
     with mover.guard_dbt_move(home, old, new):
         mover.save_workspace(dbt_file={**link, "path": new})
@@ -232,7 +249,9 @@ def test_stale_linked_edit_after_move_keeps_canonical_path_and_reuses_unlinked_d
 
     recovery_id = stale.workspace["document_id"]
     assert recovery_id != "model" and stale.take_workspace_notice()
-    pages = _pages(Session(data_dir=tmp_path).workspace)
+    reopened = Session(data_dir=tmp_path)
+    assert stale.open_page_ids() == reopened.open_page_ids() == [recovery_id]
+    pages = _pages(reopened.workspace)
     assert pages["model"]["dbt_file"] == {**link, "path": new}
     assert pages["model"]["document"] == "authored"
     assert pages[recovery_id]["document"] == "draft from the stale editor"

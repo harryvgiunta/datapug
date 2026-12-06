@@ -223,7 +223,7 @@ def review_at_cursor(ide: DataPugApp) -> None:
                 raise DbtError('The dbt target or project changed. Review this unit test again.')
             return reviewed[0]
 
-        ide._show_dbt_run(checked)
+        ide._launch_dbt(checked, label='Run unit test', expected=reviewed[0])
 
     ide.palette.close()
     ide.push_screen(UnitTestReview(entry, prepare, guard), approved)

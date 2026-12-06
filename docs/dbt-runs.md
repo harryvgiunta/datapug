@@ -8,22 +8,24 @@ Choose between an offline SQL preview, a native query, and a dbt command on the 
 | --- | --- | --- |
 | See the rendered query without executing it | **Ctrl+K** | Offline SQL pane |
 | Execute rendered SQL without building the model | **Run SQL** | Selected native source |
+| Query a project-only SQLite workspace | **Preview SQLite SQL** or **Ctrl+Enter** on a SQL page | SQLite dbt target via `dbt show`; one query, at most 100 rows |
+| See the rows returned by a singular SQL test | **Shift+Enter** in the test editor, or **Actions → Preview test query** | Configured dbt target; one query, at most 100 rows, no model build |
 | See dbt's compiled SQL or preview rows | **dbt Compile**, **Preview Model**, or **Preview CTE** | dbt target; can connect and evaluate project code |
 | Materialize a model or run tests | **Run dbt model**, build, or test | dbt target; can write and execute hooks |
 
 ## Switch between SQL and dbt
 
-1. On a model, switch to **SQL** to see the rendered query, or use `\dbt` to flip the editor switch. **Ctrl+K** renders in the SQL pane without changing the draft and never invokes dbt.
+1. On the editor toolbar choose **View → SQL** to see the native query, or **dbt** to return to the authored template. Choosing the current view does nothing. `\dbt` switches views from the editor. **Ctrl+K** renders in the SQL pane without changing the draft and never invokes dbt.
 2. The offline renderer handles Jinja `set`, `if`, `for`, comments, whitespace control, and `var()` with project defaults. It uses manifest relation names for `ref()` and `source()`; literal sources can also resolve from YAML. If a linked model needs dbt to resolve a reference, render a macro, or refresh stale compiled SQL, the switch offers **Compile & Switch**. Only confirming it starts compilation on the dbt target.
-3. To execute a **native query**, choose **Run SQL** or press **Ctrl+Enter** in the editor. This renders and executes SQL on the selected source, not the dbt target. It doesn't build, materialize the model, or execute dbt hooks.
+3. With a native source selected, choose **Run SQL** or press **Ctrl+Enter** to execute rendered SQL on that source. In a project-only SQLite workspace, **Ctrl+Enter** previews a SQL query or model on the dbt target instead. From its README or an empty SQL page, **Run** opens the selector in **Runs** without executing a command.
 
-Switching is undoable. Compiled SQL is read-only; switching back restores the original Jinja. A literal conversion is editable: SQL-view edits stay in **Pages** until you switch back to dbt, which converts mapped relations to template references and lets the model autosave. The project file badge and path stay visible in either view, even after restoring the page. Disabling dbt leaves the linked draft read-only.
+Switching is undoable. Compiled SQL is read-only; switching back restores the original Jinja. A literal conversion is editable: SQL-view edits stay in **Pages** until you switch back to dbt, which converts mapped relations to template references and lets the model autosave. The file tab keeps its path and shows whether you are looking at a saved file, a draft, or an SQL preview. Disabling dbt leaves the linked draft read-only.
 
 ## Compile and preview a model
 
 1. [Open a saved SQL model](dbt-files.md#open-or-create-a-model). In the Run dropdown choose **dbt Compile** and press **Run**, or use `\dbt-compile`. Confirm **Compile**. The read-only compiled SQL opens next to the editable model; it doesn't replace your Jinja.
 2. Use **Alt+F12** to jump between matching authored and compiled text, or enter `\dbt-compiled-counterpart` in the authored editor. Pausing to choose a command does not write that command into the model. Generated expressions without a reliable match have no destination. DataPug verifies that the artifact belongs to that invocation, target, and saved model. Navigation is unavailable while the draft differs from its compiled source. Recompile after saving edits or changing the project configuration, profile, or artifacts.
-3. For rows, choose **Preview Model** (`\dbt-preview`) or **Preview CTE** (`\dbt-preview-cte`) in the Run dropdown. For a CTE, place the caret inside an unambiguous top-level CTE declaration in the source model. DataPug compiles first if there is no current compiled view. **Actions → Close compiled SQL** dismisses the pane.
+3. For rows, choose **Preview Model** or **Preview CTE** beside the compiled SQL, or use the same commands in the Run menu. For a CTE, place the caret inside its top-level declaration in the source model first. If needed, DataPug offers to compile the model. **Close** beside the compiled SQL returns focus to the source.
 
 Preview runs `dbt show` on the **dbt target**, not the native connection, and doesn't enter native SQL history. It returns at most 100 rows; that limit does **not** bound scan cost. Both compile and preview can connect to the warehouse and evaluate macros. Use a trusted project and target.
 
@@ -36,11 +38,13 @@ Project compilation can evaluate macros on the target, but it doesn't run or bui
 
 ## Run a model with dbt
 
-1. Open the model, choose **Run dbt model** in the Run dropdown, and press **Run**. Select the model alone, its ancestors, its descendants, or both.
-2. Review the runtime, profile, target, and selection. Confirm **Run model** to materialize it. DataPug saves the open model and runs dbt Core with the workspace target override or profile default; the native connection doesn't change. Use `\dbt-debug` to check the project setup and dbt connection.
-3. Watch progress in the dialog. **F8** or **Esc** cancels the process; changes already committed to the warehouse may remain.
+1. Choose a model scope, **Build model and tests**, or **Test model** from **Run Model**. The open model starts immediately. If no model is open, choose one in the right sidebar to start it. Selecting a mode from the separate **Run** dropdown only changes what the next Run will do.
+2. On a saved SQLite singular test, **Build & test** builds its upstream models and runs that test. **Test file** runs only the test against the existing models. Both use the displayed dbt target, not the native connection. Either can execute project hooks or store failures.
+3. **Runs** opens automatically. Each node has one row that updates as it runs, passes, fails, or skips. Switching to **Conversations** or closing the sidebar leaves dbt running. **Cancel** stops the active run; changes already committed to the warehouse may remain.
 
-DataPug rechecks `profiles.yml` and `dbt_project.yml` before launch. If either changes after review, reopen Run even if the profile and target names stayed the same. The files aren't locked while dbt runs.
+To inspect a singular test, press **Shift+Enter** in its SQL editor. Select a complete query to preview just that selection; otherwise the whole test query runs. `ref()` and `source()` use the selected dbt target. **Results** shows the returned rows, not a dbt pass/fail report. For a test written to return failing rows, **0 rows** means it found none. Referenced tables and views must already exist; preview does not build them.
+
+DataPug checks the saved file, project, target, and execution protection before dispatch. A reviewed custom selection or rerun is refused if its inputs have changed. The files aren't locked while dbt runs.
 
 | Command | Selection |
 | --- | --- |
@@ -51,14 +55,14 @@ DataPug rechecks `profiles.yml` and `dbt_project.yml` before launch. If either c
 
 ### Read a run report
 
-The result dialog lists failed nodes first. Select a node and press **Enter** to open its local SQL or YAML; use **Ctrl+R** to rerun the selection. See [Investigate a failed test](investigate-tests.md) for the separate investigation action.
+Open **Runs** with **Alt+3**, `\dbt-report`, or `\dbt-results`. Select a previous run from the **Run:** dropdown. **Ctrl+click** a node, or select it and press **Enter**, to open its verified local file and line. A plain click only selects it. Changed or missing files are not opened.
 
-Use `\dbt-report` for a read-only summary in the output area or `\dbt-results` to reopen the workspace's detailed report. Full output stays in dbt's local log. Artifacts go under `<target-path>/<target>` (`target/<target>` by default), except for runs with [variable overrides](#set-project-variables-or-override-one-run).
+Completed, failed, and cancelled runs keep their classified output across restarts. Recent runs from this session may also offer **Rerun** or [**Investigate**](investigate-tests.md). Restored history cannot execute commands or authorize database reads. Raw dbt logs stay in the project; run history does not store raw stdout, variable values, query results, or credentials.
 
 ## Run a selection
 
 1. On a fresh checkout with package dependencies, choose **dbt → Files → Actions → Install dbt Packages (deps)**. Review the package directory before dbt downloads or replaces dependencies. This doesn't require a database profile.
-2. Open `\dbt-selection` and choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
+2. Choose **Run Model → Custom selection…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
 3. For state selection or deferral, supply a separate state directory containing `manifest.json`. Deferral uses that same manifest. A selector such as `source_status:fresher+` also needs the previous state's `sources.json` and current freshness results for the reviewed target; preview does not produce them.
 4. Choose **Preview nodes** to have the selected dbt runtime list the selection without building it. Review the target and nodes, then choose **Run selection** to execute, or **Copy CLI** to copy the command. The copy omits `--vars` values; supply them privately to reproduce an overridden run.
 
@@ -66,6 +70,6 @@ Use `\dbt-report` for a read-only summary in the output area or `\dbt-results` t
 
 1. Open **dbt → Files → Actions → Edit Project Variables** (`\dbt-vars`). The editor identifies which file owns `vars:`: `dbt_project.yml` or the project-root `vars.yml`. If both define variables, consolidate them in **Files** first.
 2. Edit the mapping contents, including nested package scopes, and press **Ctrl+S**. Only the owner file changes; dbt doesn't run. Model completion offers variable names visible to that model's package.
-3. To override defaults without editing the project, enter a YAML mapping such as `{lookback_days: 7}` under **Variable overrides** in a model run, build, test, compile, or selection dialog. Leave it blank to use defaults. Do not enter secrets: dbt can record `--vars` values in logs and artifacts.
+3. To override variables for a materialization or test, use **Custom selection…** in Runs. Enter a YAML mapping such as `{lookback_days: 7}` under **Variable overrides**. Compile also accepts overrides. Leave the mapping blank for project defaults. Do not enter secrets: dbt can record `--vars` values in its own logs and artifacts.
 
-Overrides apply only to that invocation, unless you rerun the report with **Ctrl+R**, which retains them. Artifacts for overridden runs are kept under `<target-path>/<target>/.datapug-vars` so default artifacts aren't replaced. Model and CTE previews use the same variables as their compiled SQL; recompile to change them. The offline switch and native Run continue to use project defaults.
+Overrides apply only to that invocation. **Rerun** retains the same variables and rechecks the original plan. Artifacts for overridden runs are kept under `<target-path>/<target>/.datapug-vars` so default artifacts aren't replaced. Model and CTE previews use the same variables as their compiled SQL; recompile to change them. The offline switch and native Run continue to use project defaults.

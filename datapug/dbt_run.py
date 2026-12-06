@@ -16,6 +16,7 @@ import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
@@ -25,20 +26,23 @@ import yaml
 from datapug.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, _artifact_directory, _linked,
                      _literal, _read_artifact, _safe_root, _yaml)
 from datapug.dbt_files import DbtFile, DbtFiles
+from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
+from datapug.dbt_preview import _literal_sql, test_preview_inline
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from datapug.dbt_vars import validate_run_vars
 from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
-DbtModelCommand = Literal[DbtRunScope, "build", "test", "compile", "compile-project", "debug", "show", "deps"]
+DbtModelCommand = Literal[DbtRunScope, "build", "test", "build-test", "test-file", "compile", "compile-project",
+                          "debug", "show", "show-test", "deps"]
 MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
     "run": "This model only",
     "run-with-deps": "Model + predecessors (ancestors)",
     "run-with-descendants": "Model + successors (descendants)",
     "run-with-both": "Model + ancestors and descendants",
 }
-_CLI = (sys.executable, "-I", "-c", "from dbt.cli.main import cli; cli()")
+_CLI_ARGS = ("-I", "-c", "from dbt.cli.main import cli; cli(windows_expand_args=False)")
 _SELECTOR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,511}")
 _INVOCATION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.IGNORECASE)
@@ -47,6 +51,7 @@ _EVENT_LIMIT = 1024 * 1024
 _PREVIEW_MAX = 100
 _CELL_MAX = 4096
 _LIST_LIMIT = 500
+_LIVE_NODE_LIMIT = 2_000
 _SELECTION_TOKEN = re.compile(r"[A-Za-z0-9_*?@+.:/\[\],][A-Za-z0-9_*?@+.:/\[\],=-]{0,511}")
 _LIST_TYPES = {"run": {"model"}, "test": {"test", "unit_test"},
                "build": {"model", "snapshot", "seed", "test", "unit_test", "saved_query", "exposure", "function"}}
@@ -113,16 +118,19 @@ def _environment_of(executable: Path) -> Path | None:
     return None
 
 
-def find_dbt_runtime(root: Path, override: str = "") -> DbtRuntime:
+def find_dbt_runtime(root: Path, override: str = "", *, target: DbtTarget | None = None) -> DbtRuntime:
     """Resolve a dbt command with filesystem lookups only (no version or activation probes)."""
-    if override == SQLITE_UV_RUNTIME:
+    if override == SQLITE_UV_RUNTIME or not override and target is not None and target.adapter == "sqlite":
         # Use installed uv, not a launcher or package list supplied by an untrusted dbt project.
         filename = "uv.exe" if os.name == "nt" else "uv"
         for entry in os.get_exec_path():
             directory = Path(entry.strip('"') if os.name == "nt" else entry)
             if directory.is_absolute() and _native_dbt(executable := directory / filename):
-                return DbtRuntime("SQLite · isolated dbt-sqlite via uv", (str(executable), *SQLITE_UV_ARGS))
-        raise DbtError("Install uv on PATH for the SQLite sample, or select an environment with dbt-sqlite "
+                # Click otherwise expands selectors like '*' into project filenames on Windows,
+                # and substitutes environment variables even inside the reviewed inline SQL.
+                args = ((*SQLITE_UV_ARGS[:-1], "python", *_CLI_ARGS) if os.name == "nt" else SQLITE_UV_ARGS)
+                return DbtRuntime("SQLite · isolated dbt-sqlite via uv", (str(executable), *args))
+        raise DbtError("Install uv on PATH for this SQLite target, or select an environment with dbt-sqlite "
                        "in Workspace Settings → dbt Runtime Override.")
     if override:
         try:
@@ -156,11 +164,10 @@ def find_dbt_runtime(root: Path, override: str = "") -> DbtRuntime:
                 return DbtRuntime(str(executable), (str(executable),), _environment_of(executable))
         except (OSError, RuntimeError, ValueError):
             continue
-    return DbtRuntime("Bundled dbt Core", _CLI)
+    return DbtRuntime("Bundled dbt Core", (sys.executable, *_CLI_ARGS))
 
 
-def dbt_named_selectors(home: str) -> tuple[str, ...]:
-    project = DbtFiles(home)
+def dbt_named_selectors(project: DbtFiles) -> tuple[str, ...]:
     try:
         document = project.read("selectors.yml", missing=True)
         if not document.revision:
@@ -181,6 +188,12 @@ def dbt_named_selectors(home: str) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True)
+class DbtNodeUpdate:
+    unique_id: str
+    status: str
+
+
+@dataclass(frozen=True)
 class DbtNodeResult:
     unique_id: str
     status: str
@@ -189,6 +202,7 @@ class DbtNodeResult:
     row: int | None = None
     evidence: FailureEvidence | None = field(default=None, repr=False)
     test_revision: str = ""
+    source_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -218,7 +232,7 @@ class DbtRun:
     named_selector: str = ""
     state_path: Path | None = None
     defer: bool = False
-    preview_sql: str = ""
+    preview_sql: str = field(default="", repr=False)
     limit: int = 50
     profiles_dir: Path | None = None  # Fallback for debug without a resolved target.
     vars_override: str = field(default="", repr=False)
@@ -228,6 +242,12 @@ class DbtRun:
     exclude: tuple[str, ...] = ()
     project_revision: str = field(default="", repr=False)
     state_inputs: tuple = field(default=(), repr=False)
+    singular_test: bool = False
+    _test_inline: str = field(default="", repr=False)
+
+    @property
+    def _needs_graph(self) -> bool:
+        return self.model_scope != "run" or self.singular_test and self.verb == "build"
 
     @property
     def project_compile(self) -> bool:
@@ -259,13 +279,16 @@ class DbtRun:
         args.extend(("--target-path", str(artifact_dir)))
         if self.verb == "parse":
             return tuple(args)
+        if self.singular_test and verb != "show":
+            args.extend(("--indirect-selection", "empty"))
         args.append("--defer" if self.defer else "--no-defer")
         if self.state_path:
             args.extend(("--state", str(self.state_path)))
             if self.defer:
                 args.extend(("--defer-state", str(self.state_path)))
         if self.verb == "show":
-            args.extend(("--inline", _literal_sql(self.preview_sql), "--output", "json", "--limit", str(self.limit)))
+            inline = self._test_inline or _literal_sql(self.preview_sql)
+            args.extend(("--inline", inline, "--output", "json", "--limit", str(self.limit)))
         elif not self.project_compile:
             if self.named_selector:
                 args.extend(("--selector", self.named_selector))
@@ -279,7 +302,7 @@ class DbtRun:
 
     def selection_command(self) -> str:
         """Copy only reviewed selection args, never environment values or private vars."""
-        if self.verb not in _LIST_TYPES or self.model_scope != "run":
+        if self.verb not in _LIST_TYPES or self._needs_graph:
             raise DbtError("Copy is available for reviewed dbt selections.")
         args = (*self.runtime.argv, *replace(self, vars_override="").args)
         if os.name == "nt":
@@ -288,7 +311,7 @@ class DbtRun:
         return shlex.join(args)
 
     async def list_nodes(self) -> tuple[tuple[str, ...], int]:
-        if self.verb not in _LIST_TYPES or self.model_scope != "run":
+        if self.verb not in _LIST_TYPES or self._needs_graph:
             raise DbtError("Choose a dbt selection before previewing nodes.")
         await asyncio.to_thread(_check_state, self.root, self.artifact_dir,
                                 str(self.state_path) if self.state_path else "", self.defer)
@@ -328,10 +351,11 @@ class DbtRun:
             env["PATH"] = os.pathsep.join((*map(str, bins), path))
         return env
 
-    async def execute(self, progress: Callable[[str], None] | None = None) -> DbtRunResult:
-        events = _Events(self.verb, self.limit, progress)
+    async def execute(self, progress: Callable[[str], None] | None = None, *,
+                      node_progress: Callable[[DbtNodeUpdate], None] | None = None) -> DbtRunResult:
+        events = _Events(self.verb, self.limit, progress, node_progress=node_progress)
         if self.verb == "show":
-            if self.model_path:
+            if self.model_path and not self.singular_test:  # Singular tests are verified by _check_execution_project.
                 await asyncio.to_thread(_verify_show_source, self)
             # Keep even the partial-parse cache, compiled SQL and Core's own log away
             # from the model artifacts (older versions also differ on write-json).
@@ -359,7 +383,7 @@ class DbtRun:
                        if events.debug_passed and not events.conflict else "dbt returned no verified connection check.")
             return DbtRunResult(code, message=message)
 
-        if self.model_scope != "run":
+        if self._needs_graph:
             # Core applies '+' before intersecting selectors, so adding it to a
             # package/path intersection could also select another package's relatives.
             with tempfile.TemporaryDirectory(prefix="datapug-dbt-graph-") as directory:
@@ -376,13 +400,6 @@ class DbtRun:
         before = await asyncio.to_thread(_before_run, self)
         code = await _execute(self, args, events)
         return await asyncio.to_thread(_run_result, self, before, code, events)
-
-
-def _literal_sql(sql: str) -> str:
-    # Jinja compiles the expression once. Delimiters in its returned string are
-    # SQL data, not a second Jinja template; unlike a raw block this also handles
-    # SQL containing a literal '{% endraw %}'.
-    return "{{ " + json.dumps(sql, ensure_ascii=False) + " }}"
 
 
 def _check_state(root: Path, output: Path, value: str, defer: bool) -> Path | None:
@@ -496,6 +513,13 @@ def _deps_directory(project: DbtFiles) -> Path:
     return directory
 
 
+def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTargetSettings, *,
+                             runtime_path: str = "", limit: int = 50, vars_override: str = "") -> DbtRun:
+    """Query an editor selection from a singular test, using the configured dbt target."""
+    return prepare_dbt_run(home, path, "", settings, "show-test", runtime_path=runtime_path,
+                           preview_sql=query, limit=limit, vars_override=vars_override)
+
+
 def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSettings,
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
@@ -509,7 +533,17 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     project = DbtFiles(home)
     if project.config_error:
         raise DbtError("Invalid dbt_project.yml. Fix its YAML before running dbt.")
-    runtime = find_dbt_runtime(project.root, runtime_path)
+    try:
+        # deps never needs a profile; inspect it only to choose an automatic adapter runtime.
+        skip_profile = (command == "deps" and bool(runtime_path)) or (
+            command == "debug" and not settings.override and not _literal(project.config.get("profile")))
+        target = None if skip_profile else settings.resolve(project.root, project.config)
+    except DbtError:
+        if command != "deps" and not (command == "debug" and not settings.override
+                                      and not (settings.profiles_directory(project.root) / "profiles.yml").exists()):
+            raise DbtError("Cannot select a dbt target. Check the profiles.yml path, YAML, profile and target settings.") from None
+        target = None
+    runtime = find_dbt_runtime(project.root, runtime_path, target=target)
     if command == "deps":
         if path or revision or named_selector or state_path or defer or vars_override or preview_sql:
             raise DbtError("dbt deps installs only the project's declared packages.")
@@ -518,17 +552,12 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         _check_output_files(logs / "dbt.log")
         return DbtRun(project.root, "deps", "", None, directory, logs, runtime, package=project.name,
                       project_revision=project.config_revision)
-    try:
-        templated_debug = command == "debug" and not settings.override and not _literal(project.config.get("profile"))
-        target = None if templated_debug else settings.resolve(project.root, project.config)
-    except DbtError:
-        raise DbtError("Cannot select a dbt target. Check the profiles.yml path, YAML, profile and target settings.") from None
     if target is None and command != "debug":
         raise DbtError("No dbt profile found. Check profile: in dbt_project.yml and Path to dbt Profiles in Workspace Settings.")
     try:
         artifact_dir = _artifact_directory(project.config, target)
         # Don't publish override-specific compiled SQL or relations as workspace defaults.
-        if vars_override and command not in {"debug", "show"}:
+        if vars_override and command not in {"debug", "show", "show-test"}:
             artifact_dir /= ".datapug-vars"
         output = project._path(artifact_dir.as_posix())
         logs = project._path(project.config.get("log-path", "logs"))
@@ -537,23 +566,43 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     selector = ""
     model_path = ""
     version_id = ""
+    singular_test = command in {"build-test", "test-file", "show-test"}
+    if singular_test and (named_selector or state_path or defer or preview_sql and command != "show-test"):
+        raise DbtError("Run a saved singular SQL test without a selector, state, or inline SQL override.")
     if command in {"show", "debug"} and (named_selector or state_path or defer):
         raise DbtError("Selectors and state cannot be used with dbt debug or inline preview.")
-    if command == "show":
+    preview_inline = ""
+    if command in {"show", "show-test"}:
         if not preview_sql.strip() or "\0" in preview_sql:
-            raise DbtError("Preview requires nonempty compiled SQL.")
-        if len(preview_sql) > 24_000 or len(_literal_sql(preview_sql).encode("utf-16-le", "surrogatepass")) > 48_000:
+            raise DbtError("Preview requires a nonempty SQL query without NUL characters.")
+        if len(preview_sql) > 24_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
         if type(limit) is not int or not 1 <= limit <= _PREVIEW_MAX:
             raise DbtError(f"The dbt preview limit must be between 1 and {_PREVIEW_MAX} rows.")
+        if command == "show-test":
+            assert target is not None
+            revision = _check_test_file(project, path)
+            preview_inline = test_preview_inline(preview_sql, project, target, vars_override)
+        else:
+            preview_inline = _literal_sql(preview_sql)
+        if len(preview_inline.encode("utf-16-le", "surrogatepass")) > 48_000:
+            raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
     if named_selector:
         if command not in {"run", "build", "test"} or path or revision:
             raise DbtError("Use a named selector without a model for dbt run, build or test.")
-        if named_selector not in dbt_named_selectors(str(project.root)):
+        if named_selector not in dbt_named_selectors(project):
             raise DbtError("Choose a named selector from selectors.yml.")
         selector = named_selector
     elif include or omit:
         selector = " ".join(include)
+    elif command == "show-test":
+        model_path = path
+    elif singular_test:
+        _check_test_file(project, path, revision)
+        if not isinstance(project.name, str) or not _SELECTOR_NAME.fullmatch(project.name) or not _selector_literal(path):
+            raise DbtError("This test path or package contains a dbt selector operator and cannot be selected literally.")
+        selector = f"package:{project.name},path:{path},test_type:singular"
+        model_path = path
     elif command not in {"debug", "compile-project"} and (command != "show" or path or revision):
         model = project.model(path)
         if model is None:
@@ -576,10 +625,13 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
     verb = "compile" if command == "compile-project" else "run" if command in MODEL_RUN_SCOPES else command
+    if singular_test:
+        verb = {"build-test": "build", "test-file": "test", "show-test": "show"}[command]
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
+                  _test_inline=preview_inline if command == "show-test" else "",
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
-                  version_id=version_id, project_revision=project.config_revision, exclude=omit,
+                  version_id=version_id, project_revision=project.config_revision, exclude=omit, singular_test=singular_test,
                   state_inputs=_state_inputs(state, output) if state else ())
 
 
@@ -603,13 +655,16 @@ def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tup
         # for dependencies. For package models verify a unique literal file selector.
         matches: Counter[tuple[str, str]] = Counter()
         roots = []
+        root_type = "test" if run.singular_test else "model"
         for key, node in nodes.items():
-            if node["resource_type"] != "model":
+            kind, package, path = node["resource_type"], node["package_name"], _original_path(node)
+            if package == run.package and path == run.model_path and kind == root_type:
+                roots.append(key)
+            if kind != "model":
                 continue
-            package, path = node["package_name"], _original_path(node)
             if package == run.package:
-                if path == run.model_path:
-                    roots.append(key)
+                if run.singular_test:
+                    matches[(package, os.path.normcase(path))] += 1
             else:
                 file = Path(path)
                 for name in (file.name, file.stem):
@@ -619,7 +674,7 @@ def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tup
         selected = [run.selector]
         relatives: dict[str, None] = {}
         directions = (("parent_map", "child_map") if run.model_scope == "run-with-both" else
-                      ("parent_map",) if run.model_scope == "run-with-deps" else ("child_map",))
+                      ("parent_map",) if run.model_scope == "run-with-deps" or run.singular_test else ("child_map",))
         # Walk each direction independently: a shared ancestor must not pull in siblings.
         for direction in directions:
             graph = manifest[direction]
@@ -644,18 +699,33 @@ def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tup
             if Path(path).suffix.lower() not in {".sql", ".py"}:
                 raise ValueError
             if package == run.package:
+                if run.singular_test and matches[(package, os.path.normcase(path))] != 1:
+                    raise ValueError
                 criterion = f"path:{path}"
             else:
                 name = Path(path).name
-                if matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
+                if package == "this" or matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
                     raise ValueError
                 criterion = f"file:{name}"
             if not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(criterion):
                 raise ValueError
-            selected.append(f"package:{package},{criterion}")
+            selector = f"package:{package},{criterion}"
+            selected.append(f"{selector},resource_type:model" if run.singular_test else selector)
         return tuple(selected)
     except (KeyError, TypeError, ValueError):
-        raise DbtError("Cannot identify the exact selected models in this project's fresh dbt manifest; nothing was run.") from None
+        raise DbtError("Cannot identify the exact selection in this project's fresh dbt manifest; nothing was run.") from None
+
+
+def _check_test_file(project: DbtFiles, path: str, revision: str | None = None) -> str:
+    # Use the same offline resource classification as the editor, not just an extension or folder name.
+    if Path(path).suffix.lower() == ".sql":
+        index = DbtIndex(project, {}, include_artifact=False)
+        if any(node.kind == "test" and node.path == path for node in index.for_path(path)):
+            current = project.read(path).revision
+            if current and (revision is None or revision == current):
+                return current
+            raise DbtError("The test file changed on disk. Reload it before running dbt.")
+    raise DbtError("Open a saved, indexed singular SQL test in this project's configured test-paths.")
 
 
 def _verify_show_source(run: DbtRun) -> None:
@@ -712,6 +782,13 @@ _PROGRESS = {
     ("StatsLine", "Z023"): "dbt finished processing the selection.",
 }
 _START_EVENT = ("MainReportVersion", "A001")
+_NODE_BEGIN = {("LogStartLine", "Q011"), ("NodeStart", "Q024")}
+_NODE_END = ("NodeFinished", "Q025")
+_NODE_SKIP = ("SkippingDetails", "Q034")
+_NODE_RESULTS = {("LogModelResult", "Q012"): {"model"}, ("LogTestResult", "Q007"): {"test", "unit_test"},
+                 ("LogSeedResult", "Q016"): {"seed"}, ("LogSnapshotResult", "Q015"): {"snapshot"},
+                 ("LogFunctionResult", "Q047"): {"function"}}
+_TERMINAL = {"success", "pass", "fail", "error", "skipped", "warn"}
 _SHOW_EVENT = ("ShowNode", "Q041")
 _DEBUG_EVENT = ("DebugCmdOut", "Z047")
 _DEBUG_RESULT = ("DebugCmdResult", "Z048")
@@ -724,10 +801,13 @@ _SETUP_CONNECTION = "Could not connect to the database. Check the target credent
 
 
 class _Events:
-    def __init__(self, verb: str, limit: int, progress: Callable[[str], None] | None) -> None:
+    def __init__(self, verb: str, limit: int, progress: Callable[[str], None] | None, *,
+                 node_progress: Callable[[DbtNodeUpdate], None] | None = None) -> None:
         self.verb = verb
         self.limit = limit
         self.progress = progress
+        self.node_progress = node_progress if verb in _LIST_TYPES else None
+        self.node_statuses: dict[str, str] = {}
         self.invocation = ""
         self.conflict = False
         self.preview: tuple[dict[str, Any], ...] | None = None
@@ -746,6 +826,39 @@ class _Events:
         if self.progress is not None and text != self.last_progress:
             self.last_progress = text
             self.progress(text)
+
+    def _node(self, key: tuple[str, str], data: dict) -> None:
+        if self.node_progress is None:
+            return
+        info = _object(data.get("node_info"))
+        uid = info.get("unique_id")
+        if not isinstance(uid, str) or not _NODE_ID.fullmatch(uid):
+            return
+        parts = uid.split(".")
+        kind = parts[0]
+        if (len(parts) < 3 or not all(parts) or kind not in _LIST_TYPES[self.verb]
+                or info.get("resource_type", kind) != kind):
+            return
+        if key in _NODE_BEGIN:
+            status = "running"
+        elif key == _NODE_SKIP:
+            status = "skipped"
+        else:
+            if key == _NODE_END:
+                status = _object(data.get("run_result")).get("status")
+            elif kind in _NODE_RESULTS[key]:
+                # LogModelResult.status is adapter output (e.g. CREATE VIEW), not a result enum.
+                status = info.get("node_status") if kind == "model" else data.get("status")
+            else:
+                return
+            if (not isinstance(status, str) or status not in _TERMINAL
+                    or status in {"pass", "warn", "fail"} and kind not in {"test", "unit_test"}):
+                return
+        previous = self.node_statuses.get(uid)
+        if previous == status or previous in _TERMINAL or previous is None and len(self.node_statuses) >= _LIVE_NODE_LIMIT:
+            return
+        self.node_statuses[uid] = status
+        self.node_progress(DbtNodeUpdate(uid, status))
 
     def feed(self, line: bytes) -> None:
         if len(line) > _EVENT_LIMIT:
@@ -768,10 +881,13 @@ class _Events:
             return
         if key in _PROGRESS:
             self._progress(_PROGRESS[key])
-        elif key == ("LogStartLine", "Q011"):
-            index, total = data.get("index"), data.get("total")
-            if type(index) is int and type(total) is int and 0 < index <= total <= 1_000_000:
-                self._progress(f"Processing node {index:,} of {total:,}…")
+        elif key in _NODE_BEGIN or key == _NODE_SKIP or key == _NODE_END or key in _NODE_RESULTS:
+            if self.node_progress is not None:
+                self._node(key, data)
+            elif key == ("LogStartLine", "Q011"):
+                index, total = data.get("index"), data.get("total")
+                if type(index) is int and type(total) is int and 0 < index <= total <= 1_000_000:
+                    self._progress(f"Processing node {index:,} of {total:,}…")
         elif key == _CORE_ERROR:
             if reason := _classification(data.get("exc")):
                 self.issues[reason] = None
@@ -1005,12 +1121,14 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if run.verb in _LIST_TYPES or run.model_scope != "run":
+    if run.verb in _LIST_TYPES or run.model_scope != "run" or run.singular_test:
         _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
         if run.target is not None:
             run.target.verify_profile()
+        if run.singular_test:
+            _check_test_file(project, run.model_path, run.source_revision)
 
 
 async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
@@ -1263,9 +1381,15 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         else:
             report = _report(project, manifest, rows, stamps=(manifest_stamp, results_stamp),
                              store_flag=args.get("store_failures") is True, route=events.route)
-            summary = (f"dbt {run.verb} {'failed' if code else 'completed'} · {len(report):,} node results."
-                       if report else f"dbt {run.verb} returned no node results. Check the selection.")
-            result = replace(result, nodes=report, message=summary + (f" {failure}" if failure else ""))
+            if not report:
+                message = failure or f"dbt {run.verb} returned no node results. Check the selection."
+            elif code:
+                # A failed test explains its own exit code. Keep independent command diagnostics.
+                node_failed = any(node.status in {"fail", "error", "runtime error"} for node in report)
+                message = failure if events.issues or not node_failed else ""
+            else:
+                message = f"dbt {run.verb} completed · {len(report):,} node result{'s' if len(report) != 1 else ''}."
+            result = replace(result, nodes=report, message=message)
         # An external dbt invocation may have overwritten a file during report construction.
         if not all(_unchanged(run.artifact_dir / name, stamp[:-1])
                    for name, stamp in zip(_ARTIFACTS, (manifest_stamp, results_stamp), strict=True)):
@@ -1345,7 +1469,7 @@ def _node_reason(row: dict) -> str:
     status, failures = row["status"], row.get("failures")
     if status in {"fail", "warn"}:
         if failures is not None:
-            return f"{failures:,} failures reported. Review the test definition and affected data."
+            return f"{failures:,} failure{'s' if failures != 1 else ''} reported. Review the test definition and affected data."
         return "Review the test definition and its configured failure thresholds."
     if status in {"error", "runtime error"}:
         return _classification(row.get("message")) or "Check the node and its dependencies; use dbt debug to verify the target."
@@ -1358,44 +1482,64 @@ def _node_reason(row: dict) -> str:
 
 def _report(project: DbtFiles, manifest: dict, rows: dict[str, dict], *, stamps: tuple = (),
             store_flag: bool = False, route: PostgresRoute | None = None) -> tuple[DbtNodeResult, ...]:
-    documents: dict[str, yaml.Node | None] = {}
-    models, revisions = {}, {}
+    # Keep only digests and parsed YAML, not every model's SQL, for this invocation.
+    check_sql = bool(stamps) and any(row["status"] in {"warn", "fail", "error", "runtime error"} for row in rows.values())
+
+    @cache
+    def source(file: str) -> tuple[str, bytes, yaml.Node | None]:
+        suffix = Path(file).suffix.lower()
+        if suffix not in {".sql", ".yml", ".yaml", ".py", ".csv"}:
+            return "", b"", None
+        try:
+            doc = project.read(file)
+        except (DbtError, OSError, ValueError):
+            return "", b"", None
+        if suffix in {".py", ".csv"}:
+            return doc.revision, b"", None
+        if suffix == ".sql":
+            digest = hashlib.sha256(DbtProject._artifact_input(doc.text).encode()).digest() if check_sql else b""
+            return doc.revision, digest, None
+        try:
+            document = yaml.compose(doc.text, Loader=yaml.BaseLoader)
+        except (yaml.YAMLError, RecursionError):
+            document = None
+        return doc.revision, b"", document
+
+    def matching_sql_revision(path: str, raw: object) -> str:
+        if isinstance(raw, str):
+            revision, digest, _ = source(path)
+            if digest and hashlib.sha256(DbtProject._artifact_input(raw).encode("utf-8", "surrogatepass")).digest() == digest:
+                return revision
+        return ""
+
+    models = {}
     report = []
     for number, (key, row) in enumerate(rows.items(), 1):
         node = _lookup(manifest, key)
-        path, anchor = _location(project, manifest, node, documents)
-        evidence = failure_evidence(project, manifest, rows, node, row, path, stamps, store_flag, models, revisions, number, route)
+        path = _original_path(node) if node.get("package_name") == project.name else ""
+        source_revision, _, document = source(path) if path else ("", b"", None)
+        if not source_revision:
+            path = ""
+        anchor = _node_anchor(document, manifest, node) if document is not None else None
+        evidence = failure_evidence(project, manifest, rows, node, row, path, stamps, store_flag, models,
+                                    source_revision, matching_sql_revision, number, route)
         revision = ""
         kind = node.get("resource_type")
         if stamps and kind in {"test", "unit_test"} and key.startswith(kind + "."):
             definition = {k: node[k] for k in ("unique_id", "raw_code", "checksum", "test_metadata", "config", "given",
                                                 "expect", "overrides", "depends_on", "model", "versions") if k in node}
             revision = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision))
+        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision, source_revision))
     return tuple(report)
 
 
-def _location(project: DbtFiles, manifest: dict, node: dict,
-              documents: dict[str, yaml.Node | None]) -> tuple[str, int | None]:
-    if node.get("package_name") != project.name or not (path := _original_path(node)):
-        return "", None
-    try:
-        local = project.editable_path(path)
-        if local.suffix.lower() not in {".sql", ".yml", ".yaml"} or not local.is_file():
-            return "", None
-    except (DbtError, OSError, ValueError):
-        return "", None
-    if node.get("resource_type") not in {"test", "unit_test"} or local.suffix.lower() == ".sql":
-        return path, None
-    if path not in documents:
-        try:
-            documents[path] = yaml.compose(project.read(path).text, Loader=yaml.BaseLoader)
-        except (DbtError, yaml.YAMLError, RecursionError):
-            documents[path] = None
+def _node_anchor(document: yaml.Node, manifest: dict, node: dict) -> int | None:
     if node.get("resource_type") == "unit_test":
         from datapug.dbt_unit_tests import unit_test_anchor
-        return path, unit_test_anchor(documents[path], node.get("model"), node.get("name"))
-    return path, _test_anchor(documents[path], manifest, node)
+        return unit_test_anchor(document, node.get("model"), node.get("name"))
+    if node.get("resource_type") == "test":
+        return _test_anchor(document, manifest, node)
+    return None
 
 
 def _yaml_key(node: yaml.Node | None, key: str) -> yaml.Node | None:

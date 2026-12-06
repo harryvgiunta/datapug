@@ -7,24 +7,10 @@ from typing import TYPE_CHECKING, Literal
 from textual import events
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import TabbedContent, TabPane, TextArea
+from textual.widgets import TabbedContent
 
 if TYPE_CHECKING:
-    from ..dbt_run import DbtRun, DbtRunResult
     from .app import DataPugApp
-
-
-def _report_text(run: DbtRun, result: DbtRunResult, stale: str) -> str:
-    target = run.target.destination if run.target is not None else "unknown target"
-    lines = [f"dbt {run.verb} · {target}", f"Exit {result.exit_code} · {len(result.nodes)} node(s)"]
-    if stale:
-        lines.append(stale)
-    if result.message:
-        lines.append(result.message)
-    for node in result.nodes:
-        location = node.path + (f":{node.row + 1}" if node.row is not None else "") if node.path else ""
-        lines.append(" · ".join(item for item in (node.status, node.unique_id, location, node.reason) if item))
-    return "\n".join(lines)
 
 
 class WorkspaceLayout:
@@ -36,47 +22,6 @@ class WorkspaceLayout:
         self._output = False
         self._source = ""
         self._drawer_focus: Widget | None = None
-        self._report_view: TextArea | None = None
-        self._shown_report = None
-        self._stale_reason = ""
-
-    @property
-    def report_available(self) -> bool:
-        app = self.app
-        report = app._last_dbt_run
-        return bool(report is not None and app.session.dbt_enabled and report.workspace == app._workspace_key
-                    and str(report.run.root) == app.session.dbt_project_dir)
-
-    @property
-    def report_open(self) -> bool:
-        return self._shown_report is not None and self._shown_report is self.app._last_dbt_run and self.report_available
-
-    def show_report(self) -> None:
-        if not self.report_available or self.app.function_mode:
-            return
-        app = self.app
-        tabs = app.query_one("#result-tabs", TabbedContent)
-        report = app._last_dbt_run
-        self._shown_report = report
-        self._stale_reason = report.stale_reason
-        text = _report_text(report.run, report.result, report.stale_reason)
-        if self._report_view is None:
-            self._report_view = TextArea(text, read_only=True, id="dbt-report-text")
-            tabs.add_pane(TabPane("Run report", self._report_view, id="tab-dbt-report"), before="tab-sql")
-        else:
-            self._report_view.load_text(text)
-
-        def reveal() -> None:
-            if self.report_open and self._shown_report is report:
-                app._results_closed = False
-                tabs.show_tab("tab-dbt-report")
-                tabs.active = "tab-dbt-report"
-                app._fit_result_tabs()
-                self.show_output()
-            else:
-                self.apply()
-
-        app.call_after_refresh(reveal)
 
     @property
     def compact(self) -> bool:
@@ -96,15 +41,6 @@ class WorkspaceLayout:
         output = app.query_one("#output-slot")
         handle = app.query_one("#editor-splitter")
         tabs = app.query_one("#result-tabs", TabbedContent)
-        if self._shown_report is not None and self._report_view.is_mounted:
-            if not self.report_open:
-                self._shown_report = None
-                tabs.hide_tab("tab-dbt-report")
-                self._report_view.load_text("")
-            elif self._stale_reason != self._shown_report.stale_reason:
-                report = self._shown_report
-                self._stale_reason = report.stale_reason
-                self._report_view.load_text(_report_text(report.run, report.result, report.stale_reason))
         available = app.function_mode or tabs.display
         if not available:
             self._output = False
@@ -115,24 +51,37 @@ class WorkspaceLayout:
             # On shrink keep the focused surface, not an old compact layout.
             self._output = available and output.has_focus_within
             self._drawer = explorer.has_focus_within
+            # Release the inline cell widths the splitters applied on desktop.
+            explorer.styles.width = None
+            app.query_one("#assistant-slot").styles.width = None
         body.set_class(compact, "compact-workspace")
         default_explorer = app.query_one("#explorer-splitter", PaneSplitter).preferred_size == 36
         body.set_class(default_explorer and 97 <= app.size.width <= 135, "medium-explorer")
         body.set_class(default_explorer and app.size.width >= 140 and not app.function_mode
                        and app.query_one("#dbt-compiled-pane").display, "wide-compare")
-        chat = app.ai_panel.display or app.session.pane_visibility["ai"]
-        app.query_one("#assistant-slot").display = chat and not (compact and self._drawer)
-        app.query_one("#ai-splitter").display = chat and not compact
+        slot = app.query_one("#assistant-slot")
+        sidebar = slot.view == "runs" or (slot.view == "conversations"
+                                          and (app.ai_panel.display or app.session.pane_visibility["ai"]))
+        slot.display = sidebar and not (compact and self._drawer)
+        app.query_one("#show-sidebar").display = not slot.display
+        app.query_one("#ai-splitter").display = sidebar and not compact
         explorer.display = self._drawer if compact else app.session.pane_visibility["schema"]
+        app.query_one("#show-explorer").display = not explorer.display
         app.query_one("#explorer-splitter").display = explorer.display and not compact
-        app.query_one("#work-bench").display = not compact or not (self._drawer or chat)
+        app.query_one("#work-bench").display = not compact or not (self._drawer or sidebar)
+        app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
+                                                         and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
         output.display = available and (not compact or self._output)
         handle.display = output.display
+        editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
         # Keep both the column header and a data row above the horizontal scrollbar.
         short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
         body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
+        header = app.query_one("#document-header")
         header.set_class(short_output, "single-line")
+        header.set_class(editor_hidden, "context-only")
+        header.set_class(app.size.width < 62, "narrow")
         if not output.display:
             editor.styles.height = "1fr"
 
@@ -148,6 +97,8 @@ class WorkspaceLayout:
         previous, self._drawer_focus = self._drawer_focus, None
         if previous is not None and previous.is_mounted and previous.is_on_screen:
             previous.focus(scroll_visible=False)
+        elif self.app.query_one("#assistant-slot").display:
+            self.app.query_one("#sidebar-tabs").focus(scroll_visible=False)
         elif self._output:
             self._focus_output()
         else:
@@ -179,18 +130,20 @@ class WorkspaceLayout:
             self._drawer = False
             self._output = True
             self.apply()
-            if self._output and not self.app._modal_open():
+            if self._output and self.app.query_one("#work-bench").display and not self.app._modal_open():
                 self._focus_output()
 
     def show_editor(self) -> None:
         if self.compact:
             self._drawer = self._output = False
+            slot = self.app.query_one("#assistant-slot")
+            if slot.view == "runs":
+                slot.select_view(None)
             self.apply()
 
     def toggle_surface(self) -> None:
         app = self.app
-        if self.compact and (self._drawer or self._output):
-            self.show_editor()
+        if self.compact and (self._drawer or self._output or app.runs_panel.display):
             app._focus_editor()
         elif not self.compact and app.query_one("#output-slot").has_focus_within:
             app._focus_editor()
@@ -268,8 +221,9 @@ class PaneSplitter(Widget, can_focus=True):
         self.preferred_size: int | None = None
         self._drag: tuple[int, int, int | None] | None = None
         self.set_class(dimension == "height", "horizontal")
-        arrows = "Left/Right" if dimension == "width" else "Up/Down"
-        self.tooltip = f"Drag to resize; focus and press {arrows} (Shift: 5 cells). Escape cancels a drag."
+        axis = "horizontally" if self.dimension == "width" else "vertically"
+        arrows = "Left/Right" if self.dimension == "width" else "Up/Down"
+        self.tooltip = f"Drag {axis} to resize; focus and press {arrows} (Shift: 5 cells). Escape cancels a drag."
 
     @property
     def pane(self) -> Widget:
@@ -282,16 +236,19 @@ class PaneSplitter(Widget, can_focus=True):
             self.refresh_size()
 
     def _space(self) -> tuple[list[PaneSplitter], int]:
-        children = [child for child in self.parent.children if child.display]
+        children = [child for child in self.parent.children if child.display and child.styles.position != "absolute"]
         handles = [child for child in children if isinstance(child, PaneSplitter)
                    and child.dimension == self.dimension and child.pane.display]
         targets = {handle.pane for handle in handles}
-        other = [child for child in children if child not in targets and child not in handles]
         reserved = max((handle.min_remaining for handle in handles), default=self.min_remaining)
         available = getattr(self.parent.content_size, self.dimension)
         # Handles occupy one terminal cell. Target margins are outside their size.
         margins = sum(getattr(pane.styles.margin, self.dimension) for pane in targets)
-        return handles, max(0, available - len(handles) - margins - len(other) * reserved)
+        for child in children:
+            if child not in targets and child not in handles:
+                size = getattr(child.styles, self.dimension)
+                available -= int(size.value) if size is not None and size.is_cells else reserved
+        return handles, max(0, available - len(handles) - margins)
 
     def refresh_size(self) -> None:
         """Reclamp all sibling panes to the viewport, preserving their preferences."""

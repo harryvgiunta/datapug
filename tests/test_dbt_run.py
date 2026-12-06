@@ -1,8 +1,11 @@
 import asyncio
 import json
 import os
+import re
 import shutil
+import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,7 +14,7 @@ from jinja2 import Environment
 
 from datapug import dbt_run as runtime
 from datapug.dbt import DbtError
-from datapug.dbt_files import file_revision
+from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_profiles import DbtTargetSettings
 
 
@@ -84,6 +87,205 @@ def test_runtime_override_with_spaces_and_no_silent_fallback(project):
     assert runtime.find_dbt_runtime(project, str(executable.relative_to(project))).argv == (str(executable),)
     with pytest.raises(DbtError, match="override"):
         runtime.find_dbt_runtime(project, "missing env/dbt")
+
+
+def test_sqlite_runtime_follows_resolved_target_and_explicit_override(project, monkeypatch):
+    (project / "profiles.yml").write_text(
+        "demo:\n  target: local\n  outputs:\n    local: {type: sqlite}\n    remote: {type: postgres}\n")
+    tools = project / "tools"
+    uv = tools / ("uv.exe" if os.name == "nt" else "uv")
+    custom = tools / ("dbt-custom.exe" if os.name == "nt" else "dbt-custom")
+    monkeypatch.setattr(os, "get_exec_path", lambda: [str(tools)])
+    monkeypatch.setattr(runtime, "_native_dbt", lambda path: path in {uv, custom})
+
+    def preview(target="", override=""):
+        return runtime.prepare_dbt_run(str(project), "", "", DbtTargetSettings(override=target), "show",
+                                       preview_sql="select 1", runtime_path=override)
+
+    auto = preview()
+    assert auto.target.name == "local" and auto.runtime.argv[0] == str(uv)
+    assert auto.runtime == runtime.find_dbt_runtime(project, runtime.SQLITE_UV_RUNTIME)
+    assert preview(override=str(custom)).runtime.argv == (str(custom),)
+    remote = preview("remote")
+    assert remote.target.name == "remote" and remote.runtime.label == "Bundled dbt Core"
+    monkeypatch.setattr(runtime, "_native_dbt", lambda path: False)
+    with pytest.raises(DbtError, match="Install uv"):
+        preview()
+
+
+@pytest.mark.parametrize("command", ["debug", "deps"])
+def test_setup_commands_without_profile_do_not_guess_sqlite(project, monkeypatch, command):
+    (project / "profiles.yml").unlink()
+    monkeypatch.setattr(runtime, "_native_dbt", lambda path: False)
+    run = _plan(project, command, model=False)
+    assert run.target is None and run.runtime.label == "Bundled dbt Core"
+    if command == "debug":
+        assert run.args[run.args.index("--profiles-dir") + 1] == str(project)
+    else:
+        assert "--profiles-dir" not in run.args
+
+
+@pytest.fixture
+def saved_test(project):
+    path = "checks/reports/current.sql"
+    (project / "dbt_project.yml").write_text("name: demo\nprofile: demo\ntest-paths: [checks]\n")
+    (project / path).parent.mkdir(parents=True)
+    (project / path).write_bytes(_SQL.encode())
+    return path
+
+
+def _test_preview(project, path, sql, **options):
+    return runtime.prepare_dbt_test_preview(str(project), path, sql, DbtTargetSettings(), **options)
+
+
+def test_singular_preview_binds_only_literal_relation_calls(project, saved_test):
+    sql = ("select '{{ secret }}' as note, qty from {{ ref('metrics', 'counts', version=2) }} as a "
+           "join {{ source('raw', 'items') }} as b on a.id = b.id -- {{ run_query('no') }}\n;")
+    run = _test_preview(project, saved_test, sql, limit=2)
+    assert (run.verb, run.model_path, run.preview_sql, run.limit) == ('show', saved_test, sql, 2)
+    assert run.source_revision == file_revision(_SQL) and run.selector == ''
+    # A project's own ref macro must not override the builtin. Real SQL execution
+    # checks the resulting bindings and that the opaque SQL string survived.
+    relations = {('metrics', 'counts', 2): '"model alias"', ('raw', 'items'): '"source alias"'}
+    inline = run.args[run.args.index('--inline') + 1]
+    sql = Environment().from_string(inline).render(
+        execute=True, secret='wrong', modules={'re': re},
+        builtins={'ref': lambda package, name, version: relations[package, name, version],
+                  'source': lambda source, name: relations[source, name]})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table "model alias" as select 7 as id, 9 as qty')
+        db.execute('create table "source alias" as select 7 as id')
+        assert db.execute(sql).fetchall() == [('{{ secret }}', 9)]
+
+
+def test_singular_preview_renders_safe_variables_before_sql_validation(project, saved_test):
+    sql = "{{ config(tags=['audit']) }}\nselect {{ var('minimum', 1) }} from {{ ref('counts') }};"
+    run = _test_preview(project, saved_test, sql, vars_override='{minimum: 19}')
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render(
+        execute=True, modules={'re': re}, builtins={'ref': lambda name: 'main."actual counts"'})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table "actual counts" as select 1')
+        assert db.execute(rendered).fetchall() == [(19,)]
+    with pytest.raises(DbtError, match='one compiled query'):
+        _test_preview(project, saved_test, sql, vars_override='{minimum: "1; delete from items; select 1"}')
+
+
+def test_singular_preview_checks_the_selected_adapter_dialect(project, saved_test, monkeypatch):
+    (project / 'profiles.yml').write_text('demo: {target: dev, outputs: {dev: {type: postgres}, local: {type: sqlite}}}')
+    sql = 'select 7 as value -- comment\r; delete from records'
+    with pytest.raises(DbtError, match='one compiled query'):
+        _test_preview(project, saved_test, sql)
+    monkeypatch.setattr(runtime, 'find_dbt_runtime', lambda *args, **kwargs: runtime.DbtRuntime('test', ('dbt',)))
+    run = runtime.prepare_dbt_test_preview(str(project), saved_test, sql, DbtTargetSettings(override='local'))
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize('relation', ['reports; drop table orders', 'main."orders" where 1=0', '"broken'])
+def test_singular_preview_refuses_nonrelation_adapter_output(project, saved_test, relation):
+    def fail(message):
+        raise DbtError(message)
+
+    run = _test_preview(project, saved_test, "select * from {{ ref('orders') }}")
+    with pytest.raises(DbtError, match='existing SQL relation'):
+        Environment().from_string(run.args[run.args.index('--inline') + 1]).render(
+            execute=True, modules={'re': re}, builtins={'ref': lambda name: relation},
+            exceptions={'raise_compiler_error': fail})
+
+
+@pytest.mark.parametrize('sql', [
+    "select 1; delete from orders", "with d as (delete from orders returning *) select * from d",
+    "select * into archive from {{ ref('orders') }}", "select * from {{ project_macro() }}",
+    "select * from {{ ref(var('name', 'orders')) }}", "select 1 {{ ref('orders') }} archive",
+    "select {{ var('x', 0) }} as n -- {{ run_query('no') }}", "select 'ab\0c'",
+])
+def test_singular_preview_refuses_unreviewable_queries(project, saved_test, sql):
+    with pytest.raises(DbtError):
+        _test_preview(project, saved_test, sql)
+
+
+@pytest.mark.parametrize('path', ['models/report.sql', 'checks/generic/helper.sql', 'checks/fixtures/data.sql', 'tests/moved.sql'])
+def test_singular_preview_requires_current_inventory(project, saved_test, path):
+    (project / path).parent.mkdir(parents=True, exist_ok=True)
+    (project / path).write_bytes(_SQL.encode())
+    with pytest.raises(DbtError, match='singular SQL test'):
+        _test_preview(project, path, _SQL)
+
+
+def test_singular_preview_rechecks_target_and_source_before_launch(project, saved_test):
+    plan = _test_preview(project, saved_test, 'select 9')
+    (project / 'profiles.yml').write_text('demo: {target: dev, outputs: {dev: {type: duckdb}}}')
+    with pytest.raises(DbtError, match='profile changed'):
+        asyncio.run(plan.execute())
+    plan = _test_preview(project, saved_test, 'select 9')
+    (project / saved_test).write_text('select 42')
+    with pytest.raises(DbtError, match='test file changed'):
+        asyncio.run(plan.execute())
+
+
+def test_singular_preview_applies_inline_and_row_limits(project, saved_test):
+    with pytest.raises(DbtError, match='limit'):
+        _test_preview(project, saved_test, _SQL, limit=101)
+    with pytest.raises(DbtError, match='too long'):
+        _test_preview(project, saved_test, "select '" + '\\' * 15_000 + "'")
+
+
+@pytest.mark.parametrize("command", ["build-test", "test-file"])
+def test_saved_test_selection_builds_only_requested_graph(project, saved_test, monkeypatch, command):
+    run = runtime.prepare_dbt_run(str(project), saved_test, file_revision(_SQL), DbtTargetSettings(), command)
+    assert run.model_path == saved_test and run.source_revision == file_revision(_SQL)
+    test_id, foreign = "test.demo.current", "test.other.current"
+    parent, base, unrelated = "model.demo.report", "model.other.base", "model.demo.unrelated"
+    sibling = "test.demo.sibling"
+    calls = []
+
+    async def execute(plan, args, events):
+        calls.append(plan.verb)
+        if plan.verb == "parse":
+            plan.artifact_dir.mkdir()
+            nodes = {key: {"resource_type": key.split(".")[0], "package_name": key.split(".")[1], "original_file_path": path}
+                     for key, path in ((test_id, saved_test), (foreign, saved_test), (sibling, "checks/sibling.sql"),
+                                       (parent, _MODEL), (base, "models/base.sql"), (unrelated, "models/unrelated.sql"))}
+            manifest = {"metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+                        "nodes": nodes, "parent_map": {test_id: [parent], parent: [base], base: [], sibling: [base],
+                                                       foreign: [unrelated], unrelated: []}}
+            (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest))
+            _event(events, "MainReportVersion", "A001")
+        else:
+            assert args[args.index("--indirect-selection") + 1] == "empty"
+            expected = (f"package:demo,path:{saved_test},test_type:singular",)
+            if command == "build-test":
+                expected += (f"package:demo,path:{_MODEL},resource_type:model", "package:other,file:base.sql,resource_type:model")
+            assert args[args.index("--select") + 1:] == expected
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    asyncio.run(run.execute())
+    assert calls == (["parse", "build"] if command == "build-test" else ["test"])
+
+
+@pytest.mark.parametrize("command", ["build-test", "test-file"])
+@pytest.mark.parametrize("change", ["revision", "ignore"])
+def test_saved_test_changes_refused_before_launch(project, saved_test, monkeypatch, command, change):
+    run = runtime.prepare_dbt_run(str(project), saved_test, file_revision(_SQL), DbtTargetSettings(), command)
+    if change == "revision":
+        (project / saved_test).write_text("select 2")
+    else:
+        (project / ".dbtignore").write_text(saved_test + "\n")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: pytest.fail("Launched dbt after test changed"))
+    with pytest.raises(DbtError, match="changed on disk|indexed singular SQL test"):
+        asyncio.run(run.execute())
+
+
+@pytest.mark.parametrize("path", ["", "models/report.sql", "checks/generic/helper.sql", "checks/fixtures/data.sql",
+                                  "checks/report[1].sql"])
+def test_saved_test_refuses_nonliteral_or_unscoped_paths(project, saved_test, path):
+    if path.startswith("checks/"):
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_bytes(_SQL.encode())
+    with pytest.raises(DbtError, match="singular SQL test|selected literally"):
+        runtime.prepare_dbt_run(str(project), path, file_revision(_SQL), DbtTargetSettings(), "build-test")
 
 
 @pytest.mark.parametrize("command", [*runtime.MODEL_RUN_SCOPES, "build", "compile", "test"])
@@ -185,7 +387,7 @@ def test_lost_nested_project_does_not_fall_back_to_parent(project):
     with pytest.raises(DbtError, match="dbt_project.yml"):
         runtime.prepare_dbt_run(str(nested), "", "", DbtTargetSettings(), "debug")
     with pytest.raises(DbtError, match="dbt_project.yml"):
-        runtime.dbt_named_selectors(str(nested))
+        runtime.dbt_named_selectors(DbtFiles(nested))
     with pytest.raises(DbtError, match="dbt_project.yml"):
         asyncio.run(debug.execute())
 
@@ -366,8 +568,86 @@ def test_build_failure_links_to_the_yaml_test_without_echoing_error(project, mon
     result = asyncio.run(run.execute())
     assert [(row.path, row.row) for row in result.nodes] == [(_MODEL, None), (properties, 5)]
     assert "3 failures reported" in result.nodes[-1].reason
+    assert result.exit_code == 1 and not result.message  # No separate target error for a verified test failure.
     assert result.invocation_id == _CURRENT and not result.nodes[0].test_revision and len(result.nodes[1].test_revision) == 64
+    assert [n.source_revision for n in result.nodes] == [file_revision(_SQL), DbtFiles(project).read(properties).revision]
+    assert result.nodes[1].source_revision != result.nodes[1].test_revision
     assert "some-secret" not in repr(result)
+
+
+def test_results_and_failure_evidence_share_one_source_snapshot(project, monkeypatch):
+    files = DbtFiles(project)
+    path = "models/check.sql"
+    text = "select 1 where false\n"
+    (project / path).write_bytes(text.encode())
+    original_read = files.read
+
+    def read_then_edit(filename):
+        doc = original_read(filename)
+        (project / filename).write_bytes(b"select 'changed'\n")
+        return doc
+
+    monkeypatch.setattr(files, "read", read_then_edit)
+    nodes, rows = {}, {}
+    for uid in ("test.demo.first", "test.demo.second"):
+        nodes[uid] = dict(unique_id=uid, resource_type="test", package_name="demo", original_file_path=path,
+                          raw_code=text.strip(), compiled=True, compiled_code=text)
+        rows[uid] = dict(status="fail", compiled=True, compiled_code=text)
+    manifest = {"nodes": nodes, "metadata": {"invocation_id": _CURRENT}}
+    results = runtime._report(files, manifest, rows, stamps=("manifest", "results"))
+    assert [(n.source_revision, n.evidence.revision, n.evidence.sql) for n in results] == [
+        (file_revision(text), file_revision(text), text)] * 2
+
+
+def test_native_live_events_are_scoped_redacted_and_monotonic(project, monkeypatch):
+    run = _plan(project, "build")
+    updates, messages = [], []
+    model, passed, failed, skipped = "model.demo.report", "test.demo.ok.abc", "test.demo.bad.123", "model.demo.child"
+
+    async def execute(plan, args, events):
+        def node(uid, status="started"):
+            return dict(unique_id=uid, resource_type=uid.split(".")[0], node_status=status, node_path="some-secret.sql")
+
+        def begin(uid, **extra):
+            _event(events, "LogStartLine", "Q011", node_info=node(uid), description="some-secret", index=1, total=4, **extra)
+
+        begin(model)  # Not attributed until Core identifies the invocation.
+        _event(events, "MainReportVersion", "A001")
+        begin("model.demo.unrelated", invocation=_OLD)
+        begin("model.demo.bad\nidentifier")
+        begin("model..report")
+        _event(events, "LogStartLine", "Q007", node_info=node(passed))
+        _event(events, "LogTestResult", "Q007", status=["pass"], node_info=node(passed))
+        begin(model)
+        _event(events, "NodeStart", "Q024", node_info=node(model))
+        _event(events, "LogModelResult", "Q012", status="CREATE VIEW", node_info=node(model, "success"))
+        begin(model)  # A late start cannot reopen a finished node.
+        _event(events, "LogTestResult", "Q007", status="pass", node_info=node(passed, "pass"))
+        _event(events, "NodeFinished", "Q025", run_result={"status": "pass", "message": "some-secret"}, node_info=node(passed))
+        begin(failed)
+        _event(events, "LogTestResult", "Q007", status="fail", node_info=node(failed, "fail"), num_failures=1)
+        _event(events, "SkippingDetails", "Q034", node_info=node(skipped, "skipped"))
+        _event(events, "StatsLine", "Z023")
+        return 1
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    result = asyncio.run(run.execute(messages.append, node_progress=updates.append))
+    assert updates == [runtime.DbtNodeUpdate(uid, state) for uid, state in (
+        (model, "running"), (model, "success"), (passed, "pass"), (failed, "running"), (failed, "fail"), (skipped, "skipped"))]
+    assert messages == ["dbt Core started.", "dbt finished processing the selection."]
+    assert not result.nodes  # Streaming events do not substitute for verified artifacts.
+
+
+def test_live_event_bound_preserves_tracked_terminal_updates(monkeypatch):
+    monkeypatch.setattr(runtime, "_LIVE_NODE_LIMIT", 1)
+    updates = []
+    events = runtime._Events("test", 10, None, node_progress=updates.append)
+    _event(events, "MainReportVersion", "A001")
+    first, second = {"unique_id": "test.demo.first"}, {"unique_id": "test.demo.second"}
+    _event(events, "NodeStart", "Q024", node_info=first)
+    _event(events, "LogTestResult", "Q007", status="error", node_info=second)
+    _event(events, "NodeFinished", "Q025", node_info=first, run_result={"status": "warn"})
+    assert updates == [runtime.DbtNodeUpdate("test.demo.first", state) for state in ("running", "warn")]
 
 
 def test_preview_is_literal_and_empty_rows_are_a_verified_result(project, monkeypatch):

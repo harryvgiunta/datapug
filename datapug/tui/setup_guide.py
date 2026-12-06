@@ -135,27 +135,39 @@ class SetupGuide(ModalScreen[str]):
     DEFAULT_CSS = """
     SetupGuide { align: center middle; background: $background; }
     SetupGuide #guide-panel {
-        width: 76; max-width: 100%; height: 26; max-height: 100%; padding: 0 1;
-        border: round $accent; background: $surface;
+        width: 88; max-width: 100%; height: 25; max-height: 100%;
+        border: solid $border-blurred; background: $background; color: $foreground;
     }
-    SetupGuide #guide-heading { height: auto; }
-    SetupGuide #guide-title { width: 1fr; height: auto; color: $text-accent; text-style: bold; }
-    SetupGuide #guide-exit { width: auto; min-width: 0; padding: 0 1; margin-left: 1; }
-    SetupGuide .guide-section { color: $text-accent; text-style: bold; }
-    SetupGuide #guide-sample-heading { margin-top: 1; }
-    SetupGuide.compact #guide-description, SetupGuide.compact #guide-state { margin: 0; }
-    SetupGuide #guide-body { height: 1fr; scrollbar-size-vertical: 1; }
+    SetupGuide #guide-heading, SetupGuide #guide-nav {
+        height: auto; padding: 0 1; background: $panel;
+    }
+    SetupGuide #guide-brand { width: auto; margin-right: 2; color: $text-accent; text-style: bold; }
+    SetupGuide #guide-session { width: 1fr; color: $text-muted; }
+    SetupGuide #guide-exit { width: auto; min-width: 0; padding: 0 1; }
+    SetupGuide #guide-step-strip {
+        height: auto; padding: 0 1; border-bottom: solid $border-blurred; background: $surface;
+    }
+    SetupGuide #guide-title { width: 1fr; height: auto; text-style: bold; }
+    SetupGuide #guide-progress { width: auto; margin-left: 1; color: $text-muted; }
+    SetupGuide #guide-body { height: 1fr; padding: 1 2; scrollbar-size-vertical: 1; }
     SetupGuide #guide-body Static { height: auto; }
+    SetupGuide .guide-section { color: $text-muted; text-style: bold; }
+    SetupGuide #guide-sample-heading { margin-top: 1; }
+    SetupGuide .guide-action {
+        width: 100%; min-width: 0; padding: 0 1; margin-bottom: 1;
+        content-align: left middle; text-align: left;
+    }
     SetupGuide #guide-description { color: $text-muted; margin-top: 1; }
-    SetupGuide #guide-state { background: $panel; padding: 0 1; }
-    SetupGuide #guide-body:focus #guide-state { border-left: thick $accent; }
-    SetupGuide .guide-action { width: 100%; min-width: 0; }
-    SetupGuide #guide-rehearsal { background: $panel; padding: 0 1; margin-bottom: 1; }
-    SetupGuide #guide-rehearsal:focus { background: $primary 25%; text-style: bold; }
-    SetupGuide #guide-nav { height: auto; border-top: solid $foreground 18%; }
+    SetupGuide #guide-state { margin-top: 1; padding: 0 1; background: $surface; }
+    SetupGuide #guide-rehearsal { background: $surface; padding: 0 1; margin-bottom: 1; }
+    SetupGuide Button:focus, SetupGuide #guide-rehearsal:focus, SetupGuide #guide-dbt-enable:focus,
+    SetupGuide #guide-body:focus #guide-state { outline-left: thick $primary; }
+    SetupGuide #guide-nav { border-top: solid $border-blurred; }
     SetupGuide #guide-nav Button { width: auto; min-width: 0; margin-right: 1; padding: 0 1; }
     SetupGuide #guide-dbt-choice { height: auto; margin-bottom: 1; align-vertical: middle; }
     SetupGuide #guide-dbt-choice Static { width: auto; margin-right: 1; }
+    SetupGuide.compact #guide-body { padding: 0 1; }
+    SetupGuide.compact .guide-action { margin-bottom: 0; }
     """
 
     def __init__(self, ide: DataPugApp) -> None:
@@ -169,12 +181,15 @@ class SetupGuide(ModalScreen[str]):
         return self._step
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="guide-panel") as panel:
-            panel.border_title = "DataPug setup"
+        with Vertical(id="guide-panel"):
             with Horizontal(id="guide-heading"):
-                yield Static(id="guide-title", markup=False)
-                yield Button("Exit", id="guide-exit", variant="error", compact=True,
+                yield Static("DataPug", id="guide-brand")
+                yield Static("Setup guide", id="guide-session")
+                yield Button("Exit", id="guide-exit", compact=True,
                              tooltip=binding_tooltip(_GUIDE_COMMANDS, "exit_app"))
+            with Horizontal(id="guide-step-strip"):
+                yield Static(id="guide-title", markup=False)
+                yield Static(id="guide-progress")
             with VerticalScroll(id="guide-body", can_focus=False):
                 yield Static("Native connection", id="guide-source-heading", classes="guide-section")
                 yield self._rehearsal
@@ -185,8 +200,7 @@ class SetupGuide(ModalScreen[str]):
                     for action, label in actions:
                         if action == "example":
                             yield Static("Pagila DVD rentals", id="guide-sample-heading", classes="guide-section")
-                        yield Button(label, id=f"guide-{action}", classes="guide-action",
-                                     variant="success" if action == "example" else "primary")
+                        yield Button(label, id=f"guide-{action}", classes="guide-action", compact=True)
                 yield Static(id="guide-description", markup=False)
                 yield Static(id="guide-state", markup=False)
             with Horizontal(id="guide-nav"):
@@ -200,10 +214,7 @@ class SetupGuide(ModalScreen[str]):
         self._enter_step()
 
     def on_resize(self, event: events.Resize) -> None:
-        compact = event.size.width < 74 or event.size.height < 24
-        self.set_class(compact, "compact")
-        for button in self.query(".guide-action").results(Button):
-            button.compact = compact
+        self.set_class(event.size.width < 74 or event.size.height <= 24, "compact")
 
     def _source_state(self) -> str:
         session = self.ide.session
@@ -251,7 +262,7 @@ class SetupGuide(ModalScreen[str]):
         session = self.ide.session
         title, actions = _STEPS[step]
         project_only = session.source_key().startswith("dbt:")
-        self.query_one("#guide-panel").border_title = f"DataPug setup / Step {step + 1} of {len(_STEPS)}"
+        self.query_one("#guide-progress", Static).update(f"Step {step + 1} of {len(_STEPS)}")
         self.query_one("#guide-title", Static).update(title)
         self.query_one("#guide-source-heading").display = self.query_one("#guide-sample-heading").display = step == 0
         self.query_one("#guide-body").can_focus = step == len(_STEPS) - 1

@@ -1,8 +1,7 @@
 """Reviewed model moves through the dbt Files explorer."""
-import asyncio
 
 import pytest
-from textual.widgets import Button, Input, Select, Static
+from textual.widgets import Button, Input, OptionList, Select, Static
 
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_move import apply_file_move, plan_file_move
@@ -10,6 +9,7 @@ from datapug.dbt_run import DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put, source
+from tests.test_dbt_investigation import click_run_node, completed_run
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
 
@@ -103,10 +103,10 @@ async def test_move_discards_converted_view_without_writing_it(tmp_path, round_t
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", old))
-        assert await pilot.click("#dbt-toggle")
+        assert await pilot.click("#view-sql")
         assert app.editor.text != template and app._active_page().get("dbt_views")
         if round_trip:
-            assert await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-dbt")
             assert app.editor.text == template
         await select(tree, pilot, ("action", "dbt-move-model"))
         folder = app.screen.query_one(Input)
@@ -135,7 +135,7 @@ async def test_move_preserves_mixed_file_bytes_and_clean_native_undo(tmp_path, n
         await select(tree, pilot, ("file", path))
         loaded = app.editor.text
         if native_undo:
-            assert await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-dbt")
             assert "source(" in app.editor.text
             app.editor.focus()
             await pilot.press("ctrl+z")
@@ -161,7 +161,7 @@ async def test_move_refuses_edited_sql_preview_and_keeps_template_as_project_inp
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
-        assert await pilot.click("#dbt-toggle")
+        assert await pilot.click("#view-sql")
         app.editor.insert("-- preview edit\n", (0, 0))
         edited = app.editor.text
         await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
@@ -187,7 +187,7 @@ async def test_moving_source_yaml_keeps_consumer_preview_stale_and_reversible(tm
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
-        assert await pilot.click("#dbt-toggle")
+        assert await pilot.click("#view-sql")
         preview = app.editor.text
         assert preview != template
         move = plan_file_move(DbtFiles(root), "models/sources.yml", "archive")
@@ -199,7 +199,7 @@ async def test_moving_source_yaml_keeps_consumer_preview_stale_and_reversible(tm
         await app.workers.wait_for_complete()
         assert "stale" in app._main_outcome.error and not app.session.history
         assert app.editor.text == preview
-        assert await pilot.click("#dbt-toggle")
+        assert await pilot.click("#view-dbt")
         assert app.editor.text == template and original.read_bytes() == template.encode()
 
 
@@ -211,11 +211,13 @@ async def test_moved_project_retains_report_without_jump_or_rerun(tmp_path, monk
     calls = []
 
     def prepare(home, model, revision, settings, command, **kwargs):
-        return DbtRun(root, command, model, None, root / "target", root / "logs", DbtRuntime("test", ("dbt",)))
+        return DbtRun(root, command, model, None, root / "target", root / "logs", DbtRuntime("test", ("dbt",)),
+                      model_path=model, source_revision=revision)
 
-    async def execute(self, progress):
+    async def execute(self, progress=None, *, node_progress=None):
         calls.append((self.selector, self.verb))
-        return DbtRunResult(0, (DbtNodeResult("model.demo.activity", "success", "", path),))
+        return DbtRunResult(0, (DbtNodeResult("model.demo.activity", "success", "", path,
+                                              source_revision=self.source_revision),))
 
     monkeypatch.setattr("datapug.tui.app.prepare_dbt_run", prepare)
     monkeypatch.setattr(DbtRun, "execute", execute)
@@ -224,21 +226,21 @@ async def test_moved_project_retains_report_without_jump_or_rerun(tmp_path, monk
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", path))
         app._run_dbt_model("run")
-        await pilot.pause()
-        assert await pilot.click("#dbt-run-start")
-        async with asyncio.timeout(4):
-            while str(app.screen.query_one("#dbt-run-dismiss", Button).label) != "Close":
-                await pilot.pause(0.02)
-        await pilot.press("escape")
+        record = await completed_run(app, pilot)
+        assert app.runs.can_repeat(record.id)
+        assert record.nodes["model.demo.activity"].path == path
         move = plan_file_move(DbtFiles(root), path, "models/moved")
         app.apply_dbt_file_move(str(root), move)
         await select(tree, pilot, ("action", "results"))
-        report = app.screen
-        assert "Navigation and rerun are disabled" in str(report.query_one("#dbt-message", Static).content)
-        assert not report.query_one("#dbt-run-rerun", Button).display
-        report.query_one("#dbt-run-nodes").focus()
-        await pilot.press("enter", "ctrl+r")
-        assert app.screen is report and app._dbt_file["path"] == move.destination
+        report = app.runs_panel
+        assert app.screen is app.screen_stack[0] and report.is_on_screen
+        assert app.runs.records[0].id == record.id and not app.runs.can_repeat(record.id)
+        repeat = report.query_one("#runs-rerun", Button)
+        assert repeat.disabled or not repeat.display
+        await click_run_node(app, pilot, "model.demo.activity", control=True)
+        report.query_one("#runs-nodes", OptionList).focus()
+        await pilot.press("enter")
+        assert app.screen is app.screen_stack[0] and app._dbt_file["path"] == move.destination
         assert calls == [(path, "run")]
 
 

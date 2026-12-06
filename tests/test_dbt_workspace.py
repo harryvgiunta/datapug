@@ -9,7 +9,7 @@ import sys
 import httpx
 import pytest
 import yaml
-from textual.widgets import Button, Input, OptionList, Static, Switch, TabbedContent, TextArea, Tree
+from textual.widgets import Button, Input, OptionList, Static, TabbedContent, TextArea, Tree
 
 from datapug.ai import client
 from datapug.ai.client import AIConfig, AIEvent
@@ -25,7 +25,7 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtExplorer, DbtRunScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
-from tests.toolbar_support import choose_action
+from tests.toolbar_support import assert_empty_editor, choose_action
 
 
 def workspace(tmp_path):
@@ -164,6 +164,43 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
     asyncio.run(scenario())
 
 
+def test_close_models_returns_to_open_files_then_stops(tmp_path):
+    root = project(tmp_path)
+    first = put(root, "models/first.sql", "select 1 as first\n")
+    second = put(root, "models/second.sql", "select 2 as second\n")
+
+    async def scenario():
+        app = DataPugApp(workspace(tmp_path))
+        async with app.run_test(size=(130, 44)) as pilot:
+            files = await open_home(app, pilot, root)
+            await select(files, pilot, ("file", "models/first.sql"))
+            assert app.editor.text == first.read_text()
+            assert await pilot.click("#dbt-close-file")
+            assert_empty_editor(app)  # The untouched startup scratch is not a fallback.
+
+            await select(files, pilot, ("file", "models/first.sql"))
+            await select(files, pilot, ("file", "models/second.sql"))
+            assert app.editor.text == second.read_text()
+            listing = app.query_one("#pages-list", OptionList)
+            archived = [option.id for option in listing.options]
+            await pilot.press("alt+w")
+            assert app.editor.has_focus and app.editor.text == first.read_text()
+            await pilot.press("alt+w")
+            assert_empty_editor(app)
+            assert [option.id for option in listing.options] == archived
+
+            assert await pilot.click("#tab-new")
+            assert app.editor.has_focus and not app.editor.text
+            await select(files, pilot, ("file", "models/second.sql"))
+            await pilot.press("alt+w")
+            assert app.editor.has_focus and not app.editor.text  # This blank was explicitly opened.
+            await pilot.press("alt+w")
+            assert_empty_editor(app)
+            assert not app.session.history and not app.runs.records
+
+    asyncio.run(scenario())
+
+
 def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(tmp_path):
     root = project(tmp_path)
     original = "# Catalog\r\nsources:\r\n  - name: landing  # keep this\r\n    tables:\r\n      - name: orders\r\n"
@@ -174,14 +211,12 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
         app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(120, 40)) as pilot:
             files = await open_home(app, pilot, root)
-            query_page = app._document_identity
             await select(files, pilot, ("file", "models/sources.yml"))
             page = app._document_identity
-            app.delete_page(query_page)  # No query left to return to when the file closes.
             form = app.query_one("#yaml-form")
-            await choose_action(app, pilot, "yaml-toggle")
+            assert app.query_one("#view-raw").has_class("selected") and await pilot.click("#view-form")
             assert form.is_on_screen and app.query_one("#yaml-tree", Tree).has_focus
-            await pilot.press("alt+y")
+            assert app.query_one("#view-form").has_class("selected") and await pilot.click("#view-raw")
             assert not form.is_on_screen and app.editor.has_focus
             assert app.editor.text == original and file.read_bytes() == original.encode()
 
@@ -211,8 +246,7 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             await pilot.press(*"discard_me", "escape")
             assert tree.has_focus and tree.cursor_node.data == tables
             await choose_action(app, pilot, "dbt-close-file")
-            assert app.editor.has_focus and app.editor.file_format == "sql" and app.editor.text == ""
-            assert app._document_identity not in {query_page, page}
+            assert_empty_editor(app)
             edited = next(p["document"] for p in app.session.workspace["pages"] if p["id"] == page)
             source_entry, = yaml.safe_load(edited)["sources"]
             assert source_entry["name"] == "pending"
@@ -365,21 +399,26 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
         async with app.run_test(size=(145, 55)) as pilot:
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", "models/current.sql"))
-            switch = app.query_one("#dbt-toggle", Switch)
-            badge = app.query_one("#dbt-file-badge", Static)
+            sql_view = app.query_one("#view-sql", Button)
+            dbt_view = app.query_one("#view-dbt", Button)
+            state = app.query_one("#dbt-file-state", Static)
             path = app.query_one("#dbt-file-path", Static)
             page = app._document_identity
-            assert badge.is_on_screen and str(badge.content) == "dbt project file"
-            assert path.is_on_screen and str(path.content) == "models/current.sql · saved"
-            assert switch.value
-            await pilot.click(switch)
-            assert not switch.value and "{{" not in app.editor.text
-            assert badge.is_on_screen and path.is_on_screen and "SQL preview" in str(path.content)
+            assert path.is_on_screen and str(path.content) == "models/current.sql"
+            assert state.is_on_screen and str(state.content) == "✓ Saved"
+            assert dbt_view.has_class("selected") and not sql_view.has_class("selected")
+            assert await pilot.click(dbt_view)
+            assert app.editor.text == sql and not app._active_page().get("dbt_views")
+            await pilot.press("left")
+            assert sql_view.has_focus and dbt_view.has_class("selected")
+            await pilot.press("enter")
+            assert sql_view.has_class("selected") and not dbt_view.has_class("selected") and "{{" not in app.editor.text
+            assert path.is_on_screen and state.is_on_screen and str(state.content) == "SQL preview"
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == sql
-            await pilot.click(switch)
-            assert switch.value and app.editor.text.count("{{ source('landing', 'orders') }}") == 2
-            assert path.is_on_screen and "SQL preview" not in str(path.content)
+            assert await pilot.click(dbt_view)
+            assert dbt_view.has_class("selected") and app.editor.text.count("{{ source('landing', 'orders') }}") == 2
+            assert path.is_on_screen and str(state.content) == "✓ Saved"
             assert app.editor.text.startswith("{{ config(materialized='table') }}")
             assert model.read_text() == sql
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
@@ -389,34 +428,36 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             assert model.read_text().startswith("-- edited in dbt\n")
             assert model.read_text().count("{{ source('landing', 'orders') }}") == 2
             saved = model.read_bytes()
-            await pilot.click(switch)
+            assert await pilot.click(sql_view)
             app.editor.insert("-- edited in SQL preview\n", (0, 0))
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_bytes() == saved
-            assert "SQL preview" in str(path.content)
-            await pilot.click(switch)
+            assert str(state.content) == "SQL preview"
+            assert await pilot.click(dbt_view)
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert "-- edited in SQL preview" in model.read_text()
             assert model.read_text().count("{{ source('landing', 'orders') }}") == 2
             saved = model.read_bytes()
-            await pilot.click(switch)
+            assert await pilot.click(sql_view)
             preview = app.editor.text
-            assert "SQL preview" in str(path.content)
+            assert str(state.content) == "SQL preview"
             app._flush_workspace()
         restored = DataPugApp(workspace(tmp_path))
         async with restored.run_test(size=(145, 55)) as pilot:
             await pilot.pause()
             assert restored._document_identity == page and restored.editor.text == preview
-            assert restored.query_one("#dbt-file-badge", Static).is_on_screen
-            assert "SQL preview" in str(restored.query_one("#dbt-file-path", Static).content)
+            file_path = restored.query_one("#dbt-file-path", Static)
+            state = restored.query_one("#dbt-file-state", Static)
+            assert file_path.is_on_screen and str(file_path.content) == "models/current.sql"
+            assert state.is_on_screen and str(state.content) == "SQL preview"
+            assert restored.query_one("#view-sql").has_class("selected")
             assert model.read_bytes() == saved
             assert restored.set_dbt_enabled(False)
             await pilot.pause()
-            file_path = restored.query_one("#dbt-file-path", Static)
             assert file_path.is_on_screen and restored.editor.read_only
-            assert "read-only draft" in str(file_path.content)
+            assert state.is_on_screen and str(state.content) == "Read-only draft"
             await pilot.press("ctrl+n")
-            assert not file_path.is_on_screen and not restored.query_one("#dbt-file-badge").is_on_screen
+            assert not file_path.is_on_screen and not state.is_on_screen
             assert model.read_bytes() == saved
 
     asyncio.run(scenario())
@@ -518,18 +559,20 @@ def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkey
             assert app.editor.text == upstream
             app.open_page(page)
             await pilot.pause()
-            switch = app.query_one("#dbt-toggle", Switch)
-            assert await pilot.click(switch)
+            dbt_view = app.query_one("#view-dbt", Button)
+            sql_view = app.query_one("#view-sql", Button)
+            assert await pilot.click(sql_view)
             async with asyncio.timeout(15):
                 while (not isinstance(app.screen, DbtRunScreen)
                        or not app.screen.query_one("#dbt-approve-compile", Button).display):
                     await pilot.pause(0.05)
             assert not artifact.exists() and app.editor.text == raw
+            assert dbt_view.has_class("selected") and not sql_view.has_class("selected")
             await pilot.press("escape")
-            assert not artifact.exists() and app.editor.text == raw and switch.value
+            assert not artifact.exists() and app.editor.text == raw and dbt_view.has_class("selected")
 
             await pilot.pause(0.25)
-            assert await pilot.click(switch)
+            assert await pilot.click(sql_view)
             async with asyncio.timeout(15):
                 while not app.screen.query_one("#dbt-approve-compile", Button).display:
                     await pilot.pause(0.05)
@@ -538,10 +581,10 @@ def test_switch_compiles_a_ref_that_navigation_already_resolves(tmp_path, monkey
                 while isinstance(app.screen, DbtRunScreen):
                     await pilot.pause(0.1)
             assert '"warehouse"."dev_schema"."upstream"' in app.editor.text
-            assert app.editor.read_only and not switch.value and not app.session.history
+            assert app.editor.read_only and sql_view.has_class("selected") and not app.session.history
             assert model.read_bytes() == raw.encode()
-            await pilot.click(switch)
-            assert switch.value and app.editor.text == raw and not app.editor.read_only
+            assert await pilot.click(dbt_view)
+            assert dbt_view.has_class("selected") and app.editor.text == raw and not app.editor.read_only
             assert model.read_bytes() == raw.encode()
 
     asyncio.run(scenario())
@@ -583,10 +626,12 @@ def test_open_model_previews_and_runs_jinja_without_rewriting_file(tmp_path, par
             assert app._main_outcome.rows == [[2, "beta"]]
             assert session.history[0].doc == raw
 
-            switch = app.query_one("#dbt-toggle", Switch)
-            assert switch.value
-            await pilot.click(switch)
-            assert not switch.value and app.editor.read_only
+            dbt_view = app.query_one("#view-dbt", Button)
+            sql_view = app.query_one("#view-sql", Button)
+            assert dbt_view.has_class("selected")
+            assert await pilot.click(sql_view)
+            assert sql_view.has_class("selected") and app.editor.read_only
+            assert str(app.query_one("#dbt-file-state", Static).content) == "SQL preview (read-only)"
             assert " ".join(app.editor.text.split()) == " ".join(sql.split())
             await pilot.press("ctrl+enter")
             await app.workers.wait_for_complete()
@@ -596,8 +641,8 @@ def test_open_model_previews_and_runs_jinja_without_rewriting_file(tmp_path, par
 
             if artifact:
                 (root / "target" / "manifest.json").unlink()  # Restoring does not depend on artifacts.
-            await pilot.click(switch)
-            assert switch.value and not app.editor.read_only and app.editor.text == raw
+            assert await pilot.click(dbt_view)
+            assert dbt_view.has_class("selected") and not app.editor.read_only and app.editor.text == raw
             assert model.read_bytes() == original
 
     asyncio.run(scenario())
@@ -626,6 +671,7 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkey
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == "select 5\n"
             assert app.editor.text == "select 4\n"
+            assert str(app.query_one("#dbt-file-state", Static).content) == "Draft"
             await choose_action(app, pilot, "dbt-file-diff")
             await app.workers.wait_for_complete()
             await pilot.pause()

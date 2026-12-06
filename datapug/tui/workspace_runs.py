@@ -1,0 +1,259 @@
+"""Own dbt processes independently of the sidebar; stored history is never executable."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from time import time
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from datapug.dbt import DbtError
+from datapug.dbt_run import DbtNodeResult, DbtNodeUpdate, DbtRun
+from datapug.run_history import MAX_MESSAGES, MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
+
+if TYPE_CHECKING:
+    from .app import DataPugApp
+
+
+@dataclass
+class _Actions:
+    plan: DbtRun
+    current: Callable[[], bool]
+    rerun: Callable[[], None]
+    evidence: dict[str, DbtNodeResult]
+
+
+class WorkspaceRuns:
+    def __init__(self, ide: DataPugApp) -> None:
+        self.ide = ide
+        self.store = RunHistory(ide.session.storage_path.parent)
+        self._scope: tuple[str, str] | None = None
+        self._records: list[RunRecord] = []
+        self._unsaved: dict[str, RunRecord] = {}
+        self._actions: dict[str, _Actions] = {}
+        self._active: RunRecord | None = None
+        self._task: asyncio.Task | None = None
+        self._started = self._cancelling = False
+        self._generation = 0
+
+    def _context(self) -> tuple[str, str]:
+        s = self.ide.session
+        return self.ide._workspace_key, s.dbt_project_dir if s.dbt_enabled else ""
+
+    @property
+    def available(self) -> bool:
+        return bool(self._context()[1])
+
+    @property
+    def busy(self) -> bool:
+        return self._active is not None
+
+    def can_cancel(self, run_id: str | None = None) -> bool:
+        active = self._active
+        return bool(active and self._here(active) and active.status == "running" and not self._cancelling
+                    and (run_id is None or active.id == run_id))
+
+    @property
+    def records(self) -> list[RunRecord]:
+        return self._records if self._scope == self._context() else []
+
+    def _here(self, record: RunRecord) -> bool:
+        return not self.ide._closing and (record.workspace, record.project) == self._scope == self._context()
+
+    def sync(self) -> None:
+        scope = self._context()
+        if self._scope == scope:
+            return
+        self._scope = scope
+        self._generation += 1
+        generation = self._generation
+        recent = [r for r in self._unsaved.values() if (r.workspace, r.project) == scope]
+        if self._active and self._active.id not in self._unsaved and (self._active.workspace, self._active.project) == scope:
+            recent.append(self._active)
+        self._records = sorted(recent, key=lambda r: r.started, reverse=True)
+        self.ide.runs_panel.close_config()
+        self.ide.runs_panel.show_runs(self._records)
+        if not scope[1]:
+            return
+
+        async def load() -> None:
+            try:
+                saved = await asyncio.to_thread(self.store.load, *scope)
+            except ValueError:
+                if generation == self._generation and not self.ide._closing:
+                    self.ide._set_status("Run history could not be read; the original file was kept.")
+                return
+            if generation != self._generation or scope != self._context() or self.ide._closing:
+                return
+            present = {r.id for r in self._records}
+            self._records.extend(r for r in saved if r.id not in present)
+            self._records.sort(key=lambda r: r.started, reverse=True)
+            del self._records[MAX_RECORDS:]
+            self.ide.runs_panel.show_runs(self._records)
+
+        self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
+
+    def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> None:
+        app = self.ide
+        app.show_runs()
+        if self.busy:
+            app._set_status("A dbt run is already in progress.")
+            return
+        scope = self._context()
+        if not scope[1]:
+            return
+        app.runs_panel.close_config()
+        source, target = app.session.source, app._destination_target
+        settings = app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path
+        destination = f"{target.profile} / {target.name}" if target else ""
+        record = RunRecord(uuid4().hex, *scope, label, destination, time())
+        self._records.insert(0, record)
+        self._active = record
+        self._started = self._cancelling = False
+        app.runs_panel.show_runs(self._records, select=record.id)
+        receipt = app.dreams.capture()
+
+        def current() -> bool:
+            return (not app._closing and scope == self._context() and source is app.session.source
+                    and target == app._destination_target and
+                    settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
+
+        def message(text: str) -> None:
+            if text and text not in record.messages:
+                if len(record.messages) == MAX_MESSAGES:
+                    record.messages.pop(0)
+                record.messages.append(text)
+                if self._here(record):
+                    app.runs_panel.progress(record, message=text)
+
+        def node_update(update: DbtNodeUpdate) -> None:
+            old = record.nodes.get(update.unique_id)
+            if old is None and len(record.nodes) >= MAX_NODES:
+                message("Node display limit reached; additional nodes are not shown.")
+                return
+            if old is None or old.status != update.status:
+                node = RunNode(update.unique_id, update.status)
+                record.nodes[node.unique_id] = node
+                if self._here(record):
+                    app.runs_panel.progress(record, node=node)
+
+        async def execute() -> None:
+            self._started = True
+            try:
+                if self._cancelling:
+                    raise asyncio.CancelledError
+                plan = await asyncio.to_thread(prepare, vars_override)
+                if not current() or str(plan.root) != scope[1] or plan.target != target:
+                    raise DbtError("The dbt workspace or target changed; nothing was executed.")
+                if (expected is not None and expected != plan) or (file_guard is not None and not file_guard()):
+                    raise DbtError("The selected file or run configuration changed; nothing was executed.")
+                record.file = plan.model_path
+                try:
+                    app.session.check_dbt_dispatch(plan.target)
+                except DbtError:
+                    raise DbtError("PROTECTED: dbt target blocked; nothing was executed.") from None
+
+                def rerun() -> None:
+                    app._launch_dbt(prepare, label=label, vars_override=vars_override, expected=plan, file_guard=file_guard)
+
+                # A cancelled invocation can be repeated, but never replay a serialized command.
+                actions = _Actions(plan, current, rerun, {})
+                self._actions[record.id] = actions
+                if len(self._actions) > 8:
+                    del self._actions[next(iter(self._actions))]
+                if self._here(record):
+                    app.runs_panel.show_runs(self._records)
+                result = await plan.execute(message, node_progress=node_update)
+                record.exit_code = result.exit_code
+                record.status = "success" if result.exit_code == 0 else "failed"
+                for row in result.nodes:
+                    if row.unique_id not in record.nodes and len(record.nodes) >= MAX_NODES:
+                        message("Node display limit reached; additional nodes are not shown.")
+                        continue
+                    record.nodes[row.unique_id] = RunNode(row.unique_id, row.status, row.reason,
+                                                          row.path, row.row, row.source_revision)
+                if not result.nodes or result.exit_code:
+                    message(result.message)
+                if current():
+                    actions.evidence.update((n.unique_id, n) for n in result.nodes
+                                            if n.evidence is not None and n.unique_id in record.nodes)
+                    app.dreams.dbt(receipt, plan, result)
+                    app.dbt_authoring.invalidate()
+            except asyncio.CancelledError:
+                record.status = "cancelled"
+                message("Cancelled. Changes already committed by dbt may remain.")
+            except DbtError as exc:
+                record.status = "failed"
+                message(str(exc))
+            except (OSError, ValueError):
+                record.status = "failed"
+                message("Could not start or complete dbt. Check the project, runtime and target.")
+            finally:
+                if record.status == "running":
+                    record.status = "failed"
+                    message("The dbt run did not complete.")
+                for key, node in record.nodes.items():
+                    if node.status == "running":
+                        record.nodes[key] = replace(node, status="cancelled" if record.status == "cancelled" else "unverified")
+                record.finished = max(record.started, time())
+                self._started = False
+                self._unsaved[record.id] = record
+                warning = ""
+                try:
+                    await asyncio.to_thread(self.store.save, record)
+                except ValueError:
+                    warning = "Run history could not be saved; this output is available in this session."
+                else:
+                    self._unsaved.pop(record.id, None)
+                self._active = self._task = None
+                if self._here(record):
+                    del self._records[MAX_RECORDS:]
+                    app.runs_panel.show_runs(self._records)
+                    app._set_status(warning or f"{record.label} · {record.status}")
+                if warning and not app._closing:
+                    app.notify(warning, severity="warning")
+
+        self._task = asyncio.create_task(execute(), name="DataPug dbt run")
+        # Textual can stop its observer before Unmount. Keep ownership until dbt is reaped and history saved.
+        app.run_worker(asyncio.shield(self._task), name=label, group="dbt-execution", exit_on_error=False)
+
+    def cancel(self) -> None:
+        if self._active is not None and self._active.status == "running" and not self._cancelling:
+            self._cancelling = True
+            if self._started and self._task is not None:
+                self._task.cancel()
+
+    async def close(self) -> None:
+        task = self._task
+        if task is not None:
+            self.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def invalidate(self, project: str) -> None:
+        self._actions = {k: v for k, v in self._actions.items() if str(v.plan.root) != project}
+        if self._scope == self._context() and project == self.ide.session.dbt_project_dir:
+            self.ide.runs_panel.show_runs(self._records)
+
+    def can_repeat(self, run_id: str) -> bool:
+        action = self._actions.get(run_id)
+        return bool(not self.busy and action and action.current())
+
+    def rerun(self, run_id: str) -> None:
+        if self.can_repeat(run_id):
+            self._actions[run_id].rerun()
+
+    def can_investigate(self, run_id: str, node_id: str) -> bool:
+        action = self._actions.get(run_id)
+        return bool(action and node_id in action.evidence and action.current())
+
+    def investigate(self, run_id: str, node_id: str) -> None:
+        if self.can_investigate(run_id, node_id):
+            from .dbt_investigation import InvestigationScreen
+            app, action = self.ide, self._actions[run_id]
+            session = app.session
+            app.push_screen(InvestigationScreen(action.plan, action.evidence[node_id], session.source,
+                                                app._query_runner, action.current,
+                                                session.dbt_target_settings(str(action.plan.root)),
+                                                min(10, session.query_timeout(session.source))))

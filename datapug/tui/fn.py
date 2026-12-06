@@ -42,8 +42,6 @@ if TYPE_CHECKING:
 
 NEW = "＋ New function…"
 
-HINT = "select a function · ctrl+r preview · F8 cancel · ctrl+f find · ctrl+d delete · ctrl+space complete · F4 AI complete · ctrl+q back"
-
 PARAMETER_GUIDE = """1. Declare ordered parameters
 min_id, source:relation, field:identifier
 Bare names are SQL expressions.

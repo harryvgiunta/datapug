@@ -34,3 +34,10 @@ async def choose_run_mode(app, pilot, mode):
     options.highlighted = next(i for i, (_, value) in enumerate(select._options) if value == mode)
     await pilot.press("enter")
     assert select.value == mode and not select.expanded
+
+
+def assert_empty_editor(app):
+    assert app.query_one("#editor-slot").is_on_screen and app.query_one("#editor-empty").is_on_screen
+    assert not app.editor.is_on_screen and not app.editor.has_focus
+    frame = app.screen._compositor.render_full_update().render_segments(app.console)
+    assert "No files open" in frame

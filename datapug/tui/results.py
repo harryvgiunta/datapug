@@ -239,7 +239,7 @@ class ResultsTable(DataTable):
     COMPONENT_CLASSES = DataTable.COMPONENT_CLASSES | {"results--selected-row"}
     DEFAULT_CSS = """
     ResultsTable {
-        border: solid $border;
+        border-bottom: solid $border-blurred;
         border-subtitle-align: left;
         & > .results--selected-row {
             background: $primary-darken-2;
@@ -283,7 +283,7 @@ class ResultsTable(DataTable):
         self._extending = False
         self._dragging = False
         super().__init__(*args, **kwargs)
-        self.border_title = "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ resize"
+        self.tooltip = "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ resize"
         self._selection_caption()
 
     @property
@@ -351,6 +351,9 @@ class ResultsTable(DataTable):
         self.notify("No matching cell in the captured buffer.")
 
     def _selection_caption(self) -> None:
+        if not self.raw_columns:
+            self.border_subtitle = ""
+            return
         if self._cell_bounds is not None:
             top, left, bottom, right = self._cell_bounds
             selected = f"{(bottom - top + 1) * (right - left + 1):,} cells"
