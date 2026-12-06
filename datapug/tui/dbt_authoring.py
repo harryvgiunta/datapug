@@ -225,7 +225,13 @@ class DbtAuthoring:
             self._published = None
             self._feedback = _Feedback(DbtAnalysis())
             return
-        self._timer = self.ide.set_timer(_DELAY, self._launch)
+
+        def launch_if_pending() -> None:
+            # Stopping a Textual timer cannot retract a callback already queued on the app.
+            if self._requested is site and self._timer is not None:
+                self._launch()
+
+        self._timer = self.ide.set_timer(_DELAY, launch_if_pending)
 
     def _launch(self) -> None:
         self._timer = None
