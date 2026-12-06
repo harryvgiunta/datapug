@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 
 import yaml
 from textual.widgets import Input
@@ -16,7 +17,7 @@ from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import workspace
 
 
-def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
+def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path, monkeypatch):
     home = project(tmp_path, model_path='transform')
     default = 'transform/catalog/raw.yaml'
     existing = 'transform/teams.yml'
@@ -67,8 +68,39 @@ def test_missing_literal_sources_use_setting_and_existing_dirty_group(tmp_path):
                 while not link.region or app.get_widget_at(*link.region.offset)[0] is not link:
                     await pilot.pause(0.03)
             assert popup.display and link.display
-            assert await pilot.hover(link)
-            assert await pilot.click(link)
+            trace = []
+            point = link.region.offset
+            hit_test = app.get_widget_at
+            dismiss = app.editor.dismiss_feedback_hover
+
+            def snapshot(reason):
+                trace.append((reason, app.mouse_position, repr(app.mouse_over), repr(app.focused),
+                              popup.display, popup.region, link.display, link.region,
+                              repr(hit_test(*point)[0]), repr(hit_test(*link.region.offset)[0]),
+                              app.editor._feedback_hover is popup, app.editor._syntax_revision,
+                              app.editor._dbt_feedback_revision, app.dbt_authoring.current,
+                              app.dbt_authoring._epoch, str(app.query_one("#status").content)))
+
+            def traced_dismiss():
+                if popup.display:
+                    snapshot([(f.name, f.lineno) for f in traceback.extract_stack(limit=8)])
+                return dismiss()
+
+            def traced_hit(x, y):
+                hit = hit_test(x, y)
+                trace.append(("pilot hit", x, y, repr(hit[0]), hit[0] is link))
+                return hit
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.editor, "dismiss_feedback_hover", traced_dismiss)
+                patch.setattr(app, "get_widget_at", traced_hit)
+                snapshot("before hover")
+                hovered = await pilot.hover(link)
+                snapshot("after hover")
+                assert hovered, "\n".join(map(str, trace))
+                clicked = await pilot.click(link)
+                snapshot("after click")
+                assert clicked, "\n".join(map(str, trace))
             await wait_for_missing_sources(pilot, 1)
             assert yaml.safe_load((home / default).read_text())['sources'] == [{'name': 'new_group', 'tables': [{'name': 'orders'}]}]
 
