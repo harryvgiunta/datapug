@@ -186,7 +186,8 @@ No seed schema/data. `.env.postgres` is private; build context excludes secrets.
 Work on `dev`. Run targeted tests for the change, then commit and push to `dev`.
 Topic branches may merge freely into `dev`. Never push directly to `main`.
 Only open a `dev` to `main` PR when the maintainer explicitly requests one.
-The full suite runs in CI after merge to `main`, not on routine `dev` pushes or PRs.
+Dev pushes run focused tests selected from changed paths. PRs targeting `main`
+run the full suite before merge. Do not rerun it automatically on the resulting push.
 
 ## Commands and verification
 

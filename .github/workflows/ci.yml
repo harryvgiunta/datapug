@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  push:
+  pull_request:
     branches: [main]
   workflow_call:
     outputs:
@@ -13,8 +13,22 @@ permissions:
   contents: read
 
 jobs:
+  verified:
+    name: Full suite verified
+    needs: [default, postgres, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$PASSED" = true
+        env:
+          PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+
   default:
-    name: AI stream types and default tests
+    name: Default tests (${{ matrix.worker }}/20)
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -27,12 +41,15 @@ jobs:
           version: "0.11.13"
       - run: uv sync --locked
       - name: Check the AI stream contract
+        if: matrix.worker == 1
         run: >-
           uv run --locked pyright
           datapug/ai/client.py datapug/ai/dbt_setup.py datapug/ai/page_details.py
           datapug/ai/sql_completion.py tests/test_ai_client.py
-      - name: Run the default test suite
-        run: uv run --locked pytest -q
+      - name: Run this worker's default tests
+        env:
+          DATAPUG_TEST_SHARD: ${{ matrix.worker }}/${{ strategy.job-total }}
+        run: uv run --locked pytest -q --durations=10
 
   postgres:
     name: Native PostgreSQL integration
