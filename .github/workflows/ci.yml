@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  push:
+  pull_request:
     branches: [main]
   workflow_call:
     outputs:
@@ -13,6 +13,16 @@ permissions:
   contents: read
 
 jobs:
+  verified:
+    name: Full suite verified
+    needs: [default, postgres, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$PASSED" = true
+        env:
+          PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+
   default:
     name: Default tests (${{ matrix.worker }}/20)
     strategy:

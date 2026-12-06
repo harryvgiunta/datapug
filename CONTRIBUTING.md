@@ -29,7 +29,9 @@ uv run datapug
 
 Use `dev` as the integration branch. Commit, merge topic branches, and push to `dev` after running the targeted tests for the change. Do not run the full suite for routine development pushes.
 
-`main` is protected: no direct pushes, force pushes, or deletion. Open a `dev` to `main` pull request only when the maintainer explicitly asks. After the PR merges, GitHub Actions runs the full suite on the merged `main` commit. Release tags retain their own verification before publication.
+On a `dev` push, CI compares the before and after commits and runs the affected test modules selected by `.github/select_tests.py`. Changes to multiple areas select their combined tests; documentation alone does not run pytest.
+
+`main` is protected. Open a `dev` to `main` pull request only when the maintainer explicitly asks. The PR runs the full suite before merge, including PostgreSQL and Windows checks. Merging does not run the same suite again. Release tags retain their own verification before publication.
 
 Use a restricted role in an isolated database; manual SQL can change data and schema.
 
