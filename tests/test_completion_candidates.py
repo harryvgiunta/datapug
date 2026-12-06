@@ -8,6 +8,7 @@ from datapug.completion import engine
 from datapug.completion.catalog import functions_for, keywords_for, types_for
 from datapug.completion.models import Call, Context, Field, Relation
 from datapug.sql import ColumnDef, FnDef, ForeignKey, RoutineDef, SchemaContext, TableDef
+from datapug.tui.session import Session
 
 pytestmark = pytest.mark.intellisense
 
@@ -101,9 +102,15 @@ def test_global_columns_remain_useful_before_a_source(monkeypatch, schema):
 
 @pytest.mark.parametrize("token,name", [("dspnam", "display_name"), ("dn", "display_name"),
                                          ("dispaly", "display_name"), ("name", "display_name")])
-def test_fuzzy_typo_and_abbreviation_matching(monkeypatch, schema, token, name):
-    context = Context(7, 7 + len(token), token, clause="select", relations=(relation(schema, "users", "u"),))
-    assert by_label(candidates(monkeypatch, context, schema), name)
+def test_fuzzy_typo_and_abbreviation_matching(parquet_source, token, name):
+    session = Session({parquet_source.id: parquet_source})
+    assert session.run('CREATE VIEW users AS SELECT label AS display_name, id FROM data', record=False).ok
+    draft = 'SELECT u.' + token + ' FROM users u ORDER BY id'
+    result = engine.complete(draft, len('SELECT u.' + token), session.schema, dialect=session.dialect)
+    assert [item.label for item in result.items] == ['u.' + name]
+    accepted = apply_completion(result, draft, result.items[0])
+    assert accepted == 'SELECT u.display_name FROM users u ORDER BY id'
+    assert session.run(accepted, record=False).rows == [['alpha'], ['beta'], [None]]
 
 
 def test_exact_and_scope_match_precede_history(monkeypatch, schema):
@@ -115,14 +122,16 @@ def test_exact_and_scope_match_precede_history(monkeypatch, schema):
     assert [item.label for item in items[:3]] == ["name", "names", "name_old"]
 
 
-def test_successful_source_usage_breaks_equal_match_ties(monkeypatch, schema):
-    fields = Relation("r", "r", (Field("amount", "numeric", "orders", "amount"),
-                                    Field("active", "boolean", "users", "active")))
-    context = Context(7, 8, "a", clause="select", relations=(fields,))
-    first = candidates(monkeypatch, context, schema, usage={("column", "orders", "amount"): 0})
-    second = candidates(monkeypatch, context, schema, usage={("column", "users", "active"): 0})
-    assert first.items[0].label == "amount"
-    assert second.items[0].label == "active"
+def test_successful_source_usage_breaks_equal_match_ties(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    assert session.run('CREATE VIEW metrics AS SELECT id AS amount, label AS active FROM data', record=False).ok
+    document = 'SELECT m.a FROM metrics m ORDER BY amount'
+    for name, expected in [('amount', [[1], [2], [3]]), ('active', [['alpha'], ['beta'], [None]])]:
+        assert session.run(f'SELECT {name} FROM metrics').ok
+        result = engine.complete(document, len('SELECT m.a'), session.schema, dialect=session.dialect,
+                                 usage=session.completion_usage())
+        assert result.items[0].label == 'm.' + name
+        assert session.run(apply_completion(result, document, result.items[0]), record=False).rows == expected
 
 
 def test_results_bounded_with_large_scoped_snapshot(monkeypatch):

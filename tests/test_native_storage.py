@@ -386,6 +386,19 @@ def test_native_pages_history_and_chats_roundtrip(tmp_path):
     assert WorkspaceStore(tmp_path).document == document
 
 
+@pytest.mark.parametrize("bad", [None, "page1", [""], ["  "], [1], [["page1"]], ["page1", "page1"]])
+def test_invalid_open_page_bookmarks_leave_durable_selection_alone(tmp_path, bad):
+    store = WorkspaceStore(tmp_path)
+    doc = workspace(store)
+    state = {"document_id": "page1", "function_draft": None, "active_view": "workspace", "open_pages": ["page1"]}
+    doc["source_workspaces"] = {doc["source"]: state}
+    store.save(doc)
+    state["open_pages"] = bad
+    with pytest.raises(ValueError, match="open pages"):
+        store.save(doc)
+    assert WorkspaceStore(tmp_path).document["source_workspaces"][doc["source"]]["open_pages"] == ["page1"]
+
+
 @pytest.mark.parametrize("location", ["workspace", "page", "history"])
 def test_non_native_dialect_metadata_rejected(tmp_path, location):
     store = WorkspaceStore(tmp_path)

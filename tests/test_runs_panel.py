@@ -1,0 +1,232 @@
+"""Real terminal interactions with the Runs sidebar, without invoking a dbt process."""
+from __future__ import annotations
+
+import asyncio
+import gc
+from dataclasses import replace
+from pathlib import Path
+
+from textual.app import App, ComposeResult
+from textual.widgets import Button, Input, OptionList, Select, Static
+
+from datapug.run_history import RunNode, RunRecord
+from datapug.tui.runs import RunsPanel
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
+from tests.test_dbt_exchange import project
+
+
+class _Capabilities:
+    available = True
+    busy = False
+
+    def can_cancel(self, key):
+        return self.busy and key == 'live'
+
+    def can_repeat(self, key):
+        return key == 'live' and not self.busy
+
+    def can_investigate(self, key, node_id):
+        return key == 'live' and node_id == 'test.shop.orders_key.123456789a' and not self.busy
+
+
+class _Host(App):
+    CSS_PATH = Path(__file__).resolve().parents[1] / 'datapug' / 'tui' / 'app.tcss'
+
+    def __init__(self):
+        super().__init__()
+        self.runs = _Capabilities()
+        self.opened = []
+        self.commands = []
+
+    def compose(self) -> ComposeResult:
+        yield RunsPanel(self)
+
+    def _open_run_node(self, record, node):
+        self.opened.append((record.id, node))
+
+    def action_cancel_dbt_run(self):
+        self.commands.append('cancel')
+
+    def _rerun_dbt(self, key):
+        self.commands.append(('rerun', key))
+
+    def _investigate_run_node(self, key, node_id):
+        self.commands.append(('investigate', key, node_id))
+
+    def action_dbt_selection(self):
+        self.commands.append('custom')
+
+
+def _record(key, *nodes):
+    return RunRecord(key, 'workspace', 'project', 'Build & test', 'local / dev', 1700000000,
+                     nodes={n.unique_id: n for n in nodes}, file='models/orders.sql')
+
+
+def _cell(app, listing, node):
+    """Hit the actual last screen line of a row, not its index as a y coordinate."""
+    index = listing.get_option_index(node.unique_id)
+    x = listing.content_region.x + listing.content_region.width // 2
+    for y in range(listing.content_region.bottom - 1, listing.content_region.y - 1, -1):
+        if app.screen.get_style_at(x, y).meta.get('option') == index:
+            return x - listing.region.x, y - listing.region.y
+    raise AssertionError(f'Expected {node.unique_id} on screen')
+
+
+def test_click_selects_ctrl_click_opens_hit_row_and_enter_opens_selection():
+    async def scenario():
+        app = _Host()
+        model = RunNode('model.shop.orders', 'success', path='models/orders.sql', row=0, revision='a' * 64)
+        test = RunNode('test.shop.orders_key.123456789a', 'fail', 'Check [bold]the key[/] and its upstream model.',
+                       'models/schema.yml', 12, 'b' * 64)
+        unlinked = RunNode('test.shop.other', 'fail', 'models/other.sql:88')
+        record = _record('live', model, test, unlinked)
+        record.messages.append('models/other.sql:88')
+        async with app.run_test(size=(40, 25)) as pilot:
+            app.query_one(RunsPanel).show_runs([record])
+            await pilot.pause()
+            listing = app.query_one('#runs-nodes', OptionList)
+            hit = _cell(app, listing, test)
+            assert await pilot.click(listing, offset=hit)
+            assert listing.highlighted_option.id == test.unique_id and not app.opened
+            assert await pilot.click('#runs-investigate')
+            assert app.commands == [('investigate', record.id, test.unique_id)]
+            assert await pilot.click(listing, offset=_cell(app, listing, model), control=True)
+            assert app.opened == [('live', model)]
+            await pilot.press('down', 'enter')
+            assert app.opened == [('live', model), ('live', test)]
+            await pilot.hover(listing, offset=hit)
+            await pilot.pause()
+            details = str(listing.tooltip)
+            assert test.unique_id in details and 'models/schema.yml:13' in details
+            assert '[bold]the key[/]' in details
+            assert await pilot.click(listing, offset=_cell(app, listing, unlinked), control=True)
+            await pilot.press('enter')
+            assert await pilot.click('#runs-message-text', offset=(2, 0), control=True)
+            assert app.opened == [('live', model), ('live', test)]
+
+    asyncio.run(scenario())
+
+
+def test_progress_preserves_live_selection_and_an_unrelated_historical_view():
+    async def scenario():
+        app = _Host()
+        app.runs.busy = True
+        nodes = [RunNode(f'model.shop.orders_{i}', 'running') for i in range(35)]
+        live = _record('live', *nodes)
+        old_node = RunNode('model.shop.previous', 'success', path='models/previous.sql', revision='c' * 64)
+        old = replace(_record('old', old_node), status='success', messages=['Previous output.'])
+        async with app.run_test(size=(38, 18)) as pilot:
+            panel = app.query_one(RunsPanel)
+            listing = app.query_one('#runs-nodes', OptionList)
+            picker = app.query_one('#runs-history', Select)
+            caption = picker.query_one('#runs-history-caption', Static)
+            assert not caption.is_on_screen
+            panel.show_runs([live, old])
+            await pilot.pause()
+            listing.focus()
+            await pilot.press('end')
+            await pilot.pause()
+            picked = listing.highlighted_option
+            before = listing.scroll_y
+            passed = replace(nodes[0], status='pass')
+            live.nodes[passed.unique_id] = passed
+            panel.progress(live, node=passed)
+            new = RunNode('test.shop.fresh', 'running')
+            live.nodes[new.unique_id] = new
+            panel.progress(live, node=new)
+            await pilot.pause()
+            assert listing.has_focus and listing.highlighted_option is picked
+            assert before > 0 and listing.scroll_y == before
+            assert [o.id for o in listing.options] == [n.unique_id for n in [*nodes, new]]
+            assert 'Pass' in str(listing.get_option(passed.unique_id).prompt)
+
+            assert await pilot.click(caption)
+            assert picker.expanded
+            await pilot.press('end', 'enter')
+            assert picker.value == old.id
+            await pilot.pause()
+            listing.focus()
+            old_row = listing.highlighted_option
+            failed = replace(new, status='fail', reason='Check the test definition.')
+            live.nodes[new.unique_id] = failed
+            panel.progress(live, node=failed)
+            live.messages.append('Live output.')
+            panel.progress(live, message='Live output.')
+            app.runs.busy = False
+            live.status, live.finished, live.exit_code = 'failed', live.started + 7, 1
+            panel.show_runs([live, old])
+            await pilot.pause()
+            assert picker.value == old.id and listing.has_focus and listing.highlighted_option is old_row
+            assert [o.id for o in listing.options] == [old_node.unique_id]
+            assert app.query_one('#runs-message-text', Static).content == 'Previous output.'
+            await pilot.press('enter')
+            assert app.opened == [(old.id, old_node)]
+
+            picker.value = live.id
+            await pilot.pause()
+            assert [o.id for o in listing.options] == list(live.nodes)
+            assert 'Fail' in str(listing.get_option(new.unique_id).prompt)
+            assert app.query_one('#runs-message-text', Static).content == 'Live output.'
+            assert await pilot.click('#runs-rerun')
+            assert app.commands == [('rerun', live.id)]
+
+    asyncio.run(scenario())
+
+
+def test_active_cancel_and_replacing_or_closing_inline_configuration():
+    async def scenario():
+        app = _Host()
+        async with app.run_test(size=(34, 18)) as pilot:
+            panel = app.query_one(RunsPanel)
+            assert await pilot.click('#runs-selection')
+            assert app.commands == ['custom']
+            panel.configure(Input(id='selector', value='first'))
+            await pilot.pause()
+            panel.configure(Input(id='selector', value='second'))
+            panel.configure(Input(id='selector', value='last'))
+            await pilot.pause()
+            field = app.query_one('#selector', Input)
+            assert field.value == 'last' and len(app.query('#selector')) == 1
+            field.focus()
+            await pilot.press('escape')
+            assert not app.query('#selector') and app.query_one('#runs-selection', Button).has_focus
+            app.runs.busy = True
+            panel.show_runs([_record('live')])
+            await pilot.pause()
+            assert app.query_one('#runs-selection', Button).disabled
+            assert await pilot.click('#runs-cancel')
+            assert app.commands == ['custom', 'cancel']
+
+    asyncio.run(scenario())
+
+
+def test_superseded_history_loads_and_shutdown_do_not_leak_coroutines(tmp_path, parquet_source, recwarn):
+    async def scenario():
+        app = DataPugApp(Session({parquet_source.id: parquet_source}))
+        roots = []
+        for name in ('first', 'latest'):
+            folder = tmp_path / name
+            folder.mkdir()
+            home = project(folder)
+            roots.append(str(home))
+            app.runs.store.save(RunRecord(name, app.session.source_key(), str(home), 'Build & test',
+                                          'dev', 1.0, status='success', finished=2.0, exit_code=0))
+        async with app.run_test() as pilot:
+            assert app.set_dbt_enabled(True)
+            # No await between switches: the first history task cannot have started.
+            assert app.set_dbt_project_dir(roots[0])
+            assert app.set_dbt_project_dir(roots[1])
+            await pilot.press('alt+3')
+            await app.workers.wait_for_complete()
+            picker = app.runs_panel.query_one('#runs-history', Select)
+            assert picker.is_on_screen and picker.value == 'latest'
+            assert [record.id for record in app.runs.records] == ['latest']
+            assert app.set_dbt_project_dir(roots[0])
+            assert app.set_dbt_project_dir(roots[1])
+            app.exit()
+
+    asyncio.run(scenario())
+    gc.collect()  # Release any references retained by the closed Textual message pumps.
+    assert not [w.message for w in recwarn if issubclass(w.category, RuntimeWarning)
+                and 'WorkspaceRuns.sync' in str(w.message) and 'was never awaited' in str(w.message)]

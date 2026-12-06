@@ -937,6 +937,12 @@ def _workspace_document(value: object) -> dict:
             workspace.setdefault("dbt_target_override", "")
             workspace.setdefault("dbt_runtime_path", "")
             workspace.setdefault("dbt_sources_path", "")
+            if "open_pages" in workspace:
+                workspace_fields.add("open_pages")
+                opened = workspace["open_pages"]
+                if (not isinstance(opened, list) or any(not isinstance(key, str) or not key.strip() for key in opened)
+                        or len(opened) != len(set(opened))):
+                    raise ValueError("invalid source workspace open pages")
             if "query_timeout_seconds" in workspace:
                 workspace_fields.add("query_timeout_seconds")
                 validate_query_timeout(workspace["query_timeout_seconds"])
@@ -1094,11 +1100,17 @@ def _merge_state(base, local, remote, label):
     # Navigation is a bookmark, not a competing draft. The last change wins.
     before = {"function_draft": None, "dbt_project_dir": "", "dbt_profiles_path": "", "dbt_enabled": False,
               "dbt_target_override": "", "dbt_runtime_path": "", "dbt_sources_path": ""} if base is _ABSENT else base
-    navigation = ("active_view", "document_id")
+    navigation = ("active_view", "document_id", "open_pages")
     def work(record):
         return {k: v for k, v in record.items() if k not in navigation}
     state = _merge_records(work(before), work(local), work(remote), label)
-    state.update({k: local[k] if local[k] != before.get(k) else remote[k] for k in navigation})
+    view = local if local["active_view"] != before.get("active_view") else remote
+    state["active_view"] = view["active_view"]
+    # Selection and its open stack are one bookmark; never mix two writers' navigation.
+    bookmark = local if any(local.get(k) != before.get(k) for k in ("document_id", "open_pages")) else remote
+    state["document_id"] = bookmark["document_id"]
+    if "open_pages" in bookmark:
+        state["open_pages"] = bookmark["open_pages"]
     return state
 
 
@@ -1185,18 +1197,28 @@ def _merge_workspace(base, local, remote, recovered):
         selection = remote  # another session deleted the local selection
     for key in ("source", "dialect", "document_id", "cursor", "document", "active_view", "explorer_tab"):
         result[key] = selection[key]
-    page = merged_pages.get(result["document_id"])
-    if page is not None:
-        result.update({k: page[k] for k in ("document", "cursor", "source", "dialect")})
-    elif result["document_id"] in before:
+    state = result["source_workspaces"].get(result["source"])
+    explicit = state is not None and "open_pages" in state
+    page = merged_pages.get(state["document_id"] if explicit else result["document_id"])
+    if explicit:
+        if page is None or page["source"] != result["source"]:
+            page = next((p for key in reversed(state["open_pages"])
+                         if (p := merged_pages.get(key)) and p["source"] == result["source"]), None)
+        result["document_id"] = page["id"] if page else ""
+        if page is None:
+            result.update(document=None, cursor=[0, 0])
+            result["source_workspaces"][result["source"]] = {**state, "open_pages": []}
+    elif page is None and result["document_id"] in before:
         replacement = next((p for p in reversed(result["pages"]) if p["source"] == result["source"]), None)
         result.update(document_id=replacement["id"] if replacement else "",
                       document=replacement["document"] if replacement else "",
                       cursor=replacement["cursor"] if replacement else [0, 0])
-    elif not local["pages"] and not remote["pages"]:
+    elif page is None and not local["pages"] and not remote["pages"]:
         # Older workspaces can still carry a query in the top-level record only.
         keys = ("source", "dialect", "document_id", "cursor", "document")
         result.update(_choose(*({k: doc[k] for k in keys} for doc in (base, local, remote)), "query draft"))
+    if page is not None:
+        result.update({k: page[k] for k in ("document", "cursor", "source", "dialect")})
     state = result["source_workspaces"].get(result["source"])
     if state is not None:
         result["source_workspaces"][result["source"]] = {
@@ -1209,8 +1231,15 @@ def _merge_workspace(base, local, remote, recovered):
 
 
 def _redirect_bookmarks(states, redirected):
-    return {key: {**state, "document_id": redirected[state["document_id"]]}
-            if state["document_id"] in redirected else state for key, state in states.items()}
+    result = {}
+    for key, state in states.items():
+        updated = state
+        if state["document_id"] in redirected:
+            updated = {**state, "document_id": redirected[state["document_id"]]}
+        if any(page in redirected for page in state.get("open_pages", ())):
+            updated = {**updated, "open_pages": [redirected.get(page, page) for page in state["open_pages"]]}
+        result[key] = updated
+    return result
 
 
 def _empty_workspace() -> dict:

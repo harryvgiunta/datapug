@@ -25,7 +25,13 @@ uv sync --locked
 uv run datapug
 ```
 
-For a pull request, push a branch to your fork. Use a restricted role in an isolated database; manual SQL can change data and schema.
+## Branch workflow
+
+Use `dev` as the integration branch. Commit, merge topic branches, and push to `dev` after running the targeted tests for the change. Do not run the full suite for routine development pushes.
+
+`main` is protected: no direct pushes, force pushes, or deletion. Open a `dev` to `main` pull request only when the maintainer explicitly asks. After the PR merges, GitHub Actions runs the full suite on the merged `main` commit. Release tags retain their own verification before publication.
+
+Use a restricted role in an isolated database; manual SQL can change data and schema.
 
 ## Verification
 
@@ -50,6 +56,7 @@ The benchmark reports time to the visible suggestion or diagnostic, plus wrong s
 
 - **Default suite:** Python 3.13, `uv sync --locked`, and `uv run --locked pytest -q`. Tests use temporary Parquet files and a local D1 HTTP test harness, not Cloudflare or live AI credentials.
 - **PostgreSQL:** CI builds the pinned 18.7 server and checks `server_version_num = 180007` before running PostgreSQL tests. **Windows** also checks case-insensitive paths, junctions, and workspace locking.
+- **SQLite example:** Windows CI opens a generated Pagila project with fresh workspace settings and runs the editor against the pinned SQLite dbt adapter. To run the same test locally after using the adapter once, set `DATAPUG_TEST_SQLITE_DBT=1` and run `uv run --locked pytest -q tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file`.
 - **AI transport types:** To run the same type check as CI:
 
   ```sh

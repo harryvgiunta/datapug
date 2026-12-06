@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
-from textual.widgets import Button, DataTable, Select, Static
+from textual.widgets import Button, DataTable, OptionList, Select, Static
 
 from datapug import dbt_run as dbt
 from datapug.dbt import DbtError
@@ -22,7 +22,6 @@ from datapug.dbt_setup import _profile
 from datapug.engine import DataSource, execute_sql
 from datapug.sql import relation_name
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen
 from datapug.tui.dbt_investigation import InvestigationScreen
 from datapug.tui.session import Session
 from tests.test_dbt_run import _CURRENT, _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
@@ -184,13 +183,42 @@ def test_compiled_relationship_cte_and_redacted_bounded_summary(tmp_path):
     assert all(word in summary for word in ("relationships", "model.demo.accounts", "demo/dev", "47", "24+ extra", "25+ null", "not exact", _CURRENT))
 
 
+async def completed_run(app, pilot, *, previous=None, timeout=5):
+    async with asyncio.timeout(timeout):
+        while app.runs.busy or not (records := app.runs.records) or records[0].id == previous:
+            await pilot.pause(.02)
+    await pilot.pause()
+    assert app.screen is app.screen_stack[0] and app.runs_panel.is_on_screen
+    return records[0]
+
+
+async def click_run_node(app, pilot, unique_id, *, control=False):
+    nodes = app.runs_panel.query_one("#runs-nodes", OptionList)
+    index = nodes.get_option_index(unique_id)
+    # Hit a painted row, including when the preceding node wraps in the dock.
+    x = nodes.content_region.x + 1
+    y = next(y for y in range(nodes.content_region.y, nodes.content_region.bottom)
+             if app.screen.get_style_at(x, y).meta.get("option") == index)
+    assert await pilot.click(nodes, offset=(x - nodes.region.x, y - nodes.region.y), control=control)
+    await pilot.pause()
+
+
 async def open_report(pilot, app, run, result):
     app.set_dbt_enabled(True)
     app.set_dbt_project_dir(str(run.root), target_settings=DbtTargetSettings(str(run.root)))
-    app._show_dbt_run(None, completed=(run, result))
-    await pilot.pause()
-    assert isinstance(app.screen, DbtRunScreen)
-    assert await pilot.click("#dbt-investigate")
+    await app.workers.wait_for_complete()  # Resolve the displayed target before submitting the run.
+
+    async def execute(plan, progress=None, *, node_progress=None):
+        assert plan is run
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dbt.DbtRun, "execute", execute)
+        app._launch_dbt(lambda _: run, label="Build")
+        record = await completed_run(app, pilot)
+    assert record.status == "failed" and record.exit_code == 1
+    await click_run_node(app, pilot, TEST_ID)
+    assert await pilot.click("#runs-investigate")
     await pilot.pause()
     assert isinstance(app.screen, InvestigationScreen)
     return app.screen
@@ -207,7 +235,35 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
         assert await pilot.click("#invest-copy")
         assert "No row inspection captured" in app.clipboard and "private_arg" not in app.clipboard
         await pilot.press("escape")
-        assert isinstance(app.screen, DbtRunScreen) and not session.history
+        assert app.screen is app.screen_stack[0] and app.runs_panel.is_on_screen and not session.history
+        run_id = app.runs.records[0].id
+
+    restored = DataPugApp(Session(data_dir=tmp_path / "state"))
+    async with restored.run_test(size=(140, 50)) as pilot:
+        restored.show_runs()
+        await restored.workers.wait_for_complete()
+        await pilot.pause()
+        record, = restored.runs.records
+        assert record.id == run_id and not restored.runs.can_repeat(run_id)
+        restored.open_dbt_file(str(run.root), "models/orders.sql")
+        await pilot.pause()
+        await click_run_node(restored, pilot, TEST_ID)
+        inspect = restored.runs_panel.query_one("#runs-investigate", Button)
+        assert inspect.disabled or not inspect.display
+        assert restored._dbt_file["path"] == "models/orders.sql"
+        await click_run_node(restored, pilot, TEST_ID, control=True)
+        definition = record.nodes[TEST_ID]
+        assert restored._dbt_file["path"] == definition.path == "models/schema.yml"
+        assert restored.editor.cursor_location[0] == definition.row == 3
+
+        restored.open_dbt_file(str(run.root), "models/orders.sql")
+        path = run.root / definition.path
+        path.write_text("# replaced after the run\n", encoding="utf8")
+        await click_run_node(restored, pilot, TEST_ID, control=True)
+        assert restored._dbt_file["path"] == "models/orders.sql" and restored.editor.text == MODEL
+        path.unlink()
+        await click_run_node(restored, pilot, TEST_ID, control=True)
+        assert restored._dbt_file["path"] == "models/orders.sql" and restored.editor.text == MODEL
 
 
 @pytest.mark.postgres

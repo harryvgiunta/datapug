@@ -1,0 +1,403 @@
+"""Live and saved dbt runs in the workspace sidebar."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
+from itertools import count
+from pathlib import PureWindowsPath
+from typing import TYPE_CHECKING
+
+from rich.text import Text
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.strip import Strip
+from textual.widget import Widget
+from textual.widgets import Button, OptionList, Select, Static
+from textual.widgets.option_list import Option, OptionDoesNotExist
+
+from datapug.run_history import RunNode, RunRecord
+
+if TYPE_CHECKING:
+    from .app import DataPugApp
+
+
+def _location(node: RunNode) -> str:
+    # Treat drive-relative paths and UNC paths as non-local even on POSIX.
+    path = PureWindowsPath(node.path)
+    if not path.name or path.anchor or '..' in path.parts or ':' in node.path:
+        return ''
+    return node.path + (f':{node.row + 1}' if node.row is not None and node.row >= 0 else '')
+
+
+def _name(unique_id: str) -> str:
+    kind, _, rest = unique_id.partition('.')
+    name = rest.partition('.')[2] or unique_id
+    if kind == 'test':
+        # Generic tests end in dbt's generated hash; keep it in the tooltip.
+        base, _, suffix = name.rpartition('.')
+        if base and len(suffix) == 10 and all(char in '0123456789abcdef' for char in suffix):
+            return base
+    return name
+
+
+def _when(record: RunRecord, *, full: bool = False) -> str:
+    try:
+        local = datetime.fromtimestamp(record.started)
+    except (OSError, OverflowError, ValueError):
+        # Some valid journal dates exceed the Windows localtime range.
+        local = datetime(1970, 1, 1) + timedelta(seconds=int(record.started))
+    return local.strftime('%Y-%m-%d %H:%M:%S' if full else '%m-%d %H:%M')
+
+
+class _Row(Option):
+    stamps = count(1)
+
+    def __init__(self, node: RunNode, prompt: Text) -> None:
+        super().__init__(prompt, id=node.unique_id)
+        self.node = node
+        self.stamp = next(self.stamps)
+
+
+class _Nodes(OptionList):
+    """Identify the painted row, including trailing cells and wrapped diagnostics."""
+
+    def __init__(self, activate: Callable[[RunNode], None]) -> None:
+        super().__init__(id='runs-nodes', markup=False, compact=True)
+        self._activate = activate
+        self._pressed_stamp: int | None = None
+
+    def action_select(self) -> None:
+        row = self.highlighted_option
+        if isinstance(row, _Row):
+            self._activate(row.node)
+
+    def render_line(self, y: int) -> Strip:
+        strip = super().render_line(y)
+        first = next(iter(strip), None)
+        index = first.style.meta.get('option') if first and first.style else None
+        if index is not None:
+            row = self.get_option_at_index(index)
+            if isinstance(row, _Row):
+                return strip.apply_meta({'run_row': row.stamp})
+        return strip
+
+    def _hit(self, event: events.MouseEvent) -> _Row | None:
+        meta = event.style.meta
+        index = meta.get('option')
+        if isinstance(index, int) and 0 <= index < self.option_count:
+            row = self.get_option_at_index(index)
+            if isinstance(row, _Row) and meta.get('run_row') == row.stamp:
+                return row
+        return None
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        row = self._hit(event)
+        self._pressed_stamp = row.stamp if row else None
+
+    def on_click(self, event: events.Click) -> None:
+        # OptionList normally treats even an ordinary click as activation.
+        event.prevent_default()
+        event.stop()
+        row = self._hit(event)
+        if row is not None and row.stamp == self._pressed_stamp and event.button == 1:
+            self.highlighted = self.get_option_index(row.node.unique_id)
+            if event.ctrl:
+                self.action_select()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        row = self._hit(event)
+        if row is None:
+            self.tooltip = None
+            return
+        node = row.node
+        location = _location(node)
+        details = [node.unique_id, node.status]
+        if location:
+            details.append(location)
+        if node.reason:
+            details.append(node.reason)
+        if location and node.revision:
+            details.append('Ctrl+click or Enter to open')
+        tip = Content('\n'.join(details))
+        if self.tooltip != tip:
+            self.tooltip = tip
+
+    def on_leave(self) -> None:
+        self.tooltip = None
+
+
+class RunsPanel(Vertical):
+    COMPONENT_CLASSES = {'runs--good', 'runs--bad', 'runs--muted', 'runs--live', 'runs--warn'}
+    DEFAULT_CSS = '''
+    RunsPanel { height: 1fr; background: $surface; }
+    RunsPanel > #runs-view, RunsPanel > #runs-config { height: 1fr; }
+    RunsPanel > #runs-config { display: none; }
+    RunsPanel #runs-history { height: 1; }
+    RunsPanel #runs-history-caption { width: auto; margin-right: 1; color: $text-muted; }
+    RunsPanel #runs-history SelectCurrent Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    RunsPanel #runs-history:focus SelectCurrent { background: $primary 18%; }
+    RunsPanel #runs-summary { height: auto; max-height: 3; padding: 0 1; color: $text-muted; }
+    RunsPanel #runs-messages { height: auto; max-height: 4; padding: 0 1; background: $background; color: $text-muted; scrollbar-size-vertical: 1; }
+    RunsPanel #runs-messages.solo { height: 1fr; max-height: 100%; }
+    RunsPanel #runs-nodes { height: 1fr; padding: 0; border: none; background: $surface; scrollbar-size: 1 1; }
+    RunsPanel #runs-nodes > .option-list--option { padding: 0 1; }
+    RunsPanel #runs-nodes > .option-list--option-highlighted { background: $primary 16%; color: $text; }
+    RunsPanel #runs-nodes:focus > .option-list--option-highlighted { background: $primary 32%; }
+    RunsPanel #runs-actions { dock: bottom; height: 1; background: $panel; }
+    RunsPanel #runs-actions Button { height: 1; width: 1fr; min-width: 1; padding: 0; border: none; }
+    RunsPanel > .runs--good { color: $success; }
+    RunsPanel > .runs--bad { color: $error; }
+    RunsPanel > .runs--warn { color: $warning; }
+    RunsPanel > .runs--live { color: $accent; }
+    RunsPanel > .runs--muted { color: $text-muted; }
+    '''
+    BINDINGS = [Binding('escape', 'close_config', 'Close selection', show=False),
+                Binding('ctrl+r', 'rerun', 'Rerun', show=False)]
+
+    def __init__(self, ide: DataPugApp, *, id: str = 'runs-panel') -> None:
+        super().__init__(id=id)
+        self.ide = ide
+        self._records: dict[str, RunRecord] = {}
+        self._selected: str | None = None
+        self._shown: str | None = None
+        self._history_entries: tuple[tuple[str, str], ...] = ()
+        self._config: Widget | None = None
+        self._config_pending = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id='runs-view'):
+            yield Select([], prompt='Latest run', id='runs-history', compact=True, tooltip='Run history')
+            yield Static('', id='runs-summary', markup=False)
+            with VerticalScroll(id='runs-messages'):
+                yield Static('', id='runs-message-text', markup=False)
+            yield _Nodes(self._activate)
+            with Horizontal(id='runs-actions'):
+                yield Button('Custom…', id='runs-selection', compact=True, tooltip='Configure a dbt selection')
+                yield Button('Cancel', id='runs-cancel', compact=True, tooltip='Cancel the active dbt run')
+                yield Button('Rerun', id='runs-rerun', compact=True, tooltip='Repeat this invocation')
+                yield Button('Investigate', id='runs-investigate', compact=True, tooltip='Inspect this failed test')
+        yield Vertical(id='runs-config')
+
+    def on_mount(self) -> None:
+        self.query_one('#runs-history SelectCurrent').mount(Static('Run:', id='runs-history-caption'), before=0)
+        self._draw_history()
+        if self._config is not None:
+            self._schedule_config()
+
+    def show_runs(self, records: Iterable[RunRecord], *, select: str | None = None) -> None:
+        self._records = {record.id: record for record in records}
+        if select in self._records:
+            self._selected = select
+        elif self._selected not in self._records:
+            self._selected = next(iter(self._records), None)
+        if self.is_mounted:
+            self._draw_history()
+
+    def _draw_history(self) -> None:
+        picker = self.query_one('#runs-history', Select)
+        entries = tuple((' · '.join(filter(None, (_when(r), r.label, PureWindowsPath(r.file).name))), r.id)
+                        for r in self._records.values())
+        with picker.prevent(Select.Changed):
+            if entries != self._history_entries:
+                self._history_entries = entries
+                picker.set_options((Text(label), key) for label, key in entries)
+            picker.value = self._selected if self._selected is not None else Select.NULL
+        picker.display = bool(self._records)
+        self._draw_record()
+
+    @on(Select.Changed, '#runs-history')
+    def _choose(self, event: Select.Changed) -> None:
+        event.stop()
+        if event.value != event.select.value:
+            return
+        key = event.select.selection or next(iter(self._records), None)
+        if key is not None and key in self._records:
+            if event.value == Select.NULL:
+                event.select.value = key
+            if self._selected != key:
+                self._selected = key
+                self._draw_record()
+
+    def _status(self, status: str) -> Text:
+        word = status.casefold()
+        if word in {'success', 'succeeded', 'completed', 'passed', 'pass'}:
+            tone = 'good'
+        elif word in {'failed', 'fail', 'error', 'runtime error'}:
+            tone = 'bad'
+        elif word in {'warn', 'warning', 'cancelled', 'canceled', 'interrupted'}:
+            tone = 'warn'
+        elif word in {'running', 'started', 'preparing', 'compiling'}:
+            tone = 'live'
+        else:
+            tone = 'muted'
+        return Text.assemble((status.capitalize(), self.get_component_rich_style('runs--' + tone, partial=True)))
+
+    def _prompt(self, node: RunNode) -> Text:
+        text = self._status(node.status)
+        text.append('  ' + _name(node.unique_id))
+        if node.reason:
+            detail = ' '.join(node.reason.split())
+            text.append('\n  ' + (detail if len(detail) <= 160 else detail[:159] + '…'), style='dim')
+        return text
+
+    def _upsert(self, listing: _Nodes, node: RunNode) -> None:
+        try:
+            row = listing.get_option(node.unique_id)
+        except OptionDoesNotExist:
+            listing.add_option(_Row(node, self._prompt(node)))
+            if listing.highlighted is None:
+                listing.highlighted = 0
+        else:
+            if isinstance(row, _Row) and row.node != node:
+                row.node = node
+                row.stamp = next(_Row.stamps)
+                listing.replace_option_prompt(node.unique_id, self._prompt(node))
+                listing.tooltip = None
+
+    def _draw_record(self) -> None:
+        record = self._records.get(self._selected or '')
+        listing = self.query_one('#runs-nodes', _Nodes)
+        log = self.query_one('#runs-messages', VerticalScroll)
+        summary = self.query_one('#runs-summary', Static)
+        changed = self._shown != self._selected
+        self._shown = self._selected
+        if changed:
+            listing.clear_options()
+            listing.tooltip = None
+        if record is None:
+            summary.update('No runs in this project.')
+        else:
+            self.query_one('#runs-history', Select).tooltip = Content('\n'.join(filter(None, (
+                record.label, record.file, _when(record, full=True)))))
+            text = self._status(record.status)
+            if record.target:
+                text.append(' · ' + record.target)
+            if record.exit_code not in (None, 0):
+                text.append(f' · exit {record.exit_code}')
+            if record.finished is not None:
+                elapsed = max(0, int(record.finished - record.started))
+                text.append(f' · {elapsed // 60}m {elapsed % 60}s' if elapsed >= 60 else f' · {elapsed}s', style='dim')
+            summary.update(text)
+            if changed:
+                listing.add_options(_Row(n, self._prompt(n)) for n in record.nodes.values())
+                if listing.option_count:
+                    listing.highlighted = 0
+            else:
+                for row in tuple(listing.options):
+                    if row.id is not None and row.id not in record.nodes:
+                        listing.remove_option(row.id)
+                for node in record.nodes.values():
+                    self._upsert(listing, node)
+        self._messages(record)
+        if changed:
+            log.anchor()
+        self._output_layout(record)
+        self._controls()
+
+    def _messages(self, record: RunRecord | None) -> None:
+        body = self.query_one('#runs-message-text', Static)
+        text = '\n'.join(record.messages) if record else ''
+        if body.content != text:
+            body.update(text)
+
+    def _output_layout(self, record: RunRecord | None) -> None:
+        listing = self.query_one('#runs-nodes', _Nodes)
+        log = self.query_one('#runs-messages', VerticalScroll)
+        listing.display = bool(listing.option_count)
+        log.display = bool(record and record.messages)
+        log.set_class(not listing.option_count, 'solo')
+
+    def progress(self, record: RunRecord, *, node: RunNode | None = None, message: str = '') -> None:
+        if record.id not in self._records:
+            return
+        self._records[record.id] = record
+        if self._selected != record.id or not self.is_mounted:
+            return
+        if node is not None:
+            self._upsert(self.query_one('#runs-nodes', _Nodes), node)
+        if message:
+            self._messages(record)
+        self._output_layout(record)
+
+    def action_rerun(self) -> None:
+        if self._config is None and self._selected and self.ide.runs.can_repeat(self._selected):
+            self.ide._rerun_dbt(self._selected)
+
+    def _controls(self) -> None:
+        runs = self.ide.runs
+        key = self._selected
+        row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+        self.query_one('#runs-selection', Button).disabled = not runs.available or runs.busy
+        self.query_one('#runs-cancel', Button).display = bool(key and runs.can_cancel(key))
+        self.query_one('#runs-rerun', Button).display = bool(key and runs.can_repeat(key))
+        self.query_one('#runs-investigate', Button).display = bool(
+            key and row and row.id and runs.can_investigate(key, row.id))
+
+    @on(OptionList.OptionHighlighted, '#runs-nodes')
+    def _highlight(self, event: OptionList.OptionHighlighted) -> None:
+        event.stop()
+        self._controls()
+
+    def _activate(self, node: RunNode) -> None:
+        record = self._records.get(self._selected or '')
+        if record and record.nodes.get(node.unique_id) == node and node.revision and _location(node):
+            self.ide._open_run_node(record, node)
+
+    @on(Button.Pressed, '#runs-actions Button')
+    def _command(self, event: Button.Pressed) -> None:
+        event.stop()
+        key = self._selected
+        runs = self.ide.runs
+        match event.button.id:
+            case 'runs-selection' if runs.available and not runs.busy:
+                self.ide.action_dbt_selection()
+            case 'runs-cancel' if key and runs.can_cancel(key):
+                self.ide.action_cancel_dbt_run()
+            case 'runs-rerun' if key and runs.can_repeat(key):
+                self.ide._rerun_dbt(key)
+            case 'runs-investigate' if key:
+                row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+                if row and row.id and runs.can_investigate(key, row.id):
+                    self.ide._investigate_run_node(key, row.id)
+
+    def configuring(self, widget: Widget) -> bool:
+        return self._config is widget and self.is_attached
+
+    def configure(self, widget: Widget) -> None:
+        self._config = widget
+        if self.is_mounted:
+            self._schedule_config()
+
+    def close_config(self) -> None:
+        if self._config is not None:
+            self._config = None
+            if self.is_mounted:
+                self._schedule_config()
+
+    def _schedule_config(self) -> None:
+        if not self._config_pending:
+            self._config_pending = True
+            self.call_later(self._apply_config)
+
+    async def _apply_config(self) -> None:
+        host = self.query_one('#runs-config', Vertical)
+        restore_focus = host.has_focus_within
+        await host.remove_children()
+        # A new choice or close may arrive while Textual unmounts the old form.
+        widget = self._config
+        self._config_pending = False
+        host.display = widget is not None
+        self.query_one('#runs-view', Vertical).display = widget is None
+        if widget is not None:
+            await host.mount(widget)
+        elif restore_focus:
+            self.query_one('#runs-selection', Button).focus()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        return self._config is not None if action == 'close_config' else True
+
+    def action_close_config(self) -> None:
+        self.close_config()

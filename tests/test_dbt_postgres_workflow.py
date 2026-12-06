@@ -20,12 +20,13 @@ from textual.widgets.text_area import Selection
 from datapug.engine import add_postgres_source, close_source
 from datapug.sql import relation_name
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunOptionsScreen, DbtRunScreen
+from datapug.tui.dbt import DbtRunOptionsForm
 from datapug.tui.dbt_investigation import InvestigationScreen
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen
 from tests.test_dbt_analysis import feedback_ready
+from tests.test_dbt_investigation import click_run_node, completed_run
 from tests.test_dbt_workspace import select
 from tests.test_intellisense_typing import Trace
 from tests.test_native_tui import async_test
@@ -124,10 +125,11 @@ async def create_project(app, pilot, root, relation):
 
 
 async def build_project(app, pilot, root, expected_status):
+    previous = app.runs.records[0].id if app.runs.records else None
     app.action_dbt_selection()
     await pilot.pause()
-    options = app.screen
-    assert isinstance(options, DbtRunOptionsScreen)
+    assert app.screen is app.screen_stack[0]
+    options = app.runs_panel.query_one(DbtRunOptionsForm)
     options.query_one("#dbt-run-options-select", Input).value = "package:workflow"
     assert await pilot.click("#dbt-run-options-preview")
     async with asyncio.timeout(60):
@@ -136,12 +138,10 @@ async def build_project(app, pilot, root, expected_status):
     directory = options.reviewed.artifact_dir
     assert directory.is_relative_to(root)
     assert await pilot.click("#dbt-run-options-run")
-    async with asyncio.timeout(60):
-        while not isinstance(app.screen, DbtRunScreen) or not app.screen.query_one("#dbt-run-rerun", Button).display:
-            await pilot.pause(.05)
-    report = app.screen
+    record = await completed_run(app, pilot, previous=previous, timeout=60)
     expected_exit = 0 if expected_status == "pass" else 1
-    assert f"Exit {expected_exit} " in str(report.query_one("#dbt-message", Static).content)
+    assert record.exit_code == expected_exit and record.status == ("success" if not expected_exit else "failed")
+    assert record.status in str(app.runs_panel.query_one("#runs-summary", Static).content).lower()
     manifest, results = (json.loads((directory / file).read_text(encoding="utf-8"))
                          for file in ("manifest.json", "run_results.json"))
     meta = manifest["metadata"]
@@ -152,10 +152,11 @@ async def build_project(app, pilot, root, expected_status):
     rows = {row["unique_id"]: row for row in results["results"]}
     assert {key: row["status"] for key, row in rows.items()} == {
         MODEL_ID: "success", STAGING_ID: "success", TEST_ID: expected_status}
+    assert {key: node.status for key, node in record.nodes.items()} == {key: row["status"] for key, row in rows.items()}
     assert rows[TEST_ID]["failures"] == (expected_status == "fail")
     assert manifest["nodes"][MODEL_ID]["raw_code"].rstrip() == (root / MODEL).read_text("utf-8").rstrip()
     assert manifest["nodes"][TEST_ID]["depends_on"]["nodes"] == [MODEL_ID]
-    return report, invocation
+    return record, invocation
 
 
 @pytest.mark.postgres
@@ -189,9 +190,10 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
                 await pilot.pause(.05)
 
         report, first = await build_project(app, pilot, root, "fail")
-        nodes = report.query_one("#dbt-run-nodes", OptionList)
-        assert TEST_ID in str(nodes.get_option_at_index(nodes.highlighted).prompt)
-        assert await pilot.click("#dbt-investigate")
+        await click_run_node(app, pilot, TEST_ID)
+        nodes = app.runs_panel.query_one("#runs-nodes", OptionList)
+        assert nodes.get_option_at_index(nodes.highlighted).id == TEST_ID
+        assert await pilot.click("#runs-investigate")
         await pilot.pause()
         investigation = app.screen
         assert isinstance(investigation, InvestigationScreen)
@@ -214,9 +216,8 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
         assert 0 <= x < 79 and 0 <= y < 24 and investigation.get_widget_at(x, y)[0] is grid
         await pilot.resize_terminal(138, 48)
         await pilot.press("escape")
-        assert app.screen is report
-        nodes.focus()
-        await pilot.press("enter")
+        assert app.screen is app.screen_stack[0] and app.runs_panel.is_on_screen
+        await click_run_node(app, pilot, TEST_ID, control=True)
         assert editor.text == (root / "tests/valid_row_count.sql").read_text("utf-8")
 
         await select(tree, pilot, ("file", MODEL))
@@ -230,7 +231,8 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
         async with asyncio.timeout(5):
             while (root / MODEL).read_text("utf-8") != fixed:
                 await pilot.pause(.05)
-        _, second = await build_project(app, pilot, root, "pass")
+        rebuilt, second = await build_project(app, pilot, root, "pass")
         assert second != first and not session.history
+        assert [item.id for item in app.runs.records] == [rebuilt.id, report.id]
         summary = sql.Identifier(source.default_schema, "workflow_row_count")
         assert source.con.execute(sql.SQL("SELECT row_count FROM {}").format(summary)).fetchall() == [(37,)]

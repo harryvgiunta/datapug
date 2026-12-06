@@ -1,4 +1,5 @@
 """Live diagnostics belong to authored SQL cells, not SQL text or Run results."""
+import asyncio
 import os
 import socket
 import sys
@@ -7,7 +8,6 @@ from types import SimpleNamespace
 from textual.widgets.text_area import Selection
 
 from datapug.ai import sql_completion
-from datapug.dbt_analysis import Diagnostic, Insight
 from datapug.tui.app import DataPugApp
 from datapug.tui.diagnostic_style import supports_undercurl
 from datapug.tui.query_editor import RelationHover
@@ -110,45 +110,53 @@ async def test_full_command_offsets_survive_crlf_wrap_tabs_and_folding():
 
 
 @pilot_test
-async def test_compositor_serializes_curved_error_without_changing_sql_ink_or_selection(monkeypatch):
+async def test_compositor_serializes_curved_error_without_changing_sql_ink_or_selection(monkeypatch, parquet_source):
     # Pilot's driver is deliberately headless: simulate only the terminal capability.
     monkeypatch.setattr('datapug.tui.query_editor.supports_undercurl', lambda app: True)
-    app = DataPugApp(Session())
+    session = Session({parquet_source.id: parquet_source})
+    session.update_settings(intellisense=False)
+    app = DataPugApp(session)
     async with app.run_test(size=(140, 48)) as pilot:
         editor = app.editor
-        sql = 'SELECT 1 + 2'
-        editor.load_text(sql)
+        clean = 'SELECT id FROM data a'
+        field = clean.index('id')
+        editor.load_text(clean)
         editor.focus()
-        await feedback_ready(app, pilot)
-        one, two = sql.index('1'), sql.index('2')
         editor.move_cursor((0, 0))
-        before = rendered_at(editor, (0, one)).style
-        problem = Diagnostic(one, one + 1, 'Error on the literal', 'SQL')
-        warning = Diagnostic(two, two + 1, 'Warning on the other literal', 'SQL', 'warning')
-        insight = Insight(one, one + 1, 'An integer', 'Integer literal', note='Literal type: integer')
-        editor.set_dbt_feedback((problem, warning), (insight,))
-        await pilot.pause()
-        marked = rendered_at(editor, (0, one)).style
+        await feedback_ready(app, pilot)
+        before = rendered_at(editor, (0, field)).style
+        assert not before.underline
+
+        sql = clean + ' JOIN data b ON a.id = b.label'
+        editor.load_text(sql)
+        await feedback_ready(app, pilot)
+        marked = rendered_at(editor, (0, field)).style
         assert marked.underline and marked.color == before.color and marked.bgcolor == before.bgcolor
-        warned = rendered_at(editor, (0, two)).style
+        warned = rendered_at(editor, (0, sql.index('label'))).style
         assert warned.underline and warned.color == editor.get_component_rich_style('query--warning', partial=True).color
         rgb = editor.get_component_styles('query--error').color
         sgr = f'\x1b[4:3;58:2::{rgb.r}:{rgb.g}:{rgb.b}m'
         frame = app.screen._compositor.render_full_update().render_segments(app.console)
-        assert frame.count(sgr) == 1 and sgr + '1\x1b[0m' in frame
+        assert frame.count(sgr) == 1 and sgr + 'id\x1b[0m' in frame
         assert '\x1b' not in editor.render_line(0).text
         assert '4:3;58:' not in app.export_screenshot()
 
         popup = editor.parent.query_one(RelationHover)
-        await pilot.hover(editor, offset=cell(editor, one))
-        await pilot.pause()
-        assert popup.display and popup.insight == insight and popup.problem == problem
-        assert problem.message in popup._body.content.plain and insight.note in popup._body.content.plain
-        editor.selection = Selection((0, one + 1), (0, one))
+        assert await pilot.hover(editor, offset=cell(editor, field))
+        async with asyncio.timeout(5):
+            while not popup.display:
+                await pilot.pause()
+        assert popup.problem is not None and popup.insight is not None
+        assert (popup.problem.start, popup.problem.end, popup.problem.severity) == (field, field + 2, 'error')
+        assert 'ambiguous' in popup.problem.message.casefold()
+        assert popup.insight.title == 'id' and 'ambiguous' in popup.insight.note.casefold()
+        reason, note = popup.problem.message, popup.insight.note
+        assert reason in popup._body.content.plain and note in popup._body.content.plain
+        editor.selection = Selection((0, field + 2), (0, field))
         await pilot.press('f9')
-        assert popup.display and problem.message in popup._body.content.plain
-        assert editor.selected_text == '1' and editor.text == sql and editor.has_focus
-        assert rendered_at(editor, (0, one)).style.underline
+        assert popup.display and reason in popup._body.content.plain and note in popup._body.content.plain
+        assert editor.selected_text == 'id' and editor.text == sql and editor.has_focus
+        assert rendered_at(editor, (0, field)).style.underline
         await pilot.press('escape')
         editor.load_text('SELECT 2')
         assert not popup.display

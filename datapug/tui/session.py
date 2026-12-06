@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -405,6 +405,10 @@ def project_bookmark(root: Path) -> dict[str, str]:
     return {"id": key, "display": f"dbt · {root.name}", "kind": "disconnected", "path": ""}
 
 
+def _empty_selection(state: dict) -> bool:
+    return state.get("open_pages") == [] and not state.get("document_id")
+
+
 class Session:
     """Native SQL workspace with source-scoped history and saved functions."""
 
@@ -462,11 +466,13 @@ class Session:
         self._workspace_revision = 0
         self._written_workspace_revision = -1
         self.workspace = deepcopy(self._workspace.document)
-        if self.workspace["document"] is None:
-            self.workspace["document"] = ""
+        empty = _empty_selection(self.workspace["source_workspaces"].get(self.workspace["source"], {}))
+        if not empty:
+            if self.workspace["document"] is None:
+                self.workspace["document"] = ""
+            self.workspace["document_id"] = self.workspace["document_id"] or uuid4().hex
         self.workspace_error = self._workspace.error
         self._workspace_notice = ""
-        self.workspace["document_id"] = self.workspace["document_id"] or uuid4().hex
         self._history = [HistoryEntry(**entry) for entry in self.workspace["history"]]
         self._source_history: dict[str, list[HistoryEntry]] = {}
         for entry in self._history:
@@ -494,7 +500,7 @@ class Session:
         for source in self.sources.values():
             if source.con is not None:
                 self.cache_source_schema(source)
-        if not self.workspace["pages"]:
+        if not empty and not self.workspace["pages"]:
             seen: set[tuple[str, str, str]] = set()
             for entry in reversed(self._history):
                 if not entry.target:
@@ -553,10 +559,13 @@ class Session:
         state.update(dbt_project_dir=str(root), dbt_enabled=True)
         page = next((item for item in workspace["pages"]
                      if item["source"] == key and item["id"] == state["document_id"]), None)
+        document, page_id, cursor = None, "", [0, 0]
+        if page is not None:
+            document, page_id, cursor = page["document"], page["id"], page["cursor"]
+        elif not _empty_selection(state):
+            document, page_id = "", uuid4().hex
         workspace.update(source=key, dialect=self.dialect, explorer_tab="dbt", active_view="workspace",
-                         document=page["document"] if page else "",
-                         document_id=page["id"] if page else uuid4().hex,
-                         cursor=page["cursor"] if page else [0, 0],
+                         document=document, document_id=page_id, cursor=cursor,
                          function_draft=deepcopy(state["function_draft"]))
         self.pane_visibility["schema"] = True
 
@@ -979,13 +988,43 @@ class Session:
         if default_rows is not None:
             self.default_rows = default_rows
 
+    def open_page_ids(self) -> list[str]:
+        """Return this source's open drafts, least recently active first."""
+        workspace = self.workspace
+        source = self.source_key()
+        state = workspace["source_workspaces"].get(source, {})
+        if "open_pages" in state:
+            if not state["open_pages"]:
+                return []
+            valid = {p["id"] for p in workspace["pages"] if p["source"] == source}
+            return [key for key in state["open_pages"] if key in valid]
+
+        selected = state.get("document_id")
+        active = None
+        pinned = []
+        for page in workspace["pages"]:
+            if page["id"] == selected:
+                active = page
+            elif page["source"] == source and page.get("pinned"):
+                pinned.append(page["id"])
+        if active is not None:
+            if active["source"] == source and any(active.get(field) for field in
+                                                  ("document", "dbt_file", "title", "description", "pinned")):
+                pinned.append(active["id"])
+        elif (selected and source == workspace["source"] and selected == workspace["document_id"]
+              and workspace["document"]):
+            # A legacy draft may exist only in the top-level editor snapshot.
+            pinned.append(selected)
+        return pinned
+
     def save_workspace(self, **changes) -> None:
         self.stage_workspace(**changes)
         self.flush_workspace()
 
     def stage_workspace(self, *, dbt_views: dict[str, str | bool] | None = None,
                         dbt_file: dict[str, str] | None = None,
-                        page_details: dict[str, str] | None = None, **changes) -> None:
+                        open_pages: list[str] | None = None,
+                        page_details: Mapping[str, str | bool] | None = None, **changes) -> None:
         """Publish a new in-memory snapshot without waiting for the disk writer."""
         with self._workspace_lock:
             document = {**self.workspace, **deepcopy(changes)}
@@ -1009,6 +1048,8 @@ class Session:
             })
             state["document_id"] = document["document_id"]
             state["active_view"] = document["active_view"]
+            if open_pages is not None:
+                state["open_pages"] = open_pages.copy()
             if "function_draft" in changes:
                 draft = document["function_draft"]
                 key = draft["source"] if draft is not None else document["source"]

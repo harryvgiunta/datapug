@@ -8,17 +8,18 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from textual.app import App
-from textual.widgets import Button, TextArea
+from textual.widgets import Button, Select, TextArea
 
 from datapug.engine import EngineError, refresh_source_schema, transaction_open
 from datapug.engine.pg_workload import (
     INDEX_LIMIT, SHAPE_LIMIT, Evidence, Index, Shape, Table, _estimate, collect_workload,
 )
 from datapug.sql import relation_name
+from datapug.tui.app import DataPugApp
 from datapug.tui.pg_workload import PgWorkloadScreen, format_evidence
 from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
+from tests.toolbar_support import choose_action
 
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -183,37 +184,67 @@ def test_truncated_inventory_never_looks_complete(postgres_source):
     assert len(t.indexes) == INDEX_LIMIT and t.indexes_cut
 
 
-def test_screen_collects_only_after_authorization_and_discards_on_edit(parquet_source, tmp_path, monkeypatch):
-    # Host the real modal without connecting an unrelated provider or reading a live workload.
-    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workload-ui')
-    calls = []
-    def capture(source, table, *, approved_sql, timeout):
-        calls.append((source, table, approved_sql))
-        return evidence()
-    monkeypatch.setattr('datapug.tui.pg_workload.collect_workload', capture)
+def test_screen_collects_only_after_authorization_and_discards_on_edit(postgres_source, tmp_path):
+    source = postgres_source
+    source.con.execute('CREATE TEMP TABLE pilot_workload (id int PRIMARY KEY, payload text)')
+    source.con.execute("INSERT INTO pilot_workload VALUES (17, 'private-literal')")
+    refresh_source_schema(source)
+    name = next(name for name, meta in source.datasets.items() if meta['temp'] and 'pilot_workload' in name)
+    session = Session({source.id: source}, data_dir=tmp_path / 'workload-ui')
 
     async def scenario():
-        app = App()
-        async with app.run_test(size=(96, 30)) as pilot:
-            screen = PgWorkloadScreen(session)
-            await app.push_screen(screen)
-            await pilot.pause()
+        app = DataPugApp(session)
+        output = WorkloadOutput()
+        async with app.run_test(size=(132, 44), message_hook=output.observe) as pilot:
+            app.editor.load_text('DELETE FROM pilot_workload')
+            await choose_action(app, pilot, 'pg-workload')
+            screen = app.screen
+            assert isinstance(screen, PgWorkloadScreen)
             editor = screen.query_one('#workload-sql', TextArea)
             out = screen.query_one('#workload-output', TextArea)
-            assert not calls and screen.query_one('#workload-plan', Button).disabled
-            editor.load_text('SELECT 17')
+            plan = screen.query_one('#workload-plan', Button)
+            assert not editor.text and plan.disabled
+            plan.active_effect_duration = 0  # Allow both deliberate clicks without animation debounce.
+            screen.query_one('#workload-table', Select).value = name
+            editor.load_text("SELECT id FROM pilot_workload WHERE payload = 'private-literal'")
             await pilot.pause()
-            assert not calls
+            await output.wait_for(out, 'No evidence collected for this selection.')
+            assert out.text == 'No evidence collected for this selection.'
             await pilot.click('#workload-read')
-            await pilot.pause()
-            assert calls == [(parquet_source, None, None)]
+            await output.wait_for(out, 'Database statistics reset:')
+            assert name in out.text and 'pilot_workload_pkey' in out.text and 'payload: text' in out.text
+            assert 'Approved estimate' not in out.text and 'private-literal' not in out.text
             await pilot.click('#workload-plan')
+            await output.wait_for(out, 'Approved estimate')
+            assert 'Approved estimate' in out.text and 'private-literal' not in out.text
+            editor.load_text('DELETE FROM pilot_workload')
             await pilot.pause()
-            assert calls[-1] == (parquet_source, None, 'SELECT 17')
-            assert 'Approved estimate' in out.text
-            editor.load_text('SELECT 18')
-            await pilot.pause()
-            assert len(calls) == 2 and 'Approved estimate' not in out.text
+            await output.wait_for(out, 'No evidence collected for this selection.')
+            assert out.text == 'No evidence collected for this selection.'
+            await pilot.click('#workload-plan')
+            await output.wait_for(out, 'Read-only tools accept a single non-mutating query only')
+            assert out.text == 'Read-only tools accept a single non-mutating query only'
             await pilot.click('#workload-close')
-            assert app.screen is not screen
+            assert app.screen is not screen and app.editor.text == 'DELETE FROM pilot_workload'
+            assert not session.history and source.con.execute('SELECT * FROM pilot_workload').fetchall() == [(17, 'private-literal')]
     asyncio.run(scenario())
+
+
+class WorkloadOutput:
+    """Wake only on publication to the workload modal's visible result area."""
+
+    def __init__(self):
+        self.changed = asyncio.Event()
+
+    def observe(self, message):
+        if isinstance(message, TextArea.Changed) and message.text_area.id == 'workload-output':
+            self.changed.set()
+
+    async def wait_for(self, area, marker):
+        try:
+            async with asyncio.timeout(5):
+                while marker not in area.text:
+                    self.changed.clear()
+                    await self.changed.wait()
+        except TimeoutError:
+            pytest.fail(f'Expected {marker!r} in workload output; got {area.text!r}')

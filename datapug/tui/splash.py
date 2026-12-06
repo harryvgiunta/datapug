@@ -89,12 +89,21 @@ _INK = {key: Style.parse(colors) for key, colors in {
 }.items()}
 _FACETS = "se:*i"
 _GLINT = Style.parse("bold #ffffff on #426e86")
+_GLYPHS = {
+    "D": ("DDD ", "D  D", "D  D", "D  D", "DDD "),
+    "A": (" AA ", "A  A", "AAAA", "A  A", "A  A"),
+    "T": ("TTTT", " TT ", " TT ", " TT ", " TT "),
+    "P": ("PPP ", "P  P", "PPP ", "P   ", "P   "),
+    "U": ("U  U", "U  U", "U  U", "U  U", " UU "),
+    "G": (" GGG", "G   ", "G GG", "G  G", " GGG"),
+}
+_TITLE_INK = tuple(Style(color=_INK[key].color, bold=True) for key in "DFLH" + "a7e")
 
 type _Plate = tuple[tuple[str, str], ...]
 
 
 @cache
-def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int, int]]]:
+def _engrave(plate: _Plate, scale: int) -> tuple[Text, list[tuple[int, int]], list[tuple[int, int]]]:
     """Set the fixed lettering; record only the cells the animator can touch."""
     width = len(plate[0][0]) * 2
     catchlight_row = next(y for y, (mask, _) in enumerate(plate) if 'C' in mask)
@@ -123,15 +132,30 @@ def _engrave(plate: _Plate) -> tuple[Text, list[tuple[int, int]], list[tuple[int
         face.append("\n")
     if plate is not _MINI:
         face.append("\n")
-    face.append("DataPug".center(width), style="bold")
+    title_width = 34 * scale if scale else 7
+    for row in range(5 * scale + 2 if scale else 1):
+        if row:
+            face.append("\n")
+        face.append(" " * max(0, (width - title_width) // 2))
+        for i, (letter, ink) in enumerate(zip("DATAPUG", _TITLE_INK, strict=True)):
+            if scale and i:
+                face.append(" " * scale)
+            glyph = letter
+            if scale:
+                y = (row - (0, 1, 1, 2)[abs(i - 3)]) // scale
+                pixels = _GLYPHS[letter][y] if 0 <= y < 5 else "    "
+                glyph = pixels if scale == 1 else "".join(pixel * scale for pixel in pixels)
+            face.append(glyph, style=ink)
     return face, eye, facets
 
 
 def _portrait(width: int, height: int, frame: int = 0) -> Text:
-    plate = _FULL if width >= 66 and height >= 24 else (
-        _COMPACT if width >= 28 and height >= 14 else _MINI
+    scale = 2 if width >= 68 and height >= 19 else int(width >= 34 and height >= 14)
+    title_height = 5 * scale + 2 if scale else 1
+    plate = _FULL if width >= 66 and height > len(_FULL) + title_height else (
+        _COMPACT if width >= 28 and height > len(_COMPACT) + title_height else _MINI
     )
-    face, eye, facets = _engrave(plate)
+    face, eye, facets = _engrave(plate, scale)
     image = face.copy()
     # Close one lid from the brow down, hold, then reopen. The dark lash
     # stays visible between the two planes of fur when the eye is shut.

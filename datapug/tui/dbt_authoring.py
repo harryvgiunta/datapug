@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
@@ -136,7 +137,7 @@ class DbtAuthoring:
         self._index_drafts: dict[str, str] = {}
         self._requested: _Site | None = None
         self._published: _Site | None = None
-        self._pending_definition: tuple[_Site, int | None, int] | None = None
+        self._pending_navigation: tuple[_Site, int, Callable[[], None]] | None = None
         self._feedback = _Feedback(DbtAnalysis())
         self._timer = None
         self._running = False
@@ -201,8 +202,8 @@ class DbtAuthoring:
         if site == previous:
             return
         self._requested = site
-        if self._pending_definition is not None and self._pending_definition[0] != site:
-            self._pending_definition = None
+        if self._pending_navigation is not None and self._pending_navigation[0] != site:
+            self._pending_navigation = None
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -294,11 +295,11 @@ class DbtAuthoring:
                 self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and not site.native):
                 self.ide.palette.queue_sync()
-            if self._pending_definition is not None and self._pending_definition[0] == site:
-                _, offset, selection_revision = self._pending_definition
-                self._pending_definition = None
+            if self._pending_navigation is not None and self._pending_navigation[0] == site:
+                _, selection_revision, navigate = self._pending_navigation
+                self._pending_navigation = None
                 if not self.ide._modal_open() and editor.has_focus and editor.selection_revision == selection_revision:
-                    self.ide.action_dbt_definition(offset)
+                    navigate()
         finally:
             self._running = False
             if (self._requested is not None and self._requested != site and self._timer is None
@@ -309,6 +310,15 @@ class DbtAuthoring:
     def current(self) -> bool:
         return self._published is not None and self._published == self._site()
 
+    def _defer_navigation(self, site: _Site, navigate: Callable[[], None]) -> None:
+        self.request()
+        self._pending_navigation = (site, self.ide.active_sql_editor().selection_revision, navigate)
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        if not self._running:
+            self._launch()
+
     def open_definition(self, offset: int | None = None) -> bool:
         """Return False only when an unlinked native project relation may need conversion."""
         site = self._site()
@@ -316,13 +326,7 @@ class DbtAuthoring:
             return True
         editor = self.ide.active_sql_editor()
         if self._published != site:
-            self.request()
-            self._pending_definition = (site, offset, editor.selection_revision)
-            if self._timer is not None:
-                self._timer.stop()
-                self._timer = None
-            if not self._running:
-                self._launch()
+            self._defer_navigation(site, lambda: self.ide.action_dbt_definition(offset))
             return True
         index = self._index
         if index is not None and not site.native and (offset is not None or editor.selection.is_empty):
@@ -511,11 +515,10 @@ class DbtAuthoring:
         page, workspace = ide._document_identity, ide._workspace_key
 
         async def jump():
-            await ide._check_dbt_compile_view()
-            if (ide._compiled_dbt is not snapshot or page != ide._document_identity or workspace != ide._workspace_key
-                    or snapshot.stale or ide._modal_open() or ide.function_mode or not ide.session.dbt_enabled
-                    or not ide.query_one('#dbt-compiled-pane', Vertical).display or editor.text != source
-                    or compiled.text != sql or origin.document.get_index_from_location(origin.cursor_location) != offset):
+            if (not await ide._check_dbt_compile_view() or ide._compiled_dbt is not snapshot
+                    or page != ide._document_identity or workspace != ide._workspace_key or not ide.session.dbt_enabled
+                    or editor.text != source or compiled.text != sql
+                    or origin.document.get_index_from_location(origin.cursor_location) != offset):
                 return
             mapped = counterpart(source, sql, offset, from_compiled=reverse)
             if mapped is None:
@@ -527,8 +530,11 @@ class DbtAuthoring:
         ide.run_worker(jump(), group='dbt-counterpart', exclusive=True, exit_on_error=False)
 
     def references(self) -> None:
-        ide, site, index = self.ide, self._published, self._index
-        if not self.current or site is None or index is None or not site.path:
+        ide, site, index = self.ide, self._site(), self._index
+        if site is not None and site.home and site.path and site != self._published:
+            self._defer_navigation(site, self.references)
+            return
+        if site is None or index is None or not site.path or site != self._published:
             ide._set_status('Open a dbt project and wait for analysis before finding references')
             return
         views = ide._active_page().get('dbt_views', {})

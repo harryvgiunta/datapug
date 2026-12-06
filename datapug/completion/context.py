@@ -31,7 +31,7 @@ def command_span(document: str, offset: int, *, dialect: str = "postgres") -> tu
     """Return only the command word at the caret, never SQL trivia or literals."""
     if len(document) > _MAX_CHARS:
         return None
-    match = re.search(r"\\([A-Za-z-]*)$", document[:offset])
+    match = re.search(r"\\([A-Za-z-]*)\Z", document[:offset])
     if match is None:
         return None
     dialect = "sqlite" if dialect.lower() in {"sqlite", "d1"} else dialect.lower()

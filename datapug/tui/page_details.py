@@ -6,12 +6,12 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.content import Content
-from textual.reactive import reactive
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
@@ -32,35 +32,129 @@ def page_title(page: dict) -> str:
                                  "Untitled query")
 
 
-class PinnedPageTabs(HorizontalScroll):
-    """Page buttons navigate only on activation, never when the saved pins refresh."""
+class CurrentPageTab(Horizontal):
+    def on_click(self, event: events.Click) -> None:
+        if event.button == 1:
+            self.app._focus_editor()
 
-    entries = reactive[tuple[tuple[str, str, str], ...]]((), recompose=True)
-    active_page = reactive("")
+
+class PinnedPageTabs(HorizontalScroll):
+    """Lay out pins and the current page in saved page order, independently of close history."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._entries: list[tuple[str, str, str]] | None = None
+        self._pins: dict[tuple[str, str, str], Horizontal] = {}
+        self._active = ""
+        self._viewport_width = 0
 
     def sync(self, pages: list[dict], active: str) -> None:
         entries = []
         for page in pages:
-            if page.get("pinned"):
-                title = " ".join(page_title(page).split())
-                label = Path(title).name if "dbt_file" in page else title
+            if page["id"] == active:
+                entries.append((active, "", ""))
+            elif page.get("pinned"):
+                if link := page.get("dbt_file"):
+                    title = link["path"]
+                    label = Path(title).stem
+                else:
+                    label = title = " ".join(page_title(page).split())
                 entries.append((page["id"], label, title))
-        self.entries = tuple(entries)
-        self.active_page = active
+        if active and (active, "", "") not in entries:
+            entries.append((active, "", ""))  # A new scratch may not have been saved yet.
+        if entries == self._entries:
+            return
+        self._entries = entries
+        current = self.query_one(CurrentPageTab)
+        current.display = bool(active)
+        self.display = bool(entries)
 
-    def compose(self) -> ComposeResult:
-        for page_id, label, title in self.entries:
-            button = Button(Content(label), name=page_id, classes="pinned-page", compact=True, tooltip=Content(title))
-            if page_id == self.active_page:
-                button.add_class("selected")
-                self.call_after_refresh(button.scroll_visible, animate=False)
-            yield button
+        previous, self._pins = self._pins, {}
+        positions = {}
+        for index, entry in enumerate(entries):
+            if entry[0] == active:
+                tab = current
+            else:
+                tab = previous.pop(entry, None)
+                if tab is None:
+                    tab = self._compact_tab(*entry)
+                    self.mount(tab)
+                self._pins[entry] = tab
+            positions[tab] = index
+        for obsolete in previous.values():
+            if obsolete.has_focus_within:
+                # Don't animate toward a neighboring button as this one disappears.
+                self.screen.set_focus(self, scroll_visible=False)
+            obsolete.remove()
+        self.sort_children(key=lambda tab: positions.get(tab, len(positions)))
+        if active != self._active:
+            self._active = active
+            self.call_after_refresh(self._reveal_current)
 
-    def watch_active_page(self, active: str) -> None:
-        for button in self.query(Button):
-            button.set_class(button.name == active, "selected")
-            if button.name == active:
-                button.scroll_visible(animate=False)
+    @staticmethod
+    def _compact_tab(page_id: str, label: str, title: str) -> Horizontal:
+        caption = Content(label)
+        tab = Horizontal(
+            Button(caption, name=page_id, classes="document-tab pinned-page", tooltip=Content(title)),
+            Button("×", name=page_id, classes="document-tab pinned-page-close", tooltip=Content(f"Close tab and unpin: {title}")),
+            name=page_id, classes="pinned-tab",
+        )
+        tab.styles.width = caption.cell_length + 5  # caption padding and the three-cell close button
+        return tab
+
+    def _reveal_current(self) -> None:
+        current = self.query_one(CurrentPageTab)
+        if current.display:
+            self.scroll_to_widget(current, animate=False, immediate=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self._viewport_width != event.size.width:
+            self._viewport_width = event.size.width
+            self.call_after_refresh(self._reveal_current)
+
+
+class DocumentView(Horizontal):
+    """Request a representation; only the editor can confirm a conversion."""
+
+    DEFAULT_CSS = """
+    DocumentView { width: auto; height: 1; }
+    DocumentView > Static { width: auto; height: 1; margin-right: 1; color: $text-muted; }
+    DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; }
+    """
+    BINDINGS = [
+        Binding("left", "focus_segment(0)", "Focus first view", show=False),
+        Binding("right", "focus_segment(1)", "Focus second view", show=False),
+    ]
+
+    class Requested(Message):
+        def __init__(self, view: str) -> None:
+            super().__init__()
+            self.view = view
+
+    def __init__(self) -> None:
+        self._views = {name: Button(label, name=name, id=f"view-{name}", compact=True, tooltip=tooltip)
+                       for name, label, tooltip in (("sql", "SQL", "Show native SQL"), ("dbt", "dbt", "Show dbt Jinja"),
+                                                    ("raw", "Raw", "Edit raw YAML"), ("form", "Form", "Edit YAML as a form"))}
+        super().__init__(Static("View"), *self._views.values(), id="dbt-view-controls")
+        self._active = ""
+        self.sync("sql")
+
+    def sync(self, view: str) -> None:
+        if view != self._active:
+            self._active = view
+            self._pair = ("raw", "form") if view in {"raw", "form"} else ("sql", "dbt")
+            for name, button in self._views.items():
+                button.display = name in self._pair
+                button.set_class(name == view, "selected")
+
+    def action_focus_segment(self, index: int) -> None:
+        self._views[self._pair[index]].focus()
+
+    @on(Button.Pressed)
+    def _request_view(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.display and event.button.name is not None and event.button.name != self._active:
+            self.post_message(self.Requested(event.button.name))
 
 
 class CopyPageScreen(ModalScreen[str | None]):

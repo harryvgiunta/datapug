@@ -35,6 +35,42 @@ def test_empty_startup_is_blank_disconnected_postgres():
     assert session.history == []
 
 
+@pytest.mark.parametrize("project", [False, True])
+def test_empty_selection_survives_restart_without_losing_archived_draft(tmp_path, project):
+    root = tmp_path if project else None
+    session = Session(data_dir=tmp_path, dbt_root=root)
+    assert session.workspace["document"] == "" and session.workspace["document_id"]
+    assert session.open_page_ids() == []
+    session.save_workspace(document_id="query", document="draft", open_pages=["query"])
+    session.save_workspace(document=None, document_id="", cursor=[0, 0], open_pages=[])
+    for restart_root in ([None, root] if project else [None]):
+        restored = Session(data_dir=tmp_path, dbt_root=restart_root)
+        assert restored.open_page_ids() == []
+        assert restored.workspace["document"] is None and restored.workspace["document_id"] == ""
+        assert restored.workspace["cursor"] == [0, 0]
+        assert [(p["id"], p["document"]) for p in restored.workspace["pages"]] == [("query", "draft")]
+
+
+def test_legacy_and_explicit_open_bookmarks_are_source_scoped(tmp_path):
+    session = Session(data_dir=tmp_path)
+    home = session.source_key()
+    session.save_workspace(document_id="archive", document="not open")
+    session.save_workspace(document_id="pin", document="", page_details={"pinned": True})
+    session.save_workspace(document_id="named", document="", page_details={"title": "Investigation"})
+    session.restore_source("other")
+    session.save_workspace(source="other", document_id="foreign", document="other draft", page_details={"pinned": True})
+    assert session.open_page_ids() == ["foreign"]
+    session.restore_source(home)
+    assert session.open_page_ids() == ["pin", "named"]
+
+    opened = ["named", "missing", "foreign", "pin"]
+    session.stage_workspace(source=home, document_id="pin", document="", open_pages=opened)
+    opened.clear()
+    session.open_page_ids().clear()
+    session.save_workspace(explorer_tab="pages")
+    assert Session(data_dir=tmp_path).open_page_ids() == ["named", "pin"]
+
+
 def test_parse_and_compile_are_offline_native_sql():
     session = Session()
     document = session.parse("BEGIN; SELECT ';' AS value; ROLLBACK;")

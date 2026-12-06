@@ -15,9 +15,9 @@ from datapug.dbt_profiles import DbtTargetSettings, postgres_profile_output
 from datapug.dbt_run import prepare_dbt_run
 from datapug.dbt_unit_tests import render_unit_test, unit_test_anchor, unit_test_at_cursor, unit_test_path, unit_test_selector
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
+from tests.test_dbt_investigation import completed_run
 from tests.test_dbt_postgres_workflow import developer_database
 from tests.test_dbt_workspace import open_home, select
 from tests.test_native_tui import async_test
@@ -155,13 +155,10 @@ async def test_real_dbt_build_rejects_invalid_row_and_single_unit_test_jumps_to_
         run_button = review.query_one('#unit-run', Button)
         assert run_button.has_focus and review.get_widget_at(*run_button.region.offset)[0] is run_button
         assert await pilot.click('#unit-run')
-        async with asyncio.timeout(60):
-            while not isinstance(app.screen, DbtRunScreen) or app.screen._selection is None:
-                await pilot.pause(.05)
-        result = app.screen._selection.result
-        assert result is not None and result.exit_code == 1, app.screen._selection.message
-        assert [(n.unique_id, n.status, n.path, n.row) for n in result.nodes] == [
+        record = await completed_run(app, pilot, timeout=60)
+        assert record.status == 'failed' and record.exit_code == 1, record.messages
+        assert [(key, n.status, n.path, n.row) for key, n in record.nodes.items()] == [
             ('unit_test.demo.report.copies', 'fail', path, entry.row)]
-        app.screen.query_one('#dbt-run-nodes', OptionList).focus()
+        app.runs_panel.query_one('#runs-nodes', OptionList).focus()
         await pilot.press('enter')
         assert app._dbt_file['path'] == path and app.editor.cursor_location[0] == entry.row

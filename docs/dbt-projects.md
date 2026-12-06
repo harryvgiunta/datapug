@@ -8,7 +8,7 @@ Open a checkout or create a starter project, choose where dbt runs, and review p
 
 1. From the project directory or any subdirectory, run `datapug .`. If you run DataPug from its own source checkout, use `uv run datapug <project-directory>` instead.
 2. DataPug finds the nearest `dbt_project.yml`, opens **dbt → Files**, and restores that project's workspace and drafts. It does not connect a native SQL source or run dbt at startup.
-3. [Open a model](dbt-files.md#open-or-create-a-model) to start editing. A native connection is optional. To use one, choose **Source → Link / open PostgreSQL…**, select a saved development connection, and choose **Link & open connection**. Its workspace restores its own drafts; the project-only draft stays where it was. Neither runs.
+3. [Open a model](dbt-files.md#open-or-create-a-model) to start editing. A native connection is optional. SQLite projects preview queries and models on their dbt target. For PostgreSQL, choose **Source → Link / open PostgreSQL…** to open a saved development connection. Its workspace restores its own drafts; the project-only draft stays where it was. Neither runs.
 
 **Starting in a data-source workspace instead?** In **Settings → Workspace Settings**, turn on **Enable dbt**. Choose **Open & Save Project Home**, enter the directory containing `dbt_project.yml`, and save. **Project Home** in the dbt explorer reopens these settings. Turning dbt off hides its tools and stops project-file autosave without removing drafts from **Pages**.
 

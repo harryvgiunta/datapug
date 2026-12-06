@@ -2,10 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
-    # Release tags call this workflow from release.yml instead of running it twice.
-    tags-ignore: ['v[0-9]*']
-  pull_request:
+    branches: [main]
   workflow_call:
     outputs:
       tested_sha:
@@ -86,3 +83,13 @@ jobs:
           version: "0.11.13"
       - run: uv sync --locked
       - run: uv run --locked pytest -q tests/test_dbt_move.py tests/test_workspace_writers.py
+      - name: Prepare the pinned SQLite dbt tool
+        run: >-
+          uv run --locked python -c "import subprocess; from datapug.pagila_sqlite import SQLITE_UV_ARGS;
+          subprocess.run(['uv', *SQLITE_UV_ARGS, '--version'], check=True)"
+      - name: Run the SQLite example through the editor
+        env:
+          DATAPUG_TEST_SQLITE_DBT: '1'
+          UV_OFFLINE: '1'
+        run: >-
+          uv run --locked pytest -q tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file

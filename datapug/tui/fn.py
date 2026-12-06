@@ -42,8 +42,6 @@ if TYPE_CHECKING:
 
 NEW = "＋ New function…"
 
-HINT = "select a function · ctrl+r preview · F8 cancel · ctrl+f find · ctrl+d delete · ctrl+space complete · F4 AI complete · ctrl+q back"
-
 PARAMETER_GUIDE = """1. Declare ordered parameters
 min_id, source:relation, field:identifier
 Bare names are SQL expressions.
@@ -688,6 +686,9 @@ class FnEditor(Vertical):
         name = self.query_one("#fn-name", Input).value.strip()
         if name not in self.session.functions_for(self.source_id):
             self._status("nothing to delete — this function is not saved", error=True)
+            return
+        if name != self.selected:
+            self._status("Select the saved function to delete it; the draft name has changed.", error=True)
             return
         try:
             with self.session.target_source(self.source_id):

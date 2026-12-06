@@ -83,17 +83,17 @@ async def test_sql_completion_run_results_and_multiple_tabs(parquet_source):
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert app._main_outcome is not None and app._main_outcome.ok
-        assert app._main_outcome.rows == [[1, "alpha"], [2, "beta"], [3, None]]
-        assert app.query_one("#results-table", DataTable).row_count == 3
+        grid = app.query_one("#results-table", ResultsTable)
+        assert grid.raw_columns == ("id", "label")
+        assert grid.raw_rows == ((1, "alpha"), (2, "beta"), (3, None))
         tabs = app.query_one("#result-tabs", TabbedContent)
-        buttons = list(tabs.query(Tab))
-        assert [tab.label_text for tab in buttons] == ["Results 1", "Results 2", "Results 3", "SQL", "History"]
+        buttons = [tab for tab in tabs.query(Tab) if tab.display]
+        assert [tab.label_text for tab in buttons] == ["Results 1", "Results 2", "Results 3", "SQL", "History", "Problems"]
         assert tabs.active == "tab-results"
         for tab, rows in zip(buttons[1:3], [((3,),), ((42,),)]):
             await pilot.click(tab)
             assert tabs.get_pane(tabs.active).query_one(ResultsTable).raw_rows == rows
-        assert session.history
+        assert [entry.doc for entry in reversed(session.history)] == [statement.strip() for statement in sql.split(";") if statement]
         assert app.editor.text == sql
         assert "DuckDB" in str(app.query_one("#source-version", Static).content)
         footer = str(app.query_one("#status", Static).content)
@@ -159,7 +159,8 @@ async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source,
         assert picker.expanded
         menu = picker.query_one("SelectOverlay", OptionList)
         assert menu.region.x == picker.region.x
-        # Click visible SQL to the right of the list.
+        assert menu.region.bottom <= picker.region.y  # The footer trigger stays clickable.
+        # Click visible SQL outside the list.
         column = editor.text.index("answer")
         await _click_at(pilot, (editor.content_region.x + editor.gutter_width + column, editor.content_region.y))
         assert not picker.expanded
@@ -314,7 +315,7 @@ async def test_results_drag_bar_operates_on_current_tab_and_preserves_pins(parqu
         await pilot.click("#results-pin")
         assert tabs.get_tab(pinned).label_text == "Results 2"
         await pilot.click("#results-close")
-        assert [tab.label_text for tab in tabs.query(Tab)] == ["Results 1", "Results 2", "SQL", "History"]
+        assert [tab.label_text for tab in tabs.query(Tab) if tab.display] == ["Results 1", "Results 2", "SQL", "History", "Problems"]
         await pilot.click(tabs.get_tab("tab-sql"))
         assert not app.query_one("#results-actions").display
         await pilot.click("#output-close")
@@ -429,6 +430,11 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
         await pilot.pause()
         assert grid.raw_rows == ((1,),) and app.query_one("#result-pager").display
         assert app.query_one("#result-prev", Button).disabled and app.query_one("#result-next", Button).disabled
+        requests = len(d1_harness.requests)
+        grid.focus()
+        await pilot.press("ctrl+left", "ctrl+right")
+        assert len(d1_harness.requests) == requests and grid.raw_rows == ((1,),)
+        assert grid.page_offset == 0 and str(app.query_one("#result-page-number", Static).content) == "Page 1"
 
         # The existing read-only shortcut stays read-only, even for a write.
         app.editor.load_text("DELETE FROM records")
@@ -442,12 +448,15 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
 async def test_zero_row_summary_appears_only_in_results(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(140, 45)) as pilot:
+        status = app.query_one("#results-status", Static)
+        assert str(status.content) == "No query results" and not app.session.history
         app.editor.load_text("SELECT id FROM data WHERE false")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        summary = str(app.query_one("#results-status", Static).content)
+        summary = str(status.content)
         assert "0 rows" in summary and " ms" in summary
+        assert app.query_one("#results-table", ResultsTable).raw_columns == ("id",)
         footer = str(app.query_one("#status", Static).content)
         assert "0 rows" not in footer and " ms" not in footer
         assert "running" not in footer.lower()
@@ -472,6 +481,9 @@ async def test_sql_function_save_and_preview(parquet_source):
         await pilot.pause()
         assert session.functions_for(parquet_source.id)["rows_above"].params == ("min_id",)
         assert form.preview_grid.row_count == 2
+        assert [[str(cell) for cell in form.preview_grid.get_row_at(row)] for row in range(2)] == [
+            ["2", "beta"], ["3", "NULL"],
+        ]
         assert not session.history
 
 
@@ -508,17 +520,17 @@ async def test_parquet_test_cancel_saves_nothing(parquet_source):
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
-        app.action_add_source()
-        await pilot.pause()
+        await pilot.press("ctrl+o")
         modal = app.screen
         assert isinstance(modal, AddSourceModal)
         modal.query_one("#source-backend", Select).value = "parquet"
         modal.query_one("#parquet-path", Input).value = parquet_source.connection_key
         await pilot.pause()
-        modal.action_test()
+        assert await pilot.click("#test")
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert modal._built is not None
+        assert str(modal.query_one("#add-source-message", Static).content).endswith(" · data")
         assert not session.postgres_profiles
         assert list(session.sources) == ["postgres"]
         await pilot.press("escape")
@@ -533,17 +545,16 @@ async def test_parquet_test_then_add_transfers_connection(parquet_source):
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(130, 42)) as pilot:
-        app.action_add_source()
-        await pilot.pause()
+        await pilot.press("ctrl+o")
         modal = app.screen
         modal.query_one("#source-backend", Select).value = "parquet"
         modal.query_one("#parquet-path", Input).value = parquet_source.connection_key
         await pilot.pause()
-        modal.action_test()
+        assert await pilot.click("#test")
         await app.workers.wait_for_complete()
         await pilot.pause()
         tested = modal._built[1]
-        modal.action_add()
+        assert await pilot.click("#add")
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert session.source is tested
@@ -552,6 +563,11 @@ async def test_parquet_test_then_add_transfers_connection(parquet_source):
         assert app.editor.text == ""
         assert not session.history
         assert session.saved_source_profile(tested.id)["kind"] == "parquet"
+        app.editor.load_text("SELECT label FROM data WHERE id = 2")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.query_one("#results-table", ResultsTable).raw_rows == (("beta",),)
 
 
 @async_test

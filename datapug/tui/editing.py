@@ -184,6 +184,11 @@ class DraftTextArea(TextArea):
         self.cancel_snippet()
         super().load_text(text)
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if self.read_only and action in {"undo", "redo"}:
+            return False
+        return super().check_action(action, parameters)
+
     def undo(self) -> None:
         self.cancel_snippet()
         super().undo()

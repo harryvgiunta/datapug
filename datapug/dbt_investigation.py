@@ -1,6 +1,7 @@
 """Run-bound evidence for local dbt data tests; never launch dbt or create relations."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -16,7 +17,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import traverse_scope
 
 from datapug.cte_selection import cte_spans
-from datapug.dbt import DbtError, DbtProject
+from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_profiles import PostgresRoute, verify_postgres_route
 from datapug.engine import DataSource, execute_sql
@@ -85,24 +86,15 @@ def _stored_relation(node: dict, row: dict, flag: bool) -> tuple[str, ...]:
 
 
 def failure_evidence(project: DbtFiles, manifest: dict, rows: dict, node: dict, row: dict, path: str,
-                     stamps: tuple, store_flag: bool, models: dict, revisions: dict, number: int,
+                     stamps: tuple, store_flag: bool, models: dict, rev: str,
+                     matching_sql_revision: Callable[[str, object], str], number: int,
                      route: PostgresRoute | None) -> FailureEvidence | None:
     if (not stamps or not path or node.get("resource_type") != "test" or row["status"] not in {"warn", "fail", "error", "runtime error"}
             or node.get("package_name") != project.name or not node["unique_id"].startswith(f"test.{project.name}.")):
         return None
-    def revision(file: str) -> str:
-        if file not in revisions:
-            revisions[file] = project.read(file).revision
-        return revisions[file]
-    try:
-        rev = revision(path)
-    except (DbtError, OSError):
-        return None
     sql = compiled_body(node, row)
-    if path.lower().endswith(".sql") and sql:
-        raw = node.get("raw_code")
-        if not isinstance(raw, str) or DbtProject._artifact_input(raw) != DbtProject._artifact_input(project.read(path).text):
-            sql = ""
+    if path.lower().endswith(".sql") and sql and not matching_sql_revision(path, node.get("raw_code")):
+        sql = ""
     deps = node.get("depends_on")
     deps = deps.get("nodes", []) if isinstance(deps, dict) else []
     deps = deps if isinstance(deps, list) else []
@@ -124,12 +116,8 @@ def failure_evidence(project: DbtFiles, manifest: dict, rows: dict, node: dict, 
         raw = parent.get("raw_code")
         if isinstance(raw, str) and isinstance(file, str) and file.lower().endswith(".sql"):
             file = file.replace("\\", "/")
-            try:
-                doc = project.read(file)
-            except (DbtError, OSError):
-                continue
-            if DbtProject._artifact_input(raw) == DbtProject._artifact_input(doc.text):
-                models[key] = TraceModel(key, file, doc.revision, body)
+            if parent_revision := matching_sql_revision(file, raw):
+                models[key] = TraceModel(key, file, parent_revision, body)
     meta = node.get("test_metadata")
     kind = meta.get("name") if isinstance(meta, dict) else None
     return FailureEvidence(manifest["metadata"]["invocation_id"], stamps, number, row["status"], path, rev, row.get("failures"),

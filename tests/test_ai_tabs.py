@@ -346,6 +346,48 @@ async def test_last_function_tab_stays_on_function_and_pane_reopens_for_query(se
 
 
 @async_test
+async def test_runs_does_not_own_conversation_turn_or_draft(session, monkeypatch):
+    session.update_settings(ai_auto_accept=True, ai_test_queries=False)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def provider(config, messages, tools, callback, **kwargs):
+        started.set()
+        await release.wait()
+        answer = "```sql\nSELECT 7\n```"
+        messages.append({"role": "assistant", "content": answer})
+        yield AIEvent("text", answer)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+    app = DataPugApp(session)
+    async with app.run_test(size=(150, 55)) as pilot:
+        app.editor.load_text("SELECT 1")
+        await pilot.press("alt+3", "ctrl+enter")
+        assert app.runs_panel.is_on_screen and not app.ai_chats.chats and not session.load_chats()
+        assert not session.pane_visibility["ai"] and not session.history
+        assert await pilot.click("#sidebar-conversations")
+        composer = app.ai_panel.query_one("#ai-input", TextArea)
+        composer.load_text("Show seven")
+        composer.focus()
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), 2)
+        chat = app.ai_panel.chat
+        composer.load_text("Keep this follow-up draft")
+        assert await pilot.click("#sidebar-runs")
+        assert app.runs_panel.is_on_screen and not app.ai_panel.display
+        release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert chat.unread and chat.proposal is not None and app.editor.text == "SELECT 1"
+        assert app.runs_panel.is_on_screen and not session.history
+        assert await pilot.click("#assistant-close")
+        assert session.pane_visibility["ai"] and not app.query_one("#assistant-slot").display
+        await pilot.press("ctrl+j")
+        assert app.ai_panel.chat is chat and not chat.unread and composer.is_on_screen
+        assert app.query_one(ConversationTabs).has_focus and composer.text == "Keep this follow-up draft"
+        assert len(app.ai_chats.chats) == 1 and app.editor.text == "SELECT 1"
+
+
+@async_test
 async def test_switch_close_reopen_preserves_running_request_and_drafts(session, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -842,6 +884,14 @@ async def test_streamed_key_never_reaches_chat_widgets_proposal_or_storage(sessi
         assert not app.applied and not chat.messages
         assert secret not in chat.diagnostics.text + chat.transcript + str(app.query_one("#ai-transcript", Static).content)
         assert secret not in json.dumps(session.load_chats())
+        assert await pilot.click("#ai-logs")
+        view = app.screen.query_one("#ai-log-text", TextArea)
+        assert view.read_only and "Turn 1 started" in view.text and secret not in view.text
+        assert await pilot.click("#ai-log-refresh")
+        assert await pilot.click("#ai-log-copy")
+        assert app.clipboard == view.text and "Turn 1 started" in app.clipboard and secret not in app.clipboard
+        await pilot.press("escape")
+        assert not app.applied and not session.history
 
 
 @async_test

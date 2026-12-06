@@ -1,16 +1,95 @@
 """Reviewing a dbt selection and installing packages from the actual workspace."""
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
-from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TextArea
+from textual.widgets import Button, Input, OptionList, Static, Switch, TextArea, Tree
 
 from datapug import dbt_run
+from datapug.dbt_docs import DbtDocs
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtDepsScreen, DbtRunOptionsScreen, DbtRunScreen
+from datapug.tui.dbt import DbtCreateScreen, DbtDepsScreen, DbtPortScreen, DbtRunOptionsForm
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
-from tests.test_dbt_workspace import open_home, select, workspace
+from tests.test_dbt_workspace import open_home, select, tree_node, workspace
+from tests.test_execution_destinations import sqlite_project as sqlite_project
 from tests.test_native_tui import async_test
+from tests.toolbar_support import choose_action
+
+
+async def choose_project_item(app, pilot, key):
+    menu = app.screen.query_one("#query-action-list", OptionList)
+    assert not menu.get_option(key).disabled
+    menu.highlighted = menu.get_option_index(key)
+    await pilot.press("enter")
+
+
+@async_test
+async def test_readme_actions_open_project_dialogs_without_execution(sqlite_project, monkeypatch):
+    execute, serve = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(dbt_run, "_execute", execute)
+    monkeypatch.setattr(DbtDocs, "start", serve)
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(120, 44)) as pilot:
+        await app.workers.wait_for_complete()
+        tree = app.query_one("#dbt-tree", Tree)
+        actions = tree_node(tree.root, "actions")
+        actions.expand()
+        tree_labels = [node.label.plain for node in actions.children]
+        assert tree_labels == sorted(tree_labels, key=str.casefold)
+        await select(tree, pilot, ("file", "README.md"))
+        page = app._document_identity
+        assert await pilot.click("#query-actions")
+        menu = app.screen.query_one("#query-action-list", OptionList)
+        assert {o.id for o in menu.options}.isdisjoint({"run-statement", "import-plan", "reconnect-source", "dbt-rename-model"})
+        await pilot.press("escape")
+
+        await choose_action(app, pilot, "dbt-project-actions")
+        project_labels = [str(option.prompt) for option in app.screen.query_one(OptionList).options]
+        assert project_labels == sorted(project_labels, key=str.casefold)
+        await choose_project_item(app, pilot, "new-model")
+        assert isinstance(app.screen, DbtCreateScreen)
+        app.screen.query_one("#dbt-create-path", Input).value = "cancelled"
+        assert await pilot.click("#dbt-close")
+        await choose_action(app, pilot, "dbt-project-actions")
+        await choose_project_item(app, pilot, "docs")
+        assert isinstance(app.screen, DbtPortScreen)
+        port = app.screen.query_one("#dbt-docs-port", Input)
+        port.value = "65536"
+        port.focus()
+        await pilot.press("enter")
+        assert str(app.screen.query_one("#dbt-message", Static).content) == "Choose a port between 1 and 65535."
+        assert app.screen.query_one("#dbt-docs-port") is port and port.value == "65536"
+        await pilot.press("escape")
+
+        put(sqlite_project, "README.md", "Updated on disk\n")
+        await choose_action(app, pilot, "dbt-reload-file")
+        assert app._document_identity == page and app.editor.text == "Updated on disk\n"
+        assert not (sqlite_project / "models/cancelled.sql").exists() and not app.session.history
+        execute.assert_not_awaited()
+        serve.assert_not_awaited()
+
+
+@async_test
+async def test_project_action_menu_does_not_follow_a_relinked_home(tmp_path):
+    root = project(tmp_path)
+    put(root, "README.md", "Original project\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    replacement = project(other)
+    app = DataPugApp(workspace(tmp_path))
+    async with app.run_test(size=(120, 44)) as pilot:
+        tree = await open_home(app, pilot, root)
+        await select(tree, pilot, ("file", "README.md"))
+        await choose_action(app, pilot, "dbt-project-actions")
+        assert app._dbt_workspace_settings(dbt_project_dir=str(replacement))
+        await choose_project_item(app, pilot, "new-file")
+        assert app.screen is app.screen_stack[0] and app.editor.text == "Original project\n"
+        assert await pilot.click("#query-actions")
+        menu = app.screen.query_one("#query-action-list", OptionList)
+        assert {o.id for o in menu.options}.isdisjoint({"dbt-project-actions", "dbt-project-tools", "dbt-reload-file"})
+        await pilot.press("escape")
 
 
 @async_test
@@ -21,12 +100,16 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
     put(root, "selectors.yml", "selectors:\n  - name: nightly\n    definition: tag:daily\n")
     put(root, "snapshot/manifest.json", json.dumps({"metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"}, "nodes": {}}))
     calls = []
+    delayed, listed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def execute(run, args, events):
         calls.append((events.verb, args))
         _event(events, "MainReportVersion", "A001")
         if events.verb == "list":
             _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": "model.demo.sales"}))
+            if delayed.is_set():
+                listed.set()
+                await release.wait()
         return 0
 
     monkeypatch.setattr(dbt_run, "_execute", execute)
@@ -34,8 +117,8 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
     async with app.run_test(size=(134, 54)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "selection"))
-        screen = app.screen
-        assert isinstance(screen, DbtRunOptionsScreen) and not calls
+        screen = app.runs_panel.query_one(DbtRunOptionsForm)
+        assert screen.is_on_screen and app.screen is app.screen_stack[0] and not calls
         screen.query_one("#dbt-run-options-select", Input).value = "tag:daily --full-refresh"
         assert await pilot.click("#dbt-run-options-preview")
         await app.workers.wait_for_complete()
@@ -47,6 +130,7 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         screen.query_one(TextArea).load_text("{private: dont-copy-me}")
         assert await pilot.click("#dbt-run-options-preview")
         await app.workers.wait_for_complete()
+        await pilot.pause()  # The reviewed node list replaces the fields and repositions Copy and Run.
         assert [verb for verb, _ in calls] == ["list"], str(screen.query_one("#dbt-message", Static).content)
         assert screen.query_one("#dbt-run-options-nodes", OptionList).option_count == 1
         summary = str(screen.query_one("#dbt-run-options-summary", Static).content)
@@ -55,19 +139,15 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         assert "--defer" in app.clipboard and "tag:slow" in app.clipboard and "dont-copy-me" not in app.clipboard
         assert "omitted" in str(screen.query_one("#dbt-message", Static).content)
         assert await pilot.click("#dbt-run-options-run")
-        async with asyncio.timeout(5):
-            while not isinstance(app.screen, DbtRunScreen) or not app.screen.query_one("#dbt-run-rerun", Button).display:
-                await pilot.pause()
+        await app.workers.wait_for_complete()
         assert [verb for verb, _ in calls] == ["list", "build"]
-        await pilot.press("ctrl+r")
-        async with asyncio.timeout(5):
-            while (len(calls) < 3 or not isinstance(app.screen, DbtRunScreen) or
-                   not app.screen.query_one("#dbt-run-rerun", Button).display):
-                await pilot.pause()
+        first = app.runs.records[0]
+        assert await pilot.click("#runs-rerun")
+        await app.workers.wait_for_complete()
+        assert app.runs.records[0].id != first.id
         assert calls[1] == calls[2]
-        await pilot.press("escape")
         await select(tree, pilot, ("action", "selection"))
-        screen = app.screen
+        screen = app.runs_panel.query_one(DbtRunOptionsForm)
         named = screen.query_one("#dbt-run-options-selector", Input)
         assert named.value == "" and not named.disabled
         assert await pilot.click(named)
@@ -83,12 +163,18 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         screen.query_one("#dbt-run-options-select", Input).value = "+tag:daily"
         await pilot.pause()
         assert "dbt build --select +tag:daily" in str(screen.query_one("#dbt-run-options-plan", Static).content)
+        delayed.set()
         assert await pilot.click("#dbt-run-options-preview")
+        await asyncio.wait_for(listed.wait(), 5)
+        try:
+            assert await pilot.click("#dbt-close")
+        finally:
+            release.set()
         await app.workers.wait_for_complete()
         args = calls[-1][1]
         assert args[args.index("--select") + 1] == "+tag:daily" and "--selector" not in args
-        await pilot.press("escape")
-        assert len(calls) == 5 and not app.session.history
+        assert not app.runs_panel.query(DbtRunOptionsForm)
+        assert len(calls) == 5 and len(app.runs.records) == 2 and not app.session.history
 
 
 @async_test

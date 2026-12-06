@@ -249,7 +249,7 @@ def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet
             assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
             app.open_dbt_file(str(root), path)
             await pilot.pause()
-            await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-sql")
             assert app.editor.text == 'select * from "main"."data"\n'
             if change == "move":
                 properties.rename(root / "sources.yml")
@@ -262,7 +262,7 @@ def test_source_change_stales_sql_preview_without_losing_jinja(tmp_path, parquet
             await app.workers.wait_for_complete()
             assert "stale" in app._main_outcome.error and not session.history
             await pilot.pause(0.25)
-            await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-dbt")
             assert app.editor.text == raw and model.read_bytes() == raw.encode()
 
     asyncio.run(scenario())
@@ -285,17 +285,16 @@ def test_editor_toggle_preserves_crlf_and_is_undoable(tmp_path):
             assert app.set_dbt_project_dir(str(root))
             app.editor.load_text(sql)
             await pilot.pause()
-            await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-dbt")
             jinja = app.editor.text
             assert "{{ source('landing', 'orders') }} -- keep\r\n" in jinja
             assert jinja.endswith(' AS "o";\r\n')
             app.editor.action_undo()
             assert app.editor.text == sql
             await pilot.pause(0.25)  # Textual briefly debounces a pressed button.
-            await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-dbt")
             assert app.editor.text == jinja
-            await pilot.pause(0.25)
-            await pilot.click("#dbt-toggle")
+            assert await pilot.click("#view-sql")
             assert app.editor.text == sql
 
     asyncio.run(scenario())

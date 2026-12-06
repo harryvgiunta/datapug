@@ -246,11 +246,18 @@ that the count is valid and that `film_id` is unique and non-null.
 that file for both input tables and output views. No Docker, PostgreSQL server
 or cloud account is needed. Setup does not execute SQL or install the adapter.
 
-In DataPug, choose `\\dbt-selection`, command **build**, and select
-`package:pagila_analytics`. Choose **Preview nodes**, then **Run selection**.
-The project's `uv:dbt-sqlite` runtime downloads its isolated Python/adapter
-environment on first use. A successful build creates two views, passes two
-tests and reports 1,000 films in `pagila_analytics_row_count`.
+In DataPug, close this file with **Alt+W** and run
+`select count(*) as films from main.film` with **Ctrl+Enter**. The result is 1000
+before any models have been built. On first use, `uv` may download the SQLite
+adapter and its Python runtime.
+
+To build the project, choose **Run** from this README. The build selection is
+already filled in. Choose **Preview nodes**, then **Run selection** to create
+both views and run both tests. Or open `tests/valid_row_count.sql` and press **F5**
+to build its upstream models and run that test immediately. Follow it in **Runs**.
+Use **Test file** to check the already-built models without rebuilding them.
+To inspect the test query itself, press **Shift+Enter** in its SQL editor.
+Results shows the failing rows (none when the count is valid); no models are built.
 
 For the same build from a terminal, start **in this project directory**:
 dbt-sqlite resolves relative database paths from the working directory.

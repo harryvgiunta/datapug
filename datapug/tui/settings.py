@@ -94,15 +94,16 @@ def ai_usage_rows(stats: dict) -> list[Row]:
     return rows
 
 
-def binding_tooltip(bindings: list[Binding], action: str, *, context: str = "") -> str:
+def binding_tooltip(bindings: list[Binding], action: str, *, context: str = "", description: str = "") -> str:
     """Describe an actual binding, with its focus scope when it is local."""
     matches = [binding for binding in bindings if binding.action == action]
+    if not matches:
+        return ""
     keys = " / ".join(
         binding.key_display or "+".join(part.title() for part in binding.key.split(",")[0].split("+"))
         for binding in matches
     )
-    description = matches[0].description if matches else ""
-    return f"{description} · {keys}" + (f" · {context}" if context else "") if matches else ""
+    return f"{description or matches[0].description} · {keys}" + (f" · {context}" if context else "")
 
 
 def binding_rows(completion_keys: dict[str, str]) -> list[Row]:

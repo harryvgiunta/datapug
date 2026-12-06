@@ -14,6 +14,7 @@ from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
+from tests.toolbar_support import action_available
 
 
 @pytest.mark.parametrize(("action", "label", "model_dir", "destination", "relative", "body"), [
@@ -144,11 +145,13 @@ async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, pa
         (root / path).mkdir(parents=True)
     note = put(root, "quality/checks/daily/note.md", "notes")
     test_file = put(root, "quality/checks/daily/prior.sql", "select 0")
+    put(root, "quality/checks/vendor/dbt_project.yml", "name: separate_package\n")
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
     app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         actions = tree_node(tree.root, "actions")
+        actions.expand()
         tests = tree_node(tree.root, ("group", "tests"))
         assert tree_node(tests, ("file", test_file.relative_to(root).as_posix())) is not None
         assert tree_node(tests, ("file", note.relative_to(root).as_posix())) is None
@@ -162,6 +165,7 @@ async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, pa
         for kind, directory, suffix, body in (
             ("model", "warehouse/marts/daily/empty", "sql", "select 1"),
             ("test", "quality/integration", "sql", "select 1 where false"),
+            ("test", "quality/checks/vendor", "sql", "select 2 where false"),
             ("macro", "lib/extra/util", "sql", "{% macro authored() %}1{% endmacro %}"),
             ("analysis", "ad_hoc", "sql", "select current_date"),
             ("snapshot", "history/week", "yml", "snapshots: []\n"),
@@ -179,8 +183,11 @@ async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, pa
             path = f"{directory}/subfolder/authored.{suffix}"
             assert app._dbt_file["path"] == path and app.editor.text == (root / path).read_text() == body
             assert tree_node(tree.root, "actions") is actions  # Unrelated branches weren't rebuilt.
+            assert actions.is_expanded and app.editor.has_focus
             assert tree_node(tests if kind == "test" else tree.root, ("file", path)) is not None
             assert tree_node(tree.root, ArtifactFolder(kind, Path(directory, "subfolder"))) is not None
+            if kind == "test":
+                assert await action_available(app, pilot, "dbt-test-query") == (directory == "quality/integration")
         assert not session.history
 
 
