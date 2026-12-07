@@ -46,13 +46,14 @@ Under **Source → Execution protection…**, protect the native PostgreSQL work
 ## Review project-wide edits
 
 1. Under **dbt → Files → Actions**, choose **Format Project** or **Document Project**.
-2. Review each proposed file with **Previous** and **Next**. Choose **Apply** to write the changes or **Close** to leave the files untouched. Neither built-in action executes SQL or dbt.
+2. Review each proposed file with **Previous** and **Next**. Choose **Apply** to write the changes or **Close** to leave the files untouched. Neither action runs project SQL or invokes dbt.
 
 **Format Project** uses workspace SQL formatting preferences for SQL models in configured model paths. It skips Python models, macros, and tests.
 
-**Document Project** uses source catalog metadata and model lineage to update column lists in properties YAML:
+**Document Project** reads current metadata from the connected source and builds a review manifest. Expand a source table or model to see its columns. Pending items update as the planner checks them; a green check indicates documentation review, not a database `NOT NULL` test. The final summary separates source and model changes. Apply checks the catalog and project again before writing the reviewed YAML.
 
 - **Sources:** Missing table descriptions summarize their documented columns, and missing source descriptions summarize their tables. Columns get their DB explorer type, a missing description (using the catalog comment when available), and `config.meta` if neither that nor a legacy `meta` exists. Existing descriptions, tests, and custom metadata stay intact.
+- **New source tables:** Discovery stays within schemas that map to a single project source group, or the active target schema when the project has no source groups. Physical model relations are excluded by schema and identifier, including aliases. Ambiguous matches are not proposed.
 - **Models:** Each known output is listed. A pass-through column, including a plain alias, doesn't get a copy of its source description. Newly computed fields get a description of the transformation and its known inputs; existing model descriptions are preserved.
 - **Removals:** A complete source inventory or model projection is required. A disconnected or mismatched target, a role that sees only some columns, or a `catalog.json` alone cannot authorize deletion. Check the preview notes for incomplete evidence.
 

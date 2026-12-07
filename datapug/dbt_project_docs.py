@@ -10,13 +10,15 @@ import re
 
 import yaml
 
+from datapug._dbt_doc_manifest import DocColumn, DocCounts, DocManifest, DocProgress, DocTable, FileInventory
+from datapug._dbt_doc_discovery import discover_sources
 from datapug._dbt_properties import nested_owner, properties_name
 from datapug.dbt import DbtError, _literal
 from datapug.dbt_analysis import documentation_projection
 from datapug.dbt_edits import DbtDraft
 from datapug.dbt_files import DbtFile, DbtFiles, _FILE_LIMIT
 from datapug.dbt_ignore import DbtIgnore
-from datapug.dbt_index import DbtIndex, _resource_name, _yaml_document
+from datapug.dbt_index import DbtIndex, DbtResource, _resource_name, _yaml_document
 from datapug.sql import ColumnDef, SchemaContext, _ASCII_FOLD, relation_parts
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath, _string
 
@@ -273,7 +275,7 @@ class _Rollup:
         return shown if self.total == len(self.facts) else f'{shown}; and {self.total - len(self.facts)} more'
 
 
-def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=False, add=True, rollup=None):
+def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=False, add=True, rollup=None, review=None):
     known = {col.name: col for col in evidence.columns}
     folded = defaultdict(list)
     for name in known:
@@ -292,6 +294,8 @@ def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=Fa
         col_path = (*path, 'columns', i)
         if name is None and evidence.complete:
             changes.removals.append(col_path)
+            if review is not None:
+                review.append(DocColumn(entry['name'], 'checked', 'Removal drafted'))
             continue
         col = known.get(name)
         datatype = col.type if col else ''
@@ -306,6 +310,14 @@ def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=Fa
             doc = doc or _fallback(key, dtype if _literal(dtype) else '', evidence.label, declared=col is None)
             _column_meta(changes, entry, col_path)
         changes.fill(entry, col_path, 'description', doc)
+        if review is not None:
+            description = entry.get('description')
+            if isinstance(description, str) and description.strip():
+                review.append(DocColumn(entry['name'], 'checked', 'Authored description'))
+            elif doc and (description is None or isinstance(description, str)):
+                review.append(DocColumn(entry['name'], 'checked', 'Description drafted'))
+            else:
+                review.append(DocColumn(entry['name'], 'undocumented', 'No inferred description'))
         if evidence.source and datatype and (evidence.complete or name in evidence.visible_types):
             changes.set(entry, col_path, 'data_type', datatype)
         else:
@@ -316,6 +328,8 @@ def _sync(changes, owner, path, evidence, dialect, *, inherited=(), selectors=Fa
         for name, col in known.items():
             if name not in seen:
                 new.append(_row(col, evidence, dialect))
+                if review is not None:
+                    review.append(_drafted_column(new[-1]))
                 if rollup is not None:
                     rollup.add(name, col.doc.strip() or col.type)
         if new:
@@ -354,7 +368,18 @@ def _versioned(changes, entry, path, resources, dialect, warnings):
         _sync(changes, version, (*path, 'versions', i), ev, dialect, inherited=inherited, selectors=True)
 
 
-def _plan_group(data, resources, dialect, warnings, changes, new_models):
+def _table_summary(rollup, ev):
+    if rollup.total:
+        coverage = 'Columns' if ev.complete else 'Documented columns (catalog incomplete)'
+        return f'{coverage} in {ev.label}: {rollup.text()}'.rstrip('.') + '.'
+    return f'{ev.label} has no columns.' if ev.complete else f'No column inventory available for {ev.label}.'
+
+
+def _drafted_column(row):
+    return DocColumn(row['name'], 'checked' if row.get('description') else 'undocumented', 'New column drafted')
+
+
+def _plan_group(data, resources, dialect, warnings, changes, new_models, review):
     resource, ev = resources[0]
     if resource.kind == 'source':
         i, group = _entry(data, 'sources', resource.source)
@@ -364,16 +389,10 @@ def _plan_group(data, resources, dialect, warnings, changes, new_models):
         path = ('sources', i, 'tables', j)
         authored = table.get('description')
         rollup = None if isinstance(authored, str) and authored.strip() else _Rollup()
-        _sync(changes, table, path, ev, dialect, rollup=rollup)
+        _sync(changes, table, path, ev, dialect, rollup=rollup, review=review)
         summary = authored
         if rollup is not None:
-            coverage = 'Columns' if ev.complete else 'Documented columns (catalog incomplete)'
-            if rollup.total:
-                summary = f'{coverage} in {ev.label}: {rollup.text()}'.rstrip('.') + '.'
-            elif ev.complete:
-                summary = f'{ev.label} has no columns.'
-            else:
-                summary = f'No column inventory available for {ev.label}.'
+            summary = _table_summary(rollup, ev)
             changes.fill(table, path, 'description', summary)
         return i, resource.name, summary
     elif not resource.properties_path:
@@ -382,31 +401,67 @@ def _plan_group(data, resources, dialect, warnings, changes, new_models):
         row = {'name': resource.name}
         if ev.columns:
             row['columns'] = [_row(col, ev, dialect) for col in ev.columns]
+            if review is not None:
+                review.extend(map(_drafted_column, row['columns']))
         new_models.append(row)
     else:
         i, model = _entry(data, 'models', resource.name)
         if resource.version:
             _versioned(changes, model, ('models', i), resources, dialect, warnings)
         else:
-            _sync(changes, model, ('models', i), ev, dialect)
+            _sync(changes, model, ('models', i), ev, dialect, review=review)
 
 
-def _plan_file(path, before, groups, dialect, warnings):
+def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
     text = before.text
     if all(not line or line.startswith('#') for line in map(str.strip, text.splitlines())):
         nl = '\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
         text += (nl if text and not text.endswith(('\r', '\n')) else '') + 'version: 2' + nl
     data, _ = _yaml_document(text, path)
+    original = (manifest.version_inventories.pop(path, None) or FileInventory(data)) if manifest else None
+    reviewed = []
+    new_groups, new_tables = {}, defaultdict(list)
     changes = _Changes()
     new_models = []
     source_tables = defaultdict(_Rollup)
     for resources in groups.values():
         edits = _Changes()
+        resource, ev = resources[0]
+        review = [] if manifest and manifest.progress and not resource.version else None
         try:
-            table = _plan_group(data, resources, dialect, warnings, edits, new_models)
+            if manifest:
+                manifest.report(f'Preparing {resource.label}')
+            if found := discovered.get(resource.key):
+                rollup = _Rollup()
+                columns = []
+                for col in ev.columns:
+                    columns.append(_row(col, ev, dialect))
+                    rollup.add(col.name, col.doc.strip() or col.type)
+                summary = _table_summary(rollup, ev)
+                row = {'name': resource.name, 'description': summary, 'columns': columns}
+                if found.new_group:
+                    if found.source not in new_groups:
+                        new_groups[found.source] = {'name': found.source, 'schema': found.schema,
+                            'quoting': {'schema': True, 'identifier': True}, 'tables': []}
+                    new_groups[found.source]['tables'].append(row)
+                    source_tables[found.source].add(resource.name, summary)
+                else:
+                    i, _ = _entry(data, 'sources', found.source)
+                    new_tables[i].append(row)
+                    source_tables[i].add(resource.name, summary)
+                if review is not None:
+                    manifest.prepared(resource, map(_drafted_column, columns))
+                reviewed.append((resource, ev.complete))
+                continue
+            table = _plan_group(data, resources, dialect, warnings, edits, new_models, review)
+            if review is not None:
+                manifest.prepared(resource, review)
         except DbtError as exc:
             warnings.append(f'{resources[0][0].label}: skipped: {exc}')
+            if manifest:
+                manifest.skipped((r for r, _ in resources), str(exc))
             continue
+        reviewed.extend((r, e.complete) for r, e in resources)
         changes.additions.update(edits.additions)
         changes.replacements.update(edits.replacements)
         changes.removals.extend(edits.removals)
@@ -414,17 +469,30 @@ def _plan_file(path, before, groups, dialect, warnings):
             group, name, summary = table
             source_tables[group].add(name, summary)
     for i, facts in source_tables.items():
+        if isinstance(i, str):
+            new_groups[i]['description'] = f'Documented tables in {i}: {facts.text()}'.rstrip('.') + '.'
+            continue
         group = data['sources'][i]
         summary = f'Documented tables in {group["name"]}: {facts.text()}'.rstrip('.') + '.'
         changes.fill(group, ('sources', i), 'description', summary)
+    for i, tables in new_tables.items():
+        changes.extend_list(data['sources'][i], ('sources', i), 'tables', tables)
+    if new_groups:
+        changes.extend_list(data, (), 'sources', list(new_groups.values()))
     if new_models:
         changes.extend_list(data, (), 'models', new_models)
-    return changes.text(text, data, path)
+    text = changes.text(text, data, path)
+    if manifest:
+        changed = text != before.text
+        manifest.finish_file(path, original, FileInventory(data) if changed else original, reviewed, changed)
+    return text
 
 
 def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext, dialect: str,
                       read_file: Callable[[str], DbtFile], *,
-                      advisory: Mapping[str, tuple[ColumnDef, ...]] | None = None) -> tuple[tuple[DbtDraft, ...], tuple[str, ...]]:
+                      advisory: Mapping[str, tuple[ColumnDef, ...]] | None = None,
+                      manifest: DocManifest | None = None, discover: bool = False,
+                      target_schema: str | None = None, target=None) -> tuple[tuple[DbtDraft, ...], tuple[str, ...]]:
     """Keep artifact hints out of projection analysis and its independent completeness proof."""
     if index.project.root != project.root or index.dialect != dialect:
         raise DbtError('Project or dialect changed before documentation planning.')
@@ -435,40 +503,68 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
     properties = set(index.properties_paths)
     locals_ = [r for r in index.resources.values() if r.kind in {'model', 'source'} and r.path
                and r.package == index.package]
+    if manifest:
+        manifest.scaffold(locals_, index)
+    discovered = {}
+    if discover and schema.tables:
+        candidates, notes = discover_sources(index, schema, read_file, target_schema=target_schema, target=target)
+        warnings.extend(notes)
+        added = []
+        for f in candidates:
+            key = f'discovered:{(f.path, f.source, f.name)!r}'
+            discovered[key] = f
+            added.append(DbtResource(key, 'source', f.name, path=f.path, package=index.package,
+                                     source=f.source, relation=f.table.name))
+        locals_.extend(added)
+        if manifest and added:
+            manifest.scaffold(added, index)
+
+    def skip(resource, warning):
+        warnings.append(warning)
+        if manifest:
+            manifest.skipped((resource,), warning)
+
     counts = Counter((r.kind, r.source, r.name, r.version) for r in locals_)
     for resource in locals_:
         if counts[resource.kind, resource.source, resource.name, resource.version] != 1:
-            warnings.append(f'{resource.label}: ambiguous local declarations; skipped.')
+            skip(resource, f'{resource.label}: ambiguous local declarations; skipped.')
             continue
         path = resource.path if resource.kind == 'source' else resource.properties_path
         if not path:
             if any(not warning.startswith('Artifact ignored:') for warning in index.warnings):
-                warnings.append(f'{resource.label}: incomplete declaration inventory; no new file proposed.')
+                skip(resource, f'{resource.label}: incomplete declaration inventory; no new file proposed.')
                 continue
             sibling = Path(resource.path).with_suffix('.yaml').as_posix()
             path = sibling if sibling in properties else Path(resource.path).with_suffix('.yml').as_posix()
             if not properties_name(path):
                 path = Path(resource.path).with_suffix('.properties.yml').as_posix()
             if ignored.match_file(path):
-                warnings.append(f'{path}: ignored properties destination; skipped.')
+                skip(resource, f'{path}: ignored properties destination; skipped.')
                 continue
         try:
             if not properties_name(path) or nested_owner(project, path):
                 raise DbtError('Not a properties destination owned by this project.')
-            ev = _evidence(index, resource, schema, dialect)
+            if found := discovered.get(resource.key):
+                cols = found.table.columns
+                ev = _Evidence(cols, schema.has_complete_columns(found.table), found.table.name, source=True,
+                               visible_types=frozenset(c.name for c in cols if c.type))
+            else:
+                ev = _evidence(index, resource, schema, dialect)
             if advisory and (hints := advisory.get(resource.key)):
                 ev = _supplement(ev, hints)
             spellings = [c.name if dialect == 'postgres' else c.name.translate(_ASCII_FOLD) for c in ev.columns]
             if len(set(spellings)) != len(spellings) or any(
                 not _resource_name(c.name) or c.type and not _literal(c.type) for c in ev.columns
             ):
-                warnings.append(f'{resource.label}: ambiguous or invalid output columns; skipped.')
+                skip(resource, f'{resource.label}: ambiguous or invalid output columns; skipped.')
                 continue
             if not ev.complete:
                 warnings.append(f'{resource.label}: incomplete column evidence; existing declarations retained.')
+            if manifest:
+                manifest.compared(resource, ev.columns, ev.complete)
             by_path[path][resource.kind, resource.source, resource.name].append((resource, ev))
         except DbtError as exc:
-            warnings.append(f'{resource.label}: {exc}')
+            skip(resource, f'{resource.label}: {exc}')
     drafts = []
     for path, groups in sorted(by_path.items()):
         try:
@@ -478,9 +574,11 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
                 raise DbtError('Existing destination is outside the indexed properties inventory.')
             if path in properties and before.text != index.read(path):
                 raise DbtError('Authored properties changed; rebuild the documentation plan.')
-            text = _plan_file(path, before, groups, dialect, warnings)
+            text = _plan_file(path, before, groups, dialect, warnings, discovered, manifest)
             if text != before.text:
                 drafts.append(DbtDraft(path, before, text))
         except (DbtError, YamlFormError, RecursionError, OverflowError) as exc:
             warnings.append(f'{path}: skipped: {exc}')
+            if manifest:
+                manifest.skipped((r for rows in groups.values() for r, _ in rows), str(exc))
     return tuple(drafts), tuple(dict.fromkeys(warnings))

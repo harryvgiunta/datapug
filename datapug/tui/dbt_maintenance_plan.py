@@ -1,7 +1,8 @@
 """Offline project-wide review. Plans contain only changed authored files, never commands."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_profiles import DbtTargetSettings, postgres_route
-from datapug.dbt_project_docs import plan_project_docs
+from datapug.dbt_project_docs import DocCounts, DocManifest, DocProgress, DocTable, plan_project_docs
 from datapug.formatting import FormattingProfile
 from datapug.sql import SchemaContext
 from .dbt_layout import DbtFormatError, dbt_layout_edits
@@ -34,6 +35,8 @@ class MaintenancePlan:
     notes: tuple[str, ...]
     inputs: dict[str, tuple[str, bool]]
     metadata: tuple
+    manifest: tuple[DocTable, ...] = ()
+    summary: dict[str, DocCounts] = field(default_factory=dict)
 
 
 class _ReviewFiles(DbtFiles):
@@ -96,7 +99,8 @@ def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfi
 
 def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, document: bool, dialect: str,
                            formatting: FormattingProfile, settings: DbtTargetSettings, schema: SchemaContext,
-                           postgres: tuple[str, str, str, str]) -> MaintenancePlan:
+                           postgres: tuple[str, str, str, str],
+                           progress: Callable[[DocProgress], None] | None = None) -> MaintenancePlan:
     project = _ReviewFiles(home)
     if project.config_error:
         raise DbtError(project.config_error)
@@ -114,9 +118,12 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
         return DbtFile(dirty[path], disk.revision, disk.bom) if path in dirty else disk
 
     metadata = ()
+    manifest = None
     if not document:
         drafts, notes = _format(project, read_file, dialect, formatting)
     else:
+        manifest = DocManifest(progress)
+        manifest.report('Indexing project models and source declarations')
         warnings = []
         target = None
         artifacts = True
@@ -144,8 +151,8 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             warnings.append(f"Target metadata not used: {exc}")
         if not schema.tables:
             warnings.append("No verified live catalog columns. Link or connect this workspace to the matching dbt "
-                            "target, refresh its schema, then reopen Document Project. Existing columns are retained "
-                            "where evidence is incomplete.")
+                            "target, then reopen Document Project. Existing columns are retained where evidence is "
+                            "incomplete.")
         index = DbtIndex(project, dirty, dialect=dialect, target_settings=settings, include_artifact=artifacts)
         advisory = {}
         if artifacts and target is not None:
@@ -163,7 +170,9 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             except DbtError:
                 continue
             read_file(path)
-        drafts, skipped = plan_project_docs(project, index, schema, dialect, read_file, advisory=advisory)
+        drafts, skipped = plan_project_docs(project, index, schema, dialect, read_file, advisory=advisory,
+                                           manifest=manifest, discover=True, target=target,
+                                           target_schema=postgres[3] or (target.schema if target else None))
         notes = tuple(dict.fromkeys((*warnings, *index.warnings, *skipped)))
     if project.changed:
         raise DbtError(f"{project.changed} changed during review. Reopen the action.")
@@ -174,4 +183,5 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             raise DbtError(f"Save or discard the conflicting draft for {page.path} before applying project changes.")
         if (destination or page.local) and page.path in project.inputs and project.inputs[page.path][0] != page.revision:
             raise DbtError(f"{page.path} changed on disk. Review or reload its linked page first.")
-    return MaintenancePlan(drafts, notes, project.inputs, metadata)
+    return MaintenancePlan(drafts, notes, project.inputs, metadata,
+                           tuple(manifest.tables.values()) if manifest else (), manifest.summary if manifest else {})

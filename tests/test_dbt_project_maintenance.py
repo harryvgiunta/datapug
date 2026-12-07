@@ -92,7 +92,6 @@ async def test_document_refuses_changed_model_then_updates_linked_yaml_offline(t
         active = app._document_identity
         form = await review(app, pilot, tree, 'document-project')
         assert [d.path for d in form.plan.drafts] == ['models/models.yml']
-        assert 'refresh its schema' in form.query_one('#maintenance-review', TextArea).text
         assert await pilot.click('#maintenance-next')
         assert 'first_value' in form.query_one('#maintenance-review', TextArea).text
         assert properties.read_text() == original
@@ -154,14 +153,19 @@ async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, 
     app = DataPugApp(session)
     async with app.run_test(size=(138, 50)) as pilot:
         tree = await open_home(app, pilot, root)
-        requests = len(harness.requests) if harness else 0
+        if harness:
+            harness.connection.execute('ALTER TABLE records ADD COLUMN external_note TEXT')
         form = await review(app, pilot, tree, 'document-project')
         assert [d.path for d in form.plan.drafts] == ['models/sources.yml', 'models/view.yml']
         assert properties.read_text() == original and not model_path.exists()
         assert await pilot.click('#maintenance-next')
         diff = form.query_one('#maintenance-review', TextArea).text
         assert 'retired' in diff and 'label' in diff
-        session.refresh_schema()
+        if harness:
+            assert 'external_note' in diff
+            harness.connection.execute('ALTER TABLE records DROP COLUMN external_note')
+        else:
+            session.refresh_schema()
         assert await pilot.click('#maintenance-apply')
         await app.workers.wait_for_complete()
         assert form.query_one('#maintenance-apply', Button).disabled and properties.read_text() == original
@@ -183,4 +187,4 @@ async def test_document_rechecks_live_catalog_before_removing_columns(tmp_path, 
         assert not any(c.get('description') for c in columns[:2]) and 'id' in columns[2]['description']
         form = await review(app, pilot, tree, 'document-project')
         assert not form.plan.drafts and form.query_one('#maintenance-apply', Button).disabled
-        assert not session.history and (not harness or len(harness.requests) == requests)
+        assert not session.history
