@@ -52,6 +52,8 @@ Under **Source → Execution protection…**, protect the native PostgreSQL work
 
 **Document Project** reads current metadata from the connected source and builds a review manifest. Expand a source table or model to see its columns. Pending items update as the planner checks them; a green check indicates documentation review, not a database `NOT NULL` test. The final summary separates source and model changes. Apply checks the catalog and project again before writing the reviewed YAML.
 
+In the Pagila SQLite example, Document Project reads the selected dbt target's project-local database in read-only mode. No separate connection or manual schema refresh is required.
+
 - **Sources:** Missing table descriptions summarize their documented columns, and missing source descriptions summarize their tables. Columns get their DB explorer type, a missing description (using the catalog comment when available), and `config.meta` if neither that nor a legacy `meta` exists. Existing descriptions, tests, and custom metadata stay intact.
 - **New source tables:** Discovery stays within schemas that map to a single project source group, or the active target schema when the project has no source groups. Physical model relations are excluded by schema and identifier, including aliases. Ambiguous matches are not proposed.
 - **Models:** Each known output is listed. A pass-through column, including a plain alias, doesn't get a copy of its source description. Newly computed fields get a description of the transformation and its known inputs; existing model descriptions are preserved.

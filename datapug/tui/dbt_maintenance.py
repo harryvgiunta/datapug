@@ -116,6 +116,7 @@ class ProjectMaintenanceScreen(DbtDialog):
         self.text = ""
         self.sections = 0
         self.applying = False
+        self._preview_started = False
         self._cancelled = Event()
         self._progress_lock = Lock()
         self._stage = ''
@@ -178,7 +179,13 @@ class ProjectMaintenanceScreen(DbtDialog):
         for button in self.query('#maintenance-prev, #maintenance-next').results(Button):
             button.active_effect_duration = 0
         self.query_one('#maintenance-manifest' if self.document_project else '#dbt-close').focus()
-        self.run_worker(self._review(apply=False), group="project-maintenance")
+
+    def on_screen_resume(self) -> None:
+        # Live Textual workers start eagerly. Wait for both mount and activation
+        # before checking the workspace and screen, even on the first push.
+        if not self._preview_started and self.ide.screen is self:
+            self._preview_started = True
+            self.run_worker(self._review(apply=False), group="project-maintenance")
 
     def on_unmount(self) -> None:
         self._cancelled.set()
@@ -261,6 +268,7 @@ class ProjectMaintenanceScreen(DbtDialog):
             fresh = await asyncio.to_thread(build_maintenance_plan, home=self.home, pages=site.pages,
                                             document=self.document_project, dialect=site.dialect,
                                             formatting=site.formatting, settings=site.settings, schema=schema,
+                                            project_only=site.workspace.startswith('dbt:'),
                                             postgres=site.address, progress=(lambda e: self._progress(e, recheck=apply))
                                             if self.document_project else None)
             if not self._current():
@@ -297,7 +305,7 @@ class ProjectMaintenanceScreen(DbtDialog):
         except _ReviewCancelled:
             return
         except (ValueError, OSError, RecursionError) as exc:
-            if self.is_mounted and self.ide.screen is self:
+            if self.is_mounted and self in self.ide.screen_stack:
                 self.query_one('#maintenance-summary', Static).update("Review stopped")
                 self._message(str(exc))
         finally:

@@ -15,8 +15,9 @@ from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_profiles import DbtTargetSettings, postgres_route
 from datapug.dbt_project_docs import DocCounts, DocManifest, DocProgress, DocTable, plan_project_docs
+from datapug.dbt_sqlite_catalog import read_sqlite_catalog
 from datapug.formatting import FormattingProfile
-from datapug.sql import SchemaContext
+from datapug.sql import SchemaContext, TableDef
 from .dbt_layout import DbtFormatError, dbt_layout_edits
 
 
@@ -100,7 +101,8 @@ def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfi
 def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, document: bool, dialect: str,
                            formatting: FormattingProfile, settings: DbtTargetSettings, schema: SchemaContext,
                            postgres: tuple[str, str, str, str],
-                           progress: Callable[[DocProgress], None] | None = None) -> MaintenancePlan:
+                           progress: Callable[[DocProgress], None] | None = None,
+                           project_only: bool = False) -> MaintenancePlan:
     project = _ReviewFiles(home)
     if project.config_error:
         raise DbtError(project.config_error)
@@ -131,7 +133,15 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
             profile = settings.profile(project.root, project.config)
             if profile:
                 target = profile.select(settings.override)
-                if schema.tables:
+                if project_only and target.adapter == 'sqlite':
+                    manifest.report('Reading current SQLite project schema')
+                    catalog = read_sqlite_catalog(project.root, target)
+                    dialect = 'sqlite'
+                    schema = SchemaContext(default_schema=catalog.default_schema, dialect=dialect, tables=tuple(
+                        TableDef(name=name, columns=entry['columns'], kind=entry['kind'],
+                                 foreign_keys=entry['foreign_keys']) for name, entry in catalog.datasets.items()))
+                    metadata = (catalog.identity,)
+                elif schema.tables:
                     route = postgres_route(target, os.environ) if dialect == 'postgres' else None
                     if route is None or (route.host.casefold(), route.port, route.database, route.schema) != postgres:
                         schema = SchemaContext()
@@ -144,7 +154,7 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
                 stamp = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
             except FileNotFoundError:
                 stamp = ()
-            metadata = target, stamp
+            metadata += (target, stamp)
         except (DbtError, OSError) as exc:
             artifacts = False
             schema = SchemaContext()

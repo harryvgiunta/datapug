@@ -39,6 +39,27 @@ async def _until_visible(pilot, tree, text):
 
 
 @async_test
+async def test_document_action_populates_manifest_with_live_scheduler(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/report.sql', 'select 1 as calculated_value')
+    app = DataPugApp(workspace(tmp_path))
+
+    async def open_document(pilot):
+        explorer = await open_home(app, pilot, root)
+        await select(explorer, pilot, ('action', 'document-project'))
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        form = app.screen
+        assert 'report' in _viewport(form.query_one('#maintenance-manifest', Tree))
+        assert not form.query_one('#maintenance-apply', Button).disabled
+        assert not (root / 'models/report.yml').exists()
+        app.exit()
+
+    # run_test doesn't install the eager task factory used by the terminal app.
+    await app.run_async(headless=True, size=(110, 36), auto_pilot=open_document)
+
+
+@async_test
 async def test_live_manifest_stays_interactive_and_previews_both_kinds(tmp_path, parquet_source, monkeypatch):
     root = project(tmp_path)
     original = '''version: 2
