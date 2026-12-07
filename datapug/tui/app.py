@@ -559,6 +559,8 @@ class DataPugApp(App):
                 with EditorSlot(id="editor-slot"):
                     with QueryToolbar(id="query-toolbar"):
                         with Horizontal(id="run-tools"):
+                            yield Button("+", id="toolbar-new-query", name="New Query Page", compact=True,
+                                         tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
                             yield Button("Run", id="run-query", compact=True)
                             yield RunMode()
                             yield DbtModelRun()
@@ -1091,7 +1093,7 @@ class DataPugApp(App):
 
         self.push_screen(CopyPageScreen([(label, key) for key, (label, _) in targets.items()]), copy_to)
 
-    @on(Button.Pressed, "#page-new, #tab-new")
+    @on(Button.Pressed, "#page-new, #tab-new, #toolbar-new-query")
     def action_new_query(self) -> None:
         """Open a blank query without discarding query, function or chat drafts."""
         if self._modal_open() or self._navigation_busy("New query page") or not self._finish_yaml_edit():

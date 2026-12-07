@@ -1,4 +1,5 @@
 """Use the same mounted controls as mouse and keyboard users."""
+import pytest
 from textual.widgets import Button, OptionList, Select, Tooltip
 
 from datapug.tui.app import DataPugApp
@@ -16,7 +17,8 @@ def assert_toolbar_above_editor(app):
     assert (toolbar.x, toolbar.right) == (editor.x, editor.right)
     assert toolbar.bottom <= editor.y
     controls = [app.query_one("#" + key) for key in
-                ("run-query", "run-mode", "dbt-model-run", "page-pin", "dbt-view-controls", "open-find", "format-query", "query-actions")]
+                ("toolbar-new-query", "run-query", "run-mode", "dbt-model-run", "page-pin", "dbt-view-controls",
+                 "open-find", "format-query", "query-actions")]
     visible = [control for control in controls if control.display]
     positions = [(control.region.y, control.region.x) for control in visible]
     assert positions == sorted(positions)
@@ -26,6 +28,32 @@ def assert_toolbar_above_editor(app):
         hit, _ = app.screen.get_widget_at(*control.region.center)
         assert hit is control or control in hit.ancestors
     return toolbar
+
+
+@pytest.mark.parametrize("size", [(140, 40), (80, 24)])
+@async_test
+async def test_toolbar_new_query_opens_blank_page_without_running(size, tmp_path, parquet_source):
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    app = DataPugApp(session)
+    async with app.run_test(size=size) as pilot:
+        draft = "select 12 as keep_me"
+        original = app._document_identity
+        app.editor.load_text(draft)
+        app.editor.move_cursor((0, 7))
+        await pilot.pause()
+        assert_toolbar_above_editor(app)
+        new = app.query_one("#toolbar-new-query", Button)
+        run = app.query_one("#run-query", Button)
+        assert new.render_line(0).text.strip() == "+" and new.name == "New Query Page"
+        assert "New Query Page" in str(new.tooltip) and "Ctrl+N" in str(new.tooltip)
+        assert new.region.y == run.region.y and new.region.right == run.region.x
+
+        assert await pilot.click(new)
+        assert app._document_identity and app._document_identity != original
+        assert app.editor.has_focus and app.editor.text == "" and app.editor.cursor_location == (0, 0)
+        assert session.source is parquet_source and not session.history
+        app.open_page(original)
+        assert app.editor.text == draft and app.editor.cursor_location == (0, 7)
 
 
 @async_test
@@ -73,7 +101,7 @@ async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path
         await pilot.press("ctrl+enter")
         assert isinstance(app.screen, ProjectConnectionScreen)  # Always native Run, never materialize.
         await pilot.press("escape")
-        assert await pilot.click("#tab-new")
+        assert await pilot.click("#toolbar-new-query")
         assert app.query_one("#run-mode", Select).value == "sql"
         assert app.screen is workspace_screen and not app.session.history and not (home / "target").exists()
 
@@ -162,7 +190,7 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         brand = app.query_one("#workspace-brand").region
         run = app.query_one("#run-query").region
         assert brand.bottom == show.region.y and show.region.bottom == run.y
-        assert brand.x <= show.region.center[0] < brand.right and run.x <= show.region.center[0] < run.right
+        assert brand.x <= show.region.center[0] < brand.right
         assert await pilot.click(show)  # Compact drawer, without changing desktop pane preferences.
         assert tabs.active == "tab-dbt" and not app.session.pane_visibility["schema"]
         assert app.query_one("#explorer-slot").is_on_screen

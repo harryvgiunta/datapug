@@ -167,7 +167,7 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar #query-tools { width: 1fr; height: 1; }
     QueryToolbar #document-tools { width: auto; height: 1; }
     QueryToolbar #editor-actions { width: 1fr; height: 1; align-horizontal: right; }
-    QueryToolbar #editor-actions Button, QueryToolbar #page-pin {
+    QueryToolbar #toolbar-new-query, QueryToolbar #editor-actions Button, QueryToolbar #page-pin {
         width: 3; min-width: 0; height: 1; padding: 0; line-pad: initial;
     }
     QueryToolbar #page-pin { width: 7; }
@@ -182,8 +182,9 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar.stacked { layout: vertical; height: auto; }
     QueryToolbar.stacked #run-tools, QueryToolbar.stacked #query-tools { width: 100%; }
     QueryToolbar.tiny #run-tools {
-        layout: grid; grid-size: 2; grid-columns: 1fr 1fr; grid-rows: 1; height: auto;
+        layout: grid; grid-size: 3; grid-columns: 3 1fr 1fr; grid-rows: 1; height: auto;
     }
+    QueryToolbar.tiny #dbt-model-run { column-span: 3; }
     QueryToolbar.tiny #run-query, QueryToolbar.tiny Select { max-width: 100%; margin: 0; }
     QueryToolbar.split-tools #query-tools { layout: vertical; height: auto; }
     """
@@ -191,8 +192,8 @@ class QueryToolbar(HorizontalScroll):
     def on_resize(self, event: events.Resize) -> None:
         width = event.size.width
         # Size to the actual editor column, including when either side pane moves.
-        self.set_class(width < 70, "stacked")
-        self.set_class(width < 39, "tiny")
+        self.set_class(width < 73, "stacked")
+        self.set_class(width < 42, "tiny")
         self.set_class(width < 80, "narrow")
         self.set_class(width < 31, "split-tools")  # Pin/Unpin, View segments and three action buttons.
 

@@ -4,7 +4,7 @@ Keep a draft handy, compare results across runs, and find the shortcut for the p
 
 ## Open, pin or close a page
 
-1. Choose **+** in the file-tab bar or press **Ctrl+N** for a new query. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
+1. Click **+** immediately before **Run** to open a blank query page without running SQL. The **+** in the file-tab bar and **Ctrl+N** do the same thing. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
 2. Select a page. Pages stay in creation order, oldest first, even when filtered. Press **Up** on the first row or in an empty list to focus search; **Down** returns to the list.
 3. Click **Pin** (**Alt+P**) on the toolbar to keep a query or file in the tab bar. Tabs stay in page creation order. Click a tab or use **Ctrl+PageUp** and **Ctrl+PageDown**: the selected tab expands in place with a bright underline and, for files, its full project-relative path. Other pinned files show their name without the extension; hover for the full path. Pins, drafts, and cursor positions survive a restart. **Unpin** removes the pin without closing the page.
 4. Click **×** on a tab to close it and remove its pin. Closing a background tab leaves the current editor and caret alone. Closing the current tab (**Alt+W** in the editor) returns to the most recently used tab still open on this connection. The draft stays in **Pages**, where you can reopen it.
