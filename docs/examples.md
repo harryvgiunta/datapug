@@ -52,6 +52,6 @@ Do this only on the development service. It loads the DVD-rental dataset into a 
    ```
 
 4. Run `ANALYZE` in `pagila`. Do **not** import `pagila-insert-data.sql`; it duplicates the data.
-5. Connect with database `pagila`, schema `public`, and SSL mode `disable` for this local service. In setup, **Choose example project → Docker (PostgreSQL)** connects to that database; check **make with example dbt project** to create the companion project.
+5. Connect with database `pagila`, schema `public`, and SSL mode `disable` for this local service. In setup, open **Choose example project**. To create the companion dbt project, check **make with example dbt project** before selecting **Docker (PostgreSQL)**.
 
 Stopping the service keeps the data. Removing its `datapug_postgres-data` volume deletes it. For remote databases, use a restricted role and verified TLS, not the development settings above.
