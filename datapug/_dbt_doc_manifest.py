@@ -42,6 +42,9 @@ class DocCounts:
     data_types_changed: int = 0
     source_descriptions_added: int = 0
     metadata_changed: int = 0
+    column_descriptions_updated: int = 0
+    table_descriptions_updated: int = 0
+    source_descriptions_updated: int = 0
 
 
 def _documented(value):
@@ -50,19 +53,24 @@ def _documented(value):
 
 @dataclass(frozen=True, slots=True)
 class _Column:
-    documented: bool
+    description: object
     data_type: object
     has_meta: bool
+    path: tuple
+
+    @property
+    def documented(self):
+        return _documented(self.description)
 
 
-def _rows(owner, field):
+def _positions(owner, field):
     rows = owner.get(field)
     if isinstance(rows, list):
-        yield from (row for row in rows if isinstance(row, dict))
+        yield from ((i, row) for i, row in enumerate(rows) if isinstance(row, dict))
 
 
 def _named(owner, field):
-    return (row for row in _rows(owner, field) if isinstance(row.get('name'), str))
+    return ((i, row) for i, row in _positions(owner, field) if isinstance(row.get('name'), str))
 
 
 class FileInventory:
@@ -71,31 +79,33 @@ class FileInventory:
     def __init__(self, data):
         self.columns = {}
         self.descriptions = {}
-        self.groups = set()
+        self.paths = {}
+        self.groups = {}
         self.rules = {}
-        for group in _named(data, 'sources'):
+        for i, group in _named(data, 'sources'):
             g = group['name']
-            if _documented(group.get('description')):
-                self.groups.add(g)
-            for table in _named(group, 'tables'):
-                self._owner(('source', g, table['name'], ''), table)
-        for model in _named(data, 'models'):
+            self.groups[g] = group.get('description')
+            for j, table in _named(group, 'tables'):
+                self._owner(('source', g, table['name'], ''), table, ('sources', i, 'tables', j))
+        for i, model in _named(data, 'models'):
             key = ('model', '', model['name'])
-            self._owner((*key, ''), model)
-            for version in _rows(model, 'versions'):
+            self._owner((*key, ''), model, ('models', i))
+            for j, version in _positions(model, 'versions'):
                 v = str(version.get('v'))
-                self._owner((*key, v), version)
-                rule = next((r for r in _rows(version, 'columns') if 'name' not in r), {})
+                self._owner((*key, v), version, ('models', i, 'versions', j))
+                rule = next((r for _, r in _positions(version, 'columns') if 'name' not in r), {})
                 self.rules[(*key, v)] = rule
 
-    def _owner(self, key, owner):
-        self.descriptions[key] = _documented(owner.get('description'))
+    def _owner(self, key, owner, path):
+        self.paths[key] = path
+        self.descriptions[key] = owner.get('description')
         columns = self.columns[key] = {}
-        for col in _named(owner, 'columns'):
+        for i, col in _named(owner, 'columns'):
             config = col.get('config')
-            columns[col['name']] = _Column(_documented(col.get('description')), col.get('data_type'),
+            columns[col['name']] = _Column(col.get('description'), col.get('data_type'),
                                            isinstance(col.get('meta'), dict) or
-                                           isinstance(config, dict) and isinstance(config.get('meta'), dict))
+                                           isinstance(config, dict) and isinstance(config.get('meta'), dict),
+                                           (*path, 'columns', i))
 
     def effective(self, resource):
         key = resource.kind, resource.source, resource.name, resource.version
@@ -111,17 +121,25 @@ class FileInventory:
         return shared
 
     def count_changes(self, before, totals):
-        totals['source']['source_descriptions_added'] += len(self.groups - before.groups)
+        totals['source']['source_descriptions_added'] += sum(
+            _documented(doc) and not _documented(before.groups.get(name)) for name, doc in self.groups.items())
+        totals['source']['source_descriptions_updated'] += sum(
+            _documented(doc) and _documented(before.groups.get(name)) and doc != before.groups[name]
+            for name, doc in self.groups.items())
         for key, cols in self.columns.items():
             counts = totals[key[0]]
             old = before.columns.get(key, {})
             counts['tables_added'] += key not in before.columns and not key[3]
-            counts['table_descriptions_added'] += self.descriptions[key] and not before.descriptions.get(key)
+            doc, prior = self.descriptions[key], before.descriptions.get(key)
+            counts['table_descriptions_added'] += _documented(doc) and not _documented(prior)
+            counts['table_descriptions_updated'] += _documented(doc) and _documented(prior) and prior != doc
             counts['columns_added'] += len(cols.keys() - old.keys())
             counts['columns_removed'] += len(old.keys() - cols.keys())
             for name, col in cols.items():
                 prev = old.get(name)
                 counts['column_descriptions_added'] += col.documented and (prev is None or not prev.documented)
+                counts['column_descriptions_updated'] += bool(prev and prev.documented and col.documented
+                                                              and col.description != prev.description)
                 counts['data_types_changed'] += col.data_type != (prev.data_type if prev else None)
                 counts['metadata_changed'] += col.has_meta and (prev is None or not prev.has_meta)
 
@@ -175,6 +193,14 @@ class DocManifest:
                         if c.name not in authored and c.name.translate(_ASCII_FOLD) not in folded_authored)
         self.report(f'Compared {resource.label}', (replace(table, columns=tuple(children), detail='Preparing YAML'),))
 
+    def generating(self, resource, columns):
+        table = self.tables[resource.key]
+        children = tuple(DocColumn(c.name, 'pending' if c.needs_description else 'checked',
+                                   'Awaiting AI description' if c.needs_description else 'Retained description')
+                         for c in columns)
+        self.report(f'Requesting AI descriptions for {resource.label}',
+                    (replace(table, detail='Awaiting AI descriptions', columns=children),))
+
     def prepared(self, resource, columns):
         table = replace(self.tables[resource.key], columns=tuple(columns), detail='Validating YAML')
         self.report(f'Prepared {resource.label}', (table,))
@@ -199,6 +225,8 @@ class DocManifest:
                     details.append('Column added')
                 if col.documented and (prev is None or not prev.documented):
                     details.append('Description added')
+                elif prev and col.documented and col.description != prev.description:
+                    details.append('Description updated')
                 if prev and col.data_type != prev.data_type:
                     details.append('Type updated')
                 if prev and col.has_meta and not prev.has_meta:

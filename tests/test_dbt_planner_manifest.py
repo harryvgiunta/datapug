@@ -1,6 +1,7 @@
 """The live review and its totals must agree with the actual properties drafts."""
 import yaml
 
+from datapug.ai.dbt_documentation import DocumentationResult
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_project_docs import DocCounts
 from datapug.formatting import DEFAULT_FORMATTING
@@ -9,10 +10,10 @@ from datapug.tui.dbt_maintenance_plan import build_maintenance_plan
 from tests.test_dbt_exchange import project, put
 
 
-def review(root, schema=SchemaContext(), progress=None):
+def review(root, schema=SchemaContext(), progress=None, describe=None):
     return build_maintenance_plan(str(root), (), document=True, dialect='postgres', formatting=DEFAULT_FORMATTING,
                                   settings=DbtTargetSettings(), schema=schema, postgres=('', '', '', ''),
-                                  progress=progress)
+                                  progress=progress, describe=describe)
 
 
 def test_events_and_counts_describe_only_staged_changes(tmp_path):
@@ -127,3 +128,124 @@ def test_new_group_is_staged_alongside_a_model_in_a_new_properties_file(tmp_path
     assert plan.summary['source'] == DocCounts(tables_added=1, columns_added=1, column_descriptions_added=1,
                                               table_descriptions_added=1, source_descriptions_added=1,
                                               data_types_changed=1, metadata_changed=1)
+
+
+def generated(request):
+    return DocumentationResult(f'Details about {request.name}.' if request.needs_description else '', tuple(
+        (c.name, f'{c.name} of {request.name}.') for c in request.columns if c.needs_description))
+
+
+def test_ai_receives_only_metadata_for_effective_missing_fields_and_new_tables(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/report.sql', "select id, amount, 'secret-sql-literal' as derived from {{ source('raw', 'sales') }}")
+    path = 'models/shared.yml'
+    put(root, path, '''sources:
+  - name: raw
+    tables:
+      - name: sales
+        description: 'secret-authored-table'
+        columns: [{name: id, description: 'secret-authored-column'}, {name: gone}]
+models:
+  - name: report # keep this comment
+    columns: [{name: id, description: "{{ doc('keep') }}"}]
+''')
+    schema = SchemaContext((TableDef('raw.sales', columns=(ColumnDef('id', 'integer'),
+                            ColumnDef('amount', 'numeric', 'secret-catalog-comment', ('secret-row',)))),
+                            TableDef('raw.fresh', columns=(ColumnDef('message', 'text'),))))
+    requests, events = {}, []
+
+    def describe(request):
+        assert request.name not in requests
+        requests[request.name] = request
+        assert 'Requesting AI descriptions' in events[-1].stage
+        table, = events[-1].tables
+        assert {c.name for c in table.columns if c.status == 'pending'} == {
+            c.name for c in request.columns if c.needs_description}
+        assert all(token not in repr(request) for token in ('secret-', 'source(', 'Constant expression', 'select ', 'doc('))
+        return generated(request)
+
+    plan = review(root, schema, events.append, describe)
+    assert set(requests) == {'sales', 'fresh', 'report'}
+    assert not requests['sales'].needs_description and requests['report'].needs_description
+    assert [(c.name, c.data_type, c.needs_description) for c in requests['sales'].columns] == [
+        ('id', 'integer', False), ('amount', 'numeric', True)]
+    draft, = plan.drafts
+    assert '# keep this comment' in draft.text
+    data = yaml.safe_load(draft.text)
+    sales, fresh = data['sources'][0]['tables']
+    report, = data['models']
+    assert sales['description'] == 'secret-authored-table'
+    assert [c['description'] for c in sales['columns']] == ['secret-authored-column', 'amount of sales.']
+    assert fresh['description'] == 'Details about fresh.' and fresh['columns'][0]['description'] == 'message of fresh.'
+    assert report['description'] == 'Details about report.'
+    assert [c['description'] for c in report['columns']] == ["{{ doc('keep') }}", 'amount of report.', 'derived of report.']
+    assert plan.summary['model'].table_descriptions_added == 1 and plan.summary['model'].column_descriptions_added == 2
+    put(root, path, draft.text)
+    assert not review(root, schema, events.append, describe).drafts  # describe rejects repeat requests.
+
+
+def test_ai_upgrades_only_exact_offline_text(tmp_path):
+    root = project(tmp_path)
+    path = 'models/schema.yml'
+    put(root, path, '''sources:
+  - name: raw
+    tables:
+      - name: sales
+        columns: [{name: custom, description: 'Column custom in raw.sales (integer). Curated suffix.'}]
+models: [{name: report}]
+''')
+    put(root, 'models/report.sql', "select 1 as fixed from {{ source('raw', 'sales') }}")
+    schema = SchemaContext((TableDef('raw.sales', columns=(ColumnDef('custom', 'integer'), ColumnDef('id', 'integer'))),))
+    prior, = review(root, schema).drafts
+    put(root, path, prior.text)
+    requests = []
+
+    def describe(request):
+        requests.append(request)
+        return generated(request)
+
+    plan = review(root, schema, describe=describe)
+    draft, = plan.drafts
+    source, = (r for r in requests if r.kind == 'source')
+    assert source.needs_description and {c.name for c in source.columns if c.needs_description} == {'id'}
+    data = yaml.safe_load(draft.text)
+    group = data['sources'][0]
+    sales = group['tables'][0]
+    assert 'Details about sales' in group['description'] and sales['description'] == 'Details about sales.'
+    assert [c['description'] for c in sales['columns']] == ['Column custom in raw.sales (integer). Curated suffix.',
+                                                          'id of sales.']
+    assert data['models'][0]['columns'][0]['description'] == 'fixed of report.'
+    assert plan.summary['source'] == DocCounts(column_descriptions_updated=1, table_descriptions_updated=1,
+                                              source_descriptions_updated=1)
+    assert plan.summary['model'] == DocCounts(column_descriptions_updated=1, table_descriptions_added=1)
+
+
+def test_versioned_ai_requests_shared_column_once_and_preserves_selectors(tmp_path):
+    root = project(tmp_path)
+    put(root, 'models/first.sql', 'select 1 as id, 2 as first_only')
+    put(root, 'models/latest.sql', 'select 1 as id, 3 as last_only')
+    put(root, 'models/schema.yml', '''models:
+  - name: records
+    columns: [{name: id}]
+    versions:
+      - {v: 1, defined_in: first}
+      - {v: 2, defined_in: latest, description: Authored, columns: [{include: '*'}]}
+''')
+    requests = []
+
+    def describe(request):
+        requests.append(request)
+        return generated(request)
+
+    plan = review(root, describe=describe)
+    assert len(requests) == 2 and sum(r.needs_description for r in requests) == 1
+    assert sum(c.name == 'id' and c.needs_description for r in requests for c in r.columns) == 1
+    assert plan.summary['model'] == DocCounts(column_descriptions_added=3, columns_added=2, data_types_changed=3,
+                                             table_descriptions_added=1)
+    draft, = plan.drafts
+    model = yaml.safe_load(draft.text)['models'][0]
+    assert 'description' in model['columns'][0]
+    first, latest = model['versions']
+    assert first['description'] == 'Details about records_v1.' and latest['description'] == 'Authored'
+    assert latest['columns'][0] == {'include': '*'}
+    assert latest['columns'][1]['description'] == 'last_only of records_v2.'

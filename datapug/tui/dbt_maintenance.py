@@ -15,6 +15,8 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Static, TextArea, Tree
 from textual.widgets.tree import TreeNode
 
+from datapug.ai.client import AIConfig, AIError
+from datapug.ai.dbt_documentation import DocumentationRequest, DocumentationResult, describe_table
 from datapug.dbt import DbtError
 from datapug.dbt_edits import DbtDraft, save_dbt_drafts
 from datapug.dbt_files import DbtFiles
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
 
 _PAGE_CHARS = 12_000
 _GROUP = 20
+_SITE_CHANGED = 'The source, open drafts, provider or schema permission changed. Reopen the action.'
+_REQUEST_CHANGED = 'The documentation inputs changed after preview. Reopen the action.'
 
 
 def _review_text(draft: DbtDraft) -> str:
@@ -70,7 +74,10 @@ def _totals(summary: dict[str, DocCounts]) -> Text:
             (counts.columns_added, 'column', 'added'),
             (counts.column_descriptions_added, 'column description', 'added'),
             (counts.table_descriptions_added, 'table description', 'added'),
+            (counts.column_descriptions_updated, 'column description', 'updated'),
+            (counts.table_descriptions_updated, 'table description', 'updated'),
             (counts.source_descriptions_added, 'source description', 'added'),
+            (counts.source_descriptions_updated, 'source description', 'updated'),
             (counts.data_types_changed, 'data type', 'changed'),
             (counts.metadata_changed, 'metadata change', ''),
         )
@@ -84,6 +91,23 @@ class _ReviewCancelled(Exception):
 
 
 @dataclass(frozen=True)
+class _DocumentationSettings:
+    provider: AIConfig
+    revision: int
+    share_schema: bool
+    permission_revision: int
+
+    def mode(self) -> tuple[bool, str]:
+        if not self.share_schema:
+            return False, 'Offline descriptions: AI schema sharing is off'
+        try:
+            self.provider.validate()
+        except ValueError:
+            return False, 'Offline descriptions: no usable AI provider configured'
+        return True, 'AI descriptions: schema metadata only'
+
+
+@dataclass(frozen=True)
 class _ReviewSite:
     workspace: str
     metadata_identity: tuple[int, ...]
@@ -93,6 +117,7 @@ class _ReviewSite:
     settings: DbtTargetSettings
     address: tuple[str, str, str, str]
     pages: tuple[LinkedInput, ...]
+    documentation: _DocumentationSettings | None
 
 
 class ProjectMaintenanceScreen(DbtDialog):
@@ -111,6 +136,9 @@ class ProjectMaintenanceScreen(DbtDialog):
         self.ide, self.home, self.document_project = ide, home, document
         self.label = "Document Project" if document else "Format Project"
         self.site = self._capture_site()
+        self._use_ai, self._mode = self.site.documentation.mode() if self.site.documentation else (False, '')
+        self._responses: dict[DocumentationRequest, DocumentationResult] = {}
+        self._request_task: asyncio.Task | None = None
         self.plan: MaintenancePlan | None = None
         self.section = self.part = 0
         self.text = ""
@@ -136,9 +164,12 @@ class ProjectMaintenanceScreen(DbtDialog):
                    str(db.get('database', '')), str(source.default_schema or ''))
         schema = session.schema
         live = session.source_connected() and not transaction_open(source)
+        documentation = (_DocumentationSettings(session.ai_config, session.ai_provider_revision,
+                                                 session.ai_allow_schema_refreshes, session.ai_schema_permission_revision)
+                         if self.document_project else None)
         return _ReviewSite(ide._workspace_key, (id(source), id(source.con), id(source.datasets), id(schema)), live,
                            session.dialect, session.formatting_profile(session.dialect),
-                           session.dbt_target_settings(self.home), address, pages)
+                           session.dbt_target_settings(self.home), address, pages, documentation)
 
     def _current(self) -> bool:
         return (not self.ide._closing and self.is_mounted and self.ide.screen is self
@@ -148,7 +179,8 @@ class ProjectMaintenanceScreen(DbtDialog):
     def compose(self) -> ComposeResult:
         classes = 'dbt-dialog diff manifest-dialog' if self.document_project else 'dbt-dialog diff'
         with Vertical(classes=classes):
-            yield Static(self.label, id="maintenance-title", markup=False)
+            yield Static(f'{self.label} | {self._mode}' if self.document_project else self.label,
+                         id='maintenance-title', markup=False)
             stage = ('Reading current source schema...' if self.site.can_read_schema else 'Reading dbt project...')
             yield Static(stage if self.document_project else 'Reading project files...', id='maintenance-summary', markup=False)
             if self.document_project:
@@ -187,8 +219,60 @@ class ProjectMaintenanceScreen(DbtDialog):
             self._preview_started = True
             self.run_worker(self._review(apply=False), group="project-maintenance")
 
+    def on_screen_suspend(self) -> None:
+        self._cancel_request()
+
     def on_unmount(self) -> None:
         self._cancelled.set()
+        self._cancel_request()
+
+    def _cancel_request(self) -> None:
+        if self._request_task is not None:
+            self._request_task.cancel()
+
+    def _check_site(self) -> None:
+        if self._cancelled.is_set():
+            raise _ReviewCancelled
+        if not self._current():
+            # Keep this distinct from DbtError, which the planner handles per table.
+            raise AIError(_SITE_CHANGED)
+
+    async def _ask_provider(self, request: DocumentationRequest) -> DocumentationResult:
+        self._check_site()
+        self._flush_progress()
+        self.query_one('#maintenance-summary', Static).update(
+            f'Requesting AI descriptions ({len(self._responses) + 1}): {request.name}')
+        record = self.ide.session.ai_usage_recorder(self.site.workspace, 'utility')
+
+        def guarded_usage(event, usage):
+            if event == 'request':
+                self._check_site()  # Also guard transport retries and split batches before dispatch.
+            record(event, usage)
+
+        self._request_task = asyncio.current_task()
+        try:
+            result = await describe_table(self.site.documentation.provider, request, on_usage=guarded_usage)
+        except asyncio.CancelledError:
+            if self._cancelled.is_set():
+                raise _ReviewCancelled from None
+            raise AIError(_SITE_CHANGED) from None
+        except (AIError, _ReviewCancelled):
+            raise
+        except Exception:
+            # Exception text from third-party transports can contain credentials.
+            raise AIError('Could not generate descriptions. Check the AI provider in Settings.') from None
+        finally:
+            self._request_task = None
+        self._check_site()
+        return result
+
+    def _describe(self, request: DocumentationRequest) -> DocumentationResult:
+        # Only the planner thread touches this memo; only the UI loop reads live settings.
+        if self._cancelled.is_set():
+            raise _ReviewCancelled
+        if request not in self._responses:
+            self._responses[request] = self.ide.call_from_thread(self._ask_provider, request)
+        return self._responses[request]
 
     def _progress(self, event: DocProgress, *, recheck: bool) -> None:
         # Worker thread: coalesce updates until the next UI frame, not a message per column.
@@ -200,6 +284,8 @@ class ProjectMaintenanceScreen(DbtDialog):
                 self._updates.update((table.key, table) for table in event.tables)
 
     def _flush_progress(self) -> None:
+        if self._request_task is not None and not self._current():
+            self._cancel_request()
         with self._progress_lock:
             if not self._stage:
                 return
@@ -256,29 +342,39 @@ class ProjectMaintenanceScreen(DbtDialog):
     async def _review(self, *, apply: bool) -> None:
         timer = self.set_interval(0.08, self._flush_progress) if self.document_project else None
         try:
-            if not self._current():
-                raise DbtError("The source workspace or its open drafts changed. Reopen the action.")
+            self._check_site()
             site = self.site
             schema = SchemaContext()
             if self.document_project and site.can_read_schema:
                 source = self.ide.session.source
                 schema = await asyncio.to_thread(current_doc_schema, source, source.con)
-                if not self._current():
-                    raise DbtError('The source, metadata or its open drafts changed. Reopen the action.')
+                self._check_site()
+            replayed: set[DocumentationRequest] = set()
+
+            def replay(request: DocumentationRequest) -> DocumentationResult:
+                if request not in self._responses:
+                    raise AIError(_REQUEST_CHANGED)
+                replayed.add(request)
+                return self._responses[request]
+
             fresh = await asyncio.to_thread(build_maintenance_plan, home=self.home, pages=site.pages,
                                             document=self.document_project, dialect=site.dialect,
                                             formatting=site.formatting, settings=site.settings, schema=schema,
                                             project_only=site.workspace.startswith('dbt:'),
                                             postgres=site.address, progress=(lambda e: self._progress(e, recheck=apply))
-                                            if self.document_project else None)
-            if not self._current():
-                raise DbtError("The source, metadata or its open drafts changed. Reopen the action.")
+                                            if self.document_project else None,
+                                            describe=(replay if apply else self._describe) if self._use_ai else None)
+            self._check_site()
             if apply:
+                if len(replayed) != len(self._responses):
+                    raise AIError(_REQUEST_CHANGED)
                 if fresh != self.plan:
                     raise DbtError("The project, target metadata or authored files changed after preview. Reopen the action.")
                 # Keep the last UI-state check and link publication in the same UI turn:
                 # no source switch or pending autosave can interleave with this write.
                 saved = save_dbt_drafts(DbtFiles(self.home), fresh.drafts)
+                if self._responses:
+                    self.ide.session.record_ai_accept(site.workspace, 'utility')
                 updates = {Path(path): (path, result) for path, result in saved.items()}
                 self.ide._finish_dbt_paths(self.home, updates,
                                            f"{self.label}: {len(saved)} file(s) updated; no dbt commands run")
@@ -304,7 +400,11 @@ class ProjectMaintenanceScreen(DbtDialog):
             self.query_one('#maintenance-apply', Button).disabled = not count
         except _ReviewCancelled:
             return
-        except (ValueError, OSError, RecursionError) as exc:
+        except asyncio.CancelledError:
+            self._cancelled.set()
+            self._cancel_request()
+            raise
+        except (AIError, ValueError, OSError, RecursionError) as exc:
             if self.is_mounted and self in self.ide.screen_stack:
                 self.query_one('#maintenance-summary', Static).update("Review stopped")
                 self._message(str(exc))

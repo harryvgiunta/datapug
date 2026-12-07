@@ -1,4 +1,4 @@
-"""Plan project-wide column documentation from authored projections and an offline catalog."""
+"""Plan reviewed YAML documentation from local evidence and optional AI descriptions."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -10,6 +10,8 @@ import re
 
 import yaml
 
+from datapug.ai.dbt_documentation import (DocumentationColumn, DocumentationRequest, DocumentationResult,
+                                          documentation_identifier, documentation_relation, documentation_type)
 from datapug._dbt_doc_manifest import DocColumn, DocCounts, DocManifest, DocProgress, DocTable, FileInventory
 from datapug._dbt_doc_discovery import discover_sources
 from datapug._dbt_properties import nested_owner, properties_name
@@ -21,6 +23,9 @@ from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, DbtResource, _resource_name, _yaml_document
 from datapug.sql import ColumnDef, SchemaContext, _ASCII_FOLD, relation_parts
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath, _string
+
+
+Describe = Callable[[DocumentationRequest], DocumentationResult]
 
 
 @dataclass
@@ -62,7 +67,7 @@ def _evidence(index, resource, schema, dialect):
     return _Evidence(tuple(columns), complete, resource.label)
 
 
-def _supplement(evidence: _Evidence, advisory: tuple[ColumnDef, ...]) -> _Evidence:
+def _supplement(evidence: _Evidence, advisory: tuple[ColumnDef, ...], *, model_comments=True) -> _Evidence:
     hints = {col.name: col for col in advisory}
     columns = []
     for col in evidence.columns:
@@ -72,7 +77,7 @@ def _supplement(evidence: _Evidence, advisory: tuple[ColumnDef, ...]) -> _Eviden
             if evidence.source:
                 doc, dtype = col.doc or hint.doc, col.type
             else:
-                doc = hint.doc if col.doc and _literal(hint.doc) else col.doc
+                doc = hint.doc if model_comments and col.doc and _literal(hint.doc) else col.doc
                 dtype = col.type or hint.type
             col = ColumnDef(col.name, dtype, doc)
         columns.append(col)
@@ -132,10 +137,11 @@ class _Changes:
         if value and (key not in entry or entry[key] is None or isinstance(entry[key], str) and not entry[key].strip()):
             self.set(entry, path, key, value)
 
-    def text(self, before, data, filename):
+    def text(self, before, data, filename, *, doc=None):
         if not (self.additions or self.replacements or self.removals):
             return before
-        doc = YamlFormDocument(before)
+        if doc is None:
+            doc = YamlFormDocument(before)
         patches = []
         for path, value in self.replacements.items():
             node = doc._node(path)
@@ -412,13 +418,119 @@ def _plan_group(data, resources, dialect, warnings, changes, new_models, review)
             _sync(changes, model, ('models', i), ev, dialect, review=review)
 
 
-def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
+def _missing(value):
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def _prior_source_docs(name, column, fact, ev):
+    """Recognize only the exact placeholder emitted for this declaration, never a prefix."""
+    dtype = column.data_type if _literal(column.data_type) else ''
+    key = fact.name if fact else name
+    return column.description in (_fallback(key, dtype, ev.label), _fallback(key, dtype, ev.label, declared=True))
+
+
+def _group_summary(name, facts):
+    return f'Documented tables in {name}: {facts.text()}'.rstrip('.') + '.'
+
+
+def _describe_file(path, text, data, before, reviewed, dialect, describe, manifest, warnings):
+    """Request only effective, validated YAML fields. Provider input never includes prose or projections."""
+    staged = FileInventory(data)
+    changes = _Changes()
+    document = None
+    written = set()  # Shared columns are staged once, even when multiple model versions inherit them.
+    source_summaries = defaultdict(dict)
+    for resource, ev in reviewed:
+        key = resource.kind, resource.source, resource.name, resource.version
+        old_columns, columns = before.effective(resource), staged.effective(resource)
+        facts = {c.name: c for c in ev.columns}
+        folded = defaultdict(list)
+        for name in facts:
+            folded[name.translate(_ASCII_FOLD)].append(name)
+        prior = before.descriptions.get(key)
+        inherited = resource.version and before.descriptions.get((*key[:3], ''))
+        needs_table = _missing(prior) and (not resource.version or _missing(inherited))
+        targets, metadata = {}, []
+        # Earlier offline runs could see either fresh metadata or already documented columns.
+        rollups = (_Rollup(), _Rollup()) if ev.source and not needs_table else ()
+        for name, column in columns.items():
+            entry = _at(data, column.path)
+            fact = facts.get(_match(entry, facts, folded, dialect))
+            old = old_columns.get(name)
+            placeholder = old is not None and (ev.source and _prior_source_docs(name, old, fact, ev)
+                          or not ev.source and fact and fact.doc and old.description == fact.doc)
+            if rollups:
+                hint = (fact.doc or fact.type) if fact else column.data_type
+                prior_detail = old.description if old and not _missing(old.description) else ''
+                rollups[0].add(name, hint if placeholder else prior_detail or hint)
+                rollups[1].add(name, prior_detail or hint)
+            needs_column = column.path not in written and (old is None or _missing(old.description) or placeholder)
+            if not documentation_identifier(name):
+                if needs_column:
+                    warnings.append(f'{resource.label}: AI description skipped for a nonstandard column identifier.')
+                continue
+            metadata.append(DocumentationColumn(name, documentation_type(column.data_type), bool(needs_column)))
+            if needs_column:
+                targets[name] = column.path
+        if any(prior == _table_summary(rollup, ev) for rollup in rollups):
+            needs_table = True
+        if not needs_table and not targets:
+            continue
+        request_name = f'{resource.name}_v{resource.version}' if resource.version else resource.name
+        if not documentation_identifier(request_name):
+            warnings.append(f'{resource.label}: AI descriptions skipped for a nonstandard table identifier.')
+            continue
+        relation = resource.relation if documentation_relation(resource.relation) else ''
+        request = DocumentationRequest(resource.kind, request_name, relation, tuple(metadata), needs_table)
+        if document is None:
+            document = YamlFormDocument(text)
+        if manifest:
+            manifest.generating(resource, request.columns)
+        result = describe(request)
+        if needs_table:
+            owner_path = staged.paths[key]
+            changes.set(_at(data, owner_path), owner_path, 'description', result.description)
+            if ev.source:
+                source_summaries[resource.source][resource.name] = result.description
+        for name, description in result.columns:
+            col_path = targets[name]
+            changes.set(_at(data, col_path), col_path, 'description', description)
+            written.add(col_path)
+        if manifest:
+            manifest.prepared(resource, (DocColumn(name, 'checked' if col.documented or col.path in written
+                                                   else 'undocumented') for name, col in columns.items()))
+
+    # A generated source-group description should summarize the reviewed tables, not their offline placeholders.
+    for i, group in enumerate(data.get('sources', []) or []):
+        if not isinstance(group, dict) or not isinstance(group.get('name'), str):
+            continue
+        name = group['name']
+        if name not in source_summaries:
+            continue
+        old, new = _Rollup(), _Rollup()
+        for table in _entries(group, 'tables'):
+            t = table.get('name')
+            if not isinstance(t, str):
+                continue
+            key = 'source', name, t, ''
+            if key in before.descriptions:
+                old.add(t, before.descriptions[key])
+            new.add(t, source_summaries[name].get(t, table.get('description')))
+        prior = before.groups.get(name)
+        if _missing(prior) or prior == _group_summary(name, old):
+            changes.set(group, ('sources', i), 'description', _group_summary(name, new))
+    return changes.text(text, data, path, doc=document)
+
+
+def _plan_file(path, before, groups, dialect, warnings, discovered, manifest, describe):
     text = before.text
     if all(not line or line.startswith('#') for line in map(str.strip, text.splitlines())):
         nl = '\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
         text += (nl if text and not text.endswith(('\r', '\n')) else '') + 'version: 2' + nl
     data, _ = _yaml_document(text, path)
-    original = (manifest.version_inventories.pop(path, None) or FileInventory(data)) if manifest else None
+    original = manifest.version_inventories.pop(path, None) if manifest else None
+    if original is None and (manifest or describe):
+        original = FileInventory(data)
     reviewed = []
     new_groups, new_tables = {}, defaultdict(list)
     changes = _Changes()
@@ -427,7 +539,7 @@ def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
     for resources in groups.values():
         edits = _Changes()
         resource, ev = resources[0]
-        review = [] if manifest and manifest.progress and not resource.version else None
+        review = [] if manifest and manifest.progress and not resource.version and describe is None else None
         try:
             if manifest:
                 manifest.report(f'Preparing {resource.label}')
@@ -451,7 +563,7 @@ def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
                     source_tables[i].add(resource.name, summary)
                 if review is not None:
                     manifest.prepared(resource, map(_drafted_column, columns))
-                reviewed.append((resource, ev.complete))
+                reviewed.append((resource, ev))
                 continue
             table = _plan_group(data, resources, dialect, warnings, edits, new_models, review)
             if review is not None:
@@ -461,7 +573,7 @@ def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
             if manifest:
                 manifest.skipped((r for r, _ in resources), str(exc))
             continue
-        reviewed.extend((r, e.complete) for r, e in resources)
+        reviewed.extend(resources)
         changes.additions.update(edits.additions)
         changes.replacements.update(edits.replacements)
         changes.removals.extend(edits.removals)
@@ -470,10 +582,10 @@ def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
             source_tables[group].add(name, summary)
     for i, facts in source_tables.items():
         if isinstance(i, str):
-            new_groups[i]['description'] = f'Documented tables in {i}: {facts.text()}'.rstrip('.') + '.'
+            new_groups[i]['description'] = _group_summary(i, facts)
             continue
         group = data['sources'][i]
-        summary = f'Documented tables in {group["name"]}: {facts.text()}'.rstrip('.') + '.'
+        summary = _group_summary(group['name'], facts)
         changes.fill(group, ('sources', i), 'description', summary)
     for i, tables in new_tables.items():
         changes.extend_list(data['sources'][i], ('sources', i), 'tables', tables)
@@ -482,9 +594,12 @@ def _plan_file(path, before, groups, dialect, warnings, discovered, manifest):
     if new_models:
         changes.extend_list(data, (), 'models', new_models)
     text = changes.text(text, data, path)
+    if describe is not None:
+        text = _describe_file(path, text, data, original, reviewed, dialect, describe, manifest, warnings)
     if manifest:
         changed = text != before.text
-        manifest.finish_file(path, original, FileInventory(data) if changed else original, reviewed, changed)
+        manifest.finish_file(path, original, FileInventory(data) if changed else original,
+                             ((r, ev.complete) for r, ev in reviewed), changed)
     return text
 
 
@@ -492,6 +607,7 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
                       read_file: Callable[[str], DbtFile], *,
                       advisory: Mapping[str, tuple[ColumnDef, ...]] | None = None,
                       manifest: DocManifest | None = None, discover: bool = False,
+                      describe: Describe | None = None,
                       target_schema: str | None = None, target=None) -> tuple[tuple[DbtDraft, ...], tuple[str, ...]]:
     """Keep artifact hints out of projection analysis and its independent completeness proof."""
     if index.project.root != project.root or index.dialect != dialect:
@@ -551,7 +667,7 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
             else:
                 ev = _evidence(index, resource, schema, dialect)
             if advisory and (hints := advisory.get(resource.key)):
-                ev = _supplement(ev, hints)
+                ev = _supplement(ev, hints, model_comments=describe is None)
             spellings = [c.name if dialect == 'postgres' else c.name.translate(_ASCII_FOLD) for c in ev.columns]
             if len(set(spellings)) != len(spellings) or any(
                 not _resource_name(c.name) or c.type and not _literal(c.type) for c in ev.columns
@@ -574,7 +690,7 @@ def plan_project_docs(project: DbtFiles, index: DbtIndex, schema: SchemaContext,
                 raise DbtError('Existing destination is outside the indexed properties inventory.')
             if path in properties and before.text != index.read(path):
                 raise DbtError('Authored properties changed; rebuild the documentation plan.')
-            text = _plan_file(path, before, groups, dialect, warnings, discovered, manifest)
+            text = _plan_file(path, before, groups, dialect, warnings, discovered, manifest, describe)
             if text != before.text:
                 drafts.append(DbtDraft(path, before, text))
         except (DbtError, YamlFormError, RecursionError, OverflowError) as exc:

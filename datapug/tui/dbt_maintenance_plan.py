@@ -1,4 +1,4 @@
-"""Offline project-wide review. Plans contain only changed authored files, never commands."""
+"""Project-wide review. Plans contain only changed authored files, never commands."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -14,7 +14,7 @@ from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_profiles import DbtTargetSettings, postgres_route
-from datapug.dbt_project_docs import DocCounts, DocManifest, DocProgress, DocTable, plan_project_docs
+from datapug.dbt_project_docs import Describe, DocCounts, DocManifest, DocProgress, DocTable, plan_project_docs
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog
 from datapug.formatting import FormattingProfile
 from datapug.sql import SchemaContext, TableDef
@@ -102,6 +102,7 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
                            formatting: FormattingProfile, settings: DbtTargetSettings, schema: SchemaContext,
                            postgres: tuple[str, str, str, str],
                            progress: Callable[[DocProgress], None] | None = None,
+                           describe: Describe | None = None,
                            project_only: bool = False) -> MaintenancePlan:
     project = _ReviewFiles(home)
     if project.config_error:
@@ -181,7 +182,7 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
                 continue
             read_file(path)
         drafts, skipped = plan_project_docs(project, index, schema, dialect, read_file, advisory=advisory,
-                                           manifest=manifest, discover=True, target=target,
+                                           manifest=manifest, discover=True, target=target, describe=describe,
                                            target_schema=postgres[3] or (target.schema if target else None))
         notes = tuple(dict.fromkeys((*warnings, *index.warnings, *skipped)))
     if project.changed:

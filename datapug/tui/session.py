@@ -462,6 +462,7 @@ class Session:
         self.pane_visibility: dict[str, bool] = dict(settings["panes"])
         self.pane_sizes: dict[str, int] = dict(settings["pane_sizes"])
         self.ai_provider_revision = 0
+        self.ai_schema_permission_revision = 0
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         self._workspace = WorkspaceStore(self._memory.path.parent)
@@ -831,7 +832,10 @@ class Session:
 
     def _save_provider_settings(self, document: dict) -> None:
         before = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
+        shared = self.ai_allow_schema_refreshes
         self._settings.save(document)
+        if shared != self.ai_allow_schema_refreshes:
+            self.ai_schema_permission_revision += 1
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         after = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)

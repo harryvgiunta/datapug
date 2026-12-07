@@ -54,9 +54,11 @@ Under **Source → Execution protection…**, protect the native PostgreSQL work
 
 In the Pagila SQLite example, Document Project reads the selected dbt target's project-local database in read-only mode. No separate connection or manual schema refresh is required.
 
-- **Sources:** Missing table descriptions summarize their documented columns, and missing source descriptions summarize their tables. Columns get their DB explorer type, a missing description (using the catalog comment when available), and `config.meta` if neither that nor a legacy `meta` exists. Existing descriptions, tests, and custom metadata stay intact.
+With an AI provider configured and **Allow Schema Refreshes** enabled, Document Project sends source and model metadata to that provider to draft table and column descriptions. Requests include relation and column names and types, not sample rows, model SQL, or project file contents. Review the wording in the file diff before Apply. Apply reuses the reviewed answers; it does not contact the provider again. Without a provider or schema-sharing permission, the review uses the offline behavior described below.
+
+- **Sources:** Offline, missing table descriptions summarize their documented columns, and missing source descriptions summarize their tables. Columns get their DB explorer type, a missing description (using the catalog comment when available), and `config.meta` if neither that nor a legacy `meta` exists. Curated descriptions, tests, and custom metadata stay intact.
 - **New source tables:** Discovery stays within schemas that map to a single project source group, or the active target schema when the project has no source groups. Physical model relations are excluded by schema and identifier, including aliases. Ambiguous matches are not proposed.
-- **Models:** Each known output is listed. A pass-through column, including a plain alias, doesn't get a copy of its source description. Newly computed fields get a description of the transformation and its known inputs; existing model descriptions are preserved.
+- **Models:** Each known output is listed. Offline, a pass-through column does not get a copy of its source description; newly computed fields get a description of the transformation and its known inputs. With AI enabled, pass-through fields can receive their own descriptions.
 - **Removals:** A complete source inventory or model projection is required. A disconnected or mismatched target, a role that sees only some columns, or a `catalog.json` alone cannot authorize deletion. Check the preview notes for incomplete evidence.
 
 ## Run project SQL tools
