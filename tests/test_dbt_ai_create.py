@@ -1,4 +1,4 @@
-"""A model and its companion files share one Apply decision and never replace the originating page."""
+"""A model and its companion files can be reviewed without replacing the originating page."""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 import pytest
-from textual.widgets import Button, Static, TextArea, Tree
+from textual.widgets import Button, OptionList, Static, TextArea, Tree
 
 from datapug.ai import client
 from datapug.ai.dbt import DbtAIContext
@@ -21,6 +21,7 @@ from datapug.dbt_run import find_dbt_runtime
 from datapug.engine import refresh_source_schema
 from datapug.sql import relation_name, relation_parts
 from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import QueryTextArea
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, send
@@ -96,7 +97,16 @@ def test_ai_names_customer_ranking_from_request_or_query(tmp_path, monkeypatch, 
             chat = app.ai_panel.chat
             assert len(receipts) == 1, chat.status_text
             if not automatic:
-                assert not output.exists() and relative in app.query_one('#ai-proposal', TextArea).text
+                files = app.query_one('#ai-review-files', OptionList)
+                assert not output.exists() and files.get_option(relative).id == relative
+                files.highlighted = files.get_option_index(relative)
+                files.focus()
+                await pilot.press('enter')
+                preview = app.screen.query_one(QueryTextArea)
+                assert preview.read_only and not preview.text
+                assert any('select' in preview.render_line(row).text.lower() for row in range(preview.size.height))
+                assert app.screen.query_one('#apply-file', Button).is_on_screen and not output.exists()
+                await pilot.press('escape')
                 assert await pilot.click('#ai-apply')
             await app.workers.wait_for_complete()
             assert output.read_bytes() == generated.encode(), chat.status_text
@@ -161,8 +171,9 @@ def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_pa
             chat = app.ai_panel.chat
             apply = app.query_one('#ai-apply', Button)
             assert not apply.disabled, chat.status_text
-            diff = app.query_one('#ai-proposal', TextArea).text
-            assert canonical in diff and yaml_path in diff and scratch.strip() not in diff
+            files = app.query_one('#ai-review-files', OptionList)
+            assert {item.id for item in files.options} == {canonical, yaml_path}
+            assert not app.query_one('#ai-proposal').display and app.editor.text == scratch
             assert sources.read_text() == before and not (home / canonical).exists()
             assert await pilot.click(apply)
             await app.workers.wait_for_complete()
@@ -264,8 +275,8 @@ def test_create_applies_model_and_yaml_together(tmp_path, monkeypatch, tool, aut
             apply = app.query_one("#ai-apply", Button)
             if not automatic:
                 assert not apply.disabled, chat.status_text
-                diff = app.query_one("#ai-proposal", TextArea).text
-                assert relative in diff and yaml_path in diff
+                paths = {item.id for item in app.query_one('#ai-review-files', OptionList).options}
+                assert paths == {relative, yaml_path}
                 assert not target.exists()
                 assert (properties.read_text() if properties.exists() else None) == (before if tool else None)
                 assert await pilot.click(apply)

@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from importlib.resources import files
 from itertools import islice
 from pathlib import Path
@@ -17,15 +18,15 @@ from datapug.ai.dbt_models import SQL_BLOCK, model_guidance, project_default_mod
 from datapug.ai.dbt_move import MoveRequest
 from datapug.ai.dbt_naming import naming_examples
 from datapug.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_dbt_sql
-from datapug.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, companion_model_names
+from datapug.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, _validated_yaml, companion_model_names
 from datapug.ai.sql_guidance import SQL_ALIAS_GUIDANCE
 from datapug.dbt import DbtError, _yaml, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, project_file_destination
 from datapug.dbt_edits import DbtDraft, add_description, model_ref, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel
-from datapug.dbt_git import file_diff
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_move import DbtFileMove, plan_file_move
+from datapug.line_patch import editor_replacement
 
 _DOCUMENT_LIMIT = 32_000
 
@@ -134,6 +135,7 @@ class DbtAIContext(AIContext):
         self.project = project if isinstance(project, DbtFiles) else None
         self.yaml = DbtYamlTools(str(project.root) if isinstance(project, DbtFiles) else project, read_file,
                                  draft_paths, review_files)
+        self._published: dict[str, DbtFile] = {}  # Only receipts from this request's successful writes.
         self._naming_reader = read_file
         self._shared_naming_schema = False
         self._project_guard = save_guard
@@ -524,16 +526,54 @@ class DbtAIContext(AIContext):
         return self._proposal(drafts, page_sql)
 
     def _proposal(self, drafts: dict[str, DbtDraft], page_sql: str | None) -> AIProposal | None:
+        if self.path is not None and (current := drafts.get(self.path)) is not None:
+            text = editor_replacement(current.before.text, current.text)
+            if text != current.text:
+                drafts[self.path] = replace(current, text=text)
         changes = tuple(draft for draft in drafts.values() if draft.text != draft.before.text)
         if not changes and page_sql is None:
             if self.yaml.used_edit:
                 return None  # Already declared or the requested value was unchanged.
             raise DbtError("The proposal has no dbt file changes.")
-        diffs = [file_diff(draft.before.text, draft.text, f"before/{draft.path}", f"draft/{draft.path}")
-                 for draft in changes]
+        targets = [draft.path for draft in changes]
         if page_sql is not None:
-            diffs.insert(0, file_diff(self.document, page_sql, "before/current query", "draft/current query"))
-        return AIProposal("\n".join(diffs), dbt_drafts=changes, dbt_document=page_sql)
+            targets.insert(0, "Current query")
+        return AIProposal("\n".join(targets), dbt_drafts=changes, dbt_document=page_sql)
+
+    def record_publication(self, path: str, written: DbtFile) -> None:
+        self._published[path] = written
+        if path == self.path:
+            self.current = written
+        if self.model is not None and path == self.model.properties:
+            self.properties = written
+        self.yaml.record_publication(path, written)
+
+    def publication_draft(self, draft: DbtDraft) -> DbtDraft:
+        before = self._published.get(draft.path)
+        return draft if before is None else replace(draft, before=before)
+
+    def validate_selection(self, original: AIProposal, selected: AIProposal) -> str | None:
+        """Full-plan guards still run on every click. Check a partial file before publishing it."""
+        if selected.dbt_document is not None:
+            if selected.dbt_document != original.dbt_document:
+                validate_dbt_sql(selected.dbt_document, self.source.dialect)
+            return None
+        draft, = selected.dbt_drafts
+        final = next(d for d in original.dbt_drafts if d.path == draft.path)
+        if draft.text == final.text:
+            return None
+        suffix = Path(draft.path).suffix.lower()
+        if suffix in {".yaml", ".yml"}:
+            _validated_yaml(draft.text)
+        elif suffix == ".sql":
+            validate_dbt_sql(draft.text, self.source.dialect)
+        elif suffix == ".py":
+            import ast
+            try:
+                ast.parse(draft.text)
+            except (SyntaxError, ValueError, RecursionError):
+                return "Apply the file together; this change alone would leave invalid Python."
+        return None
 
     def replacement_guard(self, proposal: AIProposal) -> str | None:
         if error := self._revoked or self._workspace_error():
@@ -586,7 +626,8 @@ class DbtAIContext(AIContext):
                     validate_dbt_sql(draft.text, self.source.dialect)
         except DbtJinjaError as exc:
             return str(exc)
-        paths = {d.path: d.before.revision for d in proposal.dbt_drafts}
+        drafts = tuple(map(self.publication_draft, proposal.dbt_drafts)) if self._published else proposal.dbt_drafts
+        paths = {d.path: d.before.revision for d in drafts}
         if self.path is not None:
             paths[self.path] = self.current.revision
         if self.model is not None and self.properties is not None:
@@ -598,8 +639,12 @@ class DbtAIContext(AIContext):
             ignored = DbtIgnore(project)
             if any(ignored.match_file(draft.path) for draft in proposal.dbt_drafts):
                 return "A proposed file is now ignored by the project."
-            if self.yaml.used_edit:
-                for path, revision in self.yaml.reviewed_revisions(project, proposal.dbt_drafts).items():
+            for draft in drafts:
+                if draft.new_model and draft.path not in self._published:
+                    others = (d.path for d in drafts if d is not draft)
+                    project_file_destination(project, draft.path, model=True, occupied=(*self._occupied, *others))
+            if self.yaml.used_edit or drafts:
+                for path, revision in self.yaml.reviewed_revisions(project, drafts).items():
                     if paths.setdefault(path, revision) != revision:
                         return f"{path} changed during this request; request a new draft."
             for path, revision in paths.items():

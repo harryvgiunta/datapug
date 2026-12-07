@@ -7,7 +7,7 @@ import threading
 
 import httpx
 import pytest
-from textual.widgets import Button, Static, TabbedContent, TextArea, Tree
+from textual.widgets import Button, OptionList, Static, TabbedContent, TextArea, Tree
 
 from datapug.ai import client
 from datapug.ai.dbt import DbtAIContext
@@ -51,8 +51,9 @@ async def send(app, pilot, prompt):
     await pilot.pause()
 
 
-@pytest.mark.parametrize(("model", "automatic"), [(False, False), (True, True)], ids=["pasted-one-click", "open-model-auto"])
-def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch, model, automatic):
+@pytest.mark.parametrize(('model', 'automatic', 'file_first'), [(False, False, False), (False, False, True), (True, True, False)],
+                         ids=['pasted-one-click', 'apply-query-before-source', 'open-model-auto'])
+def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch, model, automatic, file_first):
     home = project(tmp_path, model_path="transform")
     original = "version: 2\nsources:\n  - name: people\n    tables:\n      - name: teams  # keep this\n"
     declarations = put(home, "transform/sources.yml", original)
@@ -91,9 +92,17 @@ def test_chat_converts_query_and_registers_source_on_apply(tmp_path, monkeypatch
             assert app.ai_panel.chat is not None
             if not automatic:
                 assert not button.disabled, app.ai_panel.chat.status_text
-                diff = app.query_one("#ai-proposal", TextArea).text
-                assert "transform/sources.yml" in diff and "{{ source('people', 'staff') }}" in diff
+                assert {o.id for o in app.query_one('#ai-review-files', OptionList).options} == {None, 'transform/sources.yml'}
+                assert any("{{ source('people', 'staff') }}" in app.editor.render_line(y).text
+                           for y in range(app.editor.wrapped_document.height))
+                assert not app.query_one('#ai-proposal').display
                 assert declarations.read_text() == original and app.editor.text == before
+                if file_first:
+                    assert await pilot.click('#apply-file')
+                    await pilot.pause()
+                    assert app.editor.text == expected and declarations.read_text() == original
+                    assert not app.query_one('#apply-file').parent.display
+                    assert {o.id for o in app.query_one('#ai-review-files', OptionList).options} == {'transform/sources.yml'}
                 assert await pilot.click(button)
                 await pilot.pause()
             assert button.disabled and app.ai_panel.chat.proposal is None

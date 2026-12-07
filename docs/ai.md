@@ -21,7 +21,7 @@ Model discovery never runs automatically or follows redirects. Listing a model d
 
 1. Open your query and press **Ctrl+J**, or open a dbt model and choose **Ask AI**. Check **AI model**, **Current page** and, when shown, **dbt model** in the chat header. A plain query page does not target an existing model. Choose **Open model…** to switch to a model's page and chat.
 2. Ask for the change or explanation you need. For a data question, chat can look up saved functions for this source and check their definitions. For example, a duplicate *count* is different from a list of repeated addresses. Ask for standalone SQL when you don't want a saved function.
-3. Review the complete proposal and its target before applying. Applying a query puts SQL in the editor; it does not run that SQL. [Query checks](#check-a-proposed-query) are a separate permission. **Automatically Apply AI Edits** is off by default and can also write dbt project files when enabled.
+3. Review proposed edits in the open query or dbt file. Red `−` lines are removals; green `+` lines are additions. Click **Apply** at a change, or use **Alt+J** to select a change and **Alt+A** to apply it. **Apply All** above the editor accepts the remaining changes in that file only. Preview lines are not part of the draft until applied. Neither action runs SQL.
 
 Function proposals can be reviewed and saved manually without opening the function form. To authorize one immediate workspace function save, send `Save function NAME` as its own message.
 
@@ -71,12 +71,12 @@ With a provider configured, open a dbt model and choose **Ask AI**. The assistan
 
 | To do this | Try asking |
 | --- | --- |
-| Add tests | “Make me 10 tests for this model.” The tests appear together in one diff. |
+| Add tests | “Make me 10 tests for this model.” Select each proposed test in chat to review its file. |
 | Convert SQL on a query page | With dbt enabled and **Project Home** selected, paste SQL into chat or the editor and ask “Convert this to dbt and add sources based on schema.” SQL and source YAML change together without creating an unrequested model. |
 | Create a separate model | Choose **New Model → Add with AI** for an empty chat with no page attached, or ask “Add a new model named `daily_orders` from this query” in an existing conversation. The original page stays unchanged; the new model appears in **Pages** and the file explorer. |
 | Move an existing file | “Move `models/file.py` to `models/survey/file.py`,” or, with the model open, “Move this model into `models/survey`.” Review both paths. Moving preserves name and contents; it does not rewrite folder configuration or path selectors. |
 
-Review the combined diff and choose **Apply all changes**. With **Automatically Apply AI Edits** on, DataPug writes the whole proposal without a click. Neither mode runs models, tests or dbt. An occupied new model name or a file changed since review blocks the proposal.
+For a multi-file proposal, select a filename in chat to review it in the editor. Opening a proposed new file does not create it. Use **Apply All** in the file header for that file, or **Apply all changes** in chat for the remaining bundle. With **Automatically Apply AI Edits** on, DataPug can write the whole proposal without a click. Neither mode runs models, tests or dbt. An occupied new model name or a file changed since review blocks the write.
 
 **Source files:** When creating a model, DataPug checks its inputs for missing source declarations. A sample query using `people.staff` can produce `{{ source('people', 'staff') }}` and a matching YAML change in the same proposal. Existing declarations and their aliases are reused. An unqualified table alone is not enough to guess its schema. Ask for other project `.yml` or `.yaml` files by name. Private profiles and ignored or generated files aren't available to the YAML tools.
 

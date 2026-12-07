@@ -167,9 +167,9 @@ def problem_context(session, target, *, advice_only: bool, save_guard, offset: i
         current = DbtFile(target.document, revision, disk.bom)
 
         def read_file(project, requested):
-            if requested != path or project.read(path).revision != revision:
+            if requested != path or project.read(path).revision != context.current.revision:
                 raise DbtError("The selected file changed. Reload it and recheck the problem.")
-            return current
+            return context.current
 
         kind = RawProblemContext if raw or large else ProblemDbtContext
         context = kind(session, target.source_id, path, project, current, None, None,

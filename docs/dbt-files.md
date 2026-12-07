@@ -22,6 +22,8 @@ For an AI-drafted singular test or macro, enter a filename, choose **Add with AI
 
 SQL models, data tests, and project YAML autosave after a short pause or when you switch pages. **Pages** remembers open files and unsaved drafts. Removing a page doesn't delete the file. Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
 
+Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file. **Apply** accepts one change; **Apply All** accepts only that file. Both leave Git staging untouched.
+
 | From the editor | Action |
 | --- | --- |
 | SQL model | **Actions → Show Page Details** opens properties YAML at the model entry, or a new YAML draft beside the model if none exists. |
@@ -71,7 +73,7 @@ Already have a failed test? [Follow a failing key](investigate-tests.md).
 
 1. Click the footer's branch and **clean** or **dirty** indicator, or press **Alt+G**, inside a Git worktree. The dialog lists staged, working-tree, and untracked paths, even outside a nested project. Select a changed project file for its saved diff. Status updates after saves and checks for external changes every 15 seconds; **Refresh** checks immediately.
 2. To branch from the current `HEAD`, enter a new branch name and choose **Create and switch**. Staged changes, edits, and untracked files stay with you. DataPug doesn't stage, commit, or contact a remote.
-3. For the active file, **Actions → Git Diff** includes staged, working-tree, and unsaved changes. **Alt+Shift+G** toggles the inline comparison with `HEAD`: red removals sit above green additions. Removed text is visual only; selection, copying, undo, and saving use only your draft. Above 128 KiB or 2,000 lines, use the full Git Diff instead.
+3. For the active file, **Actions → Git Diff** takes you to pending edit controls when present; otherwise it shows staged, working-tree, and unsaved changes. **Alt+Shift+G** toggles the read-only inline comparison with `HEAD`. Pending edits take display priority. Selection, copying, undo, and saving use only your draft. Above 128 KiB or 2,000 lines, use the full Git Diff for the Git comparison.
 
 If the file changes on disk, autosave keeps your draft without overwriting the external edit. **Actions → Reload File from Disk** loads the new baseline; **Undo** can recover your previous editor text.
 

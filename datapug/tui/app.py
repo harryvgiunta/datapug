@@ -9,7 +9,7 @@ import asyncio
 import json
 import os
 from time import monotonic
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -86,6 +86,7 @@ from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
+from .pending_edits import ApplyFileButton, FileReviewBar, PendingEdits
 from .palette import CommandPalette, EditorPane
 from .problems import ProblemsDock
 from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
@@ -416,6 +417,7 @@ class DataPugApp(App):
             self.register_theme(theme)
         self.theme = self.session.theme
         self.ai_chats = AIChats(self, self.session, page_current=self._chat_page_current)
+        self.pending_edits = PendingEdits(self)
         self._document_identity = self.session.workspace["document_id"]
         self._open_pages = self.session.open_page_ids()
         self._workspace_key = self.session.source_key()
@@ -597,6 +599,7 @@ class DataPugApp(App):
                     yield FindBar(id="sql-find")
                     with Horizontal(id="dbt-compile-split"):
                         with EditorPane(id="editor-pane"):
+                            yield FileReviewBar()
                             yield QueryTextArea(self._initial_document, dialect=self.session.source.dialect,
                                                 formatting_profile=self.session.formatting_profile,
                                                 show_line_numbers=True, id="editor")
@@ -666,7 +669,7 @@ class DataPugApp(App):
                 yield ConversationTabs(id="conversation-tabs")
                 yield AIPanel(
                     self.session, self._ai_target, self._apply_ai_document,
-                    self.action_workspace, reveal=self._reveal_ai_chat, id="workspace-ai",
+                    self.action_workspace, reveal=self._reveal_ai_chat, review=self.pending_edits, id="workspace-ai",
                 )
                 yield RunsPanel(self, id="runs-panel")
         yield Static("", id="compact-dbt-target", markup=False)
@@ -1479,6 +1482,16 @@ class DataPugApp(App):
         return ((link["project_dir"], link["path"], link["revision"]) if link else None) == target.dbt_file and (
             bool(link) or page.get("title", "") == target.page_title)
 
+    @on(QueryTextArea.ApplyHunk)
+    def _apply_inline_hunk(self, event: QueryTextArea.ApplyHunk) -> None:
+        event.stop()
+        self.pending_edits.apply(event.patch, event.hunk)
+
+    @on(ApplyFileButton.Requested)
+    def _apply_inline_file(self, event: ApplyFileButton.Requested) -> None:
+        event.stop()
+        self.pending_edits.apply(event.patch)
+
     def _apply_ai_document(self, proposal: AIProposal) -> str | None:
         if proposal.kind == "dbt":
             return self._apply_dbt_drafts(proposal)
@@ -1524,8 +1537,7 @@ class DataPugApp(App):
             if saved:
                 self._set_status("AI query drafts applied · nothing executed")
             return
-        self.editor.load_text(proposal.body)
-        self.palette.close()
+        self._replace_dbt_draft(self.editor, proposal.body, keep_cursor=True)
         self._flush_workspace()
         self._set_status("AI replacement applied · not executed")
 
@@ -3385,6 +3397,7 @@ class DataPugApp(App):
                 form.clear_document()
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
+        self.pending_edits.sync()
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:
         link = self._dbt_file
@@ -4334,9 +4347,16 @@ class DataPugApp(App):
                             dirty=self._dbt_rename_dirty(home) if move_request else (),
                             review_files=lambda: self._dbt_draft_reader(home))
 
-    def _apply_dbt_drafts(self, proposal: AIProposal) -> str:
-        target = self.ai_panel.snapshot()
-        if not target.dbt_home or target.unavailable or proposal.dbt_document is not None and (
+    def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
+        written: dict[str, DbtFile] = {}
+        status = self._apply_dbt_drafts(proposal, target, written=written)
+        return status, written[proposal.dbt_drafts[0].path]
+
+    def _apply_dbt_drafts(self, proposal: AIProposal, target: AITarget | None = None, *,
+                          written: dict[str, DbtFile] | None = None) -> str:
+        target = target or self.ai_panel.snapshot()
+        if (not target.dbt_home or target.dbt_home != self._dbt_home or target.source_id != self.session.active_id
+                or target.unavailable) or proposal.dbt_document is not None and (
                 target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
@@ -4344,21 +4364,15 @@ class DataPugApp(App):
             return self.apply_dbt_file_move(home, proposal.dbt_move)
         project = DbtFiles(home)
         read_file, _ = self._dbt_draft_reader(home)
-        drafts = []
         for draft in proposal.dbt_drafts:
             if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
                 raise DbtError("An unlinked query can only propose project YAML or a requested new model.")
             if read_file(project, draft.path) != draft.before:
                 raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
-            if target.dbt_file and draft.path == target.dbt_file[1]:
-                # Publish the same newline convention the undoable TextArea edit will use.
-                text = draft.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", self.editor.document.newline)
-                if text != draft.text:
-                    draft = replace(draft, text=text)
-            drafts.append(draft)
-        return self._publish_dbt_edits(project, drafts, proposal.dbt_document)
+        return self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=written)
 
-    def _publish_dbt_edits(self, project: DbtFiles, drafts: list[DbtDraft], document: str | None = None) -> str:
+    def _publish_dbt_edits(self, project: DbtFiles, drafts: Sequence[DbtDraft], document: str | None = None, *,
+                           written: dict[str, DbtFile] | None = None) -> str:
         home = str(project.root)
         paths = {draft.path for draft in drafts}
         occupied = []
@@ -4367,6 +4381,8 @@ class DataPugApp(App):
             if page["source"] != self._workspace_key and link["path"] in paths and state.dirty:
                 raise DbtError(f"An unsaved page for {link['path']} is open in another workspace; no changes were applied.")
         saved = save_dbt_drafts(project, tuple(drafts), occupied=occupied)
+        if written is not None:
+            written.update(saved)
 
         # Publish Pages and the editor only after every project file is on disk.
         pages = []
@@ -4793,6 +4809,10 @@ class DataPugApp(App):
 
     def action_dbt_diff(self) -> None:
         if not self.session.dbt_enabled or self._dbt_file is None or self.function_mode:
+            return
+        if self.pending_edits.current:
+            self.focus_raw_editor()
+            self.query_one(FileReviewBar).query_one(ApplyFileButton).focus()
             return
         explorer = self.query_one(DbtExplorer)
         explorer.run_worker(explorer.show_diff(self._dbt_home, self._dbt_file["path"], self.editor.text,

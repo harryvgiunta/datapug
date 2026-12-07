@@ -36,8 +36,10 @@ from datapug.ai.problem_fix import AdviceContext, ProblemContext, problem_contex
 from datapug.credentials import CredentialError
 from datapug.dbt import DbtError
 from datapug.dbt_profiles import DbtTargetSettings
+from datapug.line_patch import LineHunk, LinePatch, editor_replacement
 from datapug.sql import FnDef
 from .editing import DraftTextArea
+from .pending_edits import PendingEdits
 
 
 MAX_QUERY_REPAIRS = 2  # Additional SQL drafts, independent of transport retries.
@@ -268,6 +270,26 @@ class AIChat:
     stage: str = ""
     # An automatically opened empty tab only enters durable history once used.
     placeholder: bool = False
+    _patch_proposal: AIProposal | None = field(default=None, init=False, repr=False)
+    _patches: dict[str | None, LinePatch] = field(default_factory=dict, init=False, repr=False)
+    _accepted_generation: int | None = field(default=None, init=False, repr=False)
+
+    def file_patches(self) -> dict[str | None, LinePatch]:
+        """Pending source edits, indexed by project path (None is the request's page)."""
+        proposal = self.proposal
+        if self._patch_proposal is not proposal:
+            patches = {}
+            if proposal and self.target and not (proposal.function or proposal.queries or proposal.dbt_move):
+                document = proposal.body if proposal.kind == "document" else proposal.dbt_document
+                if document is not None:
+                    document = editor_replacement(self.target.document, document)
+                    if document != self.target.document:
+                        patches[None] = LinePatch.between(self.target.document, document)
+                for draft in proposal.dbt_drafts:
+                    if draft.before.text != draft.text:
+                        patches[draft.path] = LinePatch.between(draft.before.text, draft.text)
+            self._patch_proposal, self._patches = proposal, patches
+        return self._patches
 
     @property
     def saves_function(self) -> bool:
@@ -360,6 +382,8 @@ class AIChats:
         for panel in self.panels():
             if panel.chat_id == chat.id:
                 panel._draw_chat()
+            elif conversations and panel.review is not None:
+                panel.review.sync()
         if conversations:
             self.refresh_conversations()
 
@@ -918,7 +942,7 @@ class AIChats:
         if proposal.kind == "dbt":
             error = self._mutation_guard(chat, generation, background=True) or context.validate_replacement(proposal)
             chat.proposal, chat.validation_error = proposal, error
-            chat.status_text = error or "dbt changes ready. Apply all changes saves the entire diff."
+            chat.status_text = error or "dbt changes ready for review."
             return False
         error = context.validate_replacement(proposal)
         chat.diagnostics.record("Proposal validation (offline lexical/template-only)",
@@ -1098,9 +1122,17 @@ class AIChats:
         chat.pending_prompt = ""
         chat.partial = ""
 
-    def apply(self, chat: AIChat, panel: AIPanel, *, automatic: bool = False) -> bool:
+    def apply(self, chat: AIChat, panel: AIPanel, *, automatic: bool = False, path: str | None = None,
+              patch: LinePatch | None = None, hunk: LineHunk | None = None) -> bool:
         if (self.closing or self.chats.get(chat.id) is not chat or chat.worker is not None
                 or chat.validation_error is not None or chat.proposal is None or chat.target is None or chat.context is None):
+            return False
+        proposal, target, context = chat.proposal, chat.target, chat.context
+        if patch is None:
+            if hunk is not None or path is not None:
+                return False
+        elif (automatic or chat.file_patches().get(path) is not patch or not patch.hunks
+              or hunk is not None and not any(item is hunk for item in patch.hunks)):
             return False
         if not self._provider_current(chat):
             chat.proposal = None
@@ -1109,9 +1141,15 @@ class AIChats:
             return False
         if automatic and (chat.saves_function or chat.query_warning):
             return False
-        if not self._foreground(chat, panel):
+        if patch is not None:
+            if (chat.source_key != self.session.source_key() or not panel.inline_review_current(chat, path, patch)):
+                return False
+        elif not self._foreground(chat, panel):
             return False
-        if panel.snapshot() != chat.target:
+        current = (panel._target_for(chat) if patch is not None else panel.snapshot()) == target
+        if not current and path is not None and self._page_current is not None:
+            current = self._page_current(target)
+        if not current:
             chat.status_text = "Target changed. History is preserved, but this proposal cannot be applied."
             self.changed(chat)
             return False
@@ -1120,7 +1158,7 @@ class AIChats:
             self.changed(chat)
             return False
         try:
-            error = chat.context.validate_replacement(chat.proposal, draft_only=bool(chat.query_warning))
+            error = context.validate_replacement(proposal, draft_only=bool(chat.query_warning))
         except Exception:
             error = "Unable to validate this replacement. Send again."
         chat.validation_error = error
@@ -1132,10 +1170,41 @@ class AIChats:
             return False
         saves_function = chat.saves_function
         source_key = chat.source_key or self.session.source_key(chat.target.source_id)
-        dbt = chat.proposal.kind == "dbt"
+        dbt = proposal.kind == "dbt"
+        remaining = patch.accept(hunk) if hunk is not None else None
+        text = remaining.before if remaining is not None else patch.after if patch is not None else None
+        publication = proposal
+        if dbt and patch is not None:
+            if path is None:
+                publication = AIProposal("Current query", dbt_document=text)
+            else:
+                draft = next(d for d in proposal.dbt_drafts if d.path == path)
+                publication = AIProposal(path, dbt_drafts=(replace(context.publication_draft(draft), text=text),))
+        elif dbt and proposal.dbt_move is None and chat._patch_proposal is proposal:
+            # Bundle Apply after a partial selection must not republish finished files.
+            pending = chat.file_patches()
+            publication = replace(proposal, dbt_document=proposal.dbt_document if None in pending else None,
+                                  dbt_drafts=tuple(context.publication_draft(d) for d in proposal.dbt_drafts
+                                                   if d.path in pending))
+        elif patch is not None:
+            publication = replace(proposal, body=text)
         try:
-            result = panel.apply_document(chat.proposal)
-            chat.target = panel.snapshot()
+            if patch is not None:
+                if dbt:
+                    error = context.validate_selection(proposal, publication)
+                elif text != patch.after:
+                    error = context.validate_replacement(publication, draft_only=bool(chat.query_warning))
+                if error:
+                    raise DbtError(error)
+            if path is not None:
+                result, written = panel.apply_file(publication, target)
+                context.record_publication(path, written)
+                if target.dbt_file and target.dbt_file[1] == path:
+                    chat.target = replace(target, document=written.text,
+                                          dbt_file=(*target.dbt_file[:2], written.revision))
+            else:
+                result = panel.apply_document(publication)
+                chat.target = replace(target, document=text) if patch is not None else panel.snapshot()
         except DbtError as exc:
             chat.status = "error"
             chat.status_text = str(exc)
@@ -1151,8 +1220,23 @@ class AIChats:
             self.persist(chat)
             self.changed(chat)
             return False
-        chat.proposal = None
-        self.session.record_ai_accept(source_key, "chat", automatic=automatic)
+        if patch is not None:
+            if remaining is not None and remaining.hunks:
+                chat._patches[path] = remaining
+            else:
+                del chat._patches[path]
+        pending = patch is not None and bool(chat._patches)
+        # TextArea can normalize mixed line endings. The pending anchors describe only
+        # our exact splice; don't rematch them to subsequently observed text.
+        lost_baseline = pending and (panel._target_for(chat) != chat.target if path is None else written.text != text)
+        if lost_baseline:
+            pending = False
+        if not pending:
+            chat.proposal = None
+            chat.file_patches()  # Release the completed review and its file contents.
+        if chat._accepted_generation != chat.generation:
+            self.session.record_ai_accept(source_key, "chat", automatic=automatic)
+            chat._accepted_generation = chat.generation
         chat.status = "idle"
         chat.diagnostics.record("Saved function" if saves_function else "Auto-applied" if automatic else "Applied",
                                 "Function definition saved; saving does not execute it." if saves_function else
@@ -1163,7 +1247,12 @@ class AIChats:
                             "Function draft updated. Nothing was saved or run." if chat.target.parameters is not None else
                             "Applied despite the failed check. Query not executed." if chat.query_warning else
                             "Query drafts applied. Applying does not execute them.")
-        chat.query_warning = None
+        if pending:
+            chat.status_text += " More changes await review."
+        else:
+            chat.query_warning = None
+            if lost_baseline:
+                chat.status_text += " The editor normalized the text; request a fresh review for the remaining changes."
         chat.transcript += f"DataPug: {chat.status_text}\n\n"
         if dbt and chat.messages and chat.messages[-1]["role"] == "assistant":
             # Give the next turn the IDE's actual receipt, not just the provider's staging instructions.
@@ -1540,13 +1629,15 @@ class AIPanel(Vertical):
 
     def __init__(self, session, snapshot: Callable[[], AITarget],
                  apply: Callable[[AIProposal], str | None], return_focus: Callable[[], None], *,
-                 reveal: Callable[[], None] | None = None, **kwargs) -> None:
+                 reveal: Callable[[], None] | None = None, review: PendingEdits | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
         self._editor_target = snapshot
         self.apply_document = apply
         self.return_focus = return_focus
         self.reveal = reveal
+        self.review = review
+        self._review_paths: tuple[str | None, ...] = ()
         self.chat_id: str | None = None
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
@@ -1605,6 +1696,7 @@ class AIPanel(Vertical):
                 yield Static("↑/↓ choose · Enter answer · Other: type your own", id="ai-question-hint", markup=False)
                 yield Button("Continue", id="ai-question-submit", variant="primary", compact=True)
             yield Static("", id="ai-function-details", markup=False)
+            yield OptionList(id="ai-review-files", markup=False)
             yield TextArea("", read_only=True, show_line_numbers=True, id="ai-proposal")
         composer = ComposerArea(
             placeholder="Ask about this document… \\fn opens saved functions",
@@ -1814,12 +1906,40 @@ class AIPanel(Vertical):
         elif self._ready:
             self.query_one(ChatStatus).set_status(text)
 
+    def _draw_review_files(self, chat: AIChat | None) -> bool:
+        proposal = chat.proposal if chat else None
+        inline = self.review is not None and proposal is not None and (
+            proposal.kind == "document" or proposal.kind == "dbt" and proposal.dbt_move is None)
+        paths = tuple(chat.file_patches()) if inline and chat and not chat.worker else ()
+        listing = self.query_one("#ai-review-files", OptionList)
+        if self._review_paths != paths:
+            self._review_paths = paths
+            listing.clear_options().add_options(Option(Text(path or "Current query"), id=path) for path in paths)
+            listing.styles.height = min(5, len(paths))
+        listing.display = bool(paths)
+        if self.review is not None:
+            self.review.sync()
+        return inline
+
+    @on(OptionList.OptionSelected, "#ai-review-files")
+    def _open_review_file(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if self.chat is not None and self.review is not None:
+            self.review.open(self.chat, event.option.id)
+
+    def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch) -> bool:
+        return self.review is not None and self.review.displayed(chat, path, patch)
+
+    def apply_file(self, proposal: AIProposal, target: AITarget):
+        return self.app._apply_ai_file(proposal, target)
+
     def _draw_chat(self) -> None:
         if not self._ready:
             return
         chat = self.chat
         current = self.snapshot()
         self._draw_target(chat, current)
+        inline = self._draw_review_files(chat)
         status_view = self.query_one(ChatStatus)
         evidence_button = self.query_one("#ai-evidence", Button)
         attached = chat.attachment if chat else None
@@ -1892,8 +2012,8 @@ class AIPanel(Vertical):
         apply.disabled = (self.busy or chat.proposal is None or stale or not matching
                           or chat.validation_error is not None or guard_error is not None)
         editor = self.query_one("#ai-proposal", TextArea)
-        editor.display = chat.proposal is not None
-        body = chat.proposal.body if chat.proposal is not None else ""
+        editor.display = chat.proposal is not None and not inline
+        body = chat.proposal.body if chat.proposal is not None and not inline else ""
         if chat.proposal is not None and chat.proposal.kind == "queries":
             body = "\n\n".join(f"{query.title}\n{query.body}" for query in chat.proposal.queries)
         if editor.text != body:
@@ -2023,7 +2143,8 @@ class AIPanel(Vertical):
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
-        names += ("proposal", "input", "send", "cancel", "apply", "clear", "open-model", "history", "settings", "logs", "evidence", "reasoning", "usage")
+        names += ("review-files", "proposal", "input", "send", "cancel", "apply", "clear", "open-model", "history",
+                  "settings", "logs", "evidence", "reasoning", "usage")
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls = [widget for widget in controls if widget.display and not widget.disabled]
         focused = self.screen.focused
