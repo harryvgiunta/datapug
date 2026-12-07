@@ -67,11 +67,14 @@ models:
         con.execute(f"COMMENT ON COLUMN {ns}.ledger.amount IS 'Recorded amount'")
         con.execute(f'CREATE TABLE {ns}.limited (visible date, hidden text)')
         con.execute(f'CREATE TABLE {ns}.emptied (dropped integer)')
+        # The dbt model summary belongs to its target schema, not this raw schema.
+        con.execute(f'CREATE TABLE {ns}.summary (raw_total integer)')
         con.execute(f'ALTER TABLE {ns}.emptied DROP COLUMN dropped')
         con.execute(f'GRANT USAGE ON SCHEMA {ns} TO {role}')
         con.execute(f'GRANT SELECT (id, amount) ON {ns}.ledger TO {role}')
         con.execute(f'GRANT SELECT (visible) ON {ns}.limited TO {role}')
         con.execute(f'GRANT SELECT ON {ns}.emptied TO {role}')
+        con.execute(f'GRANT SELECT ON {ns}.summary TO {role}')
     try:
         con.execute(f'SET ROLE {role}')
         refresh_source_schema(postgres_source)
@@ -115,6 +118,7 @@ models:
     limited = sources['source.demo.warehouse.limited']['columns']
     assert limited['hidden']['description'] == 'Curated contract' and limited['visible']['data_type'] == 'date'
     assert not sources['source.demo.warehouse.emptied']['columns']
+    assert list(sources['source.demo.warehouse.summary']['columns']) == ['raw_total']
     assert list(sources['source.demo.elsewhere.ledger']['columns']) == ['foreign_field']
     assert manifest['nodes']['model.demo.partial']['columns']['unverified']['description'] == 'Keep until visible'
     columns = manifest['nodes']['model.demo.summary']['columns']

@@ -19,7 +19,7 @@ from datapug.dbt import (DbtError, _artifact_directory, _literal, _load_manifest
                         _variable_owner, _yaml, yaml_error_hint)
 from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_ignore import DbtIgnore
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.sql import ColumnDef, quote_identifier, relation_parts
 
 _MAX_TEXT = 2 * 1024 * 1024
@@ -549,6 +549,7 @@ class DbtIndex:
         builder = _IndexBuilder(project, drafts, dialect)
         builder.discover()
         artifact_edges = builder.artifact(target_settings) if include_artifact else {}
+        self.artifact_target = builder.artifact_target
         builder.project_variables()
         self._indexed_text_chars = builder.total_text
         self._indexed_calls = builder.total_calls
@@ -711,6 +712,7 @@ class DbtIndex:
 class _IndexBuilder:
     def __init__(self, project: DbtFiles, drafts: Mapping[str, str], dialect: str) -> None:
         self.project, self.drafts, self.dialect = project, drafts, dialect
+        self.artifact_target: DbtTarget | None = None
         self.warnings: dict[str, tuple[str, int | None]] = {}
         self.resources: dict[str, DbtResource] = {}
         self.macros: dict[tuple[str, str], DbtMacro] = {}
@@ -1492,6 +1494,7 @@ class _IndexBuilder:
                 target = settings.resolve(self.project.root, self.config, for_artifacts=True)
             directory = _artifact_directory(self.config, target)
             value = _load_manifest(directory, self.project._path, self.package, target)
+            self.artifact_target = target  # Optional metadata; authored sources do not require a local profile.
             if not value:
                 return {}
             manifest_project = value.get("metadata", {}).get("project_name")

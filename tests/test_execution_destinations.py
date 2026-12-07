@@ -28,7 +28,7 @@ from tests.test_dbt_run import _event
 from tests.test_edit_connection import choose_connection
 from tests.test_native_engine import postgres_source as postgres_source
 from tests.test_native_tui import async_test
-from tests.toolbar_support import assert_empty_editor, choose_action
+from tests.toolbar_support import assert_empty_editor, choose_action, choose_run_mode
 
 
 PROFILE = {"host": "internal.example.test", "port": "5432", "database": "native_dev", "user": "analyst",
@@ -147,6 +147,13 @@ async def test_sqlite_run_offers_selection_for_readme_and_blank_page(sqlite_proj
         workspace = app.screen
         mode = app.query_one("#run-mode", Select)
         assert mode.value == "dbt-selection"
+        for selected_mode in ("dbt-selection", "dbt-build"):
+            await choose_run_mode(app, pilot, selected_mode)
+            app.editor.focus()
+            await pilot.press("ctrl+enter")
+            assert app.screen is workspace and not app.runs_panel.is_on_screen
+            dispatch.assert_not_called()
+        await choose_run_mode(app, pilot, "dbt-selection")
         assert await pilot.click("#run-query")
         assert app.screen is workspace and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
         await pilot.press("escape")
@@ -270,8 +277,9 @@ async def test_selected_test_fragment_previews_only_literal_sql(sqlite_project, 
         assert mode.value == "dbt-build-test"
 
 
+@pytest.mark.parametrize("preview_key", ["shift+enter", "ctrl+enter"])
 @async_test
-async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite_project, dispatches):
+async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite_project, dispatches, preview_key):
     path = "tests/assert_orders.sql"
     text = "select orders from {{ ref('orders') }}\n"
     put(sqlite_project, path, text)
@@ -294,14 +302,14 @@ async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite
         app.editor.move_cursor((1, 0))
         protection = app._destination_target.protection_key
         app.session.save_workspace(protected_dbt_outputs={protection: True})
-        await pilot.press("shift+enter")
+        await pilot.press(preview_key)
         async with asyncio.timeout(5):
-            while not isinstance(app.screen, DbtRunScreen) or "PROTECTED" not in str(
-                app.screen.query_one("#dbt-message", Static).content
+            while app._dbt_query_task is not None or "PROTECTED" not in str(
+                app.query_one("#status", Static).content
             ):
                 await pilot.pause()
-        assert not dispatches
-        await pilot.press("escape")
+        assert not dispatches and app.screen is app.screen_stack[0]
+        assert "PROTECTED" in app._main_outcome.error
         assert app.editor.text == text
         app.session.save_workspace(protected_dbt_outputs={})
         app.editor.focus()
@@ -350,8 +358,6 @@ async def test_shift_enter_previews_pagila_test_rows_on_sqlite_target(sqlite_pro
             await pilot.press("shift+enter")
             async with asyncio.timeout(45):
                 while app._main_outcome is previous or app._main_outcome is None:
-                    if isinstance(app.screen, DbtRunScreen) and app.screen._selection is not None:
-                        pytest.fail(app.screen._selection.message)
                     await pilot.pause(.05)
             outcome = app._main_outcome
             assert outcome.ok, outcome.error
@@ -393,7 +399,7 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
         at_caret = "select 3 as films"
         draft = f"delete from film;\n{selected};\n{at_caret}"
         for number, (shortcut, expected) in enumerate(((None, single), ("ctrl+enter", selected),
-                                                       ("ctrl+shift+enter", at_caret)), 1):
+                                                       ("run-statement", at_caret)), 1):
             app.editor.focus()
             if shortcut is None:
                 app.editor.load_text(single)
@@ -406,6 +412,8 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
             assert app.query_one("#run-mode", Select).value == "dbt-query"
             if shortcut is None:
                 assert await pilot.click("#run-query")
+            elif shortcut == "run-statement":
+                await choose_action(app, pilot, "run-statement")
             else:
                 await pilot.press(shortcut)
             async with asyncio.timeout(5):
@@ -415,7 +423,11 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
             assert len(calls) == number
             verb, adapter, target, args = calls[-1]
             assert (verb, adapter, target) == ("show", "sqlite", "offline")
-            assert Environment().from_string(args[args.index("--inline") + 1]).render() == expected
+            with closing(sqlite3.connect(":memory:")) as con:
+                con.execute("create table film(id int)")
+                con.execute("insert into film values (1), (2)")
+                rendered = Environment().from_string(args[args.index("--inline") + 1]).render()
+                assert con.execute(rendered).fetchall() == con.execute(expected).fetchall()
             assert [str(cell) for cell in grid.get_row_at(0)] == [str(number)]
             assert grid.is_on_screen and grid.region.y >= app.editor.region.bottom
             assert app.editor.text == (single if shortcut is None else draft)
@@ -431,9 +443,10 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
         session.save_workspace(protected_dbt_outputs={app._destination_target.protection_key: True})
         await pilot.press("ctrl+enter")
         async with asyncio.timeout(5):
-            while "PROTECTED" not in str(app.screen.query_one("#dbt-message", Static).content):
+            while app._dbt_query_task is not None or "PROTECTED" not in str(app.query_one("#status", Static).content):
                 await pilot.pause()
-        assert len(calls) == 3 and not session.history
+        assert len(calls) == 3 and not session.history and app.screen is workspace
+        assert "PROTECTED" in app._main_outcome.error
 
 
 @async_test

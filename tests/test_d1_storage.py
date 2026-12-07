@@ -159,3 +159,31 @@ def test_sqlite_workspace_metadata_requires_d1_identity(tmp_path):
         }}}
         with pytest.raises(ValueError):
             store.save(invalid)
+
+
+def test_sqlite_dbt_metadata_roundtrips_without_allowing_native_file_sources(tmp_path):
+    from datapug.tui.session import project_bookmark
+
+    store = WorkspaceStore(tmp_path / "state")
+    root = tmp_path / "project"
+    bookmark = project_bookmark(root)
+    key = bookmark["id"]
+    document = deepcopy(store.document)
+    document.update(source=key, dialect="sqlite", sources={key: bookmark}, source_workspaces={key: {
+        "document_id": "", "function_draft": None, "active_view": "workspace", "dbt_project_dir": str(root),
+    }})
+    store.save(document)
+    assert WorkspaceStore(store.path.parent).document["dialect"] == "sqlite"
+    for kind, path, home in (("parquet", "", str(root)), ("disconnected", "local.sqlite", str(root)),
+                             ("disconnected", "", "")):
+        invalid = deepcopy(store.document)
+        invalid["sources"][key].update(kind=kind, path=path)
+        invalid["source_workspaces"][key]["dbt_project_dir"] = home
+        with pytest.raises(ValueError):
+            store.save(invalid)
+    # Removing the picker bookmark retains a valid, source-scoped SQLite draft.
+    removed = deepcopy(store.document)
+    removed["sources"] = {}
+    store.save(removed)
+    restored = WorkspaceStore(store.path.parent).document
+    assert restored["dialect"] == "sqlite" and restored["source_workspaces"][key]["dbt_project_dir"] == str(root)

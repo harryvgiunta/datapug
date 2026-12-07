@@ -28,14 +28,14 @@ from datapug.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, 
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
-from datapug.dbt_preview import _literal_sql, test_preview_inline
+from datapug.dbt_preview import _literal_sql, dbt_preview_query, query_preview_inline
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from datapug.dbt_vars import validate_run_vars
 from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
 DbtModelCommand = Literal[DbtRunScope, "build", "test", "build-test", "test-file", "compile", "compile-project",
-                          "debug", "show", "show-test", "deps"]
+                          "debug", "show", "show-test", "show-query", "deps"]
 MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
     "run": "This model only",
     "run-with-deps": "Model + predecessors (ancestors)",
@@ -243,7 +243,7 @@ class DbtRun:
     project_revision: str = field(default="", repr=False)
     state_inputs: tuple = field(default=(), repr=False)
     singular_test: bool = False
-    _test_inline: str = field(default="", repr=False)
+    _preview_inline: str = field(default="", repr=False)
 
     @property
     def _needs_graph(self) -> bool:
@@ -287,7 +287,12 @@ class DbtRun:
             if self.defer:
                 args.extend(("--defer-state", str(self.state_path)))
         if self.verb == "show":
-            inline = self._test_inline or _literal_sql(self.preview_sql)
+            inline = self._preview_inline or _literal_sql(self.preview_sql)
+            # Core's default get_limit_sql appends LIMIT, including on SQLite.
+            # Apply that cap outside the authored query so its LIMIT/OFFSET,
+            # ordering and set operations keep their own semantics. Newlines also
+            # keep a final SQL line comment from swallowing the closing bracket.
+            inline = "select * from (\n" + inline + "\n) as datapug_preview"
             args.extend(("--inline", inline, "--output", "json", "--limit", str(self.limit)))
         elif not self.project_compile:
             if self.named_selector:
@@ -513,6 +518,14 @@ def _deps_directory(project: DbtFiles) -> Path:
     return directory
 
 
+def prepare_dbt_query_preview(home: str, path: str, query: str, settings: DbtTargetSettings, *,
+                              runtime_path: str = "", limit: int = 50, vars_override: str = "",
+                              cte_name: str | None = None) -> DbtRun:
+    """Preview the authored query or one named CTE in its full model context."""
+    return prepare_dbt_run(home, path, "", settings, "show-query", runtime_path=runtime_path,
+                           preview_sql=query, limit=limit, vars_override=vars_override, cte_name=cte_name)
+
+
 def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTargetSettings, *,
                              runtime_path: str = "", limit: int = 50, vars_override: str = "") -> DbtRun:
     """Query an editor selection from a singular test, using the configured dbt target."""
@@ -523,7 +536,9 @@ def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTarg
 def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSettings,
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
-                    vars_override: str = "", select: str = "", exclude: str = "") -> DbtRun:
+                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None) -> DbtRun:
+    if cte_name is not None and command != "show-query":
+        raise DbtError("A highlighted CTE can only be used with an authored query preview.")
     vars_override = validate_run_vars(vars_override)
     include, omit = _selection_tokens(select), _selection_tokens(exclude)
     if (include or omit) and (named_selector or path or revision or command not in _LIST_TYPES):
@@ -557,7 +572,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     try:
         artifact_dir = _artifact_directory(project.config, target)
         # Don't publish override-specific compiled SQL or relations as workspace defaults.
-        if vars_override and command not in {"debug", "show", "show-test"}:
+        if vars_override and command not in {"debug", "show", "show-test", "show-query"}:
             artifact_dir /= ".datapug-vars"
         output = project._path(artifact_dir.as_posix())
         logs = project._path(project.config.get("log-path", "logs"))
@@ -569,22 +584,31 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     singular_test = command in {"build-test", "test-file", "show-test"}
     if singular_test and (named_selector or state_path or defer or preview_sql and command != "show-test"):
         raise DbtError("Run a saved singular SQL test without a selector, state, or inline SQL override.")
-    if command in {"show", "debug"} and (named_selector or state_path or defer):
+    if command in {"show", "show-query", "debug"} and (named_selector or state_path or defer):
         raise DbtError("Selectors and state cannot be used with dbt debug or inline preview.")
     preview_inline = ""
-    if command in {"show", "show-test"}:
+    if command in {"show", "show-test", "show-query"}:
         if not preview_sql.strip() or "\0" in preview_sql:
             raise DbtError("Preview requires a nonempty SQL query without NUL characters.")
-        if len(preview_sql) > 24_000:
+        if cte_name is None and len(preview_sql) > 24_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
         if type(limit) is not int or not 1 <= limit <= _PREVIEW_MAX:
             raise DbtError(f"The dbt preview limit must be between 1 and {_PREVIEW_MAX} rows.")
-        if command == "show-test":
-            assert target is not None
+        if command == "show-query" and path:
+            if Path(path).suffix.lower() == ".sql" and project.model(path) is not None:
+                revision = project.read(path).revision
+            else:
+                revision = _check_test_file(project, path)
+                singular_test = True
+        elif command == "show-test":
             revision = _check_test_file(project, path)
-            preview_inline = test_preview_inline(preview_sql, project, target, vars_override)
+        if command in {"show-test", "show-query"}:
+            assert target is not None
+            preview_inline = query_preview_inline(preview_sql, project, target, vars_override, cte_name=cte_name)
         else:
-            preview_inline = _literal_sql(preview_sql)
+            assert target is not None
+            query, _ = dbt_preview_query(preview_sql, target.adapter)
+            preview_inline = _literal_sql(query)
         if len(preview_inline.encode("utf-16-le", "surrogatepass")) > 48_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
     if named_selector:
@@ -595,7 +619,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         selector = named_selector
     elif include or omit:
         selector = " ".join(include)
-    elif command == "show-test":
+    elif command in {"show-test", "show-query"}:
         model_path = path
     elif singular_test:
         _check_test_file(project, path, revision)
@@ -625,11 +649,13 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
     verb = "compile" if command == "compile-project" else "run" if command in MODEL_RUN_SCOPES else command
-    if singular_test:
-        verb = {"build-test": "build", "test-file": "test", "show-test": "show"}[command]
+    if command in {"show-test", "show-query"}:
+        verb = "show"
+    elif singular_test:
+        verb = {"build-test": "build", "test-file": "test"}[command]
     return DbtRun(project.root, verb, selector, target, output,
                   logs, runtime, model_path, revision, named_selector, state, defer, preview_sql, limit, debug_profiles,
-                  _test_inline=preview_inline if command == "show-test" else "",
+                  _preview_inline=preview_inline,
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
                   version_id=version_id, project_revision=project.config_revision, exclude=omit, singular_test=singular_test,
                   state_inputs=_state_inputs(state, output) if state else ())
@@ -764,7 +790,20 @@ def _classification(value: object) -> str:
         return "Check the database target's TLS settings and certificates."
     if "permission denied" in text or "insufficient privilege" in text:
         return "Check the target role's privileges on the database objects used by this node."
+    if "incomplete input" in text:
+        return "Incomplete SQL query. Check for an unfinished expression, clause or parenthesis."
     if "syntax error" in text:
+        match = re.search(r'\b(?:near|at or near)\s+"([^"]{1,16})"', text)
+        if match:
+            # Only fixed grammar tokens may leave this boundary: identifiers,
+            # literals, SQL fragments and other adapter output can hold secrets.
+            token = match[1]
+            if token in {"select", "from", "where", "join", "on", "group", "having", "order", "limit", "offset", "union", "with", "as"}:
+                return f"SQL syntax error near {token.upper()}. Check that clause and the expression immediately before it."
+            if token == ";":
+                return "SQL syntax error at a statement terminator (;). Run one query without an embedded terminator."
+            if token == ")":
+                return "SQL syntax error at a closing parenthesis. Check for an empty expression or unmatched parentheses."
         return "Check SQL syntax in the node and its macros."
     if re.search(r'\bcolumn [^\r\n]{1,256} does not exist\b|\bno such column:', text):
         return "Column not found. Check the columns and aliases in the node's compiled SQL."
@@ -1121,7 +1160,7 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if run.verb in _LIST_TYPES or run.model_scope != "run" or run.singular_test:
+    if run.verb in _LIST_TYPES or run.verb == "show" or run.model_scope != "run" or run.singular_test:
         _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")

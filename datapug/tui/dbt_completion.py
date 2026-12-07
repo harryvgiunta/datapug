@@ -87,22 +87,6 @@ def _shadow(document: str, dialect: str, *,
     return "".join(chunks), tuple(spans)
 
 
-def straight_sql_region(document: str, offset: int) -> tuple[int, int] | None:
-    """The SQL segment at the caret, without joining alternative template branches."""
-    start, end = 0, len(document)
-    for tag in _tags(document):
-        if tag.kind not in {"%", "raw"} and tag.closed and not tag.broken:
-            continue
-        if tag.end <= offset:
-            start = tag.end
-        elif tag.start >= offset:
-            end = tag.start
-            break
-        else:
-            return None
-    return (start, end) if start or end < len(document) else None
-
-
 _CLAUSE_START = re.compile(r"(?:WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|GROUP|ORDER|HAVING|LIMIT|OFFSET|"
                            r"FETCH|UNION|INTERSECT|EXCEPT|WINDOW|QUALIFY)\b|[,;)]", re.I)
 
@@ -231,7 +215,7 @@ def _empty_config(document: str, tag: _Tag) -> bool:
     return False
 
 
-def _join_relations(index: DbtIndex, document: str, offset: int, schema: SchemaContext, dialect: str):
+def _join_relations(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext, dialect: str):
     slots, reserved = [], set()
     occupied = set(re.findall(r'_j([0-9a-f]+)_', document.casefold()))
     marker = next(f'_j{i:x}_' for i in count() if f'{i:x}' not in occupied)
@@ -240,7 +224,7 @@ def _join_relations(index: DbtIndex, document: str, offset: int, schema: SchemaC
         if _empty_config(document, tag):
             return ''
         call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
-        if call and (resource := index.resolve(call.kind, call.args, call.kwargs)) is not None:
+        if call and index is not None and (resource := index.resolve(call.kind, call.args, call.kwargs)) is not None:
             physical = relation_parts(resource.relation, dialect=dialect) if resource.relation else ()
             reserved.add(physical[-1] if physical else resource.name)
         return marker
@@ -253,37 +237,6 @@ def _join_relations(index: DbtIndex, document: str, offset: int, schema: SchemaC
             return None  # A template-generated CTE name cannot be an authored candidate.
         slots.append(slot)
     return relation_menu(index, document, schema, dialect, slots, reserved) if slots else None
-
-
-def _branch_join(document: str, offset: int, dialect: str) -> Completion | None:
-    agreed = None
-    for path in _join_paths(document, offset):
-        projected = _shadow(path, dialect, bind=lambda tag: '' if _empty_config(document, tag) else '_')
-        if projected is None or any(a <= offset < b for a, b in projected[1]):
-            return None
-        text = projected[0]
-        result = complete(text, offset, SchemaContext(), dialect=dialect, infer_join_keys=True)
-        context = result.context
-        if context.clause != 'after_join' or not context.join_left or context.join_target is None:
-            return None
-        suffix = _following(document, context.end)
-        if suffix.startswith('(') or not _template_allows_tail(suffix, predicate=True):
-            return Completion(Context(offset, offset, blocked=True))
-        # A branch can change operand schemas. Publish only mutually legal, identical keyword edits.
-        lead = ' ' if offset and document[offset - 1] == '}' else ''
-        items = []
-        for item in result.items:
-            if item.kind != 'keyword' or item.label not in {'ON', 'USING'}:
-                continue
-            start = context.start if item.start is None else item.start
-            end = context.end if item.end is None else item.end
-            if text[start:end] == document[start:end]:
-                items.append(replace(item, start=start, end=end, insert=lead + item.insert))
-        proposal = Completion(Context(context.start, context.end, context.token, clause='after_join'), tuple(items))
-        if agreed is not None and proposal != agreed:
-            return Completion(Context(offset, offset, blocked=True))
-        agreed = proposal
-    return agreed
 
 
 @lru_cache(maxsize=32)
@@ -535,15 +488,22 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
                      *, dialect: str, manual: bool, qualify_columns: bool = True,
                      auto_cte_from: bool = False) -> Completion | None:
     """Complete the SQL outside template tags using only the two supplied snapshots."""
-    if not 0 <= offset <= len(document) or len(document) > _MAX_CHARS:
+    if not 0 <= offset <= len(document):
         return None
+    blocked = Completion(Context(offset, offset, blocked=True))
+    if len(document) > _MAX_CHARS:
+        return replace(blocked, hint='Select a smaller query in a separate Page for offline completion.' if manual else '')
     dialect = dialect_name(dialect)
     if command_span(document, offset, dialect=dialect) is not None:
         return None
     tagged = _JINJA_OPEN.search(document) is not None
-    join_hint = index is not None and JOIN_HINT.search(document, 0, offset)
+    join_hint = JOIN_HINT.search(document, 0, offset) is not None
     if join_hint:
         if (joined := _join_relations(index, document, offset, schema, dialect)) is not None:
+            if manual and index is None:
+                return replace(joined, hint='Open or refresh the dbt project to include refs and sources.')
+            if manual and not joined.items:
+                return replace(joined, hint='No matching relations. Check the prefix and the selected dbt project.')
             return joined
     if not tagged:
         return None  # No template, no proven dbt edit: retain the ordinary native menu.
@@ -570,13 +530,46 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             marker = markers[key] = prefix + f"{len(markers):x}"
             bindings[marker] = (_resource_table(index, resource, schema, dialect)
                                 if resource and index is not None else TableDef(""))
-            if resource:
-                qualifiers[marker] = document[tag.start:tag.end]
+        if resource:
+            qualifiers.setdefault(markers[key], document[tag.start:tag.end])
         return markers[key]
 
-    projected = _shadow(document, dialect, bind=bind)
-    if projected is None:
-        return _branch_join(document, offset, dialect)
+    # Analyze each reachable SQL scope independently. An edit must have the
+    # same meaning and replacement span on every path; never render conditions.
+    agreed = None
+    conditional = '{%' in document
+    for path in _join_paths(document, offset) if conditional else (document,):
+        qualifiers.clear()
+        projected = _shadow(path, dialect, bind=bind)
+        if projected is None:
+            agreed = None
+            break
+        proposal = _complete_shadow(document, path, projected, offset, schema, dialect, manual, qualify_columns,
+                                    auto_cte_from, join_hint, prefix, bindings, qualifiers)
+        if agreed is None:
+            agreed = proposal
+        elif agreed.context != proposal.context:
+            agreed = None
+            break
+        else:
+            allowed = set(proposal.items)
+            agreed = replace(agreed, items=tuple(i for i in agreed.items if i in allowed),
+                             signature=agreed.signature if agreed.signature == proposal.signature else None,
+                             hint=agreed.hint if agreed.hint == proposal.hint else '')
+    if agreed is None or not (agreed.items or agreed.signature or agreed.hint):
+        result = agreed or blocked
+        if manual:
+            if agreed is None:
+                return replace(result, hint='Cannot determine the SQL scope across this template. Complete the block or use a simpler query.')
+            return replace(result, hint='No matching SQL suggestions here. Check the alias, prefix and available columns.')
+        return result
+    return agreed
+
+
+def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple[int, int], ...]],
+                     offset: int, schema: SchemaContext, dialect: str, manual: bool, qualify_columns: bool,
+                     auto_cte_from: bool, join_hint: bool, prefix: str, bindings: dict[str, TableDef],
+                     qualifiers: dict[str, str]) -> Completion:
     text, spans = projected
     blocked = Completion(Context(offset, offset, blocked=True))
     if any(a <= offset < b for a, b in spans):
@@ -591,7 +584,18 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     if (context.blocked or context.literal or private_qualifier and context.join_equality is None
             or any(context.start < b and a < context.end for a, b in spans)):
         return blocked
+    owner = None
+    if context.qualifier and not private_qualifier:
+        parts = relation_parts(context.qualifier.strip(), dialect=dialect)
+        if parts:
+            for relation in context.relations:
+                if relation_parts(relation.reference, dialect=dialect) == parts:
+                    if owner is not None:
+                        return replace(blocked, hint='Ambiguous qualifier. Give the joined relations distinct aliases.')
+                    owner = relation
     if context.clause == "after_join":
+        if not context.join_left or context.join_target is None:
+            return blocked
         suffix = _following(document, context.end)
         if suffix.startswith("(") or not _template_allows_tail(suffix, predicate=True):
             return blocked
@@ -609,7 +613,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     for item in result.items:
         start = context.start if item.start is None else item.start
         end = context.end if item.end is None else item.end
-        if any(start < b and a < end for a, b in spans):
+        if any(start < b and a < end for a, b in spans) or path is not document and path[start:end] != document[start:end]:
             continue
         if item.kind == "expansion" or (context.group_expressions and item.kind == "snippet"
                                          and item.label.startswith("GROUP BY all")):
@@ -632,10 +636,25 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             continue
         if (label, insert, detail) != (item.label, item.insert, item.detail):
             item = replace(item, label=label, insert=insert, detail=detail)
+        if path is not document:
+            item = replace(item, start=start, end=end)
         items.append(item)
     # Parser relation/lineage objects may contain private marker names. Only
     # publish facts about the authored caret and its edit, not the shadow scope.
     editor = Context(context.start, context.end, context.token, "" if private_qualifier else context.qualifier,
                      context.quote, context.clause,
                      statement_start=context.statement_start, statement_end=context.statement_end)
-    return Completion(editor, tuple(items), result.signature, result.hint)
+    hint = result.hint
+    if not items and context.qualifier and not private_qualifier:
+        if owner is None:
+            hint = 'Unknown qualifier here. Use a relation alias visible at this JOIN or query location.'
+        elif not owner.fields:
+            hint = 'No offline columns for this alias. Check the ref or source, declare upstream columns, or refresh catalog metadata.'
+        elif manual:
+            hint = 'No matching columns for this alias. Try a shorter column prefix.'
+    elif (manual and context.clause == 'after_join' and items and not any(i.kind == 'join' for i in items)
+          and (not context.join_target.fields or not any(r.fields for r in context.join_left))):
+        hint = 'No offline join keys for these inputs. Enter the predicate or supply upstream column metadata.'
+    elif manual and not items and hint == 'Cached metadata only':
+        hint = 'No matching columns or SQL suggestions. Check the prefix and refresh project or catalog metadata.'
+    return Completion(editor, tuple(items), result.signature, hint)

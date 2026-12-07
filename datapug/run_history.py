@@ -67,6 +67,9 @@ _REASONS = {
     "Check the database target's TLS settings and certificates.",
     "Check the target role's privileges on the database objects used by this node.",
     "Check SQL syntax in the node and its macros.",
+    "Incomplete SQL query. Check for an unfinished expression, clause or parenthesis.",
+    "SQL syntax error at a statement terminator (;). Run one query without an embedded terminator.",
+    "SQL syntax error at a closing parenthesis. Check for an empty expression or unmatched parentheses.",
     "Column not found. Check the columns and aliases in the node's compiled SQL.",
     "Relation not found. Check the compiled database, schema and upstream models for this target.",
     "Install the project's dependencies with dbt deps in the selected runtime.",
@@ -74,7 +77,8 @@ _REASONS = {
     "Review the test definition and its configured failure thresholds.",
     "Not executed. Check upstream failures and the selection.",
     "Only part of the node succeeded. Review the node and its dependencies before rerunning.",
-}
+} | {f"SQL syntax error near {token}. Check that clause and the expression immediately before it."
+     for token in ("SELECT", "FROM", "WHERE", "JOIN", "ON", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WITH", "AS")}
 _MESSAGES = _REASONS | {
     "dbt Core started.", "Database adapter loaded.", "Project graph loaded.", "dbt finished processing the selection.",
     "Check the selected profile and target in profiles.yml, and the shell environment.",

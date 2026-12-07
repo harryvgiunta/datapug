@@ -318,7 +318,7 @@ class FnEditor(Vertical):
             yield Button("Run preview", id="fn-preview", compact=True,
                          tooltip=binding_tooltip(self.ide.BINDINGS, "preview_function") + " · "
                          + binding_tooltip(self.ide.BINDINGS, "run_or_chat") + " / "
-                         + binding_tooltip(self.ide.BINDINGS, "run") + " · Function editor focused; saves then runs")
+                         + binding_tooltip(self.ide.BINDINGS, "run_default") + " · Function editor focused; saves then runs")
             yield Button("Delete", id="fn-delete", variant="error", compact=True,
                          tooltip=binding_tooltip(self.ide.BINDINGS, "delete_function", context="Function editor focused"))
         yield Static("", id="fn-status", markup=False)

@@ -438,3 +438,70 @@ def test_zero_width_transition_at_control_or_unfinished_alias(index, sql, ending
     result = at(index, sql, SchemaContext())
     item = next(s for s in result.items if s.kind == 'model')
     assert applied(sql, result, item).endswith(ending)
+
+
+_CONDITIONAL_QUERY = '''WITH picked AS (
+  SELECT DISTINCT ON (model_key) model_key, pick_label FROM {{ ref('unindexed') }}
+)
+SELECT CASE {% if var('extra', false) %} WHEN n.score > {{ var('floor') }} THEN 1 {% endif %}
+            ELSE 0 END AS flag
+FROM native_rows n
+LEFT JOIN picked AS p ON p.model_key = n.model_key
+LEFT JOIN {{ ref('model') }} m'''
+
+
+@pytest.mark.parametrize('manual', [False, True], ids=['typing', 'requested'])
+def test_case_block_preserves_join_scope(index, manual):
+    schema = SchemaContext((table('native_rows', 'model_key', 'score'), table('decoy', 'never_offer')))
+
+    def offer(tail, suffix=''):
+        marked = _CONDITIONAL_QUERY + tail + '|' + suffix
+        return complete_dbt_sql(index, marked.replace('|', ''), marked.index('|'), schema, dialect='postgres', manual=manual)
+
+    continuation = offer('')
+    assert {'ON', 'ON n.model_key = m.model_key', 'ON p.model_key = m.model_key'} <= {
+        i.label for i in continuation.items}
+    later = '\nLEFT JOIN decoy AS future ON true'
+    aliases = offer(' ON ', later)
+    assert {i.label for i in aliases.items if i.kind == 'alias'} == {'n', 'p', 'm'}
+    for alias, names in [('n', {'model_key', 'score'}), ('p', {'model_key', 'pick_label'}), ('m', {'model_key'})]:
+        cols = offer(f' ON {alias}.', later)
+        assert {i.insert for i in cols.items} == names
+    result = offer(' ON n.model_key = m.mo', 'del_key' + later)
+    item = next(i for i in result.items if i.label == 'm.model_key')
+    assert applied(_CONDITIONAL_QUERY + ' ON n.model_key = m.mo|del_key' + later, result, item) == (
+        _CONDITIONAL_QUERY + ' ON n.model_key = m.model_key' + later)
+
+
+def test_conditional_source_only_offers_shared_fields(index):
+    sql = "SELECT * FROM anchor a JOIN {% if choice %} {{ ref('model') }} {% else %} local_rows {% endif %} x ON x.|"
+    result = at(index, sql, SchemaContext((table('local_rows', 'local_only', 'model_key'),)))
+    assert [i.insert for i in result.items] == ['model_key']
+    assert not at(index, sql, SchemaContext((table('local_rows', 'local_only'),))).items
+
+
+def test_unknown_bindings_do_not_override_known_alias_or_borrow_columns(index):
+    query = _CONDITIONAL_QUERY + " LEFT JOIN {{ ref('absent') }} AS x ON "
+    schema = SchemaContext((table('native_rows', 'model_key'), table('absent', 'trap')))
+    for spelling, reason in [('x', 'offline columns'), ('native_rows', 'qualifier'), ('later', 'qualifier')]:
+        result = at(index, query + spelling + '.| LEFT JOIN absent later ON true', schema)
+        assert not result.items and reason in result.hint.casefold()
+
+
+def test_without_project_offer_authored_cte_and_cached_native_joins():
+    sql = _CONDITIONAL_QUERY + ' ON true LEFT JOIN |'
+    result = at(None, sql, SchemaContext((table('local_rows', 'id'),)))
+    assert {i.label for i in result.items} == {'picked', 'local_rows'}
+    assert 'dbt project' in result.hint
+
+
+def test_opaque_control_block_explains_why_no_edit_is_safe(index):
+    sql = "SELECT * FROM data d {% for r in refs %} JOIN {{ r }} AS m ON m.| {% endfor %}"
+    result = at(index, sql, SchemaContext((table('m', 'secret'),)))
+    assert not result.items and 'scope' in result.hint and 'template' in result.hint
+
+
+def test_duplicate_alias_cannot_combine_two_relations_columns(index):
+    sql = "SELECT * FROM local_rows x JOIN {{ ref('model') }} AS x ON x.|"
+    result = at(index, sql, SchemaContext((table('local_rows', 'private_to_local'),)))
+    assert not result.items and 'distinct aliases' in result.hint

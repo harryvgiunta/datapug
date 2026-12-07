@@ -32,6 +32,8 @@ async def test_blank_disconnected_startup_and_offline_sql_preview():
         assert not session.source_connected()
         assert not session.source.datasets
         assert not session.history
+        assert app.editor.has_focus and app.query_one("#results-status").is_on_screen
+        assert app.query_one("#result-tabs", TabbedContent).active == "tab-results"
         assert not list(app.query("#dialect-select"))
         assert "dialects" not in MENUS
         assert "18.7" in str(app.query_one("#source-version", Static).content)

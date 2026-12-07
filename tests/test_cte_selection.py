@@ -6,15 +6,28 @@ from contextlib import closing
 import pytest
 from textual.widgets.text_area import Selection
 
-from datapug.cte_selection import selected_cte_query
+from datapug.cte_selection import rendered_cte_query, selected_cte_query
+from datapug.dbt import DbtError, DbtProject
 from datapug.sql import SqlError
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
+from tests.test_dbt_exchange import manifest, node, project, source
 
 
-def selected(text, highlight, dialect="postgres", *, last=False, dbt=False):
+@pytest.fixture
+def dbt(tmp_path):
+    root = project(tmp_path, extra={"vars": {"count": 4}})
+    source(root)
+    manifest(root, {"model.demo.other": node("other", '"other_table"')})
+    return DbtProject(root)
+
+
+def selected(text, highlight, dialect="postgres", *, last=False, dbt=None):
     start = (text.rindex if last else text.index)(highlight)
-    result = selected_cte_query(text, start + len(highlight), start, dialect=dialect, dbt=dbt)
+    result = selected_cte_query(text, start + len(highlight), start, dialect=dialect, dbt=dbt is not None)
+    if result is not None and result.needs_render:
+        native = dbt.render_query(result.sql, database="")
+        result = rendered_cte_query(native, result.name, dialect=dialect)
     return result.sql if result is not None else None
 
 
@@ -93,29 +106,54 @@ def test_ordinary_selection_stays_ordinary(sql, highlight):
     assert selected_cte_query(sql, 0, 0, dialect="postgres") is None
 
 
-def test_dbt_prefix_keeps_source_spelling_and_safe_relation_tags():
+def test_dbt_statement_preserves_resolved_relation_dependencies(dbt):
     sql = ("SELECT 99;\n{{ config(materialized='view') }}\nWITH source_rows AS "
-           "(SELECT id FROM {{ source('raw', 'orders') }}),\n"
+           "(SELECT id FROM {{ source('landing', 'orders') }}),\n"
            "picked AS (SELECT * FROM source_rows UNION ALL SELECT * FROM {{ ref('other') }}),\n"
            "ignored AS (SELECT false) SELECT * FROM ignored")
-    assert selected(sql, "picked", dbt=True) == sql[10:sql.index(",\nignored")] + "\nSELECT * FROM picked"
+    query = selected(sql, "picked", dbt=dbt)
+    with closing(sqlite3.connect(":memory:")) as con:
+        con.execute("ATTACH ':memory:' AS raw")
+        con.execute("CREATE TABLE raw.orders AS SELECT 4 AS id")
+        con.execute("CREATE TABLE other_table AS SELECT 7 AS id")
+        assert con.execute(query).fetchall() == [(4,), (7,)]
 
 
-def test_integer_filtered_var_retains_safe_authored_value():
-    sql = "WITH picked AS (SELECT {{ var('count') | int }}) SELECT 0"
-    assert selected(sql, "picked", dbt=True) == sql[:sql.index(" SELECT 0")] + "\nSELECT * FROM picked"
+@pytest.mark.parametrize("expression", ["var('count') | int", "var('count')", "var('missing', 4)"])
+def test_dbt_variable_selection_runs_with_list_comma(dbt, expression):
+    sql = "WITH data AS (SELECT {{ " + expression + " }} AS n), y AS (SELECT n+1 FROM data), "
+    with closing(sqlite3.connect(":memory:")) as con:
+        assert con.execute(selected(sql, " y AS (SELECT n+1 FROM data), ", dbt=dbt)).fetchall() == [(5,)]
 
 
 @pytest.mark.parametrize("sql", [
     "{% if execute %} WITH picked AS (SELECT 1) SELECT 0 {% endif %}",
-    "WITH picked AS (SELECT {{ custom_macro() }}) SELECT 0",
-    "WITH picked AS (SELECT {{ var('unconstrained_sql') }}) SELECT 0",
-    "WITH picked AS (SELECT '{{ ref(\"model\") }}') SELECT 0",
-    "WITH picked AS (SELECT * FROM {{- ref('model') -}}) SELECT 0",
+    "WITH picked AS (SELECT '{{ var(\"count\") }}') SELECT 0",
+    "WITH picked AS (SELECT id FROM {{ ref('other') -}}) SELECT 0",
 ])
-def test_template_controlled_highlight_refuses_instead_of_guessing(sql):
-    with pytest.raises(SqlError, match="Preview CTE"):
-        selected(sql, "picked", dbt=True)
+def test_template_context_is_rendered_before_choosing_cte(dbt, sql):
+    with closing(sqlite3.connect(":memory:")) as con:
+        con.execute("CREATE TABLE other_table AS SELECT 1 AS id")
+        assert con.execute(selected(sql, "picked", dbt=dbt)).fetchall() == [("4" if "var(" in sql else 1,)]
+
+
+def test_template_generated_sibling_does_not_hide_literal_highlight(dbt):
+    sql = "WITH {{ var('prefix', 'base AS (SELECT 4 AS n)') }}, picked AS (SELECT n+1 FROM base), "
+    with closing(sqlite3.connect(":memory:")) as con:
+        assert con.execute(selected(sql, " picked AS (SELECT n+1 FROM base), ", dbt=dbt)).fetchall() == [(5,)]
+
+
+def test_highlight_cannot_bind_to_namesake_in_the_other_jinja_branch(dbt):
+    sql = "WITH {% if false %} y AS (SELECT 1) {% else %} y AS (SELECT 2) {% endif %} SELECT * FROM y"
+    with pytest.raises(SqlError, match="literal top-level CTE"):
+        selected(sql, "y AS (SELECT 1)", dbt=dbt)
+
+
+@pytest.mark.parametrize("expression", ["custom_macro()", "var('undefined')"])
+def test_unrenderable_template_never_falls_back_to_model_sql(dbt, expression):
+    sql = "WITH picked AS (SELECT {{ " + expression + " }}) SELECT 0"
+    with pytest.raises(DbtError):
+        selected(sql, "picked", dbt=dbt)
 
 
 def test_dml_relation_targets_are_not_cte_references():
@@ -189,15 +227,15 @@ def test_later_cte_name_used_as_a_projection_alias_is_not_a_forward_reference():
         assert connection.execute(sql).fetchall() == [(7,)]
 
 
-def test_unrelated_literal_dbt_tag_does_not_block_later_cte():
+def test_unrelated_literal_dbt_tag_does_not_block_later_cte(dbt):
     prefix = "SELECT * FROM {{ ref('earlier') }};\r\n"
     doc = prefix + "WITH chosen AS (SELECT 7) SELECT 9"
-    assert selected(doc, "chosen", dbt=True).strip() == "WITH chosen AS (SELECT 7)\nSELECT * FROM chosen"
+    assert selected(doc, "chosen", dbt=dbt).strip() == "WITH chosen AS (SELECT 7)\nSELECT * FROM chosen"
 
 
-def test_cte_following_multiline_jinja_comment_keeps_sql_line_boundary():
+def test_cte_following_multiline_jinja_comment_keeps_sql_line_boundary(dbt):
     doc = "-- note {# first\nsecond #}\nWITH chosen AS (SELECT 7) SELECT 9"
-    assert selected(doc, "chosen", dbt=True).endswith("WITH chosen AS (SELECT 7)\nSELECT * FROM chosen")
+    assert selected(doc, "chosen", dbt=dbt).endswith("WITH chosen AS (SELECT 7)\nSELECT * FROM chosen")
 
 
 @pytest.mark.parametrize("start", ["WITH", "RECURSIVE", "unused", ",\nnext_one", "next_one"])
@@ -249,14 +287,12 @@ def test_sqlite_in_table_shorthand_is_a_dependency():
         assert connection.execute(selected(doc, "chosen", "sqlite")).fetchall() == [(1,)]
 
 
-def test_dbt_edits_map_only_copied_characters_between_omissions():
-    sql = ("select 0;\n{{ config(materialized='view') }}\nWITH unused AS (), base AS "
-           "(SELECT * FROM {{ ref('base') }}), skipped AS (SELECT 4), "
-           "picked AS (SELECT * FROM base) SELECT 0")
-    start = sql.index("picked")
-    result = selected_cte_query(sql, start, start + len("picked"), dialect="postgres", dbt=True)
-    assert result is not None and "unused" not in result.sql and "skipped" not in result.sql
-    for marker in ("{{ config", "{{ ref", "picked AS", "FROM base"):
+def test_rendered_cte_edits_map_only_copied_characters_between_omissions():
+    sql = ('WITH unused AS (), base AS (SELECT * FROM "base_table"), skipped AS (SELECT 4), '
+           'picked AS (SELECT * FROM base) SELECT 0')
+    result = rendered_cte_query(sql, 'picked', dialect='postgres')
+    assert "unused" not in result.sql and "skipped" not in result.sql
+    for marker in ('"base_table"', "picked AS", "FROM base"):
         i = result.sql.index(marker)
         assert result.editor_span(i, i + len(marker)) == (sql.index(marker), sql.index(marker) + len(marker))
     boundary = result.sql.index("picked AS")
@@ -291,5 +327,6 @@ def test_sqlite_legacy_quoted_relation_names_keep_their_bindings():
 def test_complete_definition_at_a_draft_list_comma():
     doc = "WITH ignored AS (), chosen AS (VALUES(4)),"
     assert selected(doc, doc) == "WITH chosen AS (VALUES(4))\nSELECT * FROM chosen"
+    assert selected(doc + " SELECT * FROM ignored", " chosen AS (VALUES(4)), ") == selected(doc, doc)
     with pytest.raises(SqlError, match="boundary"):
         selected(doc + " unfinished AS (", "chosen")

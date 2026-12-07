@@ -51,6 +51,12 @@ MENUS: dict[str, str] = {
     "keys": "Keybindings",
 }
 
+_UPDATE_CHOICES = (
+    ("off", "Updates: Off"),
+    ("notify", "Updates: Check and notify"),
+    ("auto", "Updates: Automatically install after normal exit"),
+)
+
 # Model section, stored preference, default choice, opted-in choice.
 _MODEL_SECTIONS = (
     ("Model config", "config_header", "Inherit project configuration", "Allow inline config()"),
@@ -230,7 +236,7 @@ class SettingsScreen(ModalScreen[None]):
         if formatting.display:
             return
         descriptions = {
-            "general": "Startup, result page size, and the active PostgreSQL workspace's manual query timeout.",
+            "general": "Startup, software updates, result page size, and the active PostgreSQL workspace's manual query timeout.",
             "menus": "Show or hide workspace panes without changing your document.",
             "theme": "Choose a palette with Enter or a click. Colors change immediately and are saved for next time. "
                      "Nord is the default palette.",
@@ -395,6 +401,8 @@ class SettingsScreen(ModalScreen[None]):
                  "query-timeout") if self.session.has_query_timeout_setting() else
              Row("Max query timeout", "Select a PostgreSQL connection to set its timeout")),
             Row("Setup guide", "Sources, workspace, dbt, controls and optional AI", "setup-guide"),
+            *(Row(label, "selected" if mode == self.session.update_mode else "", "update-mode", mode)
+              for mode, label in _UPDATE_CHOICES),
         ]
 
     # -- acting -------------------------------------------------------------
@@ -455,6 +463,8 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(completion_qualify_columns=not self.session.completion_qualify_columns)
         elif row.action == "entry-screen":
             self.ide.update_settings(entry_screen=not self.session.entry_screen)
+        elif row.action == "update-mode" and row.value != self.session.update_mode:
+            self.ide.update_settings(update_mode=row.value)
         elif row.action == "setup-guide":
             self.dismiss(None)
             self.ide.call_later(self.ide.action_setup_guide)

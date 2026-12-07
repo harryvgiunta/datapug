@@ -4,13 +4,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from importlib.resources import files
+from itertools import islice
 from pathlib import Path
 
 from datapug.ai.client import AIError
 from datapug.ai.context import AIContext, AIProposal, _tool
 from datapug.ai.dbt_create import creation_blocks, fence_echo, requested_model_destination
+from datapug.ai.dbt_model_sources import sample_queries
 from datapug.ai.dbt_models import SQL_BLOCK, model_guidance, project_default_model
 from datapug.ai.dbt_move import MoveRequest
 from datapug.ai.dbt_naming import naming_examples
@@ -18,7 +20,7 @@ from datapug.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_db
 from datapug.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, companion_model_names
 from datapug.ai.sql_guidance import SQL_ALIAS_GUIDANCE
 from datapug.dbt import DbtError, _yaml, has_query_jinja
-from datapug.dbt_create import project_file_destination
+from datapug.dbt_create import ArtifactFolder, project_file_destination
 from datapug.dbt_edits import DbtDraft, add_description, model_ref, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel
 from datapug.dbt_git import file_diff
@@ -42,8 +44,8 @@ or applying files. DataPug handles the entire bundle with one Apply (or auto-app
 Apply does not execute SQL or dbt. Never claim pending files were saved, compiled, checked or executed.
 """
 
-_YAML_GUIDE = """For requests to convert SQL to dbt and add sources, actually call stage_dbt_source for
-each physical schema.table in the SQL being converted, not relations from unrelated pages. Use the returned source_expression
+_YAML_GUIDE = """For new models, or requests to convert SQL and add sources, call stage_dbt_source for
+physical schema.table inputs not already known as models. Use only the SQL being converted, never unrelated pages. Use the returned source_expression
 in place of that relation in the SQL. Preserve joins, filters, aliases, literals and CTEs; do not
 declare CTEs, SQL aliases or dbt models as sources. Use the cached schema tool when supplied to
 resolve unclear relations, not sample rows or query execution. If schema sharing is off, use names
@@ -59,14 +61,14 @@ _MOVE_FILE = _tool("move_dbt_file", "Stage one requested physical dbt file move.
                    {"source": {"type": "string"}, "destination": {"type": "string"}}, ("source", "destination"))
 
 _CREATE_MODEL = _tool("create_dbt_model", "Stage the explicitly requested NEW dbt model for a single bundled Apply. "
-                      "Pass its complete SQL/Jinja without fences. Use a bare name, a subpath relative to the "
-                      "first configured model-path, or a project-relative .sql path inside any model-path. "
+                      "Pass its complete SQL/Jinja without fences. Use a bare name or subpath relative to the selected "
+                      "folder (default: first model-path), or the equivalent full project-relative .sql path. "
                       "Honor the user's destination. Otherwise choose a concise snake_case name describing the result. "
                       "Omit destination only if the request or staged model properties already supply the name. "
                       "Never overwrites an existing file and never runs dbt or SQL.",
                       {"destination": {"type": ["string", "null"]}, "sql": {"type": "string"}}, ("sql",))
-_CREATE_GUIDE = """The user requested a new dbt model file. Use SQL pasted in the request as the model input,
-not SQL from an unrelated open page. When the user refers to the current query, use the page's SQL.
+_CREATE_GUIDE = """The destination is a NEW dbt model, never the open page or a file from an earlier turn.
+Use the SQL or requirements in the conversation. Any attached query is reference input only; prefer a pasted sample.
 Call create_dbt_model with the complete SQL/Jinja. No existing model or user-supplied filename is needed.
 Honor an explicit name or path. Otherwise use the naming examples from the active project: follow the
 prefix, directory and wording of comparable models when supported. Use related table and source names
@@ -74,12 +76,12 @@ for the subject and the request and SQL for its distinguishing grain, metric, fi
 name concise and distinct from its inputs and existing models. Examples are partial, not proof a name
 is free or a table exists in the target schema. Do not invent a project convention. Pass the name as
 destination and use it in any model properties; never use a placeholder or ask just for a filename.
-Subfolders are relative to the first model-path unless already under a configured model-path. Use the
-canonical project-relative path in the tool receipt when referring to the staged file.
+Use the selected model folder if supplied; otherwise subfolders are relative to the first model-path unless
+already under a configured model-path. Use the canonical project-relative path in the tool receipt.
 If the page and request leave the model's purpose unclear, use ask_user to clarify what it should compute.
-Stage only requested YAML changes. If asked to register sources, use the returned source() expressions in
-the model. Do not choose an alternate file to work around a collision. Report the
-pending changes together; no tool publishes files and the original editor remains unchanged.
+Register missing literal sources used by the new model without waiting for a separate request. Prefer existing
+ref() and source() bindings and the returned source expressions. Never guess a schema for an unqualified name.
+Stage other YAML changes only when requested. Do not work around collisions. The original editor remains unchanged.
 If not using the model tool, return the complete SQL in one sql fence. Put the chosen name in the
 create_model field of a json fence with kind="dbt". The JSON is optional if the user named the model
 or one literal models entry in the companion YAML supplies the name. For one NEW companion properties
@@ -99,12 +101,30 @@ _YAML_OPEN = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:yaml|yml)\b", re.M | re
 _YAML_BLOCK = re.compile(r"^```(?:yaml|yml)[^\S\r\n]*\r?\n((?:(?!```)[^\r\n]*\r?\n)*)^```[^\S\r\n]*\r?$", re.M | re.I)
 
 
+def _model_input(request: str, document: str, history: Sequence[dict]) -> tuple[str, str]:
+    """Return optional prompt context and the SQL explicitly referenced for source inference."""
+    if sample_queries(request):
+        return "", ""  # Already in the user message. Do not attach an unrelated editor draft.
+    if re.search(r"\b(?:from|using|use|convert|turn)\s+(?:the\s+)?(?:current|open|attached|active)\s+(?:query|sql|page|model)\b", request, re.I):
+        return document, document
+    prior = re.search(r"\b(?:above|earlier|previous(?:ly)?|pasted)\b", request, re.I)
+    if prior or re.search(r"\b(?:this|that)\s+(?:query|sql|sample)\b", request, re.I):
+        for message in islice(reversed(history), 16):
+            text = message.get("content")
+            if message.get("role") == "user" and isinstance(text, str) and len(text) <= 64_000:
+                if queries := sample_queries(text):
+                    return (queries[0], queries[0]) if len(queries) == 1 else ("", "")
+        return ("", "") if prior else (document, document)
+    return document, ""  # Context alone does not license guessing a physical schema.
+
+
 class DbtAIContext(AIContext):
     def __init__(self, session, source_id: str, path: str | None, project: DbtFiles | str, current: DbtFile,
                  model: DbtModel | None, properties: DbtFile | None, *, ask_user, save_guard,
                  move_request: MoveRequest | None, read_file: DraftReader, draft_paths: Iterable[str] = (),
                  review_files: Callable[[], tuple[DraftReader, Iterable[str]]] | None = None,
-                 user_request: str = "", occupied: Iterable[str] = (), dirty: Iterable[str] = ()) -> None:
+                 user_request: str = "", occupied: Iterable[str] = (), dirty: Iterable[str] = (),
+                 model_folder: str | None = None, history: Sequence[dict] = ()) -> None:
         super().__init__(session, source_id, current.text, ask_user=ask_user, user_request=user_request,
                          save_guard=save_guard if path is None else None)
         if path is not None:
@@ -125,14 +145,23 @@ class DbtAIContext(AIContext):
         self._dirty = tuple(dirty)
         self._move_request = move_request
         self._move: DbtFileMove | None = None
-        self._destination = None if self._move_request else requested_model_destination(user_request, self.source.dialect)
+        self._model_folder = model_folder
+        self._destination = None if self._move_request else requested_model_destination(
+            user_request, self.source.dialect, model_chat=model_folder is not None)
         self._new_model: DbtDraft | None = None
         self._failed_edits: dict[tuple[str, ...], str] = {}
+        if self._destination is not None:
+            page_sql = current.text if model_folder is None and (path is None or path.lower().endswith(".sql")) else ""
+            self.document, self._reference_sql = _model_input(user_request, page_sql, history)
+            self.yaml.source_default = session.dbt_sources_path
+            self.yaml.target_settings = session.dbt_target_settings(self.yaml.home, source_id)
         if self._move_request:
             self.tools = [_MOVE_FILE]
         elif self._destination is not None:
             self.tools = [t for t in self.tools if t["function"]["name"] in {"ask_user", "schema", *YAML_TOOL_NAMES}]
             self.tools.append(_CREATE_MODEL)
+        elif model_folder is not None:
+            self.tools = [t for t in self.tools if t["function"]["name"] in {"ask_user", "schema"}]
 
     async def naming_preamble(self) -> str:
         if self._destination != '':
@@ -284,7 +313,8 @@ class DbtAIContext(AIContext):
         if not sql.strip():
             raise DbtError("The new model needs a nonempty SQL body.")
         path = project_file_destination(project, destination, model=True, model_subfolders=True,
-                                        requested_model=self._destination, occupied=(*self._occupied, *self.yaml.drafts))
+                                        requested_model=self._destination, occupied=(*self._occupied, *self.yaml.drafts),
+                                        folder=ArtifactFolder("model", Path(self._model_folder)) if self._model_folder else None)
         return DbtDraft(path, DbtFile("", ""), sql, new_model=True)
 
     def _creation_destination(self, proposed: str | None, companion_names: set[str] | None = None) -> str:
@@ -309,6 +339,8 @@ class DbtAIContext(AIContext):
         fields, sql, yaml = creation_blocks(answer)
         names = companion_model_names(yaml) if yaml is not None else set()
         staged = self._new_model
+        if self._model_folder is not None and not (fields or sql is not None or yaml is not None or staged or self.yaml.used_edit):
+            return None  # A clarification or discussion in an unattached chat is not a file proposal.
         destination = self._creation_destination(fields.get("create_model"), names)
         if sql is None:
             if staged is None:
@@ -326,6 +358,11 @@ class DbtAIContext(AIContext):
             if companion.path not in self.yaml.drafts and names and names != {Path(draft.path).stem}:
                 raise DbtError("The companion YAML names a different or ambiguous model for the requested SQL file.")
             drafts[companion.path] = companion
+        model_sql = self.yaml.model_sources(project, draft, drafts, self._user_request, self.source.dialect,
+                                            reference_sql=self._reference_sql)
+        if model_sql != draft.text:
+            validate_dbt_sql(model_sql, self.source.dialect)
+            drafts[draft.path] = DbtDraft(draft.path, draft.before, model_sql, new_model=True)
         return self._proposal(drafts, None)
 
     def _can_edit_model(self) -> bool:
@@ -339,8 +376,15 @@ class DbtAIContext(AIContext):
                     + json.dumps({"source": request.source, "destination": request.destination}, ensure_ascii=False)
                     + ". Do not change file contents, SQL, refs, selectors or configuration. No tool saves or "
                     "executes anything. Finish with a plain-text summary of the pending move, without code fences.")
-        creating = self._destination is not None
-        if self.project is None and not creating:
+        if self._destination is not None:
+            snapshot = {"dialect": self.source.dialect, "model_folder": self._model_folder or None}
+            if self._model_folder is None and (self.path is None or self.path.lower().endswith(".sql")):
+                snapshot.update(document=self.document[:_DOCUMENT_LIMIT], document_truncated=len(self.document) > _DOCUMENT_LIMIT)
+            return "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, model_guidance(self.preferences),
+                                "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
+        if self._model_folder is not None:
+            return "No file is attached. Answer the current question without staging edits or running SQL or dbt."
+        if self.project is None:
             return (super().system_prompt() + "\n\nThis query page is linked to a dbt project. "
                     "For native SQL keep using the native tools and proposal format.\n" + JINJA_GUIDANCE + "\n" + _YAML_GUIDE
                     + "\n\n" + model_guidance(self.preferences) + "\n\nFor a dbt conversion return the converted SQL "
@@ -357,9 +401,7 @@ class DbtAIContext(AIContext):
                     "model_ref": model_ref(self.model) if self.model else None, "model_properties": metadata,
                     "document": self.document[:_DOCUMENT_LIMIT], "document_truncated": len(self.document) > _DOCUMENT_LIMIT}
         sections = [_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, _YAML_GUIDE]
-        if creating:
-            sections.extend((model_guidance(self.preferences), _CREATE_GUIDE))
-        elif self.model is not None:
+        if self.model is not None:
             fields = ("edit_model", "tests", "description") if self._can_edit_model() else ("tests", "description")
             skill_root = files("datapug.ai").joinpath("skills")
             sections.extend((model_guidance(self.preferences), _PROPOSAL_GUIDE, "Bundled dbt skills:"))
@@ -399,6 +441,8 @@ class DbtAIContext(AIContext):
                               "Folder-specific configuration and path selectors are not rewritten.", dbt_move=move)
         if self._destination is not None:
             return self._creation_proposal(answer)
+        if self._model_folder is not None:
+            return None  # Never fall through to a page replacement in a project-only conversation.
         blocks = _JSON_BLOCK.findall(answer)
         openings = re.findall(r"^```json\b", answer, re.M | re.I)
         sql = SQL_BLOCK.findall(answer)
@@ -498,9 +542,14 @@ class DbtAIContext(AIContext):
                        and draft.path == self.model.path for draft in proposal.dbt_drafts))
         if edits_model and self.session.dbt_preferences != self.preferences:
             return "DBT preferences changed. Request a new draft with the current settings."
+        if self._destination is not None and self.session.dbt_sources_path != self.yaml.source_default:
+            return 'The default sources YAML changed. Request a new model draft.'
         return super().replacement_guard(proposal)
 
     def validate_replacement(self, proposal: AIProposal, *, draft_only: bool = False) -> str | None:
+        if (self._destination is not None or self._model_folder is not None) and (
+                proposal.kind != "dbt" or proposal.dbt_document is not None or not any(d.new_model for d in proposal.dbt_drafts)):
+            return "This request can only apply a new model and its companion files."
         if proposal.kind != "dbt" and self.path is None:
             if error := super().validate_replacement(proposal, draft_only=draft_only):
                 return error

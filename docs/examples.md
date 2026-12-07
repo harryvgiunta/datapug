@@ -6,9 +6,9 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 ## SQLite dbt example
 
-1. Run `datapug --setup`. Choose **Choose example project → sqlite (no docker required)**.
-2. Pick an empty or new directory and choose **Create**. Save or skip optional AI setup. You now have a project with its own writable copy of Pagila and no native SQL connection.
-3. Open `models/stg_film.sql` under **dbt → Files**. You can inspect the project without a build. To reopen it later, run `datapug .` in its directory.
+1. Open the source menu and choose **Load example project → sqlite (no docker required)**. You can also use **Choose example project** in `datapug --setup`.
+2. Choose **Create**. Each load suggests a new directory (`pagila_analytics_sqlite`, then `_2`, `_3`, and so on), or you can pick another empty or new directory. Existing projects, data, drafts and AI settings are kept. Optional AI setup appears only when no provider is configured.
+3. The **Schema** tab shows the SQLite project's tables, views and columns without a build. Open `models/stg_film.sql` under **dbt → Files** to inspect the project. To reopen it later, run `datapug .` in its directory.
 
 **To build the example:** With `uv` on `PATH`, click **Run** from the project README. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
 
@@ -17,6 +17,10 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 **To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
 A successful build creates two views, `stg_film` and `pagila_analytics_row_count`, and passes two SQL tests. The count is 1,000 films. The generated project README gives the equivalent terminal commands.
+
+**AI Apply is not a build:** Applying a new model saves its project files. Use **Run Model** to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
+
+**To remove an example:** Select it in the source menu, choose **Remove project from list**, and confirm. Its files, database and saved drafts stay intact so you can reopen it. Delete that example's directory yourself when you no longer want its files. Other example copies are independent.
 
 **To query the example:** Press **Alt+W** to leave the README. Enter `select count(*) as films from main.film` and press **Ctrl+Enter**. The SQLite dbt target returns `1000` even before a build. After building, you can also query `pagila_analytics_row_count`. No PostgreSQL connection is involved.
 
@@ -48,6 +52,6 @@ Do this only on the development service. It loads the DVD-rental dataset into a 
    ```
 
 4. Run `ANALYZE` in `pagila`. Do **not** import `pagila-insert-data.sql`; it duplicates the data.
-5. Connect with database `pagila`, schema `public`, and SSL mode `disable` for this local service. In setup, **Choose example project → Docker (PostgreSQL)** connects to that database; check **make with example dbt project** to create the companion project.
+5. Connect with database `pagila`, schema `public`, and SSL mode `disable` for this local service. In setup, open **Choose example project**. To create the companion dbt project, check **make with example dbt project** before selecting **Docker (PostgreSQL)**.
 
 Stopping the service keeps the data. Removing its `datapug_postgres-data` volume deletes it. For remote databases, use a restricted role and verified TLS, not the development settings above.

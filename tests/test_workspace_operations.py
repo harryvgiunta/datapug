@@ -75,7 +75,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         app.editor.load_text(sql)
         app.editor.move_cursor((0, 7))
         pin = app.query_one("#page-pin", Button)
-        original_icon = pin.label.plain
+        assert pin.render_line(0).text.strip() == "Pin"
         assert await pilot.click("#page-pin")
         await pilot.pause()
         current = app.query_one("#active-page-tab")
@@ -97,8 +97,9 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         inactive_rule = app.screen.get_style_at(tab.region.x + 1, y)
         assert active_rule.color is not None and inactive_rule.color is not None and active_rule.color != inactive_rule.color
         assert app.query_one("#page-pin-bar").region.bottom == app.query_one("#query-toolbar").region.y
-        assert pin.label.plain != original_icon and "Unpin Page" in str(pin.tooltip)
+        assert pin.render_line(0).text.strip() == "Unpin" and "Unpin Page" in str(pin.tooltip)
         assert await pilot.click(tab, offset=(1, 1))  # The underline is part of the tab's hit target.
+        await pilot.pause()  # Wait for the previous compact tab's asynchronous removal.
         other, = app.query(".pinned-page").results(Button)
         assert other.name == model_id and other.label.plain == "check" and str(other.tooltip) == model_path
         assert current.region.right <= other.parent.region.x
@@ -124,7 +125,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         await pilot.pause()
         assert [tab.name for tab in restored.query(".pinned-page")] == [model_id]
         assert restored._document_identity == raw_id and restored.editor.text == sql
-        assert restored.query_one("#page-pin", Button).label.plain == original_icon
+        assert restored.query_one("#page-pin", Button).render_line(0).text.strip() == "Pin"
         assert restored.query_one("#pages-list", OptionList).get_option(raw_id) is not None
         assert not restored.session.history
         assert await pilot.click(restored.query_one(".pinned-page", Button))
@@ -312,17 +313,22 @@ async def test_single_file_pin_and_overflow_remain_clickable_in_narrow_header(tm
 @async_test
 async def test_competing_autosave_exposes_both_drafts_in_pages(tmp_path):
     app = DataPugApp(Session(data_dir=tmp_path))
-    async with app.run_test(size=(110, 40)) as pilot:
+    async with app.run_test(size=(110, 40)):
         app.editor.load_text("SELECT 'original'")
         app._flush_workspace()
         other = Session(data_dir=tmp_path)
         other.save_workspace(document="SELECT 'other edit'")
         app.editor.load_text("SELECT 'editor edit'")
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+        async with asyncio.timeout(5):
+            while app.session.workspace["document"] != "SELECT 'editor edit'":
+                await asyncio.sleep(0.01)
         await app.workers.wait_for_complete()
 
         assert not app.session.workspace_error and app.editor.text == "SELECT 'editor edit'"
         recovered, = [page for page in app.session.workspace["pages"] if page["document"] == "SELECT 'other edit'"]
+        persisted = {page["id"]: page["document"] for page in Session(data_dir=tmp_path).workspace["pages"]}
+        assert persisted[app._document_identity] == "SELECT 'editor edit'"
+        assert persisted[recovered["id"]] == "SELECT 'other edit'"
         listing = app.query_one("#pages-list", OptionList)
         assert listing.get_option_index(recovered["id"]) >= 0
         app.open_page(recovered["id"])

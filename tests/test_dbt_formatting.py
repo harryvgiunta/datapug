@@ -51,6 +51,20 @@ def test_case_branches_preserve_jinja_and_model_aliases():
     assert formatted(expected) == expected
 
 
+def test_case_with_conditional_arms_formats_the_query_on_both_sides():
+    opening = "{% if var('include_old', none) %}"
+    date = '{{ var("cutoff") }}::date'
+    ref = "{{ ref('events') }}"
+    sql = (f"select case\n        {opening}\nwhen e.day < {date}\nthen 'a  b'\n"
+           '        {% endif %}\nwhen e.done then \'done\' end as "Status %" '
+           f"from {ref} as e left join flags f on e.id=f.id -- keep  spacing")
+    expected = (f"SELECT\n    CASE\n        {opening}\n        WHEN e.day < {date} THEN 'a  b'\n"
+                '        {% endif %}\n        WHEN e.done THEN \'done\'\n    END AS "Status %"\n'
+                f"FROM {ref} AS e\nLEFT JOIN flags f\n    ON e.id=f.id -- keep  spacing")
+    assert formatted(sql) == expected
+    assert formatted(expected) == expected
+
+
 def test_partial_selection_keeps_crlf_unicode_and_uses_full_query_context():
     model = "select '\N{SNOWMAN}' from {{ ref('x') }}\r\nwhere emp=123 and\t     this='that'"
     start = model.index("emp=")
@@ -139,6 +153,12 @@ def test_malformed_template_fails_before_any_edit_without_echoing_source(broken)
     with pytest.raises(DbtFormatError, match=r"line \d+") as error:
         next(dbt_layout_edits(model, "postgres", 0, len(model), PROFILE))
     assert "secret" not in str(error.value)
+
+
+def test_incomplete_sql_in_template_reports_authored_position_without_partial_edits():
+    model = "select * from {{ ref('base') }};\nselect 'unfinished"
+    with pytest.raises(DbtFormatError, match="line 2, column 8"):
+        next(dbt_layout_edits(model, "postgres", 0, len(model), PROFILE))
 
 
 def test_size_and_nesting_limits_do_not_emit_partial_edits():

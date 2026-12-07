@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -24,6 +24,7 @@ from os.path import normcase
 from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
+from types import EllipsisType
 from typing import TextIO
 from uuid import uuid4
 
@@ -31,6 +32,7 @@ from datapug.ai.client import AIConfig, AIUsage, UsageCallback
 from datapug.completion.context import analyze
 from datapug.completion.lineage import projection_origins
 from datapug.credentials import CredentialError
+from datapug.cte_selection import rendered_cte_query
 from datapug.dbt import DbtError, DbtProject, has_query_jinja
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_preferences import DbtPreferences
@@ -248,16 +250,21 @@ class RunDiagnostic:
         return " · ".join(parts)
 
 
-def _authored_span(start: int, end: int, *, eof: bool, local_edits: tuple[SQLEdit, ...],
-                   dbt_edits: list[SQLEdit]) -> tuple[int, int] | None:
+_OriginEdits = tuple[Sequence[SQLEdit], ...]  # From isolated SQL back to the captured editor document.
+
+
+def _authored_span(start: int, end: int, *layers: Sequence[SQLEdit], eof: bool) -> tuple[int, int] | None:
     # EOF belongs to the end of the preceding *executed* character, not to
     # following unexecuted whitespace, separators or a removed template tag.
     if eof and start == 0:
         return None
-    span = copied_span((start - 1 if eof else start, end), local_edits)
-    if span is not None:
-        span = copied_span(span, dbt_edits)
-    return (span[1], span[1]) if span is not None and eof else span
+    span = (start - 1 if eof else start, end)
+    for edits in layers:
+        mapped = copied_span(span, edits)
+        if mapped is None:
+            return None
+        span = mapped
+    return (span[1], span[1]) if eof else span
 
 
 @dataclass(frozen=True)
@@ -269,7 +276,7 @@ class _Submission:
     rendered: bool
     expanded_start: int
     local_edits: tuple[SQLEdit, ...]
-    dbt_edits: list[SQLEdit]
+    origin_edits: _OriginEdits
 
     def locate(self, sql: str, authored: str, dialect: str, position: int | None) -> tuple[RunDiagnostic, str]:
         changed = self.rendered or sql != authored
@@ -286,12 +293,12 @@ class _Submission:
                             end = token.end
                         break
             at = self.expanded_start + point
-            mapped = _authored_span(at, self.expanded_start + end, eof=point == len(sql),
-                                    local_edits=self.local_edits, dbt_edits=self.dbt_edits)
+            mapped = _authored_span(at, self.expanded_start + end, self.local_edits, *self.origin_edits,
+                                    eof=point == len(sql))
             if mapped is None and point < end:
                 # A token may straddle a template edit; its first character
                 # can still prove the driver's point, not the whole token.
-                mapped = _authored_span(at, at, eof=False, local_edits=self.local_edits, dbt_edits=self.dbt_edits)
+                mapped = _authored_span(at, at, self.local_edits, *self.origin_edits, eof=False)
             if mapped is not None and self.start <= mapped[0] <= mapped[1] <= self.end:
                 diagnostic = RunDiagnostic(self.number, *mapped, True)
                 return diagnostic, diagnostic._describe(self.document)
@@ -456,6 +463,7 @@ class Session:
         self.pane_visibility: dict[str, bool] = dict(settings["panes"])
         self.pane_sizes: dict[str, int] = dict(settings["pane_sizes"])
         self.ai_provider_revision = 0
+        self.ai_schema_permission_revision = 0
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         self._workspace = WorkspaceStore(self._memory.path.parent)
@@ -785,6 +793,15 @@ class Session:
         return self._settings.document["setup_guide"]
 
     @property
+    def update_mode(self) -> str:
+        """Disable startup checks if the saved update preference could not be read."""
+        return "off" if self._settings.error else self._settings.document["update_mode"]
+
+    def auto_update_authorized(self) -> bool:
+        """A queued update needs explicit consent that is still current at exit."""
+        return self.update_mode == "auto" and self._settings.matches_saved_snapshot()
+
+    @property
     def completion_keys(self) -> dict[str, str]:
         """The effective IntelliSense shortcuts, independent of the workspace."""
         return dict(self._settings.document["completion_keys"])
@@ -825,7 +842,10 @@ class Session:
 
     def _save_provider_settings(self, document: dict) -> None:
         before = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
+        shared = self.ai_allow_schema_refreshes
         self._settings.save(document)
+        if shared != self.ai_allow_schema_refreshes:
+            self.ai_schema_permission_revision += 1
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         after = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
@@ -900,6 +920,7 @@ class Session:
         value_cache_limit: int | None = None,
         entry_screen: bool | None = None,
         setup_guide: str | None = None,
+        update_mode: str | EllipsisType = ...,
         theme: str | None = None,
         formatting: dict[str, FormattingProfile] | None = None,
         remember_ai_key: bool | None = None,
@@ -924,6 +945,8 @@ class Session:
             document["entry_screen"] = entry_screen
         if setup_guide is not None:
             document["setup_guide"] = setup_guide
+        if update_mode is not ...:
+            document["update_mode"] = update_mode
         if theme is not None:
             document["theme"] = theme
         if formatting is not None:
@@ -1527,6 +1550,19 @@ class Session:
     def source_options(self) -> list[tuple[str, str]]:
         return [(label, source_id) for label, source_id, _ in self._source_choices()]
 
+    def remove_project_bookmark(self, key: str) -> None:
+        """Remove an inactive project from the picker, retaining files and source-scoped drafts."""
+        if not key.startswith("dbt:") or key == self.source_key():
+            raise ValueError("Select another workspace before removing a project.")
+        bookmarks = dict(self.workspace["sources"])
+        bookmarks.pop(key, None)
+        self.save_workspace(sources=bookmarks)
+        for source_id in tuple(self.sources):
+            if self.source_key(source_id) == key:
+                self.clear_value_cache(source_id)
+                self._schema_snapshots.pop(source_id, None)
+                self.sources.pop(source_id)
+
     def page_copy_targets(self) -> dict[str, tuple[str, str]]:
         """Other configured workspaces, keyed by durable identity rather than a registry slug."""
         current = self.source_key()
@@ -1646,6 +1682,8 @@ class Session:
         source = self.sources.get(self.active_id if source_id is None else source_id)
         if source is None:
             return ""
+        if self.source_key(source.id).startswith("dbt:") and source.datasets:
+            return "SQLite dbt project metadata snapshot · may be stale; use Refresh schema after external changes"
         if self.source_connected(source.id):
             if source.kind == 'postgres-live' and source.datasets and not source.pg_visibility.search_path:
                 return "Cached metadata · search path unknown"
@@ -2032,8 +2070,10 @@ class Session:
         return outcome
 
     def _native_query(self, doc: str, source: DataSource, dbt_home: str, dbt_path: str,
-                      dbt_preview: str | None, *, edits: list[SQLEdit] | None = None) -> tuple[str, bool]:
-        if dbt_preview is None and not has_query_jinja(doc, dialect=source.dialect, dbt_file=bool(dbt_path)):
+                      dbt_preview: str | None, *, edits: list[SQLEdit] | None = None,
+                      authored_model: bool = False) -> tuple[str, bool]:
+        if (not authored_model and dbt_preview is None
+                and not has_query_jinja(doc, dialect=source.dialect, dbt_file=bool(dbt_path))):
             return doc, False
         state = self.workspace["source_workspaces"].get(self._source_identity(source), {})
         home = state.get("dbt_project_dir", "")
@@ -2047,13 +2087,14 @@ class Session:
         if dbt_preview is not None:
             if dbt_preview != project.artifact_key:
                 raise _RunSetupError("This SQL preview is stale for the workspace's dbt target. Switch back to dbt and render again.")
-            return doc, False
+            if not authored_model:
+                return doc, False
         return project.render_query(doc, database=target.get("database", ""), path=dbt_path, edits=edits), True
 
     def explain_query(self, source: DataSource, doc: str, *, dbt_home: str = "", dbt_path: str = "",
-                      dbt_preview: str | None = None, cancel_event: Event) -> dict:
+                      dbt_preview: str | None = None, cte_name: str | None = None, cancel_event: Event) -> dict:
         """Plan one query in the worker, without updating rows or Run history."""
-        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview)
+        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview, cte_name=cte_name)
         if isinstance(prepared, RunOutcome):
             raise ExplainQueryError(prepared)
         document, rendered, edits = prepared
@@ -2078,10 +2119,12 @@ class Session:
         return self.run_all(doc, record=record)[0]
 
     def _prepare_query(self, doc: str, source: DataSource, dbt_home: str, dbt_path: str,
-                       dbt_preview: str | None) -> tuple[SQLDocument, bool, list[SQLEdit]] | RunOutcome:
+                       dbt_preview: str | None, *, cte_name: str | None = None,
+                       ) -> tuple[SQLDocument, bool, _OriginEdits] | RunOutcome:
         dbt_edits: list[SQLEdit] = []
         try:
-            native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview, edits=dbt_edits)
+            native, is_dbt = self._native_query(doc, source, dbt_home, dbt_path, dbt_preview, edits=dbt_edits,
+                                                authored_model=cte_name is not None)
         except (DbtError, OSError) as exc:
             # Project, YAML and template errors can contain paths, variable values
             # or snippets. They are not SQL positions and do not belong in status.
@@ -2099,6 +2142,15 @@ class Session:
                 message += " No exact submitted SQL span is available for this render failure."
             return RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)
+        origin_edits: _OriginEdits = (dbt_edits,)
+        if cte_name is not None:
+            try:
+                selected = rendered_cte_query(native, cte_name, dialect=source.dialect)
+            except SqlError as exc:
+                return RunOutcome(status=f"not executed · {exc}", error=str(exc), source=source.id,
+                                  dialect=source.dialect, doc=doc)
+            native = selected.sql
+            origin_edits = (selected.edits, dbt_edits)
         document = self.parse(native, source=source)
         if document.errors:
             first = document.errors[0]
@@ -2114,8 +2166,7 @@ class Session:
                 reason = "check the saved function definition; the failing expression is not in the submitted SQL"
                 location = diagnostic._describe(doc, reason) if diagnostic is not None else reason
             elif is_dbt:
-                span = _authored_span(*first.span, eof=first.span == (len(native), len(native)),
-                                      local_edits=(), dbt_edits=dbt_edits)
+                span = _authored_span(*first.span, *origin_edits, eof=first.span == (len(native), len(native)))
                 if span is not None:
                     diagnostic = RunDiagnostic(1, *span, True)
                     location = diagnostic._describe(doc)
@@ -2134,10 +2185,10 @@ class Session:
             message = f"{first.message} · {location}"
             return RunOutcome(status=f"not executed · {message}", error=message, source=source.id,
                               dialect=source.dialect, doc=doc, diagnostic=diagnostic)
-        return document, is_dbt, dbt_edits
+        return document, is_dbt, origin_edits
 
     @staticmethod
-    def _submissions(doc, source, document, is_dbt, dbt_edits):
+    def _submissions(doc, source, document, is_dbt, origin_edits):
         if is_dbt:
             ranges = ((0, len(doc)),)  # dbt render accepts one model, not a script.
         elif document.edits:
@@ -2146,12 +2197,15 @@ class Session:
             ranges = document.ranges
         for number, (sql, (start, end)) in enumerate(zip(document.statements, ranges, strict=True), 1):
             yield sql, _Submission(doc, number, start, end, is_dbt, document.ranges[number - 1][0],
-                                   document.edits, dbt_edits)
+                                   document.edits, origin_edits)
 
     def run_all(self, doc: str, record: bool = True, *, paged_read: bool | None = None,
                 cancel_event: Event | None = None, dbt_home: str = "", dbt_path: str = "",
-                dbt_preview: str | None = None, source: DataSource | None = None) -> list[RunOutcome]:
+                dbt_preview: str | None = None, cte_name: str | None = None,
+                source: DataSource | None = None) -> list[RunOutcome]:
         """Execute statements in order, stopping at the first server error.
+
+        A named CTE is isolated after rendering the full model and always runs as a guarded read.
 
         dbt Jinja is rendered offline before parsing. Conversion,
         lexical and expansion errors prevent execution. Native SQL transaction
@@ -2167,12 +2221,12 @@ class Session:
         if self.sources.get(source.id) is not source:
             message = "Run target changed; nothing was executed"
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
-        if self.native_protected(source):
+        if cte_name is not None or self.native_protected(source):
             paged_read = True  # Even an explicit driver-native Run must require one guarded read.
-        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview)
+        prepared = self._prepare_query(doc, source, dbt_home, dbt_path, dbt_preview, cte_name=cte_name)
         if isinstance(prepared, RunOutcome):
             return [prepared]
-        document, is_dbt, dbt_edits = prepared
+        document, is_dbt, origin_edits = prepared
         if not document.statements:
             return [RunOutcome(ok=True, status="nothing to run", source=source.id,
                                dialect=source.dialect, doc=doc)]
@@ -2183,7 +2237,7 @@ class Session:
             message = "The saved target is disconnected. Reconnect it or explicitly select another source before running."
             return [RunOutcome(status=message, error=message, source=source.id, dialect=source.dialect, doc=doc)]
         outcomes = []
-        for sql, submission in self._submissions(doc, source, document, is_dbt, dbt_edits):
+        for sql, submission in self._submissions(doc, source, document, is_dbt, origin_edits):
             text = doc[submission.start:submission.end]
             if cancel_event is not None and cancel_event.is_set():
                 message = "Run cancelled; remaining statements were not executed"
@@ -2192,7 +2246,7 @@ class Session:
                 break
             outcome = self._run_statement(sql, text, record=record, source=source,
                                           readonly=paged_read is True, page_reads=paged_read is None,
-                                          submission=submission)
+                                          submission=submission, history_doc=sql if cte_name is not None else None)
             outcomes.append(outcome)
             if outcome.error:
                 break
@@ -2242,7 +2296,7 @@ class Session:
 
     def _run_statement(self, sql: str, doc: str, *, record: bool,
                        source: DataSource | None = None, readonly=False, page_reads=True, size=None, offset=0,
-                       submission: _Submission | None = None) -> RunOutcome:
+                       submission: _Submission | None = None, history_doc: str | None = None) -> RunOutcome:
         source = self.source if source is None else source
         if size is None:
             size = min(self.default_rows or PREVIEW_ROW_CAP, PREVIEW_ROW_CAP)
@@ -2335,7 +2389,7 @@ class Session:
             self._record_history(HistoryEntry(
                 at=time.strftime("%Y-%m-%d %H:%M:%S%z"), source=source.id,
                 dialect=source.dialect, rows=outcome.total, ms=outcome.ms,
-                doc=doc, target=self._source_identity(source),
+                doc=doc if history_doc is None else history_doc, target=self._source_identity(source),
             ), outcome)
         return outcome
 

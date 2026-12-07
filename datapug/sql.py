@@ -626,18 +626,20 @@ def split_statements(text: str, *, dialect: str = "postgres") -> tuple[str, ...]
     return tuple(text[start:end] for start, end in statement_ranges(text, dialect=dialect))
 
 
-def cte_declarations(tokens: Sequence[Token]) -> Iterable[tuple[int, int]]:
+def cte_declarations(tokens: Sequence[Token], *, detached_headers: bool = False) -> Iterable[tuple[int, int]]:
     """Yield (name, body opening) indices in significant tokens, not references.
 
     In particular, ``WITH name(col) AS (...)`` does not call name(). Track
     body parentheses so commas in a SELECT list cannot introduce declarations.
     Unrecognized native syntax stays the database's concern.
+    When inspecting an unrendered template, sibling separators can be generated
+    or conditional. Recognize detached top-level headers for identification only.
     """
     candidate = -1
     body = -1
     stack: list[bool] = []
     for i, token in enumerate(tokens):
-        if i == candidate and token.kind in _IDENTIFIERS:
+        if (i == candidate or detached_headers and not stack) and token.kind in _IDENTIFIERS:
             j = i + 1
             if j < len(tokens) and tokens[j].text == "(":
                 # Column aliases, not arbitrary parenthesized expressions.

@@ -23,6 +23,7 @@ from datapug.ai.client import AIConfig
 from datapug.completion.engine import complete, distinct_choices, distinct_field
 from datapug.completion.context import analyze, command_span
 from datapug.completion.models import Completion, Field, Signature
+from datapug.dbt import has_query_jinja
 from datapug.engine import DataSource
 from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_label
 from datapug.sql import SchemaContext
@@ -30,7 +31,7 @@ from .query_editor import QueryTextArea
 from .session import Session
 
 ACTIONS: tuple[tuple[str, str, str], ...] = (
-    ("Run", "ctrl+enter · execute the document", "run"),
+    ("Run", "ctrl+enter · execute selected SQL/Jinja or the document, never build a model", "run"),
     ("Run statement at caret", "execute just this native SQL statement", "run-statement"),
     ("Explain query", "inspect a PostgreSQL plan without running the query", "explain"),
     ("Import actual plan", "inspect local PostgreSQL plan JSON", "import-plan"),
@@ -186,11 +187,17 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
                                      "query history", replace_document=True, kind="history"))
                 if len(seen) == 10:
                     break
-    if not entries and result.signature is None and not result.hint and value_field is None:
+    hint = result.hint
+    if (manual and query_history and not session.dbt_enabled and not context.blocked and not context.literal
+            and context.clause in {'join', 'after_join', 'on', 'after_on', 'using'}
+            and not any(i.kind in {'table', 'cte', 'column', 'join'} for i in result.items)
+            and has_query_jinja(doc[context.statement_start:context.statement_end], dialect=source.dialect)):
+        hint = 'dbt is disabled for this source. Enable dbt and open the project to complete model joins.'
+    if not entries and result.signature is None and not hint and value_field is None:
         return None
     return View(context.start, context.token, entries, end=context.end,
                 signature=result.signature,
-                hint="\n".join(filter(None, (result.hint, session.schema_cache_info()))),
+                hint="\n".join(filter(None, (hint, session.schema_cache_info()))),
                 value_field=value_field)
 
 

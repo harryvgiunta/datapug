@@ -49,6 +49,7 @@ async def test_readme_actions_open_project_dialogs_without_execution(sqlite_proj
         project_labels = [str(option.prompt) for option in app.screen.query_one(OptionList).options]
         assert project_labels == sorted(project_labels, key=str.casefold)
         await choose_project_item(app, pilot, "new-model")
+        assert await pilot.click("#dbt-model-manual")
         assert isinstance(app.screen, DbtCreateScreen)
         app.screen.query_one("#dbt-create-path", Input).value = "cancelled"
         assert await pilot.click("#dbt-close")

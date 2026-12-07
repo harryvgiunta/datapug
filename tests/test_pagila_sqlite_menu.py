@@ -9,7 +9,7 @@ from hashlib import file_digest
 
 import httpx
 import pytest
-from textual.widgets import Button, Input, OptionList, Select, Static
+from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, Tree
 
 from datapug import pagila_sqlite
 from datapug.ai import client
@@ -32,7 +32,9 @@ async def open_example(app, pilot):
         await pilot.press("down", "down", "down")
     await pilot.press("enter")
     assert isinstance(app.screen, ExampleProject)
-    await pilot.press("down", "enter")
+    await pilot.press("down", "down")
+    assert app.screen.query_one("#example-sqlite", Button).has_focus
+    await pilot.press("enter")
     assert isinstance(app.screen, dbt_setup.DbtSetupScreen)
     assert app.screen.query_one("#dbt-setup-directory", Input).has_focus
     return app.screen
@@ -110,6 +112,20 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
             assert app.screen is app.screen_stack[0] and app.editor.has_focus
             assert app._dbt_file and app._dbt_file["path"] == "README.md"
             assert "no native connection" in str(app.query_one("#source-version", Static).content)
+            await app.workers.wait_for_complete()
+            assert session.dialect == app.editor.dialect == "sqlite"
+            assert any(table.name == '"main"."customer"' for table in session.schema.tables)
+            if not app.query_one("#explorer-slot").display:
+                await pilot.press("alt+1")
+            app.query_one("#explorer-tabs", TabbedContent).active = "tab-schema"
+            await pilot.pause()
+            tree = app.query_one("#schema-tree", Tree)
+            assert tree.is_on_screen
+            customer = next(node for node in tree.root.children
+                            if node.data and node.data.get("name") == '"main"."customer"')
+            customer.expand()
+            await pilot.pause()
+            assert any(node.data and node.data.get("name") == "customer_id" for node in customer.children)
 
     asyncio.run(scenario())
     assert SettingsStore(state).document["setup_guide"] == "completed"
@@ -222,8 +238,8 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
                 await pilot.press("ctrl+enter")
                 async with asyncio.timeout(45):
                     while grid.raw_columns != (column,):
-                        if isinstance(app.screen, DbtRunScreen) and app.screen._selection is not None:
-                            pytest.fail(app.screen._selection.message)
+                        if app._dbt_query_task is None and app._main_outcome and app._main_outcome.error:
+                            pytest.fail(app._main_outcome.error)
                         await pilot.pause(.05)
                 assert grid.is_on_screen and grid.raw_rows == ((1000,),)
                 assert grid.region.y >= app.editor.region.bottom
@@ -313,6 +329,17 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             app.editor.load_text(authored)
             app.editor.move_cursor((0, 14))
             await choose_run_mode(app, pilot, "dbt-compile")
+            app.editor.focus()
+            await pilot.press("ctrl+enter")
+            async with asyncio.timeout(30):
+                while not app._main_outcome or app._main_outcome.columns != ["answer"]:
+                    await pilot.pause(.05)
+            assert app.query_one("#results-table", ResultsTable).raw_rows == ((1001,),)
+            assert app.query_one("#results-table", ResultsTable).is_on_screen
+            assert app.query_one("#run-mode", Select).value == "dbt-compile"
+            assert [run.id for run in app.runs.records] == [record.id]
+            with closing(sqlite3.connect((root / "pagila.sqlite3").as_uri() + "?mode=ro", uri=True)) as con:
+                assert con.execute("select row_count from pagila_analytics_row_count").fetchall() == [(1000,)]
             assert await pilot.click("#run-query")
             await pilot.pause()  # Wait for the new modal's first layout, not just its mount.
             assert isinstance(app.screen, DbtRunScreen) and await pilot.click("#dbt-run-start")
@@ -320,11 +347,14 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
                 while isinstance(app.screen, DbtRunScreen):
                     await pilot.pause(.05)
             for button, column, value in (("#dbt-preview-model", "answer", 1001), ("#dbt-preview-cte", "films", 1000)):
+                previous = app._main_outcome
                 assert await pilot.click(button)
                 async with asyncio.timeout(30):
-                    while not app._main_outcome or app._main_outcome.columns != [column]:
+                    while app._main_outcome is previous:
                         await pilot.pause(.05)
-                assert app._main_outcome.rows == [[value]]
+                assert app.screen is app.screen_stack[0]
+                outcome = app._main_outcome
+                assert (outcome.columns, outcome.rows) == ([column], [[value]]), outcome.error
             assert await pilot.click("#dbt-close-compiled")
             assert app.editor.has_focus and not app.query_one("#dbt-compiled-pane").display
             assert app.editor.text == authored and not app.session.history and not app.session.source_connected()

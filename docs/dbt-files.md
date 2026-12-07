@@ -7,8 +7,8 @@ Open or create a model, edit its YAML, and review local changes without running 
 ## Open or create a model
 
 1. [Open your project](dbt-projects.md#open-an-existing-project). In **dbt → Files**, expand a model folder and select a file to open it.
-2. For a new model, choose **dbt → Files → Actions → New Model** (`\dbt-new-model`). Enter `survey/model_name` or `survey/model_name.sql`. With the default configuration, both create `models/survey/model_name.sql`, including the subfolder if needed. Bare names and subfolders use the first configured model directory; to use a different one, enter its full project-relative path.
-3. Choose **Create** to write the file and open it for editing. No SQL or dbt command runs.
+2. Choose **Actions → New Model** (`\dbt-new-model`), or **Add new model** in a folder. Choose **Add Manually** to enter a filename and optional SQL. For example, `survey/model_name` creates `models/survey/model_name.sql` with the default model path. Folder actions use the selected folder.
+3. Choose **Create** to save and open the file. Or choose **Add with AI** at the first screen to open a fresh chat with no page attached. Describe the model or paste a sample query; review the proposed file and any missing source declarations together. Neither path runs SQL or dbt.
 
 ### Explorer actions for other files
 
@@ -16,7 +16,7 @@ From any page in the active dbt project, including `README.md`, open **Actions �
 
 Use **New File** (`\dbt-new-file`) for a project-relative filename. To create a file in a specific folder, expand it and choose **Add new model**, **Add new test**, or **Add new macro**. These create `.sql` files and accept subfolders. Existing analysis, snapshot, and seed folders also offer manual creation.
 
-For an AI-drafted model, singular test, or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**; generation alone neither writes nor runs it. See [AI assistance](ai.md) for other ways to draft changes.
+For an AI-drafted singular test or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**. See [AI assistance](ai.md) for chat-based model creation.
 
 ## Save, close, and follow references
 

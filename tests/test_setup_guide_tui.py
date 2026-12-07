@@ -46,6 +46,11 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             assert await pilot.click("#guide-skip")
             assert app.editor.has_focus and not app.editor.text
             assert not app.session.source_connected() and not app.session.dbt_enabled and not app.session.ai_providers
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            status = app.query_one("#results-status", Static)
+            assert app.editor.is_on_screen and app.screen.get_widget_at(*status.region.center)[0] is status
+            assert str(status.content) == "No query results" and not app.session.history
         assert SettingsStore(tmp_path).document["setup_guide"] == "skipped"
 
         app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
@@ -260,7 +265,7 @@ def test_example_picker_cancels_without_changing_workspace(tmp_path):
             assert await pilot.click("#guide-example") and isinstance(app.screen, ExampleProject)
             checkbox = app.screen.query_one("#example-dbt", Checkbox)
             assert str(checkbox.label) == "make with example dbt project" and not checkbox.value
-            assert checkbox.region.y >= app.screen.query_one("#example-back").region.bottom
+            assert checkbox.region.bottom <= app.screen.query_one("#example-postgres").region.y
             assert await pilot.click("#example-dbt")
             assert await pilot.click("#example-back") and app.screen is guide
             assert await pilot.click("#guide-example")
@@ -286,12 +291,12 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
             assert app.screen.query_one("#source-backend", Select).value == "d1"
             await pilot.press("escape", "right", "down", "enter")
             picker = app.screen
-            assert isinstance(picker, ExampleProject) and picker.query_one("#example-postgres").has_focus
-            await pilot.press("up", "space")
+            assert isinstance(picker, ExampleProject) and picker.query_one("#example-dbt").has_focus
+            await pilot.press("space")
             assert picker.query_one("#example-dbt", Checkbox).value
             await pilot.press("left", "enter")
             assert app.screen is guide and guide.query_one("#guide-example").has_focus
-            await pilot.press("enter", "left", "left", "enter")
+            await pilot.press("enter", "left", "enter")
             assert app.screen is guide and not session.dbt_enabled and not session.source_connected()
             await pilot.press("down", "enter")
             assert guide.step == 1 and guide.query_one("#guide-page-name").has_focus
@@ -302,10 +307,10 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
 
 
 @pytest.mark.parametrize(("keys", "result"), [
-    (("enter",), ("postgres", False)),
-    (("shift+tab", "space", "tab", "enter"), ("postgres", True)),
-    (("right", "enter"), ("sqlite", True)),
-    (("up", "up", "enter"), None),
+    (("tab", "enter"), ("postgres", False)),
+    (("space", "tab", "enter"), ("postgres", True)),
+    (("right", "right", "enter"), ("sqlite", True)),
+    (("up", "enter"), None),
 ])
 def test_example_keyboard_result(tmp_path, keys, result):
     app = DataPugApp(Session(data_dir=tmp_path))

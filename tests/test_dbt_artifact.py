@@ -7,7 +7,6 @@ import pytest
 
 from datapug.ai import client
 from datapug.ai.dbt_artifact import ArtifactAttachment, generate_dbt_artifact
-from datapug.dbt_preferences import DbtPreferences
 from tests.test_ai_client import CONFIG, completed, delta, event, stream_response
 
 
@@ -31,7 +30,6 @@ def generate(kind, prompt=PROMPT, **kwargs):
 
 
 @pytest.mark.parametrize("kind,sql", [
-    ("model", "select * from {{ ref('orders') }}"),
     ("test", "select id from {{ ref('orders') }} where id is null"),
     ("macro", "{% macro orders(value) %}\n  coalesce({{ value }}, 0)\n{% endmacro %}"),
 ])
@@ -40,26 +38,11 @@ def test_receives_complete_file_without_tools(monkeypatch, kind, sql):
     assert generate(kind) == sql + "\n"
 
 
-@pytest.mark.parametrize("inline", [False, True])
-def test_generated_model_respects_workspace_config(monkeypatch, inline):
-    header = "{{ config(materialized='table') }}\n"
-    sql = "select * from {{ ref('orders') }}\n"
-    provider(monkeypatch, completed(f"```sql\n{header}{sql}```"))
-    assert generate("model", preferences=DbtPreferences(config_header=inline)) == (header if inline else "") + sql
-
-
-def test_authored_header_survives_in_fenced_prompt(monkeypatch):
-    code = "{{ config(materialized='incremental') }}\nselect * from {{ ref('orders') }}\n"
-    prompt = f"Use this query in the new model:\n```sql\n{code}```"
-    provider(monkeypatch, completed(f"```sql\n{code}```"), prompt)
-    assert generate("model", prompt) == code
-
-
 @pytest.mark.parametrize("kind,answer", [
-    ("model", "```sql\nselect 1\n```\n```yaml\nversion: 2\n```"),
+    ("test", "```sql\nselect 1\n```\n```yaml\nversion: 2\n```"),
     ("test", "```sql\n{% test broken(model) %}select 1{% endtest %}\n```"),
     ("macro", "```sql\n{# {% macro ghost() %}{% endmacro %} #}\nselect 1\n```"),
-    ("model", "```sql\nselect * from {{ ref('not_closed')\n```"),
+    ("test", "```sql\nselect * from {{ ref('not_closed')\n```"),
 ])
 def test_does_not_offer_wrong_artifact_or_incomplete_jinja(monkeypatch, kind, answer):
     provider(monkeypatch, completed(answer))
@@ -70,7 +53,7 @@ def test_does_not_offer_wrong_artifact_or_incomplete_jinja(monkeypatch, kind, an
 def test_interrupted_stream_offers_no_partial_file(monkeypatch):
     provider(monkeypatch, event(delta("```sql\nselect 1\n```")))
     with pytest.raises(client.AIError, match="interrupted"):
-        generate("model")
+        generate("test")
 
 
 def test_sends_only_selected_resource_metadata_and_never_revision_inputs(monkeypatch):

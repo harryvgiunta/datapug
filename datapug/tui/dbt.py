@@ -84,6 +84,28 @@ class DbtDialog(ModalScreen):
         self.query_one("#dbt-message", Static).update(text)
 
 
+class DbtRemoveProjectScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-close"
+
+    def __init__(self, home: str) -> None:
+        super().__init__()
+        self.home = home
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            yield Static("Remove project from the source list?")
+            yield Static(self.home, markup=False)
+            yield Static("Files, the database and saved drafts will be kept. Reopen with datapug <directory>. "
+                         "To delete the example data later, remove its directory yourself.")
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close")
+                yield Button("Remove", id="dbt-remove-project", variant="warning")
+
+    @on(Button.Pressed, "#dbt-remove-project")
+    def _remove(self) -> None:
+        self.dismiss(True)
+
+
 @dataclass(frozen=True)
 class DbtRunSelection:
     run: DbtRun | None
@@ -135,7 +157,8 @@ class DbtRunScreen(DbtDialog):
 
     BINDINGS = [
         Binding("f8", "cancel", "Cancel dbt", show=False),
-        Binding("ctrl+enter", "submit_run", "Run dbt", show=False),
+        Binding("ctrl+enter", "query_shortcut", show=False, priority=True),
+        Binding("ctrl+shift+enter", "submit_run", "Run dbt", show=False, priority=True),
         Binding("ctrl+r", "rerun", "Rerun selection", show=False),
         Binding("ctrl+g", "investigate", "Investigate test", show=False),
     ]
@@ -148,6 +171,11 @@ class DbtRunScreen(DbtDialog):
     """
     _PAGE_SIZE = 60
     _FAILURES = {"error", "fail", "failed", "runtime error", "runtime_error"}
+    _CHECKING = "Checking the project and workspace target…"
+    _RUNNING = "Running dbt… (Esc or F8 cancels)"
+    _FAILED = "dbt could not run"
+    _CANCELLING = "Cancelling dbt…"
+    _CANCELLED = "dbt cancelled · changes already committed may remain."
 
     def __init__(self, prepare: Callable[[str], DbtRun] | None, *, sql_source: str,
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
@@ -191,10 +219,11 @@ class DbtRunScreen(DbtDialog):
             with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
                 if self._run_label:
                     yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True,
-                                 disabled=self._model_guard is not None)
+                                 disabled=self._model_guard is not None, tooltip="Confirm dbt command · Ctrl+Shift+Enter")
                 yield Button("Cancel", id="dbt-run-dismiss", variant="primary", compact=True)
                 if self._approval is not None:
-                    approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True)
+                    approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True,
+                                     tooltip="Confirm compilation · Ctrl+Shift+Enter")
                     approve.display = False
                     yield approve
                 rerun = Button("Rerun (Ctrl+R)", id="dbt-run-rerun", compact=True,
@@ -243,12 +272,20 @@ class DbtRunScreen(DbtDialog):
 
     def _start(self) -> None:
         if self._prepare is not None:
-            self._message("Checking the project and workspace target…")
+            self._message(self._CHECKING)
             self._execution = asyncio.create_task(self._run(self._prepare, self._vars_override))
             self._execution.add_done_callback(self._finished)
 
+    def action_query_shortcut(self) -> None:
+        """Consume the editor query shortcut without activating a focused dbt button."""
+        return
+
     @on(Button.Pressed, "#dbt-run-start")
     def action_submit_run(self) -> None:
+        if self._approval is not None:
+            if self._prepared is not None:
+                self._approve_compile()
+            return
         if not self._run_label or self._execution is not None or self._selection is not None:
             return
         if self._model_guard is not None and (self._reviewed is None or not self._model_guard()):
@@ -311,10 +348,10 @@ class DbtRunScreen(DbtDialog):
                 approve.display = True
                 await self._approval.wait()
                 approve.display = False
-            self._message("Running dbt… (Esc or F8 cancels)")
+            self._message(self._RUNNING)
             return self._outcome(run, await run.execute(self._progress))
         except DbtError as exc:
-            return DbtRunSelection(self._prepared, None, f"dbt could not run · {exc}")
+            return DbtRunSelection(self._prepared, None, f"{self._FAILED} · {exc}")
         except OSError:
             return DbtRunSelection(self._prepared, None, "Could not access the dbt project files. Check permissions.")
 
@@ -326,7 +363,7 @@ class DbtRunScreen(DbtDialog):
         if self._execution is not task or not self.app.is_running or not self.is_mounted:
             return
         self._execution = None
-        selection = (DbtRunSelection(self._prepared, None, "dbt cancelled · changes already committed may remain.")
+        selection = (DbtRunSelection(self._prepared, None, self._CANCELLED)
                      if task.cancelled() else task.result())
         run, result = selection.run, selection.result
         if (self._auto_close and self.app.screen is self and run and result and result.exit_code == 0
@@ -439,7 +476,7 @@ class DbtRunScreen(DbtDialog):
         elif self._approval is not None and not self._approval.is_set():
             self.dismiss(None)
         elif not task.done() and not task.cancelling():
-            self._message("Cancelling dbt…")
+            self._message(self._CANCELLING)
             self.query_one("#dbt-run-dismiss", Button).disabled = True
             task.cancel()
 
@@ -584,6 +621,32 @@ class DBTScreen(DbtDialog):
             self.dismiss(str(project.root))
 
 
+class DbtNewModelScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-model-manual"
+
+    def __init__(self, home: str, folder: ArtifactFolder | None) -> None:
+        super().__init__()
+        self.home = home
+        self.folder = folder
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            title = f"New Model in {self.folder.path.as_posix()}/" if self.folder else "New Model"
+            yield Static(f"{title} · {self.home}", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Add Manually", id="dbt-model-manual", variant="primary", compact=True)
+                yield Button("Add with AI", id="dbt-model-ai", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-model-manual")
+    def _manual(self) -> None:
+        self.dismiss("manual")
+
+    @on(Button.Pressed, "#dbt-model-ai")
+    def _ai(self) -> None:
+        self.dismiss("ai")
+
+
 class DbtCreateScreen(DbtDialog):
     """Create one file in the project selected when the dialog opened."""
 
@@ -595,7 +658,7 @@ class DbtCreateScreen(DbtDialog):
         self.home = home
         self.model = model
         self.folder = folder
-        self.ai_kind = folder.ai_kind if folder is not None else "model" if model else None
+        self.ai_kind = folder.ai_kind if folder is not None else None
         self.mode = "manual"
         self._manual_body = ""
         self._generation = 0
@@ -709,7 +772,7 @@ class DbtCreateScreen(DbtDialog):
     def _inputs(self) -> tuple:
         session = self.ide.session
         return (self.query_one("#dbt-create-path", Input).value, self.query_one("#dbt-create-prompt", TextArea).text,
-                session.ai_config, session.ai_provider_revision, session.dbt_preferences,
+                session.ai_config, session.ai_provider_revision,
                 self.query_one("#dbt-create-resource", Select).value, session.ai_allow_schema_refreshes,
                 session.dbt_target_settings(self.home), self.ide._dbt_project_drafts(self.home))
 
@@ -758,7 +821,7 @@ class DbtCreateScreen(DbtDialog):
             self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
             return
         snapshot = self._inputs()
-        filename, prompt, config, _, preferences, selection, share_columns, _, _ = snapshot
+        filename, prompt, config, _, selection, share_columns, _, _ = snapshot
         key = selection if isinstance(selection, str) else ""
         if not prompt.strip():
             self._message("Enter a prompt before generating.")
@@ -783,8 +846,7 @@ class DbtCreateScreen(DbtDialog):
             try:
                 try:
                     path = await asyncio.to_thread(lambda: project_file_destination(
-                        DbtFiles(self.home), filename, model=self.model, occupied=occupied,
-                        model_subfolders=self.model, folder=folder))
+                        DbtFiles(self.home), filename, model=False, occupied=occupied, folder=folder))
                 except (DbtError, OSError) as exc:
                     if current():
                         self._message(str(exc))
@@ -806,7 +868,7 @@ class DbtCreateScreen(DbtDialog):
                 if not current():
                     return
                 sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
-                                                  attachment=attachment, preferences=preferences,
+                                                  attachment=attachment,
                                                   on_usage=session.ai_usage_recorder(self._workspace, "utility"))
                 if current():
                     index = await current_index()
@@ -1545,7 +1607,7 @@ class DbtExplorer(Vertical):
                 with Horizontal(classes="dbt-explorer-actions"):
                     yield Button("Project Home", id="dbt-home", compact=True)
                     yield Button("Refresh", id="dbt-refresh", compact=True,
-                                 tooltip="Reload project files and the connected source's catalog metadata")
+                                 tooltip="Reload project files and native or SQLite dbt catalog metadata")
                 yield Tree("dbt", id="dbt-tree")
                 yield Static("", id="dbt-explorer-status", markup=False)
             with TabPane("Lineage", id="dbt-panel-lineage"):
@@ -1665,7 +1727,7 @@ class DbtExplorer(Vertical):
                         configured = []
                         for directory in project.directories(*setting):
                             relative = directory.relative_to(project.root)
-                            can_be_missing = ArtifactFolder(kind, relative).ai_kind is not None
+                            can_be_missing = kind in {"model", "test", "macro"}
                             if project._visible(directory / "_") and (directory.is_dir() or can_be_missing and not directory.exists()):
                                 configured.append(relative)
                         roots[kind] = tuple(dict.fromkeys(configured))

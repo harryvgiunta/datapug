@@ -214,8 +214,8 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
         intersection = {field.name for field in context.join_target.fields}
         intersection &= {field.name for relation in context.join_left for field in relation.fields}
     for relation in relations:
-        alias_match = (not context.qualifier and bool(context.token)
-                       and context.clause not in _COLUMN_CLAUSES
+        alias_match = (relation.reference and not context.qualifier and context.clause not in _COLUMN_CLAUSES
+                       and (context.token or context.clause == 'on')
                        and _parts(relation.reference, dialect)[-1].casefold().startswith(context.token.casefold()))
         if alias_match:
             reference = (_identifier(_parts(relation.reference, dialect)[-1], dialect, context.quote)
@@ -256,7 +256,7 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             offers.add(item, name=field.name, relevance=relevance,
                        category="column", table=field.table or relation.table or "",
                        usage_name=field.column or field.name)
-            if alias_match and not following_dot:
+            if alias_match and context.token and not following_dot:
                 reference = relation.reference
                 # The current quote belongs to the alias component, not its fields.
                 if context.quote:
@@ -666,9 +666,8 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
         return
     if context.value_field is not None or context.predicate_field is not None or context.join_equality is not None:
         return
-    if context.qualifier and not any(_same_name(relation.reference, context.qualifier, dialect)
-                                     for relation in (*context.join_left, context.join_target)):
-        return
+    if context.qualifier:
+        return  # After `alias.` complete that alias's column, not a different whole predicate.
     conditions = ((condition, "foreign-key join") for left in context.join_left
                   for source, target in ((left, context.join_target), (context.join_target, left))
                   for condition in _fk_conditions(source, target, schema, dialect, casts=infer_keys))
@@ -676,10 +675,6 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
     if first is None and not infer_keys:
         return
     start = context.start
-    if context.qualifier:
-        prefix = document[context.statement_start:start]
-        match = re.search(re.escape(context.qualifier) + r"\s*\.\s*$", prefix)
-        start = context.statement_start + match.start() if match else start - len(context.qualifier) - 1
     after = context.clause == "after_join"
     prefix = _clause_separator(document, start) if after else ""
     candidates = (chain((first,), conditions) if first is not None else

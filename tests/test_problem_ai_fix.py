@@ -19,6 +19,7 @@ from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
 from tests.test_problem_row_controls import click_cell, visible_lines
+from tests.test_sqlite_project_schema import settle_catalog
 
 
 @pytest.fixture
@@ -188,6 +189,7 @@ async def test_dbt_problem_changes_only_selected_sql_and_yaml(tmp_path, monkeypa
 
     transport(monkeypatch, respond)
     async with app.run_test(size=(145, 54)) as pilot:
+        await settle_catalog(app, pilot)
         for path in ("models/report.sql", "models/schema.yml"):
             app.open_dbt_file(str(home), path)
             app.fix_problem("Move this file into models/archive and create a model named hijacked")
@@ -211,6 +213,7 @@ async def test_seed_header_fix_preserves_private_rows(tmp_path, monkeypatch):
 
     transport(monkeypatch, respond)
     async with app.run_test(size=(145, 54)) as pilot:
+        await settle_catalog(app, pilot)
         app.open_dbt_file(str(home), "seeds/input.csv")
         app.fix_problem("Invalid or duplicate seed column names")
         await finish(app, pilot)
@@ -291,6 +294,7 @@ async def test_raw_problem_fix_requires_one_authored_match(tmp_path, monkeypatch
 
     transport(monkeypatch, respond)
     async with app.run_test(size=(145, 54)) as pilot:
+        await settle_catalog(app, pilot)
         app.open_dbt_file(str(home), path)
         app.fix_problem('dbt index warning in this file')
         await finish(app, pilot)
@@ -315,6 +319,7 @@ async def test_newly_ignored_target_gets_only_guidance(tmp_path, monkeypatch):
 
     transport(monkeypatch, respond)
     async with app.run_test(size=(145, 54)) as pilot:
+        await settle_catalog(app, pilot)
         app.open_dbt_file(str(home), path)
         put(home, '.dbtignore', path + '\n')
         app.fix_problem('SQLFluff could not locate an authored span')

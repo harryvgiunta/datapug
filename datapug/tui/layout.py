@@ -72,7 +72,10 @@ class WorkspaceLayout:
         app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
                                                          and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
-        output.display = available and (not compact or self._output)
+        # Even 80x24 fits the editor and Results. Reserve one-surface editing for
+        # shorter terminals without changing the user's saved pane preferences.
+        split = not compact or (not app.function_mode and app.size.height >= 20)
+        output.display = available and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
         # Keep both the column header and a data row above the horizontal scrollbar.
@@ -143,9 +146,8 @@ class WorkspaceLayout:
 
     def toggle_surface(self) -> None:
         app = self.app
-        if self.compact and (self._drawer or self._output or app.runs_panel.display):
-            app._focus_editor()
-        elif not self.compact and app.query_one("#output-slot").has_focus_within:
+        if (self.compact and (self._drawer or self._output or app.runs_panel.display)
+                or app.query_one("#output-slot").has_focus_within):
             app._focus_editor()
         elif app.function_mode or app.query_one("#result-tabs").display:
             if self.compact:

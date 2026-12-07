@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from os.path import lexists
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -40,6 +41,16 @@ class _ProjectLink:
 def _write_sqlite_project(plan: DbtScaffold, checkout: Path | None) -> None:
     with replica_source(checkout) as database:
         write_scaffold(plan, binary_sources={"pagila.sqlite3": database})
+
+
+def _example_directory(folder: str) -> str:
+    home = Path.home()
+    name = folder
+    number = 2
+    while lexists(home / name):
+        name = f"{folder}_{number}"
+        number += 1
+    return f"~/{name}"
 
 
 class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
@@ -105,7 +116,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
                 yield Label("Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
-                yield Input(f"~/{folder}", id="dbt-setup-directory")
+                yield Input(_example_directory(folder), id="dbt-setup-directory")
             else:
                 with Vertical(id="dbt-setup-step-1"):
                     yield Static("1 / 3 · Where should we create your project?")

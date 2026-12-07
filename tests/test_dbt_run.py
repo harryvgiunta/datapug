@@ -198,7 +198,7 @@ def test_singular_preview_refuses_nonrelation_adapter_output(project, saved_test
     "select 1; delete from orders", "with d as (delete from orders returning *) select * from d",
     "select * into archive from {{ ref('orders') }}", "select * from {{ project_macro() }}",
     "select * from {{ ref(var('name', 'orders')) }}", "select 1 {{ ref('orders') }} archive",
-    "select {{ var('x', 0) }} as n -- {{ run_query('no') }}", "select 'ab\0c'",
+    "select 'ab\0c'",
 ])
 def test_singular_preview_refuses_unreviewable_queries(project, saved_test, sql):
     with pytest.raises(DbtError):
@@ -229,6 +229,191 @@ def test_singular_preview_applies_inline_and_row_limits(project, saved_test):
         _test_preview(project, saved_test, _SQL, limit=101)
     with pytest.raises(DbtError, match='too long'):
         _test_preview(project, saved_test, "select '" + '\\' * 15_000 + "'")
+
+
+@pytest.mark.parametrize('path', ['', _MODEL])
+def test_authored_preview_renders_only_supplied_selection(project, path):
+    # The saved model and stale compiled artifact must never replace selected editor SQL.
+    (project / _MODEL).write_text('select 999 as value')
+    (project / 'target').mkdir()
+    (project / 'target/manifest.json').write_text('{"compiled_code": "select 888 as value"}')
+    sql = "select '{{ run_query(\"delete from items\") }}' as note, 7 as value;"
+    run = runtime.prepare_dbt_query_preview(str(project), path, sql, DbtTargetSettings(), limit=1)
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [('{{ run_query("delete from items") }}', 7)]
+    assert run.source_revision == (file_revision('select 999 as value') if path else '')
+    assert run.verb == 'show' and '--select' not in run.args and run.preview_sql == sql
+
+
+@pytest.mark.parametrize('overrides, expected', [('', 'package'), ('{label: override}', 'override')])
+def test_named_cte_renders_authored_context_before_selecting_dependencies(project, overrides, expected):
+    (project / 'vars.yml').write_text('vars: {label: global, demo: {label: package, upstream: kept}}')
+    model = ("{% set upstream = var('upstream') %}\n"
+             "with omitted as (select * from {{ ref('missing') }}),\n"
+             "kept as (select id from {{ ref('metrics', 'counts', version=2) -}}),\n"
+             '"Report CTE" as (select a.id, \'{{ var("label") }}\' as label '
+             "from {% if upstream %}{{ upstream }}{% endif %} a "
+             "join {{ source('raw', 'items') }} b on a.id=b.id where a.id in ("
+             "{% for n in [2, 3] %}{{ n }}{% if not loop.last %}, {% endif %}{% endfor %})),")
+    run = runtime.prepare_dbt_query_preview(str(project), _MODEL, model, DbtTargetSettings(),
+                                            cte_name='"Report CTE"', vars_override=overrides, limit=1)
+    # Omitted refs must not even be requested from dbt during inline compilation.
+    inline = run.args[run.args.index('--inline') + 1]
+    rendered = Environment().from_string(inline).render(execute=True, modules={'re': re}, builtins={
+        'ref': lambda package, name, version: {('metrics', 'counts', 2): 'counts'}[package, name, version],
+        'source': lambda source, name: {('raw', 'items'): 'items'}[source, name]})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table counts as select 1 as id union all select 2')
+        db.execute('create table items as select 2 as id')
+        assert db.execute(rendered).fetchall() == [(2, expected)]
+
+
+def test_named_cte_inline_limit_applies_to_selected_sql(project):
+    model = "with wanted as (select {{ 2 + 3 }}), other as (select '" + 'x' * 25_000 + "') select * from other"
+    run = runtime.prepare_dbt_query_preview(str(project), '', model, DbtTargetSettings(), cte_name='wanted')
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(5,)]
+    with pytest.raises(DbtError, match='limit'):
+        runtime.prepare_dbt_query_preview(str(project), '', model, DbtTargetSettings(), cte_name='other')
+
+
+@pytest.mark.parametrize('model', [
+    "with target as (select 1) select * from target; select 2",
+    "with writes as (delete from items returning *), target as (select * from writes) select 1",
+    "with only_cte as (select 1) select 2",
+    "with target as (select '{{ project_macro() }}') select 1",
+    "with target as (select * from {{ ref(var('model', 'items')) }}) select 1",
+    "with target as (select {{ ref('items') }}) select 1",
+    "with target as (select * from {{ ref('items') }}()) select 1",
+    "with target as (select * from {{- ref('items') }}) select 1",
+])
+def test_named_cte_rejects_unsafe_or_unresolved_model(project, model):
+    with pytest.raises(DbtError, match='Preview CTE|relation'):
+        runtime.prepare_dbt_query_preview(str(project), _MODEL, model, DbtTargetSettings(), cte_name='target')
+
+
+@pytest.mark.parametrize('path', ['', _MODEL, 'checks/reports/current.sql'])
+def test_authored_preview_preserves_opaque_jinja_with_dynamic_sql(project, saved_test, path):
+    query = ("{{ config(materialized='table', post_hook='{{ dangerous() }}') }} select {{ 40 + 2 }} as answer, "
+             "'{{ untouched }}' as literal, '{% endraw %}' as raw, '{{ a }}''{{ b }}' as escaped "
+             "/* {{ run_query('delete from items') }} */ -- {% invalid %}\n")
+    run = runtime.prepare_dbt_query_preview(str(project), path, query, DbtTargetSettings())
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    assert "/* {{ run_query('delete from items') }} */ -- {% invalid %}" in rendered
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(42, '{{ untouched }}', '{% endraw %}', "{{ a }}'{{ b }}")]
+
+
+def test_singular_preview_preserves_dynamic_sql_and_opaque_comment(project, saved_test):
+    run = _test_preview(project, saved_test, "select {{ var('x', 0) }} as n -- {{ run_query('no') }}\n")
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    assert "-- {{ run_query('no') }}" in rendered
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(0,)]
+
+
+def test_authored_preview_restores_opaque_identifiers_dollar_strings_and_loop_copies(project):
+    query = ('select {{ 42 }} as "{{ column }}", $value${{ secret }}$value$ as text, '
+             "{% for n in [1, 2] %}'{{ untouched }}' as value{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}")
+    run = runtime.prepare_dbt_query_preview(str(project), '', query, DbtTargetSettings())
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    from datapug.sql import lex_sql
+
+    opaque = [token.text for token in lex_sql(rendered, dialect='postgres')
+              if token.kind in {'quoted_identifier', 'string', 'dollar_string'}]
+    assert opaque == ['"{{ column }}"', '$value${{ secret }}$value$', "'{{ untouched }}'", "'{{ untouched }}'"]
+
+
+@pytest.mark.parametrize('expansion', ['--', '/*', "'", '"'])
+def test_authored_preview_rejects_jinja_crossing_opaque_sql_boundaries(project, expansion):
+    query = "select {{ var('prefix') }}'{{ untouched }}' as literal"
+    with pytest.raises(DbtError):
+        runtime.prepare_dbt_query_preview(str(project), '', query, DbtTargetSettings(),
+                                          vars_override=json.dumps({'prefix': expansion}))
+
+
+def test_authored_preview_opaque_placeholders_cannot_collide_with_user_data(project, monkeypatch):
+    from datapug import dbt_preview
+
+    class Nonce:
+        hex = 'fixed'
+
+    monkeypatch.setattr(dbt_preview, 'uuid4', Nonce)
+    query = "select {{ 42 }} as answer, 'datapug_opaque_fixed_0_ {{ untouched }}' as literal"
+    run = runtime.prepare_dbt_query_preview(str(project), '', query, DbtTargetSettings())
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(42, 'datapug_opaque_fixed_0_ {{ untouched }}')]
+
+
+def test_authored_model_preview_ignores_materialization_and_hooks(project):
+    (project / 'dbt_project.yml').write_text('name: demo\nprofile: demo\nvars: {minimum: 2}\n')
+    sql = ("{{ config(materialized='table', pre_hook='delete from items', tags=['preview']) }}\n"
+           "{% set floor = var('minimum') %}"
+           "select a.id from {{ ref('report') }} a join {{ source('raw', 'items') }} b on a.id=b.id "
+           "where a.id > {{ floor }}")
+    run = runtime.prepare_dbt_query_preview(str(project), _MODEL, sql, DbtTargetSettings(),
+                                            vars_override='{minimum: 3}')
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render(
+        execute=True, modules={'re': re}, builtins={'ref': lambda name: 'main.items',
+                                                  'source': lambda source, name: 'main.items'})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table items (id integer)')
+        db.executemany('insert into items values (?)', [(2,), (3,), (4,)])
+        assert db.execute(rendered).fetchall() == [(4,)]
+        assert db.execute('select count(*) from items').fetchone() == (3,)
+
+
+@pytest.mark.parametrize('sql', [
+    'delete from items', 'select 1; drop table items',
+    'with removed as (delete from items returning *) select * from removed',
+    "{{ config(pre_hook=run_query('delete from items')) }} select 1",
+    "{{ run_query('delete from items') }} select 1", "{{ adapter.execute('delete from items') }} select 1",
+    "{% do run_query('delete from items') %} select 1", "select {{ project_macro() }}",
+    "select * from {{ ref(var('table')) }}",
+])
+def test_authored_preview_rejects_writes_and_executable_templates(project, sql):
+    with pytest.raises(DbtError):
+        runtime.prepare_dbt_query_preview(str(project), _MODEL, sql, DbtTargetSettings())
+
+
+def test_authored_preview_validates_sql_after_variable_rendering(project):
+    with pytest.raises(DbtError, match='one compiled query'):
+        runtime.prepare_dbt_query_preview(str(project), '', "select {{ var('value') }}", DbtTargetSettings(),
+                                          vars_override='{value: "1; delete from items; select 1"}')
+
+
+def test_authored_preview_preserves_singular_test_identity(project, saved_test):
+    run = runtime.prepare_dbt_query_preview(str(project), saved_test, 'select 9', DbtTargetSettings())
+    assert run.singular_test and run.model_path == saved_test and run.verb == 'show'
+    (project / saved_test).write_text('select 42')
+    with pytest.raises(DbtError, match='test file changed'):
+        asyncio.run(run.execute())
+
+
+@pytest.mark.parametrize('path', ['', _MODEL])
+@pytest.mark.parametrize('changed', ['profile', 'project'])
+def test_authored_preview_rechecks_target_provenance(project, path, changed):
+    (project / 'profiles.yml').write_text(
+        'demo: {target: dev, outputs: {dev: {type: postgres}, alternate: {type: duckdb}}}')
+    run = runtime.prepare_dbt_query_preview(str(project), path, 'select 9',
+                                            DbtTargetSettings(override='alternate'))
+    assert run.target.name == 'alternate' and run.target.adapter == 'duckdb'
+    if changed == 'profile':
+        (project / 'profiles.yml').write_text('demo: {target: alternate, outputs: {alternate: {type: postgres}}}')
+    else:
+        (project / 'dbt_project.yml').write_text('name: demo\nprofile: elsewhere\n')
+    with pytest.raises(DbtError, match='profile changed|dbt_project.yml changed'):
+        asyncio.run(run.execute())
+
+
+def test_authored_preview_rechecks_saved_model_before_launch(project):
+    run = runtime.prepare_dbt_query_preview(str(project), _MODEL, 'select 9', DbtTargetSettings())
+    (project / _MODEL).write_text('select 42')
+    with pytest.raises(DbtError, match='model changed'):
+        asyncio.run(run.execute())
 
 
 @pytest.mark.parametrize("command", ["build-test", "test-file"])
@@ -657,7 +842,9 @@ def test_preview_is_literal_and_empty_rows_are_a_verified_result(project, monkey
 
     async def execute(plan, args, events):
         template = args[args.index("--inline") + 1]
-        assert Environment().from_string(template).render(password="wrong") == sql
+        rendered = Environment().from_string(template).render(password="wrong")
+        with closing(sqlite3.connect(':memory:')) as db:
+            assert db.execute(rendered).fetchone() == ('{{ password }}', '{% endraw %}', '💡', '\\x27')
         assert Path(args[args.index("--target-path") + 1]) != run.artifact_dir
         assert Path(args[args.index("--log-path") + 1]) != run.log_dir
         assert "--no-write-json" in args
@@ -673,6 +860,59 @@ def test_preview_is_literal_and_empty_rows_are_a_verified_result(project, monkey
     assert result.preview_available and result.preview == ()
     assert progress == ["dbt Core started."]
     assert "some-secret" not in repr(result)
+
+
+@pytest.mark.parametrize('command', ['show', 'show-query', 'show-test'])
+@pytest.mark.parametrize('query,expected', [
+    ('select a.id, sum(b.qty) as total from {items} a join {payments} b on a.id=b.id '
+     'group by a.id having sum(b.qty)>0 order by total desc limit 10; -- final comment', [(2, 9), (3, 7)]),
+    ('with totals as (select id, sum(qty) as total from {payments} group by id) '
+     'select * from totals order by total desc limit 1 offset 1; -- final comment', [(3, 7)]),
+    ('select id from {items} union all select id from {items} order by id limit 3 offset 1', [(1,), (2,)]),
+    ("select '; -- {{ untouched }}' as note from {items} limit 0;", []),
+])
+def test_show_caps_outer_query_without_changing_authored_limits(project, saved_test, command, query, expected):
+    from dbt.include import global_project
+
+    # Exercise Core's real default limiter, also used unchanged by dbt-sqlite.
+    macro = Path(global_project.__file__).parent / 'macros/adapters/show.sql'
+    limiter = Environment().from_string(macro.read_text()).module.default__get_limit_sql
+    authored = query.replace('{items}', "{{ source('raw', 'items') }}").replace(
+        '{payments}', "{{ source('raw', 'payments') }}")
+    compiled = query.replace('{items}', 'items').replace('{payments}', 'payments')
+    run = runtime.prepare_dbt_run(str(project), saved_test if command == 'show-test' else '', '',
+                                  DbtTargetSettings(), command, limit=2,
+                                  preview_sql=compiled if command == 'show' else authored)
+    inline = run.args[run.args.index('--inline') + 1]
+    rendered = Environment().from_string(inline).render(
+        execute=True, modules={'re': re}, builtins={'source': lambda source, table: table})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table items (id integer)')
+        db.executemany('insert into items values (?)', [(1,), (2,), (3,)])
+        db.execute('create table payments (id integer, qty integer)')
+        db.executemany('insert into payments values (?, ?)', [(1, 2), (1, 3), (2, 9), (3, 7)])
+        assert db.execute(limiter(rendered, run.limit)).fetchall() == expected
+
+
+@pytest.mark.parametrize('error,detail', [
+    ('near "limit": syntax error', 'near LIMIT'),
+    ('syntax error at or near "FROM"', 'near FROM'),
+    ('near ";": syntax error', 'terminator'),
+    ('near ")": syntax error', 'closing parenthesis'),
+    ('incomplete input', 'Incomplete SQL'),
+    ('near "private_column": syntax error', 'Check SQL syntax'),
+    ('near "private-token-value": syntax error', 'Check SQL syntax'),
+])
+def test_show_syntax_diagnostics_expose_only_known_grammar_tokens(error, detail):
+    from datapug.run_history import _classified
+
+    events = runtime._Events('show', 2, None)
+    _event(events, 'MainReportVersion', 'A001')
+    _event(events, 'MainEncounteredError', 'Z002', exc=error + '\npassword=some-secret')
+    result = runtime._show_result(1, events)
+    assert not result.preview_available and detail in result.message
+    assert 'private' not in result.message and 'some-secret' not in repr(result)
+    assert all(_classified(reason, reason=True) for reason in events.issues)
 
 
 def test_cancellation_during_spawn_still_reaps_the_child(project, monkeypatch):

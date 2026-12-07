@@ -7,7 +7,7 @@ import os
 
 import httpx
 import pytest
-from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static
+from textual.widgets import Button, Checkbox, Input, OptionList, Select
 
 from datapug.ai import client
 from datapug.dbt import DbtError, DbtProject
@@ -16,7 +16,6 @@ from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
-from datapug.tui.settings import AIProviderScreen
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_NAME
 
 
@@ -69,7 +68,9 @@ def test_create_d1_project_keeps_secure_credentials_out_of_advice_and_files(
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(provider)))
     session = Session(data_dir=state)
-    session.save_ai_provider("Interview", client.AIConfig(base_url="https://example.invalid/v1", model="test", api_key=ai_key))
+    provider_id = session.save_ai_provider(
+        "Interview", client.AIConfig(base_url="https://example.invalid/v1", model="test", api_key=ai_key)
+    )
     session.update_settings(ai_auto_accept=True)
 
     async def interview() -> None:
@@ -121,10 +122,10 @@ def test_create_d1_project_keeps_secure_credentials_out_of_advice_and_files(
             setup.query_one("#dbt-setup-key", Select).value = "id"
             assert setup.stage == 3 and not any(root.iterdir()) and not session.dbt_enabled
             assert str(setup.query_one("#dbt-setup-create", Button).label) == "Create"
-            await pilot.click("#dbt-setup-create")
+            assert await pilot.click("#dbt-setup-create")
+            await app.workers.wait_for_complete()
             await pilot.pause()
-            assert isinstance(app.screen, AIProviderScreen), str(setup.query_one("#dbt-setup-message", Static).content)
-            await pilot.press("escape")
+            assert session.active_ai_provider == provider_id
             assert app.screen is app.screen_stack[0] and app.editor.text == (root / "README.md").read_text("utf-8")
             assert session.dbt_enabled and session.dbt_project_dir == str(root)
             assert session.source.kind == "d1-live" and session.dialect == "sqlite"

@@ -189,6 +189,7 @@ def _settings(value: object) -> dict:
         "completion_qualify_columns": True,
         "entry_screen": True,
         "setup_guide": "",
+        "update_mode": "notify",
         "theme": DEFAULT_THEME,
         "panes": {"results": True, "sql": True, "history": True, "schema": True, "ai": False},
         "pane_sizes": {"explorer": 36, "ai": 44, "editor": 22},
@@ -220,6 +221,8 @@ def _settings(value: object) -> dict:
         raise ValueError("entry_screen must be a boolean")
     if document["setup_guide"] not in ("", "skipped", "completed"):
         raise ValueError("setup_guide must be empty, skipped or completed")
+    if document["update_mode"] not in ("off", "notify", "auto"):
+        raise ValueError("update_mode must be off, notify or auto")
     if not isinstance(document["theme"], str) or document["theme"] not in THEMES:
         raise ValueError("Choose a supported theme from Settings → Theme.")
     if type(document["ai_auto_accept"]) is not bool:
@@ -707,6 +710,13 @@ class SettingsStore(_CredentialStore):
                     self.missing_ai_credentials.setdefault(profile["id"], set()).add(secret)
         self.document = runtime
 
+    def matches_saved_snapshot(self) -> bool:
+        """Compare the saved settings bytes without loading provider credentials."""
+        try:
+            return self._snapshot is not None and self._read() == self._snapshot
+        except (OSError, ValueError):
+            return False
+
     @property
     def ai_credentials_missing(self) -> bool:
         return bool(self.missing_ai_credentials.get(self.document["ai_active_provider"]))
@@ -1026,9 +1036,12 @@ def _workspace_document(value: object) -> dict:
                             *((page["source"], page["dialect"]) for page in document["pages"]),
                             *((entry["target"], entry["dialect"]) for entry in document["history"])]:
         source = document["sources"].get(target, {})
-        if dialect == "sqlite" and (not is_d1_key(target)
-                                    or source.get("kind", "d1-live") not in {"d1-live", "disconnected"}):
-            raise ValueError("SQLite workspace metadata requires a D1 target")
+        project = (re.fullmatch(r"dbt:[0-9a-f]{64}", target)
+                   and document["source_workspaces"].get(target, {}).get("dbt_project_dir")
+                   and (not source or source["kind"] == "disconnected" and source["id"] == target and not source["path"]))
+        if dialect == "sqlite" and not project and (not is_d1_key(target)
+                                                    or source.get("kind", "d1-live") not in {"d1-live", "disconnected"}):
+            raise ValueError("SQLite workspace metadata requires a D1 target or a dbt project")
     return document
 
 

@@ -7,7 +7,7 @@ import io
 from threading import Event
 
 import pytest
-from textual.widgets import Input, Select, Static, Tab, TabbedContent
+from textual.widgets import Button, Input, Select, Static, Tab, TabbedContent
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import ExportModal, ResultsTable
@@ -68,6 +68,68 @@ def driver_cancelled(d1_source, monkeypatch):
     return completed
 
 
+@pytest.mark.parametrize("size", [(130, 42), (80, 24)])
+@async_test
+async def test_running_query_follows_its_tab_without_replacing_focus_or_buffer(d1_source, d1_harness, size):
+    gate = SqlGate(d1_harness)
+    session = Session({d1_source.id: d1_source})
+    app = DataPugApp(session)
+    async with app.run_test(size=size) as pilot:
+        grid = app.query_one("#results-table", ResultsTable)
+        saved = app._document_identity
+        app.editor.load_text("SELECT 17 AS previous")
+        await pilot.press("alt+p", "f5")
+        await finish(app, pilot)
+        assert grid.raw_rows == ((17,),)
+        await pilot.press("ctrl+n")
+        owner = app._document_identity
+        app.editor.load_text("SELECT query_gate(23) AS current_value")
+        await pilot.pause()
+        status = app.query_one("#status", Static)
+        button = app.query_one("#run-query", Button)
+        mark = app.query_one("#file-mark", Static)
+        with gate:
+            await pilot.press("ctrl+shift+f5")
+            await gate.wait()
+            assert "Running query" in status.render_line(0).text and "F8" in status.render_line(0).text
+            assert mark.render_line(0).text.strip() != "▤" and button.disabled
+            await pilot.press("ctrl+pageup")
+            assert app._document_identity == saved and app.editor.text == "SELECT 17 AS previous"
+            assert mark.render_line(0).text.strip() == "▤" and grid.raw_rows == ((17,),)
+            owner_tab, = app.query(".pinned-page").results(Button)
+            assert owner_tab.name == owner
+            if size == (80, 24):
+                await pilot.press("ctrl+pagedown")
+            else:
+                assert await pilot.click(owner_tab)
+            assert app._document_identity == owner and mark.render_line(0).text.strip() != "▤"
+            await pilot.press("ctrl+pageup")
+            app.delete_page(owner)
+            assert any(p["id"] == owner for p in session.workspace["pages"])
+            assert len(session.history) == 1 and grid.raw_rows == ((17,),)
+        await finish(app, pilot)
+        assert grid.raw_rows == ((23,),) and app._document_identity == saved
+        assert app.editor.has_focus and app.editor.is_on_screen and not button.disabled
+        assert not list(app.query(".pinned-page")) and mark.render_line(0).text.strip() == "▤"
+        assert "Running query" not in status.render_line(0).text
+        assert not next(p for p in session.workspace["pages"] if p["id"] == owner).get("pinned")
+
+
+@async_test
+async def test_catalog_refresh_does_not_mark_the_editor_query_as_running(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(130, 40)) as pilot:
+        with parquet_source._lock:
+            assert await pilot.click("#refresh-schema")
+            assert app.query_one("#run-query", Button).disabled
+            status = app.query_one("#status", Static).render_line(0).text
+            assert "Schema refresh" in status and "Running query" not in status
+            assert app.query_one("#file-mark", Static).render_line(0).text.strip() == "▤"
+            assert app.query_one("#output-controls .pane-title", Static).render_line(0).text.strip() == "Output"
+        await finish(app, pilot)
+        assert "Schema refreshed" in content(app, "#status")
+
+
 @async_test
 async def test_busy_submission_refuses_competing_draft_page_and_source_then_recovers(d1_source, d1_harness, parquet_source):
     gate = SqlGate(d1_harness)
@@ -120,6 +182,7 @@ async def test_f8_during_sqlite_write_preserves_known_effects_and_skips_tail(d1_
             await gate.wait()
             await pilot.press("f8")
             assert "cancellation requested" in content(app, "#status")
+            assert "Cancelling" in app.query_one("#status", Static).render_line(0).text
             app.editor.load_text("SELECT id, label FROM records ORDER BY id")
             await pilot.press("f5")
             assert "Query unavailable" in content(app, "#status")
@@ -166,6 +229,74 @@ async def test_late_page_cannot_replace_closed_or_frozen_result(d1_source, d1_ha
             assert [tab.label_text for tab in tabs.query(Tab) if tab.display and tab.label_text.startswith("Results")] == ["Results 1"]
         assert app.query_one("#results-table", ResultsTable).raw_rows == (("keep",),)
         assert len(session.history) == 2
+
+
+@async_test
+async def test_copy_live_result_error_then_clear_without_reusing_old_diagnostic(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(130, 45)) as pilot:
+        # DuckDB's native conversion exception quotes this rejected input.
+        rejected = "test-only-private-value"
+        app.editor.load_text(f"SELECT CAST('{rejected}' AS INTEGER)")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        grid = app.query_one("#results-table", ResultsTable)
+        error = content(app, "#results-error")
+        assert not grid.row_count and "Invalid input" in error and rejected not in error
+        await pilot.click("#results-copy")
+        assert app.clipboard == error
+
+        # Successful preview clears the displayed error but does not rerun the SQL.
+        app.editor.load_text("SELECT 41")
+        app.editor.focus()
+        await pilot.press("ctrl+k")
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        await pilot.click(tabs.get_tab("tab-results"))
+        assert not content(app, "#results-error") and not grid.row_count
+        app.copy_to_clipboard("keep clipboard")
+        grid.focus()
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "keep clipboard"
+
+        app.editor.load_text("SELECT 41 AS n WHERE false")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        assert grid.raw_columns == ("n",) and not grid.row_count
+        await pilot.click("#results-copy")
+        assert app.clipboard == "keep clipboard"
+
+
+@async_test
+async def test_copy_statement_error_stays_with_pinned_tab_after_new_run(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(130, 45)) as pilot:
+        app.editor.load_text("SELECT 41; SELECT missing_column FROM data")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        failed = tabs.active
+        pane = tabs.get_pane(failed)
+        grid = pane.query_one(ResultsTable)
+        error = content(pane, ".data-error")
+        assert not grid.row_count and "statement 2" in error.lower() and "Column does not exist" in error
+        grid.focus()
+        await pilot.press("ctrl+c")
+        assert app.clipboard == error
+        await pilot.click("#results-pin")
+
+        app.editor.load_text("SELECT 42")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        assert tabs.active == "tab-results" and not content(app, "#results-error")
+        await pilot.click("#results-copy")
+        assert app.clipboard == "42"
+        await pilot.click(tabs.get_tab(failed))
+        grid.focus()
+        await pilot.press("super+c")
+        assert app.clipboard == error
+        app.copy_to_clipboard("replace me")
+        await pilot.click("#results-copy")
+        assert app.clipboard == error
 
 
 @async_test

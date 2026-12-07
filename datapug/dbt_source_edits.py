@@ -221,7 +221,8 @@ def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Col
                     identifier = _name(item.get('identifier', logical), f'{relative}: identifier')
                     relation = (physical, identifier)
                     if relation in relations or (name, identifier) in logical_requests:
-                        scan.matches[relation].append((relative, name, logical, enabled and _enabled(item, relative)))
+                        scan.matches[relation].append((relative, name, logical, enabled and _enabled(item, relative)
+                                                       and (index_snapshot is None or not group.get('database'))))
     return scan
 
 
@@ -236,6 +237,63 @@ def scan_missing_sources(index: DbtIndex, read_file: Callable[[str], DbtFile], r
     return scan
 
 
+def plan_model_sources(index: DbtIndex, read_file: Callable[[str], DbtFile], requests: Collection[MissingSource],
+                       draft_paths: Collection[str], default: str, model_outputs: set[tuple[str | None, str | None]]
+                       ) -> tuple[dict[MissingSource, tuple[str, str]], list[DbtDraft]]:
+    """Plan all declarations against one inventory, including already staged companion properties."""
+    if not requests:
+        return {}, []
+    if len(requests) > 64:
+        raise DbtError('A model can register at most 64 distinct input relations in one proposal.')
+    scan = scan_missing_sources(index, read_file, requests, draft_paths, default)
+    names, texts = {}, {}
+    additions = {}
+    for request in requests:
+        group, table = request.group, request.table
+        if not request.physical and (resource := index.resolve('source', (group, table), {})):
+            if resource.path:
+                if scan.bindings[group, table] != 1 or resource.path not in scan.snapshots:
+                    raise DbtError(f'Conflicting source declarations for {group}.{table}.')
+                texts.setdefault(resource.path, scan.snapshots[resource.path].text)
+            names[request] = group, table
+            continue
+        physical = group
+        if not request.physical and (groups := scan.logical_groups.get(group)) and len(groups) == 1:
+            physical = groups[0][2]
+        if any(pattern in model_outputs for pattern in ((physical, table), (None, table), (physical, None), (None, None))):
+            continue  # Not enough evidence to declare a physical output of a model, snapshot or seed as a source.
+        if match := scan.binding(physical, table, None):
+            path, source, logical = match
+            names[request] = source, logical
+            texts.setdefault(path, scan.snapshots[path].text)
+            continue
+        # A provider may use the physical schema as the group in source(). Keep
+        # the source name already assigned to that schema, including for new tables.
+        target = (MissingSource(group, table, physical=True) if group not in scan.logical_groups and group in scan.groups
+                  else request)
+        destination = scan.destination(target)
+        if destination is None:
+            raise DbtError(f'Cannot safely register {group}.{table}: check the source destination, disabled or ambiguous declarations.')
+        path, position, source = destination
+        names[request] = source, table
+        additions[path, position, source, table] = None
+
+    # Two physical/logical mentions may designate the same addition; newly
+    # introduced groups need only one entry.
+    next_index = Counter(path for groups in scan.logical_groups.values() for path, *_ in groups)
+    new_groups = {}
+    for path, position, group, table in additions:
+        before = scan.snapshots[path]
+        if position is None:
+            position = new_groups.get((path, group))
+            if position is None:
+                new_groups[path, group] = next_index[path]
+                next_index[path] += 1
+        current = DbtFile(texts.get(path, before.text), before.revision, before.bom)
+        texts[path] = _updated(current, path, position, group, table)
+    return names, [DbtDraft(path, scan.snapshots[path], text) for path, text in texts.items()]
+
+
 def validate_source_bindings(project: DbtFiles, read_file: Callable[[str], DbtFile], draft_paths: Collection[str],
                              bindings: dict[tuple[str, str], tuple[str, str, str]]) -> None:
     """Resolve all tool-returned source() calls against the final proposed project in one scan."""
@@ -246,11 +304,12 @@ def validate_source_bindings(project: DbtFiles, read_file: Callable[[str], DbtFi
 
 
 def plan_source_table(project: DbtFiles, read_file: Callable[[str], DbtFile], schema: str, table: str, *,
-                      path: str | None = None, draft_paths: Collection[str] = ()) -> tuple[DbtDraft, str, str]:
+                      path: str | None = None, draft_paths: Collection[str] = (),
+                      default: str = '') -> tuple[DbtDraft, str, str]:
     """Return a draft (unchanged if already declared) and the two literal source() names."""
     _name(schema, 'Schema')
     _name(table, 'Table')
-    scan = _scan(project, read_file, {(schema, table)}, draft_paths, target=path)
+    scan = _scan(project, read_file, {(schema, table)}, draft_paths, target=path or default or None)
     if match := scan.binding(schema, table, path):
         relative, name, logical = match
         before = scan.snapshots[relative]
@@ -270,9 +329,9 @@ def plan_source_table(project: DbtFiles, read_file: Callable[[str], DbtFile], sc
         # A conventional file may be empty or may contain only model properties.
         choices = scan.declaration_files or {p for p, snapshot in scan.snapshots.items() if Path(p).stem.casefold() == 'sources'
                                              and (snapshot.revision or snapshot.text)}
-        if not path and len(choices) > 1:
+        if not path and not default and len(choices) > 1:
             raise DbtError('Multiple source declaration files; choose the exact YAML path for the new group.')
-        relative, index, name = path or next(iter(choices), scan.default), None, schema
+        relative, index, name = path or default or next(iter(choices), scan.default), None, schema
     if relative not in scan.snapshots:
         raise DbtError('Choose a non-ignored YAML file under a configured model-path.')
     before = scan.snapshots[relative]

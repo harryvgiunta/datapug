@@ -90,7 +90,7 @@ class GuidePageName(ModalScreen[str | None]):
 class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | None]):
     """Choose a native Pagila connection or a standalone dbt project."""
 
-    AUTO_FOCUS = "#example-postgres"
+    AUTO_FOCUS = "#example-dbt"
     BINDINGS = [*_MENU_ARROWS, Binding("escape", "cancel", "Back")]
     DEFAULT_CSS = """
     ExampleProject { align: center middle; background: $background; }
@@ -106,14 +106,14 @@ class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | No
     def compose(self) -> ComposeResult:
         with Vertical() as panel:
             panel.border_title = "Pagila DVD rentals / Examples"
+            yield Checkbox("make with example dbt project", compact=True, id="example-dbt",
+                           tooltip="Include the dbt project with PostgreSQL. The SQLite example already includes it.")
             with VerticalScroll(can_focus=False):
                 yield Static("Connect to imported Pagila", classes="example-section")
                 yield Button("Docker (PostgreSQL)", id="example-postgres", variant="primary")
                 yield Static("Create a local dbt project", id="example-local-heading", classes="example-section")
                 yield Button("sqlite (no docker required)", id="example-sqlite", variant="success")
             yield Button("Back", id="example-back", compact=True)
-            yield Checkbox("make with example dbt project", compact=True, id="example-dbt",
-                           tooltip="Include the dbt project with PostgreSQL. The SQLite example already includes it.")
 
     @on(Button.Pressed, "#example-postgres")
     def _postgres(self) -> None:

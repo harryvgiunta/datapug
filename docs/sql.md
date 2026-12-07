@@ -8,16 +8,24 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 1. Click the database name and choose the source. It sets the dialect: PostgreSQL, SQLite for [Cloudflare D1](#cloudflare-d1), or DuckDB for a local Parquet file.
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
-3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** or **F5** runs native SQL even if the toolbar is set to a dbt action.
+3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** or **Run** in the command palette (`\run`) executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode.
+
+While a query runs, look for the orbit on **Run** and the submitting page tab. The ripple beside **Output** means the displayed rows are still the previous result. The footer shows elapsed time, including time spent waiting for cancellation. With motion disabled, the running state and clock are still visible.
+
+During a native query you can switch to another saved page on the same connection. The running tab stays visible even if it wasn't pinned. Results belong to the connection: they update when the query finishes without taking you away from the page you're editing. A second query or a connection switch still has to wait.
+
+In a project-only SQLite workspace, these query commands preview SQL on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. Queries run in the editor without opening a dialog, and rows appear in **Results**. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
+
+**Ctrl+Shift+Enter** runs the selected toolbar action, exactly like clicking **Run**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.
 
 | To run something more specific | What to do |
 | --- | --- |
-| One statement in a long draft | Place the caret in it and press **Ctrl+Shift+Enter** (`\run-statement`). Switch out of authored Jinja first. |
+| One statement in a long draft | Place the caret in it and choose **Actions → Run statement at caret** (`\run-statement`). Switch out of authored Jinja first. |
 | One read-only statement, with paging required | Press **Shift+F5**. A rejected paged read is never retried as a native run. |
 | Explicit native execution, for example a side-effecting function | Press **Ctrl+Shift+F5**. Do not rely on a preview row limit to contain side effects. |
 | A top-level CTE, without the final statement | Select its name, declaration, whole body, or several consecutive declarations. Press **Ctrl+Enter** to read the **last selected CTE** and only its dependencies. |
 
-A CTE preview leaves the draft alone. It refuses dependencies containing a write or an ambiguous template. Other selections run as written; use **Preview CTE** for a dbt model that needs compilation. To trace where a column comes from, see [Lineage](lineage.md).
+A CTE preview leaves the draft alone. You can include the list comma in the highlight, even if the model ends there. In a dbt draft, Run resolves project variables and Jinja before choosing the CTE’s dependencies. It won’t run the final statement or a dependency that writes. If a project macro needs dbt itself, use **Preview CTE** and confirm the compile. To trace a column’s origin, see [Lineage](lineage.md).
 
 **Ctrl+K** previews SQL after expanding [saved functions](functions.md), without connecting or executing. It checks template expansion and statement boundaries, not database grammar, names or types. A semicolon inside a string, comment, routine body (`$$…$$` or `BEGIN ATOMIC`) or SQLite trigger body does not split the script.
 
@@ -52,6 +60,8 @@ The footer's **Char**, line and column positions start at 1. Tabs and line endin
 1. In an unpinned read result, choose **Previous** or **Next**. Each page reads only that statement again, without rerunning the script or adding history. Your `LIMIT` and `OFFSET` still apply.
 2. For repeatable ordering, use a unique `ORDER BY`. Pages are not a snapshot: concurrent changes can shift rows. A small page does not make a sort, aggregate or deep offset cheap.
 3. To find text, focus the grid and press **Ctrl+F**. **F3** and **Shift+F3** move between matching cells in the current buffer; they do not fetch another page.
+
+When a Results tab shows an error instead of rows, **Copy** copies the full displayed error. An empty result without an error leaves the clipboard unchanged.
 
 | To take data out | Choose |
 | --- | --- |

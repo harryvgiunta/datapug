@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from datapug.dbt import DbtError
-from datapug.dbt_create import create_project_file, project_file_destination
+from datapug.dbt_create import ArtifactFolder, create_project_file, project_file_destination
 from datapug.dbt_edits import DbtDraft, save_dbt_drafts
 from datapug.dbt_files import DbtFile, DbtFiles, file_revision
 from tests.test_dbt_exchange import project, put
@@ -38,6 +39,18 @@ def test_custom_roots_and_nested_model_path(tmp_path):
     with pytest.raises(DbtError, match="model-path"):
         project_file_destination(files, "models/wrong.sql", model=True)  # Reviewed project paths are not rebased.
     assert not (root / "models/wrong.sql").exists()
+
+
+def test_selected_model_folder_accepts_its_canonical_receipt_but_not_another_root(tmp_path):
+    files = DbtFiles(project(tmp_path, extra={'model-paths': ['models', 'warehouse']}))
+    folder = ArtifactFolder('model', Path('warehouse/marts'))
+    for proposed in ('daily', 'warehouse/marts/daily.sql'):
+        assert project_file_destination(files, proposed, model=True, folder=folder,
+                                        requested_model='daily') == 'warehouse/marts/daily.sql'
+    for elsewhere in ('models/daily.sql', 'warehouse/another/daily.sql', '../daily.sql'):
+        with pytest.raises(DbtError):
+            project_file_destination(files, elsewhere, model=True, folder=folder)
+    assert not list(files.root.rglob('*.sql'))
 
 
 @pytest.mark.parametrize(("destination", "model"), [

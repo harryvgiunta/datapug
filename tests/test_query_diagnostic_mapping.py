@@ -292,3 +292,86 @@ def test_bad_project_yaml_never_claims_an_sql_position(parquet_source, tmp_path)
     result = session.run('select {{ var("private") }}')
     assert result.diagnostic is None
     assert 'project YAML at line 2' in result.error and 'private' not in result.error
+
+
+def test_dbt_cte_runs_only_rendered_dependencies_at_draft_comma(parquet_source, tmp_path):
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    (tmp_path / 'dbt_project.yml').write_text('name: demo\nvars: {input: seed, n: 40}\n', encoding='utf-8')
+    doc = ("{% set input = var('input') %}\nWITH unused AS (SELECT * FROM missing_relation),\n"
+           "seed AS (SELECT {{ var('n') }} AS n),\npicked AS (SELECT n + 2 FROM {{ input }}),")
+    result, = session.run_all(doc, cte_name='picked', paged_read=False)
+    assert result.ok and result.rows == [[42]] and result.page is not None
+    assert result.doc == doc and 'unused' not in result.sql
+    history, = session.history
+    assert session.run(history.doc, record=False).rows == [[42]]
+
+
+def test_dbt_cte_renders_model_jinja_even_inside_sql_literal(parquet_source, tmp_path):
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    doc = "WITH picked AS (SELECT '{{ 6 * 7 }}' AS label) SELECT 'wrong'"
+    result, = session.run_all(doc, cte_name='picked')
+    assert result.rows == [['42']]
+    assert session.run(doc.replace("SELECT 'wrong'", 'SELECT * FROM picked')).rows == [['{{ 6 * 7 }}']]
+
+
+@pytest.mark.parametrize('doc', [
+    "WITH picked AS (SELECT {{ run_query('private-marker') }}) SELECT 99",
+    "WITH seed AS (SELECT 1){% if false %}, picked AS (SELECT 2){% endif %} SELECT 99",
+    "WITH picked AS ({{ var('body', 'DELETE FROM data RETURNING id') }}) SELECT 99",
+    "WITH picked AS (SELECT 1) SELECT 99{{ var('tail', '; SELECT 2') }}",
+])
+def test_dbt_cte_refuses_unavailable_or_unsafe_target(parquet_source, tmp_path, doc):
+    from threading import Event
+    from datapug.tui.session import ExplainQueryError
+
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    result, = session.run_all(doc, cte_name='picked', paged_read=False)
+    assert not result.ok and result.error and not result.rows and not session.history
+    assert 'private-marker' not in result.status
+    with pytest.raises(ExplainQueryError) as caught:
+        session.explain_query(parquet_source, doc, cte_name='picked', cancel_event=Event())
+    assert caught.value.outcome.error == result.error
+
+
+def test_dbt_cte_requires_current_full_model_for_compiled_macro(parquet_source, tmp_path):
+    from tests.test_dbt_exchange import manifest, node, put
+
+    session = session_for(parquet_source)
+    enable_dbt(session, tmp_path)
+    path = 'models/report.sql'
+    doc = 'WITH picked AS (SELECT {{ private_macro() }}) SELECT 99'
+    put(tmp_path, path, doc)
+    manifest(tmp_path, {'model.demo.report': node('report', raw_code=doc, compiled_code=doc.replace('{{ private_macro() }}', '42'))})
+    assert session.run_all(doc, cte_name='picked', dbt_path=path)[0].rows == [[42]]
+    edited = doc.replace('SELECT 99', 'SELECT 77')
+    result, = session.run_all(edited, cte_name='picked', dbt_path=path)
+    assert not result.ok and 'compiled SQL' in result.error and 'private_macro' not in result.error
+    assert not session.run_all(doc, cte_name='picked')[0].ok
+    assert len(session.history) == 1
+
+
+@pytest.mark.parametrize('generated', [False, True])
+def test_dbt_cte_run_and_explain_error_origins(postgres_source, tmp_path, generated):
+    from threading import Event
+    from datapug.tui.session import ExplainQueryError
+
+    session = session_for(postgres_source)
+    enable_dbt(session, tmp_path)
+    field = "{{ var('field', 'absent_field') }}" if generated else 'absent_field'
+    doc = ("{{ config(materialized='table') }}\nWITH discarded AS (SELECT 1),\n"
+           f'picked AS (SELECT {field}) SELECT 99')
+    result, = session.run_all(doc, cte_name='picked')
+    with pytest.raises(ExplainQueryError) as caught:
+        session.explain_query(postgres_source, doc, cte_name='picked', cancel_event=Event())
+    at = doc.index('absent_field')
+    for failure in (result, caught.value.outcome):
+        assert 'absent_field' not in failure.error
+        if generated:
+            assert not failure.diagnostic.exact and failure.diagnostic.expanded_line is not None
+            assert 'submitted SQL line' not in failure.error
+        else:
+            assert failure.diagnostic == RunDiagnostic(1, at, at + len('absent_field'), True)
+            assert 'submitted SQL line 3' in failure.error
