@@ -28,7 +28,7 @@ from datapug.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, 
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
-from datapug.dbt_preview import _literal_sql, query_preview_inline
+from datapug.dbt_preview import _literal_sql, dbt_preview_query, query_preview_inline
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from datapug.dbt_vars import validate_run_vars
 from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
@@ -288,6 +288,11 @@ class DbtRun:
                 args.extend(("--defer-state", str(self.state_path)))
         if self.verb == "show":
             inline = self._preview_inline or _literal_sql(self.preview_sql)
+            # Core's default get_limit_sql appends LIMIT, including on SQLite.
+            # Apply that cap outside the authored query so its LIMIT/OFFSET,
+            # ordering and set operations keep their own semantics. Newlines also
+            # keep a final SQL line comment from swallowing the closing bracket.
+            inline = "select * from (\n" + inline + "\n) as datapug_preview"
             args.extend(("--inline", inline, "--output", "json", "--limit", str(self.limit)))
         elif not self.project_compile:
             if self.named_selector:
@@ -598,7 +603,9 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
             assert target is not None
             preview_inline = query_preview_inline(preview_sql, project, target, vars_override)
         else:
-            preview_inline = _literal_sql(preview_sql)
+            assert target is not None
+            query, _ = dbt_preview_query(preview_sql, target.adapter, source="", caret=None)
+            preview_inline = _literal_sql(query)
         if len(preview_inline.encode("utf-16-le", "surrogatepass")) > 48_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
     if named_selector:
@@ -780,7 +787,20 @@ def _classification(value: object) -> str:
         return "Check the database target's TLS settings and certificates."
     if "permission denied" in text or "insufficient privilege" in text:
         return "Check the target role's privileges on the database objects used by this node."
+    if "incomplete input" in text:
+        return "Incomplete SQL query. Check for an unfinished expression, clause or parenthesis."
     if "syntax error" in text:
+        match = re.search(r'\b(?:near|at or near)\s+"([^"]{1,16})"', text)
+        if match:
+            # Only fixed grammar tokens may leave this boundary: identifiers,
+            # literals, SQL fragments and other adapter output can hold secrets.
+            token = match[1]
+            if token in {"select", "from", "where", "join", "on", "group", "having", "order", "limit", "offset", "union", "with", "as"}:
+                return f"SQL syntax error near {token.upper()}. Check that clause and the expression immediately before it."
+            if token == ";":
+                return "SQL syntax error at a statement terminator (;). Run one query without an embedded terminator."
+            if token == ")":
+                return "SQL syntax error at a closing parenthesis. Check for an empty expression or unmatched parentheses."
         return "Check SQL syntax in the node and its macros."
     if re.search(r'\bcolumn [^\r\n]{1,256} does not exist\b|\bno such column:', text):
         return "Column not found. Check the columns and aliases in the node's compiled SQL."

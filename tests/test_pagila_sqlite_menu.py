@@ -236,8 +236,8 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
                 await pilot.press("ctrl+enter")
                 async with asyncio.timeout(45):
                     while grid.raw_columns != (column,):
-                        if isinstance(app.screen, DbtRunScreen) and app.screen._selection is not None:
-                            pytest.fail(app.screen._selection.message)
+                        if app._dbt_query_task is None and app._main_outcome and app._main_outcome.error:
+                            pytest.fail(app._main_outcome.error)
                         await pilot.pause(.05)
                 assert grid.is_on_screen and grid.raw_rows == ((1000,),)
                 assert grid.region.y >= app.editor.region.bottom

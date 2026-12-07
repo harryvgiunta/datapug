@@ -304,12 +304,12 @@ async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite
         app.session.save_workspace(protected_dbt_outputs={protection: True})
         await pilot.press(preview_key)
         async with asyncio.timeout(5):
-            while not isinstance(app.screen, DbtRunScreen) or "PROTECTED" not in str(
-                app.screen.query_one("#dbt-message", Static).content
+            while app._dbt_query_task is not None or "PROTECTED" not in str(
+                app.query_one("#status", Static).content
             ):
                 await pilot.pause()
-        assert not dispatches
-        await pilot.press("escape")
+        assert not dispatches and app.screen is app.screen_stack[0]
+        assert "PROTECTED" in app._main_outcome.error
         assert app.editor.text == text
         app.session.save_workspace(protected_dbt_outputs={})
         app.editor.focus()
@@ -358,8 +358,6 @@ async def test_shift_enter_previews_pagila_test_rows_on_sqlite_target(sqlite_pro
             await pilot.press("shift+enter")
             async with asyncio.timeout(45):
                 while app._main_outcome is previous or app._main_outcome is None:
-                    if isinstance(app.screen, DbtRunScreen) and app.screen._selection is not None:
-                        pytest.fail(app.screen._selection.message)
                     await pilot.pause(.05)
             outcome = app._main_outcome
             assert outcome.ok, outcome.error
@@ -425,7 +423,11 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
             assert len(calls) == number
             verb, adapter, target, args = calls[-1]
             assert (verb, adapter, target) == ("show", "sqlite", "offline")
-            assert Environment().from_string(args[args.index("--inline") + 1]).render() == expected
+            with closing(sqlite3.connect(":memory:")) as con:
+                con.execute("create table film(id int)")
+                con.execute("insert into film values (1), (2)")
+                rendered = Environment().from_string(args[args.index("--inline") + 1]).render()
+                assert con.execute(rendered).fetchall() == con.execute(expected).fetchall()
             assert [str(cell) for cell in grid.get_row_at(0)] == [str(number)]
             assert grid.is_on_screen and grid.region.y >= app.editor.region.bottom
             assert app.editor.text == (single if shortcut is None else draft)
@@ -441,9 +443,10 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
         session.save_workspace(protected_dbt_outputs={app._destination_target.protection_key: True})
         await pilot.press("ctrl+enter")
         async with asyncio.timeout(5):
-            while "PROTECTED" not in str(app.screen.query_one("#dbt-message", Static).content):
+            while app._dbt_query_task is not None or "PROTECTED" not in str(app.query_one("#status", Static).content):
                 await pilot.pause()
-        assert len(calls) == 3 and not session.history
+        assert len(calls) == 3 and not session.history and app.screen is workspace
+        assert "PROTECTED" in app._main_outcome.error
 
 
 @async_test

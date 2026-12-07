@@ -78,7 +78,7 @@ from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_group
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
 from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRemoveProjectScreen,
                   DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
-                  DbtTestScreen, DbtVarsScreen, SqlQueryScreen)
+                  DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -439,6 +439,7 @@ class DataPugApp(App):
         self._workspace_snapshot: dict = {}
         self._autosave_error = ""
         self._query_runner = QueryRunner(self.session)
+        self._dbt_query_task: asyncio.Task[DbtRunSelection] | None = None
         self._closing = False
         self.function_mode = False
         self._function_started = bool(self.session.workspace.get("function_draft"))
@@ -748,6 +749,10 @@ class DataPugApp(App):
     async def on_unmount(self) -> None:
         self._closing = True
         self._query_runner.close()
+        if (task := self._dbt_query_task) is not None:
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self.runs.close()
         for palette in self.query(CommandPalette):
             palette.close()
@@ -1520,7 +1525,7 @@ class DataPugApp(App):
         ]
 
     def _refresh_header(self) -> None:
-        running = self._query_runner.running
+        running = self._query_runner.running or self._dbt_query_task is not None
         self.query_one("#refresh-schema", Button).disabled = running
         self._show_destinations()
         source = self.session.source
@@ -1925,7 +1930,8 @@ class DataPugApp(App):
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.focused is self.editor and self.editor.file_format == "sql")
         if action == "cancel_operation":
-            return (self._connection_progress is not None or self._query_runner.running or self.runs.busy) and not self._modal_open()
+            return (self._connection_progress is not None or self._query_runner.running
+                    or self._dbt_query_task is not None or self.runs.busy) and not self._modal_open()
         if action == "indent_sql":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.focused is self.editor and self.editor.file_format == "sql" and not self.editor.read_only)
@@ -2025,7 +2031,7 @@ class DataPugApp(App):
 
     @on(Button.Pressed, "#run-query")
     def action_run_selected(self) -> None:
-        if self._modal_open() or self.function_mode or self._query_runner.running:
+        if self._modal_open() or self.function_mode or self._query_runner.running or self._dbt_query_task is not None:
             return
         picker = self.query_one(RunMode)
         mode = picker.selection
@@ -2206,6 +2212,10 @@ class DataPugApp(App):
         if self._connection_progress is not None:
             self._cancel_connection()
             self._set_status("Connection cancelled · nothing executed")
+        elif (task := self._dbt_query_task) is not None:
+            if not task.done() and not task.cancelling():
+                self._set_status("Cancelling SQL query…")
+                task.cancel()
         elif label := self._query_runner.cancel():
             self._set_status(f"{label} cancellation requested · waiting for the driver")
         else:
@@ -3011,7 +3021,7 @@ class DataPugApp(App):
         if modes or picker.context != context:
             picker.sync(modes or ("sql",), context)
         picker.display = not self.function_mode and bool(modes) and modes != ("sql",)
-        picker.disabled = not modes or self._query_runner.running
+        picker.disabled = not modes or self._query_runner.running or self._dbt_query_task is not None
         run = self.query_one("#run-query", Button)
         run.display = not self.function_mode
         run.disabled = picker.disabled
@@ -3025,9 +3035,11 @@ class DataPugApp(App):
     def _query_action_items(self):
         """Stable IDs bind commands. Recompute availability after the menu closes."""
         busy = bool(self.session.busy)
-        if self._connection_progress or self._query_runner.running:
+        if self._connection_progress or self._query_runner.running or self._dbt_query_task is not None:
+            query_task = self._dbt_query_task
             yield "cancel-query", "Cancel connection" if self._connection_progress else "Cancel query", (
-                self._connection_progress is not None or self._query_runner.can_cancel), self.action_cancel_operation
+                self._connection_progress is not None or self._query_runner.can_cancel
+                or query_task is not None and not query_task.done() and not query_task.cancelling()), self.action_cancel_operation
         if self.function_mode:
             yield "query-sections", "Fold/Expand All", True, self._fold_all_clicked
             yield "problems", "Problems", True, self.action_dbt_problems
@@ -3473,7 +3485,7 @@ class DataPugApp(App):
 
     def _show_dbt_run(self, prepare: Callable[[str], DbtRun], *,
                       accept: Callable[[DbtRun, DbtRunResult], None] | None = None, compile_reason: str = "",
-                      run_label: str = "", vars_override: str = "", query_preview: bool = False) -> None:
+                      run_label: str = "", vars_override: str = "") -> None:
         """Explicit compile/preview/setup flow. Materializing commands belong to Runs."""
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -3508,12 +3520,9 @@ class DataPugApp(App):
                 accept(run, result)
 
         self.palette.close()
-        if query_preview:
-            screen = SqlQueryScreen(checked, sql_source=self.session.native_destination(), vars_override=vars_override)
-        else:
-            screen = DbtRunScreen(checked, sql_source=self.session.native_destination(),
-                                  auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
-                                  run_label=run_label, vars_override=vars_override)
+        screen = DbtRunScreen(checked, sql_source=self.session.native_destination(),
+                              auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
+                              run_label=run_label, vars_override=vars_override)
         self.push_screen(screen, closed)
 
     def _launch_dbt(self, prepare: Callable[[str], DbtRun], *, label: str,
@@ -3958,19 +3967,92 @@ class DataPugApp(App):
         self._show_dbt_preview(label, prepare, vars_override=snapshot.run.vars_override)
 
     def _show_dbt_preview(self, label: str, prepare: Callable[[str], DbtRun], *, vars_override: str = "") -> None:
-        def previewed(run: DbtRun, result: DbtRunResult) -> None:
-            if not result.preview_available:
+        """Run dbt-backed SQL in the editor's query lane, never in a command dialog."""
+        if self.refuse_busy("SQL query"):
+            return
+        home, workspace = self.session.dbt_project_dir, self._workspace_key
+        source, target = self.session.source, self._destination_target
+        settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        page, revision = self._document_identity, self.editor.draft_revision
+
+        def current() -> bool:
+            return (not self._closing and self.session.dbt_enabled and workspace == self._workspace_key
+                    and source is self.session.source and home == self.session.dbt_project_dir
+                    and target == self._destination_target
+                    and settings == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
+
+        def document_current() -> bool:
+            return (page == self._document_identity and revision == self.editor.draft_revision
+                    and not self.function_mode)
+
+        def progress(text: str) -> None:
+            task = self._dbt_query_task
+            if text and current() and task is not None and not task.cancelling():
+                # Only classified runtime progress is safe to display, never raw process output.
+                self._set_status(f"SQL query · {text} · F8 to cancel")
+
+        async def execute() -> DbtRunSelection:
+            run = None
+            try:
+                run = await asyncio.to_thread(prepare, vars_override)
+                if not current() or not document_current():
+                    raise DbtError("The query document or workspace changed; nothing was executed. Run the query again.")
+                if run.target != target:
+                    self._refresh_dbt_destination()
+                    raise DbtError("The displayed dbt destination changed; nothing was executed. Review the target and retry.")
+                self.session.check_dbt_dispatch(run.target)
+                progress("Running on the dbt target; no models are run or built")
+                result = await run.execute(progress)
+                return DbtRunSelection(run, result, result.message or f"dbt show · exit {result.exit_code}")
+            except DbtError as exc:
+                return DbtRunSelection(run, None, f"SQL query could not run · {exc}")
+            except OSError:
+                return DbtRunSelection(run, None, "Could not access the dbt project files. Check permissions.")
+
+        def finished(task: asyncio.Task[DbtRunSelection]) -> None:
+            self._dbt_query_task = None
+            self.session.busy = ""
+            selection = None if task.cancelled() else task.result()
+            if self._closing or not self.is_running:
                 return
-            columns = list(result.preview[0]) if result.preview else []
-            rows = [list(row.values()) for row in result.preview]
-            status = (f"{label} preview · dbt target {run.target.name if run.target else 'default'}"
-                      f" · {len(rows)} row(s) · limit {run.limit}")
-            self._render_results(RunOutcome(status=status, ok=True, columns=columns, rows=rows, total=len(rows)))
+            self._refresh_header()
+            if not current():
+                return
+            if selection is None:
+                self._set_status("SQL query cancelled.")
+                return
+            if not document_current():
+                self._set_status("Query document changed; results were not shown. Run the query again.")
+                return
+            self.dbt_authoring.invalidate()
+            run, result = selection.run, selection.result
+            self._clear_run_error()
+            if run is not None and result is not None and result.exit_code == 0 and result.preview_available:
+                columns = list(result.preview[0]) if result.preview else []
+                rows = [list(row.values()) for row in result.preview]
+                status = (f"{label} preview · dbt target {run.target.name if run.target else 'default'}"
+                          f" · {len(rows)} row(s) · limit {run.limit}")
+                outcome = RunOutcome(status=status, ok=True, columns=columns, rows=rows, total=len(rows))
+            else:
+                status = f"SQL query failed · {selection.message}"
+                outcome = RunOutcome(status=status, error=status)
+            self._render_results(outcome)
             self.set_pane("results", True)
             self.workspace_layout.show_output()
             self._set_status(status)
 
-        self._show_dbt_run(prepare, accept=previewed, vars_override=vars_override, query_preview=True)
+        self._cancel_connection()
+        for palette in self.query(CommandPalette):
+            palette.cancel_ai()
+        self.palette.close()
+        self.editor.focus(scroll_visible=False)
+        self.session.busy = "SQL query running"
+        self._dbt_query_task = asyncio.create_task(execute(), name="DataPug SQL query")
+        self._dbt_query_task.add_done_callback(finished)
+        self._refresh_header()
+        self._set_status("SQL query · checking the project and target · F8 to cancel")
+        # Keep ownership until the runtime reaps its process, even if Textual stops its observer.
+        self.run_worker(asyncio.shield(self._dbt_query_task), name="SQL query", group="query", exit_on_error=False)
 
     def _dbt_workspace_settings(self, *, source_key: str | None = None,
                                 bookmark: dict[str, str] | None = None, **changes) -> bool:

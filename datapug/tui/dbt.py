@@ -488,63 +488,6 @@ class DbtRunScreen(DbtDialog):
             await asyncio.gather(task, return_exceptions=True)
 
 
-class SqlQueryScreen(DbtRunScreen, inherit_bindings=False):
-    """Execute editor SQL through dbt show, without any saved-model command controls."""
-
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel SQL query"),
-        Binding("f8", "cancel", "Cancel SQL query", show=False),
-        Binding("ctrl+enter", "query_shortcut", show=False, priority=True),
-        Binding("ctrl+shift+enter", "query_shortcut", show=False, priority=True),
-    ]
-    _CHECKING = "Checking the SQL query target…"
-    _RUNNING = "Running SQL query… (Esc or F8 cancels)"
-    _FAILED = "SQL query could not run"
-    _CANCELLING = "Cancelling SQL query…"
-    _CANCELLED = "SQL query cancelled."
-
-    def __init__(self, prepare: Callable[[str], DbtRun], *, sql_source: str, vars_override: str = "") -> None:
-        super().__init__(prepare, sql_source=sql_source, vars_override=vars_override,
-                         auto_close=True, can_rerun=False)
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dbt-dialog"):
-            yield Static("SQL query · editor SQL / selection", id="sql-query-title")
-            yield Static("", id="dbt-run-target", markup=False)
-            yield Static("Runs SQL on the configured dbt target using dbt show. No models are run or built.",
-                         markup=False)
-            yield Static(self._CHECKING, id="dbt-message", markup=False)
-            with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
-                yield Button("Cancel query", id="dbt-run-dismiss", variant="primary", compact=True)
-
-    def _show_command(self, run: DbtRun) -> None:
-        target = (f"{run.target.profile} / {run.target.name} · {run.target.destination}" if run.target
-                  else "Not resolved from project profiles")
-        variables = "\nPer-query variable overrides applied" if run.vars_override else ""
-        self.query_one("#dbt-run-target", Static).update(
-            f"SQL query target: {target}\nTransport: dbt show · {run.runtime.label}\n"
-            f"Project context: {run.root}{variables}")
-
-    def _progress(self, text: str) -> None:
-        if text:
-            super()._progress(f"Running SQL query · {text} (Esc or F8 cancels)")
-
-    @staticmethod
-    def _outcome(run: DbtRun, result: DbtRunResult) -> DbtRunSelection:
-        succeeded = result.exit_code == 0 and result.preview_available
-        summary = "SQL query completed" if succeeded else "SQL query failed"
-        return DbtRunSelection(run, result, f"{summary} · {result.message or f'exit {result.exit_code}'}")
-
-    def _show_result(self, selection: DbtRunSelection) -> None:
-        self._selection = selection
-        self._message(f"{selection.message}\nClose to edit the SQL and run it again with Ctrl+Enter.")
-        button = self.query_one("#dbt-run-dismiss", Button)
-        button.label = "Close"
-        button.disabled = False
-        if self.app.screen is self:
-            button.focus()
-
-
 class DBTScreen(DbtDialog):
     """Save the project, target and runtime settings for one source workspace."""
 

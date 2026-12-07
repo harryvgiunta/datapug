@@ -271,8 +271,11 @@ def test_authored_preview_restores_opaque_identifiers_dollar_strings_and_loop_co
              "{% for n in [1, 2] %}'{{ untouched }}' as value{{ n }}{% if not loop.last %}, {% endif %}{% endfor %}")
     run = runtime.prepare_dbt_query_preview(str(project), '', query, DbtTargetSettings())
     rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
-    assert rendered == ('select 42 as "{{ column }}", $value${{ secret }}$value$ as text, '
-                        "'{{ untouched }}' as value1, '{{ untouched }}' as value2")
+    from datapug.sql import lex_sql
+
+    opaque = [token.text for token in lex_sql(rendered, dialect='postgres')
+              if token.kind in {'quoted_identifier', 'string', 'dollar_string'}]
+    assert opaque == ['"{{ column }}"', '$value${{ secret }}$value$', "'{{ untouched }}'", "'{{ untouched }}'"]
 
 
 @pytest.mark.parametrize('expansion', ['--', '/*', "'", '"'])
@@ -791,7 +794,9 @@ def test_preview_is_literal_and_empty_rows_are_a_verified_result(project, monkey
 
     async def execute(plan, args, events):
         template = args[args.index("--inline") + 1]
-        assert Environment().from_string(template).render(password="wrong") == sql
+        rendered = Environment().from_string(template).render(password="wrong")
+        with closing(sqlite3.connect(':memory:')) as db:
+            assert db.execute(rendered).fetchone() == ('{{ password }}', '{% endraw %}', '💡', '\\x27')
         assert Path(args[args.index("--target-path") + 1]) != run.artifact_dir
         assert Path(args[args.index("--log-path") + 1]) != run.log_dir
         assert "--no-write-json" in args
@@ -807,6 +812,59 @@ def test_preview_is_literal_and_empty_rows_are_a_verified_result(project, monkey
     assert result.preview_available and result.preview == ()
     assert progress == ["dbt Core started."]
     assert "some-secret" not in repr(result)
+
+
+@pytest.mark.parametrize('command', ['show', 'show-query', 'show-test'])
+@pytest.mark.parametrize('query,expected', [
+    ('select a.id, sum(b.qty) as total from {items} a join {payments} b on a.id=b.id '
+     'group by a.id having sum(b.qty)>0 order by total desc limit 10; -- final comment', [(2, 9), (3, 7)]),
+    ('with totals as (select id, sum(qty) as total from {payments} group by id) '
+     'select * from totals order by total desc limit 1 offset 1; -- final comment', [(3, 7)]),
+    ('select id from {items} union all select id from {items} order by id limit 3 offset 1', [(1,), (2,)]),
+    ("select '; -- {{ untouched }}' as note from {items} limit 0;", []),
+])
+def test_show_caps_outer_query_without_changing_authored_limits(project, saved_test, command, query, expected):
+    from dbt.include import global_project
+
+    # Exercise Core's real default limiter, also used unchanged by dbt-sqlite.
+    macro = Path(global_project.__file__).parent / 'macros/adapters/show.sql'
+    limiter = Environment().from_string(macro.read_text()).module.default__get_limit_sql
+    authored = query.replace('{items}', "{{ source('raw', 'items') }}").replace(
+        '{payments}', "{{ source('raw', 'payments') }}")
+    compiled = query.replace('{items}', 'items').replace('{payments}', 'payments')
+    run = runtime.prepare_dbt_run(str(project), saved_test if command == 'show-test' else '', '',
+                                  DbtTargetSettings(), command, limit=2,
+                                  preview_sql=compiled if command == 'show' else authored)
+    inline = run.args[run.args.index('--inline') + 1]
+    rendered = Environment().from_string(inline).render(
+        execute=True, modules={'re': re}, builtins={'source': lambda source, table: table})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table items (id integer)')
+        db.executemany('insert into items values (?)', [(1,), (2,), (3,)])
+        db.execute('create table payments (id integer, qty integer)')
+        db.executemany('insert into payments values (?, ?)', [(1, 2), (1, 3), (2, 9), (3, 7)])
+        assert db.execute(limiter(rendered, run.limit)).fetchall() == expected
+
+
+@pytest.mark.parametrize('error,detail', [
+    ('near "limit": syntax error', 'near LIMIT'),
+    ('syntax error at or near "FROM"', 'near FROM'),
+    ('near ";": syntax error', 'terminator'),
+    ('near ")": syntax error', 'closing parenthesis'),
+    ('incomplete input', 'Incomplete SQL'),
+    ('near "private_column": syntax error', 'Check SQL syntax'),
+    ('near "private-token-value": syntax error', 'Check SQL syntax'),
+])
+def test_show_syntax_diagnostics_expose_only_known_grammar_tokens(error, detail):
+    from datapug.run_history import _classified
+
+    events = runtime._Events('show', 2, None)
+    _event(events, 'MainReportVersion', 'A001')
+    _event(events, 'MainEncounteredError', 'Z002', exc=error + '\npassword=some-secret')
+    result = runtime._show_result(1, events)
+    assert not result.preview_available and detail in result.message
+    assert 'private' not in result.message and 'some-secret' not in repr(result)
+    assert all(_classified(reason, reason=True) for reason in events.issues)
 
 
 def test_cancellation_during_spawn_still_reaps_the_child(project, monkeypatch):

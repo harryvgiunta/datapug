@@ -137,7 +137,6 @@ Keys below are defaults, not global promises. A comma within a key expression se
 | [DbtDialog](../datapug/tui/dbt.py#L57) | `escape` → `cancel` | [Escape discards the previewed project-target override](../tests/test_modal_action_boundaries.py#L43); [invalid docs port then cancel starts no server](../tests/test_dbt_commands_tui.py#L29) |
 | [DbtRunChoice](../datapug/tui/dbt.py#L100) | `escape` → `cancel` | [test_selection_preview_copy_approve_and_rerun](../tests/test_dbt_commands_tui.py#L96) |
 | [DbtRunScreen](../datapug/tui/dbt.py) | `f8` → `cancel`; `ctrl+enter` → `query_shortcut` (consumed without execution); `ctrl+shift+enter` → `submit_run`; `ctrl+r` → `rerun`; `ctrl+g` → `investigate` | [test_selection_preview_copy_approve_and_rerun](../tests/test_dbt_commands_tui.py#L96) |
-| [SqlQueryScreen](../datapug/tui/dbt.py) | `escape,f8` → `cancel`; `ctrl+enter,ctrl+shift+enter` → `query_shortcut` (consumed without execution) | [Repeated shortcuts after query failure](../tests/test_keyboard_execution.py) |
 | [DbtCreateScreen](../datapug/tui/dbt.py#L590) | `ctrl+s` → `create` | [test_existing_file_survives_failed_create_and_cancel](../tests/test_dbt_create_tui.py#L67) |
 | [DbtVarsScreen](../datapug/tui/dbt.py#L973) | `ctrl+s` → `save` | [test_dbt_vars_command_rejects_bad_mapping_then_saves_only_owner](../tests/test_integration_command_effects.py#L97) |
 | [DbtRunOptionsForm](../datapug/tui/dbt.py#L1047) | `escape` → `cancel` | [test_selection_preview_copy_approve_and_rerun](../tests/test_dbt_commands_tui.py#L96) |

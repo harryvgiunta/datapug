@@ -29,7 +29,9 @@ Switching is undoable. Compiled SQL is read-only; switching back restores the or
 
 Preview runs `dbt show` on the **dbt target**, not the native connection, and doesn't enter native SQL history. It returns at most 100 rows; that limit does **not** bound scan cost. Both compile and preview can connect to the warehouse and evaluate macros. Use a trusted project and target.
 
-For a direct SQLite query, referenced tables and views must already exist. Model materialization settings do not publish the model, and project execution protection still applies. Progress and errors appear in **SQL query**, not a model-run confirmation. Repeated **Ctrl+Enter** in that dialog never launches another query or a dbt build; close it, correct the draft, and submit again. **F5** runs the selected toolbar action in a project-only SQLite workspace, but still runs SQL on a native source; use **Ctrl+Enter** for a mode-independent query shortcut.
+For a direct SQLite query, referenced tables and views must already exist. Model materialization settings do not publish the model, and project execution protection still applies. Queries run without opening a dialog and return rows to **Results**. After an error, correct the draft and submit again from the editor. A second submission while the query is running does not start another query or a dbt build. **F5** runs the selected toolbar action in a project-only SQLite workspace, but still runs SQL on a native source; use **Ctrl+Enter** for a mode-independent query shortcut.
+
+Query progress stays in the workspace status, and failures appear in **Results**. Press **F8** or choose **Query Actions → Cancel query** to cancel a running query; no query dialog needs to be closed.
 
 ### Refresh a missing or mismatched manifest
 

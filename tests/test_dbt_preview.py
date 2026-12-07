@@ -131,12 +131,14 @@ def test_sqlite_authored_model_scratch_and_test_preview_without_materialization(
             ('models/report.sql',
              "{{ config(materialized='table', pre_hook='delete from items') }} "
              "select a.id from {{ ref('upstream') }} a join {{ source('raw', 'items') }} b on a.id=b.id "
-             "where a.id > {{ var('minimum') }} order by a.id", '{minimum: 1}', ({'id': 2}, {'id': 3})),
-            ('', "select {{ 40 + 2 }} as answer, '{{ run_query(\"delete from items\") }}' as note, id from main.items order by id", '',
-             ({'answer': 42, 'note': '{{ run_query("delete from items") }}', 'id': 1},
-              {'answer': 42, 'note': '{{ run_query("delete from items") }}', 'id': 2})),
-            ('tests/check.sql', "select id from {{ ref('upstream') }} where id > {{ var('minimum') }} order by id",
-             '{minimum: 2}', ({'id': 3},)),
+             "where a.id > {{ var('minimum') }} group by a.id having count(*) > 0 "
+             "order by a.id limit 10; -- trailing comment", '{minimum: 1}', ({'id': 2}, {'id': 3})),
+            ('', "with selected as (select id from main.items) "
+             "select {{ 40 + 2 }} as answer, '{{ run_query(\"delete from items\") }}' as note, id "
+             "from selected order by id limit 1 offset 1; -- trailing comment", '',
+             ({'answer': 42, 'note': '{{ run_query("delete from items") }}', 'id': 2},)),
+            ('tests/check.sql', "select id from {{ ref('upstream') }} where id > {{ var('minimum') }} order by id limit 0",
+             '{minimum: 2}', ()),
         ]
         for path, query, overrides, expected in cases:
             run = prepare_dbt_query_preview(str(root), path, query, settings, runtime_path=SQLITE_UV_RUNTIME,

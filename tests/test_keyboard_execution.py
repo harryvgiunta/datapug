@@ -10,12 +10,12 @@ from threading import Event
 
 import pytest
 from jinja2 import Environment
-from textual.widgets import Button, Select, TextArea
+from textual.widgets import Button, Select, Static, TextArea
 from textual.widgets.text_area import Selection
 
 from datapug import dbt_run
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen, SqlQueryScreen
+from datapug.tui.dbt import DbtRunScreen
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, stream_response
@@ -125,20 +125,21 @@ async def test_repeated_query_shortcut_after_error_never_materializes(sqlite_pro
         app.query_one("#run-query", Button).focus()
         await pilot.press("ctrl+enter")
         async with asyncio.timeout(5):
-            while not isinstance(app.screen, SqlQueryScreen) or app.screen._selection is None:
+            while app._dbt_query_task is not None:
                 await pilot.pause()
-        error = app.screen
-        assert error._selection.result.exit_code == 1
-        await pilot.press("ctrl+enter", "ctrl+enter", "ctrl+shift+enter", "f5")
-        await pilot.pause()
-        assert app.screen is error and [run.verb for run in sqlite_dispatch] == ["show"]
+        assert app.screen is app.screen_stack[0] and app._main_outcome.error
+        assert app.editor.has_focus
+        await pilot.press("ctrl+enter")
+        async with asyncio.timeout(5):
+            while app._dbt_query_task is not None:
+                await pilot.pause()
+        assert app.screen is app.screen_stack[0] and [run.verb for run in sqlite_dispatch] == ["show", "show"]
         assert not app.runs.records and not app.session.history
-        await pilot.press("escape")
         app.editor.load_text("select 42 as answer")
         app.editor.focus()
         await pilot.press("ctrl+enter")
         await rows_shown(app, pilot, ((42,),))
-        assert [run.verb for run in sqlite_dispatch] == ["show", "show"]
+        assert [run.verb for run in sqlite_dispatch] == ["show", "show", "show"]
         assert not app.runs.records and not app.session.source_connected()
         with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
             assert con.execute("select name from sqlite_schema where name='failed_query'").fetchall() == []
@@ -308,9 +309,10 @@ async def test_query_snapshot_follows_autosave_but_rejects_later_source_edits(
             release.set()
         if external_change:
             async with asyncio.timeout(5):
-                while not isinstance(app.screen, SqlQueryScreen) or app.screen._selection is None:
+                while app._dbt_query_task is not None:
                     await pilot.pause()
-            assert "changed" in app.screen._selection.message.lower()
+            assert app.screen is app.screen_stack[0]
+            assert "changed" in str(app.query_one("#status", Static).content).lower()
             assert not sqlite_dispatch and not grid.raw_rows
         else:
             await rows_shown(app, pilot, ((42,),))
