@@ -274,6 +274,7 @@ def test_create_applies_model_and_yaml_together(tmp_path, monkeypatch, tool, aut
             assert target.read_bytes() == model.encode()
             assert properties.read_text() == (before + "      - name: staff\n" if tool else companion)
             assert relative in chat.status_text and yaml_path in chat.status_text
+            assert "Use Run Model" in chat.status_text
             assert chat.proposal is None and apply.disabled
             assert app.session.ai_usage()["chat"]["accepts"] == 1
             assert app._document_identity == page and app.editor.text == query

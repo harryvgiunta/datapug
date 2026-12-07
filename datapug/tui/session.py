@@ -1527,6 +1527,19 @@ class Session:
     def source_options(self) -> list[tuple[str, str]]:
         return [(label, source_id) for label, source_id, _ in self._source_choices()]
 
+    def remove_project_bookmark(self, key: str) -> None:
+        """Remove an inactive project from the picker, retaining files and source-scoped drafts."""
+        if not key.startswith("dbt:") or key == self.source_key():
+            raise ValueError("Select another workspace before removing a project.")
+        bookmarks = dict(self.workspace["sources"])
+        bookmarks.pop(key, None)
+        self.save_workspace(sources=bookmarks)
+        for source_id in tuple(self.sources):
+            if self.source_key(source_id) == key:
+                self.clear_value_cache(source_id)
+                self._schema_snapshots.pop(source_id, None)
+                self.sources.pop(source_id)
+
     def page_copy_targets(self) -> dict[str, tuple[str, str]]:
         """Other configured workspaces, keyed by durable identity rather than a registry slug."""
         current = self.source_key()
@@ -1646,6 +1659,8 @@ class Session:
         source = self.sources.get(self.active_id if source_id is None else source_id)
         if source is None:
             return ""
+        if self.source_key(source.id).startswith("dbt:") and source.datasets:
+            return "SQLite dbt project metadata snapshot · may be stale; use Refresh schema after external changes"
         if self.source_connected(source.id):
             if source.kind == 'postgres-live' and source.datasets and not source.pg_visibility.search_path:
                 return "Cached metadata · search path unknown"

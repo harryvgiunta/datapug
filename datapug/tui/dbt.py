@@ -84,6 +84,28 @@ class DbtDialog(ModalScreen):
         self.query_one("#dbt-message", Static).update(text)
 
 
+class DbtRemoveProjectScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-close"
+
+    def __init__(self, home: str) -> None:
+        super().__init__()
+        self.home = home
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            yield Static("Remove project from the source list?")
+            yield Static(self.home, markup=False)
+            yield Static("Files, the database and saved drafts will be kept. Reopen with datapug <directory>. "
+                         "To delete the example data later, remove its directory yourself.")
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close")
+                yield Button("Remove", id="dbt-remove-project", variant="warning")
+
+    @on(Button.Pressed, "#dbt-remove-project")
+    def _remove(self) -> None:
+        self.dismiss(True)
+
+
 @dataclass(frozen=True)
 class DbtRunSelection:
     run: DbtRun | None
@@ -1545,7 +1567,7 @@ class DbtExplorer(Vertical):
                 with Horizontal(classes="dbt-explorer-actions"):
                     yield Button("Project Home", id="dbt-home", compact=True)
                     yield Button("Refresh", id="dbt-refresh", compact=True,
-                                 tooltip="Reload project files and the connected source's catalog metadata")
+                                 tooltip="Reload project files and native or SQLite dbt catalog metadata")
                 yield Tree("dbt", id="dbt-tree")
                 yield Static("", id="dbt-explorer-status", markup=False)
             with TabPane("Lineage", id="dbt-panel-lineage"):

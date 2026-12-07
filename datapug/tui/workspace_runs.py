@@ -212,6 +212,9 @@ class WorkspaceRuns:
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
                     app._set_status(warning or f"{record.label} · {record.status}")
+                    if current() and target is not None and target.adapter == "sqlite":
+                        # Even failed/cancelled builds may have committed earlier models.
+                        app._refresh_dbt_destination()
                 if warning and not app._closing:
                     app.notify(warning, severity="warning")
 

@@ -1026,9 +1026,12 @@ def _workspace_document(value: object) -> dict:
                             *((page["source"], page["dialect"]) for page in document["pages"]),
                             *((entry["target"], entry["dialect"]) for entry in document["history"])]:
         source = document["sources"].get(target, {})
-        if dialect == "sqlite" and (not is_d1_key(target)
-                                    or source.get("kind", "d1-live") not in {"d1-live", "disconnected"}):
-            raise ValueError("SQLite workspace metadata requires a D1 target")
+        project = (re.fullmatch(r"dbt:[0-9a-f]{64}", target)
+                   and document["source_workspaces"].get(target, {}).get("dbt_project_dir")
+                   and (not source or source["kind"] == "disconnected" and source["id"] == target and not source["path"]))
+        if dialect == "sqlite" and not project and (not is_d1_key(target)
+                                                    or source.get("kind", "d1-live") not in {"d1-live", "disconnected"}):
+            raise ValueError("SQLite workspace metadata requires a D1 target or a dbt project")
     return document
 
 

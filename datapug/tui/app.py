@@ -63,6 +63,7 @@ from datapug.dbt_rename import DbtRenamePlan
 from datapug.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                              discover_dbt_project, prepare_dbt_run, prepare_dbt_test_preview)
 from datapug.dbt_source_edits import validate_source_path
+from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
@@ -75,8 +76,9 @@ from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRenameScreen,
-                  DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
+from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRemoveProjectScreen,
+                  DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
+                  DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -281,6 +283,8 @@ class _SourceAction(Enum):
     CLONE = "clone-source"
     LINK_PROJECT = "project-postgres"
     PROTECTION = "execution-protection"
+    EXAMPLE = "example-project"
+    REMOVE_PROJECT = "remove-project"
 
 
 class _WorkspaceSourceSelect(Select[str | _SourceAction]):
@@ -424,6 +428,7 @@ class DataPugApp(App):
         self._destination_resolved = False
         self._project_link_available = False
         self._destination_request = 0
+        self._project_catalog_note = ""
         self._workspace_editor: TextArea | None = None
         self._workspace_timer = None
         self._workspace_edited = 0.0
@@ -531,7 +536,7 @@ class DataPugApp(App):
                     with TabPane("Schema", id="tab-schema"):
                         with Vertical(id="schema-pane"):
                             yield Button("Refresh schema", id="refresh-schema", compact=True,
-                                         tooltip="Reload catalog metadata from the active source")
+                                         tooltip="Reload catalog metadata from the active source or SQLite dbt project")
                             yield Tree(Text("datasets"), id="schema-tree")
                     with TabPane("Pages", id="tab-pages"):
                         with Horizontal(id="page-actions"):
@@ -1367,6 +1372,8 @@ class DataPugApp(App):
             unavailable = "Open a page before using the assistant."
         elif self._workspace_key != self.session.source_key():
             unavailable = "The workspace source changed. Reopen the page before sending."
+        elif self._workspace_key.startswith("dbt:") and self.session.dbt_enabled and not self._destination_resolved:
+            unavailable = "Checking the project's dbt target. Try again when it is ready."
         elif link and (not home or link["project_dir"] != home):
             unavailable = "This file is not in the workspace's enabled dbt project."
         elif self.editor.read_only or (link and self._dbt_preview_key() is not None):
@@ -1492,7 +1499,10 @@ class DataPugApp(App):
             readout.show_editor(editor, edited=isinstance(event, TextArea.Changed))
 
     def _source_options(self) -> list[tuple[Content, str | _SourceAction]]:
-        actions = [(Content("Add data source…"), _SourceAction.ADD)]
+        actions = [(Content("Add data source…"), _SourceAction.ADD),
+                   (Content("Load example project…"), _SourceAction.EXAMPLE)]
+        if self._workspace_key.startswith("dbt:"):
+            actions.append((Content("Remove project from list…"), _SourceAction.REMOVE_PROJECT))
         if self._project_link_available:
             actions.append((Content("Link / open PostgreSQL…"), _SourceAction.LINK_PROJECT))
         if self.session.dialect == "postgres" or self.session.dbt_enabled:
@@ -1513,7 +1523,9 @@ class DataPugApp(App):
         self.editor.dialect = source.dialect
         self._sync_dbt_controls()
         if self._workspace_key.startswith("dbt:"):
-            description = "dbt project · no native connection"
+            target = self._destination_target
+            adapter = f" · {target.adapter}" if target else ""
+            description = f"dbt project{adapter} · no native connection"
         else:
             label = "Cloudflare D1 · SQLite" if source.dialect == "sqlite" else (
                 "PostgreSQL" if source.dialect == "postgres" else "DuckDB")
@@ -1546,6 +1558,9 @@ class DataPugApp(App):
             else:
                 self._add_dataset_node(root, name, entry)
         add_catalog_groups(root, source)
+        if not datasets and self._workspace_key.startswith("dbt:"):
+            root.add_leaf(Text(self._project_catalog_note or "No native schema. Check the dbt target in Project Home.",
+                               style="dim"), data={"kind": "note"})
 
     @staticmethod
     def _add_dataset_node(parent, name: str, entry: dict) -> None:
@@ -2190,7 +2205,11 @@ class DataPugApp(App):
 
     @on(Button.Pressed, "#refresh-schema")
     def action_refresh_schema(self) -> None:
-        self._refresh_catalog(self.session.source)
+        if self._workspace_key.startswith("dbt:"):
+            if not self.refuse_busy("Refresh project schema"):
+                self._refresh_dbt_destination()
+        else:
+            self._refresh_catalog(self.session.source)
 
     def action_refresh_pg_schema(self) -> None:
         from .catalog import PgSchemaRefreshScreen
@@ -2589,6 +2608,69 @@ class DataPugApp(App):
         self.palette.close()
         self.push_screen(SettingsScreen(self))
 
+    def action_example_project(self) -> None:
+        if (self._closing or self._modal_open() and not isinstance(self.screen, SetupGuide)
+                or self.refuse_busy("Load example project")):
+            return
+        self.palette.close()
+
+        def selected(choice: tuple[str, bool] | None) -> None:
+            if choice is None or self._closing:
+                return
+            backend, enable_dbt = choice
+            if backend == "sqlite":
+                self.push_screen(DbtSetupScreen(self, example="sqlite"), self._dbt_setup_completed)
+                return
+
+            def connected(source: DataSource | None) -> None:
+                if self._closing:
+                    if source is not None:
+                        release_source(source)
+                    return
+                self._source_added(source)
+                if isinstance(self.screen, SetupGuide):
+                    self.screen._draw()
+                if enable_dbt and source is not None and self.session.source is source:
+                    self.push_screen(DbtSetupScreen(self, example="postgres"), self._dbt_setup_completed)
+
+            self.push_screen(AddSourceModal(self.session, backend="postgres", pagila=True), connected)
+
+        self.push_screen(ExampleProject(), selected)
+
+    def action_remove_project(self) -> None:
+        key = self._workspace_key
+        if not key.startswith("dbt:") or self._modal_open() or self.refuse_busy("Remove project") or self.runs.busy:
+            return
+        source = self.session.source
+
+        def removed(confirmed: bool | None) -> None:
+            if not confirmed or self._closing or self.session.source is not source or self.refuse_busy("Remove project"):
+                return
+            if not self._finish_yaml_edit():
+                return
+            self._prepare_workspace_switch()
+            if self.session.workspace_error:
+                return
+            fallback = next(name for name in self.session.sources if name != source.id)
+            self._cancel_connection()
+            if not self.update_settings(source=fallback):
+                return
+            self._load_source_workspace()
+            if self.session.workspace_error:
+                return
+            try:
+                self.session.remove_project_bookmark(key)
+            except ValueError as exc:
+                self._report_workspace_save(str(exc))
+                return
+            self._workspace_outputs.pop(key, None)
+            with self.prevent(Select.Changed):
+                self.query_one("#source-select", Select).set_options(self._source_options())
+            self._sync_source_select()
+            self._set_status("Project removed from list · files, database and saved drafts kept")
+
+        self.push_screen(DbtRemoveProjectScreen(self.session.dbt_project_dir), removed)
+
     def action_setup_guide(self) -> None:
         if self._closing or not self._workspace_ready or self._modal_open() or self.refuse_busy("Setup guide"):
             return
@@ -2619,7 +2701,7 @@ class DataPugApp(App):
             elif not self._closing and self.screen is guide:
                 self._dbt_setup_completed(result)
 
-        def connect(backend: str, *, pagila: bool = False, enable_dbt: bool = False) -> None:
+        def connect(backend: str) -> None:
             def added(source: DataSource | None) -> None:
                 if self._closing:
                     if source is not None:
@@ -2627,24 +2709,13 @@ class DataPugApp(App):
                     return
                 self._source_added(source)
                 resumed()
-                if enable_dbt and source is not None and self.session.source is source and self.screen is guide:
-                    self.push_screen(DbtSetupScreen(self, example="postgres"), created)
 
-            self.push_screen(AddSourceModal(self.session, backend=backend, pagila=pagila), added)
+            self.push_screen(AddSourceModal(self.session, backend=backend), added)
 
         if action in {"postgres", "d1", "parquet"}:
             connect(action)
         elif action == "example":
-            def selected(choice: tuple[str, bool] | None) -> None:
-                if choice is None or self._closing or self.screen is not guide:
-                    return
-                backend, enable_dbt = choice
-                if backend == "sqlite":
-                    self.push_screen(DbtSetupScreen(self, example="sqlite"), created)
-                else:
-                    connect("postgres", pagila=True, enable_dbt=enable_dbt)
-
-            self.push_screen(ExampleProject(), selected)
+            self.action_example_project()
         elif action == "page-name" and not self.function_mode and self._dbt_file is None:
             origin = self._workspace_key, self._document_identity
             details = self.query_one(PageDetails)
@@ -2705,7 +2776,8 @@ class DataPugApp(App):
         self.show_dbt_explorer("dbt-panel-files")
         self.open_dbt_file(home, "README.md")
         self._set_status("dbt project created · nothing executed")
-        self.push_screen(AIProviderScreen(self, project_setup=True))
+        if not self.session.active_ai_provider:
+            self.push_screen(AIProviderScreen(self, project_setup=True))
 
     def action_fn(self) -> None:
         """Open a searchable library without replacing the active editor."""
@@ -2794,28 +2866,66 @@ class DataPugApp(App):
         request = self._destination_request
         previous = self._destination_target
         self._set_dbt_destination(None, resolved=False)
+        source, workspace = self.session.source, self._workspace_key
+        project_only = workspace.startswith("dbt:")
         home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        if project_only:
+            source.datasets = {}
+            source.default_schema = None
+            source.server_version = ""
+            self._project_catalog_note = "Reading project schema…" if home else "Enable dbt to read this project's schema."
+            self.session.refresh_schema()
+            self._schema_updated(source)
         if not home:
             if previous is not None:
                 self.dreams.revoke()
             return
         settings = self.session.dbt_target_settings(home)
+
         def resolve():
             project = DbtFiles(home)
             target = settings.resolve(project.root, project.config)
-            # Unprofiled authoring projects can still opt into a saved native workspace.
             link_postgres = (target.adapter == "postgres" if target else
                              not project.config_error and "profile" not in project.config)
-            return target, link_postgres
+            catalog = None
+            note = "No native schema. Link a native connection or select a local SQLite dbt target."
+            if project_only and target is not None and target.adapter == "sqlite":
+                try:
+                    catalog = read_sqlite_catalog(project.root, target)
+                    if sqlite_catalog_identity(project.root, target) != catalog.identity:
+                        raise DbtError("The SQLite project changed while reading its schema. Refresh schema again.")
+                except DbtError as exc:
+                    catalog = None
+                    note = str(exc)
+                else:
+                    note = "No tables or views in this SQLite dbt target. Build a model to create its relation."
+            return target, link_postgres, catalog, note
+
         async def read_profile():
             try:
-                target, link_postgres = await asyncio.to_thread(resolve)
+                target, link_postgres, catalog, note = await asyncio.to_thread(resolve)
             except (DbtError, OSError):
-                target, link_postgres = None, False
-            if request == self._destination_request and not self._closing:
-                if previous != target:
-                    self.dreams.revoke()
-                self._set_dbt_destination(target, link_postgres=link_postgres)
+                target, link_postgres, catalog = None, False, None
+                note = "Cannot read the dbt target. Check Project Home and profiles.yml."
+            if (request != self._destination_request or self._closing or self.session.source is not source
+                    or workspace != self._workspace_key or not self.session.dbt_enabled
+                    or home != self.session.dbt_project_dir or settings != self.session.dbt_target_settings(home)):
+                return
+            if previous != target:
+                self.dreams.revoke()
+            self._set_dbt_destination(target, link_postgres=link_postgres)
+            if project_only:
+                self._project_catalog_note = note
+                if target and target.adapter in {"sqlite", "postgres", "duckdb"}:
+                    source.dialect = self.session.dialect = target.adapter
+                if catalog is not None:
+                    source.datasets = catalog.datasets
+                    source.default_schema = catalog.default_schema
+                    source.server_version = f"SQLite catalog reader {catalog.server_version}; dbt runtime version unknown"
+                self.session.refresh_schema()
+                self._schema_updated(source)
+                self._refresh_header()
+                self.ai_panel.target_changed()
         self.run_worker(read_profile, group="destination", exclusive=True, exit_on_error=False)
 
     def _show_destinations(self) -> None:
@@ -4087,6 +4197,8 @@ class DataPugApp(App):
             if names:
                 changes.append(label + " " + ", ".join(names))
         status = " · ".join((*changes, "nothing executed"))
+        if any(draft.new_model for draft in drafts):
+            status += " · Use Run Model to build the database relation."
         if stored:
             self._set_status(status)
         else:
@@ -4943,6 +5055,10 @@ class DataPugApp(App):
                     self.action_project_connection()
                 elif event.value is _SourceAction.PROTECTION:
                     self._edit_target_protection()
+                elif event.value is _SourceAction.EXAMPLE:
+                    self.action_example_project()
+                elif event.value is _SourceAction.REMOVE_PROJECT:
+                    self.action_remove_project()
                 else:
                     self.open_source_form(event.value)
         elif isinstance(event.value, str) and event.value != self.session.active_id:

@@ -9,7 +9,7 @@ from hashlib import file_digest
 
 import httpx
 import pytest
-from textual.widgets import Button, Input, OptionList, Select, Static
+from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, Tree
 
 from datapug import pagila_sqlite
 from datapug.ai import client
@@ -110,6 +110,20 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
             assert app.screen is app.screen_stack[0] and app.editor.has_focus
             assert app._dbt_file and app._dbt_file["path"] == "README.md"
             assert "no native connection" in str(app.query_one("#source-version", Static).content)
+            await app.workers.wait_for_complete()
+            assert session.dialect == app.editor.dialect == "sqlite"
+            assert any(table.name == '"main"."customer"' for table in session.schema.tables)
+            if not app.query_one("#explorer-slot").display:
+                await pilot.press("alt+1")
+            app.query_one("#explorer-tabs", TabbedContent).active = "tab-schema"
+            await pilot.pause()
+            tree = app.query_one("#schema-tree", Tree)
+            assert tree.is_on_screen
+            customer = next(node for node in tree.root.children
+                            if node.data and node.data.get("name") == '"main"."customer"')
+            customer.expand()
+            await pilot.pause()
+            assert any(node.data and node.data.get("name") == "customer_id" for node in customer.children)
 
     asyncio.run(scenario())
     assert SettingsStore(state).document["setup_guide"] == "completed"
