@@ -30,7 +30,7 @@ from .query_editor import QueryTextArea
 from .session import Session
 
 ACTIONS: tuple[tuple[str, str, str], ...] = (
-    ("Run", "ctrl+enter · execute the document", "run"),
+    ("Run", "ctrl+enter · execute selected SQL/Jinja or the document, never build a model", "run"),
     ("Run statement at caret", "execute just this native SQL statement", "run-statement"),
     ("Explain query", "inspect a PostgreSQL plan without running the query", "explain"),
     ("Import actual plan", "inspect local PostgreSQL plan JSON", "import-plan"),

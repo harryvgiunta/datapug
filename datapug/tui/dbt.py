@@ -157,7 +157,8 @@ class DbtRunScreen(DbtDialog):
 
     BINDINGS = [
         Binding("f8", "cancel", "Cancel dbt", show=False),
-        Binding("ctrl+enter", "submit_run", "Run dbt", show=False),
+        Binding("ctrl+enter", "query_shortcut", show=False, priority=True),
+        Binding("ctrl+shift+enter", "submit_run", "Run dbt", show=False, priority=True),
         Binding("ctrl+r", "rerun", "Rerun selection", show=False),
         Binding("ctrl+g", "investigate", "Investigate test", show=False),
     ]
@@ -170,6 +171,11 @@ class DbtRunScreen(DbtDialog):
     """
     _PAGE_SIZE = 60
     _FAILURES = {"error", "fail", "failed", "runtime error", "runtime_error"}
+    _CHECKING = "Checking the project and workspace target…"
+    _RUNNING = "Running dbt… (Esc or F8 cancels)"
+    _FAILED = "dbt could not run"
+    _CANCELLING = "Cancelling dbt…"
+    _CANCELLED = "dbt cancelled · changes already committed may remain."
 
     def __init__(self, prepare: Callable[[str], DbtRun] | None, *, sql_source: str,
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
@@ -213,10 +219,11 @@ class DbtRunScreen(DbtDialog):
             with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
                 if self._run_label:
                     yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True,
-                                 disabled=self._model_guard is not None)
+                                 disabled=self._model_guard is not None, tooltip="Confirm dbt command · Ctrl+Shift+Enter")
                 yield Button("Cancel", id="dbt-run-dismiss", variant="primary", compact=True)
                 if self._approval is not None:
-                    approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True)
+                    approve = Button("Compile", id="dbt-approve-compile", variant="primary", compact=True,
+                                     tooltip="Confirm compilation · Ctrl+Shift+Enter")
                     approve.display = False
                     yield approve
                 rerun = Button("Rerun (Ctrl+R)", id="dbt-run-rerun", compact=True,
@@ -265,12 +272,20 @@ class DbtRunScreen(DbtDialog):
 
     def _start(self) -> None:
         if self._prepare is not None:
-            self._message("Checking the project and workspace target…")
+            self._message(self._CHECKING)
             self._execution = asyncio.create_task(self._run(self._prepare, self._vars_override))
             self._execution.add_done_callback(self._finished)
 
+    def action_query_shortcut(self) -> None:
+        """Consume the editor query shortcut without activating a focused dbt button."""
+        return
+
     @on(Button.Pressed, "#dbt-run-start")
     def action_submit_run(self) -> None:
+        if self._approval is not None:
+            if self._prepared is not None:
+                self._approve_compile()
+            return
         if not self._run_label or self._execution is not None or self._selection is not None:
             return
         if self._model_guard is not None and (self._reviewed is None or not self._model_guard()):
@@ -333,10 +348,10 @@ class DbtRunScreen(DbtDialog):
                 approve.display = True
                 await self._approval.wait()
                 approve.display = False
-            self._message("Running dbt… (Esc or F8 cancels)")
+            self._message(self._RUNNING)
             return self._outcome(run, await run.execute(self._progress))
         except DbtError as exc:
-            return DbtRunSelection(self._prepared, None, f"dbt could not run · {exc}")
+            return DbtRunSelection(self._prepared, None, f"{self._FAILED} · {exc}")
         except OSError:
             return DbtRunSelection(self._prepared, None, "Could not access the dbt project files. Check permissions.")
 
@@ -348,7 +363,7 @@ class DbtRunScreen(DbtDialog):
         if self._execution is not task or not self.app.is_running or not self.is_mounted:
             return
         self._execution = None
-        selection = (DbtRunSelection(self._prepared, None, "dbt cancelled · changes already committed may remain.")
+        selection = (DbtRunSelection(self._prepared, None, self._CANCELLED)
                      if task.cancelled() else task.result())
         run, result = selection.run, selection.result
         if (self._auto_close and self.app.screen is self and run and result and result.exit_code == 0
@@ -461,7 +476,7 @@ class DbtRunScreen(DbtDialog):
         elif self._approval is not None and not self._approval.is_set():
             self.dismiss(None)
         elif not task.done() and not task.cancelling():
-            self._message("Cancelling dbt…")
+            self._message(self._CANCELLING)
             self.query_one("#dbt-run-dismiss", Button).disabled = True
             task.cancel()
 
@@ -471,6 +486,63 @@ class DbtRunScreen(DbtDialog):
             if not task.done() and not task.cancelling():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+class SqlQueryScreen(DbtRunScreen, inherit_bindings=False):
+    """Execute editor SQL through dbt show, without any saved-model command controls."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel SQL query"),
+        Binding("f8", "cancel", "Cancel SQL query", show=False),
+        Binding("ctrl+enter", "query_shortcut", show=False, priority=True),
+        Binding("ctrl+shift+enter", "query_shortcut", show=False, priority=True),
+    ]
+    _CHECKING = "Checking the SQL query target…"
+    _RUNNING = "Running SQL query… (Esc or F8 cancels)"
+    _FAILED = "SQL query could not run"
+    _CANCELLING = "Cancelling SQL query…"
+    _CANCELLED = "SQL query cancelled."
+
+    def __init__(self, prepare: Callable[[str], DbtRun], *, sql_source: str, vars_override: str = "") -> None:
+        super().__init__(prepare, sql_source=sql_source, vars_override=vars_override,
+                         auto_close=True, can_rerun=False)
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static("SQL query · editor SQL / selection", id="sql-query-title")
+            yield Static("", id="dbt-run-target", markup=False)
+            yield Static("Runs SQL on the configured dbt target using dbt show. No models are run or built.",
+                         markup=False)
+            yield Static(self._CHECKING, id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
+                yield Button("Cancel query", id="dbt-run-dismiss", variant="primary", compact=True)
+
+    def _show_command(self, run: DbtRun) -> None:
+        target = (f"{run.target.profile} / {run.target.name} · {run.target.destination}" if run.target
+                  else "Not resolved from project profiles")
+        variables = "\nPer-query variable overrides applied" if run.vars_override else ""
+        self.query_one("#dbt-run-target", Static).update(
+            f"SQL query target: {target}\nTransport: dbt show · {run.runtime.label}\n"
+            f"Project context: {run.root}{variables}")
+
+    def _progress(self, text: str) -> None:
+        if text:
+            super()._progress(f"Running SQL query · {text} (Esc or F8 cancels)")
+
+    @staticmethod
+    def _outcome(run: DbtRun, result: DbtRunResult) -> DbtRunSelection:
+        succeeded = result.exit_code == 0 and result.preview_available
+        summary = "SQL query completed" if succeeded else "SQL query failed"
+        return DbtRunSelection(run, result, f"{summary} · {result.message or f'exit {result.exit_code}'}")
+
+    def _show_result(self, selection: DbtRunSelection) -> None:
+        self._selection = selection
+        self._message(f"{selection.message}\nClose to edit the SQL and run it again with Ctrl+Enter.")
+        button = self.query_one("#dbt-run-dismiss", Button)
+        button.label = "Close"
+        button.disabled = False
+        if self.app.screen is self:
+            button.focus()
 
 
 class DBTScreen(DbtDialog):

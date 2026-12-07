@@ -13,7 +13,7 @@ After the last page closes, the editor shows **No files open**, even if you swit
 
 ## Keep or close a result
 
-1. Run a batch with **Ctrl+Enter** or **F5**. Each statement gets a tab (**Results 1**, **Results 2**, …) with its row count and timing after a successful run. You can select cells, copy them or export results as CSV.
+1. Run a native SQL batch with **Ctrl+Enter** or **F5**. Each statement gets a tab (**Results 1**, **Results 2**, …) with its row count and timing after a successful run. You can select cells, copy them or export results as CSV. In a project-only SQLite workspace, use **Ctrl+Enter** to preview the query without building a model; **F5** performs the selected toolbar action.
 2. Use **Pin** before running again to keep a result. On **Results 1**, Pin creates a separate snapshot; on another result, it keeps that tab. Look for **◆**. The next run replaces unpinned results.
 3. To remove just the selected tab, choose **Close** or press **Ctrl+W**, including on **Results 1**. To hide the whole output *without losing tabs*, click **[x]** or press **Esc** with results focused. Esc clears a grid selection first. Type `\results` in the editor to reopen output.
 
@@ -36,10 +36,11 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | Keys | Action |
 | --- | --- |
 | **Ctrl+K** or **F6** | Preview expanded SQL without executing it. |
-| **Ctrl+Enter** or **F5** | Run SQL; reads are paged by default. |
+| **Ctrl+Enter** | Run selected SQL/Jinja or the whole draft, regardless of toolbar mode; reads are paged on native sources. Sends chat when its composer is focused, or previews a function in the function editor. |
+| **F5** | Run SQL on a native source, preview the function in its editor, or run the selected toolbar action in a project-only SQLite workspace. |
 | **Shift+Enter** in a dbt singular SQL test | Preview the selected query or the whole test on its dbt target; show rows in Results without building models. |
 | **Shift+F5** | Run one guarded read-only statement. |
-| **Ctrl+Shift+Enter** | Run the native statement at the caret. |
+| **Ctrl+Shift+Enter** | Run the selected toolbar action, exactly like clicking **Run**; select a dbt run, build, test or compile mode explicitly. |
 | **Ctrl+Shift+F5** | Request native execution instead of guarded paging. |
 | **F8** / **Shift+F8** | Cancel a connection or running query / revisit the latest query error in an unchanged draft. |
 | **Ctrl+Right** / **Ctrl+Left** | Fetch the next / previous page in a result grid. |

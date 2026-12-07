@@ -78,7 +78,7 @@ from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_group
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
 from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRemoveProjectScreen,
                   DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
-                  DbtTestScreen, DbtVarsScreen)
+                  DbtTestScreen, DbtVarsScreen, SqlQueryScreen)
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -358,8 +358,8 @@ class DataPugApp(App):
         Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False),
         Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False),
         Binding("alt+3", "runs", "Runs", priority=True, show=False),
-        Binding("ctrl+enter", "run_or_chat", "Run", priority=True),
-        Binding("f5", "run", "Run", priority=True, show=False),
+        Binding("ctrl+enter", "run_or_chat", "Run SQL / send chat", priority=True),
+        Binding("f5", "run_default", "Run", priority=True, show=False),
         Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False),
         Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action (dbt runner)", priority=True),
         Binding("shift+f5", "run(True)", "Read-only page", priority=True),
@@ -459,6 +459,10 @@ class DataPugApp(App):
         self._workspace_outputs: dict[str, tuple[RunOutcome | None, str, bool]] = {}
 
     def get_driver_class(self) -> type[Driver]:
+        if os.name == "nt" and constants.DRIVER is None:
+            from .windows import DataPugWindowsDriver
+
+            return DataPugWindowsDriver
         if os.name == "posix" and constants.DRIVER is None and (
             os.environ.get("TERM_PROGRAM", "").casefold() == "ghostty"
             or os.environ.get("TERM") == "xterm-ghostty"
@@ -1944,8 +1948,12 @@ class DataPugApp(App):
                 isinstance(widget, ConversationTabs) for widget in (focused, *focused.ancestors)
             )
             return not self._modal_open() and not in_conversations
-        if action == "run_or_chat" and self._workspace_ready and not self._modal_open():
-            return not self.query_one(AssistantSlot).has_focus_within or self.ai_panel.has_focus_within
+        if action == "run_or_chat":
+            return (self._workspace_ready and not self._modal_open()
+                    and (not self.query_one(AssistantSlot).has_focus_within or self.ai_panel.has_focus_within))
+        if action in {"run", "run_default"}:
+            return (self._workspace_ready and not self._modal_open()
+                    and not self.query_one(AssistantSlot).has_focus_within)
         if action == "delete_function":
             return self.function_mode and not self._modal_open() and self.function_editor.has_focus_within
         if action == "preview_function":
@@ -1999,14 +2007,21 @@ class DataPugApp(App):
     def action_run_or_chat(self) -> None:
         """Send focused chat, otherwise execute editor SQL independently of Run mode."""
         if self._modal_open():
-            raise SkipAction()
+            return
         focused = self.screen.focused
         if focused is not None:
             for widget in (focused, *focused.ancestors):
                 if isinstance(widget, AIPanel):
                     widget.action_send()
                     return
-        self.action_run(editor_sql=True)
+        self.action_run()
+
+    def action_run_default(self) -> None:
+        """Preserve F5's workspace behavior without changing query entry points."""
+        if self._sqlite_project and not self.function_mode:
+            self.action_run_selected()
+        else:
+            self.action_run()
 
     @on(Button.Pressed, "#run-query")
     def action_run_selected(self) -> None:
@@ -2084,17 +2099,15 @@ class DataPugApp(App):
         if not self.function_mode and self.editor.file_format == "sql":
             self.action_run(at_caret=True)
 
-    def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False, editor_sql: bool = False) -> None:
-        """Capture this submission and reserve the session before dispatching it."""
+    def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False) -> None:
+        """Execute editor SQL/Jinja only; toolbar actions have a separate dispatcher."""
         if self._modal_open() or self.query_one(AssistantSlot).has_focus_within:
             return
         if self.function_mode:
             if paged_read is None:
                 self.function_editor.action_preview()
             return
-        if not self._document_identity:
-            return
-        if editor_sql and not self._can_query_workspace():
+        if not self._can_query_workspace():
             return
         picker = self.query_one("#source-select", Select)
         if picker.expanded:
@@ -2104,18 +2117,8 @@ class DataPugApp(App):
         if self._sqlite_project:
             if paged_read is not None:
                 self._set_status("Native Run needs a native connection. Use Preview SQL on the SQLite dbt target.")
-            elif editor_sql or at_caret or (self.editor.file_format == "sql" and not self.editor.selection.is_empty):
-                self._preview_dbt_query(self._opened_singular_test(), at_caret=at_caret)
             else:
-                modes = self._query_modes()
-                mode = self.query_one(RunMode)
-                if ("dbt-build-test" in modes and mode.modes == modes and mode.selection in modes
-                        and mode.context == (self._workspace_key, self._document_identity)):
-                    self._run_dbt_mode(mode.selection)
-                else:
-                    self._run_dbt_mode(modes[0])
-            return
-        if not self._can_query_workspace():
+                self._preview_dbt_query(self._opened_singular_test(), at_caret=at_caret)
             return
         if self._workspace_key.startswith("dbt:"):
             if self._project_link_available:
@@ -3470,7 +3473,7 @@ class DataPugApp(App):
 
     def _show_dbt_run(self, prepare: Callable[[str], DbtRun], *,
                       accept: Callable[[DbtRun, DbtRunResult], None] | None = None, compile_reason: str = "",
-                      run_label: str = "", vars_override: str = "") -> None:
+                      run_label: str = "", vars_override: str = "", query_preview: bool = False) -> None:
         """Explicit compile/preview/setup flow. Materializing commands belong to Runs."""
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -3505,9 +3508,13 @@ class DataPugApp(App):
                 accept(run, result)
 
         self.palette.close()
-        self.push_screen(DbtRunScreen(checked, sql_source=self.session.native_destination(),
-                                      auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
-                                      run_label=run_label, vars_override=vars_override), closed)
+        if query_preview:
+            screen = SqlQueryScreen(checked, sql_source=self.session.native_destination(), vars_override=vars_override)
+        else:
+            screen = DbtRunScreen(checked, sql_source=self.session.native_destination(),
+                                  auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
+                                  run_label=run_label, vars_override=vars_override)
+        self.push_screen(screen, closed)
 
     def _launch_dbt(self, prepare: Callable[[str], DbtRun], *, label: str,
                     vars_override: str = "",
@@ -3888,6 +3895,9 @@ class DataPugApp(App):
         except (DbtError, SqlError) as exc:
             self._set_status(f"Not executed · {exc}")
             return
+        # Finish pending autosave before dbt snapshots the saved source revision.
+        # The submitted SQL remains the captured draft, even if saving conflicts.
+        self._flush_workspace()
         home = self.session.dbt_project_dir
         path = test_path or (self._dbt_query_path if self.is_dbt_model(self._dbt_query_path) else "")
         settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -3960,7 +3970,7 @@ class DataPugApp(App):
             self.workspace_layout.show_output()
             self._set_status(status)
 
-        self._show_dbt_run(prepare, accept=previewed, vars_override=vars_override)
+        self._show_dbt_run(prepare, accept=previewed, vars_override=vars_override, query_preview=True)
 
     def _dbt_workspace_settings(self, *, source_key: str | None = None,
                                 bookmark: dict[str, str] | None = None, **changes) -> bool:
