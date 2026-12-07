@@ -169,6 +169,74 @@ async def test_late_page_cannot_replace_closed_or_frozen_result(d1_source, d1_ha
 
 
 @async_test
+async def test_copy_live_result_error_then_clear_without_reusing_old_diagnostic(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(130, 45)) as pilot:
+        # DuckDB's native conversion exception quotes this rejected input.
+        rejected = "test-only-private-value"
+        app.editor.load_text(f"SELECT CAST('{rejected}' AS INTEGER)")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        grid = app.query_one("#results-table", ResultsTable)
+        error = content(app, "#results-error")
+        assert not grid.row_count and "Invalid input" in error and rejected not in error
+        await pilot.click("#results-copy")
+        assert app.clipboard == error
+
+        # Successful preview clears the displayed error but does not rerun the SQL.
+        app.editor.load_text("SELECT 41")
+        app.editor.focus()
+        await pilot.press("ctrl+k")
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        await pilot.click(tabs.get_tab("tab-results"))
+        assert not content(app, "#results-error") and not grid.row_count
+        app.copy_to_clipboard("keep clipboard")
+        grid.focus()
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "keep clipboard"
+
+        app.editor.load_text("SELECT 41 AS n WHERE false")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        assert grid.raw_columns == ("n",) and not grid.row_count
+        await pilot.click("#results-copy")
+        assert app.clipboard == "keep clipboard"
+
+
+@async_test
+async def test_copy_statement_error_stays_with_pinned_tab_after_new_run(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(130, 45)) as pilot:
+        app.editor.load_text("SELECT 41; SELECT missing_column FROM data")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        tabs = app.query_one("#result-tabs", TabbedContent)
+        failed = tabs.active
+        pane = tabs.get_pane(failed)
+        grid = pane.query_one(ResultsTable)
+        error = content(pane, ".data-error")
+        assert not grid.row_count and "statement 2" in error.lower() and "Column does not exist" in error
+        grid.focus()
+        await pilot.press("ctrl+c")
+        assert app.clipboard == error
+        await pilot.click("#results-pin")
+
+        app.editor.load_text("SELECT 42")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        assert tabs.active == "tab-results" and not content(app, "#results-error")
+        await pilot.click("#results-copy")
+        assert app.clipboard == "42"
+        await pilot.click(tabs.get_tab(failed))
+        grid.focus()
+        await pilot.press("super+c")
+        assert app.clipboard == error
+        app.copy_to_clipboard("replace me")
+        await pilot.click("#results-copy")
+        assert app.clipboard == error
+
+
+@async_test
 async def test_duckdb_typed_cells_survive_clipboard_and_csv_without_display_coercion(tmp_path, parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     query = """SELECT '🧪界,"quoted"' || chr(9) || chr(10) AS label,

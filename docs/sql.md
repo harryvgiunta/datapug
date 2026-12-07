@@ -57,6 +57,8 @@ The footer's **Char**, line and column positions start at 1. Tabs and line endin
 2. For repeatable ordering, use a unique `ORDER BY`. Pages are not a snapshot: concurrent changes can shift rows. A small page does not make a sort, aggregate or deep offset cheap.
 3. To find text, focus the grid and press **Ctrl+F**. **F3** and **Shift+F3** move between matching cells in the current buffer; they do not fetch another page.
 
+When a Results tab shows an error instead of rows, **Copy** copies the full displayed error. An empty result without an error leaves the clipboard unchanged.
+
 | To take data out | Choose |
 | --- | --- |
 | Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. **Alt+Left/Right** resizes the focused column; copying and exporting keep the full value. |

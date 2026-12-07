@@ -24,7 +24,7 @@ from textual.content import Text
 from textual.coordinate import Coordinate
 from textual.geometry import Size
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Select, Static, Tree
+from textual.widgets import Button, DataTable, Input, Select, Static, TabPane, Tree
 
 from .plans import ESTIMATES, KEYS, QUALS, PlanComparison, PlanSnapshot
 from .session import ResultPage, RunOutcome, Session
@@ -537,7 +537,14 @@ class ResultsTable(DataTable):
 
     def action_copy_selection(self) -> None:
         if not self.raw_columns or not self.raw_rows:
-            self.app.notify("No buffered result rows to copy.", severity="warning")
+            # SQL preview can replace or clear the live pane's error without replacing its grid.
+            pane = self.parent
+            error = pane.query_one_optional("#results-error, .data-error", Static) if isinstance(pane, TabPane) else None
+            if error is not None and error.content:
+                self.app.copy_to_clipboard(str(error.content))
+                self.app.notify("Copied result error.")
+            else:
+                self.app.notify("No buffered result rows to copy.", severity="warning")
             return
         rows, columns = self._selected_indices()
         if len(rows) == 1 and len(columns) == 1:
