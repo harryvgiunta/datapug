@@ -668,7 +668,9 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkey
             await select(tree, pilot, ("file", "models/current.sql"))
             model.write_text("select 5\n", newline="\n")  # External edit after opening the model.
             app.editor.load_text("select 4\n")
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            async with asyncio.timeout(5):
+                while app.session.workspace["document"] != "select 4\n":
+                    await pilot.pause(.02)
             assert model.read_text() == "select 5\n"
             assert app.editor.text == "select 4\n"
             assert str(app.query_one("#dbt-file-state", Static).content) == "Draft"
@@ -683,8 +685,10 @@ def test_git_diff_and_external_edit_do_not_overwrite_disk(tmp_path, repo, monkey
             await select(tree, pilot, ("action", "reload"))
             assert app.editor.text == "select 5\n"
             app.editor.action_undo()
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
-            assert model.read_text() == "select 4\n"
+            assert app.editor.text == "select 4\n"
+            async with asyncio.timeout(5):
+                while model.read_text() != "select 4\n":
+                    await pilot.pause(.02)
 
     asyncio.run(scenario())
     assert not caller_index.exists()
