@@ -7,8 +7,10 @@ import sys
 
 # Each matching rule adds a small representative suite; exact module tests also run.
 RULES = {
-    'datapug/cli.py': ('cli_exit', 'opening', 'pgtui_migration', 'upgrade'),
+    'datapug/cli.py': ('cli_exit', 'opening', 'pgtui_migration', 'upgrade', 'startup_updates'),
     'datapug/__main__.py': ('cli_exit', 'upgrade'),
+    'datapug/_terminal.py': ('startup_updates', 'cli_exit'),
+    'datapug/update_check.py': ('update_check', 'startup_updates'),
     'datapug/completion/*': ('completion_candidates', 'completion_scopes', 'completion_live_popup'),
     'datapug/tui/*completion*': ('completion_tui', 'dbt_sql_completion'),
     'datapug/tui/palette.py': ('completion_live_popup', 'native_palette_matrix'),

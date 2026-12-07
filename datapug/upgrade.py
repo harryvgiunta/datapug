@@ -41,10 +41,16 @@ def _tool_bin(tool: dict, prefix: Path) -> Path:
     return bin_dir
 
 
-def _tool_environment(prefix: Path, root: Path | None) -> dict[str, str] | None:
+def _installation(prefix: Path, root: Path | None) -> tuple[dict[str, str] | None, dict | None]:
+    """Identify the exact installation native upgrade will mutate, including its requirement."""
     receipt = prefix / 'uv-receipt.toml'
     if not receipt.exists():
-        return None
+        config = prefix / 'pyvenv.cfg'
+        if (root is None or prefix != root / '.venv' or not config.is_file() or not any(
+                line.startswith('uv = ') for line in config.read_text(encoding='utf-8').splitlines())):
+            raise _Unsupported('Cannot identify this installation as a DataPug uv tool or its checkout uv '
+                               'environment. Use the original installer to update it.')
+        return None, None
     if prefix.name != 'datapug':
         raise _Unsupported('DataPug is part of a different uv tool. Update it through that tool instead.')
     try:
@@ -72,7 +78,7 @@ def _tool_environment(prefix: Path, root: Path | None) -> dict[str, str] | None:
         bin_dir = _tool_bin(tool, prefix)
     except (KeyError, IndexError, TypeError, tomllib.TOMLDecodeError):
         raise _Unsupported('Cannot read the running uv tool receipt. Repair it with the original installer.') from None
-    return {'UV_TOOL_DIR': str(prefix.parent), 'UV_TOOL_BIN_DIR': str(bin_dir)}
+    return {'UV_TOOL_DIR': str(prefix.parent), 'UV_TOOL_BIN_DIR': str(bin_dir)}, requirement
 
 
 @contextmanager
@@ -122,13 +128,7 @@ def upgrade() -> int:
     root = checkout_root()
     prefix = Path(sys.prefix).resolve()
     try:
-        tool_env = _tool_environment(prefix, root)
-        if tool_env is None and (root is None or prefix != root / '.venv'
-                                 or not (prefix / 'pyvenv.cfg').is_file()
-                                 or not any(line.startswith('uv = ') for line in
-                                            (prefix / 'pyvenv.cfg').read_text(encoding='utf-8').splitlines())):
-            raise _Unsupported('Cannot identify this installation as a DataPug uv tool or its checkout uv '
-                               'environment. Use the original installer to update it.')
+        tool_env, _ = _installation(prefix, root)
     except (OSError, ValueError) as exc:
         print(str(exc) if isinstance(exc, (OSError, _Unsupported)) else
               'Cannot identify this installation. Repair it with the original installer.', file=sys.stderr)

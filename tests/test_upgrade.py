@@ -213,7 +213,7 @@ def test_checkout_failure_propagates_without_fallback(tmp_path, monkeypatch, cap
     monkeypatch.setattr(updater, 'path_executable', lambda _: 'uv')
     monkeypatch.setattr(updater, 'checkout_root', lambda: root)
     if failure == 'editable-tool':
-        monkeypatch.setattr(updater, '_tool_environment', lambda *args: {'UV_TOOL_DIR': str(tmp_path / 'tools')})
+        monkeypatch.setattr(updater, '_installation', lambda *args: ({'UV_TOOL_DIR': str(tmp_path / 'tools')}, {}))
     else:
         prefix = root / '.venv'
         prefix.mkdir()

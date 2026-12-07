@@ -189,6 +189,7 @@ def _settings(value: object) -> dict:
         "completion_qualify_columns": True,
         "entry_screen": True,
         "setup_guide": "",
+        "update_mode": "notify",
         "theme": DEFAULT_THEME,
         "panes": {"results": True, "sql": True, "history": True, "schema": True, "ai": False},
         "pane_sizes": {"explorer": 36, "ai": 44, "editor": 22},
@@ -220,6 +221,8 @@ def _settings(value: object) -> dict:
         raise ValueError("entry_screen must be a boolean")
     if document["setup_guide"] not in ("", "skipped", "completed"):
         raise ValueError("setup_guide must be empty, skipped or completed")
+    if document["update_mode"] not in ("off", "notify", "auto"):
+        raise ValueError("update_mode must be off, notify or auto")
     if not isinstance(document["theme"], str) or document["theme"] not in THEMES:
         raise ValueError("Choose a supported theme from Settings → Theme.")
     if type(document["ai_auto_accept"]) is not bool:
@@ -706,6 +709,13 @@ class SettingsStore(_CredentialStore):
                 if reference is not None and value is None:
                     self.missing_ai_credentials.setdefault(profile["id"], set()).add(secret)
         self.document = runtime
+
+    def matches_saved_snapshot(self) -> bool:
+        """Compare the saved settings bytes without loading provider credentials."""
+        try:
+            return self._snapshot is not None and self._read() == self._snapshot
+        except (OSError, ValueError):
+            return False
 
     @property
     def ai_credentials_missing(self) -> bool:

@@ -403,10 +403,13 @@ class DataPugApp(App):
     ]
 
     def __init__(self, session: Session | None = None, *, show_opening: bool = False,
-                 start_setup: bool = False, **kwargs) -> None:
+                 start_setup: bool = False, startup_updates: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session if session is not None else Session()
         self._guide_on_startup = start_setup or (show_opening and self.session.offer_setup_guide)
+        self._startup_updates = startup_updates and not self._guide_on_startup
+        self._update_ticket: str | None = None
+        self._update_check_task: asyncio.Task[None] | None = None
         self._opening = PugSplash() if show_opening and self.session.entry_screen else None
         self.update_keymap(self.session.completion_keys)
         for theme in CUSTOM_THEMES:
@@ -727,6 +730,26 @@ class DataPugApp(App):
         else:
             self.call_after_refresh(self._restore_startup_view)
         self.set_interval(1, self._check_dbt_compile_view)
+        if self._startup_updates and self.session.update_mode != "off":
+            self._update_check_task = asyncio.create_task(self._probe_startup_update())
+
+    async def _probe_startup_update(self) -> None:
+        from datapug.update_check import available_update
+
+        ticket = await available_update()
+        mode = self.session.update_mode
+        if not ticket or mode == "off" or self._closing or self.return_code is not None:
+            return
+        self._update_ticket = ticket
+        message = ("The update is scheduled for when you quit." if mode == "auto"
+                   else "Close DataPug and run `datapug upgrade` to install it.")
+        self.notify(message, title="DataPug update available", timeout=12)
+
+    def update_on_exit(self) -> str | None:
+        if (self._update_ticket and self.return_code == 0 and not self._autosave_error
+                and not self.session.workspace_error and self.session.auto_update_authorized()):
+            return self._update_ticket
+        return None
 
     def _dismiss_opening(self) -> None:
         if self._opening is not None:
@@ -757,6 +780,9 @@ class DataPugApp(App):
 
     async def on_unmount(self) -> None:
         self._closing = True
+        if self._update_check_task is not None:
+            self._update_check_task.cancel()
+            await asyncio.gather(self._update_check_task, return_exceptions=True)
         self._running_query = None
         self._query_runner.close()
         if (task := self._dbt_query_task) is not None:

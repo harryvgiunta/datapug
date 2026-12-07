@@ -24,6 +24,7 @@ from os.path import normcase
 from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
+from types import EllipsisType
 from typing import TextIO
 from uuid import uuid4
 
@@ -792,6 +793,15 @@ class Session:
         return self._settings.document["setup_guide"]
 
     @property
+    def update_mode(self) -> str:
+        """Disable startup checks if the saved update preference could not be read."""
+        return "off" if self._settings.error else self._settings.document["update_mode"]
+
+    def auto_update_authorized(self) -> bool:
+        """A queued update needs explicit consent that is still current at exit."""
+        return self.update_mode == "auto" and self._settings.matches_saved_snapshot()
+
+    @property
     def completion_keys(self) -> dict[str, str]:
         """The effective IntelliSense shortcuts, independent of the workspace."""
         return dict(self._settings.document["completion_keys"])
@@ -910,6 +920,7 @@ class Session:
         value_cache_limit: int | None = None,
         entry_screen: bool | None = None,
         setup_guide: str | None = None,
+        update_mode: str | EllipsisType = ...,
         theme: str | None = None,
         formatting: dict[str, FormattingProfile] | None = None,
         remember_ai_key: bool | None = None,
@@ -934,6 +945,8 @@ class Session:
             document["entry_screen"] = entry_screen
         if setup_guide is not None:
             document["setup_guide"] = setup_guide
+        if update_mode is not ...:
+            document["update_mode"] = update_mode
         if theme is not None:
             document["theme"] = theme
         if formatting is not None:

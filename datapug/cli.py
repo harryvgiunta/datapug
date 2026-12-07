@@ -41,21 +41,34 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.apply or args.connections_only:
         parser.error("--apply and --connections-only require --migrate-from-pgtui.")
+    if args.setup and args.project is not None:
+        parser.error("Use --setup without a project directory to open the setup guide.")
+    if sys.stdin is not None and sys.stdin.isatty() and sys.stdout is not None and sys.stdout.isatty():
+        from ._terminal import run_terminal
+
+        status = run_terminal(args.project, setup=args.setup)
+    else:
+        status, _ = _open_workspace(args.project, setup=args.setup, startup_updates=False)
+    if status:
+        parser.exit(status)
+
+
+def _open_workspace(project: str | None, *, setup: bool, startup_updates: bool) -> tuple[int, str | None]:
     dbt_root = None
-    if args.project is not None:
-        if args.setup:
-            parser.error("Use --setup without a project directory to open the setup guide.")
+    if project is not None:
         from .dbt import DbtError
         from .dbt_run import discover_dbt_project
 
         try:
-            dbt_root = discover_dbt_project(args.project)
+            dbt_root = discover_dbt_project(project)
         except DbtError as exc:
-            parser.error(str(exc))
+            argparse.ArgumentParser(prog="datapug").error(str(exc))
 
     from .tui.app import DataPugApp
     from .tui.session import Session
 
     session = Session(dbt_root=dbt_root)
-    interactive = dbt_root is None and sys.stdout is not None and sys.stdout.isatty()
-    DataPugApp(session, show_opening=interactive, start_setup=args.setup).run()
+    opening = dbt_root is None and sys.stdout is not None and sys.stdout.isatty()
+    app = DataPugApp(session, show_opening=opening, start_setup=setup, startup_updates=startup_updates)
+    app.run()
+    return app.return_code or 0, app.update_on_exit()

@@ -15,7 +15,7 @@ datapug .
 
 No project yet? Run `datapug --setup` and choose **Choose example project → sqlite (no docker required)**. The [Pagila example](docs/examples.md#sqlite-dbt-example) needs no Docker or database credentials. To open DataPug without a project, run `datapug` without the dot.
 
-To update, close DataPug and run [`datapug upgrade`](docs/install.md#upgrade-datapug).
+DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
 
 ## What do you want to do?
 
