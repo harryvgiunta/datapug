@@ -4,7 +4,8 @@ import asyncio
 import pytest
 from textual import events
 
-from datapug.tui.app import DataPugApp, main
+from datapug.cli import main
+from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from datapug.tui.setup_guide import SetupGuide
 from datapug.tui.splash import PugSplash

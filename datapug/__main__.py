@@ -1,6 +1,6 @@
-"""`python -m datapug` opens the data IDE in this terminal."""
+"""Run the DataPug CLI with `python -m datapug`."""
 
-from .tui.app import main
+from .cli import main
 
 if __name__ == "__main__":
     main()

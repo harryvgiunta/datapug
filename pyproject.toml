@@ -35,7 +35,7 @@ Issues = "https://github.com/harryvgiunta/datapug/issues"
 Contributing = "https://github.com/harryvgiunta/datapug/blob/main/CONTRIBUTING.md"
 
 [project.scripts]
-datapug = "datapug.tui.app:main"
+datapug = "datapug.cli:main"
 
 [dependency-groups]
 dev = [

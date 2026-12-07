@@ -5,17 +5,14 @@ SQL expansion belongs to datapug.sql; the selected native engine owns grammar.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
-import sys
 from time import monotonic
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
-from importlib.metadata import version
 from threading import Event
 from pathlib import Path
 from typing import TypeVar
@@ -61,7 +58,7 @@ from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_rename import DbtRenamePlan
 from datapug.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
-                             discover_dbt_project, prepare_dbt_query_preview, prepare_dbt_run)
+                             prepare_dbt_query_preview, prepare_dbt_run)
 from datapug.dbt_source_edits import validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
@@ -5691,40 +5688,4 @@ class DataPugApp(App):
                     break
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Open one native SQL session or an explicitly selected local dbt project."""
-    parser = argparse.ArgumentParser(prog="datapug")
-    parser.add_argument("--version", action="version", version=f"DataPug {version('datapug')}")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--setup", action="store_true", help="Open the interactive setup guide, even on an existing installation")
-    mode.add_argument("--migrate-from-pgtui", nargs="?", const="", metavar="DIR",
-                      help="Preview importing PGTUI connections, dbt settings and AI providers (default: PGTUI_DATA_DIR or ~/.pgtui)")
-    parser.add_argument("--apply", action="store_true", help="Import the previewed configuration and remembered credentials")
-    parser.add_argument("--connections-only", action="store_true", help="Import only connections and Parquet bookmarks; skip dbt and AI settings")
-    parser.add_argument("project", nargs="?", help="Open a dbt project directory (or a subdirectory)")
-    args = parser.parse_args(argv)
-    if args.migrate_from_pgtui is not None:
-        from datapug.migration import MigrationError, migrate_from_pgtui
-        if args.project is not None:
-            parser.error("Migration cannot be combined with opening a dbt project.")
-        try:
-            print(migrate_from_pgtui(args.migrate_from_pgtui, apply=args.apply, connections_only=args.connections_only))
-        except MigrationError as exc:
-            parser.exit(1, f"datapug: {exc}\n")
-        return
-    if args.apply or args.connections_only:
-        parser.error("--apply and --connections-only require --migrate-from-pgtui.")
-    dbt_root = None
-    if args.project is not None:
-        if args.setup:
-            parser.error("Use --setup without a project directory to open the setup guide.")
-        try:
-            dbt_root = discover_dbt_project(args.project)
-        except DbtError as exc:
-            parser.error(str(exc))
-    session = Session(dbt_root=dbt_root)
-    interactive = dbt_root is None and sys.stdout is not None and sys.stdout.isatty()
-    DataPugApp(session, show_opening=interactive, start_setup=args.setup).run()
-
-
-__all__ = ["DataPugApp", "main"]
+__all__ = ["DataPugApp"]

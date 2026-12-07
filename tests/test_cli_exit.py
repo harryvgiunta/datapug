@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from textual.widgets import TabbedContent, Tree
 
-from datapug.tui.app import DataPugApp, main
+from datapug.cli import main
+from datapug.tui.app import DataPugApp
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import tree_node
 
@@ -19,6 +20,8 @@ from tests.test_dbt_workspace import tree_node
     (['--migrate-from-pgtui', 'legacy', 'project'], 2, 'cannot be combined'),
     (['--unknown-option'], 2, 'unrecognized arguments: --unknown-option'),
     (['one', 'surplus-project'], 2, 'unrecognized arguments: surplus-project'),
+    (['upgrade', 'project'], 2, 'unrecognized arguments: project'),
+    (['upgrade', '--setup'], 2, 'unrecognized arguments: --setup'),
 ])
 def test_noninteractive_exit_preserves_state(argv, code, message, capsys, monkeypatch):
     monkeypatch.setattr(DataPugApp, 'run', lambda app: pytest.fail('an informational or invalid invocation opened the UI'))
@@ -42,7 +45,7 @@ def test_help_describes_launch_modes_without_creating_state(flag, capsys, monkey
     assert exit_info.value.code == 0
     output = capsys.readouterr()
     assert not output.err and output.out.startswith('usage: datapug ')
-    for option in ('-h, --help', '--version', '--setup', '--migrate-from-pgtui', '--apply', '--connections-only', '[project]'):
+    for option in ('-h, --help', '--version', '--setup', '--migrate-from-pgtui', '--apply', '--connections-only', '[project]', 'datapug upgrade'):
         assert option in output.out
     assert not Path(os.environ['DATAPUG_DATA_DIR']).exists()
 
@@ -96,3 +99,13 @@ def test_project_argument_opens_nearest_project_and_reads_its_model(tmp_path, mo
     monkeypatch.setattr(DataPugApp, 'run', lambda app: asyncio.run(drive(app)))
     main([str((root / subdir).relative_to(tmp_path))])
     assert model.read_text(encoding='utf-8') == sql and not (root / 'target').exists()
+
+
+@pytest.mark.parametrize('argv', [['./upgrade'], ['--', 'upgrade']])
+def test_project_named_upgrade_opens_by_path(argv, tmp_path, monkeypatch):
+    root = project(tmp_path).rename(tmp_path / 'upgrade')
+    monkeypatch.chdir(tmp_path)
+    opened = []
+    monkeypatch.setattr(DataPugApp, 'run', lambda app: opened.append(Path(app.session.dbt_project_dir)))
+    main(argv)
+    assert opened == [root]
