@@ -31,7 +31,7 @@ class DbtFormatError(ValueError):
 class _Hole:
     start: int
     end: int
-    kind: str  # relation/value: SQL atom; trivia: config/comment; boundary: unknown output or control
+    kind: str  # relation/value atoms, trivia, branch/control tags, or unknown output boundaries
 
 
 def _kind(tag: _Tag, words: list[str]) -> str:
@@ -40,6 +40,8 @@ def _kind(tag: _Tag, words: list[str]) -> str:
     if tag.kind == "{" and words and words[0] in {"ref", "source", "var"} and _tag_call(words, words[0]):
         return "value" if words[0] == "var" else "relation"
     if tag.kind == "%":
+        if words and words[0] in {"if", "elif", "else", "endif", "for", "endfor"}:
+            return "branch"
         return "control"
     return "boundary"
 
@@ -93,6 +95,32 @@ class _Mask:
     flexible_edges: set[int]
 
 
+def _case_arm_controls(shadow: str, branches: dict[int, int], dialect: str) -> Iterator[int]:
+    """A non-emitting control before WHEN/ELSE/END need not split the enclosing CASE."""
+    if not branches:
+        return
+    depth = 0
+    pending: list[int] = []
+    previous = ""
+    for token in lex_sql(shadow, dialect=dialect):
+        if token.kind in {"comment", "whitespace"}:
+            if depth and token.start in branches:
+                pending.append(token.start)
+            continue
+        word = token.text.upper() if token.kind == "word" and previous != "." else ""
+        if pending:
+            if word in {"WHEN", "ELSE", "END"}:
+                yield from pending
+            pending.clear()
+        if word == "CASE":
+            depth += 1
+        elif word == "END" and depth:
+            depth -= 1
+        elif token.text == ";":
+            depth = 0
+        previous = token.text
+
+
 def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
     # First hide all tag interiors from the SQL lexer. In particular, a quote
     # in ref('name') isn't a SQL quote, even in a SQL string or a -- comment.
@@ -105,6 +133,7 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
     probe = lex_sql("".join(parts), dialect=dialect)
     i = 0
     cuts: list[int] = []
+    branches: dict[int, int] = {}
     protected: list[tuple[int, int]] = []
     uncertain: set[int] = set()
     trivia: set[int] = set()
@@ -118,7 +147,7 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
         joined = token.start < a or b < token.end
         # A non-emitting tag can directly precede SELECT or follow an SQL
         # word. Only a tag *inside* the word can join two authored halves.
-        if hole.kind in {"trivia", "control"}:
+        if hole.kind in {"trivia", "control", "branch"}:
             joined = token.start < a and b < token.end
         embedded = token.kind in _SQL_OPAQUE or joined
         if token.kind not in _SQL_OPAQUE and (hole.kind == "value" or embedded):
@@ -126,7 +155,9 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
         if not embedded and not atom:
             parts[2 * j + 1] = "/*" + " " * (b - a - 4) + "*/"
             trivia.add(i)
-            if hole.kind in {"control", "boundary"}:
+            if hole.kind == "branch":
+                branches[a] = j
+            if hole.kind in {"branch", "control", "boundary"}:
                 cuts.append(a)
         # Preserve both sides of uncertain output, and the whitespace governed
         # by Jinja's explicit trim controls (including the absence of a gap).
@@ -145,10 +176,7 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
             flexible_edges.add(b)
         if embedded:
             a, b = min(a, token.start), max(b, token.end)
-        if protected and a <= protected[-1][1]:
-            protected[-1] = (protected[-1][0], max(protected[-1][1], b))
-        else:
-            protected.append((a, b))
+        protected.append((a, b))
     # A var can emit a grammar fragment, not just the identifier we used to
     # mask it. Do not infer an implicit AS from that token, even across comments.
     no_prefix: set[int] = set()
@@ -158,7 +186,23 @@ def _mask(sql: str, holes: list[_Hole], dialect: str) -> _Mask:
             if previous in uncertain:
                 no_prefix.add(token.start)
             previous = i
-    return _Mask("".join(parts), cuts, protected, no_prefix, flexible_edges)
+    shadow = "".join(parts)
+    arms = set(_case_arm_controls(shadow, branches, dialect))
+    if arms:
+        cuts = [a for a in cuts if a not in arms]
+        for a in arms:
+            index = branches[a]
+            b = holes[index].end
+            if sql[b - 3] not in "-+":
+                # Let the native layout indent the SQL arm, never the authored tag.
+                protected[index] = (protected[index][0], b)
+    merged: list[tuple[int, int]] = []
+    for a, b in protected:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return _Mask(shadow, cuts, merged, no_prefix, flexible_edges)
 
 
 # Supply context only for an explicit SQL clause after a template boundary.
@@ -221,8 +265,9 @@ def dbt_layout_edits(sql: str, dialect: str, start: int, end: int,
     holes = _holes(sql)
     try:
         mask = _mask(sql, holes, dialect)
-    except SqlError:
-        return  # Match native behavior for an incomplete SQL quote/comment.
+    except SqlError as exc:
+        line, col = line_column(sql, exc.span[0] if exc.span else 0)
+        raise DbtFormatError(f"Unclosed SQL quote or comment at line {line}, column {col}.") from None
     ends = [b for _, b in mask.protected]
     newline = _NEWLINE.search(sql)
     for lo, hi, context in _regions(mask.text, mask.cuts, dialect):

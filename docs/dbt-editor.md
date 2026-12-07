@@ -13,10 +13,12 @@ Type in the model editor or press **Ctrl+Space**. Choose a suggestion with the a
 | `ref()` or `source()` | Type part of a name. In `source()`, the first argument lists source groups; the second lists tables from that group. |
 | An empty `LEFT JOIN` | Choose an indexed model or source before typing `{{`. DataPug inserts the call, finishes its closing braces, and supplies an alias if needed. |
 | After a joined alias | Choose `ON`. Suggestions prefer declared foreign keys, then matching names. A match on type alone is a candidate, not a verified relationship. |
-| Inside a join condition | Type an alias and a dot, such as `o.`, to list known columns, even before a `WHERE` clause. |
+| Inside a join condition | Type an alias and a dot, such as `o.`, to list its known columns. At an empty `ON`, you can start with an alias even when no key is known. |
 | Inside Jinja | Type a macro name, `{{var`, or part of a name inside `var('…')`. Variable suggestions show names and paths, never values. |
 
 An existing alias, variable default, or Jinja filter is preserved. PostgreSQL and DuckDB join suggestions can include a cast for text/integer keys. Suggestions use the local project index and cached catalog, not a warehouse query.
+
+If a join has no column suggestions, press **Ctrl+Space** at the qualifier. Check that it matches the alias in `FROM` or `JOIN`, then check the upstream model, its declared columns or the cached schema. A missing model does not supply guessed columns. Use **Problems** for project index notes and offline-check limits.
 
 ## Inspect a field or a source
 

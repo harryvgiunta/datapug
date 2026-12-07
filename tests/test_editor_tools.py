@@ -482,22 +482,23 @@ def test_format_authored_dbt_selection_and_document_with_one_undo(tmp_path, parq
     asyncio.run(exercise())
 
 
-def test_native_format_preserves_literal_markers_and_refuses_active_dbt_tags():
+def test_plain_query_formats_active_dbt_tags_but_not_literal_markers():
     async def exercise():
         app = DataPugApp(Session())
         async with app.run_test() as pilot:
             editor = app.editor
             editor.focus()
-            literal = "'{{  ref(\"inner\")  }}'"
+            literal = "'{{  unfinished  marker'"
             editor.load_text("select    " + literal + " as value")
             await pilot.press("ctrl+shift+f")
             assert editor.text == "select " + literal + " as value"
             template = "select    * from {{  ref('private_model')  }}"
             editor.load_text(template)
             await pilot.press("ctrl+shift+f")
-            status = str(app.query_one("#status", Static).content)
-            assert editor.text == template and not app.session.history
-            assert "dbt" in status and "private_model" not in status
+            assert editor.text == "select *\nfrom {{  ref('private_model')  }}"
+            assert not app.session.dbt_enabled and not app.session.history
+            await pilot.press("ctrl+z")
+            assert editor.text == template
 
     asyncio.run(exercise())
 

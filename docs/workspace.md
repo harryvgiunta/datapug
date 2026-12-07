@@ -6,7 +6,7 @@ Keep a draft handy, compare results across runs, and find the shortcut for the p
 
 1. Choose **+** in the file-tab bar or press **Ctrl+N** for a new query. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
 2. Select a page. Pages stay in creation order, oldest first, even when filtered. Press **Up** on the first row or in an empty list to focus search; **Down** returns to the list.
-3. Click the toolbar’s pushpin (**Alt+P**) to keep a query or file in the tab bar. Tabs stay in page creation order. Click a tab or use **Ctrl+PageUp** and **Ctrl+PageDown**: the selected tab expands in place with a bright underline and, for files, its full project-relative path. Other pinned files show their name without the extension; hover for the full path. Pins, drafts, and cursor positions survive a restart. Click the pin marked with an **×** to unpin without closing the page.
+3. Click **Pin** (**Alt+P**) on the toolbar to keep a query or file in the tab bar. Tabs stay in page creation order. Click a tab or use **Ctrl+PageUp** and **Ctrl+PageDown**: the selected tab expands in place with a bright underline and, for files, its full project-relative path. Other pinned files show their name without the extension; hover for the full path. Pins, drafts, and cursor positions survive a restart. **Unpin** removes the pin without closing the page.
 4. Click **×** on a tab to close it and remove its pin. Closing a background tab leaves the current editor and caret alone. Closing the current tab (**Alt+W** in the editor) returns to the most recently used tab still open on this connection. The draft stays in **Pages**, where you can reopen it.
 
 After the last page closes, the editor shows **No files open**, even if you switch connections or restart. Select a saved page or use **+** or **Ctrl+N** to start a new query. An untouched startup scratch does not count as an open page after you open a file.
@@ -21,7 +21,7 @@ After the last page closes, the editor shows **No files open**, even if you swit
 
 The file-tab bar shows the current document. On the editor toolbar, the page pin and **View** selector sit between the run controls and the **Find** (⌕), **Format** (¶), and **Actions** (☰) icons. Native SQL uses the selected connection, not the dbt target shown above **Output**. Use the source picker in the footer to switch workspaces.
 
-Query output opens below the SQL editor, even in a wide terminal. When you compare authored and compiled SQL side by side, output stays below both. In a small terminal such as 80×24, running a query opens full-width output instead. **Alt+2** switches between editor and output without losing the caret or result selection; **Alt+1** toggles Explorer.
+Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals, running a query maximizes output; **Alt+2** returns to the editor without losing your caret or result selection. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
 
 Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
 
@@ -54,7 +54,7 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | **Alt/Option+Left / Right** | Move by word. |
 | **Alt/Option+Up / Down** | Move by page, or scroll completion details when they overflow. |
 | **Tab** / **Shift+Tab** | In a snippet, move between fields (**Esc** exits). Otherwise indent / dedent the caret line or selection in the SQL query, even with suggestions open. |
-| **Ctrl+F** | Find literal text. **Enter** / **Shift+Enter** move between matches and wrap; **Esc** closes Find. |
+| **Ctrl+F** | Find literal text on this page. **Enter** / **Shift+Enter** in Find move between matches. **Tab** moves to **Replace with**; **Enter** there replaces the selected match. **Replace All** changes this page in one undo step. Leave the replacement empty to delete matches. **Esc** returns to the editor. |
 | **Shift+F7** / **F7** | Fold or expand the section at the caret / all sections. **F7** expands if any section is folded. |
 | **Ctrl+Shift+F** | [Format the selection or whole draft](#format-sql). |
 
@@ -96,7 +96,7 @@ Fold arrows beside line numbers also toggle sections. Folding changes only the v
 | Line breaks | SELECT lists wrap at five items by default. **Break before predicates** controls `AND` and `OR`. **Wrap JOIN** and **Wrap JOIN conditions** are independent; `ON` and `USING` start on indented lines by default. |
 | CASE expressions | **Wrap CASE branches** indents `WHEN … THEN …` and `ELSE` under `CASE` and aligns `END AS` with `CASE`. It does not add an `ELSE`. |
 
-Formatting preserves literal text, quoted names, comment contents and the spelling of dbt Jinja expressions. It does not render templates, invoke dbt or execute SQL.
+Formatting preserves literals, quoted names, comments and dbt Jinja, including on a plain query page with no project open. It does not render templates, invoke dbt or execute SQL.
 
 ## Local run receipts
 

@@ -338,7 +338,18 @@ class _Model:
             if not self.budget.take_fields(1):
                 editable_stars.clear()
                 return (), None
-            value = self.expression(start, end, relations) or Field("")
+            value = self.expression(start, end, relations)
+            if value is None and alias is None and self.upper(end - 1) not in keywords_for(self.dialect):
+                # A bare projected identifier names the CTE output even if its
+                # input has no schema. That supplies neither a type nor lineage.
+                name, stop = self.identifier(start, end)
+                if name and stop == end and self.tokens[end - 1].kind != 'parameter':
+                    parts = _key(name, self.dialect)
+                    sources = [r for r in relations if len(parts) == 1 or _key(r.reference, self.dialect) == parts[:-1]]
+                    if len(sources) == 1 and sources[0].projection_slots is None:
+                        value = Field(_name(self.tokens[end - 1]))
+                        ordered = False  # Not evidence for a catalog-backed star edit.
+            value = value or Field('')
             result.append(replace(value, name=alias) if alias is not None else value)
         return tuple(f for f in result if f.name), tuple(result) if ordered else None
 

@@ -492,6 +492,9 @@ class DbtAuthoring:
         if '{{' in document or '{%' in document or '{#' in document:
             jinja = complete_dbt(self._index, document, offset, manual)
             if jinja is not None:
+                if manual and not jinja.items:
+                    return replace(jinja, hint=('Open or refresh the dbt project to load offline metadata.' if self._index is None
+                                                else 'No matching template suggestions. Check the call, name and dbt project.'))
                 return jinja
         if not self.ide.editor.dbt_template and (not self.ide._dbt_file or self.ide._dbt_preview_key() is not None):
             return None  # An ordinary query/converted SQL view keeps the native popup.

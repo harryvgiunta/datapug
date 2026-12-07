@@ -22,7 +22,10 @@ async def test_compact_run_renders_header_and_value_then_restores_selection(parq
         editor, table = app.editor, app.query_one("#results-table", ResultsTable)
         explorer, output = app.query_one("#explorer-slot"), app.query_one("#output-slot")
         preferences = (dict(session.pane_visibility), dict(session.pane_sizes))
-        assert bench.region.width == 80 and not explorer.display and not output.display
+        assert bench.region.width == 80 and not explorer.display
+        status = app.query_one("#results-status")
+        assert editor.has_focus and editor.region.bottom <= output.region.y
+        assert app.screen.get_widget_at(*status.region.center)[0] is status
         sql = "select upper('visible_value') as rendered_header"
         editor.load_text(sql + ";\nselect 2")
         editor.selection = selection = Selection((0, len(sql)), (0, 0))
@@ -39,11 +42,17 @@ async def test_compact_run_renders_header_and_value_then_restores_selection(parq
         await pilot.press("escape")
         assert table.has_focus and not explorer.display
         await pilot.press("alt+2")
-        assert editor.has_focus and editor.selection == selection and not output.display
+        assert editor.has_focus and editor.selection == selection and table.is_on_screen
         toolbar = app.query_one("#query-toolbar").region
         assert toolbar.contains_region(app.query_one("#run-query").region) and toolbar.bottom <= editor.region.y
         assert editor.text == sql + ";\nselect 2"
         assert preferences == (session.pane_visibility, session.pane_sizes)
+        assert await pilot.click("#output-close")
+        assert editor.has_focus and not output.display
+
+    restored = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
+    async with restored.run_test(size=(80, 24)):
+        assert restored.editor.is_on_screen and not restored.query_one("#output-slot").display
 
 
 @async_test

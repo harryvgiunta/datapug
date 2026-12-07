@@ -111,10 +111,6 @@ _EMPTY_RESULTS = "No query results"
 T = TypeVar("T")
 
 
-_PIN_ICON = "📌"
-_UNPIN_ICON = _PIN_ICON + "\N{COMBINING X ABOVE}"
-
-
 @dataclass(frozen=True, slots=True)
 class _QueryInput:
     sql: str
@@ -367,7 +363,7 @@ class DataPugApp(App):
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False),
         Binding("f10", "query_actions", "Query actions", show=False),
         Binding("shift+f8", "go_to_run_error", "Go to query error", show=False),
-        Binding("ctrl+f", "find_sql", "Find in SQL", priority=True, show=False),
+        Binding("ctrl+f", "find_sql", "Find / Replace", priority=True, show=False),
         Binding("ctrl+shift+f", "format_sql", "Format SQL", priority=True, show=False),
         Binding("f7", "query_sections", "Collapse or expand all SQL sections", priority=True, show=False),
         Binding("ctrl+k", "compile", "SQL preview", priority=True),
@@ -568,11 +564,11 @@ class DataPugApp(App):
                             yield DbtModelRun()
                         with Horizontal(id="query-tools"):
                             with Horizontal(id="document-tools"):
-                                yield Button(_PIN_ICON, id="page-pin", name="Toggle page pin", compact=True,
+                                yield Button("Pin", id="page-pin", name="Toggle page pin", compact=True,
                                              tooltip=binding_tooltip(self.BINDINGS, "toggle_page_pin", description="Pin Page"))
                                 yield DocumentView()
                             with Horizontal(id="editor-actions"):
-                                yield Button("⌕", id="open-find", name="Find", compact=True,
+                                yield Button("⌕", id="open-find", name="Find / Replace", compact=True,
                                              tooltip=binding_tooltip(self.BINDINGS, "find_sql"))
                                 yield Button("¶", id="format-query", name="Format", compact=True,
                                              tooltip=binding_tooltip(self.BINDINGS, "format_sql") + " · Selection or whole draft")
@@ -970,10 +966,10 @@ class DataPugApp(App):
         active = next((page for page in pages if page["id"] == self._document_identity), {})
         pinned = active.get("pinned", False)
         pin = self.query_one("#page-pin", Button)
-        icon = _UNPIN_ICON if pinned else _PIN_ICON
-        if pin.label.plain != icon:
-            pin.label = icon
-            pin.tooltip = binding_tooltip(self.BINDINGS, "toggle_page_pin", description="Unpin Page" if pinned else "Pin Page")
+        label = "Unpin" if pinned else "Pin"
+        if pin.label.plain != label:
+            pin.label = label
+            pin.tooltip = binding_tooltip(self.BINDINGS, "toggle_page_pin", description=f"{label} Page")
         tab = self.query_one("#active-page-tab")
         heading = self.query_one("#page-title", Static)
         heading.display = tab.display and self._dbt_file is None
@@ -4952,6 +4948,8 @@ class DataPugApp(App):
     @on(TabbedContent.TabActivated, "#result-tabs")
     @on(TabbedContent.Cleared, "#result-tabs")
     def _sync_result_controls(self) -> None:
+        if not self.is_running:
+            return  # A queued tab change may arrive while the screen is being removed.
         active = self.query_one("#result-tabs", TabbedContent).active
         tab = self._data_tabs.get(active)
         plan = active == "tab-plan"

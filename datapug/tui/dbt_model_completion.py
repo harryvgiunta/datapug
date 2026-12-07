@@ -14,7 +14,7 @@ from datapug.dbt_index import (
     DbtIndex, DbtResource, _OPEN_TO_CLOSE, _REF_KINDS, _Tag, _Token, _calls, _string, _tags,
 )
 from datapug.sql import SchemaContext, relation_parts
-from .dbt_completion import _capture_start, _shadow, _template_allows_tail, straight_sql_region
+from .dbt_completion import _capture_start, _join_paths, _shadow, _template_allows_tail
 from .dbt_join_completion import alias_end, quote_literal
 
 _LIMIT = 100
@@ -360,7 +360,6 @@ def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -
     while marker in folded:
         marker += marker
     host = document[:start] + " " + marker + " " + document[end:]
-    origin = 0
 
     def bind(tag: _Tag) -> str:
         if tag.tokens and tag.tokens[0].text == "config":
@@ -370,23 +369,27 @@ def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -
                 target = index.resolve(call.kind, call.args, call.kwargs)
                 physical = relation_parts(target.relation, dialect=dialect) if target and target.relation else ()
                 name = _identifier(physical[-1] if physical else call.args[-1], dialect)
-                if any(len(line) >= len(name) for line in host[origin + tag.start:origin + tag.end].splitlines()):
+                if any(len(line) >= len(name) for line in host[tag.start:tag.end].splitlines()):
                     return name
         return "_"  # Unknown template sources still provide their explicit aliases.
 
-    shadow = _shadow(host, dialect, bind=bind)
-    conditional = shadow is None
-    if conditional and (region := straight_sql_region(host, start)):
-        origin, stop = region
-        shadow = _shadow(host[origin:stop], dialect, bind=bind)
-    if shadow is None:
-        return end, "", None
-    context = analyze(shadow[0], start + 1 - origin, SchemaContext(), dialect=dialect)
-    if context.blocked or context.clause not in {"from", "join"} or context.call or context.qualifier:
-        return end, "", None
-    relation = next((r for r in context.relations if r.name == marker and not r.outer), None)
-    if relation is None:
-        return end, "", None
+    context = None
+    reference = None
+    identifiers = set()
+    for path in _join_paths(host, start) if '{%' in host else (host,):
+        shadow = _shadow(path, dialect, bind=bind)
+        if shadow is None:
+            return end, '', None
+        context = analyze(shadow[0], start + 1, SchemaContext(), dialect=dialect)
+        if context.blocked or context.clause not in {'from', 'join'} or context.call or context.qualifier:
+            return end, '', None
+        relation = next((r for r in context.relations if r.name == marker and not r.outer), None)
+        if relation is None or reference is not None and relation.reference != reference:
+            return end, '', None
+        reference = relation.reference
+        identifiers.update(context.identifiers)
+    if context is None:
+        return end, '', None
     suffix = _following(document, end)
     if not _template_allows_tail(suffix, predicate=False):
         return end, "", None
@@ -399,12 +402,9 @@ def _relation_alias_edit(document: str, start: int, end: int, index: DbtIndex) -
         if not _template_allows_tail(suffix, predicate=False):
             return end, "", None
         end = as_end
-    if relation.reference != marker and suffix.startswith(relation.reference):
-        return alias_end(document, len(document) - len(suffix) + len(relation.reference), dialect), "", None
-    if conditional:
-        # Aliases outside this segment may be visible when dbt renders it.
-        identifiers = tuple(t.text for t in _scan(host, dialect) if t.kind in {"word", "quoted_identifier"})
-        context = replace(context, identifiers=context.identifiers + identifiers)
+    if reference != marker and reference is not None and suffix.startswith(reference):
+        return alias_end(document, len(document) - len(suffix) + len(reference), dialect), '', None
+    context = replace(context, identifiers=tuple(identifiers))
     if explicit_as and document[end:] and document[end:].isspace():
         return len(document), "", context
     return end, " " if explicit_as else " AS ", context

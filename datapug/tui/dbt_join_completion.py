@@ -149,7 +149,7 @@ def _resource_calls(index: DbtIndex):
     return tuple(calls)
 
 
-def relation_menu(index: DbtIndex, document: str, schema: SchemaContext, dialect: str,
+def relation_menu(index: DbtIndex | None, document: str, schema: SchemaContext, dialect: str,
                   slots: list[JoinSlot], reserved: set[str]) -> Completion | None:
     slot = slots[0]
     c = slot.context
@@ -174,7 +174,7 @@ def relation_menu(index: DbtIndex, document: str, schema: SchemaContext, dialect
     for relation in context.ctes:
         name = parts(relation.name, dialect)[-1]
         add(relation.name, _identifier(name, dialect), name, 'common table expression', 'cte', 0)
-    for resource, call in _resource_calls(index):
+    for resource, call in _resource_calls(index) if index is not None else ():
         if name_match(context.token, resource.name) is not None:
             add(call, '{{ ' + call + ' }}', resource.name, resource.label, resource.kind, 1)
     for table, components in table_index(schema, dialect).entries:

@@ -46,6 +46,11 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             assert await pilot.click("#guide-skip")
             assert app.editor.has_focus and not app.editor.text
             assert not app.session.source_connected() and not app.session.dbt_enabled and not app.session.ai_providers
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            status = app.query_one("#results-status", Static)
+            assert app.editor.is_on_screen and app.screen.get_widget_at(*status.region.center)[0] is status
+            assert str(status.content) == "No query results" and not app.session.history
         assert SettingsStore(tmp_path).document["setup_guide"] == "skipped"
 
         app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)

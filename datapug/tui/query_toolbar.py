@@ -170,7 +170,7 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar #editor-actions Button, QueryToolbar #page-pin {
         width: 3; min-width: 0; height: 1; padding: 0; line-pad: initial;
     }
-    QueryToolbar #page-pin { width: 4; }
+    QueryToolbar #page-pin { width: 7; }
     QueryToolbar #run-query { width: auto; min-width: 0; height: 1; padding: 0 1; text-style: bold; }
     QueryToolbar #run-query.-default { background: $primary 18%; color: $text-accent; }
     QueryToolbar #run-mode { width: 9; height: 1; margin: 0 1; }
@@ -194,7 +194,7 @@ class QueryToolbar(HorizontalScroll):
         self.set_class(width < 70, "stacked")
         self.set_class(width < 39, "tiny")
         self.set_class(width < 80, "narrow")
-        self.set_class(width < 28, "split-tools")  # Pin, View segments and three icon buttons share 28 cells.
+        self.set_class(width < 31, "split-tools")  # Pin/Unpin, View segments and three action buttons.
 
 
 class QueryActions(ModalScreen[str | None]):

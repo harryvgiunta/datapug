@@ -75,7 +75,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         app.editor.load_text(sql)
         app.editor.move_cursor((0, 7))
         pin = app.query_one("#page-pin", Button)
-        original_icon = pin.label.plain
+        assert pin.render_line(0).text.strip() == "Pin"
         assert await pilot.click("#page-pin")
         await pilot.pause()
         current = app.query_one("#active-page-tab")
@@ -97,8 +97,9 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         inactive_rule = app.screen.get_style_at(tab.region.x + 1, y)
         assert active_rule.color is not None and inactive_rule.color is not None and active_rule.color != inactive_rule.color
         assert app.query_one("#page-pin-bar").region.bottom == app.query_one("#query-toolbar").region.y
-        assert pin.label.plain != original_icon and "Unpin Page" in str(pin.tooltip)
+        assert pin.render_line(0).text.strip() == "Unpin" and "Unpin Page" in str(pin.tooltip)
         assert await pilot.click(tab, offset=(1, 1))  # The underline is part of the tab's hit target.
+        await pilot.pause()  # Wait for the previous compact tab's asynchronous removal.
         other, = app.query(".pinned-page").results(Button)
         assert other.name == model_id and other.label.plain == "check" and str(other.tooltip) == model_path
         assert current.region.right <= other.parent.region.x
@@ -124,7 +125,7 @@ async def test_pinned_model_and_query_switch_without_explorer_and_restore(parque
         await pilot.pause()
         assert [tab.name for tab in restored.query(".pinned-page")] == [model_id]
         assert restored._document_identity == raw_id and restored.editor.text == sql
-        assert restored.query_one("#page-pin", Button).label.plain == original_icon
+        assert restored.query_one("#page-pin", Button).render_line(0).text.strip() == "Pin"
         assert restored.query_one("#pages-list", OptionList).get_option(raw_id) is not None
         assert not restored.session.history
         assert await pilot.click(restored.query_one(".pinned-page", Button))
