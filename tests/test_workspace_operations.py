@@ -313,17 +313,22 @@ async def test_single_file_pin_and_overflow_remain_clickable_in_narrow_header(tm
 @async_test
 async def test_competing_autosave_exposes_both_drafts_in_pages(tmp_path):
     app = DataPugApp(Session(data_dir=tmp_path))
-    async with app.run_test(size=(110, 40)) as pilot:
+    async with app.run_test(size=(110, 40)):
         app.editor.load_text("SELECT 'original'")
         app._flush_workspace()
         other = Session(data_dir=tmp_path)
         other.save_workspace(document="SELECT 'other edit'")
         app.editor.load_text("SELECT 'editor edit'")
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+        async with asyncio.timeout(5):
+            while app.session.workspace["document"] != "SELECT 'editor edit'":
+                await asyncio.sleep(0.01)
         await app.workers.wait_for_complete()
 
         assert not app.session.workspace_error and app.editor.text == "SELECT 'editor edit'"
         recovered, = [page for page in app.session.workspace["pages"] if page["document"] == "SELECT 'other edit'"]
+        persisted = {page["id"]: page["document"] for page in Session(data_dir=tmp_path).workspace["pages"]}
+        assert persisted[app._document_identity] == "SELECT 'editor edit'"
+        assert persisted[recovered["id"]] == "SELECT 'other edit'"
         listing = app.query_one("#pages-list", OptionList)
         assert listing.get_option_index(recovered["id"]) >= 0
         app.open_page(recovered["id"])

@@ -223,7 +223,7 @@ async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_disp
         assert not grid.raw_rows
 
 
-@pytest.mark.parametrize("source_fixture", ["parquet_source", "postgres_source"])
+@pytest.mark.parametrize("source_fixture", ["parquet_source", pytest.param("postgres_source", marks=pytest.mark.postgres)])
 @async_test
 async def test_native_keyboard_runs_linked_jinja_despite_build_mode(tmp_path, request, source_fixture):
     source = request.getfixturevalue(source_fixture)

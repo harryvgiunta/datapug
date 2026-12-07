@@ -32,7 +32,9 @@ async def open_example(app, pilot):
         await pilot.press("down", "down", "down")
     await pilot.press("enter")
     assert isinstance(app.screen, ExampleProject)
-    await pilot.press("down", "enter")
+    await pilot.press("down", "down")
+    assert app.screen.query_one("#example-sqlite", Button).has_focus
+    await pilot.press("enter")
     assert isinstance(app.screen, dbt_setup.DbtSetupScreen)
     assert app.screen.query_one("#dbt-setup-directory", Input).has_focus
     return app.screen
@@ -345,12 +347,14 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
                 while isinstance(app.screen, DbtRunScreen):
                     await pilot.pause(.05)
             for button, column, value in (("#dbt-preview-model", "answer", 1001), ("#dbt-preview-cte", "films", 1000)):
+                previous = app._main_outcome
                 assert await pilot.click(button)
                 async with asyncio.timeout(30):
-                    while (app.screen is not app.screen_stack[0] or not app._main_outcome
-                           or app._main_outcome.columns != [column]):
+                    while app._main_outcome is previous:
                         await pilot.pause(.05)
-                assert app._main_outcome.rows == [[value]]
+                assert app.screen is app.screen_stack[0]
+                outcome = app._main_outcome
+                assert (outcome.columns, outcome.rows) == ([column], [[value]]), outcome.error
             assert await pilot.click("#dbt-close-compiled")
             assert app.editor.has_focus and not app.query_one("#dbt-compiled-pane").display
             assert app.editor.text == authored and not app.session.history and not app.session.source_connected()
