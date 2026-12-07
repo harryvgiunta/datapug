@@ -7,8 +7,8 @@ Choose between an offline SQL preview, a native query, and a dbt command on the 
 | I want to… | Use | Destination |
 | --- | --- | --- |
 | See the rendered query without executing it | **Ctrl+K** | Offline SQL pane |
-| Execute rendered SQL without building the model | **Run SQL** | Selected native source |
-| Query a project-only SQLite workspace | **Preview SQLite SQL** or **Ctrl+Enter** on a SQL page | SQLite dbt target via `dbt show`; one query, at most 100 rows |
+| Execute rendered SQL without building the model | **Ctrl+Enter** or **Run SQL** | Selected native source |
+| Query a project-only SQLite workspace | **Ctrl+Enter** on SQL/Jinja, or **Preview SQLite SQL** on a query page | SQLite dbt target via `dbt show`; one query, at most 100 rows |
 | See the rows returned by a singular SQL test | **Shift+Enter** in the test editor, or **Actions → Preview test query** | Configured dbt target; one query, at most 100 rows, no model build |
 | See dbt's compiled SQL or preview rows | **dbt Compile**, **Preview Model**, or **Preview CTE** | dbt target; can connect and evaluate project code |
 | Materialize a model or run tests | **Run dbt model**, build, or test | dbt target; can write and execute hooks |
@@ -17,7 +17,7 @@ Choose between an offline SQL preview, a native query, and a dbt command on the 
 
 1. On the editor toolbar choose **View → SQL** to see the native query, or **dbt** to return to the authored template. Choosing the current view does nothing. `\dbt` switches views from the editor. **Ctrl+K** renders in the SQL pane without changing the draft and never invokes dbt.
 2. The offline renderer handles Jinja `set`, `if`, `for`, comments, whitespace control, and `var()` with project defaults. It uses manifest relation names for `ref()` and `source()`; literal sources can also resolve from YAML. If a linked model needs dbt to resolve a reference, render a macro, or refresh stale compiled SQL, the switch offers **Compile & Switch**. Only confirming it starts compilation on the dbt target.
-3. With a native source selected, choose **Run SQL** or press **Ctrl+Enter** to execute rendered SQL on that source. In a project-only SQLite workspace, **Ctrl+Enter** previews a SQL query or model on the dbt target instead. From its README or an empty SQL page, **Run** opens the selector in **Runs** without executing a command.
+3. With a native source selected, choose **Run SQL** or press **Ctrl+Enter** to execute rendered SQL on that source. In a project-only SQLite workspace, **Ctrl+Enter** executes the selected SQL/Jinja, or the whole SQL document when nothing is selected, and opens **Results**. This works on query pages, models (including current edits), and singular tests without building models, running tests, or requiring a separate compile click. It ignores the toolbar mode; clicking **Run** performs exactly that selected mode instead. From a README, **Ctrl+Enter** does nothing; **Run** on its default mode, or on an empty SQL page, opens the selector in **Runs** without executing a command.
 
 Switching is undoable. Compiled SQL is read-only; switching back restores the original Jinja. A literal conversion is editable: SQL-view edits stay in **Pages** until you switch back to dbt, which converts mapped relations to template references and lets the model autosave. The file tab keeps its path and shows whether you are looking at a saved file, a draft, or an SQL preview. Disabling dbt leaves the linked draft read-only.
 
@@ -28,6 +28,8 @@ Switching is undoable. Compiled SQL is read-only; switching back restores the or
 3. For rows, choose **Preview Model** or **Preview CTE** beside the compiled SQL, or use the same commands in the Run menu. For a CTE, place the caret inside its top-level declaration in the source model first. If needed, DataPug offers to compile the model. **Close** beside the compiled SQL returns focus to the source.
 
 Preview runs `dbt show` on the **dbt target**, not the native connection, and doesn't enter native SQL history. It returns at most 100 rows; that limit does **not** bound scan cost. Both compile and preview can connect to the warehouse and evaluate macros. Use a trusted project and target.
+
+For a direct SQLite **Ctrl+Enter** query, referenced tables and views must already exist. Model materialization settings do not publish the model, and project execution protection still applies. **F5** keeps its existing workspace Run behavior; it is not the mode-independent query shortcut.
 
 ### Refresh a missing or mismatched manifest
 

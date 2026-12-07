@@ -1,0 +1,219 @@
+"""Ctrl+Enter executes the editor, while Run keeps its explicitly selected command."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+from contextlib import closing
+
+import pytest
+from jinja2 import Environment
+from textual.widgets import Button, Select, TextArea
+from textual.widgets.text_area import Selection
+
+from datapug import dbt_run
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtRunScreen
+from datapug.tui.results import ResultsTable
+from datapug.tui.session import Session
+from tests.test_ai_client import completed, stream_response
+from tests.test_dbt_ai_yaml import calls, project_app, provider
+from tests.test_dbt_exchange import project, put
+from tests.test_dbt_run import _event
+from tests.test_execution_destinations import settle, sqlite_project
+from tests.test_native_engine import postgres_source
+from tests.test_native_tui import async_test
+from tests.toolbar_support import choose_action, choose_run_mode
+
+
+@pytest.fixture
+def sqlite_dispatch(sqlite_project, monkeypatch):
+    dispatched = []
+    with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
+        con.execute("create table orders(orders int)")
+        con.execute("insert into orders values (12)")
+        con.commit()
+
+    async def execute(run, args, events):
+        dispatched.append(run)
+        _event(events, "MainReportVersion", "A001")
+        if events.verb == "show":
+            sql = Environment().from_string(args[args.index("--inline") + 1]).render(
+                execute=True, modules={"re": re}, builtins={"ref": lambda name: f'main."{name}"'})
+            with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
+                con.row_factory = sqlite3.Row
+                rows = [dict(row) for row in con.execute(sql)]
+            _event(events, "ShowNode", "Q041", is_inline=True, node_name="inline_query", output_format="json",
+                   preview=json.dumps(rows))
+        return 0
+
+    monkeypatch.setattr(dbt_run, "_execute", execute)
+    return dispatched
+
+
+async def rows_shown(app, pilot, rows):
+    grid = app.query_one("#results-table", ResultsTable)
+    async with asyncio.timeout(5):
+        while isinstance(app.screen, DbtRunScreen) or grid.raw_rows != rows:
+            await pilot.pause()
+    assert grid.is_on_screen
+    return grid
+
+
+@pytest.mark.parametrize("kind,mode", [
+    ("raw", "dbt-build"),
+    ("query", "dbt-test"),
+    ("model", "dbt-build"),
+    ("edited-model", "dbt-compile"),
+    ("test", "dbt-build-test"),
+    ("test", "dbt-test-file"),
+])
+@async_test
+async def test_sqlite_keyboard_ignores_toolbar_and_returns_rows(sqlite_project, sqlite_dispatch, kind, mode):
+    raw = "select orders + 1 as answer from orders"
+    templated = "select orders + {{ 1 }} as answer from {{ ref('orders') }}"
+    text = raw if kind == "raw" else templated
+    path = "tests/keyboard_rows.sql" if kind == "test" else "models/keyboard_rows.sql"
+    if kind in {"model", "edited-model"}:
+        text = "{{ config(materialized='table') }}\n" + text
+    if kind not in {"raw", "query"}:
+        put(sqlite_project, path, "select 999 as answer" if kind == "edited-model" else text)
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(140, 50)) as pilot:
+        await settle(app, pilot)
+        assert not sqlite_dispatch and not app.session.history
+        if kind not in {"raw", "query"}:
+            app.open_dbt_file(str(sqlite_project), path)
+            await settle(app, pilot)
+        if kind in {"raw", "query", "edited-model"}:
+            app.editor.load_text(text)
+        await choose_run_mode(app, pilot, mode)
+        assert not sqlite_dispatch
+        # A toolbar focus must not turn Ctrl+Enter into a click on its selected command.
+        app.query_one("#run-query", Button).focus()
+        await pilot.press("ctrl+enter")
+        await rows_shown(app, pilot, ((13,),))
+        assert [run.verb for run in sqlite_dispatch] == ["show"]
+        assert app.query_one("#run-mode", Select).value == mode
+        assert app.editor.text == text and not app.runs.records
+        assert not app.session.source_connected() and not app.session.history
+        with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
+            assert con.execute("select name from sqlite_schema where name='keyboard_rows'").fetchall() == []
+
+
+@async_test
+async def test_sqlite_keyboard_selection_never_runs_rest_of_model(sqlite_project, sqlite_dispatch):
+    selected = "select {{ 40 + 2 }} as answer, '{{ untouched }}' as literal"
+    text = "{{ config(materialized='table') }}\nselect * from nonexistent;\n" + selected
+    put(sqlite_project, "models/selected.sql", text)
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.open_dbt_file(str(sqlite_project), "models/selected.sql")
+        await settle(app, pilot)
+        app.editor.selection = Selection((2, len(selected)), (2, 0))
+        await choose_run_mode(app, pilot, "dbt-test")
+        app.editor.focus()
+        await pilot.press("ctrl+enter")
+        await rows_shown(app, pilot, ((42, "{{ untouched }}"),))
+        assert [run.verb for run in sqlite_dispatch] == ["show"]
+        assert app.editor.selected_text == selected and app.editor.text == text
+        assert not app.runs.records
+
+
+@pytest.mark.parametrize("mode,verb", [("dbt-build", "build"), ("dbt-test", "test"), ("dbt-compile", "compile")])
+@async_test
+async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_dispatch, mode, verb):
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.open_dbt_file(str(sqlite_project), "models/orders.sql")
+        await settle(app, pilot)
+        await choose_run_mode(app, pilot, mode)
+        assert not sqlite_dispatch
+        grid = app.query_one("#results-table", ResultsTable)
+        assert await pilot.click("#run-query")
+        if verb == "compile":
+            async with asyncio.timeout(5):
+                while not isinstance(app.screen, DbtRunScreen) or app.screen.query_one("#dbt-run-start", Button).disabled:
+                    await pilot.pause()
+            await pilot.pause()  # Mounting the modal precedes its first layout.
+            assert not sqlite_dispatch
+            assert await pilot.click("#dbt-run-start")
+        await settle(app, pilot)
+        assert [run.verb for run in sqlite_dispatch] == [verb]
+        assert not grid.raw_rows
+
+
+@pytest.mark.parametrize("source_fixture", ["parquet_source", "postgres_source"])
+@async_test
+async def test_native_keyboard_runs_linked_jinja_despite_build_mode(tmp_path, request, source_fixture):
+    source = request.getfixturevalue(source_fixture)
+    home = project(tmp_path)
+    text = "select {{ 6 * 7 }} as answer"
+    put(home, "models/keyboard.sql", text)
+    app = DataPugApp(Session({source.id: source}))
+    async with app.run_test(size=(140, 50)) as pilot:
+        assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+        app.open_dbt_file(str(home), "models/keyboard.sql")
+        await settle(app, pilot)
+        await choose_run_mode(app, pilot, "dbt-build")
+        app.editor.focus()
+        await pilot.press("ctrl+enter")
+        await settle(app, pilot)
+        await rows_shown(app, pilot, ((42,),))
+        assert app.session.history[0].doc == text and not app.runs.records
+        await pilot.press("f5")
+        await settle(app, pilot)
+        assert len(app.session.history) == 2 and not app.runs.records
+
+
+@async_test
+async def test_chat_keyboard_creates_model_without_running_then_editor_queries_it(tmp_path, sqlite_project,
+                                                                               sqlite_dispatch, monkeypatch):
+    text = "{{ config(materialized='table') }}\nselect orders from {{ ref('orders') }}"
+
+    def respond(messages, tools):
+        if messages[-1]["role"] == "user":
+            return calls(("create_dbt_model", {"destination": "keyboard_created", "sql": text}))
+        return stream_response(completed("Model ready."))
+
+    provider(monkeypatch, respond)
+    app = project_app(tmp_path, sqlite_project)
+    async with app.run_test(size=(150, 58)) as pilot:
+        await settle(app, pilot)
+        await choose_action(app, pilot, "open-ai")
+        field = app.query_one("#ai-input", TextArea)
+        field.load_text("Create a new dbt model named keyboard_created from select orders from orders")
+        field.focus()
+        await pilot.press("ctrl+enter")
+        await settle(app, pilot)
+        assert not sqlite_dispatch and not app.session.history
+        path = "models/keyboard_created.sql"
+        assert (sqlite_project / path).read_text() == "select orders from {{ ref('orders') }}"
+        page, = [page for page in app.session.workspace["pages"] if page.get("dbt_file", {}).get("path") == path]
+        app.open_page(page["id"])
+        await settle(app, pilot)
+        await choose_run_mode(app, pilot, "dbt-build")
+        app.editor.focus()
+        await pilot.press("ctrl+enter")
+        await rows_shown(app, pilot, ((12,),))
+        assert [run.verb for run in sqlite_dispatch] == ["show"] and not app.runs.records
+
+
+@async_test
+async def test_keyboard_in_function_editor_previews_function_not_query(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.editor.load_text("select 99 as query_only")
+        app.action_query_to_fn()
+        await pilot.pause()
+        form = app.function_editor
+        form.query_one("#fn-name").value = "keyboard_answer"
+        form.query_one("#fn-body", TextArea).load_text("select 42 as answer")
+        form.query_one("#fn-body", TextArea).focus()
+        await pilot.press("ctrl+enter")
+        await settle(app, pilot)
+        assert [[str(cell) for cell in form.preview_grid.get_row_at(row)]
+                for row in range(form.preview_grid.row_count)] == [["42"]]
+        assert app.function_mode and app.editor.text == "select 99 as query_only"
+        assert not app.session.history

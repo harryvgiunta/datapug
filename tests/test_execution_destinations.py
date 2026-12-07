@@ -28,7 +28,7 @@ from tests.test_dbt_run import _event
 from tests.test_edit_connection import choose_connection
 from tests.test_native_engine import postgres_source as postgres_source
 from tests.test_native_tui import async_test
-from tests.toolbar_support import assert_empty_editor, choose_action
+from tests.toolbar_support import assert_empty_editor, choose_action, choose_run_mode
 
 
 PROFILE = {"host": "internal.example.test", "port": "5432", "database": "native_dev", "user": "analyst",
@@ -147,6 +147,13 @@ async def test_sqlite_run_offers_selection_for_readme_and_blank_page(sqlite_proj
         workspace = app.screen
         mode = app.query_one("#run-mode", Select)
         assert mode.value == "dbt-selection"
+        for selected_mode in ("dbt-selection", "dbt-build"):
+            await choose_run_mode(app, pilot, selected_mode)
+            app.editor.focus()
+            await pilot.press("ctrl+enter")
+            assert app.screen is workspace and not app.runs_panel.is_on_screen
+            dispatch.assert_not_called()
+        await choose_run_mode(app, pilot, "dbt-selection")
         assert await pilot.click("#run-query")
         assert app.screen is workspace and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
         await pilot.press("escape")
@@ -270,8 +277,9 @@ async def test_selected_test_fragment_previews_only_literal_sql(sqlite_project, 
         assert mode.value == "dbt-build-test"
 
 
+@pytest.mark.parametrize("preview_key", ["shift+enter", "ctrl+enter"])
 @async_test
-async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite_project, dispatches):
+async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite_project, dispatches, preview_key):
     path = "tests/assert_orders.sql"
     text = "select orders from {{ ref('orders') }}\n"
     put(sqlite_project, path, text)
@@ -294,7 +302,7 @@ async def test_shift_enter_obeys_find_and_protection_without_replacing_f5(sqlite
         app.editor.move_cursor((1, 0))
         protection = app._destination_target.protection_key
         app.session.save_workspace(protected_dbt_outputs={protection: True})
-        await pilot.press("shift+enter")
+        await pilot.press(preview_key)
         async with asyncio.timeout(5):
             while not isinstance(app.screen, DbtRunScreen) or "PROTECTED" not in str(
                 app.screen.query_one("#dbt-message", Static).content

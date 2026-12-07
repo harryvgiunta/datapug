@@ -327,6 +327,17 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             app.editor.load_text(authored)
             app.editor.move_cursor((0, 14))
             await choose_run_mode(app, pilot, "dbt-compile")
+            app.editor.focus()
+            await pilot.press("ctrl+enter")
+            async with asyncio.timeout(30):
+                while not app._main_outcome or app._main_outcome.columns != ["answer"]:
+                    await pilot.pause(.05)
+            assert app.query_one("#results-table", ResultsTable).raw_rows == ((1001,),)
+            assert app.query_one("#results-table", ResultsTable).is_on_screen
+            assert app.query_one("#run-mode", Select).value == "dbt-compile"
+            assert [run.id for run in app.runs.records] == [record.id]
+            with closing(sqlite3.connect((root / "pagila.sqlite3").as_uri() + "?mode=ro", uri=True)) as con:
+                assert con.execute("select row_count from pagila_analytics_row_count").fetchall() == [(1000,)]
             assert await pilot.click("#run-query")
             await pilot.pause()  # Wait for the new modal's first layout, not just its mount.
             assert isinstance(app.screen, DbtRunScreen) and await pilot.click("#dbt-run-start")
@@ -336,7 +347,8 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             for button, column, value in (("#dbt-preview-model", "answer", 1001), ("#dbt-preview-cte", "films", 1000)):
                 assert await pilot.click(button)
                 async with asyncio.timeout(30):
-                    while not app._main_outcome or app._main_outcome.columns != [column]:
+                    while (app.screen is not app.screen_stack[0] or not app._main_outcome
+                           or app._main_outcome.columns != [column]):
                         await pilot.pause(.05)
                 assert app._main_outcome.rows == [[value]]
             assert await pilot.click("#dbt-close-compiled")

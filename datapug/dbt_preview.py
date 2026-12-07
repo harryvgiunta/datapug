@@ -1,4 +1,4 @@
-"""Select a bounded dbt preview query without re-rendering or translating SQL."""
+"""Validate bounded dbt queries and safely render authored editor SQL/Jinja."""
 from __future__ import annotations
 
 import json
@@ -49,14 +49,40 @@ _RELATION_OUTPUT = ("{{ r if not execute or (not r.is_cte and modules.re.fullmat
                     ", r|string)) else exceptions.raise_compiler_error('Preview requires an existing SQL relation') }}")
 
 
-def test_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_override: str) -> str:
+def _restore_opaque_sql(sql: str, opaque: dict[str, Token], prefix: str, dialect: str) -> str:
+    """Restore SQL data only where rendering has not changed its lexical boundaries."""
+    pieces = []
+    expected = {}
+    cursor = size = 0
+    for match in re.finditer(re.escape(prefix) + r"\d+_", sql):
+        token = opaque.get(match[0])
+        if token is None:
+            raise DbtError("The rendered query contains an invalid opaque SQL token.")
+        before = sql[cursor:match.start()]
+        size += len(before)
+        expected[size] = token
+        pieces.extend((before, token.text))
+        size += len(token.text)
+        cursor = match.end()
+    pieces.append(sql[cursor:])
+    restored = "".join(pieces)
+    for token in lex_sql(restored, dialect=dialect):
+        if original := expected.pop(token.start, None):
+            if token.kind != original.kind or token.text != original.text:
+                raise DbtError("Jinja expansion changed an opaque SQL token boundary.")
+    if expected:
+        raise DbtError("Jinja expansion crossed an opaque SQL token boundary.")
+    return restored
+
+
+def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_override: str) -> str:
     """Generate dbt's inline argument. Only canonical built-in relation calls reach Core."""
     dialect = target.adapter
     if dialect not in {"postgres", "sqlite", "duckdb"}:
-        raise DbtError("Singular test preview supports PostgreSQL, SQLite and DuckDB targets only.")
+        raise DbtError("Query preview supports PostgreSQL, SQLite and DuckDB targets only.")
     try:
-        # dbt normally processes template syntax even inside SQL literals and
-        # comments. Hide their opening markers from our Jinja scanner only.
+        # SQL literals/comments are data, even when they contain Jinja markers.
+        # Mask them for tag discovery, retaining the original source offsets.
         masked = query
         hidden = [t for t in lex_sql(query, dialect=dialect, allow_incomplete=True)
                   if t.kind in {"comment", "string", "quoted_identifier", "dollar_string"} and _JINJA_OPEN.search(t.text)]
@@ -67,10 +93,35 @@ def test_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_o
             masked = "".join(chars)
         tags = tuple(_tags(masked, strict=True))
         calls = {c.tag_start: c for c in _calls(tags) if c.standalone and not c.dynamic}
+        dynamic = len(calls) != len(tags)
+        variables = {}
+        overrides = None
+        if dynamic:
+            separate = project.read("vars.yml", missing=True)
+            _, variables = _variable_owner(project.config, _yaml(separate.text, Path("vars.yml"), allow_empty=True)
+                                           if separate.revision else None)
+            overrides = _yaml(vars_override, Path("variable overrides")) if vars_override else None
         prefix = f"datapug_ref_{uuid4().hex}_" if calls else ""
         substitutions = {}
-        pieces = []
-        cursor = 0
+        replacements = []
+        opaque = {}
+        opaque_prefix = ""
+        if dynamic and hidden:
+            opaque_prefix = f"datapug_opaque_{uuid4().hex}_"
+            inputs = query + repr(variables) + repr(overrides)
+            while opaque_prefix in inputs:
+                opaque_prefix += "_"
+            tag_index = 0
+            for token in hidden:
+                while tag_index < len(tags) and tags[tag_index].end <= token.start:
+                    tag_index += 1
+                # Strings inside a genuine Jinja tag belong to the sandbox,
+                # not to SQL (e.g. config(post_hook='{{ macro() }}')).
+                if tag_index < len(tags) and tags[tag_index].start < token.end:
+                    continue
+                marker = opaque_prefix + str(len(opaque)) + "_"
+                opaque[marker] = token
+                replacements.append((token.start, token.end, marker))
         for tag in tags:
             call = calls.get(tag.start)
             if not call:
@@ -82,24 +133,24 @@ def test_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_o
             args = [json.dumps(a, ensure_ascii=False) for a in call.args]
             args.extend(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in call.kwargs.items())
             substitutions[marker] = "{% set r = builtins." + call.kind + "(" + ", ".join(args) + ") %}" + _RELATION_OUTPUT
-            pieces.extend((query[cursor:tag.start], f" {marker} "))
-            cursor = tag.end
+            replacements.append((tag.start, tag.end, f" {marker} "))
+        pieces = []
+        cursor = 0
+        for start, end, replacement in sorted(replacements):
+            pieces.extend((query[cursor:start], replacement))
+            cursor = end
         pieces.append(query[cursor:])
         sql = "".join(pieces)
-        if len(calls) != len(tags):
-            if hidden:
-                raise DbtError("Cannot combine dynamic Jinja with Jinja markers inside SQL strings or comments in test preview.")
-            separate = project.read("vars.yml", missing=True)
-            _, variables = _variable_owner(project.config, _yaml(separate.text, Path("vars.yml"), allow_empty=True)
-                                           if separate.revision else None)
-            overrides = _yaml(vars_override, Path("variable overrides")) if vars_override else None
+        if dynamic:
             try:
                 # No project macros, adapter or ref/source functions are exposed.
                 sql = _render_project_template(sql, project.name, variables, overrides)
             except (TemplateError, ArithmeticError, LookupError, RecursionError, TypeError, ValueError) as exc:
-                raise DbtError("Cannot preview this test template offline. Use literal ref()/source() or select native SQL.") from exc
+                raise DbtError("Cannot preview this template offline. Use literal ref()/source() and safe variables or select native SQL.") from exc
+            if opaque:
+                sql = _restore_opaque_sql(sql, opaque, opaque_prefix, dialect)
             if has_query_jinja(sql, dialect=dialect):
-                raise DbtError("The rendered test still contains unsupported Jinja.")
+                raise DbtError("The rendered query still contains unsupported Jinja.")
         if len(sql) > 24_000 or "\0" in sql:
             raise DbtError("Rendered SQL must fit the inline dbt preview limit and contain no NUL characters.")
         start, end, tokens = _read_bounds(sql, dialect)
@@ -115,11 +166,11 @@ def test_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_o
                 cursor = token.end
                 matches += 1
         if matches != sql.count(prefix):
-            raise DbtError("A test preview ref() or source() must be a standalone FROM or JOIN relation.")
+            raise DbtError("A preview ref() or source() must be a standalone FROM or JOIN relation.")
         pieces.append(_literal_sql(sql[cursor:]))
         return "".join(pieces)
     except SqlError:
-        raise DbtError("Cannot find safe SQL preview boundaries in this test.") from None
+        raise DbtError("Cannot find safe SQL preview boundaries in this query.") from None
 
 
 def dbt_preview_query(compiled: str, dialect: str, *, source: str, caret: int | None) -> tuple[str, str]:

@@ -8,7 +8,9 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 1. Click the database name and choose the source. It sets the dialect: PostgreSQL, SQLite for [Cloudflare D1](#cloudflare-d1), or DuckDB for a local Parquet file.
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
-3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** or **F5** runs native SQL even if the toolbar is set to a dbt action.
+3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode. On a native connection, **F5** also runs native SQL even if the toolbar is set to a dbt action.
+
+In a project-only SQLite workspace, **Ctrl+Enter** previews the query on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. **Run** still performs exactly the selected toolbar action; **F5** retains the workspace's existing Run behavior. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
 
 | To run something more specific | What to do |
 | --- | --- |

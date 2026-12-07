@@ -61,7 +61,7 @@ from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_rename import DbtRenamePlan
 from datapug.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
-                             discover_dbt_project, prepare_dbt_run, prepare_dbt_test_preview)
+                             discover_dbt_project, prepare_dbt_query_preview, prepare_dbt_run)
 from datapug.dbt_source_edits import validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
@@ -1994,7 +1994,7 @@ class DataPugApp(App):
     # -- actions ------------------------------------------------------------
 
     def action_run_or_chat(self) -> None:
-        """The app's priority key sends chat when its input owns focus."""
+        """Send focused chat, otherwise execute editor SQL independently of Run mode."""
         if self._modal_open():
             raise SkipAction()
         focused = self.screen.focused
@@ -2003,7 +2003,7 @@ class DataPugApp(App):
                 if isinstance(widget, AIPanel):
                     widget.action_send()
                     return
-        self.action_run()
+        self.action_run(editor_sql=True)
 
     @on(Button.Pressed, "#run-query")
     def _run_query_clicked(self) -> None:
@@ -2081,7 +2081,7 @@ class DataPugApp(App):
         if not self.function_mode and self.editor.file_format == "sql":
             self.action_run(at_caret=True)
 
-    def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False) -> None:
+    def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False, editor_sql: bool = False) -> None:
         """Capture this submission and reserve the session before dispatching it."""
         if self._modal_open() or self.query_one(AssistantSlot).has_focus_within:
             return
@@ -2091,6 +2091,8 @@ class DataPugApp(App):
             return
         if not self._document_identity:
             return
+        if editor_sql and not self._can_query_workspace():
+            return
         picker = self.query_one("#source-select", Select)
         if picker.expanded:
             if picker.has_focus_within:
@@ -2099,7 +2101,7 @@ class DataPugApp(App):
         if self._sqlite_project:
             if paged_read is not None:
                 self._set_status("Native Run needs a native connection. Use Preview SQL on the SQLite dbt target.")
-            elif at_caret or (self.editor.file_format == "sql" and not self.editor.selection.is_empty):
+            elif editor_sql or at_caret or (self.editor.file_format == "sql" and not self.editor.selection.is_empty):
                 self._preview_dbt_query(self._opened_singular_test(), at_caret=at_caret)
             else:
                 modes = self._query_modes()
@@ -3872,30 +3874,25 @@ class DataPugApp(App):
             return
         target = self._destination_target
         if target is None:
-            self._set_status("Choose a dbt target in Project Home before previewing a test query.")
+            self._set_status("Choose a dbt target in Project Home before previewing SQL.")
             return
         try:
             # A templated test is one query, even with the caret on its final blank line.
             caret = at_caret and not (test_path and self.editor.dbt_template)
             sql = self._selected_query(at_caret=caret, dialect=target.adapter).sql
-            if not test_path:
-                if has_query_jinja(sql, dialect="sqlite", dbt_file=self.editor.dbt_template):
-                    raise DbtError("Preview a saved dbt model to compile Jinja, or select its compiled SQL.")
-                sql, _ = dbt_preview_query(sql, "sqlite", source=sql, caret=None)
+            if not has_query_jinja(sql, dialect=target.adapter, dbt_file=self.editor.dbt_template):
+                sql, _ = dbt_preview_query(sql, target.adapter, source=sql, caret=None)
         except (DbtError, SqlError) as exc:
             self._set_status(f"Not executed · {exc}")
             return
         home = self.session.dbt_project_dir
+        path = test_path or (self._dbt_query_path if self.is_dbt_model(self._dbt_query_path) else "")
         settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
         limit = min(self.session.default_rows or 50, 100)
 
         def prepare(overrides: str) -> DbtRun:
-            if test_path:
-                run = prepare_dbt_test_preview(home, test_path, sql, settings, runtime_path=runtime, limit=limit,
-                                               vars_override=overrides)
-            else:
-                run = prepare_dbt_run(home, "", "", settings, "show", runtime_path=runtime, preview_sql=sql,
-                                      limit=limit, vars_override=overrides)
+            run = prepare_dbt_query_preview(home, path, sql, settings, runtime_path=runtime, limit=limit,
+                                            vars_override=overrides)
             if run.target != target:
                 self.call_from_thread(self._refresh_dbt_destination)
                 raise DbtError("The dbt target changed. Review the destination and preview again.")
