@@ -164,6 +164,37 @@ async def test_sqlite_keyboard_selection_never_runs_rest_of_model(sqlite_project
         assert not app.runs.records
 
 
+@pytest.mark.parametrize("destination", ["native", "dbt-target"])
+@async_test
+async def test_run_highlighted_jinja_cte_in_unfinished_model(tmp_path, request, destination):
+    if destination == "native":
+        source = request.getfixturevalue("parquet_source")
+        home = project(tmp_path)
+        app = DataPugApp(Session({source.id: source}))
+    else:
+        home = request.getfixturevalue("sqlite_project")
+        request.getfixturevalue("sqlite_dispatch")
+        app = DataPugApp(Session(dbt_root=home))
+    put(home, "vars.yml", "vars: {input: data, answer: 41}\n")
+    line = " y as (select n+1 as answer from {{ input }}), "
+    text = ("{% set input = var('input') %}\nwith data as (select {{ var('answer') }} as n),\n"
+            "unused as (select * from missing_relation),\n" + line)
+    path = "models/in_progress.sql"
+    put(home, path, text)
+    async with app.run_test(size=(130, 45)) as pilot:
+        if destination == "native":
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+        app.open_dbt_file(str(home), path)
+        await settle(app, pilot)
+        selection = Selection((3, 0), (3, len(line)))
+        app.editor.selection = selection
+        app.editor.focus()
+        await pilot.press("ctrl+enter")
+        await rows_shown(app, pilot, ((42,),))
+        assert app.editor.text == text and app.editor.selection == selection
+        assert not app.runs.records
+
+
 @pytest.mark.parametrize("trigger", ["button", "ctrl+shift+enter", "f5"])
 @pytest.mark.parametrize("mode,verb", [("dbt-build", "build"), ("dbt-test", "test"), ("dbt-compile", "compile")])
 @async_test

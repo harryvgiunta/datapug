@@ -18,17 +18,23 @@ def test_preview_keeps_compiled_dependencies_and_quoted_cte_identity():
                 '"Recent Orders" (id) AS (SELECT * FROM __dbt__cte__orders),\n'
                 'filtered AS (SELECT id FROM "Recent Orders" WHERE id > 3)\n'
                 'SELECT * FROM filtered;')
-    query, label = dbt_preview_query(compiled, "postgres", source=source, caret=source.index('ref('))
-    assert query == compiled[:compiled.rindex("SELECT")] + 'SELECT * FROM "Recent Orders"'
-    assert label == 'CTE "Recent Orders"'
+    caret = source.index('ref(')
+    query, label = dbt_preview_query(compiled, "postgres", source=source, selection=(caret, caret))
+    assert 'filtered' not in query and label == 'CTE "Recent Orders"'
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(':memory:')) as con:
+        assert con.execute(query).fetchall() == [(4,)]
 
 
 def test_preview_refuses_nested_or_missing_cte_binding():
     source = "WITH outer_cte AS (WITH inner_cte AS (SELECT 1) SELECT * FROM inner_cte) SELECT * FROM outer_cte"
     with pytest.raises(DbtError, match="top-level CTE"):
-        dbt_preview_query(source, "postgres", source=source, caret=source.index("inner_cte"))
+        pos = source.index("inner_cte")
+        dbt_preview_query(source, "postgres", source=source, selection=(pos, pos))
     with pytest.raises(DbtError, match="cannot be matched"):
-        dbt_preview_query("SELECT 1", "postgres", source=source, caret=source.index("outer_cte"))
+        pos = source.index("outer_cte")
+        dbt_preview_query("SELECT 1", "postgres", source=source, selection=(pos, pos))
 
 
 @pytest.mark.parametrize("compiled", [
@@ -37,7 +43,7 @@ def test_preview_refuses_nested_or_missing_cte_binding():
 ])
 def test_preview_refuses_mutating_ctes_and_extra_statements(compiled):
     with pytest.raises(DbtError, match="requires"):
-        dbt_preview_query(compiled, "postgres", source=compiled, caret=None)
+        dbt_preview_query(compiled, "postgres")
 
 
 @pytest.mark.postgres
@@ -73,7 +79,7 @@ def test_postgres_dbt_build_and_preview_exact_model(tmp_path, monkeypatch):
         built = await run("build").execute()
         assert built.exit_code == 0, built.message
         assert [(node.unique_id, node.status) for node in built.nodes] == [("model.demo.demo", "success")]
-        query, _ = dbt_preview_query(f'SELECT answer FROM "{schema}".demo', "postgres", source=source, caret=None)
+        query, _ = dbt_preview_query(f'SELECT answer FROM "{schema}".demo', "postgres")
         result = await run("show", preview_sql=query, limit=1).execute()
         assert result.exit_code == 0 and result.preview_available, result.message
         assert result.preview == ({"answer": 42},)

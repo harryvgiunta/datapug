@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from datapug.dbt import DbtError, _call, _JINJA_OPEN
+from datapug.dbt import DbtError, _JINJA_OPEN
 from datapug.dbt_index import _Tag, _tags
 from datapug.sql import SQLEdit, SqlError, Token, _relation_sites, copied_span, cte_declarations, lex_sql, statement_spans
 
@@ -17,9 +17,9 @@ class CteSpan:
     depth: int
 
 
-def cte_spans(tokens: tuple[Token, ...]) -> list[CteSpan]:
+def cte_spans(tokens: tuple[Token, ...], *, detached_headers: bool = False) -> list[CteSpan]:
     """Indices into significant tokens. Nested declarations are not outer siblings."""
-    declarations = {opening: name for name, opening in cte_declarations(tokens)}
+    declarations = {opening: name for name, opening in cte_declarations(tokens, detached_headers=detached_headers)}
     stack: list[int] = []
     result = []
     for i, token in enumerate(tokens):
@@ -40,8 +40,7 @@ _COMMAND_HEADS = frozenset("ALTER ANALYZE ATTACH BEGIN CALL CHECKPOINT COMMIT CO
                            "DROP EXECUTE GRANT IMPORT INSTALL LOAD LOCK PRAGMA PREPARE REFRESH REINDEX RELEASE "
                            "REPLACE RESET REVOKE ROLLBACK SAVEPOINT SET TRUNCATE VACUUM".split())
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-_INT_VAR = re.compile(r'''var\s*\(\s*(?:"[\w.-]+"|'[\w.-]+')\s*\)\s*\|\s*int''')
-_TEMPLATE_ERROR = "Cannot isolate this templated CTE safely. Compile the model and use Preview CTE."
+_TEMPLATE_ERROR = "Cannot identify this CTE in the template. Select a literal top-level CTE or use the compiled SQL view."
 
 
 def _key(token: Token, dialect: str) -> str:
@@ -57,7 +56,7 @@ def _key(token: Token, dialect: str) -> str:
 def _shadow(document: str, tags: tuple[_Tag, ...]) -> str:
     chunks, offset = [], 0
     for tag in tags:
-        blank = " " * (tag.end - tag.start)
+        blank = re.sub(r"[^\r\n]", " ", document[tag.start:tag.end])
         if tag.kind == "{" and not (tag.tokens and tag.tokens[0].text == "config"):
             blank = "0" + blank[1:]  # Not a candidate for a literal CTE identifier.
         chunks.extend((document[offset:tag.start], blank))
@@ -66,46 +65,13 @@ def _shadow(document: str, tags: tuple[_Tag, ...]) -> str:
     return "".join(chunks)
 
 
-def _check_tags(document: str, tags: tuple[_Tag, ...], tokens: tuple[Token, ...],
-                ctes: list[CteSpan], start: int, end: int) -> None:
-    by_start = {t.start: i for i, t in enumerate(tokens)}
-    body_sites = {i for cte in ctes for i in range(cte.opening + 1, cte.close)}
-    for tag in tags:
-        if tag.start >= end:
-            break
-        # Control blocks can enclose multiple statements; never detach their contents.
-        if tag.kind not in {"#", "{"} or not tag.closed or tag.broken:
-            raise SqlError(_TEMPLATE_ERROR)
-        if tag.end <= start:
-            if tag.kind == "#" or _INT_VAR.fullmatch(document[tag.body_start:tag.body_end].strip()):
-                continue
-            try:
-                _call(document[tag.body_start:tag.body_end])  # Literal ref/source/config in a discarded statement.
-            except DbtError:
-                raise SqlError(_TEMPLATE_ERROR) from None
-            continue
-        if document[tag.start + 2:tag.start + 3] in {"-", "+"} or document[tag.end - 3:tag.end - 2] in {"-", "+"}:
-            raise SqlError(_TEMPLATE_ERROR)
-        if tag.kind == "#":
-            # Removing a comment in the middle of a native token could fuse names or punctuation.
-            if (tag.start and not document[tag.start - 1].isspace()
-                    and tag.end < len(document) and not document[tag.end].isspace()):
-                raise SqlError(_TEMPLATE_ERROR)
-            continue
-        expression = document[tag.body_start:tag.body_end].strip()
-        if _INT_VAR.fullmatch(expression):
-            kind = "int"
-        else:
-            try:
-                kind, _, _ = _call(expression)
-            except DbtError:
-                raise SqlError(_TEMPLATE_ERROR) from None
-        if kind == "int" and tag.start and document[tag.start - 1] == "-":
-            raise SqlError(_TEMPLATE_ERROR)  # A negative value could open a line comment.
-        if kind == "config" and tag.end <= tokens[0].start:
-            continue
-        if kind not in {"ref", "source", "int"} or by_start.get(tag.start) not in body_sites:
-            raise SqlError(_TEMPLATE_ERROR)
+def _tokens(scanned: tuple[Token, ...], dialect: str) -> tuple[Token, ...]:
+    significant = tuple(t for t in scanned if t.kind not in _TRIVIA)
+    if dialect == "sqlite":
+        # SQLite also accepts single-quoted names at identifier sites.
+        return tuple(Token("quoted_identifier", t.text, t.start, t.end) if t.kind == "string" else t
+                     for t in significant)
+    return significant
 
 
 def _bindings(tokens: tuple[Token, ...], spans: list[CteSpan], dialect: str) -> dict[int, CteSpan]:
@@ -130,6 +96,8 @@ def _bindings(tokens: tuple[Token, ...], spans: list[CteSpan], dialect: str) -> 
     for cte in sorted(spans, key=lambda s: s.name):
         head = cte.name - 1
         if tokens[head].text == ",":
+            if head - 1 not in group:
+                return {}  # A template generated the preceding sibling: don't infer reference bindings.
             head = group[head - 1]
         elif tokens[head].text.upper() == "RECURSIVE":
             head -= 1
@@ -179,7 +147,7 @@ def _target(tokens: tuple[Token, ...], spans: list[CteSpan], top: list[CteSpan],
 
 
 def _required(tokens: tuple[Token, ...], target: CteSpan, bindings: dict[int, CteSpan],
-              dialect: str, dbt: bool, document: str) -> set[CteSpan]:
+              dialect: str, document: str) -> set[CteSpan]:
     reads = _READ | ({"FROM"} if dialect == "duckdb" else set())
     needed = set()
     pending = [target]
@@ -195,7 +163,7 @@ def _required(tokens: tuple[Token, ...], target: CteSpan, bindings: dict[int, Ct
             word = t.text.upper() if t.kind == "word" else ""
             if word in _WRITE or t.text == ";":
                 raise SqlError("Cannot run this CTE: a retained CTE is not a read-only query.")
-            if not dbt and t.text == "{" and _JINJA_OPEN.match(document, t.start):
+            if t.text == "{" and _JINJA_OPEN.match(document, t.start):
                 raise SqlError(_TEMPLATE_ERROR)
             if dialect == "duckdb":
                 dynamic = (t.kind in _IDENTIFIER and _key(t, dialect) in {"query", "query_table"}
@@ -216,10 +184,10 @@ def _required(tokens: tuple[Token, ...], target: CteSpan, bindings: dict[int, Ct
 
 
 def _guard_fragment(document: str, start: int, end: int, tokens: tuple[Token, ...],
-                    spans: list[CteSpan], dialect: str) -> None:
+                    spans: list[CteSpan], dialect: str, *, detached_headers: bool) -> None:
     """A partial selection inside a declaration must never turn into standalone DML."""
     closes = {s.opening: s.close for s in spans}
-    for _, opening in cte_declarations(tokens):
+    for _, opening in cte_declarations(tokens, detached_headers=detached_headers):
         close = closes.get(opening)
         if start < tokens[opening].end or close is not None and start >= tokens[close].start:
             continue
@@ -241,9 +209,11 @@ def _guard_fragment(document: str, start: int, end: int, tokens: tuple[Token, ..
 
 @dataclass(frozen=True, slots=True)
 class SelectedCte:
-    sql: str
-    edits: tuple[SQLEdit, ...]  # Deletions plus the generated terminal SELECT.
+    sql: str  # Native preview, or the intact template to render before isolation.
+    edits: tuple[SQLEdit, ...]
     declaration: tuple[int, int]
+    name: str
+    needs_render: bool = False
 
     def editor_span(self, start: int, end: int) -> tuple[int, int] | None:
         if not 0 <= start < len(self.sql) or not start <= end <= len(self.sql):
@@ -251,20 +221,81 @@ class SelectedCte:
         return copied_span((start, end), self.edits)
 
 
-def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt: bool = False) -> SelectedCte | None:
-    """Return the authored declarations needed to read the last highlighted CTE.
+def _isolate(document: str, tokens: tuple[Token, ...], top: list[CteSpan], cte: CteSpan,
+             bindings: dict[int, CteSpan], dialect: str) -> SelectedCte:
+    # A lexical WITH elsewhere in the statement is not part of its prefix.
+    expected = 2 if tokens[1].text.upper() == "RECURSIVE" else 1
+    seen = set()
+    for sibling in top:
+        key = _key(tokens[sibling.name], dialect)
+        if sibling.name != expected or key in seen:
+            raise SqlError("Cannot resolve this CTE's WITH clause unambiguously.")
+        if dialect == "postgres" and len(key.encode("utf-8")) > 63:
+            raise SqlError("Cannot resolve a server-truncated CTE name safely.")
+        seen.add(key)
+        expected = sibling.close + 2
+    tail = top[-1].close + 1
+    reads = _READ | ({"FROM"} if dialect == "duckdb" else set())
+    if tail < len(tokens) and tokens[tail].text == ",":
+        tail += 1  # A draft can end on a list comma or have one just before its final SELECT.
+    if tail < len(tokens) and tokens[tail].text.upper() not in reads | _WRITE:
+        raise SqlError("Cannot isolate this CTE: unsupported WITH clause boundary.")
 
-    None means ordinary explicit selection. SqlError means recognized but unsafe:
-    do not fall back to the selection. Submit a generated query as a guarded read.
+    needed = _required(tokens, cte, bindings, dialect, document)
+    last_kept = max(s.close for s in needed)
+    lo, hi = tokens[0].start, tokens[last_kept].end
+    chunks: list[str] = []
+    edits: list[SQLEdit] = [(0, lo, 0)] if lo else []
+    cursor = lo
+    for index, sibling in enumerate(top):
+        if sibling.close > last_kept:
+            break
+        if sibling not in needed:
+            a, b = tokens[sibling.name].start, tokens[top[index + 1].name].start
+            chunks.append(document[cursor:a])
+            edits.append((a, b, 0))
+            cursor = b
+    name = tokens[cte.name]
+    select = f"\nSELECT * FROM {name.text}"
+    chunks.extend((document[cursor:hi], select))
+    edits.append((hi, len(document), len(select)))
+    return SelectedCte("".join(chunks), tuple(edits), (name.start, tokens[cte.close].end), name.text)
+
+
+def rendered_cte_query(sql: str, name: str, *, dialect: str) -> SelectedCte:
+    """Isolate a literal authored name in one rendered statement, never the model's final query."""
+    scanned = lex_sql(sql, dialect=dialect)
+    statements = iter(statement_spans(scanned, dialect=dialect))
+    statement = next(statements, None)
+    if statement is None or next(statements, None) is not None:
+        raise SqlError("A CTE preview requires one rendered SQL statement.")
+    tokens = _tokens(scanned[statement.head:statement.stop], dialect)
+    names = _tokens(lex_sql(name, dialect=dialect), dialect)
+    if tokens[0].text.upper() == "WITH" and len(names) == 1 and names[0].kind in _IDENTIFIER:
+        key = _key(names[0], dialect)
+        spans = cte_spans(tokens)
+        top = [s for s in spans if not s.depth]
+        matches = [s for s in top if _key(tokens[s.name], dialect) == key]
+        if len(matches) == 1:
+            return _isolate(sql, tokens, top, matches[0], _bindings(tokens, spans, dialect), dialect)
+    raise SqlError("This source CTE cannot be matched unambiguously in rendered SQL.")
+
+
+def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt: bool = False,
+                       at_caret: bool = False) -> SelectedCte | None:
+    """Identify a CTE selection. For Jinja, render its statement before resolving dependencies.
+
+    None means ordinary explicit selection; never fall back to the selection on SqlError.
+    A needs_render result is context, NOT executable SQL: isolate its name with rendered_cte_query.
     """
     start, end = sorted((start, end))
-    if not 0 <= start < end <= len(document):
+    if not 0 <= start <= end <= len(document):
         return None
     while start < end and document[start].isspace():
         start += 1
     while end > start and document[end - 1].isspace():
         end -= 1
-    if start == end:
+    if start == end and not at_caret:
         return None
     tags: tuple[_Tag, ...] = ()
     incomplete = False
@@ -295,60 +326,37 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
         if not outer_with and not any(t.kind == "word" and t.text.upper() == "WITH" and t.start < start
                                       for t in scanned[span.head:span.stop]):
             continue
-        tokens = tuple(t for t in scanned[span.head:span.stop] if t.kind not in _TRIVIA)
-        if dialect == "sqlite":
-            # SQLite also accepts single-quoted names at identifier sites.
-            tokens = tuple(Token("quoted_identifier", t.text, t.start, t.end) if t.kind == "string" else t for t in tokens)
-        first = next((i for i, t in enumerate(tokens) if t.end > start), len(tokens))
-        last = next((i for i in reversed(range(first, len(tokens))) if tokens[i].start < end), -1)
-        spans = cte_spans(tokens)
+        tokens = _tokens(scanned[span.head:span.stop], dialect)
+        detached_headers = bool(tags) and outer_with
+        spans = cte_spans(tokens, detached_headers=detached_headers)
         top = [cte for cte in spans if not cte.depth]
         bindings = _bindings(tokens, spans, dialect) if top and outer_with else {}
-        complete = last >= first and not partial_tag and tokens[first].start >= start and tokens[last].end <= end
-        cte = _target(tokens, spans, top, first, last, bindings) if outer_with and complete else None
+        if at_caret:
+            containing = [s for s in spans if tokens[s.name].start <= start < tokens[s.close].end]
+            cte = containing[0] if outer_with and len(containing) == 1 and not containing[0].depth else None
+        else:
+            first = next((i for i, t in enumerate(tokens) if t.end > start), len(tokens))
+            last = next((i for i in reversed(range(first, len(tokens))) if tokens[i].start < end), -1)
+            complete = last >= first and not partial_tag and tokens[first].start >= start and tokens[last].end <= end
+            cte = _target(tokens, spans, top, first, last, bindings) if outer_with and complete else None
         if cte is None:
-            _guard_fragment(document, start, end, tokens, spans, dialect)
+            if not at_caret:
+                _guard_fragment(document, start, end, tokens, spans, dialect, detached_headers=detached_headers)
             return None
         if incomplete:
             raise SqlError(_TEMPLATE_ERROR)
-        # A lexical WITH elsewhere in the statement is not part of its prefix.
-        expected = 2 if tokens[1].text.upper() == "RECURSIVE" else 1
-        seen = set()
-        for sibling in top:
-            key = _key(tokens[sibling.name], dialect)
-            if sibling.name != expected or key in seen:
-                raise SqlError("Cannot resolve this CTE's WITH clause unambiguously.")
-            if dialect == "postgres" and len(key.encode("utf-8")) > 63:
-                raise SqlError("Cannot resolve a server-truncated CTE name safely.")
-            seen.add(key)
-            expected = sibling.close + 2
-        tail = top[-1].close + 1
-        reads = _READ | ({"FROM"} if dialect == "duckdb" else set())
-        final_comma = tail == len(tokens) - 1 and tokens[tail].text == ","
-        if tail < len(tokens) and not final_comma and tokens[tail].text.upper() not in reads | _WRITE:
-            raise SqlError("Cannot isolate this CTE: unsupported WITH clause boundary.")
-        needed = _required(tokens, cte, bindings, dialect, dbt, document)
-        lo = tokens[0].start
-        last_kept = max(s.close for s in needed)
-        hi = tokens[last_kept].end
         if tags:
-            # Retain a literal config preamble, but never a previous statement.
-            lo = scanned[preamble].start
-            _check_tags(document, tags, tokens, top, lo, hi)
-
-        chunks: list[str] = []
-        edits: list[SQLEdit] = [(0, lo, 0)] if lo else []
-        cursor = lo
-        for index, sibling in enumerate(top):
-            if sibling.close > last_kept:
-                break
-            if sibling not in needed:
-                a, b = tokens[sibling.name].start, tokens[top[index + 1].name].start
-                chunks.append(document[cursor:a])
-                edits.append((a, b, 0))
-                cursor = b
-        select = f"\nSELECT * FROM {tokens[cte.name].text}"
-        chunks.extend((document[cursor:hi], select))
-        edits.append((hi, len(document), len(select)))
-        return SelectedCte("".join(chunks), tuple(edits), (tokens[cte.name].start, tokens[cte.close].end))
+            lo, hi = scanned[preamble].start, len(document)
+            if span.terminator is not None and any(t.kind not in _TRIVIA for t in scanned[span.terminator + 1:]):
+                hi = scanned[span.terminator].start
+            if any(t.kind in {"%", "raw"} and not lo <= t.start < hi for t in tags):
+                raise SqlError("A CTE preview cannot detach a Jinja block across SQL statements.")
+            if any(lo <= t.start < hi for t in tags):
+                name = tokens[cte.name]
+                if (name.text != document[name.start:name.end] or
+                        sum(_key(tokens[s.name], dialect) == _key(name, dialect) for s in top) != 1):
+                    raise SqlError(_TEMPLATE_ERROR)
+                edits = ([(0, lo, 0)] if lo else []) + ([(hi, len(document), 0)] if hi < len(document) else [])
+                return SelectedCte(document[lo:hi], tuple(edits), (name.start, tokens[cte.close].end), name.text, True)
+        return _isolate(document, tokens, top, cte, bindings, dialect)
     return None

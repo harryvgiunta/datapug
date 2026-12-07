@@ -246,6 +246,54 @@ def test_authored_preview_renders_only_supplied_selection(project, path):
     assert run.verb == 'show' and '--select' not in run.args and run.preview_sql == sql
 
 
+@pytest.mark.parametrize('overrides, expected', [('', 'package'), ('{label: override}', 'override')])
+def test_named_cte_renders_authored_context_before_selecting_dependencies(project, overrides, expected):
+    (project / 'vars.yml').write_text('vars: {label: global, demo: {label: package, upstream: kept}}')
+    model = ("{% set upstream = var('upstream') %}\n"
+             "with omitted as (select * from {{ ref('missing') }}),\n"
+             "kept as (select id from {{ ref('metrics', 'counts', version=2) -}}),\n"
+             '"Report CTE" as (select a.id, \'{{ var("label") }}\' as label '
+             "from {% if upstream %}{{ upstream }}{% endif %} a "
+             "join {{ source('raw', 'items') }} b on a.id=b.id where a.id in ("
+             "{% for n in [2, 3] %}{{ n }}{% if not loop.last %}, {% endif %}{% endfor %})),")
+    run = runtime.prepare_dbt_query_preview(str(project), _MODEL, model, DbtTargetSettings(),
+                                            cte_name='"Report CTE"', vars_override=overrides, limit=1)
+    # Omitted refs must not even be requested from dbt during inline compilation.
+    inline = run.args[run.args.index('--inline') + 1]
+    rendered = Environment().from_string(inline).render(execute=True, modules={'re': re}, builtins={
+        'ref': lambda package, name, version: {('metrics', 'counts', 2): 'counts'}[package, name, version],
+        'source': lambda source, name: {('raw', 'items'): 'items'}[source, name]})
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create table counts as select 1 as id union all select 2')
+        db.execute('create table items as select 2 as id')
+        assert db.execute(rendered).fetchall() == [(2, expected)]
+
+
+def test_named_cte_inline_limit_applies_to_selected_sql(project):
+    model = "with wanted as (select {{ 2 + 3 }}), other as (select '" + 'x' * 25_000 + "') select * from other"
+    run = runtime.prepare_dbt_query_preview(str(project), '', model, DbtTargetSettings(), cte_name='wanted')
+    rendered = Environment().from_string(run.args[run.args.index('--inline') + 1]).render()
+    with closing(sqlite3.connect(':memory:')) as db:
+        assert db.execute(rendered).fetchall() == [(5,)]
+    with pytest.raises(DbtError, match='limit'):
+        runtime.prepare_dbt_query_preview(str(project), '', model, DbtTargetSettings(), cte_name='other')
+
+
+@pytest.mark.parametrize('model', [
+    "with target as (select 1) select * from target; select 2",
+    "with writes as (delete from items returning *), target as (select * from writes) select 1",
+    "with only_cte as (select 1) select 2",
+    "with target as (select '{{ project_macro() }}') select 1",
+    "with target as (select * from {{ ref(var('model', 'items')) }}) select 1",
+    "with target as (select {{ ref('items') }}) select 1",
+    "with target as (select * from {{ ref('items') }}()) select 1",
+    "with target as (select * from {{- ref('items') }}) select 1",
+])
+def test_named_cte_rejects_unsafe_or_unresolved_model(project, model):
+    with pytest.raises(DbtError, match='Preview CTE|relation'):
+        runtime.prepare_dbt_query_preview(str(project), _MODEL, model, DbtTargetSettings(), cte_name='target')
+
+
 @pytest.mark.parametrize('path', ['', _MODEL, 'checks/reports/current.sql'])
 def test_authored_preview_preserves_opaque_jinja_with_dynamic_sql(project, saved_test, path):
     query = ("{{ config(materialized='table', post_hook='{{ dangerous() }}') }} select {{ 40 + 2 }} as answer, "

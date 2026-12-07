@@ -119,6 +119,10 @@ class _QueryInput:
     end: int
     cte: SelectedCte | None = None
 
+    @property
+    def render_cte_name(self) -> str | None:
+        return self.cte.name if self.cte and self.cte.needs_render else None
+
 
 @dataclass
 class _CompiledDbt:
@@ -2073,6 +2077,11 @@ class DataPugApp(App):
         elif mode == "dbt-preview-cte":
             self.action_dbt_preview_cte()
 
+    def _query_selection(self) -> tuple[int, int]:
+        anchor, caret = self.editor.selection
+        offset = self.editor.document.get_index_from_location
+        return offset(anchor), offset(caret)
+
     def _selected_query(self, *, at_caret: bool = False, dialect: str | None = None) -> _QueryInput:
         editor = self.editor
         document = editor.text
@@ -2088,13 +2097,14 @@ class DataPugApp(App):
             return _QueryInput(document[start:end], "", start, end)
         if editor.selection.is_empty:
             return _QueryInput(document, self._dbt_query_path, 0, len(document))
-        start, end = sorted(editor.document.get_index_from_location(loc) for loc in editor.selection)
+        start, end = sorted(self._query_selection())
         cte = selected_cte_query(document, start, end, dialect=dialect, dbt=editor.dbt_template)
         if cte is not None:
             # A positionless failure in a multi-CTE selection identifies only its target.
             if start < cte.declaration[0] and cte.declaration[1] <= end:
                 start, end = cte.declaration
-            return _QueryInput(cte.sql, "", start, end, cte)
+            path = self._dbt_query_path if cte.needs_render and not cte.edits else ""
+            return _QueryInput(cte.sql, path, start, end, cte)
         # A fragment cannot borrow a complete model's compiled artifact.
         path = self._dbt_query_path if start == 0 and end == len(document) else ""
         return _QueryInput(document[start:end], path, start, end)
@@ -2149,7 +2159,7 @@ class DataPugApp(App):
         self.submit_sql(self.session.source, "Query",
                         lambda source, stop: self.session.run_all(query.sql, paged_read=paged_read, cancel_event=stop,
                                                                   source=source, dbt_home=dbt_home, dbt_path=query.dbt_path,
-                                                                  dbt_preview=dbt_preview),
+                                                                  dbt_preview=dbt_preview, cte_name=query.render_cte_name),
                         publish)
 
     def submit_sql(self, source: DataSource, label: str, work: Callable[[DataSource, Event], T],
@@ -2353,7 +2363,7 @@ class DataPugApp(App):
         def plan(target, stop):
             try:
                 return self.session.explain_query(target, query.sql, dbt_home=dbt_home, dbt_path=query.dbt_path,
-                                                  dbt_preview=dbt_preview, cancel_event=stop)
+                                                  dbt_preview=dbt_preview, cte_name=query.render_cte_name, cancel_event=stop)
             except ExplainQueryError as exc:
                 return exc.outcome
 
@@ -3805,7 +3815,8 @@ class DataPugApp(App):
     def action_dbt_compile(self) -> None:
         self._with_dbt_model(self._compile_dbt_model, sql_only=True)
 
-    def _compile_dbt_model(self, *, preview: str = "", switch_reason: str = "") -> None:
+    def _compile_dbt_model(self, *, preview: bool = False, selection: tuple[int, int] | None = None,
+                           switch_reason: str = "") -> None:
         if not self._dbt_action_allowed("Compile dbt") or not (model := self._dbt_model_input()):
             return
         home, path, revision, source = model
@@ -3823,8 +3834,8 @@ class DataPugApp(App):
                 self.action_dbt(False, compiled_sql=result.compiled_sql)
                 return
             self._set_compiled_dbt(_CompiledDbt(self._workspace_key, path, revision, settings, runtime, run, result))
-            if preview:
-                self.call_later(self._preview_dbt_model, preview == "cte")
+            if preview and self._document_identity == page and self._active_dbt_draft().authored == source:
+                self.call_later(self._preview_dbt_model, selection is not None, selection)
 
         self._show_dbt_run(lambda overrides: prepare_dbt_run(home, path, revision, settings, "compile",
                                                             runtime_path=runtime, vars_override=overrides),
@@ -3896,9 +3907,10 @@ class DataPugApp(App):
         try:
             # A templated test is one query, even with the caret on its final blank line.
             caret = at_caret and not (test_path and self.editor.dbt_template)
-            sql = self._selected_query(at_caret=caret, dialect=target.adapter).sql
+            query = self._selected_query(at_caret=caret, dialect=target.adapter)
+            sql = query.sql
             if not has_query_jinja(sql, dialect=target.adapter, dbt_file=self.editor.dbt_template):
-                sql, _ = dbt_preview_query(sql, target.adapter, source=sql, caret=None)
+                sql, _ = dbt_preview_query(sql, target.adapter)
         except (DbtError, SqlError) as exc:
             self._set_status(f"Not executed · {exc}")
             return
@@ -3912,7 +3924,7 @@ class DataPugApp(App):
 
         def prepare(overrides: str) -> DbtRun:
             run = prepare_dbt_query_preview(home, path, sql, settings, runtime_path=runtime, limit=limit,
-                                            vars_override=overrides)
+                                            vars_override=overrides, cte_name=query.render_cte_name)
             if run.target != target:
                 self.call_from_thread(self._refresh_dbt_destination)
                 raise DbtError("The dbt target changed. Review the destination and preview again.")
@@ -3928,27 +3940,27 @@ class DataPugApp(App):
     def action_dbt_preview_cte(self) -> None:
         self._preview_dbt_model(True)
 
-    def _preview_dbt_model(self, cte: bool) -> None:
+    def _preview_dbt_model(self, cte: bool, selection: tuple[int, int] | None = None) -> None:
         if not self._dbt_action_allowed("Preview dbt") or not (model := self._dbt_model_input()):
             return
         home, path, revision, source = model
-        caret = None
         if cte:
             if source != self.editor.text:
                 self._set_status("Switch back to the dbt source and place the caret in a top-level CTE.")
                 return
-            caret = self.editor.document.get_index_from_location(self.editor.cursor_location)
+            if selection is None:
+                selection = self._query_selection()
         snapshot = self._compiled_dbt
         self._sync_dbt_compile_view()
         if not snapshot or snapshot.stale or not self.query_one("#dbt-compiled-pane", Vertical).display:
-            self._compile_dbt_model(preview="cte" if cte else "model")
+            self._compile_dbt_model(preview=True, selection=selection)
             return
         limit = min(self.session.default_rows or 50, 100)
         target = snapshot.run.target
         dialect = {"postgres": "postgres", "duckdb": "duckdb", "sqlite": "sqlite"}.get(
             target.adapter if target else "", self.session.dialect)
         try:
-            sql, label = dbt_preview_query(snapshot.result.compiled_sql, dialect, source=source, caret=caret)
+            sql, label = dbt_preview_query(snapshot.result.compiled_sql, dialect, source=source, selection=selection)
         except DbtError as exc:
             self._set_status(str(exc))
             return

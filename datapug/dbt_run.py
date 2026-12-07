@@ -519,10 +519,11 @@ def _deps_directory(project: DbtFiles) -> Path:
 
 
 def prepare_dbt_query_preview(home: str, path: str, query: str, settings: DbtTargetSettings, *,
-                              runtime_path: str = "", limit: int = 50, vars_override: str = "") -> DbtRun:
-    """Preview exactly the authored SQL/Jinja; a saved path supplies provenance, not query text."""
+                              runtime_path: str = "", limit: int = 50, vars_override: str = "",
+                              cte_name: str | None = None) -> DbtRun:
+    """Preview the authored query or one named CTE in its full model context."""
     return prepare_dbt_run(home, path, "", settings, "show-query", runtime_path=runtime_path,
-                           preview_sql=query, limit=limit, vars_override=vars_override)
+                           preview_sql=query, limit=limit, vars_override=vars_override, cte_name=cte_name)
 
 
 def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTargetSettings, *,
@@ -535,7 +536,9 @@ def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTarg
 def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSettings,
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
-                    vars_override: str = "", select: str = "", exclude: str = "") -> DbtRun:
+                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None) -> DbtRun:
+    if cte_name is not None and command != "show-query":
+        raise DbtError("A highlighted CTE can only be used with an authored query preview.")
     vars_override = validate_run_vars(vars_override)
     include, omit = _selection_tokens(select), _selection_tokens(exclude)
     if (include or omit) and (named_selector or path or revision or command not in _LIST_TYPES):
@@ -587,7 +590,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
     if command in {"show", "show-test", "show-query"}:
         if not preview_sql.strip() or "\0" in preview_sql:
             raise DbtError("Preview requires a nonempty SQL query without NUL characters.")
-        if len(preview_sql) > 24_000:
+        if cte_name is None and len(preview_sql) > 24_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
         if type(limit) is not int or not 1 <= limit <= _PREVIEW_MAX:
             raise DbtError(f"The dbt preview limit must be between 1 and {_PREVIEW_MAX} rows.")
@@ -601,10 +604,10 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
             revision = _check_test_file(project, path)
         if command in {"show-test", "show-query"}:
             assert target is not None
-            preview_inline = query_preview_inline(preview_sql, project, target, vars_override)
+            preview_inline = query_preview_inline(preview_sql, project, target, vars_override, cte_name=cte_name)
         else:
             assert target is not None
-            query, _ = dbt_preview_query(preview_sql, target.adapter, source="", caret=None)
+            query, _ = dbt_preview_query(preview_sql, target.adapter)
             preview_inline = _literal_sql(query)
         if len(preview_inline.encode("utf-16-le", "surrogatepass")) > 48_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")

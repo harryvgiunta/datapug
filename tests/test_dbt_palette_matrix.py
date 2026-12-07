@@ -6,6 +6,7 @@ import pytest
 import yaml
 from textual import events
 from textual.widgets import Button, Input, Select, Static, TextArea, Tree
+from textual.widgets.text_area import Selection
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import ResultsTable
@@ -15,6 +16,7 @@ from tests.test_dbt_workspace import tree_node
 from tests.test_execution_destinations import sqlite_project as sqlite_project
 from tests.test_integration_command_effects import command
 from tests.test_native_tui import async_test
+from tests.toolbar_support import choose_run_mode
 
 
 async def command_at(app, pilot, name, line, column):
@@ -167,7 +169,11 @@ async def test_compile_then_preview_cte_refuses_caret_outside_definition(tmp_pat
 @async_test
 async def test_preview_cte_returns_only_chosen_cte_rows(sqlite_project, monkeypatch):
     monkeypatch.setenv("UV_OFFLINE", "1")
-    sql = "with numbers as (select 2 as n)\nselect n + 3 as answer from numbers"
+    put(sqlite_project, "macros/increment.sql", "{% macro increment(n) %}{{ n + 1 }}{% endmacro %}")
+    path_vars = sqlite_project / "dbt_project.yml"
+    path_vars.write_text(path_vars.read_text() + "\nvars: {seed: 40}\n")
+    chosen = " y as (select n+1 as answer from data), "
+    sql = "with data as (select {{ increment(var('seed')) }} as n),\n" + chosen
     path = "models/numbers_plus.sql"
     model = put(sqlite_project, path, sql)
     app = DataPugApp(Session(dbt_root=sqlite_project))
@@ -182,13 +188,16 @@ async def test_preview_cte_returns_only_chosen_cte_rows(sqlite_project, monkeypa
         message = str(app.screen.query_one("#dbt-message", Static).content)
         assert "Exit 0" in message and "the target connection works" in message, message
         assert await pilot.click(close)
-        await command_at(app, pilot, "dbt-preview-cte", 0, sql.index("2"))
+        await choose_run_mode(app, pilot, "dbt-preview-cte")
+        app.editor.selection = Selection((1, 0), (1, len(chosen)))
+        app.editor.focus()
+        await pilot.press("ctrl+shift+enter")
         assert await pilot.click("#dbt-run-start")
         grid = app.query_one("#results-table", ResultsTable)
         async with asyncio.timeout(45):
             while not grid.raw_rows:
                 await pilot.pause()
-        assert grid.raw_rows == ((2,),) and "numbers" in str(app.query_one("#status", Static).content)
+        assert grid.raw_rows == ((42,),) and "CTE y" in str(app.query_one("#status", Static).content)
         assert model.read_text() == app.editor.text == sql and not app.session.history
 
 

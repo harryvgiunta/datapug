@@ -21,7 +21,7 @@ In a project-only SQLite workspace, these query commands preview SQL on the dbt 
 | Explicit native execution, for example a side-effecting function | Press **Ctrl+Shift+F5**. Do not rely on a preview row limit to contain side effects. |
 | A top-level CTE, without the final statement | Select its name, declaration, whole body, or several consecutive declarations. Press **Ctrl+Enter** to read the **last selected CTE** and only its dependencies. |
 
-A CTE preview leaves the draft alone. It refuses dependencies containing a write or an ambiguous template. Other selections run as written; use **Preview CTE** for a dbt model that needs compilation. To trace where a column comes from, see [Lineage](lineage.md).
+A CTE preview leaves the draft alone. You can include the list comma in the highlight, even if the model ends there. In a dbt draft, Run resolves project variables and Jinja before choosing the CTE’s dependencies. It won’t run the final statement or a dependency that writes. If a project macro needs dbt itself, use **Preview CTE** and confirm the compile. To trace a column’s origin, see [Lineage](lineage.md).
 
 **Ctrl+K** previews SQL after expanding [saved functions](functions.md), without connecting or executing. It checks template expansion and statement boundaries, not database grammar, names or types. A semicolon inside a string, comment, routine body (`$$…$$` or `BEGIN ATOMIC`) or SQLite trigger body does not split the script.
 

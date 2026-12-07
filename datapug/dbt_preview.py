@@ -8,15 +8,16 @@ from uuid import uuid4
 
 from jinja2 import TemplateError
 
-from datapug.cte_selection import cte_spans
+from datapug.cte_selection import rendered_cte_query, selected_cte_query
 from datapug.dbt import DbtError, _JINJA_OPEN, _render_project_template, _variable_owner, _yaml, has_query_jinja
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import _calls, _tags
 from datapug.dbt_profiles import DbtTarget
-from datapug.sql import SqlError, Token, _relation_sites, lex_sql, relation_parts, statement_ranges
+from datapug.sql import SqlError, Token, _relation_sites, lex_sql, statement_ranges
 
 _READ = frozenset({"SELECT", "WITH", "VALUES", "TABLE"})
 _WRITE = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE", "INTO"})
+_CTE_COMPILE_HINT = "Use Preview CTE to explicitly compile the saved model for this target."
 
 
 def _literal_sql(sql: str) -> str:
@@ -75,17 +76,19 @@ def _restore_opaque_sql(sql: str, opaque: dict[str, Token], prefix: str, dialect
     return restored
 
 
-def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_override: str) -> str:
-    """Generate dbt's inline argument. Only canonical built-in relation calls reach Core."""
+def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_override: str, *,
+                         cte_name: str | None = None) -> str:
+    """Render locally, optionally isolate one CTE, then emit only bounded SQL and built-in relation calls."""
     dialect = target.adapter
     if dialect not in {"postgres", "sqlite", "duckdb"}:
         raise DbtError("Query preview supports PostgreSQL, SQLite and DuckDB targets only.")
     try:
-        # SQL literals/comments are data, even when they contain Jinja markers.
-        # Mask them for tag discovery, retaining the original source offsets.
+        # Ordinary SQL snippets treat literals/comments as data. An authored dbt
+        # model templates the whole document, including var() in a SQL literal.
         masked = query
-        hidden = [t for t in lex_sql(query, dialect=dialect, allow_incomplete=True)
-                  if t.kind in {"comment", "string", "quoted_identifier", "dollar_string"} and _JINJA_OPEN.search(t.text)]
+        hidden = [] if cte_name is not None else [
+            t for t in lex_sql(query, dialect=dialect, allow_incomplete=True)
+            if t.kind in {"comment", "string", "quoted_identifier", "dollar_string"} and _JINJA_OPEN.search(t.text)]
         if hidden:
             chars = list(query)
             for token in hidden:
@@ -126,14 +129,18 @@ def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_
             call = calls.get(tag.start)
             if not call:
                 continue
-            if (tag.body_start != tag.start + 2 or tag.body_end != tag.end - 2 or
-                    query[tag.start:tag.end] != masked[tag.start:tag.end]):
+            controlled = tag.body_start != tag.start + 2 or tag.body_end != tag.end - 2
+            if query[tag.start:tag.end] != masked[tag.start:tag.end] or controlled and cte_name is None:
                 raise DbtError("Use a literal ref() or source() without nested templates or whitespace controls.")
             marker = prefix + str(len(substitutions))
             args = [json.dumps(a, ensure_ascii=False) for a in call.args]
             args.extend(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in call.kwargs.items())
             substitutions[marker] = "{% set r = builtins." + call.kind + "(" + ", ".join(args) + ") %}" + _RELATION_OUTPUT
-            replacements.append((tag.start, tag.end, f" {marker} "))
+            if cte_name is not None:
+                # Preserve Jinja's whitespace semantics, including trimming that could fuse SQL tokens.
+                replacements.append((tag.body_start, tag.body_end, json.dumps(marker)))
+            else:
+                replacements.append((tag.start, tag.end, f" {marker} "))
         pieces = []
         cursor = 0
         for start, end, replacement in sorted(replacements):
@@ -141,16 +148,21 @@ def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_
             cursor = end
         pieces.append(query[cursor:])
         sql = "".join(pieces)
-        if dynamic:
+        if dynamic or cte_name is not None and calls:
             try:
                 # No project macros, adapter or ref/source functions are exposed.
                 sql = _render_project_template(sql, project.name, variables, overrides)
             except (TemplateError, ArithmeticError, LookupError, RecursionError, TypeError, ValueError) as exc:
+                if cte_name is not None:
+                    raise DbtError("Cannot safely render this model offline. " + _CTE_COMPILE_HINT) from None
                 raise DbtError("Cannot preview this template offline. Use literal ref()/source() and safe variables or select native SQL.") from exc
             if opaque:
                 sql = _restore_opaque_sql(sql, opaque, opaque_prefix, dialect)
             if has_query_jinja(sql, dialect=dialect):
-                raise DbtError("The rendered query still contains unsupported Jinja.")
+                hint = " " + _CTE_COMPILE_HINT if cte_name is not None else ""
+                raise DbtError("The rendered query still contains unsupported Jinja." + hint)
+        if cte_name is not None:
+            sql = rendered_cte_query(sql, cte_name, dialect=dialect).sql
         if len(sql) > 24_000 or "\0" in sql:
             raise DbtError("Rendered SQL must fit the inline dbt preview limit and contain no NUL characters.")
         start, end, tokens = _read_bounds(sql, dialect)
@@ -162,6 +174,8 @@ def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_
         for index in _relation_sites(tokens, dialect=dialect):
             token = tokens[index]
             if template := substitutions.get(token.text):
+                if cte_name is not None and index + 1 < len(tokens) and tokens[index + 1].text in {"(", "."}:
+                    raise DbtError("A preview ref() or source() must name a complete relation, not a function or qualifier.")
                 pieces.extend((_literal_sql(sql[cursor:token.start]), template))
                 cursor = token.end
                 matches += 1
@@ -170,39 +184,23 @@ def query_preview_inline(query: str, project: DbtFiles, target: DbtTarget, vars_
         pieces.append(_literal_sql(sql[cursor:]))
         return "".join(pieces)
     except SqlError:
+        if cte_name is not None:
+            raise DbtError("Cannot isolate the highlighted CTE as one read-only query. " + _CTE_COMPILE_HINT) from None
         raise DbtError("Cannot find safe SQL preview boundaries in this query.") from None
 
 
-def dbt_preview_query(compiled: str, dialect: str, *, source: str, caret: int | None) -> tuple[str, str]:
-    """Return one query and its label; map a literal top-level CTE by name, not by line number."""
+def dbt_preview_query(compiled: str, dialect: str, *, source: str = "",
+                      selection: tuple[int, int] | None = None) -> tuple[str, str]:
+    """Preview a model or map an authored selection (a collapsed selection is a caret) to compiled SQL."""
     try:
-        start, end, tokens = _read_bounds(compiled, dialect)
-        query = compiled[start:end]
-        if caret is None:
-            return query, "Model"
-
-        chunks: list[str] = []
-        start = 0
-        for tag in _tags(source, strict=True):
-            chunks.extend((source[start:tag.start], re.sub(r"[^\r\n]", " ", source[tag.start:tag.end])))
-            start = tag.end
-        chunks.append(source[start:])
-        source_tokens = _tokens("".join(chunks), dialect)
-        containing = [cte for cte in cte_spans(source_tokens)
-                      if source_tokens[cte.name].start <= caret < source_tokens[cte.close].end]
-        if not containing or any(cte.depth for cte in containing):
-            raise DbtError("Place the caret inside a top-level CTE in the dbt source.")
-        name = relation_parts(source_tokens[containing[0].name].text, dialect=dialect)
-        top = [cte for cte in cte_spans(tokens) if cte.depth == 0]
-        matches = [cte for cte in top if relation_parts(tokens[cte.name].text, dialect=dialect) == name]
-        if not name or len(matches) != 1 or tokens[0].text.upper() != "WITH":
-            raise DbtError("This source CTE cannot be matched unambiguously in compiled SQL.")
-        end = tokens[top[-1].close].end
-        tail = next((tok for tok in tokens if tok.start >= end), None)
-        if tail is None or tail.kind != "word" or tail.text.upper() not in _READ:
-            raise DbtError("The compiled WITH clause has an unsupported CTE boundary.")
-        label = tokens[matches[0].name].text
-        # Retain the entire WITH clause (recursive and injected dependencies included).
-        return f"{query[:end]}\nSELECT * FROM {label}", f"CTE {label}"
-    except SqlError:
-        raise DbtError("Cannot find safe SQL preview boundaries in this model.") from None
+        if selection is None:
+            start, end, _ = _read_bounds(compiled, dialect)
+            return compiled[start:end], "Model"
+        start, end = selection
+        cte = selected_cte_query(source, start, end, dialect=dialect, dbt=True, at_caret=start == end)
+        if cte is None:
+            raise DbtError("Select a top-level CTE or place the caret inside its declaration in the dbt source.")
+        result = rendered_cte_query(compiled, cte.name, dialect=dialect)
+        return result.sql, f"CTE {result.name}"
+    except SqlError as exc:
+        raise DbtError(str(exc)) from None
