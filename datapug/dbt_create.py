@@ -17,8 +17,8 @@ _MODEL_SUFFIXES = {".sql", ".py"}
 _PROPERTIES_LIMIT = 16 * 1024 * 1024
 
 
-ArtifactKind = Literal["model", "test", "macro"]
-FolderKind = ArtifactKind | Literal["analysis", "snapshot", "seed"]
+ArtifactKind = Literal["test", "macro"]
+FolderKind = ArtifactKind | Literal["model", "analysis", "snapshot", "seed"]
 ARTIFACT_ROOTS: dict[FolderKind, tuple[str, str]] = {
     "model": ("model-paths", "models"), "test": ("test-paths", "tests"), "macro": ("macro-paths", "macros"),
     "analysis": ("analysis-paths", "analyses"), "snapshot": ("snapshot-paths", "snapshots"),
@@ -34,7 +34,7 @@ class ArtifactFolder:
 
     @property
     def ai_kind(self) -> ArtifactKind | None:
-        return self.kind if self.kind in ("model", "test", "macro") else None
+        return self.kind if self.kind in ("test", "macro") else None
 
     def destination(self, project: DbtFiles, name: Path) -> Path:
         suffixes = _ALTERNATE_SUFFIXES.get(self.kind, (".sql",))
@@ -111,8 +111,16 @@ def _create_path(destination: str) -> Path:
     return path
 
 
-def _model_path(path: Path, project: DbtFiles, roots: tuple[Path, ...], subfolders: bool) -> Path:
-    if len(path.parts) == 1 or (subfolders and not any((project.root / path).is_relative_to(root) for root in roots)):
+def _model_path(path: Path, project: DbtFiles, roots: tuple[Path, ...], subfolders: bool,
+                folder: ArtifactFolder | None) -> Path:
+    rooted = any((project.root / path).is_relative_to(root) for root in roots)
+    if folder is not None:
+        if rooted:
+            if folder.path not in path.parents:
+                raise DbtError("Create the model in the selected folder.")
+            path = path.relative_to(folder.path)
+        return folder.destination(project, path)
+    if len(path.parts) == 1 or (subfolders and not rooted):
         path = roots[0].relative_to(project.root) / path
     if not path.suffix:
         path = path.with_suffix(".sql")
@@ -127,16 +135,16 @@ def project_file_destination(project: DbtFiles, destination: str, *, model: bool
     """Resolve a create-only path; compare any named model request before checking for collisions."""
     _safe_root(project.root)
     path = _create_path(destination)
-    if folder is not None:
+    if folder is not None and not model:
         path = folder.destination(project, path)
 
     if project.config_error and (model or path.suffix.lower() in _MODEL_SUFFIXES):
         raise DbtError("Fix dbt_project.yml before creating a model or SQL file.")
     roots = project.directories("model-paths", "models") if model or path.suffix.lower() in _MODEL_SUFFIXES else ()
     if model:
-        path = _model_path(path, project, roots, model_subfolders)
+        path = _model_path(path, project, roots, model_subfolders, folder)
         if requested_model and requested_model != destination:
-            expected = _model_path(_create_path(requested_model), project, roots, model_subfolders)
+            expected = _model_path(_create_path(requested_model), project, roots, model_subfolders, folder)
             if expected.as_posix() != path.as_posix():
                 raise DbtError("Use the model name or path requested by the user.")
     relative = path.as_posix()

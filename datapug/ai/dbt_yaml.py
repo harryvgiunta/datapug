@@ -8,14 +8,19 @@ from pathlib import Path
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from datapug._dbt_doc_discovery import model_output_patterns
+from datapug._dbt_properties import nested_owner
 from datapug.ai.context import _tool
 from datapug.ai.dbt_create import fence_echo
+from datapug.ai.dbt_model_sources import ModelInputs
 from datapug.dbt import DbtError
 from datapug.dbt_create import project_file_destination
 from datapug.dbt_edits import DbtDraft
 from datapug.dbt_files import DbtFile, DbtFiles
-from datapug.dbt_source_edits import plan_source_table, validate_source_bindings
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_source_edits import MissingSource, plan_model_sources, plan_source_table, validate_source_bindings
 from datapug.dbt_ignore import DbtIgnore
+from datapug.dbt_profiles import DbtTargetSettings
 
 _SUFFIXES = {".yml", ".yaml"}
 _WINDOW = 12_000
@@ -87,6 +92,9 @@ class DbtYamlTools:
         self._before: dict[str, DbtFile] = {}
         self.drafts: dict[str, DbtDraft] = {}
         self.used_edit = False  # Even an already-declared source can accompany a dbt SQL conversion.
+        self.source_default = ''
+        self.target_settings: DbtTargetSettings | None = None
+        self._model_review: tuple[str, dict[MissingSource, tuple[str, str]], dict[str, str]] | None = None
 
     @staticmethod
     def _path(project: DbtFiles, path: str) -> str:
@@ -163,6 +171,56 @@ class DbtYamlTools:
         key = project_file_destination(project, path, model=False, occupied=occupied)
         return DbtDraft(key, DbtFile("", ""), text)
 
+    def _model_index(self, project: DbtFiles, reader: DraftReader, open_paths: Iterable[str],
+                     drafts: dict[str, DbtDraft], dialect: str) -> DbtIndex:
+        # Only editable, project-confined pages can contribute to the source/model inventory.
+        overlay = {}
+        ignored = DbtIgnore(project)
+        for path in open_paths:
+            try:
+                if self._path(project, path) != path or ignored.match_file(path) or nested_owner(project, path):
+                    continue
+            except DbtError:
+                continue
+            overlay[path] = reader(project, path).text
+        overlay.update((p, d.text) for p, d in drafts.items() if not d.new_model)
+        return DbtIndex(project, overlay, dialect=dialect, target_settings=self.target_settings)
+
+    def _source_plan(self, index, effective, requests, paths):
+        if not requests:
+            return {}, []
+        need_outputs = any(r.physical or index.resolve('source', (r.group, r.table), {}) is None for r in requests)
+        outputs = model_output_patterns(index, index.artifact_target) if need_outputs else set()
+        return plan_model_sources(index, effective, requests, paths, self.source_default, outputs)
+
+    def model_sources(self, project: DbtFiles, model: DbtDraft, drafts: dict[str, DbtDraft],
+                      request: str, dialect: str, *, reference_sql: str = '') -> str:
+        inputs = ModelInputs.parse(model.text, request, dialect, reference_sql=reference_sql)
+        if not inputs.sites:
+            return model.text
+        index = self._model_index(project, self._read_file, self._draft_paths, drafts, dialect)
+        resolved = inputs.resolve(index, Path(model.path).stem)
+        requests = dict.fromkeys(r for r in resolved.values() if isinstance(r, MissingSource))
+
+        def effective(path: str) -> DbtFile:
+            if draft := drafts.get(path):
+                return DbtFile(draft.text, draft.before.revision, draft.before.bom)
+            return self._view(project, path)
+
+        names, sources = self._source_plan(index, effective, requests.keys(), (*self._draft_paths, *drafts))
+        sql = inputs.rewrite(resolved, names)
+        for source in sources:
+            before = drafts[source.path].before if source.path in drafts else source.before
+            self._pin(source.path, before)
+            if source.text != before.text:
+                drafts[source.path] = DbtDraft(source.path, before, source.text)
+        refs = {s.parts[0]: ref.key for s, value in resolved.items() if isinstance(value, str)
+                and (ref := index.resolve('ref', s.parts, {}))}
+        if names or refs:
+            self.used_edit = True
+            self._model_review = dialect, names, refs
+        return sql
+
     def reviewed_revisions(self, project: DbtFiles, drafts: Iterable[DbtDraft]) -> dict[str, str]:
         # Tool calls use the turn's snapshot. Approval uses live editor baselines and fresh disk paths.
         reader, open_paths = self._review_files() if self._review_files else (self._read_file, self._draft_paths)
@@ -170,14 +228,24 @@ class DbtYamlTools:
         for path, before in self._before.items():
             if ignored.match_file(path) or reader(project, path) != before:
                 raise DbtError(f'{path} changed or is now ignored; request a new draft.')
-        if self._bindings:
-            proposed = {d.path: DbtFile(d.text, d.before.revision, d.before.bom) for d in drafts
-                        if Path(d.path).suffix.lower() in _SUFFIXES}
+        if self._bindings or self._model_review:
+            yaml_drafts = {d.path: d for d in drafts if Path(d.path).suffix.lower() in _SUFFIXES}
+            proposed = {p: DbtFile(d.text, d.before.revision, d.before.bom) for p, d in yaml_drafts.items()}
 
             def effective(path: str) -> DbtFile:
                 return proposed[path] if path in proposed else reader(project, path)
 
-            validate_source_bindings(project, effective, set(open_paths).union(proposed), self._bindings)
+            paths = set(open_paths).union(proposed)
+            if self._bindings:
+                validate_source_bindings(project, effective, paths, self._bindings)
+            if self._model_review:
+                dialect, expected, refs = self._model_review
+                index = self._model_index(project, reader, paths - proposed.keys(), yaml_drafts, dialect)
+                if any(not (ref := index.resolve('ref', (name,), {})) or ref.key != key for name, key in refs.items()):
+                    raise DbtError('A referenced model changed; request a new draft.')
+                names, sources = self._source_plan(index, effective, expected.keys(), paths)
+                if names != expected or any(d.text != d.before.text for d in sources):
+                    raise DbtError('A model source binding changed; request a new draft.')
         return {path: before.revision for path, before in self._before.items()}
 
     def call(self, name: str, args: dict) -> dict:
@@ -196,7 +264,7 @@ class DbtYamlTools:
                 path = self._path(project, args["path"]) if "path" in args else None
                 draft, source_name, table_name = plan_source_table(
                     project, lambda key: self._view(project, key), args["schema"], args["table"],
-                    path=path, draft_paths=extra_paths,
+                    path=path, draft_paths=extra_paths, default=self.source_default,
                 )
                 receipt = self._stage(draft.path, draft.before, draft.text)
                 self._bindings[args['schema'], args['table']] = (draft.path, source_name, table_name)

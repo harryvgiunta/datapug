@@ -16,15 +16,22 @@ _NEGATIVE = re.compile(
     r"\b(?:don['’]?t|do not|never|not to|without|before)\s+(?:actually\s+)?"
     r"(?:creat\w*|mak\w*|sav\w*|writ\w*|persist\w*|add\w*|chang\w*|touch\w*|put\w*|plac\w*|nam\w*|call\w*)\b"
     r"|\b(?:not\s+(?:under|at|in)|(?:do not|don['’]?t|never)\s+use|instead of|avoid)[ \t]+(?:\x00|[^\s,;]+\.sql\b)"
-    r"|\bexamples?\s*:"
     r"|\b(?:preview|example|draft|proposal|in chat)\s+only\b|\b(?:only|just)\s+(?:show|preview|propose)\b"
-    r"|\b(?:no (?:new )?files?|dry[- ]run|not yet|for example|show me how|how (?:to|do|can|would|could))\b"
+    r"|\b(?:no (?:new )?files?|dry[- ]run|not yet|show me how|how (?:to|do|can|would|could))\b"
     r"|^\s*(?:explain|preview|illustrate|suppose|imagine|propose|what if|can you explain)\b", re.IGNORECASE | re.MULTILINE)
+_EXAMPLE = re.compile(r"\b(?:examples?\s*:|for example\b|e\.g\.)", re.I)
+# Keeping the existing page is compatible with (and often the reason for) requesting a new file.
+_KEEP_PAGE = re.compile(
+    r"\b(?:without|instead of|do not|don['’]?t)\s+(?:chang\w*|edit\w*|rewrit\w*|replac\w*|modif\w*|touch\w*|overwrit\w*)"
+    r"\s+(?:(?:the|this|that|my|our|original|existing|open|attached|active|current|query)\s+)*(?:query|page|file|model)\b", re.I)
 _MODEL = r"(?:(?:a|an|one|the|new|separate|another|dbt|sql|staging|intermediate|incremental|mart)\s+)*model\b"
 _DIRECTIVE = re.compile(
-    r"(?:^|[.!?;]\s+|\b(?:and(?: then)?|then)\s+)[ \t]*"
-    r"(?:(?:please|(?:can|could|would|will) you|i (?:want|need)(?: you)? to|i(?: would|['’]d) like(?: you)? to)\s+)*"
+    r"(?:^|[.!?;]\s+|\b(?:and(?: then)?|then)\s+|\b(?:based on|given|using|from)\s+[^,;.!?\n]{1,160},\s*)[ \t]*"
+    r"(?:(?:ok(?:ay)?|great|thanks|yes|now|next|also|actually|instead|please|let['’]?s|(?:can|could|would|will) (?:you|we)|"
+    r"i (?:want|need)(?: you)? to|i(?: would|['’]d) like(?: you)? to)[\s,]+)*"
+    r"(?:(?:use|take)\s+(?:(?:this|that|the|my|sample|previous)\s+)*(?:query|sql)(?:\s+above)?\s+to\s+)?"
     r"(?:(?:create|make|generate|write|add|save)\s+(?:(?:me|us)\s+)?" + _MODEL +
+    r"|(?:i|we)\s+(?:need|want|would like)\s+(?:a |another )?new\s+" + _MODEL +
     r"|build\s+(?:(?:me|us)\s+)?(?:a|an|new)\s+" + _MODEL +
     r"|(?:save|write)\s+(?:this|that|it)(?:\s+(?:sql|query|draft|page))?\s+as\s+" + _MODEL +
     r"|(?:turn|convert|make|save|write|put)\s+(?:this|that|it|the)(?:\s+(?:sql|query|draft|result|page))?"
@@ -63,8 +70,8 @@ def _path_operand(prose: str, start: int, *, required: bool, filename: bool = Fa
     return value
 
 
-def requested_model_destination(request: str, dialect: str) -> str | None:
-    """None: no new model authorized; empty: the user left the name open."""
+def requested_model_destination(request: str, dialect: str, *, model_chat: bool = False) -> str | None:
+    """A literal destination, delegating the name (''), or no creation authority (None)."""
     if len(request) > 128_000:
         return None
     prose = _FENCES.sub("\n", request)
@@ -86,9 +93,13 @@ def requested_model_destination(request: str, dialect: str) -> str | None:
         return None
     masked = "".join(hide(t.text) if t.kind in {"comment", "string", "dollar_string", "quoted_identifier"}
                      else t.text for t in tokens)
-    directives = _DIRECTIVE.finditer(masked)
-    if _NEGATIVE.search(masked) or not (first := next(directives, None)):
+    # An example can supply input SQL, but is not a directive or a destination.
+    end = example.start() if (example := _EXAMPLE.search(masked)) else len(masked)
+    directives = _DIRECTIVE.finditer(masked, 0, end)
+    if _NEGATIVE.search(_KEEP_PAGE.sub("", masked)):
         return None
+    if not (first := next(directives, None)):
+        return "" if model_chat else None
     destinations = set()
     for directive in chain((first,), directives):
         if re.search(r"\bcreate\s+model$", directive[0], re.I) and _SQL_MODEL_BODY.match(masked, directive.end()):
@@ -97,7 +108,7 @@ def requested_model_destination(request: str, dialect: str) -> str | None:
             required = bool(suffix[1] and suffix[1].lower() != "in")
             destinations.add(_path_operand(prose, suffix.end(), required=required,
                                            filename=(suffix[1] or "").lower() in {"under", "in"}))
-    for placement in _PLACEMENT.finditer(masked, first.end()):
+    for placement in _PLACEMENT.finditer(masked, first.end(), end):
         destinations.add(_path_operand(prose, placement.end(), required=True, filename=True))
     destinations.discard("")
     return None if None in destinations or len(destinations) > 1 else next(iter(destinations), "")

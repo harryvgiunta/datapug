@@ -9,12 +9,25 @@ from textual.widgets import Button, Input, Select, Static, TextArea
 from datapug.ai.client import AIConfig, AIError
 from datapug.dbt_create import ArtifactFolder
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtCreateScreen
+from datapug.tui.dbt import DbtCreateScreen, DbtNewModelScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
 from tests.toolbar_support import action_available
+
+
+async def choose_manual(app, pilot):
+    chooser = app.screen
+    assert isinstance(chooser, DbtNewModelScreen)
+    assert not chooser.query(Input) and not chooser.query(TextArea)
+    assert chooser.query_one("#dbt-model-manual", Button).has_focus
+    await pilot.press("enter")
+    form = app.screen
+    assert isinstance(form, DbtCreateScreen) and form.query_one("#dbt-create-path", Input).has_focus
+    assert not form.query("#dbt-create-ai") and not form.query("#dbt-create-generate")
+    assert not form.query("#dbt-create-prompt") and not form.query("#dbt-create-resource")
+    return form
 
 
 @pytest.mark.parametrize(("action", "label", "model_dir", "destination", "relative", "body"), [
@@ -33,9 +46,8 @@ async def test_create_opens_linked_page_and_autosaves(tmp_path, action, label, m
         node = tree_node(tree.root, ("action", action))
         assert node.label.plain == label and node.parent.data == "actions"
         await select(tree, pilot, node.data)
-        form = app.screen
-        assert isinstance(form, DbtCreateScreen)
-        assert bool(form.query("#dbt-create-ai")) == (action == "new-model")
+        form = await choose_manual(app, pilot) if action == "new-model" else app.screen
+        assert isinstance(form, DbtCreateScreen) and not form.query("#dbt-create-ai")
         if action == "new-model":
             assert f"{model_dir}/" in str(form.query_one("#dbt-create-model-dir", Static).content)
         path = form.query_one("#dbt-create-path", Input)
@@ -74,7 +86,7 @@ async def test_existing_file_survives_failed_create_and_cancel(tmp_path):
         tree = await open_home(app, pilot, root)
         active = app._document_identity
         await select(tree, pilot, ("action", "new-model"))
-        form = app.screen
+        form = await choose_manual(app, pilot)
         path = form.query_one("#dbt-create-path", Input)
         editor = form.query_one("#dbt-create-body", TextArea)
         path.value = "payments"
@@ -130,7 +142,7 @@ async def open_folder(app, pilot, tree, kind, path):
     tree.focus()
     tree.move_cursor(node)
     await pilot.press("enter")
-    assert isinstance(app.screen, DbtCreateScreen)
+    assert isinstance(app.screen, DbtNewModelScreen if kind == "model" else DbtCreateScreen)
     return app.screen
 
 
@@ -173,7 +185,9 @@ async def test_folder_actions_cover_empty_nested_and_multiple_roots(tmp_path, pa
         ):
             before = set(root.rglob("*"))
             form = await open_folder(app, pilot, tree, kind, directory)
-            assert bool(form.query("#dbt-create-ai")) == (kind in {"model", "test", "macro"})
+            if kind == "model":
+                form = await choose_manual(app, pilot)
+            assert bool(form.query("#dbt-create-ai")) == (kind in {"test", "macro"})
             assert set(root.rglob("*")) == before
             form.query_one("#dbt-create-path", Input).value = f"subfolder/authored.{suffix.upper()}"
             editor = form.query_one("#dbt-create-body", TextArea)
@@ -204,9 +218,9 @@ async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parq
     configure_ai(session)
     calls = []
 
-    async def generate(config, kind, path, prompt, dialect, *, attachment, preferences, on_usage):
+    async def generate(config, kind, path, prompt, dialect, *, attachment, on_usage):
         assert attachment is None
-        calls.append((config, kind, path, prompt, dialect, preferences))
+        calls.append((config, kind, path, prompt, dialect))
         on_usage("request", None)
         return "{% macro proposed() %}1{% endmacro %}" if kind == "macro" else "select 1 as proposed"
 
@@ -214,8 +228,7 @@ async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parq
     app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
-        for index, (kind, folder) in enumerate((("model", "warehouse/core"), ("test", "checks/sql"),
-                                                ("macro", "helpers/templates"))):
+        for index, (kind, folder) in enumerate((("test", "checks/sql"), ("macro", "helpers/templates"))):
             form = await open_folder(app, pilot, tree, kind, folder)
             form.query_one("#dbt-create-path", Input).value = "sample.SQL"
             assert await pilot.click("#dbt-create-ai")
@@ -227,7 +240,7 @@ async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parq
             assert await pilot.click("#dbt-create-generate")
             await app.workers.wait_for_complete()
             path = folder + "/sample.sql"
-            assert calls[-1] == (session.ai_config, kind, path, prompt, parquet_source.dialect, session.dbt_preferences)
+            assert calls[-1] == (session.ai_config, kind, path, prompt, parquet_source.dialect)
             body = form.query_one("#dbt-create-body", TextArea)
             assert body.display and "proposed" in body.text and not (root / folder).exists()
             assert session.ai_usage()["utility"]["accepts"] == index
@@ -275,7 +288,8 @@ async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, cha
             with monkeypatch.context() as changed:
                 if change == "cancel":
                     await pilot.press("escape")
-                    form = await open_folder(app, pilot, tree, "model", "models")
+                    await open_folder(app, pilot, tree, "model", "models")
+                    form = await choose_manual(app, pilot)
                     form.query_one("#dbt-create-path", Input).value = "different"
                 elif change == "filename":
                     filename.value = "other"
@@ -391,40 +405,54 @@ async def test_folder_ai_errors_preserve_manual_draft(tmp_path, monkeypatch):
         assert session.ai_usage()["utility"]["accepts"] == 0
 
 
+@pytest.mark.parametrize("entry", ["global", "folder"])
 @async_test
-async def test_actions_new_model_ai_uses_manual_root_resolution(tmp_path, monkeypatch):
+async def test_new_model_ai_opens_fresh_chat_without_prompt_or_file(tmp_path, monkeypatch, entry):
     root = project(tmp_path, extra={"model-paths": ["warehouse/core", "warehouse/marts"]})
+    original = put(root, "warehouse/marts/daily/existing.sql", "select 1 as keep\n")
     session = workspace(tmp_path)
     configure_ai(session)
-    calls = []
+    monkeypatch.setattr("datapug.ai.client.create_client", lambda *_: pytest.fail("Unexpected AI request"))
+    app = DataPugApp(session)
+    async with app.run_test(size=(145, 55)) as pilot:
+        tree = await open_home(app, pilot, root)
+        await select(tree, pilot, ("file", original.relative_to(root).as_posix()))
+        before = set(root.rglob("*"))
+        prior_chat = app.ai_panel.chat
+        if entry == "global":
+            await select(tree, pilot, ("action", "new-model"))
+        else:
+            await open_folder(app, pilot, tree, "model", "warehouse/marts/daily")
+        chooser = app.screen
+        assert isinstance(chooser, DbtNewModelScreen)
+        assert not chooser.query(Input) and not chooser.query(TextArea) and not chooser.query(Select)
+        await pilot.press("tab", "enter")
+        panel = app.ai_panel
+        composer = panel.query_one("#ai-input", TextArea)
+        assert app.screen is not chooser and panel.display and composer.has_focus and not composer.text
+        assert panel.chat is not prior_chat and not panel.chat.messages and not panel.chat.worker
+        assert original.read_text() == "select 1 as keep\n" and set(root.rglob("*")) == before
+        assert not session.history
 
-    async def generate(config, kind, path, prompt, dialect, **kwargs):
-        calls.append((kind, path))
-        return "select 1 as nightly"
 
-    monkeypatch.setattr("datapug.tui.dbt.generate_dbt_artifact", generate)
+@pytest.mark.parametrize("choice", ["escape", "manual", "ai"])
+@async_test
+async def test_new_model_chooser_cancel_or_replaced_source_opens_nothing(tmp_path, monkeypatch, choice):
+    root = project(tmp_path)
+    session = workspace(tmp_path)
     app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
-        for filename, expected in (("warehouse/marts/nightly", "warehouse/marts/nightly.sql"),
-                                   ("daily/orders", "warehouse/core/daily/orders.sql")):
-            await select(tree, pilot, ("action", "new-model"))
-            form = app.screen
-            form.query_one("#dbt-create-path", Input).value = filename
-            assert await pilot.click("#dbt-create-ai")
-            form.query_one("#dbt-create-prompt", TextArea).load_text("Build a report")
-            assert await pilot.click("#dbt-create-generate")
-            await app.workers.wait_for_complete()
-            assert calls[-1] == ("model", expected) and not (root / expected).exists()
-            if filename == "daily/orders":
-                put(root, "dbt_project.yml", "name: demo\nmodel-paths: [warehouse/marts, warehouse/core]\n")
-            assert await pilot.click("#dbt-create-submit")
-            await pilot.pause()
-            if filename == "daily/orders":
-                assert app.screen is form and "destination changed" in str(form.query_one("#dbt-message", Static).content)
-                assert not (root / expected).exists() and not (root / "warehouse/marts/daily/orders.sql").exists()
-            else:
-                assert app._dbt_file["path"] == expected and (root / expected).read_text() == "select 1 as nightly"
+        screen, chat, page = app.screen, app.ai_panel.chat, app._document_identity
+        await select(tree, pilot, ("action", "new-model"))
+        if choice == "escape":
+            await pilot.press("escape")
+        else:
+            with monkeypatch.context() as changed:
+                changed.setitem(session.sources, session.active_id, copy(session.source))
+                assert await pilot.click(f"#dbt-model-{choice}")
+        assert app.screen is screen and app.ai_panel.chat is chat and app._document_identity == page
+        assert not list(root.rglob("*.sql")) and not session.history
 
 
 @async_test

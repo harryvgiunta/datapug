@@ -7,7 +7,7 @@ import traceback
 from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -208,9 +208,12 @@ class AITarget:
     dbt_settings: DbtTargetSettings | None = None
     unavailable: str = ""
     page_title: str = ""
+    model_folder: str | None = None  # None: editor chat; empty: new model in the project's default model path.
 
     @property
     def page_label(self) -> str:
+        if self.model_folder is not None:
+            return f"New model in {self.model_folder}/" if self.model_folder else "New dbt model"
         if self.parameters is not None:
             return self.function_name or "New function"
         if self.dbt_file:
@@ -219,6 +222,8 @@ class AITarget:
 
     @property
     def key(self) -> str:
+        if self.model_folder is not None:
+            return json.dumps(["new-model", *self.identity, self.model_folder])
         mode = "dbt" if self.dbt_file else "function" if self.parameters is not None else "workspace"
         return json.dumps([mode, *self.identity])
 
@@ -279,23 +284,32 @@ class AIChat:
             return "Cancelled"
         return "Ready" if self.unread or not self.messages else "Seen"
 
+    @cached_property
+    def _scope(self) -> tuple[str, ...]:
+        try:
+            parts = json.loads(self.target_key)
+        except (ValueError, TypeError):
+            return ()
+        return tuple(parts) if isinstance(parts, list) and all(isinstance(p, str) for p in parts) else ()
+
     @property
     def source_key(self) -> str | None:
-        try:
-            _, source, _ = json.loads(self.target_key)
-        except (ValueError, TypeError):
-            return None
-        return source if isinstance(source, str) else None
+        return self._scope[1] if len(self._scope) >= 3 else None
+
+    @property
+    def model_folder(self) -> str | None:
+        return self._scope[3] if len(self._scope) == 4 and self._scope[0] == "new-model" else None
 
     @property
     def target_label(self) -> str:
         if self.target is not None:
             return self.target.page_label
-        try:
-            mode, source, identity = json.loads(self.target_key)
+        if self.model_folder is not None:
+            return f"New model in {self.model_folder}/" if self.model_folder else "New dbt model"
+        if len(self._scope) == 3:
+            mode, source, identity = self._scope
             return f"{mode} · {source} · {identity[:8]}"
-        except (ValueError, TypeError):
-            return "Saved target"
+        return "Saved target"
 
     def saved(self) -> dict:
         return {"target_key": self.target_key, "title": self.title, "messages": self.messages,
@@ -306,11 +320,7 @@ class AIChat:
 
     @property
     def page_id(self) -> str | None:
-        try:
-            mode, _, identity = json.loads(self.target_key)
-        except (ValueError, TypeError):
-            return None
-        return identity if mode in {"workspace", "dbt"} else None
+        return self._scope[2] if len(self._scope) == 3 and self._scope[0] in {"workspace", "dbt"} else None
 
 
 class AIChats:
@@ -539,7 +549,8 @@ class AIChats:
                 )
             if not problem:
                 system = EVIDENCE_SYSTEM if attachment else context.system_prompt()
-            if not problem and not attachment and target.parameters is None:
+            if (not problem and not attachment and target.parameters is None and target.model_folder is None
+                    and not (isinstance(context, DbtAIContext) and context.model_target_kind == "new")):
                 page = {"id": target.identity[-1], "title": target.page_label,
                         "linked_file": target.dbt_file[1] if target.dbt_file else None}
                 if isinstance(context, DbtAIContext):
@@ -1532,7 +1543,7 @@ class AIPanel(Vertical):
                  reveal: Callable[[], None] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
-        self.snapshot = snapshot
+        self._editor_target = snapshot
         self.apply_document = apply
         self.return_focus = return_focus
         self.reveal = reveal
@@ -1553,6 +1564,16 @@ class AIPanel(Vertical):
     @property
     def chat(self) -> AIChat | None:
         return self.manager.chats.get(self.chat_id)
+
+    def _target_for(self, chat: AIChat | None) -> AITarget:
+        if chat is not None and chat.model_folder is not None:
+            target = self.app.dbt_model_chat_target(chat.model_folder)
+            if target.key == chat.target_key:
+                return target
+        return self._editor_target()
+
+    def snapshot(self) -> AITarget:
+        return self._target_for(self.chat)
 
     @property
     def busy(self) -> bool:
@@ -1713,7 +1734,7 @@ class AIPanel(Vertical):
         if not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        self._show_chat(chat, self.snapshot())
+        self._show_chat(chat, self._target_for(chat))
 
     def _show_chat(self, chat: AIChat, target: AITarget) -> None:
         if self.chat_id != chat.id:
@@ -1729,14 +1750,14 @@ class AIPanel(Vertical):
             self.reveal()
         self.query_one("#ai-input", TextArea).focus()
 
-    def open(self) -> None:
+    def open(self, *, editor: bool = False) -> None:
         if self.manager.closing:
             return
         self.target_changed()
         if not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        target = self.snapshot()
+        target = self._editor_target() if editor else self.snapshot()
         chat = self.manager.for_target(target) or self.manager.create(target, visible=True, placeholder=True)
         self._show_chat(chat, target)
 
@@ -1745,13 +1766,13 @@ class AIPanel(Vertical):
         if self.manager.closing or not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        target = self.snapshot()
+        target = self._editor_target()
         if target.identity[0] != self.session.source_key():
             self.app.notify("The source changed. Recheck the problem before requesting a fix.")
             return
         if not advice_only and target.dbt_file and not target.unavailable:
             self.app._flush_workspace()
-            target = self.snapshot()
+            target = self._editor_target()
         editor = self.app.active_sql_editor()
         offset = editor.document.get_index_from_location(editor.cursor_location)
         provider = self.session.ai_provider_revision
@@ -1894,6 +1915,8 @@ class AIPanel(Vertical):
         lines = [f"AI model: {config.model or 'not configured'}"]
         if target is None:
             lines.append(f"Saved target: {chat.target_label}")
+        elif target.model_folder is not None:
+            lines.extend((f"Target: {target.page_label}", "No page attached"))
         else:
             label = "Function" if target.parameters is not None else "Current page" if matching else "Chat page"
             lines.append(f"{label}: {target.page_label}")
@@ -1911,6 +1934,8 @@ class AIPanel(Vertical):
         if str(header.content) != summary:
             header.update(summary)
             header.tooltip = Content(summary)
+        self.query_one("#ai-input", TextArea).placeholder = ("Describe the model or paste a sample query…"
+            if current.model_folder is not None else "Ask about this document… \\fn opens saved functions")
         self.query_one("#ai-open-model", Button).display = bool(current.dbt_home) and not current.unavailable
 
     def _draw_question(self, chat: AIChat, *, matching: bool, stale: bool) -> None:
@@ -2149,9 +2174,13 @@ class AIPanel(Vertical):
             self.manager.cancel(self.chat)
 
     def action_clear(self) -> None:
+        self.new_chat(self._editor_target())
+
+    def new_chat(self, target: AITarget) -> None:
+        if self.manager.closing or not self._set_visible(True, persist=True):
+            return
         self._flush_chat()
-        chat = self.manager.create(self.snapshot(), visible=True)
-        self.select_chat(chat.id)
+        self._show_chat(self.manager.create(target, visible=True), target)
 
     def action_close(self) -> None:
         if self._set_visible(False, persist=True) and self.chat is not None:

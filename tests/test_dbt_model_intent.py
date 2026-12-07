@@ -20,6 +20,15 @@ def test_trailing_placement_preserves_the_requested_path(body, quote):
 @pytest.mark.parametrize(("request_text", "destination"), [
     ("Make a model", ""),
     ("Make me a new model from this query and add sources", ""),
+    ("Add a new model", ""),
+    ("Okay, now add a new model named monthly_orders", "monthly_orders"),
+    ("Can we add a new dbt model without rewriting this query page?", ""),
+    ("Add a new model, but don't change my existing file", ""),
+    ("We need a new dbt model named daily_orders", "daily_orders"),
+    ("Add a new model from this example:\nselect * from raw.orders", ""),
+    ("Create a new model named orders; for example:\n`put it under other.sql`", "orders"),
+    ("Based on the query above, can you add a new model named daily_orders?", "daily_orders"),
+    ("Can you use this query to make us a model?", ""),
     ("Create a model in dbt", ""),
     ("Create a model named `weekly_units` and add its properties", "weekly_units"),
     (f"Create a dbt model {_PATH}", _PATH),
@@ -64,6 +73,10 @@ def test_example_contents_and_unrelated_files_do_not_pin_a_model(content):
     "{#\ncreate a dbt model\nput it under Other/decoy.sql\n#}",
     "'Create a dbt model and put it under Other/decoy.sql'",
     "Example:\nCreate a new model\nput it under Other/decoy.sql",
+    "Can you explain how to add a new model instead of changing my page?",
+    "Analyze `now add a new model named orders`",
+    "If someone says, add a new model, what should happen?",
+    "For example, add a new model named orders.",
     f"Preview only. {_CREATE}\nput it under {_PATH}",
     f"Don't create a dbt model. Put it under {_PATH}",
     f"{_CREATE}\n{_QUERY}\nDo NOT put it under {_PATH}",
@@ -83,3 +96,11 @@ def test_no_creation_authority_or_no_unambiguous_destination(prompt):
 ])
 def test_malformed_or_unsafe_placement_never_becomes_an_unnamed_request(operand):
     assert requested_model_destination(f"{_CREATE}\nput it under {operand}", "postgres") is None
+
+
+def test_only_model_chat_accepts_a_description_without_a_create_directive():
+    description = 'Monthly revenue per store.\n```sql\nselect * from raw.orders\n```'
+    assert requested_model_destination(description, 'postgres', model_chat=True) == ''
+    assert requested_model_destination(description, 'postgres') is None
+    for negative in ('Do not create a model yet.', 'Preview only. Create a model at ../escape.sql'):
+        assert requested_model_destination(negative, 'postgres', model_chat=True) is None

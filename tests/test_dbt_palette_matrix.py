@@ -44,6 +44,8 @@ async def test_palette_creates_file_only_at_reviewed_destination(tmp_path, actio
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.press("ctrl+n")
         await command(app, pilot, action)
+        if action == "dbt-new-model":
+            assert await pilot.click("#dbt-model-manual")
         path = app.screen.query_one("#dbt-create-path", Input)
         path.value = entered
         app.screen.query_one("#dbt-create-body", TextArea).load_text(body)

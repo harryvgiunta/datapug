@@ -9,12 +9,13 @@ import subprocess
 import sys
 
 import pytest
-from textual.widgets import Button, TextArea, Tree
+from textual.widgets import Button, Static, TextArea, Tree
 
 from datapug.ai import client
 from datapug.ai.dbt import DbtAIContext
 from datapug.ai.dbt_move import requested_file_move
 from datapug.dbt import DbtError
+from datapug.dbt_create import ArtifactFolder
 from datapug.dbt_files import DbtFile
 from datapug.dbt_run import find_dbt_runtime
 from datapug.engine import refresh_source_schema
@@ -129,8 +130,7 @@ def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_pa
         if not receipts:
             assert messages[-1]['content'] == prompt
             assert {'stage_dbt_source', 'create_dbt_model'} <= tools
-            snapshot = json.loads(messages[0]['content'].split('Project snapshot (JSON data):\n', 1)[1])
-            assert snapshot['document'] == scratch
+            assert scratch.strip() not in messages[0]['content']
             assert 'survey_feed.forms' not in messages[0]['content']  # Its explicit filename needs no naming inventory.
             return calls(('stage_dbt_source', {'schema': 'survey_feed', 'table': 'events'}))
         receipt = receipts[-1]
@@ -636,5 +636,107 @@ def test_naming_evidence_not_replayed_after_schema_revocation(tmp_path, monkeypa
             assert len(dispatched) == 1 and relation_name('records') in dispatched[0]['cached_tables']
             assert app.ai_panel.chat.status == 'error' and app.ai_panel.chat.proposal is None
             assert not (home / 'models/ranked_records.sql').exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('linked', [False, True], ids=['query-page', 'existing-model'])
+def test_mid_conversation_add_model_cannot_replace_attached_page(tmp_path, monkeypatch, linked):
+    home = project(tmp_path)
+    original = 'select 10 as baseline\n'
+    linked_file = put(home, 'models/existing.sql', original) if linked else None
+    generated = 'select 20 as new_value from orders\n'
+    output = home / 'models/daily_totals.sql'
+    question = 'What value does this sample return?\n```sql\nselect 10 from sales.orders\n```'
+    previous = 'It returns ten.'
+    create = 'Great, now add a new model named daily_totals from the query above without changing the current page.'
+
+    def respond(messages, tools):
+        if messages[-1]['content'] == question:
+            return stream_response(completed(previous))
+        assert messages[-1]['content'] == create and messages[-2]['content'] == previous
+        assert 'create_dbt_model' in tools
+        # Even the provider's ordinary *replacement* format has only a create-only destination this turn.
+        return stream_response(completed('```json\n{"kind":"document"}\n```\n```sql\n' + generated + '```'))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        async with app.run_test(size=(148, 54)) as pilot:
+            if linked:
+                app.open_dbt_file(str(home), 'models/existing.sql')
+            else:
+                app.editor.load_text(original)
+            page = app._document_identity
+            await send(app, pilot, question)
+            chat = app.ai_panel.chat
+            await send(app, pilot, create)
+            assert app.ai_panel.chat is chat and output.is_file(), chat.status_text
+            assert output.read_text() == generated.replace('from orders', "from {{ source('sales', 'orders') }}")
+            assert 'orders' in (home / 'models/sources.yml').read_text()
+            assert app._document_identity == page and app.editor.text == original
+            assert linked_file is None or linked_file.read_bytes() == original.encode()
+            assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_folder_model_chat_sends_no_page_and_applies_missing_sources(tmp_path, monkeypatch):
+    home = project(tmp_path, extra={'model-paths': ['models', 'warehouse']})
+    folder = ArtifactFolder('model', Path('warehouse/marts'))
+    original = put(home, 'analyses/private.sql', "select 'only in the unrelated editor'\n")
+    first = 'Tell me about this analysis.'
+    prior_reply = 'Earlier private discussion.'
+    sample = 'select posted_at from payments.ledger\n'
+    description = 'Monthly postings from this sample:\n```sql\n' + sample + '```'
+    output = home / folder.path / 'monthly_postings.sql'
+    sources = home / 'models/sources.yml'
+
+    def respond(messages, tools):
+        if messages[-1]['content'] == first:
+            return stream_response(completed(prior_reply))
+        if messages[-1]['role'] == 'tool':
+            receipt = json.loads(messages[-1]['content'])
+            assert receipt['path'] == 'warehouse/marts/monthly_postings.sql' and not receipt['saved']
+            return stream_response(completed('Ready for review.'))
+        assert [m['role'] for m in messages] == ['system', 'user']
+        assert messages[-1]['content'] == description and 'create_dbt_model' in tools
+        for secret in ('only in the unrelated editor', 'analyses/private.sql', first, prior_reply):
+            assert secret not in json.dumps(messages)
+        return calls(('create_dbt_model', {'destination': 'monthly_postings', 'sql': sample}))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = project_app(tmp_path, home)
+        app.session.update_settings(ai_auto_accept=False)
+        async with app.run_test(size=(150, 58)) as pilot:
+            app.open_dbt_file(str(home), 'analyses/private.sql')
+            page = app._document_identity
+            await send(app, pilot, first)
+            prior = app.ai_panel.chat
+            field = app.query_one('#ai-input', TextArea)
+            field.load_text('Unsent follow-up')
+            app.action_new_dbt_file(folder=folder)
+            await pilot.pause()
+            assert await pilot.click('#dbt-model-ai')
+            await pilot.pause()
+            fresh = app.ai_panel.chat
+            assert fresh is not prior and fresh.page_id is None and field.has_focus and not field.text
+            assert 'analyses/private.sql' not in str(app.query_one('#ai-target', Static).content)
+            field.load_text(description)
+            await pilot.press('enter')
+            await app.workers.wait_for_complete()
+            assert fresh.proposal is not None, fresh.status_text
+            assert {d.path for d in fresh.proposal.dbt_drafts} == {'warehouse/marts/monthly_postings.sql', 'models/sources.yml'}
+            assert not sources.exists() and not output.exists()
+            app.open_ai_chat(prior.id)
+            assert field.text == 'Unsent follow-up'
+            app.open_ai_chat(fresh.id)
+            assert await pilot.click('#ai-apply')
+            assert output.read_text() == sample.replace('payments.ledger', "{{ source('payments', 'ledger') }}")
+            assert 'ledger' in sources.read_text() and 'payments' in sources.read_text()
+            assert app._document_identity == page and app.editor.text == original.read_text() and not app.session.history
 
     asyncio.run(scenario())

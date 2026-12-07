@@ -12,7 +12,7 @@ from datapug.dbt_files import DbtFile
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, DbtResource, _resource_name, _tags, _yaml_document
 from datapug.dbt_profiles import DbtTarget
-from datapug.dbt_source_edits import _enabled, _entries, _validate
+from datapug.dbt_source_edits import _document, _enabled, _entries, _validate
 from datapug.sql import SchemaContext, TableDef, _ASCII_FOLD, relation_parts
 
 
@@ -175,6 +175,64 @@ def _artifact_exclusions(index, target, database, excluded):
                 excluded.add(tuple(_identifier(p, True, index.dialect) for p in parts[-2:]))
 
 
+def _model_properties(data, path, props):
+    for kind in ('models', 'seeds', 'snapshots'):
+        for item in _entries(data, kind, path):
+            name = item.get('name')
+            if not _enabled(item, path):
+                raise DbtError(f'{path}: disabled {kind} may have existing outputs outside the active dbt index.')
+            if _resource_name(name):
+                props[path, kind, name, ''] = _settings(item.get('config', {}))
+                for spec in _entries(item, 'versions', path):
+                    if not _enabled(spec, path):
+                        raise DbtError(f'{path}: a disabled model version may still have a physical output.')
+                    props[path, kind, name, str(spec.get('v'))] = _settings(spec.get('config', {}))
+
+
+def _resource_outputs(index, props, target_schema, database):
+    project, dialect = index.project, index.dialect
+    key = lambda v: _identifier(v, True, dialect)
+    custom = {part for part in ('alias', 'schema', 'database') for m in index.macros
+              if m.name.split('__')[-1] == f'generate_{part}_name' and m.package not in {'dbt', 'dbt_postgres', 'dbt_sqlite'}}
+    # Helper macros may configure their calling model; retain only the known axes.
+    for path in {m.path for m in index.macros if m.path}:
+        custom.update(_inline_settings(index, path))
+    if 'target_schema' in custom:
+        custom.add('schema')
+    if 'target_database' in custom:
+        custom.add('database')
+    resource_roots = {}
+    for r in index.resources.values():
+        if r.kind not in {'source', 'model', 'seed', 'snapshot'}:
+            continue
+        if r.relation:
+            parts = relation_parts(r.relation, dialect=dialect)
+            if parts and len(parts) in {2, 3} and (len(parts) == 2 or not database or parts[0] == database):
+                yield r, tuple(key(p) for p in parts[-2:])
+        if r.kind == 'source' or not r.path:
+            continue
+        if r.kind not in resource_roots:
+            folders = project.directories(r.kind + '-paths', r.kind + 's')
+            resource_roots[r.kind] = tuple(f.relative_to(project.root) for f in folders)
+        identity = _model_identity(index, r, resource_roots[r.kind], props, target_schema, database, custom)
+        if identity is not None:
+            yield r, identity
+
+
+def model_output_patterns(index: DbtIndex, target: DbtTarget | None) -> set[tuple[str | None, str | None]]:
+    """Possible physical outputs, for vetoing AI source registration even without an exact model binding."""
+    props = {}
+    for path in index.properties_paths:
+        text = index.read(path)
+        if any(line.strip() and not line.lstrip().startswith('#') for line in text.splitlines()):
+            _model_properties(_document(text, path)[0], path, props)
+    database = target.database if target else None
+    outputs = {identity for r, identity in _resource_outputs(index, props, target.schema if target else None, database)
+               if r.kind != 'source'}
+    _artifact_exclusions(index, target, database, outputs)
+    return outputs
+
+
 def discover_sources(index: DbtIndex, schema: SchemaContext, read_file: Callable[[str], DbtFile], *,
                      target_schema: str | None = None, target: DbtTarget | None = None
                      ) -> tuple[tuple[DiscoveredSource, ...], tuple[str, ...]]:
@@ -201,17 +259,7 @@ def _discover(index, schema, read_file, target_schema, target):
         if not any(line.strip() and not line.lstrip().startswith('#') for line in text.splitlines()):
             continue
         data, _ = _yaml_document(text, path)
-        for kind in ('models', 'seeds', 'snapshots'):
-            for item in _entries(data, kind, path):
-                name = item.get('name')
-                if not _enabled(item, path):
-                    raise DbtError(f'{path}: disabled {kind} may have existing outputs outside the active dbt index.')
-                if _resource_name(name):
-                    props[path, kind, name, ''] = _settings(item.get('config', {}))
-                    for spec in _entries(item, 'versions', path):
-                        if not _enabled(spec, path):
-                            raise DbtError(f'{path}: a disabled model version may still have a physical output.')
-                        props[path, kind, name, str(spec.get('v'))] = _settings(spec.get('config', {}))
+        _model_properties(data, path, props)
         for group in _entries(data, 'sources', path):
             name = group.get('name')
             if not _resource_name(name):
@@ -237,32 +285,7 @@ def _discover(index, schema, read_file, target_schema, target):
                 if not _resource_name(logical):
                     raise DbtError(f'{path}: source table name is not literal.')
                 blocked.add((name, logical))
-    custom = {part for part in ('alias', 'schema', 'database') for m in index.macros
-              if m.name.split('__')[-1] == f'generate_{part}_name' and m.package not in {'dbt', 'dbt_postgres', 'dbt_sqlite'}}
-    # A helper macro (including a transitive call) may configure its calling model.
-    # Preserve known axes, but don't assume we know the value of a key it writes.
-    for path in {m.path for m in index.macros if m.path}:
-        custom.update(_inline_settings(index, path))
-    if 'target_schema' in custom:
-        custom.add('schema')
-    if 'target_database' in custom:
-        custom.add('database')
-    resource_roots = {}
-    for r in index.resources.values():
-        if r.kind not in {'source', 'model', 'seed', 'snapshot'}:
-            continue
-        if r.relation:
-            parts = relation_parts(r.relation, dialect=dialect)
-            if parts and len(parts) in {2, 3} and (len(parts) == 2 or not database or parts[0] == database):
-                excluded.add(tuple(key(p) for p in parts[-2:]))
-        if r.kind == 'source' or not r.path:
-            continue
-        if r.kind not in resource_roots:
-            folders = project.directories(r.kind + '-paths', r.kind + 's')
-            resource_roots[r.kind] = tuple(f.relative_to(project.root) for f in folders)
-        identity = _model_identity(index, r, resource_roots[r.kind], props, target_schema, database, custom)
-        if identity is not None:
-            excluded.add(identity)
+    excluded.update(identity for _, identity in _resource_outputs(index, props, target_schema, database))
     _artifact_exclusions(index, target, database, excluded)
 
     default = ''

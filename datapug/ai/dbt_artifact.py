@@ -8,17 +8,13 @@ from dataclasses import dataclass, replace
 
 from datapug.ai import client
 from datapug.ai.dbt_create import creation_blocks
-from datapug.ai.dbt_models import model_guidance, project_default_model
 from datapug.ai.dbt_validation import JINJA_GUIDANCE, validate_dbt_sql
 from datapug.dbt import DbtError
 from datapug.dbt_create import ArtifactKind
 from datapug.dbt_files import file_revision
 from datapug.dbt_index import DbtIndex, template_calls, template_declarations
-from datapug.dbt_preferences import DbtPreferences
 
-_DEFAULT_PREFERENCES = DbtPreferences()
 _INSTRUCTIONS = {
-    "model": "Write the complete model query, using dbt ref() or source() for the inputs specified.",
     "test": "Write a singular SQL data test: select failing rows; zero rows means the test passes. "
             "Do not return a generic test block or YAML properties.",
     "macro": "Write a reusable Jinja macro with a macro declaration, arguments and matching endmacro. "
@@ -71,8 +67,7 @@ def check_artifact_references(index: DbtIndex, sql: str, key: str) -> None:
 
 
 async def generate_dbt_artifact(config: client.AIConfig, kind: ArtifactKind, path: str, prompt: str,
-                                dialect: str, *, preferences: DbtPreferences = _DEFAULT_PREFERENCES,
-                                attachment: ArtifactAttachment | None = None,
+                                dialect: str, *, attachment: ArtifactAttachment | None = None,
                                 on_usage: client.UsageCallback | None = None) -> str:
     """Return complete SQL/Jinja only after the configured provider finishes its turn."""
     if not prompt.strip() or len(prompt) > 64_000:
@@ -80,8 +75,6 @@ async def generate_dbt_artifact(config: client.AIConfig, kind: ArtifactKind, pat
     guide = (f"Draft a single dbt {kind} for the user's chosen project-relative path. " + _INSTRUCTIONS[kind]
              + " Return only the contents of that file in one sql fence, without metadata, paths, "
                "companion files or instructions. You cannot run SQL, dbt, or tools. " + JINJA_GUIDANCE)
-    if kind == "model":
-        guide += "\n" + model_guidance(preferences)
     context: dict[str, object] = {"path": path, "dialect": dialect, "prompt": prompt}
     if attachment is not None:
         guide += " Use the attached resource via its supplied call. Only the listed columns are known."
@@ -122,10 +115,6 @@ async def generate_dbt_artifact(config: client.AIConfig, kind: ArtifactKind, pat
             raise client.AIError("The generated file does not define a dbt macro.")
         if kind != "macro" and declarations:
             raise client.AIError(f"Expected a {kind} query, not a Jinja block declaration.")
-        if kind == "model" and not preferences.config_header:
-            sql = project_default_model(sql, "", prompt, dialect)
-            if not sql.strip():
-                raise client.AIError("The generated model has no query body.")
     except DbtError as exc:
         raise client.AIError(str(exc)) from None
     return sql

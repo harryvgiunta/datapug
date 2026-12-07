@@ -621,6 +621,32 @@ class DBTScreen(DbtDialog):
             self.dismiss(str(project.root))
 
 
+class DbtNewModelScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-model-manual"
+
+    def __init__(self, home: str, folder: ArtifactFolder | None) -> None:
+        super().__init__()
+        self.home = home
+        self.folder = folder
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            title = f"New Model in {self.folder.path.as_posix()}/" if self.folder else "New Model"
+            yield Static(f"{title} · {self.home}", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Add Manually", id="dbt-model-manual", variant="primary", compact=True)
+                yield Button("Add with AI", id="dbt-model-ai", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-model-manual")
+    def _manual(self) -> None:
+        self.dismiss("manual")
+
+    @on(Button.Pressed, "#dbt-model-ai")
+    def _ai(self) -> None:
+        self.dismiss("ai")
+
+
 class DbtCreateScreen(DbtDialog):
     """Create one file in the project selected when the dialog opened."""
 
@@ -632,7 +658,7 @@ class DbtCreateScreen(DbtDialog):
         self.home = home
         self.model = model
         self.folder = folder
-        self.ai_kind = folder.ai_kind if folder is not None else "model" if model else None
+        self.ai_kind = folder.ai_kind if folder is not None else None
         self.mode = "manual"
         self._manual_body = ""
         self._generation = 0
@@ -746,7 +772,7 @@ class DbtCreateScreen(DbtDialog):
     def _inputs(self) -> tuple:
         session = self.ide.session
         return (self.query_one("#dbt-create-path", Input).value, self.query_one("#dbt-create-prompt", TextArea).text,
-                session.ai_config, session.ai_provider_revision, session.dbt_preferences,
+                session.ai_config, session.ai_provider_revision,
                 self.query_one("#dbt-create-resource", Select).value, session.ai_allow_schema_refreshes,
                 session.dbt_target_settings(self.home), self.ide._dbt_project_drafts(self.home))
 
@@ -795,7 +821,7 @@ class DbtCreateScreen(DbtDialog):
             self._message("The dbt workspace changed. Reopen this dialog in the intended project.")
             return
         snapshot = self._inputs()
-        filename, prompt, config, _, preferences, selection, share_columns, _, _ = snapshot
+        filename, prompt, config, _, selection, share_columns, _, _ = snapshot
         key = selection if isinstance(selection, str) else ""
         if not prompt.strip():
             self._message("Enter a prompt before generating.")
@@ -820,8 +846,7 @@ class DbtCreateScreen(DbtDialog):
             try:
                 try:
                     path = await asyncio.to_thread(lambda: project_file_destination(
-                        DbtFiles(self.home), filename, model=self.model, occupied=occupied,
-                        model_subfolders=self.model, folder=folder))
+                        DbtFiles(self.home), filename, model=False, occupied=occupied, folder=folder))
                 except (DbtError, OSError) as exc:
                     if current():
                         self._message(str(exc))
@@ -843,7 +868,7 @@ class DbtCreateScreen(DbtDialog):
                 if not current():
                     return
                 sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
-                                                  attachment=attachment, preferences=preferences,
+                                                  attachment=attachment,
                                                   on_usage=session.ai_usage_recorder(self._workspace, "utility"))
                 if current():
                     index = await current_index()
@@ -1702,7 +1727,7 @@ class DbtExplorer(Vertical):
                         configured = []
                         for directory in project.directories(*setting):
                             relative = directory.relative_to(project.root)
-                            can_be_missing = ArtifactFolder(kind, relative).ai_kind is not None
+                            can_be_missing = kind in {"model", "test", "macro"}
                             if project._visible(directory / "_") and (directory.is_dir() or can_be_missing and not directory.exists()):
                                 configured.append(relative)
                         roots[kind] = tuple(dict.fromkeys(configured))

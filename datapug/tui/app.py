@@ -76,9 +76,9 @@ from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtRemoveProjectScreen,
-                  DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
-                  DbtTestScreen, DbtVarsScreen)
+from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen,
+                  DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice, DbtRunOptions,
+                  DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -1424,8 +1424,23 @@ class DataPugApp(App):
             dbt_settings=self.session.dbt_target_settings(home) if home and not unavailable else None,
         )
 
+    def dbt_model_chat_target(self, folder: str) -> AITarget:
+        if self.function_mode:
+            return self.function_editor._ai_target()
+        home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        key = self.session.source_key()
+        unavailable = ""
+        if not home or key != self._workspace_key:
+            unavailable = "Open the intended dbt project before sending."
+        elif key.startswith("dbt:") and not self._destination_resolved:
+            unavailable = "Checking the project's dbt target. Try again when it is ready."
+        return AITarget((key, home), self.session.active_id, "", dbt_home=home, model_folder=folder,
+                        dbt_settings=self.session.dbt_target_settings(home) if home else None, unavailable=unavailable)
+
     def _chat_page_current(self, target: AITarget) -> bool:
         """A background turn may read/stage against its unchanged page, never write an editor."""
+        if target.model_folder is not None:
+            return not target.unavailable and target == self.dbt_model_chat_target(target.model_folder)
         if (target.parameters is not None or target.unavailable or target.source_id != self.session.active_id
                 or self._workspace_key != target.identity[0] or self._workspace_key != self.session.source_key()
                 or self._document_identity == target.identity[1] and not self.function_mode):
@@ -1442,10 +1457,10 @@ class DataPugApp(App):
             bool(link) or page.get("title", "") == target.page_title)
 
     def _apply_ai_document(self, proposal: AIProposal) -> str | None:
-        if not self.function_mode and not self._document_identity:
-            raise DbtError("Open a page before applying a proposal.")
         if proposal.kind == "dbt":
             return self._apply_dbt_drafts(proposal)
+        if not self.function_mode and not self._document_identity:
+            raise DbtError("Open a page before applying a proposal.")
         if self.function_mode:
             self.function_editor._apply_ai_draft(proposal)
             return None
@@ -4269,13 +4284,15 @@ class DataPugApp(App):
         return read_file, tuple(path for path in edits if Path(path).suffix.lower() in {".yml", ".yaml"})
 
     def dbt_ai_context(self, target: AITarget, *, ask_user, save_guard, user_request: str) -> DbtAIContext:
-        if not target.dbt_home or target != self._ai_target():
+        if not target.dbt_home or target != self.ai_panel.snapshot():
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
         read_file, draft_paths = self._dbt_draft_reader(home)
         project: DbtFiles | str = home  # An ordinary query turn need not open the project.
         path = target.dbt_file[1] if target.dbt_file else None
         move_request = requested_file_move(user_request, path)
+        if move_request is not None and target.model_folder is not None:
+            raise DbtError("This chat creates new models. Request file moves in a page chat.")
         current, model, properties = DbtFile(target.document, ""), None, None
         if target.dbt_file:
             _, path, revision = target.dbt_file
@@ -4290,13 +4307,14 @@ class DataPugApp(App):
         return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
                             ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
                             user_request=user_request, move_request=move_request, occupied=self._dbt_open_paths(home),
+                            model_folder=target.model_folder, history=self.ai_panel.messages,
                             dirty=self._dbt_rename_dirty(home) if move_request else (),
                             review_files=lambda: self._dbt_draft_reader(home))
 
     def _apply_dbt_drafts(self, proposal: AIProposal) -> str:
-        target = self._ai_target()
-        if not target.dbt_home or proposal.dbt_document is not None and (
-                target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
+        target = self.ai_panel.snapshot()
+        if not target.dbt_home or target.unavailable or proposal.dbt_document is not None and (
+                target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
         if proposal.dbt_move is not None:
@@ -4610,13 +4628,30 @@ class DataPugApp(App):
             return
         workspace, source = self._workspace_key, self.session.source
 
+        def current() -> bool:
+            return (not self._closing and self.session.dbt_enabled and self.session.source is source
+                    and self._workspace_key == workspace == self.session.source_key()
+                    and self.session.dbt_project_dir == home)
+
         def created(path: str | None) -> None:
-            if (path and not self._closing and self.session.dbt_enabled and self._workspace_key == workspace
-                    and self.session.source is source and self.session.dbt_project_dir == home):
+            if path and current():
                 self.open_dbt_file(home, path)
 
+        def choose(mode: str | None) -> None:
+            if mode is None or self._closing:
+                return
+            if not current():
+                self._set_status("The dbt workspace changed. Reopen New Model in the intended project.")
+            elif mode == "ai":
+                self.start_dbt_model_chat(folder)
+            else:
+                self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
+
         self.palette.close()
-        self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
+        if model or (folder is not None and folder.kind == "model"):
+            self.push_screen(DbtNewModelScreen(home, folder), choose)
+        else:
+            self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
 
     def action_create_dbt_test(self) -> None:
         if not self.session.dbt_enabled:
@@ -4778,12 +4813,17 @@ class DataPugApp(App):
         self.palette.close()
         self._active_results_table().action_export()
 
+    def start_dbt_model_chat(self, folder: ArtifactFolder | None) -> None:
+        if self.function_mode:
+            self.action_workspace()
+        self.ai_panel.new_chat(self.dbt_model_chat_target(folder.path.as_posix() if folder else ""))
+
     def action_ai(self) -> None:
         """Open the in-layout assistant without changing the document."""
         if self._modal_open() or (not self.function_mode and self.editor.read_only):
             return
         self.palette.close()
-        self.ai_panel.open()
+        self.ai_panel.open(editor=True)
 
     def fix_problem(self, message: str, *, advice_only: bool = False) -> None:
         """Start a fresh request on the verified target, without steering its existing chat."""
