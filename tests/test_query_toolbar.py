@@ -7,7 +7,7 @@ from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_execution_destinations import sqlite_project as sqlite_project
 from tests.test_native_tui import async_test
-from tests.toolbar_support import choose_run_mode
+from tests.toolbar_support import choose_action, choose_run_mode
 
 
 def assert_toolbar_above_editor(app):
@@ -37,13 +37,13 @@ async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, p
         app.editor.load_text(doc)
         app.editor.focus()
         app.editor.move_cursor((2, 8))
-        await pilot.press("ctrl+shift+enter")
+        await choose_action(app, pilot, "run-statement")
         await app.workers.wait_for_complete()
         assert app._main_outcome.rows == [[";"]]
         assert [item.doc for item in session.history] == ["select ';' as marker"]
         assert "unintended" not in parquet_source.datasets and app.editor.text == doc
         app.editor.move_cursor((1, 0))
-        await pilot.press("ctrl+shift+enter")
+        await choose_action(app, pilot, "run-statement")
         await app.workers.wait_for_complete()
         assert len(session.history) == 1
 

@@ -361,7 +361,7 @@ class DataPugApp(App):
         Binding("ctrl+enter", "run_or_chat", "Run", priority=True),
         Binding("f5", "run", "Run", priority=True, show=False),
         Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False),
-        Binding("ctrl+shift+enter", "run_statement", "Run statement at caret", priority=True, show=False),
+        Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action (dbt runner)", priority=True),
         Binding("shift+f5", "run(True)", "Read-only page", priority=True),
         Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True),
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False),
@@ -1914,6 +1914,9 @@ class DataPugApp(App):
         if action == "preview_test_query":
             return (self._workspace_ready and not self.function_mode and not self._modal_open()
                     and self.focused is self.editor and bool(self._opened_singular_test()))
+        if action == "run_selected":
+            return (self._workspace_ready and not self._modal_open() and not self.function_mode
+                    and not self.query_one(AssistantSlot).has_focus_within)
         if action == "run_statement":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.focused is self.editor and self.editor.file_format == "sql")
@@ -2006,7 +2009,7 @@ class DataPugApp(App):
         self.action_run(editor_sql=True)
 
     @on(Button.Pressed, "#run-query")
-    def _run_query_clicked(self) -> None:
+    def action_run_selected(self) -> None:
         if self._modal_open() or self.function_mode or self._query_runner.running:
             return
         picker = self.query_one(RunMode)

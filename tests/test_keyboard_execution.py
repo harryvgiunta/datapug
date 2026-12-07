@@ -121,9 +121,10 @@ async def test_sqlite_keyboard_selection_never_runs_rest_of_model(sqlite_project
         assert not app.runs.records
 
 
+@pytest.mark.parametrize("trigger", ["button", "shortcut"])
 @pytest.mark.parametrize("mode,verb", [("dbt-build", "build"), ("dbt-test", "test"), ("dbt-compile", "compile")])
 @async_test
-async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_dispatch, mode, verb):
+async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_dispatch, mode, verb, trigger):
     app = DataPugApp(Session(dbt_root=sqlite_project))
     async with app.run_test(size=(140, 50)) as pilot:
         app.open_dbt_file(str(sqlite_project), "models/orders.sql")
@@ -131,7 +132,11 @@ async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_disp
         await choose_run_mode(app, pilot, mode)
         assert not sqlite_dispatch
         grid = app.query_one("#results-table", ResultsTable)
-        assert await pilot.click("#run-query")
+        if trigger == "shortcut":
+            app.editor.focus()
+            await pilot.press("ctrl+shift+enter")
+        else:
+            assert await pilot.click("#run-query")
         if verb == "compile":
             async with asyncio.timeout(5):
                 while not isinstance(app.screen, DbtRunScreen) or app.screen.query_one("#dbt-run-start", Button).disabled:

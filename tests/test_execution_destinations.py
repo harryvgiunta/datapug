@@ -401,7 +401,7 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
         at_caret = "select 3 as films"
         draft = f"delete from film;\n{selected};\n{at_caret}"
         for number, (shortcut, expected) in enumerate(((None, single), ("ctrl+enter", selected),
-                                                       ("ctrl+shift+enter", at_caret)), 1):
+                                                       ("run-statement", at_caret)), 1):
             app.editor.focus()
             if shortcut is None:
                 app.editor.load_text(single)
@@ -414,6 +414,8 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
             assert app.query_one("#run-mode", Select).value == "dbt-query"
             if shortcut is None:
                 assert await pilot.click("#run-query")
+            elif shortcut == "run-statement":
+                await choose_action(app, pilot, "run-statement")
             else:
                 await pilot.press(shortcut)
             async with asyncio.timeout(5):

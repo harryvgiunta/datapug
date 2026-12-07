@@ -12,9 +12,11 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 In a project-only SQLite workspace, **Ctrl+Enter** previews the query on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. **Run** still performs exactly the selected toolbar action; **F5** retains the workspace's existing Run behavior. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
 
+**Ctrl+Shift+Enter** runs the selected toolbar action, exactly like clicking **Run**. Select the dbt run, build, test or compile mode you want first. The shortcut is listed in **Settings → Keybindings**.
+
 | To run something more specific | What to do |
 | --- | --- |
-| One statement in a long draft | Place the caret in it and press **Ctrl+Shift+Enter** (`\run-statement`). Switch out of authored Jinja first. |
+| One statement in a long draft | Place the caret in it and choose **Actions → Run statement at caret** (`\run-statement`). Switch out of authored Jinja first. |
 | One read-only statement, with paging required | Press **Shift+F5**. A rejected paged read is never retried as a native run. |
 | Explicit native execution, for example a side-effecting function | Press **Ctrl+Shift+F5**. Do not rely on a preview row limit to contain side effects. |
 | A top-level CTE, without the final statement | Select its name, declaration, whole body, or several consecutive declarations. Press **Ctrl+Enter** to read the **last selected CTE** and only its dependencies. |
