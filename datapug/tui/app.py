@@ -91,6 +91,7 @@ from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .palette import CommandPalette, EditorPane
 from .problems import ProblemsDock
+from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .workspace_runs import WorkspaceRuns
 from .query_editor import QueryTextArea
@@ -109,6 +110,14 @@ from .splash import PugSplash
 
 _EMPTY_RESULTS = "No query results"
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class _RunningQuery:
+    workspace: str
+    source: DataSource
+    page: str
+    started: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +448,7 @@ class DataPugApp(App):
         self._workspace_snapshot: dict = {}
         self._autosave_error = ""
         self._query_runner = QueryRunner(self.session)
+        self._running_query: _RunningQuery | None = None
         self._dbt_query_task: asyncio.Task[DbtRunSelection] | None = None
         self._closing = False
         self.function_mode = False
@@ -520,7 +530,7 @@ class DataPugApp(App):
             with Horizontal(id="page-pin-bar"):
                 with PinnedPageTabs(id="pinned-pages"):
                     with CurrentPageTab(id="active-page-tab", classes="document-tab"):
-                        yield Static("▤", id="file-mark")
+                        yield OrbitMark("▤", id="file-mark")
                         yield Static("Untitled query", id="page-title", markup=False)
                         with Horizontal(id="dbt-file-bar"):
                             yield Static("", id="dbt-file-path", markup=False)
@@ -565,7 +575,7 @@ class DataPugApp(App):
                         with Horizontal(id="run-tools"):
                             yield Button("+", id="toolbar-new-query", name="New Query Page", compact=True,
                                          tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
-                            yield Button("Run", id="run-query", compact=True)
+                            yield QueryRunButton("Run", id="run-query", compact=True)
                             yield RunMode()
                             yield DbtModelRun()
                         with Horizontal(id="query-tools"):
@@ -609,7 +619,7 @@ class DataPugApp(App):
                 with PaneSplitter("#editor-slot", "height", "editor", min_size=8,
                                   min_remaining=5, id="editor-splitter"):
                     with Horizontal(id="output-controls", classes="pane-controls"):
-                        yield Static("Output", classes="pane-title")
+                        yield ActivityOutput("Output", classes="pane-title")
                         with Horizontal(id="results-actions"):
                             yield Button("Copy", id="results-copy", compact=True,
                                          tooltip=binding_tooltip(ResultsTable.BINDINGS, "copy_selection", context="Results table focused"))
@@ -662,7 +672,7 @@ class DataPugApp(App):
         yield Static("", id="compact-dbt-target", markup=False)
         yield Static("", id="native-destination", markup=False)
         with Horizontal(id="footer"):
-            yield Static("", id="status", markup=False)
+            yield QueryStatus("", id="status", markup=False)
             yield self.git_badge
             with Horizontal(id="query-targets"):
                 yield Static("", id="source-version", markup=False)
@@ -750,6 +760,7 @@ class DataPugApp(App):
 
     async def on_unmount(self) -> None:
         self._closing = True
+        self._running_query = None
         self._query_runner.close()
         if (task := self._dbt_query_task) is not None:
             if not task.cancelling():
@@ -911,6 +922,8 @@ class DataPugApp(App):
         if self._workspace_key != self.session.source_key():
             self._remove_plan_tab()
         self._workspace_key = self.session.source_key()
+        if self._running_query is not None:
+            self._refresh_query_feedback()
         self._open_pages = self.session.open_page_ids()
         with self.prevent(Select.Changed):
             self.query_one("#source-select", Select).set_options(self._source_options())
@@ -968,7 +981,11 @@ class DataPugApp(App):
         self.query_one("#page-details", PageDetails).sync()
         search = self.query_one("#page-search", Input).value.casefold().strip()
         pages = [page for page in self.session.workspace["pages"] if page["source"] == self._workspace_key]
-        self.query_one(PinnedPageTabs).sync(pages, self._document_identity)
+        query = self._workspace_query
+        self.query_one(PinnedPageTabs).sync(pages, self._document_identity,
+                                           running=(query.page, query.started) if query else None)
+        self.query_one("#run-query", QueryRunButton).set_activity(
+            query.started if query and query.page == self._document_identity else None)
         active = next((page for page in pages if page["id"] == self._document_identity), {})
         pinned = active.get("pinned", False)
         pin = self.query_one("#page-pin", Button)
@@ -1052,8 +1069,9 @@ class DataPugApp(App):
             self._dismiss_document_tab(page_id)
 
     def action_cycle_pinned(self, direction: int) -> None:
+        query = self._workspace_query
         ids = [page["id"] for page in self.session.workspace["pages"]
-               if page["source"] == self._workspace_key and page.get("pinned")]
+               if page["source"] == self._workspace_key and (page.get("pinned") or (query and page["id"] == query.page))]
         if ids:
             current = ids.index(self._document_identity) if self._document_identity in ids else (-1 if direction > 0 else 0)
             self.open_page(ids[(current + direction) % len(ids)])
@@ -1140,7 +1158,8 @@ class DataPugApp(App):
         if index is None:
             return
         active = page_id == self._document_identity
-        if active and self._navigation_busy("Delete query page"):
+        query = self._workspace_query
+        if (active or (query and query.page == page_id)) and self._navigation_busy("Delete query page"):
             return
         if active and not self._finish_yaml_edit():
             return
@@ -1166,7 +1185,10 @@ class DataPugApp(App):
             self._set_status("Query page removed from this session, but deletion was not saved. " + self._autosave_error)
 
     def open_page(self, page_id: str) -> None:
-        if self._navigation_busy("Open query page"):
+        # Native SQL captures its input before dispatch. Browsing existing pages on
+        # that connection doesn't release its lane or retarget the submitted SQL.
+        browsing = self._workspace_query is not None and self._query_runner.running
+        if not browsing and self._navigation_busy("Open query page"):
             return
         if page_id == self._document_identity:
             if self.function_mode:
@@ -1185,7 +1207,7 @@ class DataPugApp(App):
         self.workspace_layout.show_editor()
         self.editor.focus()
         self._flush_workspace()
-        if not self._autosave_error:
+        if not self._autosave_error and not browsing:
             if self._dbt_file and not self.session.dbt_enabled:
                 self._set_status("Saved file draft · read-only while dbt is disabled")
             else:
@@ -1609,6 +1631,28 @@ class DataPugApp(App):
             )
 
     # -- status -------------------------------------------------------------
+
+    @property
+    def _workspace_query(self) -> _RunningQuery | None:
+        query = self._running_query
+        if query and query.workspace == self._workspace_key and query.source is self.session.source:
+            return query
+        return None
+
+    def _refresh_query_feedback(self) -> None:
+        query = self._workspace_query
+        started = query.started if query else None
+        self.query_one(ActivityOutput).set_activity(started)
+        task = self._dbt_query_task
+        cancelling = task.cancelling() if task else self._query_runner.running and not self._query_runner.can_cancel
+        self.query_one("#status", QueryStatus).set_activity(started, cancelling=bool(query and cancelling))
+
+    def _set_query_activity(self, page: str | None) -> None:
+        self._running_query = (_RunningQuery(self._workspace_key, self.session.source, page, monotonic())
+                               if page is not None else None)
+        if not self._closing and self.is_running:
+            self._refresh_query_feedback()
+            self._refresh_pages()
 
     def _set_status(self, message: str) -> None:
         self.query_one("#status", Static).update(message)
@@ -2160,10 +2204,11 @@ class DataPugApp(App):
                         lambda source, stop: self.session.run_all(query.sql, paged_read=paged_read, cancel_event=stop,
                                                                   source=source, dbt_home=dbt_home, dbt_path=query.dbt_path,
                                                                   dbt_preview=dbt_preview, cte_name=query.render_cte_name),
-                        publish)
+                        publish, query_page=page)
 
     def submit_sql(self, source: DataSource, label: str, work: Callable[[DataSource, Event], T],
-                   publish: Callable[[DataSource, T], None], *, reconnect: bool = True) -> None:
+                   publish: Callable[[DataSource, T], None], *, reconnect: bool = True,
+                   query_page: str | None = None) -> None:
         """One owner from liveness check through driver completion (including Cancel).
 
         Only a failed *pre-dispatch* check may continue on a new connection.
@@ -2184,7 +2229,7 @@ class DataPugApp(App):
                     or (self.function_editor._draft_identity if self.function_mode else None) != function):
                 self._set_status(f"{label} not started · target changed while connecting")
                 return
-            self.submit_sql(built, label, work, publish, reconnect=False)
+            self.submit_sql(built, label, work, publish, reconnect=False, query_page=query_page)
 
         if (reconnect and self._connection_progress is not None and self._connection_target == source.id
                 and self._connection_progress.can_continue):
@@ -2197,23 +2242,32 @@ class DataPugApp(App):
             palette.cancel_ai()
 
         def finished(result: QueryResult[T]) -> None:
+            current = query_page is None or self._workspace_query is not None
+            if query_page is not None:
+                self._set_query_activity(None)
             if self._closing or not self.is_running:
                 return
             self._refresh_header()
+            if not current:
+                return
             if isinstance(result, QueryFailed):
                 self._set_status(result.message)
             elif isinstance(result, QueryCompleted):
                 publish(source, result.value)
             elif result is QueryNotStarted.CANCELLED:
                 self._set_status(f"{label} cancelled before execution")
-            elif reconnect:
+            elif reconnect and (query_page is None or page == self._document_identity):
                 self.reconnect_source(source.id, connected)
             else:
                 self._set_status(f"{label} not started · connection unavailable")
 
         work_finished = self._query_runner.start(source, label, work, finished)
         self._refresh_header()
-        self._set_status(f"{label} · {source.display} · F8 to cancel")
+        if query_page is not None:
+            self._set_query_activity(query_page)
+            self._set_status(f"F8 to cancel · {source.display}")
+        else:
+            self._set_status(f"{label} · {source.display} · F8 to cancel")
         self.run_worker(work_finished, name=label, group="query", exit_on_error=False)
 
     def action_cancel_operation(self) -> None:
@@ -2222,10 +2276,13 @@ class DataPugApp(App):
             self._set_status("Connection cancelled · nothing executed")
         elif (task := self._dbt_query_task) is not None:
             if not task.done() and not task.cancelling():
-                self._set_status("Cancelling SQL query…")
+                self._set_status("Waiting for the dbt process to finish")
                 task.cancel()
+                self._refresh_query_feedback()
         elif label := self._query_runner.cancel():
             self._set_status(f"{label} cancellation requested · waiting for the driver")
+            if self._running_query is not None:
+                self._refresh_query_feedback()
         else:
             self.action_cancel_dbt_run()
 
@@ -2310,7 +2367,9 @@ class DataPugApp(App):
                      page: str, revision: int) -> None:
         if self.session.source is not source:
             return
-        self._clear_run_error()
+        foreground = page == self._document_identity and not self.function_mode
+        if foreground:
+            self._clear_run_error()
         failed = outcomes[-1]
         if failed.error and (location := self._locate_run_error(failed, query, page, revision)):
             # Keep the coordinates with the historical result, not a live link into a later draft.
@@ -2318,7 +2377,7 @@ class DataPugApp(App):
         outcome = outcomes[0]
         self._render_results(outcome)
         # Closing a single result is not a preference to hide future runs.
-        if self.session.pane_visibility["results"] or failed.error:
+        if foreground and (self.session.pane_visibility["results"] or failed.error):
             self.set_pane("results", True)
         self._refresh_history()
         # Rollback or a partially successful document may also change tables.
@@ -2327,16 +2386,18 @@ class DataPugApp(App):
             status = outcomes[-1].status
         else:
             # Each result tab already shows its statement's execution summary.
-            status = f"{len(outcomes)} results" if len(outcomes) > 1 else "Ready"
+            status = "Ready" if foreground else "Query finished"
+            if len(outcomes) > 1:
+                status = f"{len(outcomes)} results"
             if not self.pane_visible("results"):
                 status += r" · \results to show details"
         self._set_status(status)
         if self.session.workspace_error:
             self.notify(self.session.workspace_error, title="History could not be saved", severity="error", timeout=15)
-        self._open_data_tabs(outcomes[1:])
-        if self.pane_visible("results"):
+        self._open_data_tabs(outcomes[1:], select_error=foreground)
+        if foreground and self.pane_visible("results"):
             self.workspace_layout.show_output()
-        if self.editor.has_run_highlight:
+        if foreground and self.editor.has_run_highlight:
             # Opening Results can shrink the editor viewport.
             self.call_after_refresh(self.editor.reveal_run_error)
 
@@ -3999,7 +4060,7 @@ class DataPugApp(App):
             task = self._dbt_query_task
             if text and current() and task is not None and not task.cancelling():
                 # Only classified runtime progress is safe to display, never raw process output.
-                self._set_status(f"SQL query · {text} · F8 to cancel")
+                self._set_status(f"F8 to cancel · {text}")
 
         async def execute() -> DbtRunSelection:
             run = None
@@ -4022,11 +4083,14 @@ class DataPugApp(App):
         def finished(task: asyncio.Task[DbtRunSelection]) -> None:
             self._dbt_query_task = None
             self.session.busy = ""
+            self._set_query_activity(None)
             selection = None if task.cancelled() else task.result()
             if self._closing or not self.is_running:
                 return
             self._refresh_header()
             if not current():
+                if source is self.session.source and workspace == self._workspace_key:
+                    self._set_status("Query target changed; results were not shown.")
                 return
             if selection is None:
                 self._set_status("SQL query cancelled.")
@@ -4060,7 +4124,8 @@ class DataPugApp(App):
         self._dbt_query_task = asyncio.create_task(execute(), name="DataPug SQL query")
         self._dbt_query_task.add_done_callback(finished)
         self._refresh_header()
-        self._set_status("SQL query · checking the project and target · F8 to cancel")
+        self._set_query_activity(page)
+        self._set_status("F8 to cancel · checking the project and target")
         # Keep ownership until the runtime reaps its process, even if Textual stops its observer.
         self.run_worker(asyncio.shield(self._dbt_query_task), name="SQL query", group="query", exit_on_error=False)
 
@@ -4317,6 +4382,9 @@ class DataPugApp(App):
         self._dismiss_document_tab(self._document_identity)
 
     def _dismiss_document_tab(self, page_id: str) -> None:
+        query = self._workspace_query
+        if query and query.page == page_id and self._navigation_busy("Close file"):
+            return
         active = page_id == self._document_identity
         pages = self.session.workspace["pages"]
         pinned = next((page for page in pages if page["id"] == page_id and page["source"] == self._workspace_key
@@ -4911,14 +4979,14 @@ class DataPugApp(App):
 
     # -- data tabs ------------------------------------------------------------
 
-    def _open_data_tabs(self, outcomes: list[RunOutcome]) -> None:
+    def _open_data_tabs(self, outcomes: list[RunOutcome], *, select_error: bool) -> None:
         """Replace this source's unpinned extras, keeping a tab for every statement."""
         for tab_id in [key for key, tab in self._data_tabs.items()
                        if tab["source"] == self._workspace_key and not tab["pinned"]]:
             self._remove_data_tab(tab_id)
         for outcome in outcomes:
             tab_id = self._append_data_tab(outcome)
-            if outcome.error:
+            if select_error and outcome.error:
                 self.query_one("#result-tabs", TabbedContent).active = tab_id
         self._sync_data_tabs()
         self._fit_result_tabs()

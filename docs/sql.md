@@ -10,6 +10,10 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
 3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** or **Run** in the command palette (`\run`) executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode.
 
+While a query runs, look for the orbit on **Run** and the submitting page tab. The ripple beside **Output** means the displayed rows are still the previous result. The footer shows elapsed time, including time spent waiting for cancellation. With motion disabled, the running state and clock are still visible.
+
+During a native query you can switch to another saved page on the same connection. The running tab stays visible even if it wasn't pinned. Results belong to the connection: they update when the query finishes without taking you away from the page you're editing. A second query or a connection switch still has to wait.
+
 In a project-only SQLite workspace, these query commands preview SQL on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. Queries run in the editor without opening a dialog, and rows appear in **Results**. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
 
 **Ctrl+Shift+Enter** runs the selected toolbar action, exactly like clicking **Run**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.

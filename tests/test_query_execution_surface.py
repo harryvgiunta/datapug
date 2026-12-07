@@ -108,6 +108,10 @@ async def test_query_cancel_waits_for_runtime_cleanup_without_modal(sqlite_proje
         try:
             await pilot.press("ctrl+enter")
             await until(pilot, started.is_set)
+            status = app.query_one("#status", Static)
+            output = app.query_one("#output-controls .pane-title", Static)
+            assert "Running query" in status.render_line(0).text
+            assert output.render_line(0).text.strip() != "Output"
             page = app._document_identity
             await pilot.press("ctrl+enter", "ctrl+shift+enter")
             app.action_new_query()
@@ -115,6 +119,8 @@ async def test_query_cancel_waits_for_runtime_cleanup_without_modal(sqlite_proje
             await pilot.press("f8")
             await until(pilot, cancelled.is_set)
             assert app._dbt_query_task is not None and app.session.busy
+            assert "Cancelling" in status.render_line(0).text
+            assert output.render_line(0).text.strip() != "Output"
             assert app.query_one("#run-query", Button).disabled
             assert app.screen is app.screen_stack[0] and app.editor.has_focus
             await pilot.press("f8", "ctrl+enter")
@@ -124,6 +130,7 @@ async def test_query_cancel_waits_for_runtime_cleanup_without_modal(sqlite_proje
         await until(pilot, lambda: app._dbt_query_task is None)
         assert not app.session.busy and not app.query_one("#run-query", Button).disabled
         assert "SQL query cancelled" in str(app.query_one("#status", Static).content)
+        assert output.render_line(0).text.strip() == "Output" and "Cancelling" not in status.render_line(0).text
         monkeypatch.setattr(dbt_run, "_execute", execute)
         await pilot.press("ctrl+enter")
         await until(pilot, lambda: app.query_one("#results-table", ResultsTable).raw_rows == ((42,),))
