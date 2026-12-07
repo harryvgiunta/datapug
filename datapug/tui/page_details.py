@@ -20,6 +20,7 @@ from textual.worker import Worker, get_current_worker
 from datapug.ai.client import AIError
 from datapug.ai.page_details import generate_details
 from .editing import DraftTextArea
+from .query_activity import OrbitMark
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -38,34 +39,78 @@ class CurrentPageTab(Horizontal):
             self.app._focus_editor()
 
 
+class _CompactPageTab(Horizontal):
+    DEFAULT_CSS = """
+    _CompactPageTab > .tab-orbit {
+        width: 2; height: 100%; color: $primary; background: $surface;
+        content-align: right top; border-bottom: solid $foreground 20%;
+    }
+    """
+
+    def __init__(self, page_id: str, label: str, title: str, pinned: bool) -> None:
+        caption = Content(label)
+        self._orbit = OrbitMark("", classes="tab-orbit")
+        self._orbit.tooltip = Content(f"Running query: {title}")
+        self._orbit.display = False
+        self._open_button = Button(caption, name=page_id, classes="document-tab pinned-page", tooltip=Content(title))
+        children = [self._orbit, self._open_button]
+        if pinned:
+            children.append(Button("×", name=page_id, classes="document-tab pinned-page-close",
+                                   tooltip=Content(f"Close tab and unpin: {title}")))
+        super().__init__(*children, name=page_id, classes="pinned-tab")
+        self._idle_width = caption.cell_length + 2 + (3 if pinned else 0)
+        self.styles.width = self._idle_width
+
+    def set_activity(self, started: float | None) -> None:
+        busy = started is not None
+        if self._orbit.display != busy:
+            self._orbit.display = busy
+            self.styles.width = self._idle_width + (2 if busy else 0)
+        self._orbit.set_activity(started)
+
+    @on(events.Click, ".tab-orbit")
+    def _open_from_mark(self, event: events.Click) -> None:
+        if event.button == 1:
+            self._open_button.press()
+
+
 class PinnedPageTabs(HorizontalScroll):
     """Lay out pins and the current page in saved page order, independently of close history."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self._entries: list[tuple[str, str, str]] | None = None
-        self._pins: dict[tuple[str, str, str], Horizontal] = {}
+        self._entries: list[tuple[str, str, str, bool]] | None = None
+        self._pins: dict[tuple[str, str, str, bool], _CompactPageTab] = {}
+        self._query_run: tuple[str, float] | None = None
         self._active = ""
         self._viewport_width = 0
 
-    def sync(self, pages: list[dict], active: str) -> None:
+    def sync(self, pages: list[dict], active: str, *, running: tuple[str, float] | None = None) -> None:
+        owner, started = running if running is not None else (None, None)
+        active_entry = (active, "", "", False)
         entries = []
         for page in pages:
             if page["id"] == active:
-                entries.append((active, "", ""))
-            elif page.get("pinned"):
+                entries.append(active_entry)
+            elif page.get("pinned") or page["id"] == owner:
                 if link := page.get("dbt_file"):
                     title = link["path"]
                     label = Path(title).stem
                 else:
                     label = title = " ".join(page_title(page).split())
-                entries.append((page["id"], label, title))
-        if active and (active, "", "") not in entries:
-            entries.append((active, "", ""))  # A new scratch may not have been saved yet.
+                entries.append((page["id"], label, title, bool(page.get("pinned"))))
+        if active and active_entry not in entries:
+            entries.append(active_entry)  # A new scratch may not have been saved yet.
+        if entries == self._entries and running == self._query_run:
+            return
+        self._query_run = running
+        current = self.query_one(CurrentPageTab)
+        current.query_one(OrbitMark).set_activity(started if active == owner else None)
         if entries == self._entries:
+            for (page_id, *_), tab in self._pins.items():
+                tab.set_activity(started if page_id == owner else None)
             return
         self._entries = entries
-        current = self.query_one(CurrentPageTab)
         current.display = bool(active)
         self.display = bool(entries)
 
@@ -77,9 +122,10 @@ class PinnedPageTabs(HorizontalScroll):
             else:
                 tab = previous.pop(entry, None)
                 if tab is None:
-                    tab = self._compact_tab(*entry)
+                    tab = _CompactPageTab(*entry)
                     self.mount(tab)
                 self._pins[entry] = tab
+                tab.set_activity(started if entry[0] == owner else None)
             positions[tab] = index
         for obsolete in previous.values():
             if obsolete.has_focus_within:
@@ -90,17 +136,6 @@ class PinnedPageTabs(HorizontalScroll):
         if active != self._active:
             self._active = active
             self.call_after_refresh(self._reveal_current)
-
-    @staticmethod
-    def _compact_tab(page_id: str, label: str, title: str) -> Horizontal:
-        caption = Content(label)
-        tab = Horizontal(
-            Button(caption, name=page_id, classes="document-tab pinned-page", tooltip=Content(title)),
-            Button("×", name=page_id, classes="document-tab pinned-page-close", tooltip=Content(f"Close tab and unpin: {title}")),
-            name=page_id, classes="pinned-tab",
-        )
-        tab.styles.width = caption.cell_length + 5  # caption padding and the three-cell close button
-        return tab
 
     def _reveal_current(self) -> None:
         current = self.query_one(CurrentPageTab)
