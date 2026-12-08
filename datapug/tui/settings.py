@@ -1002,11 +1002,11 @@ class AIProviderScreen(ModalScreen[None]):
                            id="ai-request-usage")
             yield Static("OpenAI usage is requested automatically. Leave unchecked for older compatible endpoints that reject stream_options. "
                          "Reported counts are otherwise recorded when supplied.", markup=False)
-            yield Static("AI turns/tool rounds (1–50)")
+            yield Static("AI turns/tool rounds (1–1000)")
             yield Input(str(config.max_tool_rounds), type="integer", id="ai-tool-rounds")
             yield Static("Rounds count model context batches, not chat messages. After the round budget, "
                          "one final answer is requested with tools disabled.", markup=False)
-            yield Static("Tool calls per round (1–16)")
+            yield Static("Tool calls per round (1–1000)")
             yield Input(str(config.max_tool_calls), type="integer", id="ai-tool-calls")
             yield Static("Schema, sample, history, validation reads and query checks count as tool calls; "
                          "several calls may share a round.", markup=False)

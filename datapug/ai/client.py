@@ -88,8 +88,8 @@ class AIConfig:
     api_key: str = field(default="", repr=False)
     max_attempts: int = 3
     timeout: float = 60.0
-    max_tool_rounds: int = 10
-    max_tool_calls: int = 16
+    max_tool_rounds: int = 50
+    max_tool_calls: int = 32
     sample_rows: int = 5
     headers: str = field(default="", repr=False)
     thinking_level: str = ""
@@ -154,8 +154,8 @@ class AIConfig:
         if self.max_output_tokens is not None and not _is_token_count(self.max_output_tokens):
             raise ValueError(f"Max output tokens must be Auto or a whole number between 1 and {MAX_OUTPUT_TOKENS:,}.")
         for value, maximum, label in (
-            (self.max_tool_rounds, 50, "tool rounds"),
-            (self.max_tool_calls, 16, "tool calls per round"),
+            (self.max_tool_rounds, 1000, "tool rounds"),
+            (self.max_tool_calls, 1000, "tool calls per round"),
             (self.sample_rows, 100, "sample records per read"),
         ):
             if type(value) is not int or not 1 <= value <= maximum:
