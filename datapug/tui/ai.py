@@ -929,7 +929,10 @@ class AIChats:
         async def call_tool(name, args):
             if repair:
                 raise client.AIError("SQL repair does not allow tool calls.")
-            return await self._call_tool(chat, context, name, args, generation)
+            result = await self._call_tool(chat, context, name, args, generation)
+            if isinstance(context, DbtAIContext) and context.workflow.active:
+                messages[0] = {"role": "system", "content": context.system_prompt()}
+            return result
 
         if self.closing or generation != chat.generation or not self._provider_current(chat):
             raise asyncio.CancelledError

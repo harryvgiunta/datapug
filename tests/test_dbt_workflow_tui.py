@@ -79,8 +79,8 @@ def workflow_provider(monkeypatch, *, repair=False):
          ("read_dbt_project", {"path": _SOURCES}), ("read_dbt_project", {"path": _PROPERTIES}),
          ("refresh_dbt_schema", {})),
         (("inspect_dbt_model", {"name": "stg_records"}),),
-        (("plan_dbt_workflow", {"plan": json.dumps(plan_payload())}),),
-        (("stage_dbt_workflow", {"edits": json.dumps(stage_payload())}),),
+        (("plan_dbt_workflow", {"plan": plan_payload()}),),
+        (("stage_dbt_workflow", {"edits": stage_payload()}),),
     ]
     requests = []
     old_filter = "where id > 1"
@@ -101,7 +101,7 @@ def workflow_provider(monkeypatch, *, repair=False):
                           {"kind": "properties", "model": "dim_records", "columns": [
                               {"name": "id", "tests": ["not_null", "unique"]}, {"name": "label"}]}]
             old_filter = new_filter
-            return calls(("stage_dbt_workflow", {"edits": json.dumps(operations)}))
+            return calls(("stage_dbt_workflow", {"edits": operations}))
         return stream_response(completed("The planned files are staged for review."))
 
     provider(monkeypatch, respond)
@@ -348,4 +348,97 @@ def test_workflow_execution_respects_settings_and_reviewed_target(tmp_path, monk
                 await app.workers.wait_for_complete()
                 assert len(requests) == count and "sharing permission changed" in chat.status_text
                 assert (home / _STAGING).read_text() == _UPDATED
+    asyncio.run(scenario())
+
+
+def test_plan_field_feedback_recovers_without_exhausting_provider_rounds(tmp_path, monkeypatch, d1_source):
+    home = setup_project(tmp_path)
+    attempts = []
+    bad = plan_payload()
+    bad["files"][-1]["models"] = ["stg_records", "dim_records"]
+
+    def respond(messages, tools):
+        step = len(attempts)
+        attempts.append(step)
+        if step == 0:
+            return calls(("discover_dbt_project", {}))
+        if step == 1:
+            return calls(*(("read_dbt_project", {"path": path}) for path in
+                           ("dbt_project.yml", _STAGING, _SOURCES, _PROPERTIES)))
+        if step == 2:
+            return calls(("inspect_dbt_table", {"table": "records"}))
+        if step == 3:
+            receipt = json.loads(messages[-1]["content"])
+            assert receipt["refreshed_this_workflow"] and receipt["table"] == relation_name("records")
+            return calls(("edit_dbt_yaml", {"path": _PROPERTIES, "old_text": "Keep key description", "new_text": "clobbered"}))
+        if step == 4:
+            assert "unavailable" in json.loads(messages[-1]["content"])["error"]
+            return calls(("plan_dbt_workflow", {"plan": bad}))
+        if step == 5:
+            error = json.loads(messages[-1]["content"])["error"]
+            assert "plan.files[3]" in error and "models" in error and "schema_path" in error
+            assert (home / _PROPERTIES).read_text() == _PROPERTY_TEXT and not (home / _MART).exists()
+            return calls(("plan_dbt_workflow", {"plan": plan_payload()}))
+        if step == 6:
+            assert json.loads(messages[-1]["content"])["planned"]
+            return calls(("stage_dbt_workflow", {"edits": stage_payload()}))
+        assert step == 7 and json.loads(messages[-1]["content"])["pending_apply"]
+        return stream_response(completed("The full layer is ready for review."))
+
+    provider(monkeypatch, respond)
+    async def scenario():
+        app = make_app(tmp_path, d1_source)
+        app.session.update_settings(ai_test_queries=False)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Build a multi-model records layer and its tests")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.proposal is not None, chat.status_text
+            assert len(attempts) == 8 and not (home / _MART).exists()
+            assert await pilot.click("#ai-apply")
+            await wait_for_workflow(chat)
+            assert (home / _MART).read_text() == _MART_SQL
+            assert (home / _STAGING).read_text() == _UPDATED
+            assert "Keep key description" in (home / _PROPERTIES).read_text()
+            assert "clobbered" not in (home / _PROPERTIES).read_text()
+            assert chat.proposal is None and not app.session.history
+            app.session.update_settings(ai_allow_schema_refreshes=False)
+            app.query_one("#ai-input", TextArea).load_text("Explain those database columns again")
+            app.ai_panel.action_send()
+            await app.workers.wait_for_complete()
+            assert len(attempts) == 8 and "sharing permission changed" in chat.status_text
+    asyncio.run(scenario())
+
+
+def test_disconnected_workflow_stops_before_provider_planning(tmp_path, monkeypatch):
+    from datapug.engine import DataSource
+    from datapug.sql import ColumnDef
+
+    home = setup_project(tmp_path)
+    source = DataSource("offline", "Offline synthetic warehouse", "", "disconnected", "postgres",
+                        datasets={relation_name("raw", "records"): {"rows": None, "columns":
+                                  (ColumnDef("id", "integer"), ColumnDef("label", "text"))}}, default_schema="public")
+    requests = []
+    def respond(messages, tools):
+        requests.append(messages[-1]["role"])
+        if len(requests) == 1:
+            return calls(("discover_dbt_project", {}))
+        assert len(requests) == 2, "The provider kept planning against a disconnected catalog"
+        assert json.loads(messages[-1]["content"])["connected"] is False
+        return calls(("inspect_dbt_table", {"table": "raw.records"}))
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = make_app(tmp_path, source)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Create a warehouse layer for customer retention, usage and billing")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.status == "error", chat.status_text
+            assert "disconnected" in chat.status_text and "Reconnect" in chat.status_text
+            assert len(requests) == 2 and chat.proposal is None and app.query_one("#ai-apply", Button).disabled
+            assert not (home / _MART).exists() and (home / _STAGING).read_text() == _ORIGINAL
+            assert (home / _PROPERTIES).read_text() == _PROPERTY_TEXT
     asyncio.run(scenario())

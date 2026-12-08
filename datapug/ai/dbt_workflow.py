@@ -12,6 +12,7 @@ from jinja2 import Environment, TemplateSyntaxError, nodes
 
 from datapug.ai.context import AIProposal, _tool
 from datapug.ai.dbt_yaml import DraftReader
+from datapug.ai.dbt_workflow_contract import EDITS_SCHEMA, PLAN_SCHEMA, workflow_payload
 from datapug.ai.dbt_workflow_sql import grain_signature, incremental_variants, protected_sections, this_relation
 from datapug.dbt import DbtError
 from datapug.dbt_analysis import analyze_file, documentation_projection
@@ -43,22 +44,25 @@ WORKFLOW_TOOLS = (
           {"path": _TEXT, "offset": _OFFSET}, ("path",)),
     _tool("inspect_dbt_model", "Inspect exact model name, known output columns, upstream/downstream and unknown evidence.",
           {"name": _TEXT, "offset": _OFFSET}, ("name",)),
-    _tool("refresh_dbt_schema", "Refresh live catalog metadata only, requiring Allow Schema Refreshes. "
-          "No row scans. Returns a schema page; use schema for further pages.", {}),
-    _tool("inspect_dbt_table", "Read exact catalog column, index and foreign-key evidence with pagination. "
-          "Unknown nullability stays unknown; no row reads.", {"table": _TEXT, "offset": _OFFSET}, ("table",)),
+    _tool("refresh_dbt_schema", "Capture live catalog metadata once for this workflow, requiring Allow Schema Refreshes. "
+          "Never reconnects or reads user rows. Inspecting a table also performs this prerequisite automatically.", {}),
+    _tool("inspect_dbt_table", "Inspect one unambiguous SQL relation name, for example raw.customers or "
+          "\"raw\".\"customers\". Refreshes the live catalog once if needed; refuses disconnected cached evidence. "
+          "Returns its canonical name, columns, indexes and foreign keys. Continue with next_offset.",
+          {"table": _TEXT, "offset": _OFFSET}, ("table",)),
     _tool("profile_dbt_table", "Opt-in bounded unordered sample, never proof of uniqueness or exhaustive values. "
           "Requires schema and sample permissions. Exact registered names only. Continue with next_offset "
           "as offset and the same table/columns/limit; continuation does not resample.",
           {"table": _TEXT, "columns": {"type": "array", "items": _TEXT, "maxItems": 20},
            "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "offset": _OFFSET}, ("table", "columns")),
-    _tool("plan_dbt_workflow", "Submit plan JSON before any staging. See WORKFLOW_GUIDE for strict plan shape. "
-          "Plan lists every SQL/properties/source file, output contract, dependencies and breaking changes.",
-          {"plan": _TEXT}, ("plan",)),
-    _tool("stage_dbt_workflow", "Atomically stage a JSON array of operations in lineage order. "
-          "Operations: source(schema,table,columns), model(path,sql for create OR edits:[{old_text,new_text}] "
-          "for modify), properties(model,columns). Only planned files. No disk writes; repeat is idempotent.",
-          {"edits": _TEXT}, ("edits",)),
+    _tool("plan_dbt_workflow", "Present a structured plan before staging. Each physical path occurs ONCE. "
+          "Properties/source file entries contain only kind, path, action; model.schema_path links models to shared YAML. "
+          "Do not put model/models/columns in a properties file entry. Physical inputs require live metadata.",
+          {"plan": PLAN_SCHEMA}, ("plan",)),
+    _tool("stage_dbt_workflow", "Stage structured operations in lineage order: sources, then upstream-to-downstream SQL, "
+          "then one properties operation per model. New SQL uses sql; existing SQL uses exact edits. "
+          "Properties model/columns belong HERE, not in the file plan. Atomic in memory; no disk writes or execution.",
+          {"edits": EDITS_SCHEMA}, ("edits",)),
 )
 WORKFLOW_TOOL_NAMES = frozenset(t["function"]["name"] for t in WORKFLOW_TOOLS)
 WORKFLOW_GUIDE = """For arbitrary multi-model work, opt in with discover_dbt_project. Do not classify the
@@ -70,10 +74,11 @@ staging layers use stg_* models one-to-one with raw tables and light cleaning on
 and mart models at explicit business-entity grains using ref joins, explicit projections and clean,
 reusable CTEs; centralize shared logic rather than duplicating filters and transformations. Reuse the
 project's discovered staging/sources YAML location and configured sources default, not an arbitrary root.
-Call plan_dbt_workflow before staging. Its plan is a JSON object with:
-Optional non_null lists explicitly intended non-null join/business/timestamp columns independently of
-grain keys; these declarations authorize proposed not_null assertions, not claims of observed constraints.
-files: [{kind:'model'|'properties'|'source', path, action:'create'|'modify', ...}].
+Call plan_dbt_workflow with a structured plan object, never a JSON-encoded string. files is a file
+inventory: ONE entry per physical path. Properties/source entries contain ONLY kind, path and action.
+Several model entries may share schema_path; do not duplicate the YAML path or add model/models/columns
+to its file entry. Content belongs in stage_dbt_workflow's structured edits array after the plan.
+Optional non_null lists intended non-null join/business/timestamp columns independently of grain keys.
 Model entries also require name (filename stem), layer, grain (human description), keys (column names),
 materialization, depends_on (model names or 'source:logical_source.table'), columns (exact ordered output
 names), schema_path (a planned properties file), warnings (strings). Optional drops (old column names),
@@ -87,8 +92,9 @@ intended not-null grain, not observed uniqueness; unique is supported only for a
 Relationships require a real ref/source target and an evidenced target column. accepted_values needs
 declared/catalog values or actual sampled values with an explicit non-exhaustive warning in the plan.
 These tests are proposed assertions, not claims that data passed. Never invent inputs or macro names.
-Stage with one JSON array to conserve tool rounds: source merges first, model creates/exact edits in
-topological order, properties merges last. Existing SQL must use unique exact replacements; preserve
+Stage with one structured edits array to conserve tool rounds: source merges first, model creates/exact edits in
+topological order, properties merges last. A properties operation has kind, model and columns; its path
+comes from that model's schema_path. Existing SQL must use unique exact replacements; preserve
 comments, config, macros and incremental regions unless protected_changes is explicitly planned.
 New SQL must explicitly project columns, not SELECT *. Declare drops/renames and grain changes, with
 downstream impact and incremental full-refresh/backfill warnings. A failed batch stages nothing; fix
@@ -99,34 +105,6 @@ If validation remains unsuccessful, report exact pending/failed checks without c
 """
 
 
-def _json(text: object, kind: type):
-    if not isinstance(text, str) or len(text) > _MAX_FILE:
-        raise DbtError("Use a bounded JSON string (at most 128,000 characters).")
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate key")
-            result[key] = value
-        return result
-    try:
-        value = json.loads(text, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-    except (ValueError, RecursionError):
-        raise DbtError("Invalid or duplicate-key workflow JSON.") from None
-    if not isinstance(value, kind):
-        raise DbtError(f"Workflow JSON must be a {kind.__name__}.")
-    pending = [(value, 0)]
-    count = 0
-    while pending:
-        item, depth = pending.pop()
-        count += 1
-        if depth > 16 or count > 12_000:
-            raise DbtError("Workflow JSON exceeds its structure budget.")
-        if isinstance(item, dict):
-            pending.extend((child, depth + 1) for child in item.values())
-        elif isinstance(item, list):
-            pending.extend((child, depth + 1) for child in item)
-    return value
 
 
 def _string(value: object, label: str) -> str:
@@ -217,6 +195,8 @@ class DbtWorkflow:
         self._profile_pages: dict[tuple, tuple[list[dict], dict]] = {}
         self._test_changes: dict[str, tuple[str, ...]] = {}
         self._written: set[str] = set()
+        self._blocked_reason = ""
+        self._live_connection = None
 
     @property
     def model_paths(self) -> tuple[str, ...]:
@@ -235,6 +215,10 @@ class DbtWorkflow:
 
     def _review_grants(self) -> None:
         # Idle review must not invoke the provider request-generation guard.
+        if self._blocked_reason:
+            raise DbtError(self._blocked_reason)
+        if self._live_refreshed:
+            self._require_connection()
         if error := self.context._workspace_error():
             raise DbtError(error)
         for used, name in ((self._schema_used, "schema"), (self._sample_used, "sample_rows")):
@@ -245,6 +229,61 @@ class DbtWorkflow:
         self.ensure_request_grants()
         if error := self.context._read_permission_error(name):
             raise DbtError(error)
+
+    def _require_connection(self) -> None:
+        if not self.context.session.source_connected(self.context.source_id):
+            self._blocked_reason = ("The selected database is disconnected. Reconnect it in DataPug and send the workflow "
+                                    "request again. Cached metadata cannot authorize further warehouse model changes.")
+        elif self._live_refreshed and self.context.source.con is not self._live_connection:
+            self._blocked_reason = "The database connection changed. Send a new workflow request to refresh its evidence."
+        if self._blocked_reason:
+            raise DbtError(self._blocked_reason)
+
+    async def _live_catalog(self) -> None:
+        self._permission("schema")
+        self._require_connection()
+        if self._live_refreshed:
+            return
+        if self.plan is not None:
+            raise DbtError("Refresh live schema before planning physical inputs, not after staging starts.")
+        connection = self.context.source.con
+        try:
+            await asyncio.to_thread(self.context.session.reload_schema, self.context.source)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._blocked_reason = "Live catalog refresh failed. Check the database connection and send a new workflow request."
+            raise DbtError(self._blocked_reason) from None
+        self._permission("schema")
+        if self.context.source.con is not connection:
+            self._blocked_reason = "The database connection changed during catalog refresh. Send a new workflow request."
+            raise DbtError(self._blocked_reason)
+        self._require_connection()
+        self._schema_used, self._schema = True, self.context.session.schema
+        self._live_connection = self.context.source.con
+        self._live_refreshed = True
+
+    def _catalog_table(self, name: str) -> TableDef:
+        table = self._schema.table_by_name(name, dialect=self.context.source.dialect)
+        if table is None:
+            raise DbtError("No unambiguous catalog binding for that SQL relation. Use schema to find its qualified name; "
+                           "quoted and unquoted spellings are accepted only when they identify the same physical table.")
+        return table
+
+    def _plan_uses_catalog(self, data: dict) -> bool:
+        if data.get("sources"):
+            return True
+        for file in data["files"]:
+            if file["kind"] != "model":
+                continue
+            names = [*file["depends_on"], *([file["name"]] if file["action"] == "modify" else [])]
+            for name in names:
+                if name.startswith("source:"):
+                    return True
+                resource = self._index.resolve("ref", (name,), {})
+                if resource and any(dep.kind == "source" for dep in self._index.dependencies(resource.key, transitive=True)):
+                    return True
+        return False
 
     def _paths(self, project: DbtFiles, extra: Iterable[str]) -> tuple[str, ...]:
         ignored = DbtIgnore(project)
@@ -347,6 +386,9 @@ class DbtWorkflow:
                             "downstream": list(self._index.downstream[r.key])}
                            for r in self._index.resources.values())
             return {"project": self._project.name, "config_path": "dbt_project.yml",
+                    "connected": self.context.session.source_connected(self.context.source_id),
+                    "next_step": "Read project files, then inspect physical tables. Table inspection refreshes live metadata; "
+                                 "a disconnected database must be reconnected in the IDE before planning physical inputs.",
                     "layout": {key: [p.relative_to(self._project.root).as_posix() for p in
                                      self._project.directories(key, default)] for key, default in
                                (("model-paths", "models"), ("macro-paths", "macros"), ("test-paths", "tests"))},
@@ -384,11 +426,9 @@ class DbtWorkflow:
                     "unresolved_dependencies": bool(index.unresolved.get(resource.key)),
                     **self._page(records, args.get("offset", 0))}
         if name == "inspect_dbt_table":
-            self._permission("schema")
-            schema = self._evidence_schema()
-            table = schema.table_by_name(_string(args.get("table"), "table"), dialect=self.context.source.dialect)
-            if table is None or table.name != args["table"]:
-                raise DbtError("Use an exact registered table name.")
+            await self._live_catalog()
+            schema = self._schema
+            table = self._catalog_table(_string(args.get("table"), "table"))
             records = [{"kind": "column", "name": c.name, "type": c.type, "nullable": "unknown",
                         "declared_values": list(c.values) if c.values is not None else None} for c in table.columns]
             records.extend({"kind": "foreign_key", "columns": list(fk.columns), "target_table": fk.target_table,
@@ -398,30 +438,20 @@ class DbtWorkflow:
             return {"table": table.name, "columns_complete": schema.has_complete_columns(table),
                     "refreshed_this_workflow": self._live_refreshed, **self._page(records, args.get("offset", 0))}
         if name == "refresh_dbt_schema":
-            self._permission("schema")
-            if self.plan is not None:
-                raise DbtError("Refresh catalog evidence before the plan, not during staging.")
-            try:
-                await asyncio.to_thread(self.context.session.reload_schema, self.context.source)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                raise DbtError("Live catalog refresh failed; no refreshed evidence was authorized.") from None
-            self._permission("schema")
-            self._schema_used, self._schema = True, self.context.session.schema
-            self._live_refreshed = True
+            await self._live_catalog()
             return {**self.context._schema({}), "refreshed": True, "rows_read": False}
         if name == "profile_dbt_table":
-            self._permission("schema")
             self._permission("sample_rows")
+            await self._live_catalog()
             columns = _strings(args.get("columns"), "columns")
             limit = args.get("limit", min(20, self.context.sample_rows))
             if not columns or len(columns) > 20 or type(limit) is not int or not 1 <= limit <= min(100, self.context.sample_rows):
                 raise DbtError("Use 1–20 columns and the configured bounded sample row limit.")
             table = _string(args.get("table"), "table")
-            evidence = self._evidence_schema().table_by_name(table, dialect=self.context.source.dialect)
-            if evidence is None or table != evidence.name or not set(columns) <= {c.name for c in evidence.columns}:
-                raise DbtError("Profile only exact registered tables and evidenced columns.")
+            evidence = self._catalog_table(table)
+            if not set(columns) <= {c.name for c in evidence.columns}:
+                raise DbtError("Profile only evidenced column names from this table.")
+            table = evidence.name
             key = (table, columns, limit)
             if "offset" in args:
                 cached = self._profile_pages.get(key)
@@ -475,14 +505,17 @@ class DbtWorkflow:
             return {**receipt, **page}
         if name == "plan_dbt_workflow":
             try:
-                return self._make_plan(_json(args.get("plan"), dict))
-            except DbtError:
-                self._failed = "The requested plan was not accepted. Correct the plan before proposing files."
+                data = workflow_payload(args.get("plan"), PLAN_SCHEMA, "plan")
+                if self._plan_uses_catalog(data):
+                    await self._live_catalog()
+                return self._make_plan(data)
+            except DbtError as exc:
+                self._failed = "The requested plan was not accepted: " + str(exc)
                 raise
         try:
             result = self._stage_batch(args.get("edits"))
-        except DbtError:
-            self._failed = "A requested staging batch failed. Correct and retry the complete batch before review."
+        except DbtError as exc:
+            self._failed = "A requested staging batch failed: " + str(exc)
             raise
         return result
 
@@ -514,11 +547,11 @@ class DbtWorkflow:
         files, sources = [], []
         new_before = {}
         model_names = set()
-        allowed = set(PlannedFile.__dataclass_fields__)
-        for item in raw:
-            if not isinstance(item, dict) or set(item) - allowed:
-                raise DbtError("Invalid plan file fields.")
+        for number, item in enumerate(raw):
             path = self._path(item.get("path"))
+            if path in new_before or any(file.path == path for file in files):
+                raise DbtError(f"plan.files[{number}].path duplicates {path}. List each physical file once; "
+                               "multiple models share a YAML file through schema_path.")
             kind, action = item.get("kind"), item.get("action")
             if kind not in {"model", "properties", "source"} or action not in {"create", "modify"}:
                 raise DbtError("Plan file kind/action is invalid.")
@@ -672,13 +705,12 @@ class DbtWorkflow:
             raise DbtError("Refresh live schema metadata before planning physical source inputs.")
         if source.catalog:
             self._permission("schema")
-            table = schema.table_by_name(source.catalog, dialect=self.context.source.dialect)
-            parts = relation_parts(source.catalog, dialect=self.context.source.dialect)
+            table = self._catalog_table(source.catalog)
+            parts = relation_parts(table.name, dialect=self.context.source.dialect)
             if len(parts) == 1 and self.context.source.dialect in {"sqlite", "duckdb"}:
                 parts = ("main", *parts)
-            if (table is None or table.name != source.catalog or len(parts) < 2
-                    or tuple(parts[-2:]) != (source.schema, source.table)):
-                raise DbtError("Physical source must match an exact registered catalog schema/table identity.")
+            if len(parts) < 2 or tuple(parts[-2:]) != (source.schema, source.table):
+                raise DbtError("The planned source schema/table differs from its resolved physical catalog identity.")
             return table.columns, schema.has_complete_columns(table)
         matches = [r for r in index.resources.values() if r.kind == "source" and r.relation
                    and tuple(relation_parts(r.relation, dialect=self.context.source.dialect)[-2:]) ==
@@ -725,10 +757,9 @@ class DbtWorkflow:
         if self.plan is None:
             raise DbtError("Accept a complete plan before staging any file.")
         self._fresh()
-        operations = _json(raw, list)
-        if not 1 <= len(operations) <= 128:
-            raise DbtError("Stage 1–128 operations per batch.")
-        if raw == self._last_batch and not self._failed:
+        operations = workflow_payload(raw, EDITS_SCHEMA, "edits")
+        batch = json.dumps(operations, ensure_ascii=False, separators=(",", ":"))
+        if batch == self._last_batch and not self._failed:
             return {"pending_apply": bool(self.drafts), "saved": False, "idempotent": True}
         test_changes = dict(self._test_changes)
         drafts, covered, staged = dict(self.drafts), set(self._covered), set(self._staged)
@@ -814,7 +845,7 @@ class DbtWorkflow:
         self.ensure_request_grants()
         self.drafts, self._covered, self._staged = drafts, covered, staged
         self._test_changes = test_changes
-        self._last_batch, self._failed = raw, ""
+        self._last_batch, self._failed = batch, ""
         self.progress = f"Staged {len(drafts)} files for review; no files saved or SQL executed."
         return {"paths": list(drafts), "pending_apply": bool(drafts), "saved": False, "executed": False,
                 "missing_models": [m.name for m in models.values() if m.path not in staged],

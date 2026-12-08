@@ -499,9 +499,10 @@ class _ToolCall:
 # are never a source of tool names or arguments; only delta.tool_calls is.
 _TOOL_TAGS = frozenset(
     f"<{prefix}{name}"
-    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c")
+    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
     for name in ("tool_call", "tool_calls", "function_call", "function_calls", "invoke")
-)
+) | frozenset(f"<{prefix}{name}" for prefix in ("|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
+              for name in ("", "calls"))
 _TAG_PREFIXES = frozenset(tag[:n] for tag in _TOOL_TAGS for n in range(1, len(tag) + 1))
 _CHAT_TOKENS = re.compile(r"`+|<[\w:.|\uff5c-]*")
 

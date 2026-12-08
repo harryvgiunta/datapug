@@ -144,6 +144,8 @@ def test_byte_boundaries_multiline_events_and_multiple_streamed_tools(transport)
 @pytest.mark.parametrize(("opener", "finish"), [
     ("<tool_call>", "stop"), ("<function_calls>", "tool_calls"), ('<invoke name="read_dbt_yaml">', "stop"),
     ("<antml:function_calls>", "stop"), ("<\uff5cDSML\uff5cfunction_calls>", "stop"),
+    ("<｜｜DSML｜｜ calls>", "stop"), ('<｜｜DSML｜｜ invoke name="plan_dbt_workflow">', "stop"),
+    ("<||DSML|| calls>", "stop"), ("<｜DSML｜ calls>", "stop"),
 ])
 def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, finish):
     prose = "Checking the project.\n"
@@ -159,7 +161,7 @@ def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, fini
 
 
 def test_literal_tool_examples_and_sql_comparisons_stream_unchanged(transport):
-    answer = ('The `<invoke name="read_dbt_yaml">` tag is text.\n```sql\n'
+    answer = ('The `<invoke name="read_dbt_yaml">` and `<｜｜DSML｜｜ calls>` tags are text. <calls> is ordinary markup.\n```sql\n'
               "SELECT '<function_calls>' WHERE 1 < 2\n```\n<tool_callback> is not a call. A trailing <")
     transport(lambda _: stream_response(*(event(delta(c)) for c in answer), completed("")))
     messages = []

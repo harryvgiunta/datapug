@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -27,18 +26,19 @@ class Context:
     def __init__(self, home, tables=(), dialect="postgres"):
         self.yaml = SimpleNamespace(home=str(home))
         self.source_id = "test"
-        self.source = SimpleNamespace(dialect=dialect, datasets={t.name: {"columns": t.columns} for t in tables})
+        self.source = SimpleNamespace(dialect=dialect, con=object(), datasets={t.name: {"columns": t.columns} for t in tables})
         self.sample_rows = 20
         self.revoked = ""
         self.idle = False
         self.schema_allowed = True
         self.samples_allowed = False
         self.refreshes = 0
+        self.connected = True
         self.samples = []
         self.session = SimpleNamespace(schema=SchemaContext(tables=tables, dialect=dialect,
                                                            default_schema="main" if dialect != "postgres" else "public"),
             dbt_sources_path="models/sources.yml", dbt_target_settings=lambda *args: None,
-            reload_schema=self.refresh)
+            reload_schema=self.refresh, source_connected=lambda _: self.connected)
 
     def refresh(self, source):
         assert source is self.source
@@ -110,11 +110,11 @@ async def discover(flow, *, refresh=False):
 
 
 async def set_plan(flow, data):
-    return await flow.call("plan_dbt_workflow", {"plan": json.dumps(data)})
+    return await flow.call("plan_dbt_workflow", {"plan": data})
 
 
 async def stage(flow, *ops):
-    return await flow.call("stage_dbt_workflow", {"edits": json.dumps(ops)})
+    return await flow.call("stage_dbt_workflow", {"edits": list(ops)})
 
 
 def new(name, sql):
@@ -388,10 +388,8 @@ def test_source_columns_require_live_evidence_and_native_identity(tmp_path, dial
     source = {"path": "models/sources.yml", "schema": schema, "table": table, "catalog": catalog}
     async def scenario():
         await discover(flow)
-        with pytest.raises(DbtError, match="Refresh live"):
-            await set_plan(flow, plan(model("a", deps=[f"source:{schema}.{table}"]), sources=[source]))
-        await flow.call("refresh_dbt_schema", {})
         await set_plan(flow, plan(model("a", deps=[f"source:{schema}.{table}"]), sources=[source]))
+        assert ctx.refreshes == 1
         with pytest.raises(DbtError, match="Source columns"):
             await stage(flow, {"kind": "source", "schema": schema, "table": table, "columns": [{"name": "invented"}]})
         await stage(flow, {"kind": "source", "schema": schema, "table": table, "columns": [{"name": "id"}]},
