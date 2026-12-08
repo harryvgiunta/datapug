@@ -354,6 +354,8 @@ class AIChats:
         self._page_current = page_current
         self.chats = {key: AIChat(id=key, **saved) for key, saved in session.load_chats().items()}
         self.context_tasks: set[asyncio.Task] = set()
+        self._budget_revision = session.ai_provider_revision
+        self._chat_budget = client.ChatOutputBudget()
         self.closing = False
         for chat in self.chats.values():
             if chat.status == "working":
@@ -903,9 +905,15 @@ class AIChats:
                 raise client.AIError("SQL repair does not allow tool calls.")
             return await self._call_tool(chat, context, name, args, generation)
 
+        if self.closing or generation != chat.generation or not self._provider_current(chat):
+            raise asyncio.CancelledError
+        if self._budget_revision != self.session.ai_provider_revision:
+            # In-flight lookups keep their old budget; a new provider never inherits it.
+            self._budget_revision = self.session.ai_provider_revision
+            self._chat_budget = client.ChatOutputBudget()
         context.ensure_request_grants()
         async with aclosing(client.run_turn(config, messages, [] if repair else context.tools, call_tool,
-                                            max_output_tokens=client.CHAT_OUTPUT_TOKENS, on_usage=on_usage,
+                                            max_output_tokens=self._chat_budget, on_usage=on_usage,
                                             guard_result=context.guard_result)) as events:
             async for event in events:
                 if self.closing or generation != chat.generation or not self._provider_current(chat):

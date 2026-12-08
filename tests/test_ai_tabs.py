@@ -89,6 +89,35 @@ def session(parquet_source, tmp_path):
     return session
 
 
+@async_test
+async def test_model_budget_follows_active_account_even_with_same_url_and_model(session, monkeypatch):
+    first = session.ai_config
+    next_key = "another-synthetic-account"
+    caps = {"Bearer " + first.api_key: 50_000, "Bearer " + next_key: 100_000}
+    lookups, sent = [], []
+
+    def respond(request):
+        key = request.headers["Authorization"]
+        if request.method == "GET":
+            lookups.append(key)
+            return httpx.Response(200, json={"data": [{"id": first.model, "context_length": caps[key]}]})
+        sent.append(json.loads(request.content)["max_tokens"])
+        return stream_response(completed("No edits needed."))
+
+    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    app = ConversationHost(session)
+    async with app.run_test(size=(100, 42)) as pilot:
+        for config in (first, first, replace(first, api_key=next_key), replace(first, max_output_tokens=1_000_000)):
+            if config != session.ai_config:
+                session.update_settings(ai=config)
+                app.ai_chats.providers_changed()
+            chat = await send(app, pilot)
+            await app.workers.wait_for_complete()
+            assert chat.status == "idle"
+    assert sent == [50_000, 50_000, 100_000, 1_000_000]
+    assert lookups == list(caps)
+
+
 async def send(app, pilot, prompt="Show one value"):
     await pilot.click("#conversation-new")
     composer = app.panel.query_one("#ai-input", TextArea)
@@ -143,6 +172,8 @@ async def test_transcript_uses_space_above_composer_after_resize(session):
 @async_test
 async def test_final_pages_checked_before_apply_without_provider_tools(session, monkeypatch, mode):
     session.update_settings(ai_auto_accept=True)
+    cap = None if mode == "default" else 500_000
+    session.update_settings(ai=replace(session.ai_config, max_output_tokens=cap))
     if mode == "off":
         session.update_settings(ai_test_queries=False)
     elif mode == "execute":
@@ -154,10 +185,15 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
     second = "SELECT unknown_column FROM data"
     drafts, feedback = [], []
 
-    async def provider(config, messages, tools, callback, *, max_output_tokens, on_usage, guard_result):
-        assert max_output_tokens == client.CHAT_OUTPUT_TOKENS  # Repairs use the long-form budget too.
-        on_usage("request", None)
-        on_usage("usage", client.AIUsage(total_tokens=10))
+    catalogs = []
+
+    def provider(request):
+        if request.method == "GET":
+            catalogs.append(request.url.path)
+            return httpx.Response(200, json={"data": [{"id": "test", "context_length": 128_000}]})
+        payload = json.loads(request.content)
+        assert payload["max_tokens"] == (cap or 128_000)
+        messages = payload["messages"]
         if drafts:
             feedback.append(messages[-1]["content"])
         detail = (second if not drafts else "SELECT id FROM data" if mode == "default" else
@@ -165,14 +201,14 @@ async def test_final_pages_checked_before_apply_without_provider_tools(session, 
         drafts.append(detail)
         answer = (f"```sql\n{first}\n```\n```sql\n{detail}\n```\n"
                   '```json\n{"kind":"queries","titles":["Quality","Detail"]}\n```')
-        messages.append({"role": "assistant", "content": answer})
-        yield AIEvent("text", answer)
+        return stream_response(completed(answer))
 
-    monkeypatch.setattr(client, "run_turn", provider)
+    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(provider)))
     app = ConversationHost(session)
     async with app.run_test(size=(100, 42)) as pilot:
         chat = await send(app, pilot, "QC the table; one summary and one detail page")
         await app.workers.wait_for_complete()
+        assert catalogs == (["/v1/models"] if cap is None else [])
         evidence = chat.context.query_checks
         assert not session.history
         stats = session.ai_usage()["chat"]
@@ -530,6 +566,8 @@ async def test_history_revocation_blocks_dispatch_and_quoted_replay(session, mon
     payloads = []
 
     def respond(request):
+        if request.method == "GET":
+            return httpx.Response(404)
         payloads.append(json.loads(request.content))
         if len(payloads) == 1:
             return stream_response(event(delta(tools=[tool_call("query_history", "{}", id="h")],
@@ -759,9 +797,11 @@ async def test_streamed_dataset_batch_after_schema_and_clarification(session, mo
         return await ask(manager, *args)
 
     def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "test", "max_model_len": 131_072}]})
         payload = json.loads(request.content)
         requests.append(payload)
-        assert payload["stream"] is True and payload["max_tokens"] == client.CHAT_OUTPUT_TOKENS
+        assert payload["stream"] is True and payload["max_tokens"] == 131_072
         assert "finish every\nrequested SQL block" in payload["messages"][0]["content"]
         number = len(requests)
         if number == 1:
@@ -831,6 +871,8 @@ async def test_queued_reads_rechecked_after_user_question_before_dispatch(sessio
 
     payloads = []
     def respond(request):
+        if request.method == "GET":
+            return httpx.Response(404)
         payloads.append(json.loads(request.content))
         if len(payloads) == 1:
             calls = [tool_call("sample_rows", '{"table":"data"}', id="sample"),
@@ -864,6 +906,8 @@ async def test_streamed_key_never_reaches_chat_widgets_proposal_or_storage(sessi
     secret = session.ai_config.api_key
     prefix = "```sql\nSELECT '"
     def respond(request):
+        if request.method == "GET":
+            return httpx.Response(404)
         return stream_response(event(delta(prefix + secret[:4])), event(delta(secret[4:])), completed("'\n```"))
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
@@ -940,6 +984,8 @@ async def test_immediate_function_edit_requires_explicit_named_turn(session, tmp
     session.save_fn("by_id", "", "SELECT 1", "Original")
     requests = []
     def respond(request):
+        if request.method == "GET":
+            return httpx.Response(404)
         payload = json.loads(request.content)
         requests.append(payload)
         if len(requests) == 1:

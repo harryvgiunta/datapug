@@ -311,11 +311,25 @@ def test_provider_finish_reason_is_not_a_client_size_limit(transport, reason):
     ))
     events, messages = [], []
     with pytest.raises(ai.AIError, match=f"finish_reason={reason}"):
-        asyncio.run(collect(messages, events=events, max_output_tokens=ai.CHAT_OUTPUT_TOKENS))
+        asyncio.run(collect(messages, config=replace(CONFIG, max_output_tokens=50_000), events=events,
+                            max_output_tokens=ai.ChatOutputBudget()))
     assert len(requests) == 1 and not messages
     trace = "\n".join(item.text for item in events if item.kind == "diagnostic")
     assert f"finish_reason={reason}" in trace
+    if reason == "length":
+        assert "Settings → AI providers → Max output tokens" in trace
     assert "Incomplete assistant response (not applicable)" in trace and partial in trace
+
+
+def test_chat_bad_request_suggests_smaller_cap_without_retry_or_body(transport):
+    requests = transport(lambda r: httpx.Response(400, text=SECRET))
+    events = []
+    with pytest.raises(ai.AIError, match="HTTP 400") as error:
+        asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=1_000_000),
+                            max_output_tokens=ai.ChatOutputBudget(), events=events))
+    assert "If the prompt" in str(error.value) and "Settings → AI providers → Max output tokens" in str(error.value)
+    assert SECRET not in str(error.value) and all(SECRET not in e.text for e in events)
+    assert [r.method for r in requests] == ["POST"]
 
 
 def test_json_success_response_does_not_bypass_stream_contract(transport):
@@ -324,7 +338,7 @@ def test_json_success_response_does_not_bypass_stream_contract(transport):
     ]}))
     messages = []
     with pytest.raises(ai.AIError, match="did not return an event stream"):
-        asyncio.run(collect(messages, max_output_tokens=ai.CHAT_OUTPUT_TOKENS))
+        asyncio.run(collect(messages, config=replace(CONFIG, max_output_tokens=1), max_output_tokens=ai.ChatOutputBudget()))
     assert len(requests) == 1 and not messages
 
 
@@ -517,11 +531,13 @@ def test_streamed_tool_arguments_are_size_bounded(transport, monkeypatch):
 def test_keepalive_events_cannot_bypass_total_response_limit(transport, monkeypatch, chat):
     monkeypatch.setattr(ai, "MAX_CHAT_STREAM_BYTES" if chat else "MAX_RESPONSE_BYTES", 256)
     partial = "```sql\nSELECT 1\n```"
-    requests = transport(lambda request: stream_response(event(delta(partial)), *(b": ping\n\n" for _ in range(50))))
+    requests = transport(lambda req: httpx.Response(200, json={"data": [{"id": CONFIG.model}]}) if req.method == "GET"
+                         else stream_response(event(delta(partial)), *(b": ping\n\n" for _ in range(50))))
     events, messages = [], []
     with pytest.raises(ai.AIError, match="DataPug's response size limit"):
-        asyncio.run(collect(messages, events=events, max_output_tokens=ai.CHAT_OUTPUT_TOKENS if chat else None))
-    assert len(requests) == 1 and not messages
+        asyncio.run(collect(messages, events=events, max_output_tokens=ai.ChatOutputBudget() if chat else None))
+    assert [r.method for r in requests] == (["GET", "POST"] if chat else ["POST"])
+    assert not messages
     trace = "\n".join(item.text for item in events if item.kind == "diagnostic")
     assert "DataPug's response size limit" in trace and "finish_reason=length" not in trace
     assert "Incomplete assistant response (not applicable)" in trace and partial in trace
@@ -714,6 +730,12 @@ def test_cancellation_mid_tool_batch_keeps_history_consistent(transport):
     {"reasoning_effort": SECRET},
     {"reasoning_effort": ["high"]},
     {"request_usage": "yes"},
+    {"max_output_tokens": True},
+    {"max_output_tokens": 0},
+    {"max_output_tokens": -1},
+    {"max_output_tokens": 2**31},
+    {"max_output_tokens": 1.5},
+    {"max_output_tokens": SECRET},
 ])
 def test_invalid_settings_fail_without_exposing_values(changes):
     with pytest.raises(ValueError) as error:
@@ -827,13 +849,13 @@ def test_discovery_derives_url_and_deduplicates_without_model(transport, base_ur
     if custom_auth:
         headers += f"\nAuthorization: Basic {SECRET}"
     config = replace(CONFIG, base_url=base_url, model="", api_key="" if custom_auth else SECRET, headers=headers)
-    assert asyncio.run(ai.discover_models(config)) == ("beta", "[red]alpha")
+    assert list(asyncio.run(ai.discover_models(config))) == ["beta", "[red]alpha"]
     assert len(requests) == 1
 
 
 def test_keyless_discovery_does_not_add_authorization(transport):
     requests = transport(lambda request: httpx.Response(200, json={"data": [{"id": "local"}]}))
-    assert asyncio.run(ai.discover_models(ai.AIConfig("http://localhost:8080/v1"))) == ("local",)
+    assert list(asyncio.run(ai.discover_models(ai.AIConfig("http://localhost:8080/v1")))) == ["local"]
     assert "authorization" not in requests[0].headers
 
 
@@ -874,7 +896,100 @@ def test_discovery_rejects_malformed_empty_or_oversized_models(transport, body):
 def test_discovery_accepts_model_count_and_identifier_boundaries(transport):
     ids = ["a" * 256] + [f"model-{index}" for index in range(999)]
     transport(lambda request: httpx.Response(200, json={"data": [{"id": value} for value in ids]}))
-    assert asyncio.run(ai.discover_models(CONFIG)) == tuple(ids)
+    assert list(asyncio.run(ai.discover_models(CONFIG))) == ids
+
+
+@pytest.mark.parametrize(("metadata", "context", "output"), [
+    ({"context_length": 128_000}, 128_000, None),
+    ({"context_window": 50_000, "max_output_tokens": 90_000}, 50_000, 90_000),
+    ({"max_model_len": 64_000, "max_completion_tokens": 4_000}, 64_000, 4_000),
+    ({"max_context_length": 128_000, "top_provider": {"context_length": 96_000,
+                                                       "max_completion_tokens": 16_000}}, 96_000, 16_000),
+    ({"metadata": {"context_window": 32_000}, "model_info": {"max_output_tokens": 8191}}, 32_000, 8191),
+    ({"context_length": False, "max_output_tokens": 1234}, None, 1234),
+])
+def test_auto_uses_exact_model_and_tightest_advertised_bounds(transport, metadata, context, output):
+    data = [{"id": CONFIG.model.upper(), "context_length": 999}, {"id": CONFIG.model, **metadata}]
+    requests = transport(lambda r: httpx.Response(200, json={"data": data}) if r.method == "GET"
+                         else stream_response(completed()))
+    limits = asyncio.run(ai.discover_models(CONFIG))[CONFIG.model]
+    cap = min(n for n in (context, output) if n is not None)
+    assert (limits.context_window, limits.max_output_tokens, limits.chat_cap) == (context, output, cap)
+    events = asyncio.run(collect([], max_output_tokens=ai.ChatOutputBudget()))
+    assert [r.method for r in requests] == ["GET", "GET", "POST"]
+    assert json.loads(requests[-1].content)["max_tokens"] == cap
+    source = "advertised output maximum" if cap == output else "model context window"
+    assert any(f"max_tokens={cap:,} (Auto: {source})" in e.text for e in events)
+
+
+@pytest.mark.parametrize("cap", [50_000, 100_000, 500_000, 1_000_000, 37_501, 2**31 - 1])
+def test_manual_cap_skips_catalog_and_sends_exact_value(transport, cap):
+    requests = transport(lambda r: stream_response(completed()))
+    events = asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=cap), max_output_tokens=ai.ChatOutputBudget()))
+    assert [r.method for r in requests] == ["POST"]
+    assert json.loads(requests[0].content)["max_tokens"] == cap
+    assert any(f"max_tokens={cap:,} (manual override)" in e.text for e in events)
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json={"data": [{"id": CONFIG.model.upper(), "context_length": 4096}]}),
+    httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": "100k", "context_window": [],
+                                      "max_context_length": -1, "max_model_len": 2**40, "max_output_tokens": True,
+                                      "top_provider": {"max_completion_tokens": 2.5}, "metadata": SECRET}]}),
+    httpx.Response(200, json={"data": [{"id": CONFIG.model, "pricing": {"max_output_tokens": 5}}, {"id": SECRET}]}),
+    httpx.Response(503, text=SECRET),
+])
+def test_unusable_catalog_cached_without_disclosing_provider_data(transport, response):
+    requests = transport(lambda r: response if r.method == "GET" else stream_response(completed()))
+    budget = ai.ChatOutputBudget()
+    for _ in range(2):
+        events = asyncio.run(collect([], max_output_tokens=budget))
+        assert any("provider default (max_tokens omitted)" in e.text for e in events)
+        assert all(SECRET not in e.text for e in events)
+    assert [r.method for r in requests] == ["GET", "POST", "POST"]
+    assert all("max_tokens" not in json.loads(r.content) for r in requests[1:])
+
+
+def test_later_chat_recovers_after_catalog_outage(transport, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(ai, "monotonic", lambda: now)
+    budget = ai.ChatOutputBudget()
+
+    def respond(request):
+        if request.method == "POST":
+            return stream_response(completed())
+        if not now:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 100_000}]})
+
+    requests = transport(respond)
+    asyncio.run(collect([], max_output_tokens=budget))
+    now = 300.0
+    asyncio.run(collect([], max_output_tokens=budget))
+    assert [r.method for r in requests] == ["GET", "POST", "GET", "POST"]
+    assert "max_tokens" not in json.loads(requests[1].content)
+    assert json.loads(requests[-1].content)["max_tokens"] == 100_000
+
+
+def test_budgetless_repair_still_quarantines_printed_tool_calls(transport):
+    requests = transport(lambda r: httpx.Response(404) if r.method == "GET" else
+                         stream_response(completed('<invoke name="shell">not a proposal</invoke>')))
+    history = []
+    with pytest.raises(ai.AIError, match="printed a tool call"):
+        asyncio.run(collect(history, max_output_tokens=ai.ChatOutputBudget()))
+    assert [r.method for r in requests] == ["GET", "POST"] and not history
+
+
+@pytest.mark.parametrize("fixed", [None, 512])
+def test_auxiliary_request_ignores_manual_chat_setting(transport, fixed):
+    requests = transport(lambda r: stream_response(completed()))
+    asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=50_000), max_output_tokens=fixed))
+    assert [r.method for r in requests] == ["POST"]
+    payload = json.loads(requests[0].content)
+    if fixed is None:
+        assert "max_tokens" not in payload
+    else:
+        assert payload["max_tokens"] == fixed
 
 
 def test_discovery_bounds_streamed_body_and_stops_reading(transport):
@@ -934,7 +1049,8 @@ def test_discovery_respects_shorter_configured_timeout(transport):
     assert len(requests) == 1
 
 
-def test_discovery_cancellation_closes_stream(transport):
+@pytest.mark.parametrize("chat", [False, True])
+def test_discovery_cancellation_closes_stream(transport, chat):
     async def scenario():
         waiting = asyncio.Event()
 
@@ -946,13 +1062,20 @@ def test_discovery_cancellation_closes_stream(transport):
 
         stream = Blocking()
         requests = transport(lambda request: httpx.Response(200, stream=stream))
-        task = asyncio.create_task(ai.discover_models(CONFIG))
+        budget = ai.ChatOutputBudget()
+        task = asyncio.create_task(collect([], max_output_tokens=budget) if chat else ai.discover_models(CONFIG))
         await asyncio.wait_for(waiting.wait(), timeout=1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert stream.closed
         assert len(requests) == 1
+        if chat:
+            assert requests[0].method == "GET"
+            requests = transport(lambda r: httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 123}]})
+                                 if r.method == "GET" else stream_response(completed()))
+            await collect([], max_output_tokens=budget)
+            assert [r.method for r in requests] == ["GET", "POST"] and json.loads(requests[1].content)["max_tokens"] == 123
 
     asyncio.run(scenario())
 
@@ -975,6 +1098,7 @@ def test_reasoning_payload_and_reported_usage_per_attempt_and_round(transport, m
     monkeypatch.setattr(ai.asyncio, "sleep", sleep)
     usage = []
     attempts = iter([
+        httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 64_000}]}),
         httpx.Response(503),
         stream_response(event(delta(tools=[tool_call()], finish="tool_calls")),
                         event({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
@@ -990,12 +1114,16 @@ def test_reasoning_payload_and_reported_usage_per_attempt_and_round(transport, m
         return "{}"
 
     config = replace(CONFIG, thinking_level="high", reasoning_effort="minimal", request_usage=True)
-    asyncio.run(collect([], config=config, tools=TOOLS, callback=call, on_usage=lambda *args: usage.append(args)))
+    events = asyncio.run(collect([], config=config, tools=TOOLS, callback=call, on_usage=lambda *args: usage.append(args),
+                                 max_output_tokens=ai.ChatOutputBudget()))
     assert usage == [("request", None), ("usage", ai.AIUsage()),
                      ("request", None), ("usage", ai.AIUsage(7, 0, None)),
                      ("request", None), ("usage", ai.AIUsage(11, 2, 13))]
-    for request in requests:
+    assert [r.method for r in requests] == ["GET", "POST", "POST", "POST"]
+    assert sum("max_tokens=64,000 (Auto:" in e.text for e in events) == 3
+    for request in requests[1:]:
         data = json.loads(request.content)
+        assert data["max_tokens"] == 64_000
         assert data["thinking_level"] == "high" and data["reasoning_effort"] == "minimal"
         assert data["stream_options"] == {"include_usage": True}
 

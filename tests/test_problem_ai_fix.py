@@ -32,6 +32,8 @@ def app(tmp_path, parquet_source):
 
 def transport(monkeypatch, handler):
     async def respond(request):
+        if request.method == "GET":
+            return httpx.Response(404)
         return await handler(json.loads(request.content))
     monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
 

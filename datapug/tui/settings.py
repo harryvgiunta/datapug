@@ -7,6 +7,7 @@ immediately; connection and provider forms retain their explicit Add/Save steps.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -365,6 +366,7 @@ class SettingsScreen(ModalScreen[None]):
                     "ai", "ai-provider"),
                 Row("Endpoint", config.base_url or "not configured", "ai", "ai-base-url"),
                 Row("Model", config.model or "not configured", "ai", "ai-model"),
+                Row("Max output tokens", str(config.max_output_tokens or "Auto"), "ai", "ai-max-output-tokens"),
                 Row("Default thinking level", config.thinking_level or "provider default", "ai", "ai-thinking-level"),
                 Row("Default reasoning effort", config.reasoning_effort or "provider default", "ai", "ai-reasoning-effort"),
                 Row("Request streaming token usage", "on" if config.request_usage else "automatic for OpenAI only", "ai", "ai-request-usage"),
@@ -881,6 +883,21 @@ class YoloAccountScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+def _parse_output_tokens(text: str) -> int | None:
+    value = text.strip().lower()
+    if value in ("", "auto"):
+        return None
+    match = re.fullmatch(r"([0-9]+)([km]?)", value)
+    if match:
+        digits = match[1].lstrip("0")
+        if 0 < len(digits) <= len(str(ai_client.MAX_OUTPUT_TOKENS)):
+            cap = int(digits) * {"": 1, "k": 1_000, "m": 1_000_000}[match[2]]
+            if cap <= ai_client.MAX_OUTPUT_TOKENS:
+                return cap
+    raise ValueError(f"Max output tokens must be Auto or a whole number between 1 and "
+                     f"{ai_client.MAX_OUTPUT_TOKENS:,}; K and M suffixes are accepted.")
+
+
 class AIProviderScreen(ModalScreen[None]):
     """Named provider drafts; discovery is explicit and never commits settings."""
 
@@ -967,11 +984,14 @@ class AIProviderScreen(ModalScreen[None]):
             with actions(id="ai-model-buttons"):
                 yield Button("Populate models", id="ai-models-populate")
                 yield Button("Cancel lookup", id="ai-models-cancel", disabled=True)
-            yield Static("Uses GET /models with the URL, key and headers above. No automatic discovery.",
-                         id="ai-models-status", markup=False)
+            yield Static("Model list not loaded.", id="ai-models-status", markup=False)
             yield Select([], prompt="Populate models to choose an ID", id="ai-model-list")
             yield Static("Model ID · choose above or enter manually")
             yield Input(config.model, placeholder="Exact provider model ID", id="ai-model")
+            yield Static("Max output tokens")
+            yield Input(str(config.max_output_tokens or ""), placeholder="Auto", id="ai-max-output-tokens",
+                        tooltip="Chat and repairs: Auto uses the model's advertised limits, or the provider default. "
+                                "Enter a whole number, 50K, 100k, 500k or 1m to override.")
             yield Static("Default thinking level")
             yield Select([(item or "Provider default", item) for item in ai_client.THINKING_LEVELS],
                          value=config.thinking_level, allow_blank=False, id="ai-thinking-level")
@@ -1013,6 +1033,7 @@ class AIProviderScreen(ModalScreen[None]):
         self.query_one(f"#{self.focus_field}").focus()
 
     def _read_config(self) -> AIConfig:
+        output_tokens = _parse_output_tokens(self.query_one("#ai-max-output-tokens", Input).value)
         try:
             return AIConfig(
                 base_url=self.query_one("#ai-base-url", Input).value.strip(),
@@ -1027,6 +1048,7 @@ class AIProviderScreen(ModalScreen[None]):
                 thinking_level=self.query_one("#ai-thinking-level", Select).value,
                 reasoning_effort=self.query_one("#ai-reasoning-effort", Select).value,
                 request_usage=self.query_one("#ai-request-usage", Checkbox).value,
+                max_output_tokens=output_tokens,
             )
         except ValueError:
             raise ValueError("Enter whole numbers for attempts, tool rounds, tool calls and sample records, "
@@ -1078,6 +1100,7 @@ class AIProviderScreen(ModalScreen[None]):
             self.query_one("#ai-provider-name", Input).value = name
             for field, value in (("ai-base-url", config.base_url), ("ai-api-key", config.api_key),
                                  ("ai-model", config.model), ("ai-tool-rounds", config.max_tool_rounds),
+                                 ("ai-max-output-tokens", config.max_output_tokens or ""),
                                  ("ai-tool-calls", config.max_tool_calls), ("ai-sample-rows", config.sample_rows),
                                  ("ai-attempts", config.max_attempts), ("ai-timeout", config.timeout)):
                 self.query_one("#" + field, Input).value = str(value)
@@ -1162,7 +1185,10 @@ class AIProviderScreen(ModalScreen[None]):
                 return
             with self.prevent(Select.Changed):
                 choices = self.query_one("#ai-model-list", Select)
-                choices.set_options([(Content(model), model) for model in models])
+                choices.set_options(
+                    (Content(f"{model_id} · Auto: {cap:,} tokens" if (cap := limits.chat_cap) is not None else model_id),
+                     model_id) for model_id, limits in models.items()
+                )
                 current = self.query_one("#ai-model", Input).value
                 choices.value = current if current in models else Select.NULL
             self.query_one("#ai-models-status", Static).update(f"{len(models)} models available. Choose one below or enter an ID manually.")

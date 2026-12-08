@@ -15,7 +15,7 @@ Connect an optional provider, ask about the current page, and decide what DataPu
 | Can I use a key for one session? | Leave **Remember** off. With it on, secrets go in the OS keyring; JSON stores only references. If a key is locked or missing, unlock the vault and restart, or re-enter it. |
 | Is it safe to switch profiles mid-request? | Switching revokes pending responses and unapplied proposals. **Delete provider** requires confirmation. |
 
-Model discovery never runs automatically or follows redirects. Listing a model doesn't guarantee it supports tools: printed tool calls are not executed. **yolo-auto account & billing** opens the provider's site without sending a key or starting a subscription.
+Opening or saving the form does not contact the provider. **Populate models** lists models explicitly; **Auto** token limits can also look up the selected model when you send a chat. Neither lookup sends SQL or follows redirects. Listing a model doesn't guarantee it supports tools: printed tool calls are not executed. **yolo-auto account & billing** opens the provider's site without sending a key or starting a subscription.
 
 ## Ask about a page
 
@@ -97,6 +97,10 @@ Auto-Apply and a directly requested function save require the chat to be selecte
 ## Set reasoning and track usage
 
 Each provider profile has a **Default thinking level** and **Default reasoning effort**. Leave them on **Provider default** to omit those fields, or choose values your model supports. **Reasoning** in a chat overrides or inherits them for subsequent turns in that conversation only. You can also save request limits before configuring an endpoint.
+
+**Max output tokens** is per provider and applies to chat proposals, tool rounds and SQL repairs. Leave it blank or enter `Auto` (the default) to use the selected model's context window from `/v1/models`. If the provider advertises a smaller output maximum, DataPug uses that limit. If no usable limit is available, DataPug omits `max_tokens` and leaves the choice to the provider.
+
+For a manual cap, enter a whole token count or a decimal shortcut such as `50K`, `100k`, `500k` or `1m`, then choose **Save & use**. `1m` requests 1,000,000 tokens without a model lookup. A context window includes the prompt and tool history, so some providers require a lower output cap. **Logs** shows the requested limit; a truncated response is never offered for Apply. DataPug's independent byte limits and the limits on inline completions and small utility requests are unchanged.
 
 Open **Usage** in the assistant or **Settings → AI providers** for this workspace's locally saved chat, completion and utility totals. Requests include tool rounds, repairs and retries; a chat turn is a prompt that reached a request. Accepts count applied proposals, accepted inline edits and applied utility results, not cancelled or discarded responses.
 

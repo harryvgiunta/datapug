@@ -222,6 +222,8 @@ async def test_clarification_gestures_send_only_the_selected_answer(parquet_sour
     requests = []
 
     def reply(request):
+        if request.method == 'GET':
+            return httpx.Response(404)
         requests.append(json.loads(request.content))
         if len(requests) == 1:
             question = {'question': 'Which population?', 'options': [{'label': 'All'}, {'label': 'Active'}]}
