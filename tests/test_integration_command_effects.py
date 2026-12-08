@@ -203,7 +203,9 @@ async def test_dbt_deps_command_installs_only_after_review_without_network(tmp_p
         assert "Exit 0" in message, message
         assert installed.read_bytes() == package.read_bytes()
         assert yaml.safe_load(lock.read_text())["packages"] == [{"local": "vendor/local_demo", "name": "local_demo"}]
+        await pilot.wait_for_scheduled_animations()
         assert await pilot.click(dismiss)
+        assert app.screen is app.screen_stack[0]
         assert app.editor.text == "SELECT 73" and not app.session.history
 
 
