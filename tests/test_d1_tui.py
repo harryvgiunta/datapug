@@ -247,10 +247,11 @@ async def test_d1_editor_completion_highlighting_and_native_results(d1_source, d
         doc = "SELECT r.la FROM [records] AS r"
         offered = view_for(session, doc, doc, len("SELECT r.la"))
         assert offered is not None and "r.label" in offered.labels
-        app.editor.load_text("SEL")
-        app.editor.move_cursor((0, 3))
         app.editor.focus()
-        await pilot.pause()
+        await pilot.press(*"SEL")
+        async with asyncio.timeout(5):
+            while not app.palette.suggestions_visible:
+                await pilot.pause(.02)
         await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT " and app.editor.cursor_location == (0, 7)
         app.editor.load_text("SELECT [label], `id` FROM [records]")
