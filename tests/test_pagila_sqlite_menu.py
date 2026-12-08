@@ -28,8 +28,12 @@ from tests.toolbar_support import assert_empty_editor, choose_action, choose_run
 async def open_example(app, pilot):
     guide = app.screen
     assert isinstance(guide, SetupGuide)
-    if not guide.query_one("#guide-example").has_focus:
-        await pilot.press("down", "down", "down")
+    example = guide.query_one("#guide-example", Button)
+    for _ in guide.focus_chain:
+        if example.has_focus:
+            break
+        await pilot.press("down")
+    assert example.has_focus
     await pilot.press("enter")
     assert isinstance(app.screen, ExampleProject)
     await pilot.press("down", "down")

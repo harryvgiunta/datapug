@@ -27,11 +27,7 @@ async def test_project_menu_disables_workspace_commands_but_reads_runs_during_qu
             await gate.wait()
             await choose_action(app, pilot, "dbt-project-actions")
             menu = app.screen.query_one("#query-action-list", OptionList)
-            assert {o.id for o in menu.options if o.disabled} == {
-                "dbt-home", "new-file", "new-model", "test", "dbt-move-model", "vars", "format-project",
-                "document-project", "lineage", "compile-project", "debug", "deps", "docs", "stop-docs",
-            }
-            assert menu.get_option("results").disabled is False
+            assert {option.id for option in menu.options if not option.disabled} == {"results"}
             await choose_project_item(app, pilot, "results")
             assert app.runs_panel.is_on_screen and str(app.query_one("#runs-summary", Static).content) == "No runs in this project."
         await app.workers.wait_for_complete()
