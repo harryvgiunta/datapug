@@ -464,6 +464,7 @@ class Session:
         self.pane_sizes: dict[str, int] = dict(settings["pane_sizes"])
         self.ai_provider_revision = 0
         self.ai_schema_permission_revision = 0
+        self.ai_execution_permission_revision = 0
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         self._workspace = WorkspaceStore(self._memory.path.parent)
@@ -843,9 +844,12 @@ class Session:
     def _save_provider_settings(self, document: dict) -> None:
         before = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
         shared = self.ai_allow_schema_refreshes
+        execution = self.ai_test_queries, self.ai_allow_query_execution
         self._settings.save(document)
         if shared != self.ai_allow_schema_refreshes:
             self.ai_schema_permission_revision += 1
+        if execution != (self.ai_test_queries, self.ai_allow_query_execution):
+            self.ai_execution_permission_revision += 1
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         after = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
@@ -1094,17 +1098,17 @@ class Session:
             self._workspace_revision += 1
 
     @contextmanager
-    def guard_dbt_move(self, home: str, source: str, destination: str) -> Iterator[None]:
-        """Serialize the file move and its nested save with other workspace writers."""
+    def guard_dbt_files(self, home: str, *paths: str) -> Iterator[None]:
+        """Serialize a reviewed file change and its nested save with other workspace writers."""
         with self._workspace_write_lock, ExitStack() as guard:
             with self._workspace_lock:
                 pages = self.workspace["pages"]
             try:
-                guard.enter_context(self._workspace.guard_file_move(home, source, destination, pages))
+                guard.enter_context(self._workspace.guard_project_files(home, paths, pages))
             except ValueError as exc:
                 raise DbtError(str(exc)) from None
             except OSError:
-                raise DbtError("Could not lock or read the workspace. Nothing was moved.") from None
+                raise DbtError("Could not lock or read the workspace. No project files were changed.") from None
             yield
 
     def flush_workspace(self) -> None:
@@ -1549,6 +1553,26 @@ class Session:
 
     def source_options(self) -> list[tuple[str, str]]:
         return [(label, source_id) for label, source_id, _ in self._source_choices()]
+
+    def setup_source_options(self, kind: str | None = None) -> dict[str, str]:
+        """Live handles and saved native workspaces, without opening any of them."""
+        options = {source.id: source.display for source in self.sources.values()
+                   if (kind is None or source.kind == kind) and self.source_connected(source.id)}
+        live_keys = {self.source_key(source_id) for source_id in options}
+        for key, template in self.connection_templates().items():
+            if key not in live_keys and (kind is None or template["kind"] == kind):
+                options[key] = f"{template['display']} · disconnected"
+        return options
+
+    def setup_reconnect_profile(self, source_id: str) -> dict:
+        key = self.source_key(source_id)
+        profile, remember = self.connection_edit_profile(key)
+        target, scope = split_workspace_key(key)
+        if scope:
+            profile["workspace_id"] = scope
+        if _profile_target(profile) != target:
+            profile["workspace_key"] = key
+        return {**profile, "remember": remember}
 
     def remove_project_bookmark(self, key: str) -> None:
         """Remove an inactive project from the picker, retaining files and source-scoped drafts."""

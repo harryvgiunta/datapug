@@ -7,6 +7,7 @@ from textual import events
 from textual.containers import VerticalScroll
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Switch
 
+from datapug.engine import close_source
 from datapug.storage import SettingsStore
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
@@ -23,6 +24,9 @@ from tests.test_dbt_exchange import project
 async def activate(app, pilot, selector):
     button = app.screen.query_one(selector, Button)
     assert not button.disabled and button.display, selector
+    async with asyncio.timeout(3):
+        while button.has_class("-active"):
+            await pilot.pause(.03)
     button.focus()
     await pilot.press("enter")
     await pilot.pause()
@@ -156,6 +160,55 @@ def test_real_source_settings_and_dbt_project_survive_finish(tmp_path, parquet_s
         assert not restored.offer_setup_guide and restored.source_key() == source_key
         assert restored.default_rows == 17 and restored.dbt_enabled and restored.dbt_project_dir == str(root)
         assert SettingsStore(directory).document["setup_guide"] == "completed"
+
+    asyncio.run(scenario())
+
+
+def test_replay_uses_manually_added_live_source_and_its_draft(tmp_path, parquet_source, d1_source, d1_harness):
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path)
+    app = DataPugApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(92, 32)) as pilot:
+            app.action_add_source()
+            await pilot.pause()
+            form = app.screen
+            form.query_one("#source-backend", Select).value = "parquet"
+            form.query_one("#parquet-path", Input).value = parquet_source.connection_key
+            form.query_one("#display-name", Input).value = "Inventory [local]"
+            await activate(app, pilot, "#add")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            inventory = session.source
+            assert inventory.kind == "parquet"
+            app.editor.load_text("SELECT label FROM data")
+            assert app.select_source(d1_source.id)
+            app.editor.load_text("DELETE FROM records")
+            requests = len(d1_harness.requests)
+            app.action_setup_guide()
+            await pilot.pause()
+            guide = app.screen
+
+            for key in ("escape", "enter"):
+                await activate(app, pilot, "#guide-existing-source")
+                picker = app.screen.query_one(OptionList)
+                assert picker.has_focus and picker.option_count == 2
+                picker.highlighted = picker.get_option_index(inventory.id)
+                await pilot.press(key)
+                assert app.screen is guide and guide.step == 0
+                if key == "escape":
+                    assert session.source is d1_source and app.editor.text == "DELETE FROM records"
+
+            assert session.source is inventory and app.editor.text == "SELECT label FROM data"
+            assert inventory.display in str(guide.query_one("#guide-state", Static).content)
+            for _ in range(6):
+                await activate(app, pilot, "#guide-next")
+            assert app.screen is app.screen_stack[0] and session.source is inventory
+            assert not session.history and len(d1_harness.requests) == requests
+        close_source(inventory)
+        reopened = Session(data_dir=tmp_path)
+        assert reopened.setup_guide == "completed" and reopened.source_key() == parquet_source.connection_key
+        assert reopened.workspace["document"] == "SELECT label FROM data"
 
     asyncio.run(scenario())
 
@@ -381,7 +434,6 @@ def test_compact_guide_keyboard_toggle_review_and_finish(tmp_path):
 
 def test_rehearsal_leaves_navigation_keys_available(tmp_path):
     session = Session(data_dir=tmp_path)
-    session.update_settings(completion_keys={"completion_accept": "tab"})
     app = DataPugApp(session)
 
     async def scenario():

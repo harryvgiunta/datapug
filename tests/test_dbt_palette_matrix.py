@@ -29,7 +29,7 @@ async def command_at(app, pilot, name, line, column):
     choices = app.palette
     assert choices.suggestions_visible, name
     choices.highlighted = next(i for i, e in enumerate(choices.view.entries) if e.action == name)
-    await pilot.press("enter")
+    await pilot.press(app.session.completion_keys["completion_accept"])
     assert editor.text == before
 
 
@@ -347,7 +347,7 @@ async def test_dbt_switch_converts_authored_source_without_rewriting_file(tmp_pa
         app.post_message(events.Paste("\\dbt"))
         await pilot.press("ctrl+space")
         app.palette.highlighted = app.palette.view.labels.index("dbt")
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text.replace('"', '') == "select * from raw.orders"
         assert model.read_text() == text and not app.session.history
 

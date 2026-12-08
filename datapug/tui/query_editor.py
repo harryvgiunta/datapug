@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
+from operator import attrgetter
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ from .query_folds import FoldedDocument, LineFold, ProjectedNavigator, hidden_li
 if TYPE_CHECKING:
     from datapug.dbt_git import InlineChanges
     from datapug.dbt_analysis import Diagnostic, Insight
+    from datapug.line_patch import LineHunk, LinePatch
 
 _TOKENS = re.compile(
     r"(?P<comment>--[^\n]*|/\*[\s\S]*?(?:\*/|\Z))"
@@ -62,6 +64,9 @@ _SQLITE_TOKENS = re.compile(
 _KEYWORDS = frozenset(word.lower() for word in KEYWORDS)
 _CALL_TAIL = re.compile(r"\s*\(")
 _MAX_DEFINITION_PREVIEW = 8192
+_HUNK_START = attrgetter('start')
+_APPLY_LABEL = '[ Apply ]'
+_REVIEW_HINT = 'Apply this change · Alt+J selects the next change · Alt+A applies the selection'
 
 
 def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
@@ -270,7 +275,16 @@ class QueryTextArea(DraftTextArea):
     """SQL editor; caret, selection, wrapping and undo remain TextArea's."""
 
     BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False),
-                Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True)]
+                Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True),
+                Binding("alt+j", "next_change", "Next proposed change", priority=True),
+                Binding("alt+a", "apply_change", "Apply selected change", priority=True)]
+
+    class ApplyHunk(Message):
+        def __init__(self, editor: QueryTextArea, patch: LinePatch, hunk: LineHunk) -> None:
+            super().__init__()
+            self.editor = editor
+            self.patch = patch
+            self.hunk = hunk
 
     class FoldsChanged(Message):
         """Visual positions changed without an edit to SQL."""
@@ -298,6 +312,9 @@ class QueryTextArea(DraftTextArea):
         self._syntax_revision = 0
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
+        self._pending_patch: LinePatch | None = None
+        self._selected_change: int | None = None
+        self._pressed_hunk: LineHunk | None = None
         self._run_span: tuple[Location, Location, bool] | None = None
         self._collapsed: set[int] = set()
         self._undercurl = False
@@ -324,6 +341,7 @@ class QueryTextArea(DraftTextArea):
     def on_blur(self, event: events.Blur) -> None:
         self._cancel_auto_format()
         self.dismiss_feedback_hover()
+        self._select_change(None)
 
     def on_leave(self, event: events.Leave) -> None:
         if event.node is self:
@@ -375,6 +393,10 @@ class QueryTextArea(DraftTextArea):
             navigate(insight)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == 'next_change':
+            return self._pending_patch is not None
+        if action == 'apply_change':
+            return self._selected_change is not None
         if action == 'add_missing_source':
             popup = self._feedback_hover
             return bool(popup is not None and popup.display and popup._add_source.display)
@@ -406,6 +428,7 @@ class QueryTextArea(DraftTextArea):
         self._collapsed.clear()
         self._fold_regions = None
         self._inline_diff = None
+        self._reset_review(None)
         super()._set_document(text, language)
 
     def _sections(self) -> dict[int, LineFold]:
@@ -427,6 +450,7 @@ class QueryTextArea(DraftTextArea):
             self._toggle_to(self._collapsed ^ {row})
 
     def _toggle_to(self, rows: set[int]) -> None:
+        rows = self._reviewable_folds(rows)
         if self.selection.is_empty:
             row, _ = self.cursor_location
             for start, stop in hidden_lines(self._sections(), rows):
@@ -489,26 +513,88 @@ class QueryTextArea(DraftTextArea):
         self.scroll_to_region(Region(x, y, 1, 1), spacing=Spacing(right=self.gutter_width),
                               animate=False, center=True, force=True, immediate=True)
 
+    @property
+    def pending_patch(self) -> LinePatch | None:
+        return self._pending_patch
+
+    def _reset_review(self, patch: LinePatch | None) -> None:
+        self._pending_patch = patch
+        self._selected_change = None
+        self._pressed_hunk = None
+        if self.tooltip == _REVIEW_HINT:
+            self.tooltip = None
+        if self.is_mounted:
+            self.refresh_bindings()
+
+    def _reviewable_folds(self, rows: set[int]) -> set[int]:
+        patch = self._pending_patch
+        if patch is None or not rows:
+            return rows
+        # Keep every proposed change reachable, including pure insertions.
+        markers = self._sections()
+        def clear_of_change(row: int) -> bool:
+            end = bisect_right(patch.hunks, markers[row].stop - 1, key=_HUNK_START)
+            return end == 0 or patch.hunks[end - 1].stop <= row
+        return {row for row in rows if clear_of_change(row)}
+
+    def set_pending_patch(self, patch: LinePatch | None) -> None:
+        """Display an already validated proposal; Textual may normalize its line endings."""
+        if patch is not None and not patch.hunks:
+            patch = None
+        if patch is self._pending_patch:
+            return
+        old_gutter = self.gutter_width
+        self._reset_review(patch)
+        self._collapsed = self._reviewable_folds(self._collapsed)
+        self._refresh_overlay(rewrap=self.soft_wrap and self.gutter_width != old_gutter)
+
+    def _select_change(self, index: int | None) -> None:
+        if index != self._selected_change:
+            self._selected_change = index
+            self._line_cache.clear()
+            self.refresh_bindings()
+            self.refresh()
+
+    def action_next_change(self) -> None:
+        patch = self._pending_patch
+        if patch is None:
+            return
+        index = 0 if self._selected_change is None else (self._selected_change + 1) % len(patch.hunks)
+        self._select_change(index)
+        self.scroll_to_region(Region(0, self.wrapped_document.action_y(index), 1, 1),
+                              x_axis=False, animate=False, immediate=True, force=True)
+
+    def action_apply_change(self) -> None:
+        patch, index = self._pending_patch, self._selected_change
+        if patch is not None and index is not None:
+            self.post_message(self.ApplyHunk(self, patch, patch.hunks[index]))
+
     def set_inline_diff(self, changes: InlineChanges | None) -> None:
         if changes == self._inline_diff:
             return
+        self._inline_diff = changes
+        if self._pending_patch is None:
+            self._refresh_overlay()
+
+    def _refresh_overlay(self, *, rewrap: bool = False) -> None:
         wrapped = self.wrapped_document
         scroll = self.scroll_offset.y
         top = wrapped.offset_to_location(Offset(0, scroll)) if scroll else None
         cursor_y = wrapped.location_to_offset(self.cursor_location).y
         cursor_was_visible = scroll <= cursor_y < scroll + self.content_size.height
         self.dismiss_feedback_hover()
-        self._inline_diff = changes
-        self._project_folds()
+        self._project_folds(rewrap=rewrap)
         self.scroll_to(y=wrapped.location_to_offset(top).y if top else 0, animate=False, immediate=True, force=True)
-        if cursor_was_visible and self.has_focus:
+        if cursor_was_visible and self.has_focus and self._pending_patch is None:
             self.scroll_cursor_visible()
         self.post_message(self.FoldsChanged())
 
-    def _project_folds(self) -> None:
+    def _project_folds(self, *, rewrap: bool = False) -> None:
         wrapped = self.wrapped_document
+        if rewrap:
+            wrapped.wrap(self.wrap_width, self.indent_width)
         wrapped.project(hidden_lines(self._sections(), self._collapsed) if self._collapsed else (),
-                        self._inline_diff.removed if self._inline_diff else None)
+                        self._inline_diff.removed if self._inline_diff else None, self._pending_patch)
         self._line_cache.clear()
         self._refresh_size()
         self._recompute_cursor_offset()
@@ -681,6 +767,12 @@ class QueryTextArea(DraftTextArea):
             self.show_feedback_at_caret()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._hit_apply(event) is not None:
+            self.dismiss_feedback_hover()
+            self.tooltip = _REVIEW_HINT
+            return
+        if self.tooltip == _REVIEW_HINT:
+            self.tooltip = None
         if self._feedback_pinned or not (self._dbt_diagnostics or self._dbt_insights):
             return
         detail = ''
@@ -706,6 +798,7 @@ class QueryTextArea(DraftTextArea):
 
     def _watch_selection(self, previous_selection, selection) -> None:
         if previous_selection != selection:
+            self._select_change(None)
             self.selection_revision += 1
             wrapped = self.wrapped_document
             if isinstance(wrapped, FoldedDocument) and wrapped.folded:
@@ -742,41 +835,73 @@ class QueryTextArea(DraftTextArea):
         return strips
 
     def render_line(self, y: int) -> Strip:
-        # TextArea's empty-document placeholder otherwise masks deletion-only diffs.
-        if self._inline_diff and self.placeholder and self.document.line_count == 1 and not self.document[0]:
+        # TextArea's empty-document placeholder otherwise masks projected rows.
+        if ((self._pending_patch or self._inline_diff) and self.placeholder
+                and self.document.line_count == 1 and not self.document[0]):
             return self._render_line(y)
         return super().render_line(y)
 
-    def _added_strip(self, strip: Strip) -> Strip:
+    @property
+    def gutter_width(self) -> int:
+        return super().gutter_width or int(self._pending_patch is not None)
+
+    def _change_strip(self, strip: Strip, ink: Color) -> Strip:
         # Tint the actual rendered background, retaining selection, caret and lexical ink.
-        green = self.get_component_styles('query--added').color
         background = self.background_colors[1]
         def tint(segment: Segment) -> Segment:
             style = segment.style or Style()
             base = Color.from_rich_color(style.bgcolor, ansi=False) if style.bgcolor else background
-            return Segment(segment.text, style + Style(bgcolor=base.blend(green, 0.16).rich_color), segment.control)
+            return Segment(segment.text, style + Style(bgcolor=base.blend(ink, 0.16).rich_color), segment.control)
         return Strip((tint(segment) for segment in strip), strip.cell_length)
+
+    def _action_strip(self, index: int) -> Strip:
+        ink = self.get_component_styles('query--added').color
+        selected = index == self._selected_change
+        button = Style(color=ink.get_contrast_text(1).rich_color, bgcolor=ink.rich_color,
+                       bold=True, underline=selected)
+        base = self.rich_style
+        label = '> Apply <' if selected else _APPLY_LABEL
+        count = len(self._pending_patch.hunks)
+        return Strip([Segment(' ' * self.gutter_width, base), Segment(label, button),
+                      Segment(f'  Change {index + 1}/{count}', base)]).crop_extend(
+                          0, self.scrollable_content_region.width, base)
 
     def _render_line(self, y: int) -> Strip:
         wrapped = self.wrapped_document
         visual_y = y + self.scroll_offset.y
         ghost = wrapped.ghost(visual_y)
         if ghost is not None:
-            ink = self.get_component_styles('query--removed').color
+            pending = self._pending_patch is not None
+            if pending and (index := wrapped.action_index(visual_y)) is not None:
+                return self._action_strip(index)
+            ink = self.get_component_styles('query--added' if pending else 'query--removed').color
             style = Style(color=ink.rich_color, bgcolor=self.background_colors[1].blend(ink, 0.14).rich_color)
             gutter = self.gutter_width
             width = max(0, self.scrollable_content_region.width - gutter)
             left = self.scroll_offset.x
             body = Strip([Segment(ghost, style)]).crop_extend(left, left + width, style)
-            return Strip.join((Strip([Segment('−'.rjust(gutter), style)]) if gutter else None, body))
+            marker = '+' if pending else '−'
+            return Strip.join((Strip([Segment(marker.rjust(gutter), style)]) if gutter else None, body))
         strip = super()._render_line(y)
         line = wrapped.visual_line(visual_y)
-        if line is not None and self._inline_diff and line[0] in self._inline_diff.added:
-            strip = self._added_strip(strip)
-            if self.show_line_numbers and not line[1]:
+        change = None
+        if self._pending_patch is not None and line is not None:
+            hunks = self._pending_patch.hunks
+            i = bisect_right(hunks, line[0], key=_HUNK_START) - 1
+            if i >= 0 and line[0] < hunks[i].stop:
+                change = 'removed'
+            if not self.show_line_numbers:
+                strip = Strip.join((Strip.blank(1, self.rich_style), strip))
+        elif line is not None and self._inline_diff and line[0] in self._inline_diff.added:
+            change = 'added'
+        if change is not None:
+            component = f'query--{change}'
+            strip = self._change_strip(strip, self.get_component_styles(component).color)
+            if self.gutter_width and not line[1]:
                 col = self.gutter_width - 1
-                style = self.get_component_rich_style('query--added', partial=True)
-                strip = Strip.join((strip.crop(0, col), Strip([Segment('+', style)], 1), strip.crop(col + 1)))
+                style = self.get_component_rich_style(component, partial=True)
+                marker = '−' if change == 'removed' else '+'
+                strip = Strip.join((strip.crop(0, col), Strip([Segment(marker, style)], 1), strip.crop(col + 1)))
         if not self.show_line_numbers or line is None or line[1]:
             return strip
         row = line[0]
@@ -796,6 +921,7 @@ class QueryTextArea(DraftTextArea):
 
     def _on_mouse_down(self, event: events.MouseDown) -> None:
         self.dismiss_feedback_hover()
+        self._pressed_hunk = self._hit_apply(event) if event.button == 1 else None
         if self._block_ghost_click(event):
             return
         if self._feedback_navigate is not None and self.file_format == "sql" and event.button == 1 and event.ctrl:
@@ -822,8 +948,20 @@ class QueryTextArea(DraftTextArea):
         event.stop()
         return True
 
+    def _hit_apply(self, event: events.MouseEvent) -> LineHunk | None:
+        patch = self._pending_patch
+        if patch is None:
+            return None
+        offset = event.get_content_offset(self)
+        if offset is None or not self.gutter_width <= offset.x < self.gutter_width + len(_APPLY_LABEL):
+            return None
+        index = self.wrapped_document.action_index(offset.y + self.scroll_offset.y)
+        return None if index is None else patch.hunks[index]
+
     def on_click(self, event: events.Click) -> None:
-        self._block_ghost_click(event)
+        pressed, self._pressed_hunk = self._pressed_hunk, None
+        if self._block_ghost_click(event) and pressed is not None and self._hit_apply(event) is pressed:
+            self.post_message(self.ApplyHunk(self, self._pending_patch, pressed))
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if event.button == 1 and self._selecting and not self.selection.is_empty and self._dbt_insights:
@@ -942,7 +1080,11 @@ class QueryTextArea(DraftTextArea):
             self.tooltip = None
         if self._dbt_marks:
             self._line_cache.clear()  # An edit on another row also revokes this revision's marks.
-        had_diff = self._inline_diff is not None
+        had_pending = self._pending_patch is not None
+        had_diff = self._inline_diff is not None or had_pending
+        if had_pending:
+            self._reset_review(None)
+        rewrap = had_pending and not self.show_line_numbers and self.soft_wrap
         self._inline_diff = None  # Coordinates belong only to the preceding document revision.
         old, self._fold_regions = self._fold_regions, None
         if self._collapsed and old is not None:
@@ -955,9 +1097,9 @@ class QueryTextArea(DraftTextArea):
                 {row for row, fold in current.items() if fold.heading in wanted and after[fold.heading] == 1},
                 self.selection,
             )
-            self._project_folds()
+            self._project_folds(rewrap=rewrap)
         elif had_diff:
-            self._project_folds()
+            self._project_folds(rewrap=rewrap)
         super()._build_highlight_map()
 
     def get_line(self, line_index: int) -> Text:

@@ -116,7 +116,7 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
         entry = next(i for i, entry in enumerate(app.palette.view.entries)
                      if entry.kind == "column" and entry.insert == "label")
         app.palette.highlighted = entry
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT r.label FROM records r"
         assert app.editor.cursor_location == (0, len("SELECT r.label"))
         assert app._main_outcome is None and not session.history
@@ -152,7 +152,7 @@ async def test_failed_reconnect_keeps_cached_relation_popup(parquet_source):
         index = next(i for i, entry in enumerate(app.palette.view.entries)
                      if entry.kind == "table" and entry.table == "data")
         steps = (index - app.palette.highlighted) % app.palette.option_count
-        await pilot.press(*(["down"] * steps), "enter")
+        await pilot.press(*(["down"] * steps), session.completion_keys["completion_accept"])
         assert app.editor.text == prefix + "data AS d"
         assert app.editor.cursor_location == (0, len(prefix + "data AS d"))
         app.palette.close()
@@ -271,7 +271,7 @@ async def test_postgres_cached_enum_and_column_documentation_survive_restart(pos
             await pilot.pause()
             assert "Declared workflow state" in app.palette.details.content.plain
             assert session.schema_cache_info() in app.palette.details.content.plain
-            await pilot.press("enter")
+            await pilot.press(session.completion_keys["completion_accept"])
             assert app.editor.text == document[:-3] + "'can''t'"
             assert session.cached_value_columns == 0
             assert not session.history
@@ -305,7 +305,7 @@ async def test_postgres_offline_automatic_table_first_popup(postgres_source, pre
             index = next(i for i, entry in enumerate(app.palette.view.entries)
                          if entry.kind == "table" and entry.table == relation)
             steps = (index - app.palette.highlighted) % app.palette.option_count
-            await pilot.press(*(["down"] * steps), "enter")
+            await pilot.press(*(["down"] * steps), session.completion_keys["completion_accept"])
             assert app.editor.text == prefix + f"SELECT  FROM {relation} AS r"
             assert app.editor.cursor_location == (0, len(prefix + "SELECT "))
             app.palette.close()

@@ -198,6 +198,26 @@ async def test_relation_without_keys_offers_plain_on_then_columns(typing_project
 
 
 @async_test
+async def test_current_join_alias_column_and_original_counterpart_are_default_edits(typing_project):
+    head = ("SELECT * FROM {{ ref('accounts') }} z_base "
+            "LEFT JOIN {{ ref('accounts') }} a_old ON a_old.account_id = z_base.account_id "
+            "LEFT JOIN {{ ref('sales_attainment') }} zz_new")
+    tail = '\nWHERE z_base.account_id > 0'
+    async with typing_project(head + '|' + tail) as t:
+        await t.type(' ON ')
+        assert t.labels()[0] == 'zz_new'
+        accept = t.app.session.completion_keys['completion_accept']
+        await t.pilot.press(accept)
+        t.at(head + ' ON zz_new.|' + tail)
+        await t.type('acc')
+        assert t.labels() == ['zz_new.account_id']
+        await t.pilot.press(accept)
+        assert t.labels()[0] == '= z_base.account_id'
+        await t.pilot.press(accept)
+        t.at(head + ' ON zz_new.account_id = z_base.account_id|' + tail)
+
+
+@async_test
 async def test_only_predicate_joins_offer_on(typing_project):
     async with typing_project('|') as t:
         for clause in ('FROM', 'FROM records r CROSS JOIN', 'FROM records r NATURAL JOIN'):

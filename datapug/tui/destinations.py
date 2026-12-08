@@ -7,7 +7,8 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.content import Content
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Select, Static
+from textual.widgets import Button, Checkbox, OptionList, Select, Static
+from textual.widgets.option_list import Option
 
 from datapug.dbt_profiles import DbtTarget
 
@@ -27,6 +28,31 @@ class DestinationScreen(ModalScreen):
     @on(Button.Pressed, "#dest-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class SetupSourceScreen(DestinationScreen):
+    AUTO_FOCUS = "OptionList"
+    DEFAULT_CSS = "SetupSourceScreen OptionList { height: auto; max-height: 12; }"
+
+    def __init__(self, choices: dict[str, str], active: str) -> None:
+        super().__init__()
+        self.choices = choices
+        self.active = active
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static("Use existing data source")
+            yield OptionList(*(Option(label, id=key) for key, label in self.choices.items()), markup=False)
+            yield Button("Cancel", id="dest-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        if self.active in self.choices:
+            picker = self.query_one(OptionList)
+            picker.highlighted = picker.get_option_index(self.active)
+
+    @on(OptionList.OptionSelected)
+    def _choose(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id)
 
 
 class ProjectConnectionScreen(DestinationScreen):

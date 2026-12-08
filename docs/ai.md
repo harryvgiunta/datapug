@@ -15,13 +15,13 @@ Connect an optional provider, ask about the current page, and decide what DataPu
 | Can I use a key for one session? | Leave **Remember** off. With it on, secrets go in the OS keyring; JSON stores only references. If a key is locked or missing, unlock the vault and restart, or re-enter it. |
 | Is it safe to switch profiles mid-request? | Switching revokes pending responses and unapplied proposals. **Delete provider** requires confirmation. |
 
-Model discovery never runs automatically or follows redirects. Listing a model doesn't guarantee it supports tools: printed tool calls are not executed. **yolo-auto account & billing** opens the provider's site without sending a key or starting a subscription.
+Opening or saving the form does not contact the provider. **Populate models** lists models explicitly; **Auto** token limits can also look up the selected model when you send a chat. Neither lookup sends SQL or follows redirects. Listing a model doesn't guarantee it supports tools: printed tool calls are not executed. **yolo-auto account & billing** opens the provider's site without sending a key or starting a subscription.
 
 ## Ask about a page
 
-1. Open your query and press **Ctrl+J**, or open a dbt model and choose **Ask AI**. Check **AI model**, **Current page** and, when shown, **dbt model** in the chat header. A plain query page does not target an existing model. Choose **Open model…** to switch to a model's page and chat.
+1. Open your query and press **Ctrl+J**, or open a dbt model and choose **Ask AI**. Check **AI model**, **Current page** and, when shown, **dbt model** in the chat header. A plain query page alone does not target an existing model. Choose **Open model…** for a single-model edit, or request a multi-model workflow with dbt enabled and **Project Home** selected.
 2. Ask for the change or explanation you need. For a data question, chat can look up saved functions for this source and check their definitions. For example, a duplicate *count* is different from a list of repeated addresses. Ask for standalone SQL when you don't want a saved function.
-3. Review the complete proposal and its target before applying. Applying a query puts SQL in the editor; it does not run that SQL. [Query checks](#check-a-proposed-query) are a separate permission. **Automatically Apply AI Edits** is off by default and can also write dbt project files when enabled.
+3. Review proposed edits in the open query or dbt file. Red `−` lines are removals; green `+` lines are additions. Click **Apply** at a change, or use **Alt+J** to select a change and **Alt+A** to apply it. **Apply All** above the editor accepts the remaining changes in that file only. Preview lines are not part of the draft until applied. Neither action runs SQL.
 
 Function proposals can be reviewed and saved manually without opening the function form. To authorize one immediate workspace function save, send `Save function NAME` as its own message.
 
@@ -71,12 +71,14 @@ With a provider configured, open a dbt model and choose **Ask AI**. The assistan
 
 | To do this | Try asking |
 | --- | --- |
-| Add tests | “Make me 10 tests for this model.” The tests appear together in one diff. |
+| Add tests | “Make me 10 tests for this model.” Select each proposed test in chat to review its file. |
 | Convert SQL on a query page | With dbt enabled and **Project Home** selected, paste SQL into chat or the editor and ask “Convert this to dbt and add sources based on schema.” SQL and source YAML change together without creating an unrequested model. |
 | Create a separate model | Choose **New Model → Add with AI** for an empty chat with no page attached, or ask “Add a new model named `daily_orders` from this query” in an existing conversation. The original page stays unchanged; the new model appears in **Pages** and the file explorer. |
 | Move an existing file | “Move `models/file.py` to `models/survey/file.py`,” or, with the model open, “Move this model into `models/survey`.” Review both paths. Moving preserves name and contents; it does not rewrite folder configuration or path selectors. |
 
-Review the combined diff and choose **Apply all changes**. With **Automatically Apply AI Edits** on, DataPug writes the whole proposal without a click. Neither mode runs models, tests or dbt. An occupied new model name or a file changed since review blocks the proposal.
+For a multi-file proposal, select a filename in chat to review it in the editor. Opening a proposed new file does not create it. Use **Apply All** in the file header for that file, or **Apply all changes** in chat for the remaining bundle. With **Automatically Apply AI Edits** on, DataPug can write the whole proposal without a click. File approval alone never authorizes dbt execution. An occupied new model name or a file changed since review blocks the write.
+
+You can request a new model with `sources.yml` open. A filename mentioned in chat is not a saved file: review and apply the proposed files. The source YAML is not a SQL editor.
 
 **Source files:** When creating a model, DataPug checks its inputs for missing source declarations. A sample query using `people.staff` can produce `{{ source('people', 'staff') }}` and a matching YAML change in the same proposal. Existing declarations and their aliases are reused. An unqualified table alone is not enough to guess its schema. Ask for other project `.yml` or `.yaml` files by name. Private profiles and ignored or generated files aren't available to the YAML tools.
 
@@ -85,6 +87,30 @@ Review the combined diff and choose **Apply all changes**. With **Automatically 
 **Template checks:** DataPug parses proposed SQL's Jinja before offering Apply. Do not wrap a standalone `{{ ref('orders') }}` or `{{ var('days') }}` in SQL quotes; either quote style *inside* the call is fine. For an intentional SQL string, escape the variable explicitly. This check does not run dbt or establish that the warehouse accepts the SQL.
 
 **New model style:** Open **Settings → DBT preferences** for this workspace. **Model config** inherits project settings by default; enable it to allow an inline `{{ config(...) }}` header. **Inputs**, **Transformations** and **Output** request named CTEs; **Comments** controls headings. These preferences don't edit existing models or change the SQL/dbt switch.
+
+### Run existing dbt models from chat
+
+With dbt enabled and a **Project Home** selected, ask for an action on saved models: “Run this model,” “Build customers and orders,” “Compile the models tagged nightly,” or “Test the whole project.” **Debug** checks the project’s target connection; it does not debug an individual model.
+
+Review the command, selection and destination in chat. Approving queues the job in [**Runs**](dbt-runs.md), where you can see its progress and final result. Cancelling the review starts nothing. **Test AI Queries** must be enabled; **run**, **build** and **test** also require **Run read-only test queries**. The setting by itself does not authorize writes: dbt can execute project macros and hooks, and protected targets remain blocked.
+
+### Build or update several dbt models
+
+With dbt enabled, a **Project Home**, and a connected source, send one request for the whole change. For example:
+
+- “Build the silver layer for customer and usage data from the `raw` schema.”
+- “Add `account_tier` and `billing_region` from `raw.customers` through staging, intermediate, `dim_customers` and `fct_usage`, with tests.”
+- “Filter internal test accounts out of `stg_usage` and downstream usage models; add `not_null` and `relationships` tests on `customer_id`.”
+
+The assistant first inspects project configuration, model paths, macros, source declarations and the authored dependency graph. **Allow Schema Refreshes** must be enabled for live table/column discovery. Looking up a physical table captures live metadata once for the workflow. If the database is disconnected, the workflow stops with a reconnect instruction rather than planning from stale cached columns; reconnect and send the request again. Bounded profiling additionally requires **Allow Sample Data**; sample uniqueness and enum values are candidates, not proof about the full table. Missing or ambiguous evidence must be resolved rather than guessed.
+
+Before staging changes, chat shows a **Create / Modify** plan with paths, model order, grain, keys, materialization, dependencies and breaking-change warnings. New names are declared in that plan. Existing SQL uses targeted replacements; source and model YAML merges preserve unrelated descriptions, configuration and tests. Intentional column drops or renames must be called out. Incremental output changes need a schema-change warning; DataPug never silently forces a full refresh.
+
+The assistant can submit SQL and properties together in any order. DataPug stages sources first, follows the model dependencies in the plan, then merges properties. A rejected batch changes no drafts; its error identifies the submitted edit to correct. Calculated columns still need documentation, but a YAML `data_type` is optional when its SQL type cannot be established offline. Dates supplied as text must be SQL literals, not bare Jinja substitutions.
+
+Review SQL and YAML using the same per-change, per-file and whole-bundle controls. Validation waits until all proposed changes are applied. With **Test AI Queries** enabled, DataPug then asks separately whether to keep files only, run **Parse and compile**, or also **Build**. Build is offered only with query execution enabled. The question identifies the dbt profile and target; protected targets remain blocked. Even compilation can execute project macros, and a build can write data and run hooks. Permission lasts only for this active workflow, not future requests or restarts.
+
+Verification runs `dbt parse`, then compiles only the changed models (including downstream dependents for existing-project changes). An authorized build targets the changed models and their tests. On a repairable failure, the assistant can stage up to **three repair rounds**, each subject to the same review or auto-apply setting, before repeating scoped verification. Cancellation stops validation and future repairs; it does not undo already applied files or warehouse changes. The final table lists created/modified files, lineage order, tests and observed parse/compile/build/test results. **Not run** is not a pass.
 
 ## Manage conversations
 
@@ -97,6 +123,10 @@ Auto-Apply and a directly requested function save require the chat to be selecte
 ## Set reasoning and track usage
 
 Each provider profile has a **Default thinking level** and **Default reasoning effort**. Leave them on **Provider default** to omit those fields, or choose values your model supports. **Reasoning** in a chat overrides or inherits them for subsequent turns in that conversation only. You can also save request limits before configuring an endpoint.
+
+**Max output tokens** is per provider and applies to chat proposals, tool rounds and SQL repairs. Leave it blank or enter `Auto` (the default) to use the selected model's context window from `/v1/models`. If the provider advertises a smaller output maximum, DataPug uses that limit. If no usable limit is available, DataPug omits `max_tokens` and leaves the choice to the provider.
+
+For a manual cap, enter a whole token count or a decimal shortcut such as `50K`, `100k`, `500k` or `1m`, then choose **Save & use**. `1m` requests 1,000,000 tokens without a model lookup. A context window includes the prompt and tool history, so some providers require a lower output cap. **Logs** shows the requested limit; a truncated response is never offered for Apply. DataPug's independent byte limits and the limits on inline completions and small utility requests are unchanged.
 
 Open **Usage** in the assistant or **Settings → AI providers** for this workspace's locally saved chat, completion and utility totals. Requests include tool rounds, repairs and retries; a chat turn is a prompt that reached a request. Accepts count applied proposals, accepted inline edits and applied utility results, not cancelled or discarded responses.
 

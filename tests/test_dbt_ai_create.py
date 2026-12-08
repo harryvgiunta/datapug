@@ -1,4 +1,4 @@
-"""A model and its companion files share one Apply decision and never replace the originating page."""
+"""A model and its companion files can be reviewed without replacing the originating page."""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 import pytest
-from textual.widgets import Button, Static, TextArea, Tree
+from textual.widgets import Button, OptionList, Static, TextArea, Tree
 
 from datapug.ai import client
 from datapug.ai.dbt import DbtAIContext
@@ -21,6 +21,7 @@ from datapug.dbt_run import find_dbt_runtime
 from datapug.engine import refresh_source_schema
 from datapug.sql import relation_name, relation_parts
 from datapug.tui.app import DataPugApp
+from datapug.tui.query_editor import QueryTextArea
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
 from tests.test_dbt_ai_yaml import calls, invoke, project_app, provider, send
@@ -96,7 +97,16 @@ def test_ai_names_customer_ranking_from_request_or_query(tmp_path, monkeypatch, 
             chat = app.ai_panel.chat
             assert len(receipts) == 1, chat.status_text
             if not automatic:
-                assert not output.exists() and relative in app.query_one('#ai-proposal', TextArea).text
+                files = app.query_one('#ai-review-files', OptionList)
+                assert not output.exists() and files.get_option(relative).id == relative
+                files.highlighted = files.get_option_index(relative)
+                files.focus()
+                await pilot.press('enter')
+                preview = app.screen.query_one(QueryTextArea)
+                assert preview.read_only and not preview.text
+                assert any('select' in preview.render_line(row).text.lower() for row in range(preview.size.height))
+                assert app.screen.query_one('#apply-file', Button).is_on_screen and not output.exists()
+                await pilot.press('escape')
                 assert await pilot.click('#ai-apply')
             await app.workers.wait_for_complete()
             assert output.read_bytes() == generated.encode(), chat.status_text
@@ -161,8 +171,9 @@ def test_pasted_model_with_trailing_subpath_applies_corrected_tool_bundle(tmp_pa
             chat = app.ai_panel.chat
             apply = app.query_one('#ai-apply', Button)
             assert not apply.disabled, chat.status_text
-            diff = app.query_one('#ai-proposal', TextArea).text
-            assert canonical in diff and yaml_path in diff and scratch.strip() not in diff
+            files = app.query_one('#ai-review-files', OptionList)
+            assert {item.id for item in files.options} == {canonical, yaml_path}
+            assert not app.query_one('#ai-proposal').display and app.editor.text == scratch
             assert sources.read_text() == before and not (home / canonical).exists()
             assert await pilot.click(apply)
             await app.workers.wait_for_complete()
@@ -264,8 +275,8 @@ def test_create_applies_model_and_yaml_together(tmp_path, monkeypatch, tool, aut
             apply = app.query_one("#ai-apply", Button)
             if not automatic:
                 assert not apply.disabled, chat.status_text
-                diff = app.query_one("#ai-proposal", TextArea).text
-                assert relative in diff and yaml_path in diff
+                paths = {item.id for item in app.query_one('#ai-review-files', OptionList).options}
+                assert paths == {relative, yaml_path}
                 assert not target.exists()
                 assert (properties.read_text() if properties.exists() else None) == (before if tool else None)
                 assert await pilot.click(apply)
@@ -678,6 +689,52 @@ def test_mid_conversation_add_model_cannot_replace_attached_page(tmp_path, monke
             assert app._document_identity == page and app.editor.text == original
             assert linked_file is None or linked_file.read_bytes() == original.encode()
             assert not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_create_layer_from_source_yaml_then_run_reviewed_model(tmp_path, monkeypatch, d1_source, d1_harness):
+    home = project(tmp_path)
+    declarations = 'version: 2\nsources: [{name: d1, schema: main, tables: [{name: records}]}]\n'
+    source_file = put(home, 'models/sources.yml', declarations)
+    path = 'models/layer1/layer1_customer_facts.sql'
+    query = "select id, label from {{ source('d1', 'records') }} where id = 2\n"
+    prompt = 'Create layer 1 of models to extract business facts from this inference data.\n\n1. customer fact s'
+
+    def respond(messages, tools):
+        if messages[-1]['role'] == 'user':
+            return calls(('stage_dbt_source', {'schema': 'main', 'table': 'records'}))
+        receipt = json.loads(messages[-1]['content'])
+        if 'source_expression' in receipt:
+            assert not receipt['changed'] and 'create_dbt_model' in tools
+            return calls(('create_dbt_model', {'destination': path, 'sql': query}))
+        assert receipt['path'] == path and receipt['pending_apply'] and not receipt['saved']
+        return stream_response(completed(f'New model file: `{path}`\n```sql\n{query}```'))
+
+    provider(monkeypatch, respond)
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'state')
+    session.update_settings(ai=client.AIConfig('http://localhost:9999/v1', 'test'), ai_auto_accept=False)
+
+    async def scenario():
+        app = DataPugApp(session)
+        async with app.run_test(size=(150, 58)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+            app.open_dbt_file(str(home), 'models/sources.yml')
+            requests = len(d1_harness.requests)
+            await send(app, pilot, prompt)
+            chat = app.ai_panel.chat
+            assert chat.proposal is not None, chat.status_text
+            assert [d.path for d in chat.proposal.dbt_drafts] == [path] and chat.proposal.dbt_document is None
+            assert not (home / path).exists()
+            assert await pilot.click('#ai-apply')
+            await pilot.pause()
+            assert (home / path).read_text() == query and source_file.read_bytes() == declarations.encode()
+            assert not session.history and len(d1_harness.requests) == requests
+            app.open_dbt_file(str(home), path)
+            app.editor.focus()
+            await pilot.press('ctrl+enter')
+            await app.workers.wait_for_complete()
+            assert app._main_outcome.rows == [[2, 'beta']]
 
     asyncio.run(scenario())
 

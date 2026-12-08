@@ -8,7 +8,7 @@ from textual.binding import BindingsMap
 from textual.widgets import Static
 
 from datapug.keybindings import key_identity, key_label
-from .palette import EditorPane
+from .palette import CompletionTextArea, EditorPane
 from .query_editor import QueryTextArea
 from .results import ResultsTable
 
@@ -32,6 +32,7 @@ class KeyRehearsal(Static, can_focus=True):
         self._meanings.clear()
         examples: dict[str, str] = {}
         for scope, bindings in (("Workspace", ide.BINDINGS), ("SQL editor", EditorPane.BINDINGS),
+                                ("SQL editor", CompletionTextArea.BINDINGS),
                                 ("SQL editor", QueryTextArea.BINDINGS),
                                 ("Results grid", ResultsTable.BINDINGS)):
             effective = BindingsMap(bindings)

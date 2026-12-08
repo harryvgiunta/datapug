@@ -28,6 +28,7 @@ from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_create import (
     ARTIFACT_ROOTS, ArtifactFolder, project_file_destination, singular_test_destination,
 )
+from datapug.dbt_delete import DbtModelDelete, apply_model_delete, deletable_models, plan_model_delete
 from datapug.dbt_docs import DbtDocs
 from datapug.dbt_edits import DbtDraft, model_ref, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
@@ -45,7 +46,7 @@ from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_v
 from .dbt_authoring import DbtLineage, DbtProblems
 from .dbt_completion import DbtTestCompletion, model_columns
 from .editing import DraftTextArea
-from .palette import CommandPalette, FormEditorPane
+from .palette import CommandPalette, CompletionTextArea, FormEditorPane
 from .query_editor import QueryTextArea
 from .session import Session
 
@@ -1370,6 +1371,96 @@ class DbtModelScreen(DbtDialog):
         self.dismiss(event.option_id)
 
 
+class DbtDeleteModelScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-close"
+    DEFAULT_CSS = "DbtDeleteModelScreen OptionList { height: auto; max-height: 16; }"
+
+    def __init__(self, ide: DataPugApp, home: str, path: str | None) -> None:
+        super().__init__()
+        self.ide, self.home, self.path = ide, home, path
+        self.source = ide.session.source
+        self.origin = ide._workspace_key, ide._document_identity
+        self.plan: DbtModelDelete | None = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static("Delete Model")
+            yield Static(self.home, id="dbt-delete-path", markup=False)
+            if self.path is None:
+                yield OptionList(id="dbt-models", markup=False)
+            yield Static("Loading models…" if self.path is None else "", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close")
+                yield Button("Delete Model", id="dbt-delete-confirm", variant="error", disabled=True)
+
+    def _check_workspace(self) -> None:
+        ide = self.ide
+        if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
+                or ide.session.dbt_project_dir != self.home or ide._dbt_home != self.home
+                or self.origin != (ide._workspace_key, ide._document_identity)
+                or ide._workspace_key != ide.session.source_key() or ide.function_mode):
+            raise DbtError("The workspace changed. Reopen Delete Model in the intended project.")
+        if ide.session.busy or ide.runs.busy:
+            raise DbtError("Wait for the current operation to finish, then reopen Delete Model.")
+
+    async def on_mount(self) -> None:
+        if self.path is not None:
+            self._review(self.path)
+            return
+        try:
+            self._check_workspace()
+            paths = await asyncio.to_thread(lambda: deletable_models(DbtFiles(self.home)))
+            self._check_workspace()
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+            return
+        picker = self.query_one(OptionList)
+        picker.add_options(Option(Text(path), id=path) for path in paths)
+        if paths:
+            self._message("Select a model to review.")
+            picker.focus()
+        else:
+            self._message("No SQL or Python models found under the configured model paths.")
+
+    @on(OptionList.OptionSelected, "#dbt-models")
+    def _select_model(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is not None and event.option_list.display:
+            self._review(event.option_id)
+
+    def _review(self, path: str) -> None:
+        self.query_one("#dbt-delete-path", Static).update(str(Path(self.home) / path))
+        try:
+            self._check_workspace()
+            self.plan = plan_model_delete(DbtFiles(self.home), path, dirty=self.ide._dbt_rename_dirty(self.home))
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+            return
+        if self.path is None:
+            self.query_one(OptionList).display = False
+        self._message("Permanently delete this local model file? Linked Pages are kept as unlinked drafts. "
+                      "Properties, tests and downstream references are not updated. No database objects are dropped.")
+        self.query_one("#dbt-delete-confirm", Button).disabled = False
+        self.query_one("#dbt-close", Button).focus()
+
+    @on(Button.Pressed, "#dbt-delete-confirm")
+    def _delete(self) -> None:
+        if self.plan is None:
+            return
+        ide, plan = self.ide, self.plan
+        self.plan = None
+        self.query_one("#dbt-delete-confirm", Button).disabled = True
+        try:
+            self._check_workspace()
+            with ide.session.guard_dbt_files(self.home, plan.path):
+                apply_model_delete(DbtFiles(self.home), plan, dirty=ide._dbt_rename_dirty(self.home))
+                ide._finish_dbt_paths(self.home, {Path(plan.path): (None, plan.before)},
+                                      f"Deleted {plan.path} · no database objects changed")
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+        else:
+            self.dismiss(None)
+
+
 class DbtTestScreen(DbtDialog):
     DEFAULT_CSS = """
     DbtTestScreen .dbt-dialog { height: 24; }
@@ -1410,8 +1501,8 @@ class DbtTestScreen(DbtDialog):
             yield Static(f"Create a singular data test for {self.model.name}", markup=False)
             yield Input(placeholder="test_name or subfolder/test_name.sql", id="dbt-test-name")
             with FormEditorPane(id="dbt-test-editor"):
-                editor = QueryTextArea(f"select *\nfrom {model_ref(self.model)}\nwhere ", id="dbt-test-sql",
-                                       show_line_numbers=True, dialect=self.dialect)
+                editor = CompletionTextArea(f"select *\nfrom {model_ref(self.model)}\nwhere ", id="dbt-test-sql",
+                                            show_line_numbers=True, dialect=self.dialect)
                 editor.dbt_template = True
                 editor.move_cursor((2, len("where ")))
                 yield editor
@@ -1639,6 +1730,7 @@ class DbtExplorer(Vertical):
 
     _PROJECT_ACTIONS = (
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
+        ("dbt-delete-model", "Delete Model"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
         ("lineage", "Project Lineage"), ("compile-project", "Compile Project"), ("debug", "Debug dbt Connection"),
@@ -1656,6 +1748,8 @@ class DbtExplorer(Vertical):
             return
         for key, label in self._PROJECT_ACTIONS:
             enabled = ide.runs.available if key == "results" else not ide.session.busy
+            if key == "dbt-delete-model":
+                enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
 
     @classmethod
@@ -1898,6 +1992,8 @@ class DbtExplorer(Vertical):
             self.ide.reload_dbt_file()
         elif value == "dbt-move-model":
             self.ide._dispatch_command(value)
+        elif value == "dbt-delete-model":
+            self.ide.action_dbt_delete_model()
         elif value == "rename":
             self.ide.action_dbt_rename()
         elif value in {"format-project", "document-project"}:

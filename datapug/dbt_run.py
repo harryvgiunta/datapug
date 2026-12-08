@@ -35,7 +35,7 @@ from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
 DbtModelCommand = Literal[DbtRunScope, "build", "test", "build-test", "test-file", "compile", "compile-project",
-                          "debug", "show", "show-test", "show-query", "deps"]
+                          "debug", "show", "show-test", "show-query", "deps", "parse"]
 MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
     "run": "This model only",
     "run-with-deps": "Model + predecessors (ancestors)",
@@ -191,6 +191,8 @@ def dbt_named_selectors(project: DbtFiles) -> tuple[str, ...]:
 class DbtNodeUpdate:
     unique_id: str
     status: str
+    rows_affected: int | None = None
+    execution_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,8 @@ class DbtNodeResult:
     evidence: FailureEvidence | None = field(default=None, repr=False)
     test_revision: str = ""
     source_revision: str = ""
+    rows_affected: int | None = None
+    execution_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +220,7 @@ class DbtRunResult:
     preview_available: bool = False
     invocation_id: str = ""
     invocation_route: PostgresRoute | None = field(default=None, repr=False)
+    manifest_revision: tuple = ()  # Parse evidence is not compile/run/test evidence.
 
 
 @dataclass(frozen=True)
@@ -244,6 +249,11 @@ class DbtRun:
     state_inputs: tuple = field(default=(), repr=False)
     singular_test: bool = False
     _preview_inline: str = field(default="", repr=False)
+    model_inputs: tuple[tuple[str, str], ...] = ()
+    selected_ids: tuple[str, ...] = ()
+    project_inputs: tuple = field(default=(), repr=False)
+    dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    compile_report: bool = False
 
     @property
     def _needs_graph(self) -> bool:
@@ -339,6 +349,8 @@ class DbtRun:
                    "FAVOR_STATE_MODE", "PARTIAL_PARSE_FILE_PATH", "EXCLUDE", "SELECT", "SELECTOR", "MODELS",
                    "INDIRECT_SELECTION", "RESOURCE_TYPES", "EXCLUDE_RESOURCE_TYPES", "QUIET", "INLINE", "INLINE_DIRECT",
                    "ENABLE_LEGACY_LOGGER", "UPLOAD_TO_ARTIFACTS_INGEST_API", "SEND_ANONYMOUS_USAGE_STATS")
+        if self.model_inputs or self.project_inputs:
+            options += ("FULL_REFRESH",)
         if self.verb == "deps":
             options += ("DOWNLOADS_DIR", "ADD_PACKAGE", "UPGRADE", "LOCK", "PROFILES_DIR")
         for name in options:
@@ -358,7 +370,10 @@ class DbtRun:
 
     async def execute(self, progress: Callable[[str], None] | None = None, *,
                       node_progress: Callable[[DbtNodeUpdate], None] | None = None) -> DbtRunResult:
-        events = _Events(self.verb, self.limit, progress, node_progress=node_progress)
+        if self.dispatch_guard:
+            self.dispatch_guard()
+        events = _Events(self.verb, self.limit, progress, node_progress=node_progress,
+                         diagnostic_paths=tuple(path for path, _ in self.project_inputs))
         if self.verb == "show":
             if self.model_path and not self.singular_test:  # Singular tests are verified by _check_execution_project.
                 await asyncio.to_thread(_verify_show_source, self)
@@ -403,7 +418,13 @@ class DbtRun:
         else:
             args = self.args
         before = await asyncio.to_thread(_before_run, self)
+        if self.dispatch_guard:
+            self.dispatch_guard()
         code = await _execute(self, args, events)
+        if self.dispatch_guard:
+            self.dispatch_guard()
+        if self.verb == "parse":
+            return await asyncio.to_thread(_parse_result, self, before, code, events)
         return await asyncio.to_thread(_run_result, self, before, code, events)
 
 
@@ -533,18 +554,65 @@ def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTarg
                            preview_sql=query, limit=limit, vars_override=vars_override)
 
 
+def _chat_runtime(run: DbtRun) -> DbtRuntime:
+    runtime = run.runtime
+    if os.name != "nt" or len(runtime.argv) != 1:
+        return runtime  # POSIX exec, bundled Python, and the pinned uv runtime already preserve argv.
+    # Click's Windows console entry point can replace a reviewed selector with local filenames,
+    # even without a shell. A method-qualified glob (e.g. fqn:*) cannot be a Windows filename.
+    if not any("$" in arg or "%" in arg or arg.startswith("~") or
+               (":" not in arg or arg[1:2] == ":") and any(ch in arg for ch in "*?[") for arg in run.args):
+        return runtime
+    directory = runtime.environment
+    if directory and Path(runtime.argv[0]).name.lower() == "dbt.exe":
+        for python in (directory / "Scripts/python.exe", directory / "python.exe"):
+            if _native_dbt(python):
+                return replace(runtime, argv=(str(python), *_CLI_ARGS))
+    raise DbtError("Choose a dbt Python environment in Workspace Settings to pass this selection literally on Windows.")
+
+
+def prepare_chat_dbt_run(home: str, settings: DbtTargetSettings,
+                         command: Literal["run", "build", "compile", "test", "debug"], *, scope: str,
+                         selection: str = "", current_path: str = "", runtime_path: str = "") -> DbtRun:
+    """Bind an explicit chat action to saved project files and the workspace target."""
+    if command not in ("run", "build", "compile", "test", "debug"):
+        raise DbtError("Choose dbt run, build, compile, test or debug.")
+    if command == "debug" and scope != "project":
+        raise DbtError("dbt debug checks the project's target, not a model selection.")
+    if not isinstance(selection, str) or not isinstance(current_path, str):
+        raise DbtError("Choose a saved model, a dbt selection, or the whole project explicitly.")
+    project = DbtFiles(home)
+    revision = ""
+    if scope == "current" and current_path and not selection:
+        revision = project.read(current_path).revision
+    elif scope == "project" and not (selection or current_path):
+        # Without an explicit selection dbt may substitute a default from selectors.yml.
+        selection = "" if command == "debug" else "fqn:*"
+    elif scope != "selection" or not selection.strip() or current_path:
+        raise DbtError("Choose a saved model, a dbt selection, or the whole project explicitly.")
+    run = prepare_dbt_run(home, current_path, revision, settings, command, select=selection,
+                          runtime_path=runtime_path, compile_report=command == "compile")
+    if run.target is None:
+        raise DbtError("Choose a resolved workspace dbt target before running a chat action.")
+    return replace(run, runtime=_chat_runtime(run), project_inputs=dbt_project_inputs(project))
+
+
 def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSettings,
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
-                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None) -> DbtRun:
+                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None,
+                    compile_report: bool = False) -> DbtRun:
     if cte_name is not None and command != "show-query":
         raise DbtError("A highlighted CTE can only be used with an authored query preview.")
     vars_override = validate_run_vars(vars_override)
     include, omit = _selection_tokens(select), _selection_tokens(exclude)
-    if (include or omit) and (named_selector or path or revision or command not in _LIST_TYPES):
-        raise DbtError("Use either a named selector or ad hoc --select / --exclude for dbt run, build or test.")
+    if (include or omit) and (named_selector or path or revision or
+                              command not in _LIST_TYPES and not (command == "compile" and include)):
+        raise DbtError("Use either a named selector or a separate ad hoc dbt selection for run, build, test or compile.")
     if command == "compile-project" and (path or revision or named_selector or state_path or defer or vars_override):
         raise DbtError("Compile Project uses all saved project files and the workspace target's default variables.")
+    if command == "parse" and (path or revision or named_selector or state_path or defer or preview_sql or vars_override):
+        raise DbtError("Parse uses the saved project and the selected target without execution overrides.")
     project = DbtFiles(home)
     if project.config_error:
         raise DbtError("Invalid dbt_project.yml. Fix its YAML before running dbt.")
@@ -627,7 +695,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
             raise DbtError("This test path or package contains a dbt selector operator and cannot be selected literally.")
         selector = f"package:{project.name},path:{path},test_type:singular"
         model_path = path
-    elif command not in {"debug", "compile-project"} and (command != "show" or path or revision):
+    elif command not in {"debug", "compile-project", "parse"} and (command != "show" or path or revision):
         model = project.model(path)
         if model is None:
             raise DbtError("Open a dbt model under the project's configured model-paths.")
@@ -644,7 +712,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                     raise DbtError("This model version cannot be used as a literal dbt selector.")
                 selector += f",fqn:{versioned}"
                 version_id = f"model.{package}.{versioned}"
-            if command == "compile" and Path(model_path).suffix.lower() != ".sql":
+            if command == "compile" and not compile_report and Path(model_path).suffix.lower() != ".sql":
                 raise DbtError("Compiled SQL is available only for SQL models.")
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
@@ -658,7 +726,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                   _preview_inline=preview_inline,
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
                   version_id=version_id, project_revision=project.config_revision, exclude=omit, singular_test=singular_test,
-                  state_inputs=_state_inputs(state, output) if state else ())
+                  state_inputs=_state_inputs(state, output) if state else (),
+                  compile_report=command == "compile" and (compile_report or bool(include)))
 
 
 def _selector_literal(value: str) -> bool:
@@ -772,6 +841,22 @@ def _object(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def dbt_row_count(value: object) -> int | None:
+    # DB-API adapters can return -1 for an unknown count (not zero affected rows).
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def dbt_execution_time(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 2**31:
+        return float(value)
+    return None
+
+
+def _node_metrics(result: dict) -> tuple[int | None, float | None]:
+    return (dbt_row_count(_object(result.get("adapter_response")).get("rows_affected")),
+            dbt_execution_time(result.get("execution_time")))
+
+
 def _classification(value: object) -> str:
     """Recognize common error classes without ever returning matching input."""
     if not isinstance(value, str):
@@ -792,7 +877,7 @@ def _classification(value: object) -> str:
         return "Check the target role's privileges on the database objects used by this node."
     if "incomplete input" in text:
         return "Incomplete SQL query. Check for an unfinished expression, clause or parenthesis."
-    if "syntax error" in text:
+    if "syntax error" in text or "sqlstate 42601" in text:
         match = re.search(r'\b(?:near|at or near)\s+"([^"]{1,16})"', text)
         if match:
             # Only fixed grammar tokens may leave this boundary: identifiers,
@@ -805,21 +890,31 @@ def _classification(value: object) -> str:
             if token == ")":
                 return "SQL syntax error at a closing parenthesis. Check for an empty expression or unmatched parentheses."
         return "Check SQL syntax in the node and its macros."
-    if re.search(r'\bcolumn [^\r\n]{1,256} does not exist\b|\bno such column:', text):
+    if re.search(r'\bcolumn [^\r\n]{1,256} does not exist\b|\bno such column:|\bsqlstate 42703\b', text):
         return "Column not found. Check the columns and aliases in the node's compiled SQL."
-    if re.search(r'\brelation [^\r\n]{1,256} does not exist\b|\bno such table:', text):
+    if re.search(r'\brelation [^\r\n]{1,256} does not exist\b|\bno such table:|\bsqlstate 42p01\b', text):
         return "Relation not found. Check the compiled database, schema and upstream models for this target."
     if "dbt deps" in text and ("packages" in text or "dependencies" in text):
         return "Install the project's dependencies with dbt deps in the selected runtime."
+    if any(token in text for token in ("yaml syntax", "error parsing", "parsing error", "invalid models config",
+                                        "invalid sources config", "schema validation", "mapping values are not allowed",
+                                        "could not find expected ':'", "while parsing a", "duplicate key")):
+        return "Invalid YAML structure. Check indentation, duplicate keys and the model/source/test declarations."
+    if ("depends on a node named" in text or "depends on a source named" in text
+            or "was not found" in text and ("source" in text or "ref" in text)):
+        return "Unresolved dbt reference. Check ref/source names, versions, packages and enabled model declarations."
+    if "compilation error" in text or "jinja" in text or "undefined" in text:
+        return "dbt template compilation failed. Check model Jinja, macro arguments and declared variables."
     return ""
 
 
-_PROGRESS = {
+_STARTUP = {
     ("MainReportVersion", "A001"): "dbt Core started.",
     ("AdapterRegistered", "E034"): "Database adapter loaded.",
     ("FoundStats", "W006"): "Project graph loaded.",
-    ("StatsLine", "Z023"): "dbt finished processing the selection.",
 }
+DBT_STARTUP_MESSAGES = tuple(_STARTUP.values())
+_PROGRESS = {**_STARTUP, ("StatsLine", "Z023"): "dbt finished processing the selection."}
 _START_EVENT = ("MainReportVersion", "A001")
 _NODE_BEGIN = {("LogStartLine", "Q011"), ("NodeStart", "Q024")}
 _NODE_END = ("NodeFinished", "Q025")
@@ -841,12 +936,13 @@ _SETUP_CONNECTION = "Could not connect to the database. Check the target credent
 
 class _Events:
     def __init__(self, verb: str, limit: int, progress: Callable[[str], None] | None, *,
-                 node_progress: Callable[[DbtNodeUpdate], None] | None = None) -> None:
+                 node_progress: Callable[[DbtNodeUpdate], None] | None = None,
+                 diagnostic_paths: tuple[str, ...] = ()) -> None:
         self.verb = verb
         self.limit = limit
         self.progress = progress
         self.node_progress = node_progress if verb in _LIST_TYPES else None
-        self.node_statuses: dict[str, str] = {}
+        self.node_updates: dict[str, DbtNodeUpdate] = {}
         self.invocation = ""
         self.conflict = False
         self.preview: tuple[dict[str, Any], ...] | None = None
@@ -860,6 +956,7 @@ class _Events:
         self.invalid_list = False
         self.no_packages = False
         self.route: PostgresRoute | None = None
+        self.diagnostic_paths = diagnostic_paths
 
     def _progress(self, text: str) -> None:
         if self.progress is not None and text != self.last_progress:
@@ -878,13 +975,15 @@ class _Events:
         if (len(parts) < 3 or not all(parts) or kind not in _LIST_TYPES[self.verb]
                 or info.get("resource_type", kind) != kind):
             return
+        rows = elapsed = None
         if key in _NODE_BEGIN:
             status = "running"
         elif key == _NODE_SKIP:
             status = "skipped"
         else:
+            result = _object(data.get("run_result")) if key == _NODE_END else data
             if key == _NODE_END:
-                status = _object(data.get("run_result")).get("status")
+                status = result.get("status")
             elif kind in _NODE_RESULTS[key]:
                 # LogModelResult.status is adapter output (e.g. CREATE VIEW), not a result enum.
                 status = info.get("node_status") if kind == "model" else data.get("status")
@@ -893,11 +992,23 @@ class _Events:
             if (not isinstance(status, str) or status not in _TERMINAL
                     or status in {"pass", "warn", "fail"} and kind not in {"test", "unit_test"}):
                 return
-        previous = self.node_statuses.get(uid)
-        if previous == status or previous in _TERMINAL or previous is None and len(self.node_statuses) >= _LIVE_NODE_LIMIT:
-            return
-        self.node_statuses[uid] = status
-        self.node_progress(DbtNodeUpdate(uid, status))
+            rows, elapsed = _node_metrics(result)
+        previous = self.node_updates.get(uid)
+        if previous is None:
+            if len(self.node_updates) >= _LIVE_NODE_LIMIT:
+                return
+        elif previous.status in _TERMINAL:
+            if previous.status != status:
+                return
+            # NodeFinished can supply metrics missing from the earlier result line.
+            if previous.rows_affected is not None:
+                rows = previous.rows_affected
+            if previous.execution_time is not None:
+                elapsed = previous.execution_time
+        update = DbtNodeUpdate(uid, status, rows, elapsed)
+        if update != previous:
+            self.node_updates[uid] = update
+            self.node_progress(update)
 
     def feed(self, line: bytes) -> None:
         if len(line) > _EVENT_LIMIT:
@@ -930,6 +1041,17 @@ class _Events:
         elif key == _CORE_ERROR:
             if reason := _classification(data.get("exc")):
                 self.issues[reason] = None
+            detail = data.get("exc")
+            if isinstance(detail, str):
+                text = detail[:8192].replace("\\", "/")
+                locations = [path for path in self.diagnostic_paths if path in text and path.isprintable()][:8]
+                for path in locations:
+                    context = text[text.index(path) + len(path):][:160]
+                    match = re.search(r"\bline ([1-9][0-9]{0,5})(?:,? column ([1-9][0-9]{0,5}))?\b", context)
+                    coordinate = f" line {match[1]}" if match else ""
+                    if match and match[2]:
+                        coordinate += f", column {match[2]}"
+                    self.issues[f"Check saved file {path}{coordinate}."] = None
         elif key in {_PROFILE_ERROR, _PROJECT_ERROR}:
             reason = _classification(data.get("exc")) or (_SETUP_PROFILE if key == _PROFILE_ERROR else _SETUP_PROJECT)
             self.issues[reason] = None
@@ -1160,7 +1282,8 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if run.verb in _LIST_TYPES or run.verb == "show" or run.model_scope != "run" or run.singular_test:
+    if (run.verb in {*_LIST_TYPES, "show", "compile", "parse"} or run.model_scope != "run"
+            or run.singular_test or run.project_inputs):
         _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
@@ -1168,13 +1291,21 @@ def _check_execution_project(run: DbtRun) -> None:
             run.target.verify_profile()
         if run.singular_test:
             _check_test_file(project, run.model_path, run.source_revision)
+    for path, revision in run.model_inputs:
+        _check_source(project, path, revision)
+    if run.project_inputs and dbt_project_inputs(project) != run.project_inputs:
+        raise DbtError("The saved dbt project inputs changed. Review the files before validating again.")
 
 
 async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
+    if run.dispatch_guard:
+        run.dispatch_guard()
     await asyncio.to_thread(_check_execution_project, run)
     env = run._env()
     if run.target is not None and events.verb in {"run", "build", "test", "compile"}:
         events.route = await asyncio.to_thread(postgres_route, run.target, env)
+    if run.dispatch_guard:
+        run.dispatch_guard()
     try:
         job = _WindowsJob() if os.name == "nt" else None
     except OSError:
@@ -1191,6 +1322,8 @@ async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
     ))
     try:
         process = await asyncio.shield(spawn)
+        if run.dispatch_guard:
+            run.dispatch_guard()
         if job is not None:
             job.assign(process.pid)
             assert process.stdin is not None
@@ -1292,11 +1425,12 @@ def _artifact_pair(directory: Path, *, parse: bool = False) -> tuple[_Artifact, 
 
 def _compile_inputs(run: DbtRun) -> tuple[_StatKey, ...]:
     # Profile paths may be intentionally external or linked; only stat them, never read credentials here.
-    if run.target is None or not (run.model_path or run.project_compile):
+    if run.target is None or not (run.model_path or run.model_inputs or run.verb in {"compile", "parse"}):
         return ()
     try:
         config = run.root / "dbt_project.yml"
-        paths = (run.root / run.model_path, config) if run.model_path else (config,)
+        paths = ((*((run.root / path) for path, _ in run.model_inputs), config) if run.model_inputs else
+                 (run.root / run.model_path, config) if run.model_path else (config,))
         if any(_linked(part) for part in (*paths, *paths[0].parents)):
             return ()
         inputs = [item.stat() for item in (*paths, run.target.profiles_dir / "profiles.yml")]
@@ -1356,11 +1490,13 @@ def _check_output_files(*paths: Path) -> None:
 
 def _before_run(run: DbtRun) -> _Before:
     project = DbtFiles(run.root)
-    inputs = _compile_inputs(run) if run.verb == "compile" else ()
-    if run.verb == "compile" and not inputs:
-        raise DbtError("Cannot verify the dbt compile inputs. Check the project and profile paths and permissions.")
+    inputs = _compile_inputs(run) if run.verb in {"compile", "parse"} or run.model_inputs else ()
+    if (run.verb in {"compile", "parse"} or run.model_inputs) and not inputs:
+        raise DbtError("Cannot verify the dbt inputs. Check the project and profile paths and permissions.")
     if run.model_path:
         _check_source(project, run.model_path, run.source_revision)
+    if run.model_inputs:
+        _check_execution_project(run)
     _check_state(run.root, run.artifact_dir, str(run.state_path) if run.state_path else "", run.defer)
     _check_output_files(*(run.artifact_dir / name for name in _ARTIFACTS), run.log_dir / "dbt.log")
     return _Before(_artifact_pair(run.artifact_dir), inputs)
@@ -1406,8 +1542,28 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         if not isinstance(nodes, dict):
             raise ValueError
         rows = _result_rows(results, manifest)
+        if run.model_inputs:
+            _check_execution_project(run)
+            if (_compile_inputs(run) != before.inputs or not run.selected_ids
+                    or args.get("select") != run.selector.split()
+                    or args.get("exclude") or args.get("selector")
+                    or any(uid.startswith("model.") and uid not in run.selected_ids for uid in rows)):
+                raise ValueError
+            for uid in run.selected_ids:
+                node = nodes.get(uid)
+                if not isinstance(node, dict) or node.get("resource_type") != "model":
+                    raise ValueError
+                ephemeral = _object(node.get("config")).get("materialized") == "ephemeral"
+                if not ephemeral and uid not in rows:
+                    raise ValueError
+                if run.verb == "compile" and (node.get("compiled") is not True or
+                                              not isinstance(node.get("compiled_code"), str)):
+                    raise ValueError
         if run.verb == "compile":
-            sql = "" if run.project_compile else _compiled_sql(run, project, nodes, rows)
+            if run.compile_report and (args.get("select") != run.selector.split() or
+                                       tuple(args.get("exclude") or ()) != run.exclude or args.get("selector")):
+                raise ValueError
+            sql = _compiled_sql(run, project, nodes, rows) if run.model_path and not run.compile_report else ""
             revision = (manifest_stamp, results_stamp, before.inputs)
             if not dbt_artifact_current(run, revision):
                 raise ValueError
@@ -1415,6 +1571,13 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                 directory = run.artifact_dir.relative_to(run.root).as_posix()
                 result = replace(result, nodes=_report(project, manifest, rows), artifact_revision=revision,
                                  message=f"Compiled project for target {target.name!r}. Refreshed {directory}/manifest.json and run_results.json.")
+            elif run.model_inputs:
+                result = replace(result, nodes=_report(project, manifest, rows), artifact_revision=revision,
+                                 message="Compiled the exact selected models.")
+            elif run.compile_report:
+                report = _report(project, manifest, rows)
+                message = "Compiled the selected nodes." if report else "dbt compile returned no node results. Check the selection."
+                result = replace(result, nodes=report, artifact_revision=revision, message=message)
             else:
                 result = replace(result, compiled_sql=sql, artifact_revision=revision, message="Compiled the saved model.")
         else:
@@ -1429,6 +1592,8 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
             else:
                 message = f"dbt {run.verb} completed · {len(report):,} node result{'s' if len(report) != 1 else ''}."
             result = replace(result, nodes=report, message=message)
+            if run.model_inputs:
+                result = replace(result, artifact_revision=(manifest_stamp, results_stamp, before.inputs))
         # An external dbt invocation may have overwritten a file during report construction.
         if not all(_unchanged(run.artifact_dir / name, stamp[:-1])
                    for name, stamp in zip(_ARTIFACTS, (manifest_stamp, results_stamp), strict=True)):
@@ -1446,7 +1611,7 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         return DbtRunResult(code, message=str(exc))
     except (ValueError, OSError, RecursionError):
         message = ("No fresh, matching artifacts for this project and target. Check the dbt log and compile again."
-                   if run.project_compile else
+                   if run.verb == "compile" and not run.model_path else
                    "No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
                    if run.verb == "compile" else "No verified node results for this invocation. Check the dbt target and selection.")
         return DbtRunResult(code, message=f"{failure} {message}" if failure else message)
@@ -1568,7 +1733,9 @@ def _report(project: DbtFiles, manifest: dict, rows: dict[str, dict], *, stamps:
             definition = {k: node[k] for k in ("unique_id", "raw_code", "checksum", "test_metadata", "config", "given",
                                                 "expect", "overrides", "depends_on", "model", "versions") if k in node}
             revision = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision, source_revision))
+        affected, elapsed = _node_metrics(row)
+        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision,
+                                    source_revision, rows_affected=affected, execution_time=elapsed))
     return tuple(report)
 
 
@@ -1638,3 +1805,140 @@ def _test_anchor(document: yaml.Node | None, manifest: dict, test: dict) -> int 
     if len(matches) == 1 and owner.start_mark.index <= matches[0] < owner.end_mark.index:
         return line
     return None
+
+
+def dbt_project_inputs(project: DbtFiles) -> tuple:
+    """Bounded inventory, including additions and removals, without retaining project text."""
+    inputs = [(path, _stat_key(project._path(path).stat())) for path in project.paths()]
+    # Installed package macros/models are executable project inputs too, not output artifacts.
+    value = project.config.get("packages-install-path", "dbt_packages")
+    if not _literal(value):
+        raise DbtError("Validation requires a literal, confined packages-install-path.")
+    packages = project._path(value)
+    if packages == project.root:
+        raise DbtError("Validation requires a separate package directory.")
+    if packages.exists():
+        for directory, folders, files in packages.walk(follow_symlinks=False):
+            folders[:] = sorted(name for name in folders if name != ".git")
+            for name in (*folders, *sorted(files)):
+                path = directory / name
+                if _linked(path):
+                    raise DbtError("Validation cannot bind linked package inputs. Install confined package files.")
+                inputs.append((path.relative_to(project.root).as_posix(), _stat_key(path.stat())))
+                if len(inputs) > 20_000:
+                    raise DbtError("The validation input inventory exceeds 20,000 entries.")
+    return tuple(inputs)
+
+
+def prepare_dbt_models(home: str, model_paths: tuple[str, ...], settings: DbtTargetSettings, *,
+                       runtime_path: str = "") -> DbtRun:
+    """Prepare a parse bound to saved models in configured roots; never accept selection syntax."""
+    if not model_paths or len(model_paths) > 128 or len(set(model_paths)) != len(model_paths):
+        raise DbtError("Choose between 1 and 128 distinct saved dbt model paths.")
+    run = prepare_dbt_run(home, "", "", settings, "parse", runtime_path=runtime_path)
+    project = DbtFiles(run.root)
+    available = set(project.models())
+    inputs = []
+    for path in model_paths:
+        if path not in available or Path(path).as_posix() != path or not _selector_literal(path):
+            raise DbtError("Choose exact saved model paths under the project's configured model-paths.")
+        inputs.append((path, project.read(path).revision))
+    return replace(run, model_inputs=tuple(inputs), project_inputs=dbt_project_inputs(project))
+
+
+def _parse_result(run: DbtRun, before: _Before, code: int, events: _Events) -> DbtRunResult:
+    if code or not events.invocation or events.conflict:
+        return DbtRunResult(code, message=events.failure())
+    try:
+        _check_execution_project(run)
+        artifact = _read_current(run.artifact_dir / "manifest.json", parse=True)
+        if artifact is None or artifact[1] is None:
+            raise ValueError
+        stamp, manifest = artifact
+        header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
+        if (before.artifacts[0] and stamp[-1] == before.artifacts[0][0][-1]
+                or header.get("project_name") != run.package or run.target is None
+                or header.get("adapter_type") != run.target.adapter
+                or not isinstance(manifest.get("nodes"), dict)
+                or _compile_inputs(run) != before.inputs
+                or not _unchanged(run.artifact_dir / "manifest.json", stamp[:-1])):
+            raise ValueError
+        return DbtRunResult(code, message="Parsed saved project; fresh manifest verified.",
+                            manifest_revision=(stamp, before.inputs), invocation_id=events.invocation)
+    except (DbtError, ValueError, OSError, RecursionError):
+        return DbtRunResult(code, message="No fresh, matching parse manifest for the saved project and target.")
+
+
+def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = False,
+                      command: Literal["compile", "build"] = "compile") -> DbtRun:
+    """Resolve exact model identities from this parse, expanding descendants without '+' intersections."""
+    try:
+        _check_execution_project(run)
+        artifact = _read_current(run.artifact_dir / "manifest.json", parse=True)
+        if (not parsed.manifest_revision or artifact is None or artifact[1] is None
+                or artifact[0] != parsed.manifest_revision[0]
+                or _compile_inputs(run) != parsed.manifest_revision[1]):
+            raise ValueError
+        manifest = artifact[1]
+        project = DbtFiles(run.root)
+        nodes = manifest["nodes"]
+        if not isinstance(nodes, dict) or any(not isinstance(node, dict) for node in nodes.values()):
+            raise ValueError
+        selected: dict[str, None] = {}
+        for path, revision in run.model_inputs:
+            matches = [uid for uid, node in nodes.items() if node.get("package_name") == run.package
+                       and node.get("resource_type") == "model" and _original_path(node) == path]
+            if len(matches) != 1:
+                raise ValueError
+            node = nodes[matches[0]]
+            raw = node.get("raw_code")
+            if (not isinstance(raw, str)
+                    or DbtProject._artifact_input(raw) != DbtProject._artifact_input(project.read(path).text)):
+                raise ValueError
+            selected[matches[0]] = None
+        if downstream:
+            pending = list(selected)
+            visited = set(pending)
+            graph = manifest["child_map"]
+            while pending:
+                children = graph[pending.pop()]
+                if not isinstance(children, list):
+                    raise ValueError
+                for uid in children:
+                    if uid not in visited:
+                        visited.add(uid)
+                        pending.append(uid)
+                        if nodes.get(uid, {}).get("resource_type") == "model":
+                            selected[uid] = None
+        fqns: Counter[tuple[str, str]] = Counter()
+        prefixes: set[tuple[str, str]] = set()
+        for node in nodes.values():
+            fqn, package = node.get("fqn"), node.get("package_name")
+            if (node.get("resource_type") == "model" and isinstance(package, str)
+                    and isinstance(fqn, list) and all(isinstance(part, str) for part in fqn)):
+                name = ".".join(fqn)
+                fqns[package, name] += 1
+                pieces = name.split(".")
+                prefixes.update((package, ".".join(pieces[:end])) for end in range(1, len(pieces)))
+        selectors = []
+        for uid in selected:
+            node = nodes[uid]
+            # Full FQN plus package intersection avoids filesystem globbing into dependencies.
+            fqn, package = node.get("fqn"), node.get("package_name")
+            if (not isinstance(fqn, list) or not fqn or not isinstance(package, str)
+                    or not _SELECTOR_NAME.fullmatch(package)
+                    or any(not isinstance(part, str) or not _SELECTOR_NAME.fullmatch(part) for part in fqn)):
+                raise ValueError
+            name = ".".join(fqn)
+            if fqns[package, name] != 1 or (package, name) in prefixes:
+                raise ValueError
+            criterion = ""
+            if package == run.package:
+                path = _original_path(node)
+                if not _selector_literal(path):
+                    raise ValueError
+                criterion = f"path:{path},"
+            selectors.append(f"package:{package},{criterion}fqn:{name},resource_type:model")
+        return replace(run, verb=command, selector=" ".join(selectors), selected_ids=tuple(selected))
+    except (KeyError, TypeError, ValueError):
+        raise DbtError("Cannot identify every exact model in the fresh parse manifest; nothing was executed.") from None

@@ -397,6 +397,12 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
     async def scenario():
         app = DataPugApp(workspace(tmp_path))
         async with app.run_test(size=(145, 55)) as pilot:
+            async def wait_for_saved_model():
+                expected = app.editor.text
+                async with asyncio.timeout(5):
+                    while model.read_text() != expected:
+                        await pilot.pause(.02)
+
             tree = await open_home(app, pilot, root)
             await select(tree, pilot, ("file", "models/current.sql"))
             sql_view = app.query_one("#view-sql", Button)
@@ -424,17 +430,19 @@ def test_mixed_switch_normalizes_and_does_not_save_a_sql_preview(tmp_path):
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert model.read_text() == sql  # The toggle alone is not an edit to the file.
             app.editor.insert("-- edited in dbt\n", (0, 0))
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            await wait_for_saved_model()
             assert model.read_text().startswith("-- edited in dbt\n")
             assert model.read_text().count("{{ source('landing', 'orders') }}") == 2
             saved = model.read_bytes()
             assert await pilot.click(sql_view)
             app.editor.insert("-- edited in SQL preview\n", (0, 0))
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            async with asyncio.timeout(5):
+                while app._active_page()["document"] != app.editor.text:
+                    await pilot.pause(.02)
             assert model.read_bytes() == saved
             assert str(state.content) == "SQL preview"
             assert await pilot.click(dbt_view)
-            await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
+            await wait_for_saved_model()
             assert "-- edited in SQL preview" in model.read_text()
             assert model.read_text().count("{{ source('landing', 'orders') }}") == 2
             saved = model.read_bytes()

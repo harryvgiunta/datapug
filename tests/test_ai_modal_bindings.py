@@ -21,6 +21,8 @@ async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_
     secret = 'synthetic-modal-access-key'
 
     async def respond(request):
+        if request.method == 'GET':
+            return httpx.Response(404)
         requests.append(request)
         started.set()
         await release.wait()

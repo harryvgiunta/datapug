@@ -115,6 +115,61 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
 
 
 @async_test
+async def test_output_tokens_settings_row_accepts_shortcuts_and_restores_auto(no_provider_calls):
+    session = Session()
+    app = DataPugApp(session)
+    async with app.run_test(size=(100, 32)) as pilot:
+        settings = SettingsScreen(app, menu="ai")
+        app.push_screen(settings)
+        await pilot.pause()
+        index = next(i for i, row in enumerate(settings.rows) if row.label == "Max output tokens")
+        assert settings.rows[index].detail == "Auto"
+        menu = settings.query_one("#settings-menu", OptionList)
+        for entry, expected in (("50K", 50_000), ("100k", 100_000), ("500k", 500_000), ("1m", 1_000_000),
+                                ("aUtO", None), ("32101", 32_101), ("", None)):
+            menu.focus()
+            menu.highlighted = index
+            await pilot.press("enter")
+            field = app.screen.query_one("#ai-max-output-tokens", Input)
+            assert field.has_focus
+            assert (field.value or field.placeholder) == settings.rows[index].detail
+            field.value = ""
+            if entry:
+                await pilot.press(*entry)
+            await save_form(app, pilot)
+            assert session.ai_config.max_output_tokens == expected
+            assert settings.rows[index].detail == (str(expected) if expected is not None else "Auto")
+        assert Session().ai_config.max_output_tokens is None
+
+
+@async_test
+async def test_invalid_output_tokens_and_cancel_preserve_saved_profile(no_provider_calls):
+    session = Session()
+    saved = AIConfig("https://provider.invalid/v1", "chosen-model", max_output_tokens=9876)
+    session.save_ai_provider("Team", saved, remember=False)
+    disk = session.settings_path.read_bytes()
+    app = DataPugApp(session)
+    async with app.run_test(size=(100, 32)) as pilot:
+        form = AIProviderScreen(app, focus_field="ai-max-output-tokens")
+        app.push_screen(form)
+        await pilot.pause()
+        field = form.query_one("#ai-max-output-tokens", Input)
+        save = form.query_one("#ai-settings-save", Button)
+        for invalid in ("unlimited", "0", "-1", "1.5K", "2148m"):
+            field.value = invalid
+            save.focus()
+            await pilot.press("enter")
+            await pilot.pause(save.active_effect_duration)
+            assert app.screen is form
+            assert "Max output tokens" in str(form.query_one("#ai-settings-error", Static).content)
+            assert session.ai_config == saved
+        field.value = "100k"
+        await pilot.press("escape")
+        assert app.screen is not form
+        assert session.ai_config == saved and session.settings_path.read_bytes() == disk
+
+
+@async_test
 async def test_limits_save_before_provider_is_configured():
     session = Session()
     app = DataPugApp(session)
@@ -203,7 +258,7 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
         assert not request.content
         assert request.headers["Authorization"] == "Bearer synthetic-api-key"
         assert request.headers["x-ntnx-harness-device-id"] == "synthetic-device-key"
-        return httpx.Response(200, json={"data": [{"id": "internal-model"}, {"id": "second-model"}]})
+        return httpx.Response(200, json={"data": [{"id": "internal-model", "context_length": 75_000}, {"id": "second-model"}]})
 
     monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     session = Session({parquet_source.id: parquet_source})
@@ -225,13 +280,17 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
         await pilot.pause()
         assert len(requests) == 1
         assert screen.query_one("#ai-model", Input).value == ""
-        screen.query_one("#ai-model-list", Select).focus()
-        await pilot.press("enter", "down", "enter")
+        choices = screen.query_one("#ai-model-list", Select)
+        choices.focus()
+        await pilot.press("enter")
+        assert any("75,000" in str(option.prompt) for option in choices.query_one(OptionList).options)
+        await pilot.press("down", "enter")
         await pilot.pause()
         assert screen.query_one("#ai-model", Input).value == "internal-model"
         await save_form(app, pilot)
         first_id = session.active_ai_provider
         first_config = session.ai_config
+        assert first_config.max_output_tokens is None
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
         app.screen.query_one("#ai-provider-new", Button).focus()
@@ -240,17 +299,19 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
         assert app.screen.query_one("#ai-api-key", Input).value == ""
         assert app.screen.query_one("#ai-headers", TextArea).text == ""
         for field, value in {"ai-provider-name": "Local", "ai-base-url": "http://localhost:8000/v1",
-                             "ai-model": "manual-model"}.items():
+                             "ai-model": "manual-model", "ai-max-output-tokens": "50K"}.items():
             app.screen.query_one("#" + field, Input).value = value
         await save_form(app, pilot)
         second_id = session.active_ai_provider
         assert second_id != first_id
         app.push_screen(AIProviderScreen(app, focus_field="ai-provider"))
         await pilot.pause()
+        assert app.screen.query_one("#ai-max-output-tokens", Input).value == "50000"
         app.screen.query_one("#ai-provider", Select).value = first_id
         await pilot.pause()
         assert session.active_ai_provider == second_id
         assert app.screen.query_one("#ai-api-key", Input).value == first_config.api_key
+        assert app.screen.query_one("#ai-max-output-tokens", Input).value == ""
         await save_form(app, pilot)
         assert session.active_ai_provider == first_id
         assert session.ai_config == first_config
@@ -260,6 +321,8 @@ async def test_model_discovery_selection_and_profiles_keep_secrets_isolated(parq
     assert restored.active_ai_provider == first_id
     assert restored.ai_config.model == "internal-model"
     assert restored.ai_config.api_key == restored.ai_config.headers == ""
+    assert restored.ai_config.max_output_tokens is None
+    assert restored.ai_provider_config(second_id).max_output_tokens == 50_000
     assert "synthetic-" not in session.settings_path.read_text()
 
 
@@ -277,7 +340,7 @@ async def test_discovery_discards_late_results_after_retarget_or_cancel(monkeypa
             except asyncio.CancelledError:
                 pass
         completed.set()
-        return ("obsolete-model",)
+        return {"obsolete-model": client.ModelLimits()}
 
     monkeypatch.setattr(client, "discover_models", discover)
     session = Session()
@@ -333,7 +396,7 @@ async def test_discovery_requires_missing_header_reentry(monkeypatch):
 
     async def discover(config):
         calls.append(config)
-        return ("available",)
+        return {"available": client.ModelLimits()}
 
     monkeypatch.setattr(client, "discover_models", discover)
     app = DataPugApp(Session())
@@ -445,6 +508,8 @@ async def test_project_setup_save_creates_isolated_provider(recommended, no_prov
         headers = screen.query_one("#ai-headers", TextArea)
         key.value = "synthetic-discarded-key"
         headers.load_text("X-Discard: synthetic-discarded")
+        cap = screen.query_one("#ai-max-output-tokens", Input)
+        cap.value = "500k"
         screen.query_one("#ai-setup-yolo" if recommended else "#ai-provider-new", Button).focus()
         await pilot.press("enter")
         await pilot.pause()
@@ -454,6 +519,7 @@ async def test_project_setup_save_creates_isolated_provider(recommended, no_prov
             assert app.screen is screen and key.has_focus
         assert session.active_ai_provider == old_id
         assert key.value == headers.text == ""
+        assert cap.value == ""
         url, model = screen.query_one("#ai-base-url", Input), screen.query_one("#ai-model", Input)
         if recommended:
             assert (url.value, model.value) == ("https://yolo-auto.com/v1", "yolo")
@@ -463,7 +529,9 @@ async def test_project_setup_save_creates_isolated_provider(recommended, no_prov
             screen.query_one("#ai-provider-name", Input).value = "Internal"
         key.value = "synthetic-new-key"
         headers.load_text("X-Device: synthetic-new")
-        expected = AIConfig(url.value, model.value, key.value, headers=headers.text)
+        cap.focus()
+        await pilot.press("1", "m")
+        expected = AIConfig(url.value, model.value, key.value, headers=headers.text, max_output_tokens=1_000_000)
         await save_form(app, pilot)
         assert app.screen is workspace
 
@@ -487,10 +555,13 @@ async def test_project_setup_explicit_yolo_import_only_edits_the_draft(monkeypat
         screen = app.screen
         key = screen.query_one("#ai-api-key", Input)
         assert not key.value
+        cap = screen.query_one("#ai-max-output-tokens", Input)
+        cap.value = "50K"
         screen.query_one("#ai-settings-import", Button).focus()
         await pilot.press("enter")
         await pilot.pause()
         assert key.value == "synthetic-yolo-key"
+        assert cap.value == ""
         assert screen.query_one("#ai-base-url", Input).value == "https://yolo-auto.com/v1"
         assert screen.query_one("#ai-model", Input).value == "yolo"
         await pilot.press("escape")

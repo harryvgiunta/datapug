@@ -319,6 +319,22 @@ def test_formatting_profiles_accept_older_settings_and_reject_invalid_or_stale_s
     assert SettingsStore(tmp_path).document["formatting"] == {"duckdb": {"use_tabs": True}}
 
 
+def test_existing_provider_without_output_tokens_loads_as_auto_without_rewriting(tmp_path, credential_backend):
+    store = SettingsStore(tmp_path)
+    store.save(ai_settings(store))
+    document = json.loads(store.path.read_bytes())
+    del document["ai_providers"][0]["config"]["max_output_tokens"]
+    original = json.dumps(document).encode()
+    store.path.write_bytes(original)
+    vault = dict(credential_backend.values)
+
+    restored = SettingsStore(tmp_path)
+    config = restored.document["ai_providers"][0]["config"]
+    assert config["max_output_tokens"] is None
+    assert (config["api_key"], config["headers"]) == ("ai-secret", "X-Token: header-secret")
+    assert restored.path.read_bytes() == original and credential_backend.values == vault
+
+
 def test_ai_secret_roundtrip_locked_preferences_and_forgetting(tmp_path, monkeypatch, credential_backend):
     store = SettingsStore(tmp_path)
     store.save(ai_settings(store))

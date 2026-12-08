@@ -36,7 +36,7 @@ def test_raw_linked_yaml_uses_description_provider_only(tmp_path):
             await pilot.press('ctrl+space')
             assert palette.suggestions_visible and palette.view.labels == ['order_term']
             assert not palette._eligible(ai=True)
-            await pilot.press('enter')
+            await pilot.press(app.session.completion_keys['completion_accept'])
             assert editor.text == content.replace('ord_old', 'order_term')
             await pilot.press('ctrl+z')
             assert editor.text == content

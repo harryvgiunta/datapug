@@ -180,18 +180,26 @@ async def test_native_user_run_only_reviewed_provider_request_and_purge(tmp_path
             await app.workers.wait_for_complete()
             await pilot.pause()
 
+        async def open_inbox():
+            app.dreams.open()
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, DreamScreen)
+            status = screen.query_one("#dream-status", Static)
+            async with asyncio.timeout(5):
+                while not status.content:
+                    await pilot.pause(.02)
+            await pilot.pause()  # Loading receipts changes the dialog layout after its first frame.
+            return screen
+
         await run("select 'before-consent'")
         assert not (tmp_path / "local/dreams.json").exists()
-        app.dreams.open()
-        await pilot.pause()
-        assert isinstance(app.screen, DreamScreen)
+        await open_inbox()
         assert await pilot.click("#dream-toggle")
         await pilot.press("escape")
         await run("select 'private-row-marker' as marker; select * from unavailable_fixture_table")
         await run("select 'other-private-marker' as marker")
-        app.dreams.open()
-        await pilot.pause()
-        screen = app.screen
+        screen = await open_inbox()
         assert screen.view.receipt_count == 2 and len(screen.view.cards) == 1
         assert not requests and await pilot.click("#dream-explain")
         expected = screen.card.reviewed_evidence()

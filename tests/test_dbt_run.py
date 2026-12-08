@@ -49,13 +49,13 @@ def _event(events, name, code, *, invocation=_CURRENT, **data):
                                      "msg": "do not display: some-secret"}, "data": data}).encode())
 
 
-def _artifacts(run, *, invocation=_CURRENT, raw=_SQL.strip(), extra=()):
+def _artifacts(run, *, invocation=_CURRENT, raw=_SQL.strip(), extra=(), model_result=None):
     run.artifact_dir.mkdir(parents=True, exist_ok=True)
     model = {"unique_id": "model.demo.report", "name": "report", "resource_type": "model", "package_name": "demo",
              "original_file_path": _MODEL.replace("/", "\\"), "raw_code": raw, "compiled_code": "select 1 as compiled",
              "compiled": True}
     nodes = {model["unique_id"]: model}
-    rows = [{"unique_id": model["unique_id"], "status": "success"}]
+    rows = [{"unique_id": model["unique_id"], "status": "success", **(model_result or {})}]
     for node, row in extra:
         nodes[node["unique_id"]] = node
         rows.append({"unique_id": node["unique_id"], **row})
@@ -760,6 +760,25 @@ def test_build_failure_links_to_the_yaml_test_without_echoing_error(project, mon
     assert "some-secret" not in repr(result)
 
 
+@pytest.mark.parametrize("response,seconds,expected", [
+    ({"rows_affected": 0}, 0, (0, 0.0)), ({"rows_affected": 2310}, 0.125, (2310, 0.125)),
+    ({"rows_affected": -1}, 2.5, (None, 2.5)), ({}, None, (None, None)),
+    ("private adapter response", 0.125, (None, 0.125)), ({"rows_affected": 4}, -1, (4, None)),
+    ({"rows_affected": True}, False, (None, None)), ({"rows_affected": 1.5}, "private", (None, None)),
+    ({"rows_affected": 2**63}, 1e300, (None, None)),
+])
+def test_build_metrics_preserve_zero_and_ignore_unreported_or_invalid_values(project, monkeypatch, response, seconds, expected):
+    async def execute(plan, args, events):
+        _event(events, "MainReportVersion", "A001")
+        _artifacts(plan, model_result={"adapter_response": response, "execution_time": seconds, "failures": 3})
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    node, = asyncio.run(_plan(project, "build").execute()).nodes
+    assert node.status == "success" and (node.rows_affected, node.execution_time) == expected
+    assert "private" not in repr(node)
+
+
 def test_results_and_failure_evidence_share_one_source_snapshot(project, monkeypatch):
     files = DbtFiles(project)
     path = "models/check.sql"
@@ -805,7 +824,10 @@ def test_native_live_events_are_scoped_redacted_and_monotonic(project, monkeypat
         _event(events, "LogTestResult", "Q007", status=["pass"], node_info=node(passed))
         begin(model)
         _event(events, "NodeStart", "Q024", node_info=node(model))
-        _event(events, "LogModelResult", "Q012", status="CREATE VIEW", node_info=node(model, "success"))
+        _event(events, "LogModelResult", "Q012", status="CREATE VIEW", node_info=node(model, "success"), execution_time=0.25)
+        for invocation, count in ((_OLD, 59), (_CURRENT, 0), (_CURRENT, 0)):
+            _event(events, "NodeFinished", "Q025", invocation=invocation, node_info=node(model),
+                   run_result={"status": "success", "adapter_response": {"rows_affected": count, "_message": "some-secret"}})
         begin(model)  # A late start cannot reopen a finished node.
         _event(events, "LogTestResult", "Q007", status="pass", node_info=node(passed, "pass"))
         _event(events, "NodeFinished", "Q025", run_result={"status": "pass", "message": "some-secret"}, node_info=node(passed))
@@ -817,8 +839,10 @@ def test_native_live_events_are_scoped_redacted_and_monotonic(project, monkeypat
 
     monkeypatch.setattr(runtime, "_execute", execute)
     result = asyncio.run(run.execute(messages.append, node_progress=updates.append))
-    assert updates == [runtime.DbtNodeUpdate(uid, state) for uid, state in (
-        (model, "running"), (model, "success"), (passed, "pass"), (failed, "running"), (failed, "fail"), (skipped, "skipped"))]
+    assert updates == [runtime.DbtNodeUpdate(model, "running"), runtime.DbtNodeUpdate(model, "success", execution_time=0.25),
+                       runtime.DbtNodeUpdate(model, "success", 0, 0.25), runtime.DbtNodeUpdate(passed, "pass"),
+                       runtime.DbtNodeUpdate(failed, "running"), runtime.DbtNodeUpdate(failed, "fail"),
+                       runtime.DbtNodeUpdate(skipped, "skipped")]
     assert messages == ["dbt Core started.", "dbt finished processing the selection."]
     assert not result.nodes  # Streaming events do not substitute for verified artifacts.
 

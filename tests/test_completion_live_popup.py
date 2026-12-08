@@ -68,7 +68,7 @@ async def test_typing_filters_and_wraps_at_bottom_right_after_resize(parquet_sou
         await until(pilot, lambda: visible_columns(p) == {'d.id', 'd.label'})
         await pilot.press('i')
         await until(pilot, lambda: visible_columns(p) == {'d.id'})
-        await pilot.press('enter')
+        await pilot.press(app.session.completion_keys['completion_accept'])
         assert app.editor.text == prefix + 'id' + suffix
         assert app.editor.cursor_location == (caret[0], caret[1] + 2)
         assert app.session.run(app.editor.text, record=False).rows == [[1], [2], [3]]
@@ -120,7 +120,7 @@ async def test_real_schema_reload_retargets_popup_while_typing(d1_source, d1_har
             return
         await until(pilot, lambda: visible_columns(app.palette) == {'r.Label Text'})
         assert 'r.Label Text' in drawn(app.palette)
-        await pilot.press('enter')
+        await pilot.press(session.completion_keys['completion_accept'])
         assert app.editor.text == prefix + '"Label Text"' + suffix
         assert session.run(app.editor.text, record=False).rows == [['alpha'], ['beta'], [None]]
         lookup = 'SELECT * FROM renamed_row'
@@ -172,7 +172,7 @@ async def test_late_first_ai_response_cannot_replace_newer_preview(parquet_sourc
         assert app.editor.text == received[-1] and app.editor.has_focus
         assert 'current proposal' in app.palette.details.content.plain
         assert 'superseded' not in app.palette.details.content.plain
-        await pilot.press('enter')
+        await pilot.press(session.completion_keys['completion_accept'])
         assert app.editor.text == 'SELECT upper(label)' + tail
         assert app.editor.cursor_location == (0, len('SELECT upper(label)'))
         assert session.run(app.editor.text, record=False).rows == [['ALPHA'], ['BETA'], [None]]
@@ -181,7 +181,7 @@ async def test_late_first_ai_response_cannot_replace_newer_preview(parquet_sourc
 
 
 @async_test
-async def test_enter_does_not_substitute_an_unseen_replacement_after_ddl(d1_source):
+async def test_tab_indents_instead_of_substituting_an_unseen_replacement_after_ddl(d1_source):
     session = Session({d1_source.id: d1_source})
     app = DataPugApp(session)
     prefix, suffix = 'SELECT r.la', ' FROM records r'
@@ -191,9 +191,9 @@ async def test_enter_does_not_substitute_an_unseen_replacement_after_ddl(d1_sour
         assert visible_columns(app.palette) == {'r.label'} and 'r.label' in drawn(app.palette)
         # The worker has replaced the snapshot; its UI notification hasn't been delivered.
         assert session.run('ALTER TABLE records RENAME COLUMN label TO last_seen', record=False).ok
-        await pilot.press('enter')
-        assert app.editor.text == prefix + '\n' + suffix
-        assert app.editor.cursor_location == (1, 0) and not session.history
+        await pilot.press('tab')
+        assert app.editor.text == prefix + ' ' + suffix
+        assert app.editor.cursor_location == (0, len(prefix) + 1) and not session.history
 
 
 @async_test
@@ -211,11 +211,11 @@ async def test_connection_switch_closes_old_popup_and_rebinds_the_same_alias(d1_
         await load_editor(app, pilot, 'SELECT r. FROM data r ORDER BY id', (0, 9))
         await pilot.press('ctrl+space')
         assert visible_columns(app.palette) == {'r.id', 'r.label'} and 'first_title' not in drawn(app.palette)
-        await pilot.press('l', 'ctrl+space', 'enter')
+        await pilot.press('l', 'ctrl+space', session.completion_keys['completion_accept'])
         assert session.run(app.editor.text, record=False).rows == [['alpha'], ['beta'], [None]]
 
 
-@pytest.mark.parametrize('key', ['enter', 'up', 'down'])
+@pytest.mark.parametrize('key', ['tab', 'enter', 'up', 'down'])
 @async_test
 async def test_offscreen_local_popup_returns_keys_to_editor(parquet_source, key):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
@@ -231,6 +231,9 @@ async def test_offscreen_local_popup_returns_keys_to_editor(parquet_source, key)
         if key == 'enter':
             assert app.editor.text == doc.replace('d.la ', 'd.la\n ')
             assert app.editor.cursor_location == (2, 0)
+        elif key == 'tab':
+            assert app.editor.text == doc.replace('d.la ', 'd.la  ')
+            assert app.editor.cursor_location == (1, caret[1] + 1)
         else:
             assert app.editor.text == doc and app.editor.cursor_location[0] == (0 if key == 'up' else 2)
         assert app.editor.has_focus and not app.session.history
@@ -257,7 +260,7 @@ async def test_quoted_cte_alias_edits_execute_in_each_clause(d1_source, d1_harne
             await pilot.press('ctrl+space')
             alias = 'd' if '(SELECT * FROM chosen)' in draft else 'x'
             assert visible_columns(app.palette) == {alias + '.select'}
-            await pilot.press('enter')
+            await pilot.press(session.completion_keys['completion_accept'])
             assert app.editor.text == original.replace('"sestale"', '"select"')
             assert app.editor.cursor_location == (1, len(left) + len('lect"'))
             assert len(d1_harness.requests) == reads

@@ -608,10 +608,13 @@ class AIContext:
                 if (not isinstance(value, list) or not specification.get("minItems", 0) <= len(value)
                         <= specification.get("maxItems", len(value))):
                     return json.dumps({**failure, "error": "Invalid tool argument type or range."})
-                if any(not isinstance(item, str) for item in value):
-                    return json.dumps({**failure, "error": "Invalid tool argument type or range."})
+                item_type = specification["items"].get("type")
+                if any(not isinstance(item, dict if item_type == "object" else str) for item in value):
+                    return json.dumps({**failure, "error": f"{key}: expected an array of {item_type} values."})
                 if specification.get("uniqueItems") and len(set(value)) != len(value):
                     return json.dumps({**failure, "error": "Projection columns must be distinct registered column names."})
+            if expected == "object" and not isinstance(value, dict):
+                return json.dumps({**failure, "error": f"{key}: supply the structured object directly, not a JSON-encoded string."})
             if (expected == "string" and not isinstance(value, str)) or (
                 expected == "integer" and (
                     type(value) is not int or not specification["minimum"] <= value <= specification["maximum"]

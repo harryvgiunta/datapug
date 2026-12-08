@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from datapug.dbt import DbtError
 from datapug.dbt_run import DbtNodeResult, DbtNodeUpdate, DbtRun
-from datapug.run_history import MAX_MESSAGES, MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
+from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -95,7 +95,7 @@ class WorkspaceRuns:
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
-              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> None:
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> str | None:
         app = self.ide
         app.show_runs()
         if self.busy:
@@ -121,23 +121,21 @@ class WorkspaceRuns:
                     settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
 
         def message(text: str) -> None:
-            if text and text not in record.messages:
-                if len(record.messages) == MAX_MESSAGES:
-                    record.messages.pop(0)
-                record.messages.append(text)
-                if self._here(record):
-                    app.runs_panel.progress(record, message=text)
+            if record.add_message(text) and self._here(record):
+                app.runs_panel.progress(record, message=text)
 
         def node_update(update: DbtNodeUpdate) -> None:
             old = record.nodes.get(update.unique_id)
             if old is None and len(record.nodes) >= MAX_NODES:
                 message("Node display limit reached; additional nodes are not shown.")
                 return
-            if old is None or old.status != update.status:
-                node = RunNode(update.unique_id, update.status)
-                record.nodes[node.unique_id] = node
-                if self._here(record):
-                    app.runs_panel.progress(record, node=node)
+            if update.rows_affected is not None and (old is None or old.rows_affected is None):
+                record.reported_rows = (record.reported_rows or 0) + update.rows_affected
+            node = RunNode(update.unique_id, update.status, rows_affected=update.rows_affected,
+                           execution_time=update.execution_time)
+            record.nodes[node.unique_id] = node
+            if self._here(record):
+                app.runs_panel.progress(record, node=node)
 
         async def execute() -> None:
             self._started = True
@@ -168,12 +166,17 @@ class WorkspaceRuns:
                 result = await plan.execute(message, node_progress=node_update)
                 record.exit_code = result.exit_code
                 record.status = "success" if result.exit_code == 0 else "failed"
+                if result.nodes:
+                    record.reported_rows = None  # Reconcile from the verified results, including undisplayed nodes.
                 for row in result.nodes:
+                    if row.rows_affected is not None:
+                        record.reported_rows = (record.reported_rows or 0) + row.rows_affected
                     if row.unique_id not in record.nodes and len(record.nodes) >= MAX_NODES:
                         message("Node display limit reached; additional nodes are not shown.")
                         continue
                     record.nodes[row.unique_id] = RunNode(row.unique_id, row.status, row.reason,
-                                                          row.path, row.row, row.source_revision)
+                                                          row.path, row.row, row.source_revision,
+                                                          rows_affected=row.rows_affected, execution_time=row.execution_time)
                 if not result.nodes or result.exit_code:
                     message(result.message)
                 if current():
@@ -221,6 +224,7 @@ class WorkspaceRuns:
         self._task = asyncio.create_task(execute(), name="DataPug dbt run")
         # Textual can stop its observer before Unmount. Keep ownership until dbt is reaped and history saved.
         app.run_worker(asyncio.shield(self._task), name=label, group="dbt-execution", exit_on_error=False)
+        return record.id
 
     def cancel(self) -> None:
         if self._active is not None and self._active.status == "running" and not self._cancelling:

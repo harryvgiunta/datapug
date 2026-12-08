@@ -40,10 +40,10 @@ async def accept_case(app, pilot, key):
     assert 'CASE WHEN  THEN  ELSE  END' in app.editor.text
 
 
-@pytest.mark.parametrize('key', ['ctrl+g', 'tab'])
-def test_custom_accept_edits_and_revisits_shifted_fields(tmp_path, key):
+@pytest.mark.parametrize('key', ['ctrl+g', 'enter'])
+def test_persisted_custom_accept_edits_and_revisits_shifted_fields(tmp_path, key):
+    workspace(tmp_path).update_settings(completion_keys={'completion_accept': key})
     session = workspace(tmp_path)
-    session.update_settings(completion_keys={'completion_accept': key})
     app = DataPugApp(session)
     doc = '-- keep\r\nSELECT casXYZ AS untouched'
 
@@ -53,6 +53,12 @@ def test_custom_accept_edits_and_revisits_shifted_fields(tmp_path, key):
             editor.load_text(doc)
             editor.move_cursor((1, len('SELECT cas')))
             editor.focus()
+            await pilot.press('ctrl+space')
+            assert app.palette.suggestions_visible
+            await pilot.press('tab')
+            assert editor.text == doc.replace('casXYZ', 'cas  XYZ')
+            await pilot.press('ctrl+z')
+            assert editor.text == doc and editor.cursor_location == (1, len('SELECT cas'))
             await accept_case(app, pilot, key)
             assert editor.cursor_location == (1, len('SELECT CASE WHEN '))
             await pilot.press('1', 'tab', '2', 'shift+tab')
@@ -82,7 +88,7 @@ def test_stale_snippet_cannot_capture_ordinary_tab(tmp_path, cancel):
             editor.load_text(original)
             editor.move_cursor((0, len('SELECT cas')))
             editor.focus()
-            await accept_case(app, pilot, 'enter')
+            await accept_case(app, pilot, session.completion_keys['completion_accept'])
             if cancel == 'escape':
                 await pilot.press('escape')
             elif cancel == 'blur':
@@ -100,6 +106,7 @@ def test_stale_snippet_cannot_capture_ordinary_tab(tmp_path, cancel):
                 assert editor.text == original and editor.cursor_location == (0, len('SELECT cas'))
             await pilot.pause()
             assert not editor.owns_snippet_key('tab')
+            app.palette.close()  # This Tab has no suggestion to accept.
             before = editor.text
             _, col = editor.cursor_location
             await pilot.press('tab')
@@ -125,7 +132,7 @@ def test_dbt_snippet_preserves_authored_template_and_undo(tmp_path):
             editor = app.editor
             editor.focus()
             editor.move_cursor((0, len('SELECT cas')))
-            await accept_case(app, pilot, 'enter')
+            await accept_case(app, pilot, app.session.completion_keys['completion_accept'])
             await pilot.press('tab', 'tab')
             assert editor.cursor_location == (0, len('SELECT CASE WHEN  THEN  ELSE '))
             assert editor.text == doc.replace('cas_old', 'CASE WHEN  THEN  ELSE  END')

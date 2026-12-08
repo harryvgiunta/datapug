@@ -85,7 +85,7 @@ async def test_inline_fn_first_selection_survives_startup_reconnect(parquet_sour
         async with app.run_test(size=(150, 48)) as pilot:
             assert await asyncio.to_thread(started.wait, 5)
             assert not session.source_connected()
-            await pilot.press("backslash", "f", "n", "enter")
+            await pilot.press("backslash", "f", "n", session.completion_keys["completion_accept"])
             search = app.query_one("#fn-search", Input)
             assert search.has_focus
             search.value = "rows_above"

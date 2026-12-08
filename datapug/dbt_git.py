@@ -7,13 +7,14 @@ import stat
 import subprocess
 import unicodedata
 from dataclasses import dataclass
-from difflib import SequenceMatcher, unified_diff
+from difflib import unified_diff
 from pathlib import Path
 from threading import Timer
 from time import monotonic
 
 from datapug.dbt import DbtError, _linked, _relative, _safe_root
 from datapug.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT
+from datapug.line_patch import changed_ranges
 
 
 @dataclass(frozen=True)
@@ -437,13 +438,8 @@ def inline_changes(before: str | None, draft: str) -> InlineChanges:
     old, new = lines(before or ''), lines(draft)
     added: set[int] = set()
     removed: dict[int, tuple[str, ...]] = {}
-    # Repeated SQL/CSV lines still match. The popularity heuristic can otherwise
-    # paint an unchanged suffix as entirely replaced after one edit near the top.
-    if old == new:
-        return InlineChanges(frozenset(), {})
-    for tag, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
-        if tag != 'equal':
-            added.update(range(c, d))
-            if a < b:
-                removed[c] = tuple(line.rstrip('\r\n') for line in old[a:b])
+    for a, b, c, d in changed_ranges(old, new):
+        added.update(range(c, d))
+        if a < b:
+            removed[c] = tuple(line.rstrip('\r\n') for line in old[a:b])
     return InlineChanges(frozenset(added), removed)

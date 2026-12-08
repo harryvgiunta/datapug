@@ -1169,7 +1169,7 @@ class _RecoveredPage:
 def _merge_workspace(base, local, remote, recovered):
     def recover_page(before, ours, page, name):
         old = _endpoint(before)
-        moved = old is not None and _endpoint(page) not in (old, None)
+        moved = old is not None and page is not _ABSENT and _endpoint(page) != old
         if ours is _ABSENT or page is _ABSENT:
             survivor = page if ours is _ABSENT else ours
             if {**before, "cursor": survivor["cursor"]} == survivor:
@@ -1284,11 +1284,12 @@ class WorkspaceStore(_JSONStore):
             raise ValueError("invalid workspace field type") from exc
 
     @contextmanager
-    def guard_file_move(self, home: str, source: str, destination: str, pages: list[dict]):
+    def guard_project_files(self, home: str, paths: tuple[str, ...], pages: list[dict]):
         """Exclude other publishers from endpoint approval through link publication."""
         if self.error:
             raise ValueError(self.error)
-        endpoints = {(Path(home), Path(source)), (Path(home), Path(destination))}
+        root = Path(home)
+        endpoints = {(root, Path(path)) for path in paths}
 
         def affected(inventory):
             return {p["id"]: (p["dbt_file"], p["document"], p.get("dbt_views"), p["source"], p["dialect"])
@@ -1298,13 +1299,14 @@ class WorkspaceStore(_JSONStore):
             current = self._read()
             if current is None:
                 if self._snapshot is not None:
-                    raise ValueError(f"Workspace removed outside this session at {self.path}. Restore it before moving files.")
+                    raise ValueError(f"Workspace removed outside this session at {self.path}. "
+                                     "Restore it before changing project files.")
                 durable = []
             else:
                 durable = self._latest_workspace(current)["pages"]
             if affected(durable) != affected(pages):
-                raise ValueError("A linked page for this move changed in another workspace session. "
-                                 "Reopen the workspace and review the move again.")
+                raise ValueError("A linked page for a reviewed file changed in another workspace session. "
+                                 "Reopen the workspace and review the file change again.")
             yield
 
     def _latest_workspace(self, current: bytes) -> dict:

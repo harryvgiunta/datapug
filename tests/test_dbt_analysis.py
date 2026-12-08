@@ -8,7 +8,7 @@ from rich.text import Text
 from textual import events
 from textual.widgets import OptionList, Tree
 
-from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug.dbt_analysis import analyze_file, analyze_native_sql, documentation_projection
 from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
@@ -27,6 +27,80 @@ from tests.toolbar_support import choose_action
 
 def lint(text, dialect, schema=SchemaContext()):
     return analyze_file(None, 'model.sql', text, dialect, schema)
+
+
+def postgres_projections(tmp_path, sql):
+    home = project(tmp_path)
+    path = 'models/scenario.sql'
+    put(home, path, sql)
+    index = DbtIndex(DbtFiles(home), {}, dialect='postgres')
+    result = analyze_file(index, path, sql, 'postgres', SchemaContext())
+    fields, complete = documentation_projection(index, index.for_path(path)[0], 'postgres', SchemaContext())
+    return result, fields, complete
+
+
+def test_postgres_date_spine_and_prices_have_typed_outputs_without_catalog_origins(tmp_path):
+    sql = """WITH days AS (
+      SELECT g.day::date AS day FROM generate_series(current_date::timestamp,
+        greatest(DATE '2026-12-19', current_date)::timestamp, interval '1 day') AS g(day)
+    ), prices AS (
+      SELECT v.plan_group, v.price FROM (VALUES ('pro',39.00::numeric), ('fleet',100.0::numeric)) AS v(plan_group,price)
+    ), metrics AS (
+      SELECT d.day, p.price, count(*) FILTER (WHERE p.plan_group = 'pro') OVER (PARTITION BY d.day) AS n
+      FROM days d CROSS JOIN prices p
+    ) SELECT day, coalesce(n,0) = 1 AS one_plan, CASE WHEN n > 0 THEN price::numeric ELSE NULL END AS cost,
+             n, sum(price) OVER (ORDER BY day) AS running_cost,
+             day <= DATE '2026-12-18' AND row_number() OVER (ORDER BY day) = 1 AS recommended FROM metrics"""
+    result, fields, complete = postgres_projections(tmp_path, sql)
+    assert complete and result.complete and not result.diagnostics
+    for columns in (fields, result.columns):
+        assert [(f.column.name, f.column.type.lower()) for f in columns] == [
+            ('day', 'date'), ('one_plan', 'boolean'), ('cost', 'decimal'), ('n', 'bigint'), ('running_cost', ''),
+            ('recommended', 'boolean')]
+        assert not any(f.origins or f.name_from for f in columns)
+
+
+@pytest.mark.parametrize(('args', 'typ'), [
+    ("current_date::timestamp, '2026-12-19'::timestamp, interval '1 hour'", 'timestamp'),
+    ("DATE '2026-12-08', DATE '2026-12-19', interval '1 day'", ''),
+    ('0, 11', 'integer'),
+])
+def test_named_series_exposes_only_its_proven_scalar_column(tmp_path, args, typ):
+    result, fields, complete = postgres_projections(tmp_path, f'SELECT g.n FROM generate_series({args}) AS g(n)')
+    assert complete and result.complete and [(f.column.name, f.column.type) for f in fields] == [('n', typ)]
+
+
+@pytest.mark.parametrize(('relation', 'condition'), [
+    ("invent_series(1,2) AS x(k)", 'true'),
+    ("generate_series(current_date::timestamp, current_date::timestamp) AS x(k)", 'true'),
+    ("generate_series(missing::timestamp, current_date::timestamp, interval '1 day') AS x(k)", 'true'),
+    ("generate_series(DATE '2026-02-30'::timestamp, current_date::timestamp, interval '1 day') AS x(k)", 'true'),
+    ("generate_series(current_date::timestamp, current_date::timestamp, interval '0 day') AS x(k)", 'true'),
+    ("other.generate_series(current_date::timestamp, current_date::timestamp, interval '1 day') AS x(k)", 'true'),
+    ("generate_series(current_date::timestamp, current_date::timestamp, interval '1 day') AS x(k,extra)", 'true'),
+    ("(VALUES (1), (2,3)) AS x(k)", 'true'),
+    ("(VALUES ('a','b')) AS x(k)", 'true'),
+    ("(VALUES (1,2)) AS x(k,k)", 'true'),
+    ("(VALUES (invent_price())) AS x(k)", 'true'),
+    ("(VALUES ('bad'::numeric)) AS x(k)", 'true'),
+    ("(VALUES (1), ('bad')) AS x(k)", 'true'),
+    ("(VALUES (1,)) AS x(k)", 'true'),
+    ("(VALUES (1)) AS x(k)", 'typo.k > 0'),
+    ("(VALUES (1)) AS x(k)", 'x.missing > 0'),
+])
+def test_postgres_bad_local_inputs_cannot_be_laundered_by_a_later_cte(tmp_path, relation, condition):
+    sql = f'WITH input AS (SELECT 1 AS n FROM {relation} WHERE {condition}) SELECT n FROM input'
+    result, _, complete = postgres_projections(tmp_path, sql)
+    assert not complete and not result.complete
+
+
+def test_postgres_expression_types_do_not_guess_overloads_or_common_case_types(tmp_path):
+    sql = """SELECT CASE WHEN x.v = 1 THEN x.v::bigint ELSE 2.5 END AS mixed,
+                    sum(x.v) OVER () = 1 AS overloaded, CASE WHEN x.v = 1 THEN x.stamp::timestamptz END AS stamp
+             FROM (VALUES (1,'2026-12-19')) AS x(v,stamp)"""
+    result, fields, complete = postgres_projections(tmp_path, sql)
+    assert complete and result.complete
+    assert [f.column.type.lower() for f in fields] == ['', '', 'timestamptz']
 
 
 @pytest.mark.parametrize('dialect', ['postgres', 'duckdb', 'sqlite'])
@@ -188,7 +262,7 @@ def test_typing_source_arguments_shows_project_names_without_accepting_macro(tmp
             await pilot.pause(0.05)
             assert app.palette.suggestions_visible and app.palette.view.labels == ['orders']
             typed = app.editor.text
-            await pilot.press('enter')
+            await pilot.press(app.session.completion_keys['completion_accept'])
             assert app.editor.text == head + "{{ source ('landing', 'orders'" + tail
             app.editor.action_undo()
             assert app.editor.text == typed
@@ -235,7 +309,7 @@ def test_jinja_left_join_completes_each_alias_before_where(tmp_path, request, so
                     assert 'column' in editor.dbt_detail(dot).lower()
                     assert not editor.dbt_detail(editor.text.index('WHERE'))
                 palette.highlighted = palette.view.labels.index(f'{alias}.{field}')
-                await pilot.press('enter')
+                await pilot.press(app.session.completion_keys['completion_accept'])
             assert editor.text == head + f'x.{field} = y.{field}' + tail
             await feedback_ready(app, pilot)
             assert not [d for d in app.query_one(DbtProblems).diagnostics if d.severity == 'error']
@@ -343,7 +417,7 @@ def test_ref_popup_accept_is_one_edit_and_leaves_caret_ready_to_join(tmp_path, p
             await pilot.pause()
             assert app.palette.suggestions_visible
             app.palette.highlighted = app.palette.view.labels.index('sales_orders')
-            await pilot.press('enter')
+            await pilot.press(app.session.completion_keys['completion_accept'])
             accepted = "select * from {{ ref('sales_orders') }} AS so"
             assert editor.text == accepted + '\nwhere true'
             assert editor.cursor_location == (0, len(accepted))

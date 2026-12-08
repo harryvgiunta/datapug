@@ -5,6 +5,7 @@ from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 import re
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len, chop_cells, split_graphemes
 from textual.document._document_navigator import DocumentNavigator
@@ -14,6 +15,9 @@ from textual.geometry import Offset
 from textual.widgets.text_area import Location
 
 from datapug.sql import SqlError, cte_declarations, lex_sql, statement_spans
+
+if TYPE_CHECKING:
+    from datapug.line_patch import LinePatch
 
 
 _NEWLINE = re.compile(r"\r\n|\n|\r")
@@ -112,6 +116,7 @@ class FoldedDocument(WrappedDocument):
     _cut_ends: list[int]
     _shifts: list[int]
     _ghosts: dict[int, str] | None = None
+    _action_rows: list[int] | None = None
     ghost_width = 0
 
     @property
@@ -130,13 +135,31 @@ class FoldedDocument(WrappedDocument):
     def ghost(self, y: int) -> str | None:
         return self._ghosts.get(y) if self._ghosts else None
 
-    def project(self, ranges: Iterable[tuple[int, int]], deleted: dict[int, tuple[str, ...]] | None = None) -> None:
+    def action_index(self, y: int) -> int | None:
+        if self._action_rows:
+            i = bisect_right(self._action_rows, y) - 1
+            if i >= 0 and self._action_rows[i] == y:
+                return i
+        return None
+
+    def action_y(self, index: int) -> int:
+        assert self._action_rows is not None
+        return self._action_rows[index]
+
+    def project(self, ranges: Iterable[tuple[int, int]], deleted: dict[int, tuple[str, ...]] | None = None,
+                pending: LinePatch | None = None) -> None:
         self._unproject()
         source = self._offset_to_line_info
         # Splice visual rows only. Keep the original wrapped map available for
         # incremental edits and use cumulative shifts to locate the real caret.
         edits = [(top, stop, ()) for top, stop in ranges]
-        if deleted:
+        if pending is not None:
+            # Real (removed) rows remain editable. Proposed rows and their Apply
+            # control follow the old range and share its right-hand anchor.
+            self._action_rows = []
+            edits.extend((h.stop, h.stop, h.lines) for h in pending.hunks)
+            edits.sort(key=lambda item: (item[0], item[1]))
+        elif deleted:
             edits.extend((row, row, lines) for row, lines in deleted.items())
             edits.sort(key=lambda item: (item[0], -item[1]))  # Folds consume ghosts in their body.
         if not edits:
@@ -158,6 +181,8 @@ class FoldedDocument(WrappedDocument):
             # its insertion boundary. The ghost itself is never a cursor stop.
             anchor = source[first] if first < len(source) else source[-1]
             for line in lines:
+                if pending is not None:
+                    line = line.rstrip('\r\n')
                 if "\t" in line:
                     line = expand_tabs_inline(line, self._tab_width)
                 if not self._width:
@@ -166,6 +191,10 @@ class FoldedDocument(WrappedDocument):
                 for part in parts:
                     self._ghosts[len(visible)] = part
                     visible.append(anchor)
+            if pending is not None and top == stop:
+                self._action_rows.append(len(visible))
+                self._ghosts[len(visible)] = ''
+                visible.append(anchor)
             self._cuts.append(first)
             self._cut_ends.append(end)
             self._shifts.append(len(visible) - end)
@@ -179,6 +208,7 @@ class FoldedDocument(WrappedDocument):
             self._offset_to_line_info = self._unfolded_rows
             self._unfolded_rows = None
         self._ghosts = None
+        self._action_rows = None
         self.ghost_width = 0
 
     def wrap(self, width: int, tab_width: int | None = None) -> None:

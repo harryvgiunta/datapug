@@ -23,7 +23,7 @@ def test_restart_isolates_workspaces_and_project_roots(tmp_path):
                  "dbt build failed · 2 node results. Check SQL syntax in the node and its macros."],
                  nodes={"test.shop.orders": RunNode("test.shop.orders", "fail",
                         "1 failure reported. Review the test definition and affected data.",
-                        "models/tests.yml", 0, "b" * 64)})
+                        "models/tests.yml", 0, "b" * 64, rows_affected=0, execution_time=0.125)}, reported_rows=0)
     cancelled = run(4, status="cancelled", exit_code=None)
     other_project = run(2, project="C:/archive/root")
     other_workspace = run(2, workspace="duplicate workspace")
@@ -83,6 +83,22 @@ def test_missing_or_legacy_workspace_load_never_creates_history(tmp_path):
     assert workspace.read_bytes() == b'{"version":1}'
 
 
+def test_pre_metrics_history_loads_without_inventing_values_or_rewriting(tmp_path):
+    store = RunHistory(tmp_path)
+    node = RunNode("model.p.orders", "success", path="models/orders.sql")
+    record = run(nodes={node.unique_id: node})
+    store.save(record)
+    path = tmp_path / "dbt-runs.json"
+    doc = json.loads(path.read_bytes())
+    entry, = doc["runs"]
+    del entry["reported_rows"], entry["nodes"][0]["rows_affected"], entry["nodes"][0]["execution_time"]
+    original = json.dumps(doc).encode()
+    path.write_bytes(original)
+    assert load(store, record) == [record] and path.read_bytes() == original
+    store.save(run(2, reported_rows=8))
+    assert load(store, record) == [run(2, reported_rows=8), record]
+
+
 @pytest.mark.parametrize("payload", [b"{broken", b'{"version":0,"runs":[]}', b'{"version":1,"runs":{},"runs":[]}',
                                     b'{"version":1,"runs":[{"id":"invalid"}]}'])
 def test_bad_documents_are_not_replaced_on_load_or_save(tmp_path, payload):
@@ -107,13 +123,17 @@ def test_invalid_finalization_cannot_displace_saved_result(tmp_path, changes):
     assert load(store, record) == [record]
 
 
-def test_tampered_display_data_is_never_shown_or_rewritten(tmp_path):
+@pytest.mark.parametrize("field,value", [("messages", ["select password from users"]), ("reported_rows", False),
+                                         ("rows_affected", -1), ("execution_time", "secret")])
+def test_tampered_display_data_is_never_shown_or_rewritten(tmp_path, field, value):
     store = RunHistory(tmp_path)
-    record = run()
+    node = RunNode("model.p.orders", "success")
+    record = run(nodes={node.unique_id: node})
     store.save(record)
     path = tmp_path / "dbt-runs.json"
     doc = json.loads(path.read_bytes())
-    doc["runs"][0]["messages"] = ["select password from users"]
+    entry = doc["runs"][0]
+    (entry["nodes"][0] if field in {"execution_time", "rows_affected"} else entry)[field] = value
     tampered = json.dumps(doc).encode()
     path.write_bytes(tampered)
     with pytest.raises(ValueError):
@@ -135,15 +155,16 @@ def test_retention_is_newest_first_per_scope_and_globally(tmp_path, monkeypatch)
     assert load(store, other) == [recent_other]
 
 
-def test_large_run_retains_bounded_nodes_and_tail_of_progress(tmp_path):
+@pytest.mark.parametrize("startup", [[], ["dbt Core started.", "Database adapter loaded.", "Project graph loaded."]])
+def test_large_run_retains_startup_and_bounded_tail_of_progress(tmp_path, startup):
     nodes = {n.unique_id: n for n in (RunNode(f"model.p.m{i}", "success") for i in range(MAX_NODES + 3))}
     messages = [f"Processing node {i} of {MAX_MESSAGES + 3}\u2026" for i in range(1, MAX_MESSAGES + 4)]
-    record = run(nodes=nodes, messages=messages)
+    record = run(nodes=nodes, messages=startup + messages)
     store = RunHistory(tmp_path)
     store.save(record)
     saved, = load(store, record)
     assert list(saved.nodes) == list(nodes)[:MAX_NODES]
-    assert saved.messages == messages[-MAX_MESSAGES:]
+    assert saved.messages == startup + messages[-(MAX_MESSAGES - len(startup)):]
 
 
 def test_interleaved_writers_merge_and_replacing_an_id_does_not_duplicate_it(tmp_path):

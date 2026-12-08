@@ -28,8 +28,12 @@ from tests.toolbar_support import assert_empty_editor, choose_action, choose_run
 async def open_example(app, pilot):
     guide = app.screen
     assert isinstance(guide, SetupGuide)
-    if not guide.query_one("#guide-example").has_focus:
-        await pilot.press("down", "down", "down")
+    example = guide.query_one("#guide-example", Button)
+    for _ in guide.focus_chain:
+        if example.has_focus:
+            break
+        await pilot.press("down")
+    assert example.has_focus
     await pilot.press("enter")
     assert isinstance(app.screen, ExampleProject)
     await pilot.press("down", "down")
@@ -167,7 +171,7 @@ def test_close_pagila_readme_and_open_selection(tmp_path):
             assert_empty_editor(app)
             await pilot.press("ctrl+n")
             assert app.editor.has_focus and not app.editor.text
-            await pilot.press("backslash", *"dbt-selection", "enter")
+            await pilot.press("backslash", *"dbt-selection", session.completion_keys["completion_accept"])
             assert app.screen is app.screen_stack[0] and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
             await pilot.press("escape")
             assert await pilot.click("#assistant-close")

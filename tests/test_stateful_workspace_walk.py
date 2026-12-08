@@ -129,7 +129,7 @@ async def test_mixed_workspace_walk(d1_source, d1_harness, seed):
             assert app.palette.suggestions_visible and app.palette.view.labels[0] == 'SELECT'
             await key('down')
             await key('up')
-            await key('enter')
+            await key(session.completion_keys['completion_accept'])
             assert editor.text == 'SELECT ' and editor.cursor_location == (0, 7)
             await key('ctrl+space')
             assert app.palette.suggestions_visible
@@ -144,7 +144,7 @@ async def test_mixed_workspace_walk(d1_source, d1_harness, seed):
             await replace_doc(before + '\\settings')
             await key('ctrl+space')
             assert app.palette.view.labels == ['Settings']
-            await key('enter')
+            await key(session.completion_keys['completion_accept'])
             assert isinstance(app.screen, SettingsScreen) and editor.text == before
             await key(rng.choice(['down', 'up']))
             await key('escape')

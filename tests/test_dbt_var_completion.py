@@ -108,7 +108,8 @@ def test_real_editor_types_bare_var_accepts_and_undoes_once(tmp_path):
             await pilot.pause()
             assert palette.suggestions_visible and "var" in palette.view.labels
             palette.highlighted = palette.view.labels.index("report_date")
-            await pilot.press("enter")
+            accept = app.session.completion_keys["completion_accept"]
+            await pilot.press(accept)
             assert editor.text == "select {{var('report_date') }}"
             await pilot.press("ctrl+z")
             assert editor.text == "select {{var"
@@ -117,7 +118,7 @@ def test_real_editor_types_bare_var_accepts_and_undoes_once(tmp_path):
             assert palette.suggestions_visible and "report_date" in palette.view.labels
             await pilot.press('"', *"rep", "ctrl+space")
             assert palette.suggestions_visible and palette.view.labels == ["report_date"]
-            await pilot.press("enter")
+            await pilot.press(accept)
             assert editor.text == 'select {{var("report_date") }}'
             await pilot.press("ctrl+z")
             assert editor.text == 'select {{var("rep'

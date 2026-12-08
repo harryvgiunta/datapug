@@ -76,7 +76,7 @@ async def test_sql_completion_run_results_and_multiple_tabs(parquet_source):
         app.editor.move_cursor((0, 3))
         app.editor.focus()
         await pilot.pause()
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT " and app.editor.cursor_location == (0, 7)
         assert app.palette.is_open and app.palette.view.entries
         sql = "SELECT id, label FROM data ORDER BY id; SELECT count(*) AS n FROM data; SELECT 42 AS answer;"

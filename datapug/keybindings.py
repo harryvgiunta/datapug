@@ -9,7 +9,7 @@ DEFAULT_COMPLETION_KEYS = {
     "completion_toggle": "escape",
     "completion_previous": "up",
     "completion_next": "down",
-    "completion_accept": "enter",
+    "completion_accept": "tab",
 }
 
 _KEY_CHORD = re.compile(r"(?:(?:ctrl|alt|shift|super|meta|hyper)\+){0,6}[a-zA-Z0-9_]{1,48}")

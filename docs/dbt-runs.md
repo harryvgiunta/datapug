@@ -61,6 +61,8 @@ DataPug checks the saved file, project, target, and execution protection before 
 
 Open **Runs** with **Alt+3**, `\dbt-report`, or `\dbt-results`. Select a previous run from the **Run:** dropdown. **Ctrl+click** a node, or select it and press **Enter**, to open its verified local file and line. A plain click only selects it. Changed or missing files are not opened.
 
+The startup messages stay at the top while nodes and diagnostics scroll below. **Elapsed** is wall-clock time for the whole run. Each finished node shows its dbt execution time and the number of rows its adapter reported affecting. **Rows reported** adds the available counts; it is not a table size. A dash means no value was reported, and `0` means zero. DataPug does not query tables to fill in missing counts.
+
 Completed, failed, and cancelled runs keep their classified output across restarts. Recent runs from this session may also offer **Rerun** or [**Investigate**](investigate-tests.md). Restored history cannot execute commands or authorize database reads. Raw dbt logs stay in the project; run history does not store raw stdout, variable values, query results, or credentials.
 
 ## Run a selection

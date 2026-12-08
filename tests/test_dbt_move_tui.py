@@ -1,5 +1,6 @@
 """Reviewed model moves through the dbt Files explorer."""
 
+import asyncio
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static
 
@@ -49,9 +50,12 @@ async def test_move_open_python_model_retargets_autosave_and_saved_page(tmp_path
         assert app._dbt_file is not None and app._dbt_file["path"] == new and app.editor.text == text
         assert tree_node(tree.root, ("file", new)) is not None and tree_node(tree.root, ("file", old)) is None
         app.editor.insert("# moved\r\n", (0, 0))
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
         changed = "# moved\r\n" + text
-        assert (root / new).read_bytes() == ("\ufeff" + changed).encode() and not original.exists()
+        expected = ("\ufeff" + changed).encode()
+        async with asyncio.timeout(5):
+            while (root / new).read_bytes() != expected:
+                await pilot.pause(.02)
+        assert not original.exists()
         assert not session.history
     restored = next(item for item in workspace(tmp_path).workspace["pages"] if item["id"] == page)
     assert restored["dbt_file"]["path"] == new and restored["document"] == changed
@@ -300,7 +304,7 @@ async def test_typing_after_another_session_moves_the_open_file_stays_unlinked(t
         mover = workspace(tmp_path)
         project_files = DbtFiles(root)
         move = plan_file_move(project_files, old, new)
-        with mover.guard_dbt_move(str(root), old, new):
+        with mover.guard_dbt_files(str(root), old, new):
             saved = apply_file_move(project_files, move)
             mover.save_workspace(dbt_file={"project_dir": str(root), "path": new, "revision": saved.revision})
         app.editor.insert("-- kept\n", (0, 0))

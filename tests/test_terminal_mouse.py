@@ -75,7 +75,7 @@ def test_ghostty_cell_clicks_navigate_and_close_explorer(parquet_source, monkeyp
 
                 await click(app.query_one("#explorer-close"))
                 assert not app.query_one("#explorer-slot").display and app.editor.has_focus
-                await pilot.press(*r"\schema", "enter")
+                await pilot.press(*r"\schema", app.session.completion_keys["completion_accept"])
                 assert app.query_one("#explorer-slot").display
 
         asyncio.run(exercise())

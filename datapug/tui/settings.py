@@ -7,6 +7,7 @@ immediately; connection and provider forms retain their explicit Add/Save steps.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -31,10 +32,12 @@ from .add_source import AddSourceModal
 from .dbt import DBTScreen
 from .editing import DraftTextArea
 from .formatting_settings import FormattingSettings
-from .palette import EditorPane, prompt
+from .palette import CompletionTextArea, EditorPane, prompt
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+_EDITOR_BINDINGS = (*EditorPane.BINDINGS, *CompletionTextArea.BINDINGS)
 
 # Sidebar order is also the keyboard navigation order.
 MENUS: dict[str, str] = {
@@ -122,7 +125,7 @@ def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
     groups = (
         ("app", DataPugApp.BINDINGS),
         ("explorer", ExplorerSlot.BINDINGS),
-        ("SQL editor", EditorPane.BINDINGS),
+        ("SQL editor", _EDITOR_BINDINGS),
         ("results", ResultsTable.BINDINGS),
         ("settings", SettingsScreen.BINDINGS),
         ("add source", AddSourceModal.BINDINGS),
@@ -141,7 +144,7 @@ def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
     rows = [
         Row(key_label(completion_keys[binding.id]), f"{binding.description} · IntelliSense",
             "completion-key", binding.id)
-        for binding in EditorPane.BINDINGS if binding.id is not None and binding.id in completion_keys
+        for binding in _EDITOR_BINDINGS if binding.id is not None and binding.id in completion_keys
     ]
     for group, bindings in groups:
         for binding in bindings:
@@ -365,6 +368,7 @@ class SettingsScreen(ModalScreen[None]):
                     "ai", "ai-provider"),
                 Row("Endpoint", config.base_url or "not configured", "ai", "ai-base-url"),
                 Row("Model", config.model or "not configured", "ai", "ai-model"),
+                Row("Max output tokens", str(config.max_output_tokens or "Auto"), "ai", "ai-max-output-tokens"),
                 Row("Default thinking level", config.thinking_level or "provider default", "ai", "ai-thinking-level"),
                 Row("Default reasoning effort", config.reasoning_effort or "provider default", "ai", "ai-reasoning-effort"),
                 Row("Request streaming token usage", "on" if config.request_usage else "automatic for OpenAI only", "ai", "ai-request-usage"),
@@ -518,7 +522,7 @@ class SettingsScreen(ModalScreen[None]):
             self.app.push_screen(QueryTimeoutScreen(self.ide), timeout_saved)
             return
         elif row.action == "completion-key":
-            binding = next(binding for binding in EditorPane.BINDINGS if binding.id == row.value)
+            binding = next(binding for binding in _EDITOR_BINDINGS if binding.id == row.value)
 
             def key_saved(_) -> None:
                 self._draw(event.option_index)
@@ -649,9 +653,11 @@ class CompletionKeyScreen(ModalScreen[None]):
         # to Settings, the explorer, results, or other focused widgets.
         keys = self.ide.session.completion_keys
         identity = key_identity(key)
-        for binding in Binding.make_bindings((*EditorPane.BINDINGS, *self.ide.BINDINGS, *TextualApp.BINDINGS)):
+        for binding in Binding.make_bindings((*_EDITOR_BINDINGS, *self.ide.BINDINGS, *TextualApp.BINDINGS)):
             if binding.id == self.binding_id or binding.action in {"close_output", "close_result_tab"}:
                 continue
+            if self.binding_id == "completion_accept" and binding.action == "app.indent_sql":
+                continue  # Indent is the fallback when Tab cannot accept a suggestion.
             other = keys.get(binding.id, binding.key) if binding.id is not None else binding.key
             if key_identity(other) == identity:
                 return binding.description or "an application command"
@@ -881,6 +887,21 @@ class YoloAccountScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+def _parse_output_tokens(text: str) -> int | None:
+    value = text.strip().lower()
+    if value in ("", "auto"):
+        return None
+    match = re.fullmatch(r"([0-9]+)([km]?)", value)
+    if match:
+        digits = match[1].lstrip("0")
+        if 0 < len(digits) <= len(str(ai_client.MAX_OUTPUT_TOKENS)):
+            cap = int(digits) * {"": 1, "k": 1_000, "m": 1_000_000}[match[2]]
+            if cap <= ai_client.MAX_OUTPUT_TOKENS:
+                return cap
+    raise ValueError(f"Max output tokens must be Auto or a whole number between 1 and "
+                     f"{ai_client.MAX_OUTPUT_TOKENS:,}; K and M suffixes are accepted.")
+
+
 class AIProviderScreen(ModalScreen[None]):
     """Named provider drafts; discovery is explicit and never commits settings."""
 
@@ -967,11 +988,14 @@ class AIProviderScreen(ModalScreen[None]):
             with actions(id="ai-model-buttons"):
                 yield Button("Populate models", id="ai-models-populate")
                 yield Button("Cancel lookup", id="ai-models-cancel", disabled=True)
-            yield Static("Uses GET /models with the URL, key and headers above. No automatic discovery.",
-                         id="ai-models-status", markup=False)
+            yield Static("Model list not loaded.", id="ai-models-status", markup=False)
             yield Select([], prompt="Populate models to choose an ID", id="ai-model-list")
             yield Static("Model ID · choose above or enter manually")
             yield Input(config.model, placeholder="Exact provider model ID", id="ai-model")
+            yield Static("Max output tokens")
+            yield Input(str(config.max_output_tokens or ""), placeholder="Auto", id="ai-max-output-tokens",
+                        tooltip="Chat and repairs: Auto uses the model's advertised limits, or the provider default. "
+                                "Enter a whole number, 50K, 100k, 500k or 1m to override.")
             yield Static("Default thinking level")
             yield Select([(item or "Provider default", item) for item in ai_client.THINKING_LEVELS],
                          value=config.thinking_level, allow_blank=False, id="ai-thinking-level")
@@ -982,11 +1006,11 @@ class AIProviderScreen(ModalScreen[None]):
                            id="ai-request-usage")
             yield Static("OpenAI usage is requested automatically. Leave unchecked for older compatible endpoints that reject stream_options. "
                          "Reported counts are otherwise recorded when supplied.", markup=False)
-            yield Static("AI turns/tool rounds (1–50)")
+            yield Static("AI turns/tool rounds (1–1000)")
             yield Input(str(config.max_tool_rounds), type="integer", id="ai-tool-rounds")
             yield Static("Rounds count model context batches, not chat messages. After the round budget, "
                          "one final answer is requested with tools disabled.", markup=False)
-            yield Static("Tool calls per round (1–16)")
+            yield Static("Tool calls per round (1–1000)")
             yield Input(str(config.max_tool_calls), type="integer", id="ai-tool-calls")
             yield Static("Schema, sample, history, validation reads and query checks count as tool calls; "
                          "several calls may share a round.", markup=False)
@@ -1013,6 +1037,7 @@ class AIProviderScreen(ModalScreen[None]):
         self.query_one(f"#{self.focus_field}").focus()
 
     def _read_config(self) -> AIConfig:
+        output_tokens = _parse_output_tokens(self.query_one("#ai-max-output-tokens", Input).value)
         try:
             return AIConfig(
                 base_url=self.query_one("#ai-base-url", Input).value.strip(),
@@ -1027,6 +1052,7 @@ class AIProviderScreen(ModalScreen[None]):
                 thinking_level=self.query_one("#ai-thinking-level", Select).value,
                 reasoning_effort=self.query_one("#ai-reasoning-effort", Select).value,
                 request_usage=self.query_one("#ai-request-usage", Checkbox).value,
+                max_output_tokens=output_tokens,
             )
         except ValueError:
             raise ValueError("Enter whole numbers for attempts, tool rounds, tool calls and sample records, "
@@ -1078,6 +1104,7 @@ class AIProviderScreen(ModalScreen[None]):
             self.query_one("#ai-provider-name", Input).value = name
             for field, value in (("ai-base-url", config.base_url), ("ai-api-key", config.api_key),
                                  ("ai-model", config.model), ("ai-tool-rounds", config.max_tool_rounds),
+                                 ("ai-max-output-tokens", config.max_output_tokens or ""),
                                  ("ai-tool-calls", config.max_tool_calls), ("ai-sample-rows", config.sample_rows),
                                  ("ai-attempts", config.max_attempts), ("ai-timeout", config.timeout)):
                 self.query_one("#" + field, Input).value = str(value)
@@ -1162,7 +1189,10 @@ class AIProviderScreen(ModalScreen[None]):
                 return
             with self.prevent(Select.Changed):
                 choices = self.query_one("#ai-model-list", Select)
-                choices.set_options([(Content(model), model) for model in models])
+                choices.set_options(
+                    (Content(f"{model_id} · Auto: {cap:,} tokens" if (cap := limits.chat_cap) is not None else model_id),
+                     model_id) for model_id, limits in models.items()
+                )
                 current = self.query_one("#ai-model", Input).value
                 choices.value = current if current in models else Select.NULL
             self.query_one("#ai-models-status", Static).update(f"{len(models)} models available. Choose one below or enter an ID manually.")

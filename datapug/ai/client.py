@@ -10,6 +10,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from time import monotonic
+from typing import TypeGuard
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,7 +23,7 @@ MAX_REQUEST_BYTES = 1_048_576  # Entire serialized POST, including tools and pri
 # Token-sized SSE deltas repeat the envelope (IDs, model, choice, etc.). Budget
 # those bytes separately from answer text and from small auxiliary requests.
 MAX_CHAT_STREAM_BYTES = 8_388_608
-CHAT_OUTPUT_TOKENS = 8_192
+MAX_OUTPUT_TOKENS = 2**31 - 1
 MAX_EVENT_BYTES = 262_144
 MAX_CONTENT_BYTES = 262_144
 MAX_ARGUMENT_BYTES = 65_536
@@ -75,6 +77,10 @@ def parse_headers(text: str) -> dict[str, str]:
     return headers
 
 
+def _is_token_count(value: object) -> TypeGuard[int]:
+    return type(value) is int and 1 <= value <= MAX_OUTPUT_TOKENS
+
+
 @dataclass(frozen=True)
 class AIConfig:
     base_url: str = ""
@@ -82,13 +88,14 @@ class AIConfig:
     api_key: str = field(default="", repr=False)
     max_attempts: int = 3
     timeout: float = 60.0
-    max_tool_rounds: int = 10
-    max_tool_calls: int = 16
+    max_tool_rounds: int = 50
+    max_tool_calls: int = 32
     sample_rows: int = 5
     headers: str = field(default="", repr=False)
     thinking_level: str = ""
     reasoning_effort: str = ""
     request_usage: bool = False
+    max_output_tokens: int | None = None
 
     def validate(self) -> None:
         """Reject invalid settings without including their values in errors."""
@@ -144,9 +151,11 @@ class AIConfig:
             raise ValueError("Choose a supported AI reasoning effort or provider default.")
         if type(self.request_usage) is not bool:
             raise ValueError("Request streaming usage must be a boolean.")
+        if self.max_output_tokens is not None and not _is_token_count(self.max_output_tokens):
+            raise ValueError(f"Max output tokens must be Auto or a whole number between 1 and {MAX_OUTPUT_TOKENS:,}.")
         for value, maximum, label in (
-            (self.max_tool_rounds, 50, "tool rounds"),
-            (self.max_tool_calls, 16, "tool calls per round"),
+            (self.max_tool_rounds, 1000, "tool rounds"),
+            (self.max_tool_calls, 1000, "tool calls per round"),
             (self.sample_rows, 100, "sample records per read"),
         ):
             if type(value) is not int or not 1 <= value <= maximum:
@@ -264,8 +273,40 @@ def _request_headers(config: AIConfig, accept: str) -> dict[str, str]:
     return headers
 
 
-async def discover_models(config: AIConfig) -> tuple[str, ...]:
-    """Explicit, single-attempt model discovery without chat or SQL context."""
+@dataclass(frozen=True)
+class ModelLimits:
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+
+    @property
+    def chat_cap(self) -> int | None:
+        if self.context_window is None:
+            return self.max_output_tokens
+        if self.max_output_tokens is None:
+            return self.context_window
+        return min(self.context_window, self.max_output_tokens)
+
+    @classmethod
+    def from_entry(cls, entry: dict, secrets: tuple[str, ...]) -> ModelLimits:
+        # OpenRouter also reports routing-specific bounds under top_provider;
+        # some proxies expose the same fields in model_info or metadata.
+        sections = (entry, entry.get("top_provider"), entry.get("model_info"), entry.get("metadata"))
+
+        def bound(*aliases: str) -> int | None:
+            value = min((n for section in sections if isinstance(section, dict) for key in aliases
+                         if _is_token_count(n := section.get(key))), default=None)
+            # Only validated numbers leave the parser. A numeric credential
+            # echoed as metadata must not become a request parameter or log entry.
+            if value is not None and any(secret in str(value) for secret in secrets):
+                return None
+            return value
+
+        return cls(bound("context_length", "context_window", "max_model_len", "max_context_length"),
+                   bound("max_output_tokens", "max_completion_tokens"))
+
+
+async def discover_models(config: AIConfig) -> dict[str, ModelLimits]:
+    """Single-attempt, ordered model discovery without chat or SQL context."""
     try:
         config.validate_connection()
     except ValueError as exc:
@@ -297,7 +338,7 @@ async def discover_models(config: AIConfig) -> tuple[str, ...]:
                     data = payload.get("data")
                     if not isinstance(data, list) or not data or len(data) > MAX_MODELS:
                         raise AIError("The AI provider must return a nonempty model list of at most 1000 entries.")
-                    models: dict[str, None] = {}
+                    models: dict[str, ModelLimits] = {}
                     secrets = credential_values(config)
                     for entry in data:
                         model = entry.get("id") if isinstance(entry, dict) else None
@@ -310,12 +351,44 @@ async def discover_models(config: AIConfig) -> tuple[str, ...]:
                             raise AIError("The AI provider returned an invalid model identifier.")
                         _size(model)
                         reject_credentials(model, secrets)
-                        models[model] = None
-                    return tuple(models)
+                        if model not in models:
+                            models[model] = ModelLimits.from_entry(entry, secrets)
+                    return models
     except (httpx.TimeoutException, TimeoutError):
         raise AIError("AI model discovery timed out.") from None
     except httpx.HTTPError:
         raise AIError("AI model discovery failed to connect or read the response.") from None
+
+
+class ChatOutputBudget:
+    """Lazy, single-model cache. Its owner replaces it on active provider revision changes."""
+
+    def __init__(self) -> None:
+        self._limits: ModelLimits | None = None
+        self._lock = asyncio.Lock()
+        self._retry_after = math.inf
+
+    async def resolve(self, config: AIConfig) -> tuple[int | None, str]:
+        if config.max_output_tokens is not None:
+            return config.max_output_tokens, "manual override"
+        async with self._lock:
+            if self._limits is None or monotonic() >= self._retry_after:
+                try:
+                    catalog = await discover_models(config)
+                except AIError:
+                    # Unavailable or untrusted catalog: never expose its body/error.
+                    # Cancellation propagates, leaving the next turn free to retry.
+                    self._limits = ModelLimits()
+                    self._retry_after = monotonic() + 60
+                else:
+                    self._limits = catalog.get(config.model.strip()) or ModelLimits()
+                    self._retry_after = math.inf
+        cap = self._limits.chat_cap
+        if cap is None:
+            return None, "Auto: no advertised limit for this model"
+        if cap == self._limits.max_output_tokens:
+            return cap, "Auto: advertised output maximum"
+        return cap, "Auto: model context window"
 
 
 def _size(text: str) -> int:
@@ -426,9 +499,10 @@ class _ToolCall:
 # are never a source of tool names or arguments; only delta.tool_calls is.
 _TOOL_TAGS = frozenset(
     f"<{prefix}{name}"
-    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c")
+    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
     for name in ("tool_call", "tool_calls", "function_call", "function_calls", "invoke")
-)
+) | frozenset(f"<{prefix}{name}" for prefix in ("|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
+              for name in ("", "calls"))
 _TAG_PREFIXES = frozenset(tag[:n] for tag in _TOOL_TAGS for n in range(1, len(tag) + 1))
 _CHAT_TOKENS = re.compile(r"`+|<[\w:.|\uff5c-]*")
 
@@ -481,6 +555,7 @@ class _Response:
     max_tool_calls: int
     chat_text: _ChatText | None = None
     credentials: _CredentialStream | None = None
+    tools_disabled: str | None = None
     started: bool = False
     content: list[str] = field(default_factory=list)
     content_size: int = 0
@@ -525,6 +600,8 @@ class _Response:
         fragments = delta.get("tool_calls", [])
         if not isinstance(fragments, list):
             raise AIError("The AI provider returned invalid tool calls.")
+        if fragments and self.tools_disabled:
+            raise AIError("The AI requested a tool instead of a final answer; the call was not run. " + self.tools_disabled)
         for fragment in fragments:
             if not isinstance(fragment, dict):
                 raise AIError("The AI provider returned an invalid tool call.")
@@ -540,6 +617,9 @@ class _Response:
             if finish not in ("stop", "tool_calls", "length", "content_filter"):
                 raise AIError("The AI provider returned an unsupported finish reason; no proposal is available.")
             if finish in ("stop", "tool_calls") and self.chat_text and self.chat_text.printed_call and not self.calls:
+                if self.tools_disabled:
+                    raise AIError("The AI printed a tool call instead of a final answer. Nothing was run from that text. "
+                                  + self.tools_disabled)
                 raise AIError("The AI provider printed a tool call instead of sending a structured tool call. "
                               "Nothing was run from that text. Use a model and endpoint with tool calling enabled.")
             if finish in ("stop", "tool_calls") and (finish == "tool_calls") != bool(self.calls):
@@ -550,12 +630,14 @@ class _Response:
             self.finish = finish
         return text
 
-    def complete(self) -> tuple[dict, list[tuple[str, dict]]]:
+    def complete(self, *, configurable_output: bool) -> tuple[dict, list[tuple[str, dict]]]:
         if self.finish is None:
             raise AIError("The AI stream ended without a complete response.")
         if self.finish == "length":
+            guidance = ("Check Settings → AI providers → Max output tokens, or ask for a shorter draft."
+                        if configurable_output else "Ask for a shorter draft or split the request.")
             raise AIError("The AI provider reached its output token limit (finish_reason=length); "
-                          "no proposal is available. Ask for a shorter draft or split the request.")
+                          "no proposal is available. " + guidance)
         if self.finish == "content_filter":
             raise AIError("The AI provider blocked the response (finish_reason=content_filter); no proposal is available.")
         message: dict = {"role": "assistant", "content": "".join(self.content)}
@@ -645,7 +727,7 @@ async def run_turn(
     tools: list[dict],
     call_tool: Callable[[str, dict], Awaitable[str]],
     *,
-    max_output_tokens: int | None = None,
+    max_output_tokens: ChatOutputBudget | int | None = None,
     on_usage: UsageCallback | None = None,
     guard_result: Callable[[str, str], str] | None = None,
 ) -> AsyncGenerator[AIEvent, None]:
@@ -662,8 +744,9 @@ async def run_turn(
     cancellable; provider requests and all other tools retain their deadlines.
     Provider timeouts measure inactivity between complete stream events, not
     total generation time. Keepalive comments alone do not extend the deadline.
-    Long-form chat and repairs request a provider token budget and use the larger
-    SSE envelope cap. Small auxiliary requests retain the standard transport cap.
+    Long-form chat and repairs resolve the active budget once per turn and use
+    the larger SSE envelope cap even when the provider chooses the token limit.
+    Auxiliary requests retain their existing explicit or omitted budget.
     Tool-budget guidance is merged into the initial system message on a copy;
     it never enters ``messages`` or creates a second system message.
     Diagnostic events expose request stages and model/tool output, not HTTP
@@ -685,14 +768,23 @@ async def run_turn(
     headers["Content-Type"] = "application/json"
     secrets = credential_values(config)
     max_stream_bytes = MAX_RESPONSE_BYTES if max_output_tokens is None else MAX_CHAT_STREAM_BYTES
+    if isinstance(max_output_tokens, ChatOutputBudget):
+        token_cap, source = await max_output_tokens.resolve(config)
+    else:
+        token_cap, source = max_output_tokens, "fixed request limit"
     retries = rounds = 0
     request_number = 0
     loop = asyncio.get_running_loop()
     async with create_client(config) as client:
         while True:
+            remaining = config.max_tool_rounds - rounds
+            tools_disabled = None if tools else "Tools are disabled for this request."
+            if not remaining:
+                tools_disabled = ("This turn reached its tool-round limit. Check the earlier Tool result entries "
+                                  "in Logs for any rejection.")
             # Tool-free auxiliary requests return data, not user-visible chat text.
             state = _Response(config.max_tool_calls, _ChatText() if tools or max_output_tokens is not None else None,
-                              _CredentialStream(secrets) if secrets else None)
+                              _CredentialStream(secrets) if secrets else None, tools_disabled=tools_disabled)
             payload = {"model": config.model.strip(), "messages": messages, "stream": True}
             for option in ("thinking_level", "reasoning_effort"):
                 if value := getattr(config, option):
@@ -701,12 +793,11 @@ async def run_turn(
             # can leave the opt-in disabled, while OpenAI itself supports usage.
             if config.request_usage or urlsplit(url).hostname == "api.openai.com":
                 payload["stream_options"] = {"include_usage": True}
-            if max_output_tokens is not None:
-                payload["max_tokens"] = max_output_tokens
+            if token_cap is not None:
+                payload["max_tokens"] = token_cap
             if tools:
-                payload["tools"] = tools
-                remaining = config.max_tool_rounds - rounds
                 if remaining:
+                    payload["tools"] = tools
                     guidance = (
                         f"You have {remaining} tool rounds remaining for this turn. "
                         f"Request at most {config.max_tool_calls} tool calls per round. "
@@ -717,11 +808,11 @@ async def run_turn(
                         "flow; do not ask permission to update the page or claim it is already applied."
                     )
                 else:
-                    payload["tool_choice"] = "none"
                     guidance = (
                         "You have 0 tool rounds remaining. Tools are disabled; do not "
                         "request any more tools. Provide your final answer using the context "
-                        "already collected. If that context is insufficient or the requested "
+                        "already collected. If a tool rejected the request, explain its reason in plain text. "
+                        "If the context is insufficient or the requested "
                         "operation is unsupported, explain the concrete missing information "
                         "or unsupported operation instead. Never pretend success, ask for redundant "
                         "approval, or invent a query that is not supported by the collected context."
@@ -735,10 +826,11 @@ async def run_turn(
                     payload["messages"] = [{"role": "system", "content": guidance}, *messages]
             request_number += 1
             yield AIEvent("diagnostic", f"Request {request_number}: {rounds}/{config.max_tool_rounds} tool rounds used; "
-                          f"tools {'disabled' if rounds >= config.max_tool_rounds or not tools else 'available'}. "
+                          f"tools {'disabled' if tools_disabled else 'available'}. "
                           f"Limit: {config.max_tool_calls} calls per round.")
             if max_output_tokens is not None:
-                yield AIEvent("diagnostic", f"Request {request_number}: provider max_tokens={max_output_tokens:,}; "
+                limit = "provider default (max_tokens omitted)" if token_cap is None else f"provider max_tokens={token_cap:,}"
+                yield AIEvent("diagnostic", f"Request {request_number}: {limit} ({source}); "
                               f"DataPug decoded stream cap={max_stream_bytes:,} bytes.")
             if guard_result is not None:
                 _guard_results(messages, guard_result)
@@ -763,6 +855,10 @@ async def run_turn(
                             )
                         if status in {401, 403}:
                             raise AIError(f"The AI provider rejected authentication (HTTP {status}). Check credentials and required headers.")
+                        if status == 400 and isinstance(max_output_tokens, ChatOutputBudget) and token_cap is not None:
+                            raise AIError("The AI provider rejected the request (HTTP 400). Check its URL and model. "
+                                          "If the prompt and requested output together exceed the model's context, "
+                                          "lower Settings → AI providers → Max output tokens.")
                         if status != 200:
                             raise AIError(f"The AI provider rejected the request (HTTP {status}). Check its URL and model.")
                         if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
@@ -785,7 +881,7 @@ async def run_turn(
                                 yield AIEvent("text", text)
                         if not done:
                             raise AIError("The AI stream was interrupted before completion; no proposal is available.")
-                        outcome = state.complete()
+                        outcome = state.complete(configurable_output=isinstance(max_output_tokens, ChatOutputBudget))
                         message, requests = outcome
                         reject_credentials(message, secrets)
                         reject_credentials(requests, secrets)
@@ -825,14 +921,13 @@ async def run_turn(
             if not requests:
                 messages.append(message)
                 return
-            if rounds >= config.max_tool_rounds:
-                raise AIError("The AI requested context tools after they were disabled; no final answer is available.")
             yield AIEvent("status", "Processing requested AI tools…")
             results = []
             for tool_call, (name, arguments) in zip(message["tool_calls"], requests):
                 yield AIEvent("diagnostic", f"Executing tool {tool_call['id']} ({name}).")
                 try:
-                    if name == "ask_user":
+                    if name in {"ask_user", "execute_dbt"}:
+                        # Waiting for the user's answer is not a stalled provider request.
                         result = await call_tool(name, arguments)
                     else:
                         async with asyncio.timeout(config.timeout):

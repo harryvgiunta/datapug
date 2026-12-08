@@ -253,6 +253,7 @@ async def test_medium_explorer_tabs_fit_and_user_narrowed_tabs_scroll(tmp_path):
             assert await pilot.click(tab)
             assert tabs.active == "tab-" + name
         assert await pilot.click("#dbt-home")
+        await pilot.pause()
         assert app.screen.query_one("#dbt-project-dir").is_on_screen
         await pilot.press("escape")
         assert await pilot.click(tabs.get_tab("tab-schema"))
@@ -267,4 +268,5 @@ async def test_medium_explorer_tabs_fit_and_user_narrowed_tabs_scroll(tmp_path):
         dbt_tab = tabs.get_tab("tab-dbt")
         assert app.screen.get_widget_at(*dbt_tab.region.center)[0] is dbt_tab
         assert await pilot.click("#dbt-home")
+        await pilot.pause()
         assert app.screen.query_one("#dbt-project-dir").is_on_screen

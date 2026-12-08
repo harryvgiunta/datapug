@@ -221,14 +221,26 @@ class DbtYamlTools:
             self._model_review = dialect, names, refs
         return sql
 
-    def reviewed_revisions(self, project: DbtFiles, drafts: Iterable[DbtDraft]) -> dict[str, str]:
+    @property
+    def has_bindings(self) -> bool:
+        return bool(self._bindings or self._model_review)
+
+    def record_publication(self, path: str, written: DbtFile) -> None:
+        if path in self._before:
+            self._before[path] = written
+
+    def reviewed_revisions(self, project: DbtFiles, drafts: tuple[DbtDraft, ...]) -> dict[str, str]:
         # Tool calls use the turn's snapshot. Approval uses live editor baselines and fresh disk paths.
         reader, open_paths = self._review_files() if self._review_files else (self._read_file, self._draft_paths)
         ignored = DbtIgnore(project)
         for path, before in self._before.items():
             if ignored.match_file(path) or reader(project, path) != before:
                 raise DbtError(f'{path} changed or is now ignored; request a new draft.')
-        if self._bindings or self._model_review:
+        if self._review_files:
+            for draft in drafts:
+                if draft.path not in self._before and reader(project, draft.path) != draft.before:
+                    raise DbtError(f'{draft.path} changed in the editor; request a new draft.')
+        if self.has_bindings:
             yaml_drafts = {d.path: d for d in drafts if Path(d.path).suffix.lower() in _SUFFIXES}
             proposed = {p: DbtFile(d.text, d.before.revision, d.before.bom) for p, d in yaml_drafts.items()}
 

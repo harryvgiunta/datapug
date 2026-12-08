@@ -1112,6 +1112,14 @@ AIPanel #ai-question-submit {
     margin-top: 1;
 }
 
+AIPanel #ai-review-files {
+    display: none;
+    border: none;
+    padding: 0 1;
+    background: $panel;
+    max-height: 5;
+}
+
 AIPanel #ai-proposal {
     min-height: 4;
     border: round $accent;

@@ -24,7 +24,7 @@ async def command(app, pilot, name):
     palette = app.palette
     assert palette.suggestions_visible, name
     palette.highlighted = next(i for i, entry in enumerate(palette.view.entries) if entry.action == name)
-    await pilot.press("enter")
+    await pilot.press(app.session.completion_keys["completion_accept"])
     assert editor.text == before
 
 
@@ -203,7 +203,9 @@ async def test_dbt_deps_command_installs_only_after_review_without_network(tmp_p
         assert "Exit 0" in message, message
         assert installed.read_bytes() == package.read_bytes()
         assert yaml.safe_load(lock.read_text())["packages"] == [{"local": "vendor/local_demo", "name": "local_demo"}]
+        await pilot.wait_for_scheduled_animations()
         assert await pilot.click(dismiss)
+        assert app.screen is app.screen_stack[0]
         assert app.editor.text == "SELECT 73" and not app.session.history
 
 
@@ -244,7 +246,7 @@ async def test_compiled_counterpart_command_returns_to_the_same_authored_positio
         # Exercise the same idle-save boundary as a user pausing to read the command.
         app._flush_workspace(background=True)
         assert model.read_text() == text
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         await app.workers.wait_for_complete()
         assert compiled.has_focus and compiled.cursor_location == compiled.document.end
         await pilot.press("alt+f12")

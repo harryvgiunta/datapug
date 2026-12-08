@@ -111,7 +111,7 @@ class _Offers:
                 return match
         return _match(self.token, name)
 
-    def add(self, item: Suggestion, *, name: str = "", relevance: int = 2,
+    def add(self, item: Suggestion, *, name: str = "", relevance: int = 2, source_order: int = 0,
             category: str = "", table: str = "", usage_name: str = "", force: bool = False) -> None:
         if force:
             match = (0, 0)
@@ -125,7 +125,7 @@ class _Offers:
         if identity in self.identities:
             return
         recent = self.usage.get((category, table, usage_name or name or item.label), 1 << 60)
-        key = (*match, relevance, recent, item.label.casefold(), item.insert)
+        key = (*match, relevance, source_order, recent, item.label.casefold(), item.insert)
         if len(self.rows) == _LIMIT and key >= self.rows[-1][0]:
             return
         self.serial += 1
@@ -189,7 +189,7 @@ def _field_relevance(field: Field, expected: str, outer: bool = False) -> int:
 
 
 def _columns(context: Context, offers: _Offers, dialect: str, expected: str, following_dot: bool = False,
-             schema: SchemaContext | None = None, *, qualify_columns: bool = True) -> None:
+             schema: SchemaContext | None = None, *, qualify_columns: bool = True, infer_keys: bool = False) -> None:
     relations = context.relations
     if context.qualifier:
         qualifier = _parts(context.qualifier, dialect)
@@ -206,7 +206,12 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             names[key] = names.get(key, 0) + 1
     used = set(context.used_columns)
     projected = {id(field) for field in context.projected_fields}
-    counterparts = {id(other): rank for _, other, rank in _counterparts(context, context.value_field, schema, dialect)}
+    join_operand = infer_keys and context.clause == "on" and context.join_target is not None
+    preferred = context.join_target if join_operand and not context.value_operator and context.join_equality is None else None
+    # Simple equalities already have ranked RHS edits, including any required cast.
+    counterparts = ({id(other): (rank, order) for _, other, rank, order in
+                     _counterparts(context, context.value_field, schema, dialect, infer_keys=infer_keys)}
+                    if context.value_field is not None and context.join_equality is None else {})
     intersection: set[str] | None = None
     if context.clause == "using":
         if context.join_target is None or not context.join_left:
@@ -220,8 +225,11 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
         if alias_match:
             reference = (_identifier(_parts(relation.reference, dialect)[-1], dialect, context.quote)
                          if context.quote else relation.reference)
-            offers.add(Suggestion(reference, reference, "relation alias", "alias"),
-                       name=_parts(reference, dialect)[-1], relevance=-1)
+            insert = reference + "." if join_operand and not following_dot else reference
+            active = relation is preferred
+            offers.add(Suggestion(reference, insert, "relation alias", "alias"),
+                       name=_parts(reference, dialect)[-1], relevance=-3 if active else -1,
+                       force=active and not context.token)
         for field in relation.fields:
             if id(field) in projected or following_dot:
                 continue
@@ -242,18 +250,22 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
             detail = " · ".join(part for part in (field.type, relation.reference,
                                                   "outer scope" if relation.outer else "") if part)
             item = Suggestion(label, insert, detail, "column", field.doc)
-            relevance = _field_relevance(field, expected, relation.outer)
+            relevance = -2 if relation is preferred else _field_relevance(field, expected, relation.outer)
+            order = 0
             if context.value_field is not None and context.join_target is not None:
                 if field is context.value_field:
                     continue
-                relevance = counterparts.get(id(field), relevance + 3)
+                if match := counterparts.get(id(field)):
+                    relevance, order = match
+                else:
+                    relevance += 3
             elif context.value_field is not None and not (context.token or context.qualifier):
                 if field is context.value_field:
                     continue
                 # Keep other columns available without ranking self-comparisons
                 # or unrelated fields ahead of cached values and typed literals.
                 relevance += 3
-            offers.add(item, name=field.name, relevance=relevance,
+            offers.add(item, name=field.name, relevance=relevance, source_order=order,
                        category="column", table=field.table or relation.table or "",
                        usage_name=field.column or field.name)
             if alias_match and context.token and not following_dot:
@@ -265,7 +277,7 @@ def _columns(context: Context, offers: _Offers, dialect: str, expected: str, fol
                 offers.add(Suggestion(relation.reference + "." + field.name, qualified_insert,
                                       detail, "column", field.doc),
                            name=_parts(relation.reference, dialect)[-1],
-                           relevance=relevance,
+                           relevance=relevance, source_order=order,
                            category="column", table=field.table or relation.table or "",
                            usage_name=field.column or field.name)
             if context.clause in {"update_set", "set"}:
@@ -662,7 +674,7 @@ def _inferred_conditions(lefts: tuple[Relation, ...], right: Relation, dialect: 
 
 def _joins(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
            infer_keys: bool) -> None:
-    if context.join_target is None or context.clause not in {"on", "after_join"}:
+    if context.join_target is None or context.join_condition_started or context.clause not in {"on", "after_join"}:
         return
     if context.value_field is not None or context.predicate_field is not None or context.join_equality is not None:
         return
@@ -681,9 +693,11 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
                   _inferred_conditions(context.join_left, context.join_target, dialect))
     for rank, (condition, detail) in enumerate(candidates):
         insert = ("ON " if after else "") + condition
+        # Once ON is written, start with the active alias, not a whole equality.
+        relevance = rank if infer_keys and not after else -1 if first else rank - 8
         offers.add(Suggestion(insert, prefix + insert, detail, "join",
                               start=max(context.statement_start, start), end=context.end),
-                   name=insert, relevance=-1 if first else rank - 8, force=not context.token or (
+                   name=insert, relevance=relevance, force=not context.token or (
                        after and "on".startswith(context.token.casefold())))
 
 
@@ -988,7 +1002,7 @@ def _compatible(left: Field, right: Field) -> bool:
 
 
 def _counterparts(context: Context, field: Field | None, schema: SchemaContext | None,
-                  dialect: str, *, infer_keys: bool = False) -> Iterable[tuple[Relation, Field, int]]:
+                  dialect: str, *, infer_keys: bool = False) -> Iterable[tuple[Relation, Field, int, int]]:
     if context.join_target is None or field is None:
         return
     relations = (*context.join_left, context.join_target)
@@ -997,10 +1011,10 @@ def _counterparts(context: Context, field: Field | None, schema: SchemaContext |
         return
     opposites = context.join_left if source is context.join_target else (context.join_target,)
     lhs = source.reference + "." + _identifier(field.name, dialect)
-    for target in opposites:
+    dtype = _join_dtype(field) if infer_keys else ""
+    for order, target in enumerate(opposites):
         if not target.reference:
             continue
-        dtype = _join_dtype(field) if infer_keys else ""
         keys = ({condition for a, b in ((source, target), (target, source))
                  for condition in _fk_conditions(a, b, schema, dialect, individual=True)}
                 if schema is not None else set())
@@ -1012,7 +1026,10 @@ def _counterparts(context: Context, field: Field | None, schema: SchemaContext |
                 same = field.name.lower() == other.name.lower()
             compatible = bool(dtype and dtype == _join_dtype(other)) if infer_keys else _compatible(field, other)
             if fk or infer_keys and same or compatible:
-                yield target, other, -4 if fk else -3 if same else -1
+                rank = -4 if fk else -3 if same else -1
+                if infer_keys and same and compatible:
+                    rank = -5  # Identical known key, without a cast or a name-only guess.
+                yield target, other, rank, order if infer_keys else 0
 
 def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
                infer_keys: bool) -> None:
@@ -1021,12 +1038,12 @@ def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaC
         return
     lead = _clause_separator(document, context.start)
     family = _type_family(field.type)
-    for target, other, rank in _counterparts(context, field, schema, dialect, infer_keys=infer_keys):
+    for target, other, rank, order in _counterparts(context, field, schema, dialect, infer_keys=infer_keys):
         rhs = target.reference + "." + _identifier(other.name, dialect)
         if infer_keys:
             rhs += _comparison_cast(field, other, dialect)
         offers.add(Suggestion("= " + rhs, lead + "= " + rhs, "foreign key" if rank == -4 else other.type,
-                              "join"), relevance=rank)
+                              "join"), relevance=rank, source_order=order)
     ops = ["=", "IN", "<>", "IS NULL", "IS NOT NULL"]
     if family in {"number", "time", "text"}:
         ops[2:2] = [">", "<", ">=", "<=", "BETWEEN"]
@@ -1178,7 +1195,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
                 offers.add(Suggestion(cast, cast, "cast join key to " + lhs.type, "join", start=at, end=at),
                            force=True, relevance=-5)
         else:
-            for relation, field, rank in _counterparts(context, lhs, schema, dialect, infer_keys=True):
+            for relation, field, rank, order in _counterparts(context, lhs, schema, dialect, infer_keys=True):
                 if context.qualifier and not _same_name(context.qualifier, relation.reference, dialect):
                     continue
                 cast = _comparison_cast(lhs, field, dialect)
@@ -1191,7 +1208,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
                 if at == context.start and not context.qualifier and document[at - 1:at] == "=":
                     insert = " " + insert
                 offers.add(Suggestion(label, insert, field.type or "join key", kind, field.doc),
-                           name=field.name, relevance=rank - 1)
+                           name=field.name, relevance=rank - 1, source_order=order)
     phrases = continuations_for(context.clause, dialect)
     if context.predicate_field is not None:
         _predicate(document, context, offers, schema, dialect, infer_join_keys)
@@ -1276,7 +1293,8 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         _tables(document, context, schema, offers, dialect)
     elif context.clause != "call" or context.call is not None:
         following_dot = _following(document, context.end).startswith(".")
-        _columns(context, offers, dialect, expected, following_dot, schema, qualify_columns=qualify_columns)
+        _columns(context, offers, dialect, expected, following_dot, schema,
+                 qualify_columns=qualify_columns, infer_keys=infer_join_keys)
         if not context.relations and not context.qualifier and not following_dot and context.clause == "select":
             _pool_columns(document, context, schema, offers, dialect,
                           auto_from=auto_from, qualify_columns=qualify_columns)

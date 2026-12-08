@@ -306,7 +306,7 @@ async def test_ai_alias_needs_writable_unselected_sql_and_manual_accept(parquet_
         await pilot.press(request_key)
         await until(pilot, lambda: app.palette.suggestions_visible and app.palette.view.phase == 'ai')
         assert requests == [draft] and app.editor.text == draft
-        await pilot.press('enter')
+        await pilot.press(app.session.completion_keys['completion_accept'])
         assert app.editor.text == 'SELECT label FROM data' and not app.session.history
 
 
