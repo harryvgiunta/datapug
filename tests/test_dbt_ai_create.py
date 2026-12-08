@@ -693,6 +693,52 @@ def test_mid_conversation_add_model_cannot_replace_attached_page(tmp_path, monke
     asyncio.run(scenario())
 
 
+def test_create_layer_from_source_yaml_then_run_reviewed_model(tmp_path, monkeypatch, d1_source, d1_harness):
+    home = project(tmp_path)
+    declarations = 'version: 2\nsources: [{name: d1, schema: main, tables: [{name: records}]}]\n'
+    source_file = put(home, 'models/sources.yml', declarations)
+    path = 'models/layer1/layer1_customer_facts.sql'
+    query = "select id, label from {{ source('d1', 'records') }} where id = 2\n"
+    prompt = 'Create layer 1 of models to extract business facts from this inference data.\n\n1. customer fact s'
+
+    def respond(messages, tools):
+        if messages[-1]['role'] == 'user':
+            return calls(('stage_dbt_source', {'schema': 'main', 'table': 'records'}))
+        receipt = json.loads(messages[-1]['content'])
+        if 'source_expression' in receipt:
+            assert not receipt['changed'] and 'create_dbt_model' in tools
+            return calls(('create_dbt_model', {'destination': path, 'sql': query}))
+        assert receipt['path'] == path and receipt['pending_apply'] and not receipt['saved']
+        return stream_response(completed(f'New model file: `{path}`\n```sql\n{query}```'))
+
+    provider(monkeypatch, respond)
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'state')
+    session.update_settings(ai=client.AIConfig('http://localhost:9999/v1', 'test'), ai_auto_accept=False)
+
+    async def scenario():
+        app = DataPugApp(session)
+        async with app.run_test(size=(150, 58)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+            app.open_dbt_file(str(home), 'models/sources.yml')
+            requests = len(d1_harness.requests)
+            await send(app, pilot, prompt)
+            chat = app.ai_panel.chat
+            assert chat.proposal is not None, chat.status_text
+            assert [d.path for d in chat.proposal.dbt_drafts] == [path] and chat.proposal.dbt_document is None
+            assert not (home / path).exists()
+            assert await pilot.click('#ai-apply')
+            await pilot.pause()
+            assert (home / path).read_text() == query and source_file.read_bytes() == declarations.encode()
+            assert not session.history and len(d1_harness.requests) == requests
+            app.open_dbt_file(str(home), path)
+            app.editor.focus()
+            await pilot.press('ctrl+enter')
+            await app.workers.wait_for_complete()
+            assert app._main_outcome.rows == [[2, 'beta']]
+
+    asyncio.run(scenario())
+
+
 def test_folder_model_chat_sends_no_page_and_applies_missing_sources(tmp_path, monkeypatch):
     home = project(tmp_path, extra={'model-paths': ['models', 'warehouse']})
     folder = ArtifactFolder('model', Path('warehouse/marts'))

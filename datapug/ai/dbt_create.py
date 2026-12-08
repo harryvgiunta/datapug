@@ -24,7 +24,10 @@ _EXAMPLE = re.compile(r"\b(?:examples?\s*:|for example\b|e\.g\.)", re.I)
 _KEEP_PAGE = re.compile(
     r"\b(?:without|instead of|do not|don['’]?t)\s+(?:chang\w*|edit\w*|rewrit\w*|replac\w*|modif\w*|touch\w*|overwrit\w*)"
     r"\s+(?:(?:the|this|that|my|our|original|existing|open|attached|active|current|query)\s+)*(?:query|page|file|model)\b", re.I)
-_MODEL = r"(?:(?:a|an|one|the|new|separate|another|dbt|sql|staging|intermediate|incremental|mart)\s+)*model\b"
+# A layer of models is a creation target; a models/ path or a models directory is not.
+_MODEL = (r"(?:(?:(?:a|the|first|next|new)\s+)*layer(?:\s+[0-9]+)?\s+of\s+)?"
+          r"(?:(?:a|an|one|the|new|separate|another|dbt|sql|staging|intermediate|incremental|mart)\s+)*"
+          r"(?:model\b|models(?=$|[.,;:!?](?=\s|$)|\s+(?:to|for|from|using|named|called|at|under|in)\b))")
 _DIRECTIVE = re.compile(
     r"(?:^|[.!?;]\s+|\b(?:and(?: then)?|then)\s+|\b(?:based on|given|using|from)\s+[^,;.!?\n]{1,160},\s*)[ \t]*"
     r"(?:(?:ok(?:ay)?|great|thanks|yes|now|next|also|actually|instead|please|let['’]?s|(?:can|could|would|will) (?:you|we)|"

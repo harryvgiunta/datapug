@@ -69,6 +69,9 @@ _CREATE_MODEL = _tool("create_dbt_model", "Stage the explicitly requested NEW db
                       "Never overwrites an existing file and never runs dbt or SQL.",
                       {"destination": {"type": ["string", "null"]}, "sql": {"type": "string"}}, ("sql",))
 _CREATE_GUIDE = """The destination is a NEW dbt model, never the open page or a file from an earlier turn.
+Stage one model per turn. If the user requests several without choosing a first one, ask which to start with.
+Write SQL for the snapshot's dialect, not the name inside source(). On SQLite use date(), datetime() or
+strftime() for date and time operations; PostgreSQL ::timestamptz and date_trunc() are not SQLite syntax.
 Use the SQL or requirements in the conversation. Any attached query is reference input only; prefer a pasted sample.
 Call create_dbt_model with the complete SQL/Jinja. No existing model or user-supplied filename is needed.
 Honor an explicit name or path. Otherwise use the naming examples from the active project: follow the
@@ -332,7 +335,8 @@ class DbtAIContext(AIContext):
             raise DbtError("Supply a model name or a project-relative path of at most 1,024 characters.")
         if not destination or (not self._destination and re.fullmatch(r"new_model(?:_?\d+)?", Path(destination).stem, re.I)):
             raise DbtError("Choose a descriptive snake_case model name from the request and SQL. Supply it as "
-                           "destination to create_dbt_model or as create_model in the dbt JSON fence.")
+                           "destination to create_dbt_model or as create_model in the dbt JSON fence. A filename "
+                           "in the reply's prose is not staged. You can retry with an explicit model name or path.")
         return destination
 
     def _creation_proposal(self, answer: str) -> AIProposal | None:
@@ -501,7 +505,10 @@ class DbtAIContext(AIContext):
         page_sql = None
         if edit_model:
             if not self._can_edit_model():
-                raise DbtError("Cannot replace SQL from a partial snapshot or a non-SQL target.")
+                if self.path is not None and (self.model is None or not self.path.lower().endswith(".sql")):
+                    raise DbtError("SQL cannot replace the open project file. Open a SQL model to edit it, or choose "
+                                   "New Model → Add with AI to create a separate model. Nothing was applied.")
+                raise DbtError("The assistant received only part of the SQL. A partial snapshot cannot replace the full document.")
             model_sql = sql[0]
             if not self.preferences.config_header:
                 model_sql = project_default_model(model_sql, self.document, self._user_request, self.source.dialect)
