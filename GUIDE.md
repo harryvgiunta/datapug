@@ -15,6 +15,7 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 - <a name="explorer-actions"></a><a name="rename-a-model-or-output-column"></a>[Edit files and rename models or columns](docs/dbt-files.md), or [check files with your team's SQL tools](docs/dbt-projects.md#run-project-sql-tools).
 - <a name="sql--dbt-switch"></a><a name="compile-and-preview-with-dbt"></a>[Switch between SQL and dbt](docs/dbt-runs.md#switch-between-sql-and-dbt) or [compile and preview one model](docs/dbt-runs.md#compile-and-preview-a-model).
 - <a name="run-a-model-with-dbt"></a><a name="project-variables-and-per-run-overrides"></a>[Run a model, build, or test](docs/dbt-runs.md#run-a-model-with-dbt) or [set variables for one run](docs/dbt-runs.md#set-project-variables-or-override-one-run).
+- [Build or update several models with one AI request](docs/ai.md#build-or-update-several-dbt-models), review their SQL/YAML together, then authorize scoped dbt verification.
 
 ## Write and run SQL
 

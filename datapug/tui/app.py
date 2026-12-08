@@ -4400,12 +4400,20 @@ class DataPugApp(App):
             return self.apply_dbt_file_move(home, proposal.dbt_move)
         project = DbtFiles(home)
         read_file, _ = self._dbt_draft_reader(home)
+        context = self.ai_panel.chat.context if self.ai_panel.chat else None
+        workflow = context.workflow if isinstance(context, DbtAIContext) and context.workflow.active else None
         for draft in proposal.dbt_drafts:
             if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
-                raise DbtError("An unlinked query can only propose project YAML or a requested new model.")
+                if workflow is None or draft.path not in workflow.model_paths:
+                    raise DbtError("An unlinked query can only propose project YAML or reviewed dbt workflow models.")
             if read_file(project, draft.path) != draft.before:
                 raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
-        return self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=written)
+        receipts = written if written is not None else {} if workflow is not None else None
+        status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
+        if workflow is not None and isinstance(context, DbtAIContext) and receipts is not None:
+            for path, contents in receipts.items():
+                context.record_publication(path, contents)
+        return status
 
     def _publish_dbt_edits(self, project: DbtFiles, drafts: Sequence[DbtDraft], document: str | None = None, *,
                            written: dict[str, DbtFile] | None = None) -> str:

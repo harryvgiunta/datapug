@@ -18,6 +18,7 @@ from datapug.ai.dbt_models import SQL_BLOCK, model_guidance, project_default_mod
 from datapug.ai.dbt_move import MoveRequest
 from datapug.ai.dbt_naming import naming_examples
 from datapug.ai.dbt_validation import DbtJinjaError, JINJA_GUIDANCE, validate_dbt_sql
+from datapug.ai.dbt_workflow import DbtWorkflow, WORKFLOW_GUIDE, WORKFLOW_TOOL_NAMES, WORKFLOW_TOOLS
 from datapug.ai.dbt_yaml import DbtYamlTools, DraftReader, YAML_TOOL_NAMES, YAML_TOOLS, _validated_yaml, companion_model_names
 from datapug.ai.sql_guidance import SQL_ALIAS_GUIDANCE
 from datapug.dbt import DbtError, _yaml, has_query_jinja
@@ -69,7 +70,7 @@ _CREATE_MODEL = _tool("create_dbt_model", "Stage the explicitly requested NEW db
                       "Never overwrites an existing file and never runs dbt or SQL.",
                       {"destination": {"type": ["string", "null"]}, "sql": {"type": "string"}}, ("sql",))
 _CREATE_GUIDE = """The destination is a NEW dbt model, never the open page or a file from an earlier turn.
-Stage one model per turn. If the user requests several without choosing a first one, ask which to start with.
+For multiple models or cross-layer changes, use the multi-model workflow below instead of this single-model tool.
 Write SQL for the snapshot's dialect, not the name inside source(). On SQLite use date(), datetime() or
 strftime() for date and time operations; PostgreSQL ::timestamptz and date_trunc() are not SQLite syntax.
 Use the SQL or requirements in the conversation. Any attached query is reference input only; prefer a pasted sample.
@@ -167,6 +168,14 @@ class DbtAIContext(AIContext):
             self.tools.append(_CREATE_MODEL)
         elif model_folder is not None:
             self.tools = [t for t in self.tools if t["function"]["name"] in {"ask_user", "schema"}]
+        self.workflow = DbtWorkflow(self, read_file, draft_paths=draft_paths,
+                                    review_files=review_files, occupied=occupied)
+        if not self._move_request and session.dbt_enabled:
+            self.tools.extend(WORKFLOW_TOOLS)
+        prior_tools = {call.get("function", {}).get("name") for message in history
+                       for call in message.get("tool_calls", ())}
+        self._workflow_schema_history = bool(prior_tools & {"refresh_dbt_schema", "profile_dbt_table"})
+        self._workflow_sample_history = "profile_dbt_table" in prior_tools
 
     async def naming_preamble(self) -> str:
         if self._destination != '':
@@ -190,6 +199,10 @@ class DbtAIContext(AIContext):
 
     def ensure_request_grants(self) -> None:
         super().ensure_request_grants()
+        self.workflow.ensure_request_grants()
+        if (self._workflow_schema_history and self._read_permission_error("schema")
+                or self._workflow_sample_history and self._read_permission_error("sample_rows")):
+            raise AIError("This chat contains dbt workflow evidence whose sharing permission changed. Start a new chat.")
         if self._destination == '':
             if error := self._workspace_error():
                 raise AIError(error)
@@ -198,12 +211,16 @@ class DbtAIContext(AIContext):
 
     @property
     def model_target_kind(self) -> str:
+        if self.workflow.active:
+            return "workflow"
         if self._destination is not None:
             return "new"
         return "existing" if self.model is not None or self._move_request and self._move_request.model_only else "none"
 
     @property
     def model_target_label(self) -> str:
+        if self.workflow.active:
+            return "dbt project workflow"
         if self._new_model is not None:
             return self._new_model.path
         if self._destination is not None:
@@ -226,9 +243,11 @@ class DbtAIContext(AIContext):
 
     def guard_result(self, name: str, result: str) -> str:
         # The target may have changed during a later tool or provider retry.
-        if name in YAML_TOOL_NAMES or name in {"create_dbt_model", "move_dbt_file"}:
+        if name in YAML_TOOL_NAMES or name in WORKFLOW_TOOL_NAMES or name in {"create_dbt_model", "move_dbt_file"}:
             if error := self._project_error():
                 return json.dumps({"error": error, "saved": False})
+        if name in WORKFLOW_TOOL_NAMES:
+            self.workflow.ensure_request_grants()
         return super().guard_result(name, result)
 
     async def call_tool(self, name: str, args: dict) -> str:
@@ -250,6 +269,20 @@ class DbtAIContext(AIContext):
         return receipt
 
     async def _editor_tool(self, name: str, args: dict) -> dict:
+        if name in WORKFLOW_TOOL_NAMES:
+            if error := self._project_error():
+                return {"saved": False, "error": error}
+            if self._new_model is not None or self.yaml.used_edit or self._move is not None:
+                return {"saved": False, "error": "Start a new request for a multi-model workflow; this turn already staged single-file edits."}
+            try:
+                result = await self.workflow.call(name, args)
+            except DbtError as exc:
+                return {"saved": False, "error": str(exc)}
+            if error := self._project_error():
+                return {"saved": False, "error": error}
+            return result
+        if self.workflow.active and name in {*YAML_TOOL_NAMES, "create_dbt_model", "move_dbt_file"}:
+            return {"saved": False, "error": "Use the planned multi-model workflow tools for this request."}
         if name == "move_dbt_file":
             if error := self._project_error():
                 return {"saved": False, "error": error}
@@ -376,6 +409,12 @@ class DbtAIContext(AIContext):
             len(self.document) <= _DOCUMENT_LIMIT)
 
     def system_prompt(self) -> str:
+        if self.workflow.active:
+            return "\n\n".join((WORKFLOW_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
+                                  model_guidance(self.preferences), self.workflow.plan_text,
+                                  "Read current workflow files with the tools. Earlier file snapshots and the open "
+                                  "page are not authoritative after reviewed publication. Only the frozen plan is in scope."))
+        workflow_guide = WORKFLOW_GUIDE + "\n\n" if not self._move_request else ""
         if request := self._move_request:
             return ("The user requested a physical move of one dbt project file. Call move_dbt_file with "
                     "these authorized project-relative arguments (JSON data): "
@@ -386,12 +425,12 @@ class DbtAIContext(AIContext):
             snapshot = {"dialect": self.source.dialect, "model_folder": self._model_folder or None}
             if self._model_folder is None and (self.path is None or self.path.lower().endswith(".sql")):
                 snapshot.update(document=self.document[:_DOCUMENT_LIMIT], document_truncated=len(self.document) > _DOCUMENT_LIMIT)
-            return "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, model_guidance(self.preferences),
-                                "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
+            return workflow_guide + "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, model_guidance(self.preferences),
+                                                "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
         if self._model_folder is not None:
-            return "No file is attached. Answer the current question without staging edits or running SQL or dbt."
+            return workflow_guide + "No file is attached. For questions use guidance; for project changes use the multi-model workflow."
         if self.project is None:
-            return (super().system_prompt() + "\n\nThis query page is linked to a dbt project. "
+            return (workflow_guide + super().system_prompt() + "\n\nThis query page is linked to a dbt project. "
                     "For native SQL keep using the native tools and proposal format.\n" + JINJA_GUIDANCE + "\n" + _YAML_GUIDE
                     + "\n\n" + model_guidance(self.preferences) + "\n\nFor a dbt conversion return the converted SQL "
                     'with {"kind":"dbt","edit_model":true} in a json fence. This changes the current page, not a new .sql file.')
@@ -414,7 +453,7 @@ class DbtAIContext(AIContext):
             sections.extend(skill_root.joinpath(_SKILL_SLUGS[field], "SKILL.md").read_text(encoding="utf-8").strip()
                             for field in fields)
         sections.append("Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False))
-        return "\n\n".join(sections)
+        return workflow_guide + "\n\n".join(sections)
 
     def _native_proposal(self, answer: str) -> AIProposal | None:
         proposal = super().read_proposal(answer)
@@ -432,6 +471,8 @@ class DbtAIContext(AIContext):
     def read_proposal(self, answer: str) -> AIProposal | None:
         if self._revoked:
             raise DbtError(self._revoked)
+        if self.workflow.active:
+            return self.workflow.proposal()
         if self._failed_edits:
             raise DbtError("A requested dbt change was not staged: " + next(iter(self._failed_edits.values())))
         if self._move_request:
@@ -548,6 +589,8 @@ class DbtAIContext(AIContext):
         return AIProposal("\n".join(targets), dbt_drafts=changes, dbt_document=page_sql)
 
     def record_publication(self, path: str, written: DbtFile) -> None:
+        if self.workflow.active:
+            self.workflow.record_publication(path, written)
         self._published[path] = written
         if path == self.path:
             self.current = written
@@ -585,6 +628,8 @@ class DbtAIContext(AIContext):
     def replacement_guard(self, proposal: AIProposal) -> str | None:
         if error := self._revoked or self._workspace_error():
             return error
+        if self.workflow.active and self.session.dbt_preferences != self.preferences:
+            return "DBT preferences changed. Request a new workflow with the current settings."
         edits_model = (proposal.dbt_document is not None or any(draft.new_model or self.model is not None
                        and draft.path == self.model.path for draft in proposal.dbt_drafts))
         if edits_model and self.session.dbt_preferences != self.preferences:
@@ -594,6 +639,10 @@ class DbtAIContext(AIContext):
         return super().replacement_guard(proposal)
 
     def validate_replacement(self, proposal: AIProposal, *, draft_only: bool = False) -> str | None:
+        if self.workflow.active:
+            if error := self.replacement_guard(proposal):
+                return error
+            return self.workflow.validate_replacement(proposal)
         if (self._destination is not None or self._model_folder is not None) and (
                 proposal.kind != "dbt" or proposal.dbt_document is not None or not any(d.new_model for d in proposal.dbt_drafts)):
             return "This request can only apply a new model and its companion files."
