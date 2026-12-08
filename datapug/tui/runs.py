@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from itertools import count
 from pathlib import PureWindowsPath
+from time import time
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -18,6 +19,7 @@ from textual.widget import Widget
 from textual.widgets import Button, OptionList, Select, Static
 from textual.widgets.option_list import Option, OptionDoesNotExist
 
+from datapug.dbt_run import DBT_STARTUP_MESSAGES
 from datapug.run_history import RunNode, RunRecord
 
 if TYPE_CHECKING:
@@ -50,6 +52,21 @@ def _when(record: RunRecord, *, full: bool = False) -> str:
         # Some valid journal dates exceed the Windows localtime range.
         local = datetime(1970, 1, 1) + timedelta(seconds=int(record.started))
     return local.strftime('%Y-%m-%d %H:%M:%S' if full else '%m-%d %H:%M')
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 1:
+        return '<1 ms' if 0 < seconds < 0.001 else f'{seconds * 1000:.0f} ms'
+    if seconds < 60:
+        return f'{seconds:.2f} s'
+    minutes, rest = divmod(int(seconds), 60)
+    return f'{minutes}m {rest:02d}s'
+
+
+def _node_stats(node: RunNode) -> str:
+    rows = f'{node.rows_affected:,}' if node.rows_affected is not None else '—'
+    duration = _duration(node.execution_time) if node.execution_time is not None else '—'
+    return f'Rows: {rows} · Time: {duration}'
 
 
 class _Row(Option):
@@ -115,6 +132,8 @@ class _Nodes(OptionList):
         node = row.node
         location = _location(node)
         details = [node.unique_id, node.status]
+        if node.status != 'running':
+            details.append(_node_stats(node))
         if location:
             details.append(location)
         if node.reason:
@@ -140,6 +159,8 @@ class RunsPanel(Vertical):
     RunsPanel #runs-history SelectCurrent Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     RunsPanel #runs-history:focus SelectCurrent { background: $primary 18%; }
     RunsPanel #runs-summary { height: auto; max-height: 3; padding: 0 1; color: $text-muted; }
+    RunsPanel #runs-metrics, RunsPanel #runs-startup { height: auto; padding: 0 1; color: $text-muted; }
+    RunsPanel #runs-startup { background: $background; }
     RunsPanel #runs-messages { height: auto; max-height: 4; padding: 0 1; background: $background; color: $text-muted; scrollbar-size-vertical: 1; }
     RunsPanel #runs-messages.solo { height: 1fr; max-height: 100%; }
     RunsPanel #runs-nodes { height: 1fr; padding: 0; border: none; background: $surface; scrollbar-size: 1 1; }
@@ -171,6 +192,8 @@ class RunsPanel(Vertical):
         with Vertical(id='runs-view'):
             yield Select([], prompt='Latest run', id='runs-history', compact=True, tooltip='Run history')
             yield Static('', id='runs-summary', markup=False)
+            yield Static('', id='runs-metrics', markup=False)
+            yield Static('', id='runs-startup', markup=False)
             with VerticalScroll(id='runs-messages'):
                 yield Static('', id='runs-message-text', markup=False)
             yield _Nodes(self._activate)
@@ -238,6 +261,8 @@ class RunsPanel(Vertical):
     def _prompt(self, node: RunNode) -> Text:
         text = self._status(node.status)
         text.append('  ' + _name(node.unique_id))
+        if node.status != 'running':
+            text.append('\n  ' + _node_stats(node), style='dim')
         if node.reason:
             detail = ' '.join(node.reason.split())
             text.append('\n  ' + (detail if len(detail) <= 160 else detail[:159] + '…'), style='dim')
@@ -257,16 +282,32 @@ class RunsPanel(Vertical):
                 listing.replace_option_prompt(node.unique_id, self._prompt(node))
                 listing.tooltip = None
 
+    def _run_metrics(self, record: RunRecord) -> None:
+        end = record.finished if record.finished is not None else time()
+        rows = f'{record.reported_rows:,}' if record.reported_rows is not None else '—'
+        text = f'Elapsed: {_duration(max(0.0, end - record.started))} · Rows reported: {rows}'
+        metrics = self.query_one('#runs-metrics', Static)
+        if metrics.content != text:
+            metrics.update(text)
+
+    def automatic_refresh(self) -> None:
+        if self.is_on_screen and self._config is None and (record := self._records.get(self._selected or '')):
+            self._run_metrics(record)
+
     def _draw_record(self) -> None:
         record = self._records.get(self._selected or '')
         listing = self.query_one('#runs-nodes', _Nodes)
-        log = self.query_one('#runs-messages', VerticalScroll)
+        metrics = self.query_one('#runs-metrics', Static)
         summary = self.query_one('#runs-summary', Static)
         changed = self._shown != self._selected
         self._shown = self._selected
         if changed:
             listing.clear_options()
             listing.tooltip = None
+        metrics.display = record is not None
+        interval = 1.0 if record and record.finished is None else None
+        if self.auto_refresh != interval:
+            self.auto_refresh = interval
         if record is None:
             summary.update('No runs in this project.')
         else:
@@ -277,9 +318,7 @@ class RunsPanel(Vertical):
                 text.append(' · ' + record.target)
             if record.exit_code not in (None, 0):
                 text.append(f' · exit {record.exit_code}')
-            if record.finished is not None:
-                elapsed = max(0, int(record.finished - record.started))
-                text.append(f' · {elapsed // 60}m {elapsed % 60}s' if elapsed >= 60 else f' · {elapsed}s', style='dim')
+            self._run_metrics(record)
             summary.update(text)
             if changed:
                 listing.add_options(_Row(n, self._prompt(n)) for n in record.nodes.values())
@@ -293,21 +332,27 @@ class RunsPanel(Vertical):
                     self._upsert(listing, node)
         self._messages(record)
         if changed:
-            log.anchor()
-        self._output_layout(record)
+            self.query_one('#runs-messages', VerticalScroll).scroll_home(animate=False)
+        self._output_layout()
         self._controls()
 
     def _messages(self, record: RunRecord | None) -> None:
+        startup = self.query_one('#runs-startup', Static)
+        messages = record.messages if record else ()
+        header = '\n'.join(m for m in DBT_STARTUP_MESSAGES if m in messages)
+        if startup.content != header:
+            startup.update(header)
+        startup.display = bool(header)
         body = self.query_one('#runs-message-text', Static)
-        text = '\n'.join(record.messages) if record else ''
+        text = '\n'.join(m for m in messages if m not in DBT_STARTUP_MESSAGES)
         if body.content != text:
             body.update(text)
+        self.query_one('#runs-messages', VerticalScroll).display = bool(text)
 
-    def _output_layout(self, record: RunRecord | None) -> None:
+    def _output_layout(self) -> None:
         listing = self.query_one('#runs-nodes', _Nodes)
         log = self.query_one('#runs-messages', VerticalScroll)
         listing.display = bool(listing.option_count)
-        log.display = bool(record and record.messages)
         log.set_class(not listing.option_count, 'solo')
 
     def progress(self, record: RunRecord, *, node: RunNode | None = None, message: str = '') -> None:
@@ -318,9 +363,11 @@ class RunsPanel(Vertical):
             return
         if node is not None:
             self._upsert(self.query_one('#runs-nodes', _Nodes), node)
+            if node.rows_affected is not None:
+                self._run_metrics(record)
         if message:
             self._messages(record)
-        self._output_layout(record)
+        self._output_layout()
 
     def action_rerun(self) -> None:
         if self._config is None and self._selected and self.ide.runs.can_repeat(self._selected):

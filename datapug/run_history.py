@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 
+from datapug.dbt_run import DBT_STARTUP_MESSAGES, dbt_execution_time, dbt_row_count
 from datapug.storage import _JSONStore, _record
 
 MAX_RECORDS = 30
@@ -29,6 +30,8 @@ class RunNode:
     path: str = ""
     row: int | None = None
     revision: str = ""
+    rows_affected: int | None = None
+    execution_time: float | None = None
 
 
 @dataclass
@@ -45,6 +48,22 @@ class RunRecord:
     messages: list[str] = field(default_factory=list)
     nodes: dict[str, RunNode] = field(default_factory=dict)
     file: str = ""
+    reported_rows: int | None = None
+
+    def add_message(self, text: str) -> bool:
+        if not text or text in self.messages:
+            return False
+        self.messages.append(text)
+        self.messages = _bounded_messages(self.messages)
+        return True
+
+
+def _bounded_messages(messages: list[str]) -> list[str]:
+    if len(messages) <= MAX_MESSAGES:
+        return messages
+    startup = [m for m in DBT_STARTUP_MESSAGES if m in messages]
+    tail = islice((m for m in reversed(messages) if m not in DBT_STARTUP_MESSAGES), MAX_MESSAGES - len(startup))
+    return [*startup, *reversed(list(tail))]
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -81,7 +100,7 @@ _REASONS = {
 } | {f"SQL syntax error near {token}. Check that clause and the expression immediately before it."
      for token in ("SELECT", "FROM", "WHERE", "JOIN", "ON", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WITH", "AS")}
 _MESSAGES = _REASONS | {
-    "dbt Core started.", "Database adapter loaded.", "Project graph loaded.", "dbt finished processing the selection.",
+    *DBT_STARTUP_MESSAGES, "dbt finished processing the selection.",
     "Check the selected profile and target in profiles.yml, and the shell environment.",
     "Check dbt_project.yml and the project's required dbt Core version.",
     "Could not connect to the database. Check the target credentials and network access.",
@@ -149,7 +168,8 @@ def _node(node: RunNode) -> dict | None:
     return {"unique_id": node.unique_id, "status": node.status,
             "reason": node.reason if _classified(node.reason, reason=True) else "", "path": path,
             "row": node.row if path and type(node.row) is int and 0 <= node.row <= 2**31 - 1 else None,
-            "revision": node.revision if path and isinstance(node.revision, str) and _HASH.fullmatch(node.revision) else ""}
+            "revision": node.revision if path and isinstance(node.revision, str) and _HASH.fullmatch(node.revision) else "",
+            "rows_affected": dbt_row_count(node.rows_affected), "execution_time": dbt_execution_time(node.execution_time)}
 
 
 def _timestamp(value: object) -> bool:
@@ -157,15 +177,17 @@ def _timestamp(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 253402300800
 
 
-def _metadata(run_id: str, status: str, started: float, finished: float | None, exit_code: int | None) -> None:
+def _metadata(run_id: str, status: str, started: float, finished: float | None, exit_code: int | None,
+              reported_rows: int | None) -> None:
     if (not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id) or status not in _TERMINAL
             or not _timestamp(started) or finished is None or not _timestamp(finished) or finished < started
-            or exit_code is not None and not (type(exit_code) is int and -2**31 <= exit_code < 2**32)):
+            or exit_code is not None and not (type(exit_code) is int and -2**31 <= exit_code < 2**32)
+            or reported_rows is not None and not (type(reported_rows) is int and 0 <= reported_rows < 2**127)):
         raise ValueError("Invalid or unfinished dbt run history record.")
 
 
 def _encode(record: RunRecord) -> dict:
-    _metadata(record.id, record.status, record.started, record.finished, record.exit_code)
+    _metadata(record.id, record.status, record.started, record.finished, record.exit_code, record.reported_rows)
     nodes = []
     for key, node in islice(record.nodes.items(), MAX_NODES):
         if isinstance(node, RunNode) and key == node.unique_id and (entry := _node(node)) is not None:
@@ -174,13 +196,14 @@ def _encode(record: RunRecord) -> dict:
             "finished": record.finished, "status": record.status, "exit_code": record.exit_code,
             "label": record.label if record.label in _LABELS else "dbt run", "file": _path(record.file),
             "target": record.target if isinstance(record.target, str) and _TARGET.fullmatch(record.target) else "",
-            "messages": [s for s in record.messages[-MAX_MESSAGES:] if _classified(s)], "nodes": nodes}
+            "reported_rows": record.reported_rows,
+            "messages": [s for s in _bounded_messages(record.messages) if _classified(s)], "nodes": nodes}
 
 
 def _unpack(entry: dict, workspace: str, project: str) -> RunRecord:
     return RunRecord(entry["id"], workspace, project, entry["label"], entry["target"], entry["started"], entry["status"],
                      entry["finished"], entry["exit_code"], list(entry["messages"]),
-                     {n["unique_id"]: RunNode(**n) for n in entry["nodes"]}, entry["file"])
+                     {n["unique_id"]: RunNode(**n) for n in entry["nodes"]}, entry["file"], entry["reported_rows"])
 
 
 def _document(value: object) -> dict:
@@ -192,8 +215,10 @@ def _document(value: object) -> dict:
     identities = set()
     total = 0
     for entry in doc["runs"]:
+        if isinstance(entry, dict):
+            entry.setdefault("reported_rows", None)  # Older journals did not record metrics.
         _record(entry, {"scope", "id", "started", "finished", "status", "exit_code", "label", "file", "target",
-                        "messages", "nodes"}, "historical run")
+                        "reported_rows", "messages", "nodes"}, "historical run")
         scope, nodes, messages = entry["scope"], entry["nodes"], entry["messages"]
         try:
             if (not _HASH.fullmatch(scope) or not isinstance(nodes, list) or len(nodes) > MAX_NODES
@@ -203,11 +228,15 @@ def _document(value: object) -> dict:
                 raise ValueError
             node_ids = set()
             for n in nodes:
-                _record(n, {"unique_id", "status", "reason", "path", "row", "revision"}, "historical node")
+                if isinstance(n, dict):
+                    n.setdefault("rows_affected", None)
+                    n.setdefault("execution_time", None)
+                _record(n, {"unique_id", "status", "reason", "path", "row", "revision", "rows_affected", "execution_time"},
+                        "historical node")
                 if _node(RunNode(**n)) != n or n["unique_id"] in node_ids:
                     raise ValueError
                 node_ids.add(n["unique_id"])
-            _metadata(entry["id"], entry["status"], entry["started"], entry["finished"], entry["exit_code"])
+            _metadata(entry["id"], entry["status"], entry["started"], entry["finished"], entry["exit_code"], entry["reported_rows"])
             identity = scope, entry["id"]
             counts[scope] += 1
             total += len(nodes)

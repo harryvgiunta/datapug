@@ -9,11 +9,13 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Input, OptionList, Select, Static
 
+from datapug import dbt_run
 from datapug.run_history import RunNode, RunRecord
 from datapug.tui.runs import RunsPanel
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from tests.test_dbt_exchange import project
+from tests.test_dbt_exchange import project, put
+from tests.test_dbt_run import _artifacts, _event
 
 
 class _Capabilities:
@@ -197,6 +199,88 @@ def test_active_cancel_and_replacing_or_closing_inline_configuration():
             assert app.query_one('#runs-selection', Button).disabled
             assert await pilot.click('#runs-cancel')
             assert app.commands == ['custom', 'cancel']
+
+    asyncio.run(scenario())
+
+
+def test_startup_stays_above_scrolling_output_and_verified_metrics_survive_restart(tmp_path, parquet_source, monkeypatch):
+    root = project(tmp_path, extra={'profile': 'demo'})
+    put(root, 'profiles.yml', 'demo: {target: dev, outputs: {dev: {type: postgres, schema: scratch}}}')
+    put(root, 'models/report.sql', 'select 1\n')
+    monkeypatch.setenv('DBT_PROFILES_DIR', str(root))
+    monkeypatch.setattr('datapug.tui.workspace_runs.MAX_NODES', 1)
+    now = 1700000000.0
+    monkeypatch.setattr('datapug.tui.workspace_runs.time', lambda: now)
+    monkeypatch.setattr('datapug.tui.runs.time', lambda: now)
+
+    async def scenario():
+        nonlocal now
+        setup, send_node, streamed, finish = (asyncio.Event() for _ in range(4))
+        uid = 'model.demo.report'
+
+        async def execute(plan, args, events):
+            _event(events, 'MainReportVersion', 'A001')
+            _event(events, 'AdapterRegistered', 'E034')
+            setup.set()
+            await send_node.wait()
+            _event(events, 'LogModelResult', 'Q012', node_info={'unique_id': uid, 'node_status': 'success'}, execution_time=0.125)
+            _event(events, 'NodeFinished', 'Q025', node_info={'unique_id': uid},
+                   run_result={'status': 'success', 'adapter_response': {'rows_affected': 0}})
+            for i in range(1, 41):
+                events.progress(f'Processing node {i} of 40…')
+            streamed.set()
+            await finish.wait()
+            _artifacts(plan, model_result={'adapter_response': {'rows_affected': 1230}, 'execution_time': 1.25}, extra=[
+                ({'unique_id': 'model.demo.other', 'resource_type': 'model'},
+                 {'status': 'success', 'adapter_response': {'rows_affected': 4}, 'execution_time': 0.5})])
+            return 0
+
+        monkeypatch.setattr(dbt_run, '_execute', execute)
+        app = DataPugApp(Session({parquet_source.id: parquet_source}))
+
+        def frame():
+            region = app.runs_panel.region
+            return [strip.crop(region.x, region.right).text.strip() for strip in
+                    app.screen._compositor.render_strips()[region.y:region.bottom]]
+
+        async with app.run_test(size=(148, 42)) as pilot:
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
+            await app.workers.wait_for_complete()
+            settings = app.session.dbt_target_settings(str(root))
+            app.runs.start(lambda _: dbt_run.prepare_dbt_run(str(root), '', '', settings, 'build', select='*'),
+                           label='Build selection', vars_override='', file_guard=None, expected=None)
+            try:
+                await asyncio.wait_for(setup.wait(), 5)
+                await pilot.pause()
+                lines = frame()
+                header = lines.index('dbt Core started.')
+                assert lines[header - 1] == 'Elapsed: 0 ms · Rows reported: —'
+                assert lines[header + 1] == 'Database adapter loaded.'
+                now += 61
+                await pilot.pause(1.1)
+                assert frame()[header - 1] == 'Elapsed: 1m 01s · Rows reported: —'
+                send_node.set()
+                await asyncio.wait_for(streamed.wait(), 5)
+                await pilot.pause()
+                log = app.runs_panel.query_one('#runs-messages')
+                log.scroll_end(animate=False)
+                await pilot.pause()
+                lines = frame()
+                assert log.scroll_y > 0 and 'Processing node 40 of 40…' in lines
+                assert lines[header:header + 2] == ['dbt Core started.', 'Database adapter loaded.']
+                assert lines[header - 1].endswith('Rows reported: 0') and 'Rows: 0 · Time: 125 ms' in lines
+            finally:
+                send_node.set()
+                finish.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            lines = frame()
+            assert lines[header:header + 2] == ['dbt Core started.', 'Database adapter loaded.']
+            assert lines[header - 1] == 'Elapsed: 1m 01s · Rows reported: 1,234'
+            assert 'Rows: 1,230 · Time: 1.25 s' in lines
+            record, = app.runs.records
+            saved, = app.runs.store.load(record.workspace, str(root))
+            assert saved == record and list(saved.nodes) == [uid] and saved.reported_rows == 1234
 
     asyncio.run(scenario())
 

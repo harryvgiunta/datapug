@@ -191,6 +191,8 @@ def dbt_named_selectors(project: DbtFiles) -> tuple[str, ...]:
 class DbtNodeUpdate:
     unique_id: str
     status: str
+    rows_affected: int | None = None
+    execution_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,8 @@ class DbtNodeResult:
     evidence: FailureEvidence | None = field(default=None, repr=False)
     test_revision: str = ""
     source_revision: str = ""
+    rows_affected: int | None = None
+    execution_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -837,6 +841,22 @@ def _object(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def dbt_row_count(value: object) -> int | None:
+    # DB-API adapters can return -1 for an unknown count (not zero affected rows).
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def dbt_execution_time(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 2**31:
+        return float(value)
+    return None
+
+
+def _node_metrics(result: dict) -> tuple[int | None, float | None]:
+    return (dbt_row_count(_object(result.get("adapter_response")).get("rows_affected")),
+            dbt_execution_time(result.get("execution_time")))
+
+
 def _classification(value: object) -> str:
     """Recognize common error classes without ever returning matching input."""
     if not isinstance(value, str):
@@ -888,12 +908,13 @@ def _classification(value: object) -> str:
     return ""
 
 
-_PROGRESS = {
+_STARTUP = {
     ("MainReportVersion", "A001"): "dbt Core started.",
     ("AdapterRegistered", "E034"): "Database adapter loaded.",
     ("FoundStats", "W006"): "Project graph loaded.",
-    ("StatsLine", "Z023"): "dbt finished processing the selection.",
 }
+DBT_STARTUP_MESSAGES = tuple(_STARTUP.values())
+_PROGRESS = {**_STARTUP, ("StatsLine", "Z023"): "dbt finished processing the selection."}
 _START_EVENT = ("MainReportVersion", "A001")
 _NODE_BEGIN = {("LogStartLine", "Q011"), ("NodeStart", "Q024")}
 _NODE_END = ("NodeFinished", "Q025")
@@ -921,7 +942,7 @@ class _Events:
         self.limit = limit
         self.progress = progress
         self.node_progress = node_progress if verb in _LIST_TYPES else None
-        self.node_statuses: dict[str, str] = {}
+        self.node_updates: dict[str, DbtNodeUpdate] = {}
         self.invocation = ""
         self.conflict = False
         self.preview: tuple[dict[str, Any], ...] | None = None
@@ -954,13 +975,15 @@ class _Events:
         if (len(parts) < 3 or not all(parts) or kind not in _LIST_TYPES[self.verb]
                 or info.get("resource_type", kind) != kind):
             return
+        rows = elapsed = None
         if key in _NODE_BEGIN:
             status = "running"
         elif key == _NODE_SKIP:
             status = "skipped"
         else:
+            result = _object(data.get("run_result")) if key == _NODE_END else data
             if key == _NODE_END:
-                status = _object(data.get("run_result")).get("status")
+                status = result.get("status")
             elif kind in _NODE_RESULTS[key]:
                 # LogModelResult.status is adapter output (e.g. CREATE VIEW), not a result enum.
                 status = info.get("node_status") if kind == "model" else data.get("status")
@@ -969,11 +992,23 @@ class _Events:
             if (not isinstance(status, str) or status not in _TERMINAL
                     or status in {"pass", "warn", "fail"} and kind not in {"test", "unit_test"}):
                 return
-        previous = self.node_statuses.get(uid)
-        if previous == status or previous in _TERMINAL or previous is None and len(self.node_statuses) >= _LIVE_NODE_LIMIT:
-            return
-        self.node_statuses[uid] = status
-        self.node_progress(DbtNodeUpdate(uid, status))
+            rows, elapsed = _node_metrics(result)
+        previous = self.node_updates.get(uid)
+        if previous is None:
+            if len(self.node_updates) >= _LIVE_NODE_LIMIT:
+                return
+        elif previous.status in _TERMINAL:
+            if previous.status != status:
+                return
+            # NodeFinished can supply metrics missing from the earlier result line.
+            if previous.rows_affected is not None:
+                rows = previous.rows_affected
+            if previous.execution_time is not None:
+                elapsed = previous.execution_time
+        update = DbtNodeUpdate(uid, status, rows, elapsed)
+        if update != previous:
+            self.node_updates[uid] = update
+            self.node_progress(update)
 
     def feed(self, line: bytes) -> None:
         if len(line) > _EVENT_LIMIT:
@@ -1698,7 +1733,9 @@ def _report(project: DbtFiles, manifest: dict, rows: dict[str, dict], *, stamps:
             definition = {k: node[k] for k in ("unique_id", "raw_code", "checksum", "test_metadata", "config", "given",
                                                 "expect", "overrides", "depends_on", "model", "versions") if k in node}
             revision = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision, source_revision))
+        affected, elapsed = _node_metrics(row)
+        report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision,
+                                    source_revision, rows_affected=affected, execution_time=elapsed))
     return tuple(report)
 
 
