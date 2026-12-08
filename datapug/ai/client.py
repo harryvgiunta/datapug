@@ -555,6 +555,7 @@ class _Response:
     max_tool_calls: int
     chat_text: _ChatText | None = None
     credentials: _CredentialStream | None = None
+    tools_disabled: str | None = None
     started: bool = False
     content: list[str] = field(default_factory=list)
     content_size: int = 0
@@ -599,6 +600,8 @@ class _Response:
         fragments = delta.get("tool_calls", [])
         if not isinstance(fragments, list):
             raise AIError("The AI provider returned invalid tool calls.")
+        if fragments and self.tools_disabled:
+            raise AIError("The AI requested a tool instead of a final answer; the call was not run. " + self.tools_disabled)
         for fragment in fragments:
             if not isinstance(fragment, dict):
                 raise AIError("The AI provider returned an invalid tool call.")
@@ -614,6 +617,9 @@ class _Response:
             if finish not in ("stop", "tool_calls", "length", "content_filter"):
                 raise AIError("The AI provider returned an unsupported finish reason; no proposal is available.")
             if finish in ("stop", "tool_calls") and self.chat_text and self.chat_text.printed_call and not self.calls:
+                if self.tools_disabled:
+                    raise AIError("The AI printed a tool call instead of a final answer. Nothing was run from that text. "
+                                  + self.tools_disabled)
                 raise AIError("The AI provider printed a tool call instead of sending a structured tool call. "
                               "Nothing was run from that text. Use a model and endpoint with tool calling enabled.")
             if finish in ("stop", "tool_calls") and (finish == "tool_calls") != bool(self.calls):
@@ -771,9 +777,14 @@ async def run_turn(
     loop = asyncio.get_running_loop()
     async with create_client(config) as client:
         while True:
+            remaining = config.max_tool_rounds - rounds
+            tools_disabled = None if tools else "Tools are disabled for this request."
+            if not remaining:
+                tools_disabled = ("This turn reached its tool-round limit. Check the earlier Tool result entries "
+                                  "in Logs for any rejection.")
             # Tool-free auxiliary requests return data, not user-visible chat text.
             state = _Response(config.max_tool_calls, _ChatText() if tools or max_output_tokens is not None else None,
-                              _CredentialStream(secrets) if secrets else None)
+                              _CredentialStream(secrets) if secrets else None, tools_disabled=tools_disabled)
             payload = {"model": config.model.strip(), "messages": messages, "stream": True}
             for option in ("thinking_level", "reasoning_effort"):
                 if value := getattr(config, option):
@@ -785,9 +796,8 @@ async def run_turn(
             if token_cap is not None:
                 payload["max_tokens"] = token_cap
             if tools:
-                payload["tools"] = tools
-                remaining = config.max_tool_rounds - rounds
                 if remaining:
+                    payload["tools"] = tools
                     guidance = (
                         f"You have {remaining} tool rounds remaining for this turn. "
                         f"Request at most {config.max_tool_calls} tool calls per round. "
@@ -798,11 +808,11 @@ async def run_turn(
                         "flow; do not ask permission to update the page or claim it is already applied."
                     )
                 else:
-                    payload["tool_choice"] = "none"
                     guidance = (
                         "You have 0 tool rounds remaining. Tools are disabled; do not "
                         "request any more tools. Provide your final answer using the context "
-                        "already collected. If that context is insufficient or the requested "
+                        "already collected. If a tool rejected the request, explain its reason in plain text. "
+                        "If the context is insufficient or the requested "
                         "operation is unsupported, explain the concrete missing information "
                         "or unsupported operation instead. Never pretend success, ask for redundant "
                         "approval, or invent a query that is not supported by the collected context."
@@ -816,7 +826,7 @@ async def run_turn(
                     payload["messages"] = [{"role": "system", "content": guidance}, *messages]
             request_number += 1
             yield AIEvent("diagnostic", f"Request {request_number}: {rounds}/{config.max_tool_rounds} tool rounds used; "
-                          f"tools {'disabled' if rounds >= config.max_tool_rounds or not tools else 'available'}. "
+                          f"tools {'disabled' if tools_disabled else 'available'}. "
                           f"Limit: {config.max_tool_calls} calls per round.")
             if max_output_tokens is not None:
                 limit = "provider default (max_tokens omitted)" if token_cap is None else f"provider max_tokens={token_cap:,}"
@@ -911,8 +921,6 @@ async def run_turn(
             if not requests:
                 messages.append(message)
                 return
-            if rounds >= config.max_tool_rounds:
-                raise AIError("The AI requested context tools after they were disabled; no final answer is available.")
             yield AIEvent("status", "Processing requested AI tools…")
             results = []
             for tool_call, (name, arguments) in zip(message["tool_calls"], requests):

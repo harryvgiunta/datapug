@@ -390,7 +390,7 @@ def test_source_columns_require_live_evidence_and_native_identity(tmp_path, dial
         await discover(flow)
         await set_plan(flow, plan(model("a", deps=[f"source:{schema}.{table}"]), sources=[source]))
         assert ctx.refreshes == 1
-        with pytest.raises(DbtError, match="Source columns"):
+        with pytest.raises(DbtError, match="invented.*catalog evidence"):
             await stage(flow, {"kind": "source", "schema": schema, "table": table, "columns": [{"name": "invented"}]})
         await stage(flow, {"kind": "source", "schema": schema, "table": table, "columns": [{"name": "id"}]},
                     new("a", f"select id from {{{{ source('{schema}', '{table}') }}}}"), properties("a"))

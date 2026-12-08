@@ -31,7 +31,7 @@ def provider(monkeypatch, respond):
         if request.method == "GET":
             return httpx.Response(404)
         body = json.loads(request.content)
-        return respond(body["messages"], {tool["function"]["name"] for tool in body["tools"]})
+        return respond(body["messages"], {tool["function"]["name"] for tool in body.get("tools", ())})
     monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 

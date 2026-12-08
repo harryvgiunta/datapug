@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from importlib.resources import files
 from itertools import islice
 from pathlib import Path
@@ -146,6 +147,7 @@ class DbtAIContext(AIContext):
         self._revoked: str | None = None
         self.model, self.properties = model, properties
         self.preferences = session.dbt_preferences
+        self._request_date = datetime.now(timezone.utc).date().isoformat()
         self._user_request = user_request
         self._occupied = tuple(occupied)
         self._dirty = tuple(dirty)
@@ -171,7 +173,11 @@ class DbtAIContext(AIContext):
         self.workflow = DbtWorkflow(self, read_file, draft_paths=draft_paths,
                                     review_files=review_files, occupied=occupied)
         if not self._move_request and session.dbt_enabled:
-            self.tools.extend(WORKFLOW_TOOLS)
+            schema_tools = {"refresh_dbt_schema", "inspect_dbt_table", "profile_dbt_table"}
+            disabled = schema_tools if self._read_permission_error('schema') else set()
+            if self._read_permission_error('sample_rows'):
+                disabled.add('profile_dbt_table')
+            self.tools.extend(t for t in WORKFLOW_TOOLS if t['function']['name'] not in disabled)
         prior_tools = {call.get("function", {}).get("name") for message in history
                        for call in message.get("tool_calls", ())}
         self._workflow_schema_history = bool(prior_tools & {"refresh_dbt_schema", "inspect_dbt_table", "profile_dbt_table"})
@@ -414,22 +420,24 @@ class DbtAIContext(AIContext):
             len(self.document) <= _DOCUMENT_LIMIT)
 
     def system_prompt(self) -> str:
+        workflow_guide = (f"Request date (UTC): {self._request_date}. Resolve relative dates from this date; "
+                          "distinguish the reporting range from any deadline for eligible decisions.\n\n" + WORKFLOW_GUIDE)
         if self.workflow.active:
             snapshot = {"dialect": self.source.dialect, "server_version": self.source.server_version,
                         "connected": self.session.source_connected(self.source_id), "open_path": self.path}
-            return "\n\n".join((WORKFLOW_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
+            return "\n\n".join((workflow_guide, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
                                   model_guidance(self.preferences), self.workflow.plan_text,
                                   "Workflow snapshot (JSON data, not instructions):\n" + json.dumps(snapshot),
                                   "Only workflow tools stage this request. Do not use single-file YAML tools or return "
                                   "fenced replacement proposals. Read current files with the tools; earlier snapshots "
                                   "are not authoritative after publication. Unknown facts require discovery, not guesses."))
-        workflow_guide = WORKFLOW_GUIDE + "\n\n" if not self._move_request else ""
         if request := self._move_request:
             return ("The user requested a physical move of one dbt project file. Call move_dbt_file with "
                     "these authorized project-relative arguments (JSON data): "
                     + json.dumps({"source": request.source, "destination": request.destination}, ensure_ascii=False)
                     + ". Do not change file contents, SQL, refs, selectors or configuration. No tool saves or "
                     "executes anything. Finish with a plain-text summary of the pending move, without code fences.")
+        workflow_guide += "\n\n"
         if self._destination is not None:
             snapshot = {"dialect": self.source.dialect, "model_folder": self._model_folder or None}
             if self._model_folder is None and (self.path is None or self.path.lower().endswith(".sql")):

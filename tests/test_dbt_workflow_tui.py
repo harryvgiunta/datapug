@@ -360,6 +360,7 @@ def test_plan_field_feedback_recovers_without_exhausting_provider_rounds(tmp_pat
     def respond(messages, tools):
         step = len(attempts)
         attempts.append(step)
+        assert 'profile_dbt_table' not in tools
         if step == 0:
             return calls(("discover_dbt_project", {}))
         if step == 1:
@@ -381,7 +382,7 @@ def test_plan_field_feedback_recovers_without_exhausting_provider_rounds(tmp_pat
             return calls(("plan_dbt_workflow", {"plan": plan_payload()}))
         if step == 6:
             assert json.loads(messages[-1]["content"])["planned"]
-            return calls(("stage_dbt_workflow", {"edits": stage_payload()}))
+            return calls(("stage_dbt_workflow", {"edits": stage_payload()[::-1]}))
         assert step == 7 and json.loads(messages[-1]["content"])["pending_apply"]
         return stream_response(completed("The full layer is ready for review."))
 

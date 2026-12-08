@@ -386,7 +386,8 @@ def test_final_answer_after_configured_rounds_keeps_guidance_out_of_history(tran
         if [i for i, message in enumerate(wire_messages) if message["role"] == "system"] != [0]:
             return httpx.Response(400, json={"error": {"message": "System message must be at the beginning."}})
         assert original[0]["content"] in wire_messages[0]["content"]
-        if body.get("tool_choice") == "none":
+        if "tools" not in body:
+            assert "tool_choice" not in body
             assert len(calls) == round_limit * 2
             return stream_response(completed(body["messages"][-1]["content"]))
         return stream_response(
@@ -457,12 +458,46 @@ def test_provider_ignoring_disabled_tools_cannot_exceed_configured_rounds(transp
         return "{}"
 
     messages = []
-    with pytest.raises(ai.AIError):
+    with pytest.raises(ai.AIError, match="tool-round limit"):
         asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=2), tools=TOOLS, callback=call))
     assert len(requests) == 3
-    assert json.loads(requests[-1].content)["tool_choice"] == "none"
+    assert "tools" not in json.loads(requests[-1].content)
     assert calls == ["schema"] * 2
     assert [message["role"] for message in messages] == ["assistant", "tool"] * 2
+
+
+@pytest.mark.parametrize("finish", ["stop", "tool_calls"])
+def test_final_printed_call_after_tool_rejection_preserves_only_the_exchange(transport, finish):
+    name = "stage_dbt_workflow"
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]
+    rejection = json.dumps({"saved": False, "error": "Column missing_price is unknown."})
+    calls = []
+
+    async def stage(tool, arguments):
+        calls.append((tool, arguments))
+        return rejection
+
+    def handler(request):
+        body = json.loads(request.content)
+        if len(requests) == 1:
+            assert body["tools"] == tools
+            return stream_response(event(delta(tools=[tool_call(name)], finish="tool_calls")), b"data: [DONE]\n\n")
+        assert "tools" not in body and "tool_choice" not in body
+        assert body["messages"][-1]["content"] == rejection
+        return stream_response(event(delta("<｜｜DS")), event(delta("ML｜｜ calls>")),
+                               event(delta(f'<invoke name="{name}">{SECRET}</invoke>\n```sql\nSELECT 42\n```')),
+                               event(delta(finish=finish)), b"data: [DONE]\n\n")
+
+    requests = transport(handler)
+    messages, events = [], []
+    with pytest.raises(ai.AIError, match="tool-round limit") as error:
+        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=tools, callback=stage, events=events))
+    assert "Logs" in str(error.value) and "endpoint" not in str(error.value)
+    assert calls == [(name, {})] and len(requests) == 2
+    assert [m["role"] for m in messages] == ["assistant", "tool"] and messages[-1]["content"] == rejection
+    assert any(rejection in e.text for e in events if e.kind == "diagnostic")
+    assert not any(e.kind == "text" for e in events)
+    assert all(s not in e.text for e in events for s in ("DSML", "<invoke", SECRET, "SELECT 42"))
 
 
 @pytest.mark.parametrize("final_parts", [
@@ -476,7 +511,7 @@ def test_final_no_tools_request_still_requires_valid_completion(transport, final
 
     def handler(request):
         body = json.loads(request.content)
-        if body.get("tool_choice") == "none":
+        if "tools" not in body:
             return stream_response(*final_parts)
         return stream_response(event(delta(tools=[tool_call()], finish="tool_calls")), b"data: [DONE]\n\n")
 
@@ -490,7 +525,7 @@ def test_final_no_tools_request_still_requires_valid_completion(transport, final
     with pytest.raises(ai.AIError) as error:
         asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=TOOLS, callback=call))
     assert len(requests) == 2
-    assert json.loads(requests[-1].content)["tool_choice"] == "none"
+    assert "tools" not in json.loads(requests[-1].content)
     assert calls == ["schema"]
     assert [message["role"] for message in messages] == ["assistant", "tool"]
     assert SECRET not in str(error.value)

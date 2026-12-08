@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from functools import cache
 from itertools import islice
 from pathlib import PurePosixPath
@@ -908,14 +909,21 @@ class _Analysis:
             if self.collect_fields and not dml and (present or inspected is not None):
                 field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
                 field_query.insights = hovers if present else None
-                if present and original:
+                if original and (present or self.document):
                     field_query.binding_problems = binding_problems
             try:
                 result = query.analyze(statement, field_query)
                 limited_bindings |= result.limited
+                incomplete = bool(binding_problems) or query.unverified_input or (
+                    field_query is not None and field_query.unverified_input)
+                # Rename tracks the identity of authored output names, not the provenance
+                # of their values. Its independent binding checks still guard every edit.
+                if incomplete and self.collect_fields:
+                    result = replace(result, complete=False)
                 problems.extend(binding_problems)
                 if inspected is not None and field_query is not None and standalone and not wrapped and original:
-                    inspected.append(field_query.outputs.get(id(statement.unnest()), _Shape()))
+                    proof = field_query.outputs.get(id(statement.unnest()), _Shape())
+                    inspected.append(replace(proof, complete=False) if incomplete else proof)
             except (OptimizeError, RecursionError):
                 if rewrite is not None:
                     raise DbtError('Could not resolve SQL scopes safely.') from None
@@ -1066,6 +1074,10 @@ def _list_syntax(tokens: list[Token], dialect: str) -> tuple[Token, str] | None:
                 return tokens[i + 1], 'Expected a select-list expression between the commas.'
             if dialect != 'duckdb' and following in {None, TokenType.FROM, TokenType.R_PAREN}:
                 return token, 'Expected a select-list expression after the comma.'
+        if dialect == 'postgres' and kind == TokenType.COMMA and depth and i and i + 1 < len(tokens) and (
+            tokens[i - 1].token_type in {TokenType.L_PAREN, TokenType.COMMA} or tokens[i + 1].token_type == TokenType.R_PAREN
+        ):
+            return token, 'Expected an expression in the comma-separated list.'
         if kind in _CLAUSE_AFTER_DOT and (not i or tokens[i - 1].token_type != TokenType.DOT):
             targets.discard(depth)
         if kind != TokenType.SELECT or (i and tokens[i - 1].token_type in {TokenType.DOT, TokenType.ALIAS}):
@@ -1244,9 +1256,11 @@ class _Projection:
         self.uses, self.rewrite = uses, rewrite
         self.warnings = warnings
         self.outputs: dict[int, _Shape] = {}
+        self.unverified_input = False
         self.original_names: dict[int, str] = {}
 
     def unsupported(self) -> _Shape:
+        self.unverified_input = True
         if self.rewrite is not None:
             raise DbtError('Unsupported or incomplete SQL scope; column bindings cannot be verified.')
         return _Shape()
@@ -1311,6 +1325,9 @@ class _Projection:
                 result = _Shape()  # The temporary field is not an authored output.
             elif isinstance(expr, exp.Select):
                 result = self.select(scope, expr, outer_names)
+            elif isinstance(expr, exp.Values) and self.analysis.dialect == 'postgres':
+                result = self.literal_values(expr)
+                outer_names = []  # The range alias is part of the verified VALUES shape.
             elif isinstance(expr, exp.Union) and not expr.args.get("by_name"):
                 result = self.union(scope)
                 if self.rewrite is not None:
@@ -1556,6 +1573,92 @@ class _Projection:
     def cte_shape(self, source: Scope | exp.Expr, relation: exp.Table) -> _Shape | None:
         return self.outputs.get(id(source.expression), _Shape()) if isinstance(source, Scope) else None
 
+    def named_local(self, relation: exp.Expr, types: list[str]) -> _Shape:
+        alias = relation.args.get('alias')
+        if (not types or not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier)
+                or len(alias.columns) != len(types) or not all(isinstance(c, exp.Identifier) for c in alias.columns)):
+            return self.unsupported()
+        names = [self.name(c) for c in alias.columns]
+        if len(set(names)) != len(names):
+            return self.unsupported()
+        # Literal/generated inputs have no physical origin or upstream rename edge.
+        return _Shape(tuple(ColumnLineage(ColumnDef(n, t), ()) for n, t in zip(names, types)), True)
+
+    def literal_values(self, values: exp.Values) -> _Shape:
+        if set(values.args) - {'expressions', 'alias'}:
+            return self.unsupported()
+        types: list[str] = []
+        for i, row in enumerate(values.expressions):
+            if (not isinstance(row, exp.Tuple) or not 0 < len(row.expressions) <= _MAX_FIELDS
+                    or i and len(row.expressions) != len(types)):
+                return self.unsupported()
+            for j, cell in enumerate(row.expressions):
+                if isinstance(cell, (exp.Literal, exp.Boolean)):
+                    typ = self.type_of(cell)
+                elif (isinstance(cell, exp.Cast) and isinstance(cell.this, exp.Literal) and not cell.this.is_string
+                      and cell.to.is_type(exp.DType.DECIMAL) and not cell.to.expressions):
+                    typ = self.type_of(cell)
+                else:
+                    return self.unsupported()  # No evaluation or common-type/overload guessing.
+                if not typ or i and types[j] != typ:
+                    return self.unsupported()
+                if not i:
+                    types.append(typ)
+        return self.named_local(values, types)
+
+    def intrinsic(self, node: exp.Expr, spelling: str) -> bool:
+        # SQLGlot also maps quoted upper-case function names to its built-in nodes.
+        span = _span(node)
+        return bool(span and self.shadow.original[slice(*self.shadow.span(*span))].lower() == spelling)
+
+    def series_bound_type(self, value: exp.Expr) -> str:
+        value = value.unnest()
+        if isinstance(value, exp.CurrentDate) and not value.args and _span(value) is None:
+            return 'date'
+        if isinstance(value, exp.Literal) and not value.is_string:
+            return self.type_of(value)
+        if isinstance(value, (exp.Greatest, exp.Least)) and self.intrinsic(value, value.key):
+            typ = self.series_bound_type(value.this)
+            return typ if typ and all(self.series_bound_type(v) == typ for v in value.expressions) else ''
+        if isinstance(value, exp.Cast) and not value.to.expressions:
+            kind = value.to.this
+            if kind in {exp.DType.DATE, exp.DType.TIMESTAMP, exp.DType.TIMESTAMPTZ}:
+                if isinstance(value.this, exp.Literal) and value.this.is_string:
+                    try:
+                        datetime.fromisoformat(value.this.this)
+                    except ValueError:
+                        return ''
+                elif self.series_bound_type(value.this) not in {'date', 'timestamp', 'timestamptz'}:
+                    return ''
+                return kind.value.lower()
+        return ''
+
+    def series_shape(self, table: exp.Table) -> _Shape:
+        call = table.this
+        if (self.analysis.dialect != 'postgres' or not isinstance(call, exp.ExplodingGenerateSeries)
+                or any(v for k, v in table.args.items() if k not in {'this', 'alias'})
+                or not self.intrinsic(call, 'generate_series')):
+            return self.unsupported()
+        start = self.series_bound_type(call.args['start'])
+        end = self.series_bound_type(call.args['end'])
+        step = call.args.get('step')
+        if {start, end} <= {'date', 'timestamp', 'timestamptz'}:
+            if (not isinstance(step, exp.Interval) or not isinstance(step.this, exp.Literal)
+                    or not isinstance(step.unit, exp.Var) or not re.fullmatch(r'-?[1-9][0-9]{0,8}', step.this.this)):
+                return self.unsupported()
+            # A date bound may implicitly select a timezone-aware overload. Don't assert a type then.
+            typ = start if start == end and start != 'date' else ''
+        else:
+            types = [start, end]
+            if step is not None:
+                if not isinstance(step, exp.Literal) or step.this == '0':
+                    return self.unsupported()
+                types.append(self.series_bound_type(step))
+            if not set(types) <= {'integer', 'bigint', 'numeric'}:
+                return self.unsupported()
+            typ = 'numeric' if 'numeric' in types else 'bigint' if 'bigint' in types else 'integer'
+        return self.named_local(table, [typ])
+
     def sources(self, scope: Scope, select: exp.Select) -> tuple[_Relation, ...] | None:
         from_ = select.args.get("from_")
         joins = select.args.get("joins") or ()
@@ -1572,7 +1675,7 @@ class _Projection:
             return None
         relations = []
         for relation in authored:
-            if not isinstance(relation, (exp.Table, exp.Subquery)) or any(
+            if not isinstance(relation, (exp.Table, exp.Subquery, exp.Values)) or any(
                 relation.args.get(arg) for arg in ("joins", "pivots", "sample", "ordinality", "rows_from")
             ):
                 return None
@@ -1632,8 +1735,13 @@ class _Projection:
                             note += f"\n… (+{len(table.indexes) - 6} indexes)"
                     self.relation_hover(table_span, label, shape, note,
                                         self.analysis.missing_physical_source(table, parts) if not shape.resource_key else None)
-            elif isinstance(source, Scope) and isinstance(relation, exp.Subquery):
+            elif isinstance(relation, exp.Table):
+                shape = self.series_shape(relation)
+                label = 'generate_series' if shape.complete else 'Unverified table function'
+            elif isinstance(source, Scope) and isinstance(relation, (exp.Subquery, exp.Values)):
                 shape = self.outputs.get(id(source.expression), _Shape())
+            if not shape.complete and not shape.fields:
+                self.unverified_input = True
             if isinstance(alias_id, exp.Identifier):
                 parts, qualifier = (alias_id.name,), quote_identifier(self.name(alias_id))
                 if self.field_only and (site := _span(alias_id)) is not None:
@@ -2030,10 +2138,40 @@ class _Projection:
                 inputs = []
                 break
         implicit = resolved.get(id(value.this)) if isinstance(value, exp.Cast) and not isinstance(projection, exp.Alias) else None
-        return ColumnLineage(ColumnDef(name, self.type_of(value)), _deduplicate(inputs),
+        return ColumnLineage(ColumnDef(name, self.type_of(value, resolved)), _deduplicate(inputs),
                              implicit.name_from if implicit is not None else None, definition)
 
-    def type_of(self, value: exp.Expr) -> str:
+    def type_of(self, value: exp.Expr, resolved: dict[int, ColumnLineage] | None = None) -> str:
+        value = value.unnest()
+        if resolved and (field := resolved.get(id(value))) is not None:
+            return field.column.type
+        if self.analysis.dialect == 'postgres':
+            if isinstance(value, exp.Window) and isinstance(value.this, (exp.Filter, exp.AggFunc, exp.RowNumber)):
+                return self.type_of(value.this, resolved)
+            if isinstance(value, exp.Filter) and isinstance(value.this, exp.AggFunc):
+                return self.type_of(value.this, resolved)
+            if isinstance(value, exp.RowNumber) and self.intrinsic(value, 'row_number') and not value.args:
+                return 'bigint'
+            if isinstance(value, exp.Is) and isinstance(value.expression, (exp.Null, exp.Boolean)):
+                return 'boolean'
+            if isinstance(value, (exp.And, exp.Or)) and self.comparison_family(value.this, resolved) == 'boolean':
+                if self.comparison_family(value.expression, resolved) == 'boolean':
+                    return 'boolean'
+            if isinstance(value, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
+                family = self.comparison_family(value.this, resolved)
+                if family and family == self.comparison_family(value.expression, resolved):
+                    return 'boolean'
+            if isinstance(value, exp.Case):
+                # Untyped NULL arms do not choose an alternative result type. Do not
+                # propagate typmods or domains through PostgreSQL common-type selection.
+                branches = [arm.args['true'] for arm in value.args['ifs']]
+                if value.args.get('default') is not None:
+                    branches.append(value.args['default'])
+                casts = [v for v in branches if not isinstance(v, exp.Null)]
+                if len(casts) == 1 and isinstance(cast := casts[0], exp.Cast) and (
+                    not cast.to.expressions and cast.to.this not in {exp.DType.USERDEFINED, exp.DType.ARRAY}
+                ):
+                    return self.type_of(cast)
         if isinstance(value, exp.Cast) and isinstance(value.to, exp.DataType):
             return value.to.sql(dialect=self.analysis.dialect)
         if isinstance(value, exp.Count):
@@ -2058,6 +2196,20 @@ class _Projection:
             if self.analysis.dialect == "sqlite":
                 return "real"
         return ""
+
+    def comparison_family(self, value: exp.Expr, resolved: dict[int, ColumnLineage] | None) -> str:
+        value = value.unnest()
+        if isinstance(value, exp.Coalesce) and self.intrinsic(value, 'coalesce'):
+            first = self.comparison_family(value.this, resolved)
+            return first if first and all(self.comparison_family(v, resolved) == first for v in value.expressions) else ''
+        typ = self.type_of(value, resolved).lower()
+        if typ in {'int', 'int2', 'int4', 'int8', 'smallint', 'integer', 'bigint', 'decimal', 'numeric'}:
+            return 'number'
+        if typ in {'text', 'varchar', 'character varying'}:
+            return 'text'
+        if typ in {'date', 'timestamp', 'timestamp without time zone', 'timestamptz', 'timestamp with time zone'}:
+            return 'date/time'
+        return 'boolean' if typ in {'bool', 'boolean'} else ''
 
     def union(self, scope: Scope) -> _Shape:
         branches = [self.outputs.get(id(branch.expression), _Shape()) for branch in scope.set_operation_scopes]
@@ -2272,6 +2424,8 @@ class _FieldProjection(_Projection):
             if field is not None:
                 resolved[id(node)] = field
                 immediate[id(node)] = detail
+            if self.analysis.dialect == 'postgres' and (field is None or getattr(field, 'partial', False)):
+                self.unverified_input = True  # Includes references used only in a predicate or window.
             self.publish(node, field, detail)
         full = views[id(select)]
         assert full is not None

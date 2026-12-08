@@ -223,3 +223,59 @@ def test_connection_replaced_during_catalog_refresh_cannot_publish_metadata(tmp_
             await flow.call("inspect_dbt_table", {"table": "raw.customers"})
         assert not flow._live_refreshed and not flow.drafts
     asyncio.run(scenario())
+
+
+def test_daily_scenario_recovers_and_publishes_only_the_complete_batch(tmp_path):
+    name, report = 'stg_subscriptions', 'daily_costs'
+    source = {'path': 'models/sources.yml', 'schema': 'raw', 'table': 'packs', 'catalog': 'raw.packs'}
+    table = TableDef('raw.packs', columns=(ColumnDef('id', 'text'), ColumnDef('ends', 'text'),
+                                          ColumnDef('enabled', 'bigint')))
+    home, _, flow = workflow(tmp_path, tables=(table,))
+    staging = new(name, "select p.id, case when pg_input_is_valid(p.ends, 'timestamptz') then "
+                       "p.ends::timestamptz end as ends_at, coalesce(p.enabled, 0) = 1 as active "
+                       "from {{ source('raw', 'packs') }} as p")
+    template = "{% set horizon = var('report_end', '2026-12-19') %}\n"
+    sql = """with days as (
+    select g.day::date as scenario_date from generate_series(current_date::timestamp,
+        '{{ dbt.escape_single_quotes(horizon | string) }}'::timestamp, interval '1 day') as g(day)
+), prices as (
+    select v.plan_id, v.price from (values ('pro', 39::numeric), ('fleet', 100::numeric)) as v(plan_id, price)
+), costs as (
+    select d.scenario_date, count(s.id) filter (where s.active) as customers, sum(p.price) as amount
+    from days as d left join {{ ref('stg_subscriptions') }} as s on s.ends_at::date > d.scenario_date
+    left join prices as p on p.plan_id = s.id group by d.scenario_date
+)
+select c.scenario_date, c.customers, c.amount,
+    row_number() over (order by c.amount, c.scenario_date) = 1 as lowest from costs as c"""
+    mart = new(report, template + sql)
+    stage_props = properties(name, ('id', 'ends_at', 'active'))
+    for col, typ in zip(stage_props['columns'], ('text', 'timestamp with time zone', 'boolean')):
+        col['data_type'] = typ
+    mart_props = properties(report, ('scenario_date', 'customers', 'amount', 'lowest'))
+    ops = [mart_props, mart, stage_props, staging, {'kind': 'source', 'schema': 'raw', 'table': 'packs',
+                                                   'columns': [{'name': 'id'}]}]
+
+    async def scenario():
+        await discover(flow)
+        await set_plan(flow, plan(model(report, tuple(c['name'] for c in mart_props['columns']), [name]),
+                                  model(name, ('id', 'ends_at', 'active'), ['source:raw.packs']), sources=[source]))
+        bad_date = new(report, (template + sql).replace("'{{ dbt.escape_single_quotes(horizon | string) }}'", '{{ horizon }}'))
+        with pytest.raises(DbtError, match=r'edits\[1\].*daily_costs\.sql.*(?i:literal|quot)'):
+            await stage(flow, ops[0], bad_date, *ops[2:])
+        assert not flow.drafts and not (home / 'models').exists()
+        stage_props['columns'][1]['data_type'] = 'timestamp without time zone'
+        with pytest.raises(DbtError, match=r'edits\[2\].*stg_subscriptions.*ends_at\.data_type'):
+            await stage(flow, *ops)
+        assert not flow.drafts and not (home / 'models').exists()
+        stage_props['columns'][1]['data_type'] = 'timestamp with time zone'
+        receipt = await stage(flow, *ops)
+        assert not receipt['missing_models'] and not receipt['missing_properties'] and not receipt['executed']
+        proposal = flow.proposal()
+        assert flow.validate_replacement(proposal) is None and not (home / 'models').exists()
+        save_dbt_drafts(DbtFiles(home), proposal.dbt_drafts)
+        assert (home / mart['path']).read_text() == mart['sql']
+        assert (home / staging['path']).read_text() == staging['sql']
+        docs = {m['name']: m['columns'] for m in yaml.safe_load((home / 'models/schema.yml').read_bytes())['models']}
+        assert docs[name][1]['data_type'] == 'timestamp with time zone'
+        assert docs[report][0]['tests'] == ['not_null', 'unique']
+    asyncio.run(scenario())

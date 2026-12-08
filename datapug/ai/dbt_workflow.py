@@ -13,7 +13,7 @@ from jinja2 import Environment, TemplateSyntaxError, nodes
 from datapug.ai.context import AIProposal, _tool
 from datapug.ai.dbt_yaml import DraftReader
 from datapug.ai.dbt_workflow_contract import EDITS_SCHEMA, PLAN_SCHEMA, workflow_payload
-from datapug.ai.dbt_workflow_sql import grain_signature, incremental_variants, protected_sections, this_relation
+from datapug.ai.dbt_workflow_sql import grain_signature, incremental_variants, proof_index_sql, protected_sections, this_relation
 from datapug.dbt import DbtError
 from datapug.dbt_analysis import analyze_file, documentation_projection
 from datapug.dbt_create import project_file_destination
@@ -59,9 +59,9 @@ WORKFLOW_TOOLS = (
           "Properties/source file entries contain only kind, path, action; model.schema_path links models to shared YAML. "
           "Do not put model/models/columns in a properties file entry. Physical inputs require live metadata.",
           {"plan": PLAN_SCHEMA}, ("plan",)),
-    _tool("stage_dbt_workflow", "Stage structured operations in lineage order: sources, then upstream-to-downstream SQL, "
-          "then one properties operation per model. New SQL uses sql; existing SQL uses exact edits. "
-          "Properties model/columns belong HERE, not in the file plan. Atomic in memory; no disk writes or execution.",
+    _tool("stage_dbt_workflow", "Stage a batch atomically in the reviewed dependency order. New SQL uses sql; "
+          "existing SQL uses exact edits. Supply one properties operation per model, with columns and tests. "
+          "Omit optional data_type unless evidenced. Nothing is saved or executed.",
           {"edits": EDITS_SCHEMA}, ("edits",)),
 )
 WORKFLOW_TOOL_NAMES = frozenset(t["function"]["name"] for t in WORKFLOW_TOOLS)
@@ -92,19 +92,40 @@ intended not-null grain, not observed uniqueness; unique is supported only for a
 Relationships require a real ref/source target and an evidenced target column. accepted_values needs
 declared/catalog values or actual sampled values with an explicit non-exhaustive warning in the plan.
 These tests are proposed assertions, not claims that data passed. Never invent inputs or macro names.
-Stage with one structured edits array to conserve tool rounds: source merges first, model creates/exact edits in
-topological order, properties merges last. A properties operation has kind, model and columns; its path
-comes from that model's schema_path. Existing SQL must use unique exact replacements; preserve
-comments, config, macros and incremental regions unless protected_changes is explicitly planned.
+Use a native date literal for a fixed date. Parameterized text needs a literal var default and
+SQL quotes around dbt.escape_single_quotes(value | string); use an explicit | int for numeric vars.
+Do not substitute a string var as bare SQL, an identifier or a relation.
+Stage with one structured edits array to conserve tool rounds. The IDE orders sources, upstream and
+downstream models, then properties. A properties operation has kind, model and columns; its path comes
+from schema_path. Omit optional data_type on calculations without a known type. Existing SQL must use
+unique exact replacements; preserve comments, config, macros and incremental regions unless
+protected_changes is explicitly planned.
 New SQL must explicitly project columns, not SELECT *. Declare drops/renames and grain changes, with
-downstream impact and incremental full-refresh/backfill warnings. A failed batch stages nothing; fix
-and retry before final answer. No final SQL fence is needed; all staged drafts are authoritative.
+downstream impact and incremental full-refresh/backfill warnings. A failed batch stages nothing; correct
+the identified edit and resubmit the batch without replanning unless the contract changes. No final SQL fence is needed.
 Review/Apply never runs SQL or dbt. Validation and error-driven repairs need separate execution permission
 and normal review. Repair only planned files, preserve evidence and output contracts, at most three rounds.
 If validation remains unsuccessful, report exact pending/failed checks without claiming readiness.
 """
 
+# Compare type identities, not broad lint families (integer and bigint are different contracts).
+_PG_TYPE_ALIASES = {"int": "integer", "int4": "integer", "int8": "bigint", "int2": "smallint",
+                    "bool": "boolean", "decimal": "numeric", "float8": "double precision", "float4": "real",
+                    "varchar": "character varying", "timestamp with time zone": "timestamptz",
+                    "timestamp without time zone": "timestamp", "time with time zone": "timetz",
+                    "time without time zone": "time"}
 
+
+def _same_type(declared: str, actual: str, dialect: str) -> bool:
+    if declared == actual:
+        return True
+    # Do not fold quoted identifiers, user-defined modifiers, or their contents.
+    if not all(s and s.isascii() and all(c.isalnum() or c in ' (),[]_.' for c in s) for s in (declared, actual)):
+        return False
+    left, right = declared.lower(), actual.lower()
+    if dialect == 'postgres':
+        return _PG_TYPE_ALIASES.get(left, left) == _PG_TYPE_ALIASES.get(right, right)
+    return left == right
 
 
 def _string(value: object, label: str) -> str:
@@ -342,11 +363,10 @@ class DbtWorkflow:
     def _proof_index(self, index: DbtIndex) -> DbtIndex:
         overlay = {p: f.text for p, f in self._before.items() if f.revision or f.text}
         overlay.update({p: index.read(p) for p in index.properties_paths})
-        overlay.update({p: incremental_variants(text)[0] for p, text in index.sql_files()})
+        overlay.update({p: proof_index_sql(text, self.context.source.dialect) for p, text in index.sql_files()})
         return DbtIndex(self._project, overlay, dialect=self.context.source.dialect, include_artifact=False)
 
-    def _projection(self, index: DbtIndex, name: str, schema: SchemaContext):
-        proof = self._proof_index(index)
+    def _projection(self, proof: DbtIndex, name: str, schema: SchemaContext):
         resource = proof.resolve("ref", (name,), {})
         if resource is None:
             raise DbtError("Model output binding is unresolved.")
@@ -416,7 +436,7 @@ class DbtWorkflow:
             if resource is None:
                 raise DbtError("Model name is unresolved or ambiguous.")
             schema = self._evidence_schema()
-            fields, complete = documentation_projection(index, resource, self.context.source.dialect, schema)
+            fields, complete = self._projection(self._proof_index(index), resource.name, schema)
             records = [{"kind": "column", "name": f.column.name, "type": f.column.type,
                         "partial": getattr(f, "partial", False)} for f in fields]
             for direction in ("upstream", "downstream"):
@@ -651,7 +671,7 @@ class DbtWorkflow:
                     raise DbtError(f"Unresolved planned dependency: {dependency}.")
             if model.action == "modify":
                 old = self._before[model.path].text
-                fields, complete = self._projection(self._index, model.name, schema)
+                fields, complete = self._projection(self._proof_index(self._index), model.name, schema)
                 if not complete:
                     raise DbtError(f"{model.name}: existing output is partial/dynamic; cannot prove a safe contract change.")
                 old_names = {f.column.name for f in fields}
@@ -765,10 +785,10 @@ class DbtWorkflow:
         drafts, covered, staged = dict(self.drafts), set(self._covered), set(self._staged)
         models = {f.name: f for f in self.plan.files if f.kind == "model"}
         files = {f.path: f for f in self.plan.files}
-        for operation in operations:
-            if not isinstance(operation, dict):
-                raise DbtError("Each staging operation must be an object.")
-            kind = operation.get("kind")
+        order = {path: position for position, path in enumerate(self.model_paths)}
+
+        def stage_operation(operation: dict) -> None:
+            kind = operation['kind']
             if kind == "source":
                 if set(operation) - {"kind", "schema", "table", "columns"}:
                     raise DbtError("Unknown source operation fields.")
@@ -779,9 +799,11 @@ class DbtWorkflow:
                 columns = self._columns(operation.get("columns"))
                 evidence, _ = self._source_evidence(source, self._index, self._schema)
                 known = {c.name: c for c in evidence}
-                if any(c["name"] not in known or (c.get("data_type") and c["data_type"] != known[c["name"]].type)
-                       for c in columns):
-                    raise DbtError("Source columns/types must come from actual local or catalog evidence.")
+                for column in columns:
+                    field = known.get(column['name'])
+                    if field is None or (column.get('data_type') and not _same_type(
+                            column['data_type'], field.type, self.context.source.dialect)):
+                        raise DbtError(f"Source column {column['name']!r} or its type lacks catalog evidence.")
                 if any(c.get("tests") or c.get("data_tests") for c in columns):
                     raise DbtError("Plan model assertions against its grain; source merge only documents evidenced columns.")
                 draft, logical, table = plan_source_table(self._project, lambda p: self._view(p, drafts),
@@ -825,8 +847,9 @@ class DbtWorkflow:
                 columns = self._columns(operation.get("columns"))
                 if tuple(c["name"] for c in columns) != model.columns:
                     raise DbtError("Properties must cover every planned output column in order.")
-                index = self._index_for(drafts)
-                self._tests(model, columns, index)
+                proof = self._proof_index(self._index_for(drafts))
+                output, _ = self._projection(proof, model.name, self._schema)
+                self._tests(model, columns, proof, output)
                 text = merge_model_properties(self._view(model.schema_path, drafts).text, model.name, columns,
                                                renames=dict(model.renames), drops=model.drops)
                 document, _ = _yaml_document(text, model.schema_path)
@@ -834,14 +857,25 @@ class DbtWorkflow:
                 merged_columns = merged.get("columns", [])
                 if {c["name"] for c in merged_columns} != set(model.columns):
                     raise DbtError("Merged properties retain stale/dropped columns outside the planned contract.")
-                self._tests(model, merged_columns, index)
+                self._tests(model, merged_columns, proof, output)
                 changes = self._test_report(model, merged_columns)
                 test_changes[model.name] = tuple(dict.fromkeys((*test_changes.get(model.name, ()), *changes)))
                 self._put(model.schema_path, text, drafts)
                 covered.add(model.name)
                 staged.add(model.schema_path)
-            else:
-                raise DbtError("Use source, model or properties staging operations.")
+
+        # JSON array order is not a dependency. Keep exact edits to the same model in submitted order.
+        def rank(item):
+            op = item[1]
+            return -1 if op['kind'] == 'source' else order.get(op.get('path'), len(order))
+
+        for position, operation in sorted(enumerate(operations), key=rank):
+            try:
+                stage_operation(operation)
+            except DbtError as exc:
+                target = operation.get('path') or operation.get('model') or operation.get('table')
+                raise DbtError(f"edits[{position}] ({operation['kind']} {target!r}): {exc} "
+                               "No changes from this batch were staged.") from None
         self.ensure_request_grants()
         self.drafts, self._covered, self._staged = drafts, covered, staged
         self._test_changes = test_changes
@@ -943,20 +977,20 @@ class DbtWorkflow:
         self._materialization(model, index, ast)
         macros = {m.name for m in index.macros if m.package == index.package}
         qualified = {m.package + "." + m.name for m in index.macros}
-        builtin = {"ref", "source", "config", "is_incremental", "var", "env_var", "return", "log"}
+        builtin = {"ref", "source", "config", "is_incremental", "var", "env_var", "return", "log", "dbt.escape_single_quotes"}
         for call in ast.find_all(nodes.Call):
             node = call.node
             name = node.name if isinstance(node, nodes.Name) else (
                 node.node.name + "." + node.attr if isinstance(node, nodes.Getattr) and isinstance(node.node, nodes.Name) else "")
             if name not in builtin | macros | qualified:
-                raise DbtError("SQL calls an unresolved or dynamic macro.")
+                raise DbtError(f"SQL calls an unresolved or dynamic macro ({name or 'unknown'}).")
+        dialect = self.context.source.dialect
+        variants = incremental_variants(text, dialect)
         proof = self._proof_index(index)
-        fields, complete = self._projection(index, model.name, self._schema)
-        if not complete:
-            raise DbtError("SQL input/output evidence is partial or dynamic; unknown columns are not authorized.")
-        if tuple(f.column.name for f in fields) != model.columns:
+        fields, complete = self._projection(proof, model.name, self._schema)
+        if complete and tuple(f.column.name for f in fields) != model.columns:
             raise DbtError("SQL output columns differ from the reviewed plan.")
-        for variant in incremental_variants(text):
+        for variant in variants:
             variant, uses_this = this_relation(variant)
             schema = self._schema
             if uses_this:
@@ -965,19 +999,20 @@ class DbtWorkflow:
                     visibility = replace(visibility, complete_tables=visibility.complete_tables | {"__datapug_current_model"})
                 schema = replace(schema, tables=(*schema.tables, TableDef("__datapug_current_model",
                                  columns=tuple(f.column for f in fields))), pg_visibility=visibility)
-            result = analyze_file(proof, model.path, variant, self.context.source.dialect, schema)
-            errors = [d.message for d in result.diagnostics if d.severity == "error"]
-            if errors:
-                raise DbtError("SQL evidence check: " + errors[0])
-            if not result.complete:
-                raise DbtError("SQL input/output evidence is partial or dynamic; unknown columns are not authorized.")
+            result = analyze_file(proof, model.path, variant, dialect, schema)
+            for diagnostic in result.diagnostics:
+                if (diagnostic.severity == 'error' or 'known input schema' in diagnostic.message
+                        or 'not found' in diagnostic.message.lower() or 'unknown column' in diagnostic.message.lower()):
+                    raise DbtError('SQL evidence check: ' + diagnostic.message)
+            if not complete or not result.complete:
+                partial = [f.column.name for f in fields if getattr(f, 'partial', False)]
+                detail = result.coverage_note or ('Unverified outputs: ' + ', '.join(partial[:8]) if partial else
+                                                  'Check relation bindings and explicitly name derived outputs.')
+                raise DbtError(f"SQL input/output evidence is incomplete. {detail}")
             if tuple(f.column.name for f in result.columns) != model.columns:
                 raise DbtError("An incremental branch changes the planned output contract.")
             if model.action == "create" and result.stars:
                 raise DbtError("New models must explicitly project columns, not SELECT *.")
-            if any("known input schema" in d.message or "not found" in d.message.lower() or "unknown column" in d.message.lower()
-                   for d in result.diagnostics):
-                raise DbtError("SQL refers to a column without authoritative input evidence.")
             if any(h.catalog_name and h.catalog_name != "__datapug_current_model" for h in result.hovers) and not self._live_refreshed:
                 raise DbtError("Refresh live schema metadata before authoring physical input dependencies.")
         resource = index.resolve("ref", (model.name,), {})
@@ -1013,16 +1048,21 @@ class DbtWorkflow:
                     changes.append(f"{action} {name(test)}({column['name']})")
         return tuple(changes)
 
-    def _tests(self, model: PlannedFile, columns: list[dict], index: DbtIndex) -> None:
-        output, _ = self._projection(index, model.name, self._schema)
-        types = {f.column.name: f.column.type for f in output}
+    def _tests(self, model: PlannedFile, columns: list[dict], index: DbtIndex, output) -> None:
+        fields = {f.column.name: f for f in output}
         prior = self._prior_columns(model)
         tests = 0
         for column in columns:
             old = prior.get(column["name"], {})
             old_assertions = old.get("tests", []) + old.get("data_tests", [])
-            if column.get("data_type") and column["data_type"] not in (types.get(column["name"]), old.get("data_type")):
-                raise DbtError("Model properties types must match evidenced SQL outputs.")
+            declared = column.get('data_type')
+            if declared and declared != old.get('data_type'):
+                field = fields.get(column['name'])
+                actual = field.column.type if field else ''
+                if not actual or not _same_type(declared, actual, self.context.source.dialect):
+                    detail = f"SQL indicates {actual!r}" if actual else 'the SQL output type is unknown offline'
+                    raise DbtError(f"{column['name']}.data_type: {detail}. Use the evidenced type or omit optional "
+                                   "data_type on computed columns; keep their names, descriptions and tests.")
             if not isinstance(column.get("tests", []), list) or not isinstance(column.get("data_tests", []), list):
                 raise DbtError("Column tests must be lists.")
             assertions = column.get("tests", []) + column.get("data_tests", [])
@@ -1063,8 +1103,8 @@ class DbtWorkflow:
                     if resource is None:
                         raise DbtError("Relationship target does not resolve.")
                     if resource.kind == "model":
-                        output, complete = self._projection(index, resource.name, self._schema)
-                        known = {f.column.name for f in output} if complete else set()
+                        target_fields, complete = self._projection(index, resource.name, self._schema)
+                        known = {f.column.name for f in target_fields} if complete else set()
                     else:
                         table = self._schema.table_by_name(resource.relation, dialect=self.context.source.dialect) if resource.relation else None
                         known = {c.name for c in table.columns} if table else {c.name for c in resource.columns}
@@ -1078,11 +1118,9 @@ class DbtWorkflow:
                         raise DbtError("Relationship target needs an evidenced or explicitly planned single-column grain key.")
                 elif name == "accepted_values":
                     values = args.get("values")
-                    resource = index.resolve("ref", (model.name,), {})
-                    output, _ = self._projection(index, model.name, self._schema)
-                    evidence = next((f.column.values for f in output if f.column.name == column["name"]), None)
+                    field = fields.get(column['name'])
+                    evidence = field.column.values if field else None
                     existing = self._declared_values(model.name, column["name"])
-                    field = next((f for f in output if f.column.name == column["name"]), None)
                     observed = []
                     for origin in field.origins if field else ():
                         owner = index.resources.get(origin.key)
