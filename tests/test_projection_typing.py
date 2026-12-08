@@ -80,7 +80,7 @@ async def test_projection_typing_filters_the_current_source_and_accepts_once(app
                 assert "weekly_other" not in columns
         assert "score" not in columns
         app.palette.highlighted = app.palette.view.labels.index("weekly_metric")
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         expected = prior + gap + qualifier + ".weekly_metric"
         assert app.editor.text == expected + tail
         assert app.editor.cursor_location == (expected.count("\n"), len(expected.rsplit("\n", 1)[-1]))
@@ -95,7 +95,7 @@ async def test_typing_after_prior_pick_recomputes_and_escape_leaves_alias_alone(
         await load_editor(app, pilot, head + tail, (2, 2))
         await pilot.press("ctrl+space")
         app.palette.highlighted = app.palette.view.labels.index("field2")
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         picked = "SELECT\nfield1,\nm.field2"
         assert app.editor.text == picked + tail
         assert not app.palette.suggestions_visible
@@ -129,7 +129,7 @@ async def test_typed_projection_in_indexed_dbt_model_never_emits_shadow_names(tm
         await pilot.press("e", "k")
         await pilot.pause()
         assert fields(app) == {"weekly_metric"}
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT\nfield1,\nfield2,\n  weekly_metric" + tail
         await pilot.press("ctrl+z")
         assert app.editor.text == head + "ek" + tail and not app.session.history

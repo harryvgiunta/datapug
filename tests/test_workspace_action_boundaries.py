@@ -16,7 +16,7 @@ async def command(app, pilot, name):
     assert menu.suggestions_visible
     menu.highlighted = next(i for i, option in enumerate(menu.options)
                             if option.prompt.plain.split("  ", 1)[0].casefold() == name.casefold())
-    await pilot.press("enter")
+    await pilot.press(app.session.completion_keys["completion_accept"])
 
 
 @async_test
@@ -188,7 +188,7 @@ async def test_key_capture_conflict_and_cancel_then_save_changes_live_editor(par
         assert "New query" in str(capture.query_one("#completion-key-error", Static).content)
         await pilot.press("escape")
         assert app.screen is settings and rows.has_focus
-        assert session.completion_keys["completion_accept"] == "enter"
+        assert session.completion_keys["completion_accept"] == "tab"
         await pilot.press("enter", "ctrl+g")
         assert await pilot.click("#completion-key-save")
         assert app.screen is settings and rows.has_focus

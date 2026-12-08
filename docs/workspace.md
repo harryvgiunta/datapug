@@ -53,7 +53,7 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | **Ctrl+A** | Select the draft in an editor or chat composer. |
 | **Alt/Option+Left / Right** | Move by word. |
 | **Alt/Option+Up / Down** | Move by page, or scroll completion details when they overflow. |
-| **Tab** / **Shift+Tab** | In a snippet, move between fields (**Esc** exits). Otherwise indent / dedent the caret line or selection in the SQL query, even with suggestions open. |
+| **Tab** / **Shift+Tab** | In a snippet, move between fields (**Esc** exits). Otherwise **Tab** accepts a highlighted suggestion by default, or indents when there is none. **Shift+Tab** dedents the query line or selection. |
 | **Ctrl+F** | Find literal text on this page. **Enter** / **Shift+Enter** in Find move between matches. **Tab** moves to **Replace with**; **Enter** there replaces the selected match. **Replace All** changes this page in one undo step. Leave the replacement empty to delete matches. **Esc** returns to the editor. |
 | **Shift+F7** / **F7** | Fold or expand the section at the caret / all sections. **F7** expands if any section is folded. |
 | **Ctrl+Shift+F** | [Format the selection or whole draft](#format-sql). |
@@ -77,7 +77,7 @@ Fold arrows beside line numbers also toggle sections. Folding changes only the v
 
 ### Complete SQL and change the keys
 
-**Ctrl+Space** opens local SQL completion. By default, **Up/Down** select a suggestion, **Enter** accepts it, and **Esc** in the query editor pauses or resumes IntelliSense without changing the saved setting. **F4** or **Ctrl+Shift+Space** requests [inline AI completion](completion.md#ai-completion).
+**Ctrl+Space** opens local SQL completion. By default, **Up/Down** select a suggestion, **Tab** accepts it, and **Enter** inserts a newline. **Esc** in the query editor pauses or resumes IntelliSense without changing the saved setting. **F4** or **Ctrl+Shift+Space** requests [inline AI completion](completion.md#ai-completion).
 
 1. Open **Settings → Keybindings** and select one of the four IntelliSense actions.
 2. Press the new shortcut, or choose **Default** to stage the original key. A typing key such as Space can navigate or accept while suggestions are visible and type normally otherwise. The IntelliSense toggle requires a non-typing key.

@@ -45,7 +45,7 @@ async def test_receipt_paging_dismissal_and_forgetting_have_different_effects(pa
             await app.workers.wait_for_complete()
         app.editor.focus()
         app.editor.move_cursor(app.editor.document.end)
-        await pilot.press('backslash', *'dreams', 'enter')
+        await pilot.press('backslash', *'dreams', session.completion_keys['completion_accept'])
         screen = app.screen
         evidence = visible_text(screen, 'dream-evidence').splitlines()
         assert evidence[0] == 'Linked receipts 3–10 of 10 (UTC)' and len(evidence) == 9
@@ -291,16 +291,16 @@ async def test_shortcut_record_default_and_cancel_have_distinct_persistence(parq
         await pilot.press('ctrl+y')
         assert not form.query_one('#completion-key-save', Button).disabled
         assert await pilot.click('#completion-key-default')
-        assert 'Enter' in visible_text(form, 'completion-key-choice')
+        assert 'Tab' in visible_text(form, 'completion-key-choice')
         assert await pilot.click('#completion-key-cancel')
         assert rows.has_focus and session.completion_keys['completion_accept'] == 'ctrl+g'
         await pilot.press('enter')
         assert await pilot.click('#completion-key-default')
         assert await pilot.click('#completion-key-save')
         await pilot.press('escape', 'escape')
-        await pilot.press(*'SEL', 'ctrl+space', 'enter')
+        await pilot.press(*'SEL', 'ctrl+space', 'tab')
         assert app.editor.text == 'SELECT ' and app.editor.cursor_location == (0, 7) and not session.history
-        assert Session().completion_keys['completion_accept'] == 'enter'
+        assert Session().completion_keys['completion_accept'] == 'tab'
 
 
 @async_test

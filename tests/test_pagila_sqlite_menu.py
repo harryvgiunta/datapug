@@ -167,7 +167,7 @@ def test_close_pagila_readme_and_open_selection(tmp_path):
             assert_empty_editor(app)
             await pilot.press("ctrl+n")
             assert app.editor.has_focus and not app.editor.text
-            await pilot.press("backslash", *"dbt-selection", "enter")
+            await pilot.press("backslash", *"dbt-selection", session.completion_keys["completion_accept"])
             assert app.screen is app.screen_stack[0] and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
             await pilot.press("escape")
             assert await pilot.click("#assistant-close")

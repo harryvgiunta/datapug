@@ -60,7 +60,7 @@ async def test_absolute_spans_suffixes_and_single_undo(parquet_source, document,
         index = next(i for i, entry in enumerate(view.entries)
                      if entry.insert == insert or (entry.kind == "function" and entry.label.casefold() == insert))
         app.palette.highlighted = index
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text == expected
         app.palette.close()
         await pilot.press("ctrl+z")
@@ -78,7 +78,7 @@ async def test_typing_select_star_opens_from_completion(parquet_source):
         assert app.editor.text == "SELECT *" and app.editor.cursor_location == (0, 8)
         assert app.palette.suggestions_visible
         assert app.palette.view is not None and app.palette.view.labels[0] == "FROM"
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT * FROM "
         assert app.editor.cursor_location == (0, 14)
         await pilot.press("ctrl+z")
@@ -95,7 +95,7 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
             await pilot.pause(0.05)
             assert app.palette.suggestions_visible and app.palette.view is not None
             assert app.palette.view.entries[0].kind == "column"
-            await pilot.press("enter")
+            await pilot.press(session.completion_keys["completion_accept"])
 
         async def open_preferences():
             await pilot.press("ctrl+comma")
@@ -112,7 +112,7 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
         await pilot.press("comma")
         assert app.palette.suggestions_visible
         app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if item.label == "label")
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT d.id,d.label FROM data AS d"
         assert session.run(app.editor.text, record=False).rows == [[1, "alpha"], [2, "beta"], [3, None]]
         await pilot.press("ctrl+z")
@@ -131,7 +131,7 @@ async def test_column_first_completion_and_auto_complete_preferences(parquet_sou
         assert app.palette.view is not None
         assert "id" in app.palette.view.labels, app.palette.view.labels
         app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if item.kind == "column" and item.label == "id")
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT id"
 
         settings, menu = await open_preferences()
@@ -156,7 +156,7 @@ async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_
         assert app.palette.suggestions_visible and app.palette.view is not None
         assert set(app.palette.view.labels) == {"picked.*", "picked.label"}
         app.palette.highlighted = app.palette.view.labels.index("picked.*")
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == prefix + "p.* FROM picked AS p"
         assert app.editor.cursor_location == (2, len("SELECT p.*"))
         outcome = session.run(app.editor.text, record=False)
@@ -180,7 +180,7 @@ async def test_cte_projection_acceptance_and_persisted_auto_from_toggle(parquet_
         await pilot.press("ctrl+space")
         assert app.palette.view is not None
         app.palette.highlighted = app.palette.view.labels.index("picked.*")
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == prefix + "picked.*"
 
 
@@ -189,13 +189,14 @@ async def test_accept_cte_and_clause_after_generated_alias_then_run(parquet_sour
     app = DataPugApp(configured(parquet_source))
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "WITH picked ", (0, 12))
-        await pilot.press("ctrl+space", "enter", "s", "e", "l", "enter")
+        accept = app.session.completion_keys["completion_accept"]
+        await pilot.press("ctrl+space", accept, "s", "e", "l", accept)
         app.editor.insert("id FROM data) SELECT * FROM pic")
-        await pilot.press("ctrl+space", "enter")
+        await pilot.press("ctrl+space", accept)
         assert app.editor.text.endswith("FROM picked AS p")
         await pilot.press("ctrl+space")
         assert app.palette.view.labels[:3] == ["WHERE", "JOIN", "LEFT JOIN"]
-        await pilot.press("enter")
+        await pilot.press(accept)
         app.editor.insert("p.id = 2")
         await pilot.press("ctrl+enter")
         await app.workers.wait_for_complete()
@@ -216,15 +217,16 @@ async def test_nested_with_opens_completion_in_next_cte_body(parquet_source, bod
         assert app.editor.text == document + "("
         assert app.palette.suggestions_visible and app.palette.view is not None
         assert app.palette.view.labels[0] == "SELECT"
-        await pilot.press("enter", "*")
+        accept = app.session.completion_keys["completion_accept"]
+        await pilot.press(accept, "*")
         await pilot.pause(0.05)
         assert app.palette.suggestions_visible and app.palette.view.labels[0] == "FROM"
-        await pilot.press("enter")
+        await pilot.press(accept)
         assert app.palette.suggestions_visible
         index = next(i for i, entry in enumerate(app.palette.view.entries)
                      if entry.kind == "cte" and entry.label == "prior")
         app.palette.highlighted = index
-        await pilot.press("enter")
+        await pilot.press(accept)
         assert app.editor.text == document + "(SELECT * FROM prior AS p"
         assert not app.session.history
 
@@ -249,7 +251,7 @@ async def test_local_only_signature_and_stable_highlight(parquet_source, monkeyp
         assert app.palette.suggestions_visible and set(app.palette.view.labels) == {"d.id", "d.label"}
         await pilot.press("down")
         assert app.palette.view.labels[app.palette.highlighted] == "d.label"
-        await pilot.press("ctrl+space", "enter")
+        await pilot.press("ctrl+space", app.session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT d.label FROM data d"
         await load_editor(app, pilot, "SELECT coalesce(1, ", (0, 19))
         await pilot.press("ctrl+space")
@@ -281,7 +283,7 @@ async def test_escape_from_closed_palette_keeps_commands_but_not_sql_completion(
         await pilot.press("backslash", *"settings")
         await pilot.pause()
         assert app.palette.view.phase == "command"
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         await pilot.pause()
         assert isinstance(app.screen, SettingsScreen)
         await pilot.press("escape")  # Close Settings; don't toggle the editor.
@@ -373,7 +375,7 @@ async def test_quality_function_table_then_column_completion(request, source_fix
         await pilot.press("ctrl+space")
         app.palette.highlighted = next(i for i, entry in enumerate(app.palette.view.entries)
                                        if entry.kind == "table" and entry.insert == table)
-        await pilot.press("enter", "comma")
+        await pilot.press(session.completion_keys["completion_accept"], "comma")
         await pilot.pause()
         assert app.palette.is_open
         view = app.palette.view
@@ -385,7 +387,7 @@ async def test_quality_function_table_then_column_completion(request, source_fix
         assert app.editor.text == before
         assert session.column_reference(before, table, "label", offset=len(before) - 2) == '"label"'
         app.palette.highlighted = next(i for i, entry in enumerate(view.entries) if entry.label == "label")
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         query = f"SELECT * FROM dq_missing_percent({table},label);"
         assert app.editor.text == query
         assert not session.history
@@ -398,8 +400,13 @@ async def test_quality_function_table_then_column_completion(request, source_fix
 
 
 @pytest.mark.parametrize(("request_key", "phase"), [("ctrl+space", "argument"), ("f4", "ai")])
+@pytest.mark.parametrize("key,expected,cursor", [
+    ("tab", "SELECT d.label FROM data d", (0, len("SELECT d.label"))),
+    ("enter", "SELECT d.la\n FROM data d", (1, 0)),
+], ids=["tab-accepts", "enter-inserts-newline"])
 @async_test
-async def test_query_tab_indents_even_with_a_visible_proposal(parquet_source, monkeypatch, request_key, phase):
+async def test_default_keys_with_a_visible_proposal(parquet_source, monkeypatch, request_key, phase,
+                                                    key, expected, cursor):
     async def suggest(config, request, **kwargs):
         return (AICompletion("label", "Complete the column name"),)
 
@@ -412,8 +419,8 @@ async def test_query_tab_indents_even_with_a_visible_proposal(parquet_source, mo
         await pilot.press(request_key)
         await pilot.pause()
         assert app.palette.suggestions_visible and app.palette.view.phase == phase
-        await pilot.press("tab")
-        assert app.editor.text == "SELECT d.la  FROM data d" and app.editor.cursor_location == (0, 12)
+        await pilot.press(key)
+        assert app.editor.text == expected and app.editor.cursor_location == cursor
         assert app.editor.has_focus and not app.session.history
         await pilot.press("ctrl+z")
         assert app.editor.text == original and app.editor.cursor_location == caret
@@ -449,7 +456,7 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
         assert (stats["requests"], stats["total_tokens"], stats["accepts"]) == (1, 15, 0)
         assert "label,\n  id" in app.palette.details.content.plain
         assert app.palette.details.region.bottom <= app.editor.content_region.bottom
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT label,\n  id FROM data"
         assert app.editor.cursor_location == (1, 4)
         assert session.ai_usage()["inline"]["accepts"] == 1
@@ -723,7 +730,7 @@ async def test_accepting_existing_call_enters_arguments_without_duplication(parq
         await pilot.press("ctrl+space")
         app.palette.highlighted = next(i for i, entry in enumerate(app.palette.view.entries)
                                        if entry.kind == "function" and entry.label.casefold() == "sum")
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         expected = document.replace("suum", "sum", 1)
         assert app.editor.text == expected
         assert app.editor.cursor_location == (0, expected.index("(id)") + 1)
@@ -756,8 +763,9 @@ async def test_long_ai_preview_scrolls_without_focus_or_hidden_acceptance(parque
         app.editor.scroll_to(y=30, animate=False)
         await pilot.pause()
         assert not details.display
-        await pilot.press("enter")
-        assert app.editor.text == document[:9] + "\n" + document[9:]
+        await pilot.press("tab")
+        assert app.editor.text == document[:9] + "   " + document[9:]
+        assert app.editor.cursor_location == (0, 12) and app.editor.has_focus
 
 
 def tree_nodes(node):
@@ -851,7 +859,8 @@ async def test_typed_join_keyword_and_default_alias_acceptance(parquet_source):
     document = "SELECT * FROM data d "
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, document, (0, len(document)))
-        await pilot.press("i", "n", "n", "enter", "d", "a", "enter")
+        accept = app.session.completion_keys["completion_accept"]
+        await pilot.press("i", "n", "n", accept, "d", "a", accept)
         assert app.editor.text == document + "INNER JOIN data AS d2"
         app.editor.insert(" ON d.id = d2.id ORDER BY d.id")
         result = app.session.run(app.editor.text, record=False)
@@ -868,7 +877,7 @@ async def test_alias_prefix_offers_all_fields_and_undoes_once(parquet_source):
         entries = app.palette.view.entries
         assert {"c.id", "c.label"} <= {entry.insert.rstrip() for entry in entries}
         app.palette.highlighted = next(i for i, entry in enumerate(entries) if entry.insert.rstrip() == "c.label")
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text == "SELECT c.label FROM data c"
         assert app.editor.cursor_location == (0, len("SELECT c.label"))
         assert not app.palette.suggestions_visible
@@ -897,7 +906,7 @@ async def test_accept_table_projection_and_join_predicate_chain():
     async def accept(pilot, predicate):
         assert app.palette.is_open and app.palette.suggestions_visible
         app.palette.highlighted = next(i for i, item in enumerate(app.palette.view.entries) if predicate(item))
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
 
     async with app.run_test(size=(140, 45)) as pilot:
         await load_editor(app, pilot, "hist", (0, 4))
@@ -930,7 +939,7 @@ async def test_accept_table_projection_and_join_predicate_chain():
         await load_editor(app, pilot, join, (0, len(join)))
         await pilot.press("ctrl+space")
         assert "ecl.employee_id" in app.palette.view.entries[0].insert
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         assert app.editor.text.rstrip() == join + " = ecl.employee_id"
 
         predicate = app.editor.text.rstrip() + " WHERE h.employee_id"
@@ -954,7 +963,7 @@ async def test_grouping_hint_and_full_qualified_star_group_acceptance(parquet_so
         await pilot.pause()
         assert "GROUP BY" in str(app.query_one("#results-error", Static).content)
         app.editor.insert(" GROUP BY ")
-        await pilot.press("ctrl+space", "enter", "ctrl+enter")
+        await pilot.press("ctrl+space", app.session.completion_keys["completion_accept"], "ctrl+enter")
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert "GROUP BY d.id, d.label" in app.editor.text
@@ -988,7 +997,7 @@ async def test_sql_colors_refresh_on_edit_undo_redo_and_load(parquet_source):
 
 @pytest.mark.parametrize("lead", ["", "SELECT * FROM "])
 @async_test
-async def test_schema_prefix_enter_narrows_postgres_popup(lead):
+async def test_accepting_schema_prefix_narrows_postgres_popup(lead):
     from datapug.engine.datasources import DataSource
     from datapug.sql import ColumnDef, relation_name
 
@@ -1007,7 +1016,7 @@ async def test_schema_prefix_enter_narrows_postgres_popup(lead):
         assert (entries[0].kind, entries[0].insert) == ("schema", "recruiting.")
         assert any(entry.table == recruiter for entry in entries)
 
-        await pilot.press("enter")
+        await pilot.press(app.session.completion_keys["completion_accept"])
         await pilot.pause()
         assert app.editor.text == lead + "recruiting."
         assert app.editor.cursor_location == (0, len(app.editor.text))
@@ -1065,7 +1074,7 @@ async def test_postgres_table_first_typing_needs_no_manual_completion(postgres_s
             index = next(i for i, entry in enumerate(app.palette.view.entries)
                          if entry.table == relation and entry.kind == "table")
             steps = (index - app.palette.highlighted) % app.palette.option_count
-            await pilot.press(*(["down"] * steps), "enter")
+            await pilot.press(*(["down"] * steps), session.completion_keys["completion_accept"])
             await pilot.pause()
             assert app.editor.text == prefix + f"SELECT  FROM {relation} AS ds"
             assert app.editor.cursor_location == (0, len(prefix + "SELECT "))

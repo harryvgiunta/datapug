@@ -32,10 +32,12 @@ from .add_source import AddSourceModal
 from .dbt import DBTScreen
 from .editing import DraftTextArea
 from .formatting_settings import FormattingSettings
-from .palette import EditorPane, prompt
+from .palette import CompletionTextArea, EditorPane, prompt
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+_EDITOR_BINDINGS = (*EditorPane.BINDINGS, *CompletionTextArea.BINDINGS)
 
 # Sidebar order is also the keyboard navigation order.
 MENUS: dict[str, str] = {
@@ -123,7 +125,7 @@ def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
     groups = (
         ("app", DataPugApp.BINDINGS),
         ("explorer", ExplorerSlot.BINDINGS),
-        ("SQL editor", EditorPane.BINDINGS),
+        ("SQL editor", _EDITOR_BINDINGS),
         ("results", ResultsTable.BINDINGS),
         ("settings", SettingsScreen.BINDINGS),
         ("add source", AddSourceModal.BINDINGS),
@@ -142,7 +144,7 @@ def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
     rows = [
         Row(key_label(completion_keys[binding.id]), f"{binding.description} · IntelliSense",
             "completion-key", binding.id)
-        for binding in EditorPane.BINDINGS if binding.id is not None and binding.id in completion_keys
+        for binding in _EDITOR_BINDINGS if binding.id is not None and binding.id in completion_keys
     ]
     for group, bindings in groups:
         for binding in bindings:
@@ -520,7 +522,7 @@ class SettingsScreen(ModalScreen[None]):
             self.app.push_screen(QueryTimeoutScreen(self.ide), timeout_saved)
             return
         elif row.action == "completion-key":
-            binding = next(binding for binding in EditorPane.BINDINGS if binding.id == row.value)
+            binding = next(binding for binding in _EDITOR_BINDINGS if binding.id == row.value)
 
             def key_saved(_) -> None:
                 self._draw(event.option_index)
@@ -651,9 +653,11 @@ class CompletionKeyScreen(ModalScreen[None]):
         # to Settings, the explorer, results, or other focused widgets.
         keys = self.ide.session.completion_keys
         identity = key_identity(key)
-        for binding in Binding.make_bindings((*EditorPane.BINDINGS, *self.ide.BINDINGS, *TextualApp.BINDINGS)):
+        for binding in Binding.make_bindings((*_EDITOR_BINDINGS, *self.ide.BINDINGS, *TextualApp.BINDINGS)):
             if binding.id == self.binding_id or binding.action in {"close_output", "close_result_tab"}:
                 continue
+            if self.binding_id == "completion_accept" and binding.action == "app.indent_sql":
+                continue  # Indent is the fallback when Tab cannot accept a suggestion.
             other = keys.get(binding.id, binding.key) if binding.id is not None else binding.key
             if key_identity(other) == identity:
                 return binding.description or "an application command"

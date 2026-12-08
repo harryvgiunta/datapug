@@ -6,7 +6,7 @@ Find a source, check what a column means, or jump to a warning without running t
 
 ## Complete a reference or join
 
-Type in the model editor or press **Ctrl+Space**. Choose a suggestion with the arrow keys and press **Enter** (the default accept key).
+Type in the model editor or press **Ctrl+Space**. Choose a suggestion with the arrow keys and press **Tab** (the default accept key).
 
 | Where you are typing | What to try |
 | --- | --- |

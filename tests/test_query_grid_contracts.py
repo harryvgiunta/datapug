@@ -443,7 +443,8 @@ async def test_export_command_requires_a_result_and_never_runs_editor_text(tmp_p
     app = DataPugApp(session)
     async with app.run_test(size=(130, 45)) as pilot:
         workspace = app.screen
-        await pilot.press("backslash", *"export", "enter")
+        accept = session.completion_keys["completion_accept"]
+        await pilot.press("backslash", *"export", accept)
         assert app.screen is workspace and app.editor.text == "" and not session.history
         sql = "SELECT label FROM records WHERE id=2"
         app.editor.load_text(sql)
@@ -453,7 +454,7 @@ async def test_export_command_requires_a_result_and_never_runs_editor_text(tmp_p
         app.editor.load_text(draft)
         app.editor.move_cursor(app.editor.document.end)
         app.editor.focus()
-        await pilot.press("backslash", *"export", "enter")
+        await pilot.press("backslash", *"export", accept)
         assert isinstance(app.screen, ExportModal) and app.editor.text == draft
         target = tmp_path / "command.csv"
         await pilot.click("#export-save")
@@ -463,7 +464,7 @@ async def test_export_command_requires_a_result_and_never_runs_editor_text(tmp_p
         await pilot.press("escape")
         assert app.screen is workspace and not target.exists()
         app.editor.focus()
-        await pilot.press("backslash", *"export", "enter")
+        await pilot.press("backslash", *"export", accept)
         app.screen.query_one("#export-path", Input).value = str(target)
         await pilot.click("#export-save")
         await finish(app, pilot)

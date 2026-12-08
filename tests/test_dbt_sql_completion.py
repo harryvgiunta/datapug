@@ -265,14 +265,15 @@ def test_accept_joined_ref_immediately_offers_on_before_where(tmp_path):
             await pilot.pause(0.05)
             assert palette.suggestions_visible
             palette.highlighted = palette.view.labels.index('sales_orders')
-            await pilot.press('enter')
+            accept = app.session.completion_keys['completion_accept']
+            await pilot.press(accept)
             joined = source + "{{ ref('sales_orders') }} AS so"
             suffix = '\nWHERE a.account_id > 0'
             assert editor.text == joined + suffix
             assert editor.cursor_location == (0, len(joined))
             assert palette.suggestions_visible
             assert palette.view.entries[0].label == 'ON a.account_id = so.account_id::integer'
-            await pilot.press('enter')
+            await pilot.press(accept)
             assert editor.text == joined + ' ON a.account_id = so.account_id::integer' + suffix
             assert not app.session.history
 

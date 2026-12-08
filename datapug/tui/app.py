@@ -87,7 +87,7 @@ from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .pending_edits import ApplyFileButton, FileReviewBar, PendingEdits
-from .palette import CommandPalette, EditorPane
+from .palette import CommandPalette, CompletionTextArea, EditorPane
 from .problems import ProblemsDock
 from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
@@ -600,9 +600,9 @@ class DataPugApp(App):
                     with Horizontal(id="dbt-compile-split"):
                         with EditorPane(id="editor-pane"):
                             yield FileReviewBar()
-                            yield QueryTextArea(self._initial_document, dialect=self.session.source.dialect,
-                                                formatting_profile=self.session.formatting_profile,
-                                                show_line_numbers=True, id="editor")
+                            yield CompletionTextArea(self._initial_document, dialect=self.session.source.dialect,
+                                                     formatting_profile=self.session.formatting_profile,
+                                                     show_line_numbers=True, id="editor")
                             yield CommandPalette(self.session, id="palette", markup=False,
                                                  template_completion=self.dbt_authoring.complete)
                         yield YamlForm(self._apply_yaml_form, id="yaml-form")

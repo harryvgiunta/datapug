@@ -113,7 +113,7 @@ async def test_inline_functions_search_inserts_at_original_caret(parquet_source)
     text = "SELECT * FROM \\functions WHERE true"
     async with app.run_test(size=(150, 48)) as pilot:
         await load_sql(app, pilot, text, len("SELECT * FROM \\functions"))
-        await pilot.press("ctrl+space", "enter")
+        await pilot.press("ctrl+space", session.completion_keys["completion_accept"])
         await pilot.pause()
         assert app.query_one("#explorer-tabs", TabbedContent).active == "tab-functions"
         search = app.query_one("#fn-search", Input)
@@ -137,7 +137,7 @@ async def test_inline_ai_preserves_prefix_suffix_and_never_executes(parquet_sour
     async with app.run_test(size=(150, 48)) as pilot:
         text = "SELECT id, \\AI label FROM data"
         await load_sql(app, pilot, text, len("SELECT id, \\AI"))
-        await pilot.press("ctrl+space", "enter")
+        await pilot.press("ctrl+space", session.completion_keys["completion_accept"])
         await pilot.pause()
         assert app.editor.text == "SELECT id,  label FROM data"
         assert app.ai_panel.display and app.ai_panel.has_focus_within
@@ -150,7 +150,7 @@ async def choose_label(app, pilot, label):
     assert palette.suggestions_visible
     index = palette.view.labels.index(label)
     moves = (index - palette.highlighted) % len(palette.view.entries)
-    await pilot.press(*(["down"] * moves), "enter")
+    await pilot.press(*(["down"] * moves), app.session.completion_keys["completion_accept"])
     await pilot.pause()
 
 
@@ -186,7 +186,7 @@ async def test_where_values_are_bounded_on_demand_and_undoable(request, source_f
         view = app.palette.view
         index = next(i for i, entry in enumerate(view.entries) if entry.kind == "value" and entry.insert == "'alpha'")
         app.palette.highlighted = index
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == sql + "'alpha'"
         app.palette.close()
         await pilot.press("ctrl+z")
@@ -395,7 +395,7 @@ async def test_accept_cte_join_with_real_catalog_key(d1_source):
         view = app.palette.view
         app.palette.highlighted = next(i for i, entry in enumerate(view.entries)
                                        if entry.kind == "join" and entry.insert == condition)
-        await pilot.press("enter")
+        await pilot.press(session.completion_keys["completion_accept"])
         assert app.editor.text == text + condition
 
 

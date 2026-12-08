@@ -206,13 +206,14 @@ async def test_current_join_alias_column_and_original_counterpart_are_default_ed
     async with typing_project(head + '|' + tail) as t:
         await t.type(' ON ')
         assert t.labels()[0] == 'zz_new'
-        await t.pilot.press('enter')
+        accept = t.app.session.completion_keys['completion_accept']
+        await t.pilot.press(accept)
         t.at(head + ' ON zz_new.|' + tail)
         await t.type('acc')
         assert t.labels() == ['zz_new.account_id']
-        await t.pilot.press('enter')
+        await t.pilot.press(accept)
         assert t.labels()[0] == '= z_base.account_id'
-        await t.pilot.press('enter')
+        await t.pilot.press(accept)
         t.at(head + ' ON zz_new.account_id = z_base.account_id|' + tail)
 
 

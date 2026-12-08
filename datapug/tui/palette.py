@@ -25,7 +25,7 @@ from datapug.completion.context import analyze, command_span
 from datapug.completion.models import Completion, Field, Signature
 from datapug.dbt import has_query_jinja
 from datapug.engine import DataSource
-from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_label
+from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_identity, key_label
 from datapug.sql import SchemaContext
 from .query_editor import QueryTextArea
 from .session import Session
@@ -942,10 +942,9 @@ class EditorPane(Vertical):
                 ("completion_toggle", "Toggle IntelliSense"),
                 ("completion_previous", "Previous suggestion"),
                 ("completion_next", "Next suggestion"),
-                ("completion_accept", "Accept suggestion"),
             )
         ),
-        Binding("tab", "app.indent_sql", "Indent SQL", show=False, priority=True),
+        Binding("tab", "app.indent_sql", "Indent SQL", show=False),
         Binding("shift+tab", "app.indent_sql(True)", "Dedent SQL lines", show=False),
         Binding("ctrl+space", "complete_local", "SQL completion", show=False, priority=True),
         Binding("ctrl+shift+space,f4", "complete_ai", "AI completion", show=False, priority=True),
@@ -1026,10 +1025,6 @@ class EditorPane(Vertical):
     def action_completion_next(self) -> None:
         self._move_suggestion(1)
 
-    def action_completion_accept(self) -> None:
-        if not self.palette.accept_highlighted():
-            raise SkipAction()
-
     def action_completion_toggle(self) -> None:
         if self.palette.raw_dbt_yaml():
             self.palette.close()
@@ -1081,12 +1076,28 @@ class EditorPane(Vertical):
             details.scroll_relative(y=lines, animate=False)
 
 
+class CompletionTextArea(QueryTextArea):
+    # Textual replaces other same-key bindings on a widget when applying a
+    # remap. Keep acceptance on the editor and the physical Tab fallback on its pane.
+    BINDINGS = [Binding(DEFAULT_COMPLETION_KEYS["completion_accept"], "completion_accept", "Accept suggestion",
+                        show=False, priority=True, id="completion_accept")]
+
+    def action_completion_accept(self) -> None:
+        pane = self.parent
+        assert isinstance(pane, EditorPane)
+        palette = pane.palette
+        if self.owns_snippet_key(palette.session.completion_keys["completion_accept"]) or not palette.accept_highlighted():
+            raise SkipAction()
+
+
 class FormEditorPane(EditorPane):
     """In a form's SQL field, Tab accepts a suggestion or advances focus."""
 
-    BINDINGS = [Binding("tab", "complete_or_advance", "Accept suggestion or next field", show=False, priority=True)]
+    BINDINGS = [Binding("tab", "complete_or_advance", "Accept suggestion or next field", show=False)]
 
     def action_complete_or_advance(self) -> None:
-        if not self.palette.accept_highlighted():
-            self.palette.close()
-            self.screen.focus_next()
+        # Don't retry a Tab acceptance against a highlight changed by its refresh.
+        if key_identity(self.palette.session.completion_keys["completion_accept"]) != "tab" and self.palette.accept_highlighted():
+            return
+        self.palette.close()
+        self.screen.focus_next()

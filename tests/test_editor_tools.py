@@ -506,6 +506,7 @@ def test_plain_query_formats_active_dbt_tags_but_not_literal_markers():
 def test_tab_at_caret_uses_the_active_dialects_visual_indent_stops(parquet_source):
     async def exercise():
         session = Session({parquet_source.id: parquet_source})
+        session.update_settings(intellisense=False)
         app = DataPugApp(session)
         async with app.run_test(size=(110, 36)) as pilot:
             editor = app.editor

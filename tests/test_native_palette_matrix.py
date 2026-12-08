@@ -28,7 +28,7 @@ async def invoke(app, pilot, action, *, at=None):
     chooser = app.palette
     assert chooser.suggestions_visible, action
     chooser.highlighted = next(i for i, row in enumerate(chooser.view.entries) if row.action == action)
-    await pilot.press('enter')
+    await pilot.press(app.session.completion_keys['completion_accept'])
     assert editor.text == document
 
 
@@ -241,7 +241,7 @@ async def test_accept_inside_existing_command_removes_its_suffix_not_following_s
         app.editor.load_text('SELECT * FROM \\FUNCTIONS WHERE true')
         app.editor.move_cursor((0, len('SELECT * FROM \\FUN')))
         app.editor.focus()
-        await pilot.press('ctrl+space', 'enter')
+        await pilot.press('ctrl+space', session.completion_keys['completion_accept'])
         assert app.editor.text == 'SELECT * FROM  WHERE true'
         assert app.query_one('#fn-search', Input).has_focus
         await pilot.press('down', 'enter')

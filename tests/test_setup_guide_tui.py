@@ -434,7 +434,6 @@ def test_compact_guide_keyboard_toggle_review_and_finish(tmp_path):
 
 def test_rehearsal_leaves_navigation_keys_available(tmp_path):
     session = Session(data_dir=tmp_path)
-    session.update_settings(completion_keys={"completion_accept": "tab"})
     app = DataPugApp(session)
 
     async def scenario():

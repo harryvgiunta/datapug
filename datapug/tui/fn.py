@@ -33,7 +33,7 @@ from datapug.sql import FnDef, format_parameters, is_identifier
 
 from .ai import AIPanel, AITarget
 
-from .palette import CommandPalette, FormEditorPane, prompt
+from .palette import CommandPalette, CompletionTextArea, FormEditorPane, prompt
 from .query_editor import QueryTextArea
 from .results import ResultText, result_cell
 
@@ -306,9 +306,9 @@ class FnEditor(Vertical):
                 yield Static("Preview arguments")
                 yield Input(self._initial_fields["arguments"], placeholder="data, id, 1 (SQL values or declared names, in order)", id="fn-args")
             with FnBodyPane(id="fn-body-pane"):
-                yield QueryTextArea(self._initial_fields["body"], id="fn-body", show_line_numbers=True,
-                                    formatting_profile=self.session.formatting_profile,
-                                    dialect=self.session.sources[self.source_id].dialect)
+                yield CompletionTextArea(self._initial_fields["body"], id="fn-body", show_line_numbers=True,
+                                         formatting_profile=self.session.formatting_profile,
+                                         dialect=self.session.sources[self.source_id].dialect)
                 yield CommandPalette(
                     self.session, source_id=self.source_id, workspace_actions=False,
                     parameters=self._parameter_names, id="fn-palette", markup=False,
