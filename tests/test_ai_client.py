@@ -715,6 +715,23 @@ def test_cancellation_closes_stream_without_retries_or_committing(transport):
     asyncio.run(scenario())
 
 
+def test_dbt_action_review_can_outlast_the_provider_deadline(transport):
+    name = 'execute_dbt'
+    body = event(delta(tools=[tool_call(name)], finish='tool_calls'))
+    requests = transport(lambda request: stream_response(body, b'data: [DONE]\n\n') if len(requests) == 1
+                         else stream_response(completed('Cancelled.')))
+
+    async def decline_after_review(tool, args):
+        assert tool == name
+        await asyncio.sleep(0.05)
+        return '{"queued":false}'
+
+    messages = []
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]
+    asyncio.run(collect(messages, config=replace(CONFIG, timeout=0.01), tools=tools, callback=decline_after_review))
+    assert [m['content'] for m in messages[-2:]] == ['{"queued":false}', 'Cancelled.']
+
+
 def test_cancellation_mid_tool_batch_keeps_history_consistent(transport):
     body = event(delta(tools=[tool_call(), tool_call("history", index=1, id="call_b")], finish="tool_calls"))
     requests = transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))

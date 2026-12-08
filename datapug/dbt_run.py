@@ -249,6 +249,7 @@ class DbtRun:
     selected_ids: tuple[str, ...] = ()
     project_inputs: tuple = field(default=(), repr=False)
     dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    compile_report: bool = False
 
     @property
     def _needs_graph(self) -> bool:
@@ -344,7 +345,7 @@ class DbtRun:
                    "FAVOR_STATE_MODE", "PARTIAL_PARSE_FILE_PATH", "EXCLUDE", "SELECT", "SELECTOR", "MODELS",
                    "INDIRECT_SELECTION", "RESOURCE_TYPES", "EXCLUDE_RESOURCE_TYPES", "QUIET", "INLINE", "INLINE_DIRECT",
                    "ENABLE_LEGACY_LOGGER", "UPLOAD_TO_ARTIFACTS_INGEST_API", "SEND_ANONYMOUS_USAGE_STATS")
-        if self.model_inputs:
+        if self.model_inputs or self.project_inputs:
             options += ("FULL_REFRESH",)
         if self.verb == "deps":
             options += ("DOWNLOADS_DIR", "ADD_PACKAGE", "UPGRADE", "LOCK", "PROFILES_DIR")
@@ -549,16 +550,61 @@ def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTarg
                            preview_sql=query, limit=limit, vars_override=vars_override)
 
 
+def _chat_runtime(run: DbtRun) -> DbtRuntime:
+    runtime = run.runtime
+    if os.name != "nt" or len(runtime.argv) != 1:
+        return runtime  # POSIX exec, bundled Python, and the pinned uv runtime already preserve argv.
+    # Click's Windows console entry point can replace a reviewed selector with local filenames,
+    # even without a shell. A method-qualified glob (e.g. fqn:*) cannot be a Windows filename.
+    if not any("$" in arg or "%" in arg or arg.startswith("~") or
+               (":" not in arg or arg[1:2] == ":") and any(ch in arg for ch in "*?[") for arg in run.args):
+        return runtime
+    directory = runtime.environment
+    if directory and Path(runtime.argv[0]).name.lower() == "dbt.exe":
+        for python in (directory / "Scripts/python.exe", directory / "python.exe"):
+            if _native_dbt(python):
+                return replace(runtime, argv=(str(python), *_CLI_ARGS))
+    raise DbtError("Choose a dbt Python environment in Workspace Settings to pass this selection literally on Windows.")
+
+
+def prepare_chat_dbt_run(home: str, settings: DbtTargetSettings,
+                         command: Literal["run", "build", "compile", "test", "debug"], *, scope: str,
+                         selection: str = "", current_path: str = "", runtime_path: str = "") -> DbtRun:
+    """Bind an explicit chat action to saved project files and the workspace target."""
+    if command not in ("run", "build", "compile", "test", "debug"):
+        raise DbtError("Choose dbt run, build, compile, test or debug.")
+    if command == "debug" and scope != "project":
+        raise DbtError("dbt debug checks the project's target, not a model selection.")
+    if not isinstance(selection, str) or not isinstance(current_path, str):
+        raise DbtError("Choose a saved model, a dbt selection, or the whole project explicitly.")
+    project = DbtFiles(home)
+    revision = ""
+    if scope == "current" and current_path and not selection:
+        revision = project.read(current_path).revision
+    elif scope == "project" and not (selection or current_path):
+        # Without an explicit selection dbt may substitute a default from selectors.yml.
+        selection = "" if command == "debug" else "fqn:*"
+    elif scope != "selection" or not selection.strip() or current_path:
+        raise DbtError("Choose a saved model, a dbt selection, or the whole project explicitly.")
+    run = prepare_dbt_run(home, current_path, revision, settings, command, select=selection,
+                          runtime_path=runtime_path, compile_report=command == "compile")
+    if run.target is None:
+        raise DbtError("Choose a resolved workspace dbt target before running a chat action.")
+    return replace(run, runtime=_chat_runtime(run), project_inputs=dbt_project_inputs(project))
+
+
 def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSettings,
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
-                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None) -> DbtRun:
+                    vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None,
+                    compile_report: bool = False) -> DbtRun:
     if cte_name is not None and command != "show-query":
         raise DbtError("A highlighted CTE can only be used with an authored query preview.")
     vars_override = validate_run_vars(vars_override)
     include, omit = _selection_tokens(select), _selection_tokens(exclude)
-    if (include or omit) and (named_selector or path or revision or command not in _LIST_TYPES):
-        raise DbtError("Use either a named selector or ad hoc --select / --exclude for dbt run, build or test.")
+    if (include or omit) and (named_selector or path or revision or
+                              command not in _LIST_TYPES and not (command == "compile" and include)):
+        raise DbtError("Use either a named selector or a separate ad hoc dbt selection for run, build, test or compile.")
     if command == "compile-project" and (path or revision or named_selector or state_path or defer or vars_override):
         raise DbtError("Compile Project uses all saved project files and the workspace target's default variables.")
     if command == "parse" and (path or revision or named_selector or state_path or defer or preview_sql or vars_override):
@@ -662,7 +708,7 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                     raise DbtError("This model version cannot be used as a literal dbt selector.")
                 selector += f",fqn:{versioned}"
                 version_id = f"model.{package}.{versioned}"
-            if command == "compile" and Path(model_path).suffix.lower() != ".sql":
+            if command == "compile" and not compile_report and Path(model_path).suffix.lower() != ".sql":
                 raise DbtError("Compiled SQL is available only for SQL models.")
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
@@ -676,7 +722,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                   _preview_inline=preview_inline,
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
                   version_id=version_id, project_revision=project.config_revision, exclude=omit, singular_test=singular_test,
-                  state_inputs=_state_inputs(state, output) if state else ())
+                  state_inputs=_state_inputs(state, output) if state else (),
+                  compile_report=command == "compile" and (compile_report or bool(include)))
 
 
 def _selector_literal(value: str) -> bool:
@@ -1200,7 +1247,8 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if run.verb in {*_LIST_TYPES, "show", "compile", "parse"} or run.model_scope != "run" or run.singular_test:
+    if (run.verb in {*_LIST_TYPES, "show", "compile", "parse"} or run.model_scope != "run"
+            or run.singular_test or run.project_inputs):
         _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
@@ -1342,7 +1390,7 @@ def _artifact_pair(directory: Path, *, parse: bool = False) -> tuple[_Artifact, 
 
 def _compile_inputs(run: DbtRun) -> tuple[_StatKey, ...]:
     # Profile paths may be intentionally external or linked; only stat them, never read credentials here.
-    if run.target is None or not (run.model_path or run.project_compile or run.model_inputs or run.verb == "parse"):
+    if run.target is None or not (run.model_path or run.model_inputs or run.verb in {"compile", "parse"}):
         return ()
     try:
         config = run.root / "dbt_project.yml"
@@ -1477,7 +1525,10 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                                               not isinstance(node.get("compiled_code"), str)):
                     raise ValueError
         if run.verb == "compile":
-            sql = "" if run.project_compile or run.model_inputs else _compiled_sql(run, project, nodes, rows)
+            if run.compile_report and (args.get("select") != run.selector.split() or
+                                       tuple(args.get("exclude") or ()) != run.exclude or args.get("selector")):
+                raise ValueError
+            sql = _compiled_sql(run, project, nodes, rows) if run.model_path and not run.compile_report else ""
             revision = (manifest_stamp, results_stamp, before.inputs)
             if not dbt_artifact_current(run, revision):
                 raise ValueError
@@ -1488,6 +1539,10 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
             elif run.model_inputs:
                 result = replace(result, nodes=_report(project, manifest, rows), artifact_revision=revision,
                                  message="Compiled the exact selected models.")
+            elif run.compile_report:
+                report = _report(project, manifest, rows)
+                message = "Compiled the selected nodes." if report else "dbt compile returned no node results. Check the selection."
+                result = replace(result, nodes=report, artifact_revision=revision, message=message)
             else:
                 result = replace(result, compiled_sql=sql, artifact_revision=revision, message="Compiled the saved model.")
         else:
@@ -1521,7 +1576,7 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         return DbtRunResult(code, message=str(exc))
     except (ValueError, OSError, RecursionError):
         message = ("No fresh, matching artifacts for this project and target. Check the dbt log and compile again."
-                   if run.project_compile else
+                   if run.verb == "compile" and not run.model_path else
                    "No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
                    if run.verb == "compile" else "No verified node results for this invocation. Check the dbt target and selection.")
         return DbtRunResult(code, message=f"{failure} {message}" if failure else message)

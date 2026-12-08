@@ -39,6 +39,7 @@ from datapug.dbt import DbtError
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.line_patch import LineHunk, LinePatch, editor_replacement
 from datapug.sql import FnDef
+from .chat_dbt_action import ChatDbtAction
 from .dbt_workflow import DbtWorkflowRun
 from .editing import DraftTextArea
 from .pending_edits import PendingEdits
@@ -573,6 +574,7 @@ class AIChats:
             elif target.dbt_home:
                 context = self.app.dbt_ai_context(target, ask_user=ask_user, user_request=prompt,
                                                   save_guard=lambda: self._mutation_guard(chat, generation, background=True))
+                context.offer_execution(ChatDbtAction(self, chat, target, context, generation).review)
             else:
                 context = AIContext(
                     self.session, target.source_id, target.document, target.parameters, target.function_name,
@@ -815,6 +817,18 @@ class AIChats:
             raise asyncio.CancelledError
         if name == "ask_user":
             return await context.call_tool(name, args)
+        if name == 'execute_dbt' and isinstance(context, DbtAIContext):
+            result = await context.call_tool(name, args)
+            fields = json.loads(result)
+            if fields.get('queued'):
+                context.run_receipt = (f"Queued dbt {fields['command']} for {fields['scope']} "
+                                       f"(Run {fields['run_id']}). See Runs for its status.")
+                chat.transcript += f'DataPug: {context.run_receipt}\n\n'
+                self.persist(chat)
+                self.changed(chat)
+            elif not context.run_receipt:
+                context.run_receipt = 'dbt was not queued. ' + fields['error']
+            return result
         if self.session.busy:
             return json.dumps({**negative_receipt(name), "error": f"{self.session.busy}; try again after it finishes."})
         if name == "save_function":
@@ -949,6 +963,8 @@ class AIChats:
                     raise asyncio.CancelledError
                 context.ensure_request_grants()
                 if event.kind == "text":
+                    if isinstance(context, DbtAIContext) and context.run_receipt:
+                        continue  # The provider cannot observe job completion.
                     if not repair and (chat.stage != "generating" or chat.status_text != stage_saying("generating", chat.turns)):
                         self.set_stage(chat, "generating", generation)
                     # Tool narration and the final answer share one visible chat buffer.
@@ -967,6 +983,8 @@ class AIChats:
         context.ensure_request_grants()
         answer = messages[-1].get("content") or ""
         client.reject_credentials(answer, secrets)
+        if isinstance(context, DbtAIContext) and context.run_receipt:
+            answer = messages[-1]['content'] = context.run_receipt
         chat.messages = messages[1:]  # Only persist completed exchanges, including repairs.
         chat.transcript += f"Assistant: {answer}\n\n"
         chat.pending_prompt = ""
@@ -1068,6 +1086,9 @@ class AIChats:
                 answer = await self._generate_answer(chat, config, context, messages, generation, attempt, on_usage)
                 if attempt and not self._repair_current(chat, context, generation):
                     chat.status_text = "Repair stopped: settings or target changed."
+                    break
+                if isinstance(context, DbtAIContext) and context.run_receipt:
+                    chat.status_text = context.run_receipt
                     break
                 # Do not read project files or check a repair against a superseded editor/source.
                 if isinstance(context, (DbtAIContext, ProblemContext)) and (

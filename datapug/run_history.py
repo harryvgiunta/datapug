@@ -53,7 +53,8 @@ _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}")
 _TARGET_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
 _TARGET = re.compile(rf"{_TARGET_PART}(?: / {_TARGET_PART})?")
 _LABELS = {"dbt run", "Run", "Build", "Test", "Build & test", "Test file", "Run model", "Build model", "Test model",
-           "Run selection", "Build selection", "Test selection", "Run unit test"}
+           "Run selection", "Build selection", "Test selection", "Run unit test",
+           "AI dbt run", "AI dbt build", "AI dbt compile", "AI dbt test", "AI dbt debug"}
 _TERMINAL = {"success", "failed", "cancelled"}
 _NODE_STATES = {"success", "pass", "warn", "fail", "error", "runtime error", "skipped", "partial success", "no-op",
                 "reused", "cancelled", "interrupted", "unverified"}
@@ -87,6 +88,8 @@ _MESSAGES = _REASONS | {
     "dbt could not start with the required options. Check that the selected runtime has dbt Core and the target adapter installed.",
     "dbt did not identify this invocation; no results can be verified.",
     "No verified node results for this invocation. Check the dbt target and selection.",
+    "dbt debug passed; the target connection works.", "dbt returned no verified connection check.",
+    "Compiled the saved model.", "Compiled the selected nodes.",
     "Node display limit reached; additional nodes are not shown.",
     "Cancelled. Changes already committed by dbt may remain.",
     "Could not start or complete dbt. Check the project, runtime and target.", "The dbt run did not complete.",
@@ -96,7 +99,7 @@ _MESSAGES = _REASONS | {
 }
 _COUNT = r"(?:0|[1-9][0-9]{0,2}(?:,[0-9]{3}){0,3})"
 _REASON_COUNT = re.compile(rf"{_COUNT} failures? reported\. Review the test definition and affected data\.")
-_MESSAGE_PATTERN = re.compile(rf"Processing node {_COUNT} of {_COUNT}\u2026|dbt (?:build|run|test|parse) "
+_MESSAGE_PATTERN = re.compile(rf"Processing node {_COUNT} of {_COUNT}\u2026|dbt (?:build|run|test|parse|compile|debug) "
                               rf"(?:(?:failed|completed) \u00b7 {_COUNT} node results?\.|returned no node results\. "
                               r"Check the selection\.|failed\. Check the project and target with dbt debug\.)")
 

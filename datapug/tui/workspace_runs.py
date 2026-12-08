@@ -95,7 +95,7 @@ class WorkspaceRuns:
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
-              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> None:
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> str | None:
         app = self.ide
         app.show_runs()
         if self.busy:
@@ -221,6 +221,7 @@ class WorkspaceRuns:
         self._task = asyncio.create_task(execute(), name="DataPug dbt run")
         # Textual can stop its observer before Unmount. Keep ownership until dbt is reaped and history saved.
         app.run_worker(asyncio.shield(self._task), name=label, group="dbt-execution", exit_on_error=False)
+        return record.id
 
     def cancel(self) -> None:
         if self._active is not None and self._active.status == "running" and not self._cancelling:

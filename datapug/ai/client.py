@@ -926,7 +926,8 @@ async def run_turn(
             for tool_call, (name, arguments) in zip(message["tool_calls"], requests):
                 yield AIEvent("diagnostic", f"Executing tool {tool_call['id']} ({name}).")
                 try:
-                    if name == "ask_user":
+                    if name in {"ask_user", "execute_dbt"}:
+                        # Waiting for the user's answer is not a stalled provider request.
                         result = await call_tool(name, arguments)
                     else:
                         async with asyncio.timeout(config.timeout):

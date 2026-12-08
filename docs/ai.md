@@ -88,6 +88,12 @@ You can request a new model with `sources.yml` open. A filename mentioned in cha
 
 **New model style:** Open **Settings → DBT preferences** for this workspace. **Model config** inherits project settings by default; enable it to allow an inline `{{ config(...) }}` header. **Inputs**, **Transformations** and **Output** request named CTEs; **Comments** controls headings. These preferences don't edit existing models or change the SQL/dbt switch.
 
+### Run existing dbt models from chat
+
+With dbt enabled and a **Project Home** selected, ask for an action on saved models: “Run this model,” “Build customers and orders,” “Compile the models tagged nightly,” or “Test the whole project.” **Debug** checks the project’s target connection; it does not debug an individual model.
+
+Review the command, selection and destination in chat. Approving queues the job in [**Runs**](dbt-runs.md), where you can see its progress and final result. Cancelling the review starts nothing. **Test AI Queries** must be enabled; **run**, **build** and **test** also require **Run read-only test queries**. The setting by itself does not authorize writes: dbt can execute project macros and hooks, and protected targets remain blocked.
+
 ### Build or update several dbt models
 
 With dbt enabled, a **Project Home**, and a connected source, send one request for the whole change. For example:
