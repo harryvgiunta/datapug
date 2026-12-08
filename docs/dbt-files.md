@@ -55,6 +55,12 @@ A model rename is blocked by versioned models, unresolved dynamic `ref()` calls,
 
 The filename and contents stay the same. Check folder-specific dbt settings and path selectors yourself; Move doesn't rewrite them. If a source mapping changes, switch a stale SQL preview back to the authored dbt draft and render it again before running it. For downstream effects, see [Review the impact of a change](lineage.md#review-the-impact-of-a-change).
 
+## Delete a model
+
+Open a SQL or Python model and choose **Actions → Delete Model**. To choose a model without opening it, use **dbt → Files → Actions → Delete Model**. Check the path, then choose **Delete Model** to confirm.
+
+Only the local model file is deleted. Its linked Pages remain as unlinked drafts; editing them won't recreate the file. Unsaved or stale edits to the model block deletion. Review any `ref()` calls, tests, or properties YAML that still name it. DataPug doesn't run dbt or drop a table or view.
+
 ## Create a data test or unit test
 
 **To find failing rows:**

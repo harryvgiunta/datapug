@@ -1098,17 +1098,17 @@ class Session:
             self._workspace_revision += 1
 
     @contextmanager
-    def guard_dbt_move(self, home: str, source: str, destination: str) -> Iterator[None]:
-        """Serialize the file move and its nested save with other workspace writers."""
+    def guard_dbt_files(self, home: str, *paths: str) -> Iterator[None]:
+        """Serialize a reviewed file change and its nested save with other workspace writers."""
         with self._workspace_write_lock, ExitStack() as guard:
             with self._workspace_lock:
                 pages = self.workspace["pages"]
             try:
-                guard.enter_context(self._workspace.guard_file_move(home, source, destination, pages))
+                guard.enter_context(self._workspace.guard_project_files(home, paths, pages))
             except ValueError as exc:
                 raise DbtError(str(exc)) from None
             except OSError:
-                raise DbtError("Could not lock or read the workspace. Nothing was moved.") from None
+                raise DbtError("Could not lock or read the workspace. No project files were changed.") from None
             yield
 
     def flush_workspace(self) -> None:

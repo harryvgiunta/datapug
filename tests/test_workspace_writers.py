@@ -201,32 +201,32 @@ def test_file_move_guard_refuses_unseen_link_at_either_endpoint(tmp_path, endpoi
     # Advancing a private writer's generation does not mean it has seen the other page.
     mover.save_workspace(explorer_tab="dbt")
     with pytest.raises(ValueError, match="linked page"):
-        with mover.guard_dbt_move(home, old, new):
+        with mover.guard_dbt_files(home, old, new):
             pytest.fail("an unseen linked page must block before the file move")
     reopened = _pages(Session(data_dir=tmp_path).workspace)["unseen"]
     assert (reopened["dbt_file"]["path"], reopened["document"]) == (endpoint, "unsaved work")
 
 
-def test_file_move_guard_checks_durable_draft_and_ignores_unrelated_edits(tmp_path):
+@pytest.mark.parametrize("paths", [("models/old.sql",), ("models/old.sql", "models/new.sql")], ids=["delete", "move"])
+def test_file_guard_checks_durable_draft_and_ignores_unrelated_edits(tmp_path, paths):
     setup, _ = _two_pages(tmp_path)
-    old, new = "models/old.sql", "models/new.sql"
-    link = {"project_dir": str(tmp_path), "path": old, "revision": ""}
+    link = {"project_dir": str(tmp_path), "path": paths[0], "revision": ""}
     setup.save_workspace(dbt_file=link)
-    mover, other = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
-    other.save_workspace(document_id="a", document="unrelated draft")
-    with mover.guard_dbt_move(str(tmp_path), old, new):
+    reviewer, other = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
+    other.save_workspace(document_id="a", document="unrelated draft", dbt_file={**link, "path": "models/other.sql"})
+    with reviewer.guard_dbt_files(str(tmp_path), *paths):
         pass  # This update is not an endpoint conflict.
     other.save_workspace(document_id="b", document="dirty linked draft")
     with pytest.raises(ValueError, match="linked page"):
-        with mover.guard_dbt_move(str(tmp_path), old, new):
-            pytest.fail("an unseen draft on a known link must block the move")
+        with reviewer.guard_dbt_files(str(tmp_path), *paths):
+            pytest.fail("an unseen draft on a reviewed file must block the change")
 
 
 def test_guard_keeps_ownership_across_reentrant_save_and_releases_on_failure(tmp_path, monkeypatch):
     mover, other = _two_pages(tmp_path)
     monkeypatch.setattr(other._workspace, "_lock_timeout", 0.0)
     with pytest.raises(RuntimeError, match="move aborted"):
-        with mover.guard_dbt_move(str(tmp_path), "models/old.sql", "models/new.sql"):
+        with mover.guard_dbt_files(str(tmp_path), "models/old.sql", "models/new.sql"):
             mover.save_workspace(explorer_tab="dbt")
             with pytest.raises(ValueError, match="busy"):
                 other.save_workspace(document_id="a", document="waiting draft")
@@ -242,7 +242,7 @@ def test_stale_linked_edit_after_move_keeps_canonical_path_and_reuses_unlinked_d
     link = {"project_dir": home, "path": old, "revision": "a" * 64}
     setup.save_workspace(document_id="model", document="authored", dbt_file=link, open_pages=["model"])
     mover, stale = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
-    with mover.guard_dbt_move(home, old, new):
+    with mover.guard_dbt_files(home, old, new):
         mover.save_workspace(dbt_file={**link, "path": new})
     stale.save_workspace(explorer_tab="dbt")
     stale.save_workspace(document="draft from the stale editor")
@@ -269,7 +269,7 @@ def test_file_move_guard_preserves_corrupt_external_workspace(tmp_path):
     mover, _ = _two_pages(tmp_path)
     mover._workspace.path.write_bytes(b"invalid workspace")
     with pytest.raises(ValueError, match="repair"):
-        with mover.guard_dbt_move(str(tmp_path), "models/old.sql", "models/new.sql"):
+        with mover.guard_dbt_files(str(tmp_path), "models/old.sql", "models/new.sql"):
             pytest.fail("a corrupt workspace must block the move")
     assert mover._workspace.path.read_bytes() == b"invalid workspace"
 
@@ -281,7 +281,7 @@ def test_changes_staged_during_move_recovery_never_republish_stale_path(tmp_path
     new = {**old, "path": "models/new.sql"}
     setup.save_workspace(dbt_file=old)
     mover, stale = Session(data_dir=tmp_path), Session(data_dir=tmp_path)
-    with mover.guard_dbt_move(str(tmp_path), old["path"], new["path"]):
+    with mover.guard_dbt_files(str(tmp_path), old["path"], new["path"]):
         mover.save_workspace(dbt_file=new)
     save = stale._workspace.save
 

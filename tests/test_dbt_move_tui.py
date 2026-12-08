@@ -300,7 +300,7 @@ async def test_typing_after_another_session_moves_the_open_file_stays_unlinked(t
         mover = workspace(tmp_path)
         project_files = DbtFiles(root)
         move = plan_file_move(project_files, old, new)
-        with mover.guard_dbt_move(str(root), old, new):
+        with mover.guard_dbt_files(str(root), old, new):
             saved = apply_file_move(project_files, move)
             mover.save_workspace(dbt_file={"project_dir": str(root), "path": new, "revision": saved.revision})
         app.editor.insert("-- kept\n", (0, 0))

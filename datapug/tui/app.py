@@ -9,7 +9,7 @@ import asyncio
 import json
 import os
 from time import monotonic
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -73,9 +73,9 @@ from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen, DbtMoveScreen,
-                  DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice, DbtRunOptions,
-                  DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
+from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteModelScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen,
+                  DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice,
+                  DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
@@ -834,12 +834,12 @@ class DataPugApp(App):
         elif not message and not self._closing and (notice := self.session.take_workspace_notice()):
             if self._dbt_file:
                 workspace = self.session.workspace
-                current = self._active_page().get("dbt_file", {})
+                current = self._active_page()
                 recovered = next((page for page in workspace["pages"] if page["id"] == workspace["document_id"]), {})
-                if (current.get("project_dir") == self._dbt_file["project_dir"]
-                        and current.get("path") != self._dbt_file["path"]
+                if (current and current.get("dbt_file", {}).get("path") != self._dbt_file["path"]
+                        and recovered.get("id") != self._document_identity
                         and recovered.get("source") == self._workspace_key and "dbt_file" not in recovered):
-                    # The durable move won. Continue typing in the store's unlinked recovery.
+                    # The durable move or deletion won. Keep typing in the unlinked recovery.
                     if self._document_identity in self._open_pages:
                         self._open_pages.remove(self._document_identity)
                     self._document_identity = recovered["id"]
@@ -3237,6 +3237,8 @@ class DataPugApp(App):
                 yield "dbt-inline-toggle", f"Inline Git diff: {state}", True, self.action_inline_git_diff
             if self.is_dbt_model(link["path"]):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
+                yield "dbt-delete-model", "Delete Model…", not busy and not self.runs.busy, (
+                    lambda: self.action_dbt_delete_model(link["path"]))
             if sql:
                 yield "dbt-inspect", "Inspect", True, self.action_dbt_inspect
                 if not self.editor.read_only:
@@ -4585,11 +4587,21 @@ class DataPugApp(App):
         if (self._closing or not self.session.dbt_enabled or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; review the move again.")
-        with self.session.guard_dbt_move(home, move.source, move.destination):
+        with self.session.guard_dbt_files(home, move.source, move.destination):
             saved = apply_file_move(DbtFiles(home), move, dirty=self._dbt_rename_dirty(home),
                                     occupied=self._dbt_open_paths(home))
             return self._finish_dbt_paths(home, {Path(move.source): (move.destination, saved)},
                                           f"Moved {move.source} → {move.destination} · nothing executed")
+
+    def action_dbt_delete_model(self, path: str | None = None) -> None:
+        if not self._dbt_action_allowed("Delete model") or not self._finish_yaml_edit():
+            return
+        home = self.session.dbt_project_dir
+        if not home or self._dbt_home != home:
+            self._set_status("Open this workspace's dbt project first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtDeleteModelScreen(self, home, path))
 
     def action_dbt_rename(self) -> None:
         if (not self.session.dbt_enabled or self._modal_open() or self.function_mode
@@ -4622,17 +4634,24 @@ class DataPugApp(App):
         status = f"Renamed {plan.old_name} → {plan.new_name} · {len(saved)} file(s) · nothing executed"
         self._finish_dbt_paths(home, updates, status)
 
-    def _finish_dbt_paths(self, home: str, updates: dict[Path, tuple[str, DbtFile]], status: str) -> str:
-        """Retarget linked pages before the next autosave can see an old filename."""
+    def _finish_dbt_paths(self, home: str, updates: Mapping[Path, tuple[str | None, DbtFile]], status: str) -> str:
+        """Retarget or detach linked pages before autosave can see an old filename."""
         self._mark_dbt_compile_stale(home)
         self.runs.invalidate(home)
         pages = []
+        detached = set()
         for item in self.session.workspace["pages"]:
             page = dict(item)
             link = page.get("dbt_file", {})
             if link.get("project_dir") == home and (change := updates.get(Path(link["path"]))) is not None:
                 destination, content = change
                 converted = page.pop("dbt_views", None)
+                if destination is None:
+                    detached.add(page["id"])
+                    del page["dbt_file"]
+                    page.update(document=content.text, title=page["title"] or link["path"], pinned=False)
+                    pages.append(page)
+                    continue
                 page.update(document=content.text, dbt_file={**link, "path": destination, "revision": content.revision})
                 if page["id"] == self._document_identity:
                     self.palette.close()
@@ -4646,6 +4665,10 @@ class DataPugApp(App):
                 # Retain both representations: stale SQL must not become an ordinary runnable page.
                 page["dbt_views"] = {**views, "artifact_key": "stale"}
             pages.append(page)
+        if detached:
+            self._open_pages = [key for key in self._open_pages if key not in detached]
+            if self._document_identity in detached:
+                self._close_page_tab(self._document_identity)
         self._capture_workspace()
         stored = self.save_workspace(pages=pages, **self._workspace_snapshot)
         self.ai_panel.target_changed()
