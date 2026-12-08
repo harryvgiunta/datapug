@@ -34,13 +34,18 @@ class AddSourceModal(ModalScreen):
 
     def __init__(self, session, *, profile: dict | None = None, backend: str | None = None,
                  templates: dict[str, dict] | None = None, edit: bool = False, pagila: bool = False,
-                 **kwargs) -> None:
+                 fixed_target: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
         if pagila and (backend not in (None, "postgres") or profile is not None or templates or edit):
             raise ValueError("The Pagila preset requires a new PostgreSQL connection.")
         self._pagila = pagila
         self._initial_profile = dict(profile) if profile else None
+        self._fixed_target = fixed_target
+        if fixed_target:
+            if profile is None:
+                raise ValueError("A saved connection is required.")
+            backend = self._backend_for(profile)
         self._backend = "postgres" if pagila else backend
         self._templates = templates or {}
         self._edit = edit
@@ -54,7 +59,7 @@ class AddSourceModal(ModalScreen):
         self._remember_choices: dict[str, bool] = {}
         self._clone_id = uuid4().hex if self._templates and not edit else ""
         self._profile_identities: dict[str, dict[str, str]] = {}
-        self._offer_profiles = not (self._templates or pagila)
+        self._offer_profiles = not (self._templates or pagila or fixed_target)
         self._postgres_profiles = list(session.postgres_profiles) if self._offer_profiles else []
         self._d1_profiles = list(session.d1_profiles) if self._offer_profiles else []
         self._built: tuple[tuple[str, ...], DataSource] | None = None
@@ -164,9 +169,16 @@ class AddSourceModal(ModalScreen):
             with self.prevent(Input.Changed, Select.Changed, Checkbox.Changed):
                 self._fill_profile(self._initial_profile)
             self._reconnect_fields = None if self._credentials_missing else self._fields()
-        self._show_backend(focus=not self._templates)
+            if self._fixed_target:
+                for field in self.query(Input).results(Input):
+                    if not field.password:
+                        field.disabled = True
+                self.query_one("#postgres-sslmode", Select).disabled = True
+        self._show_backend(focus=not (self._templates or self._fixed_target))
         if self._templates:
             self.query_one("#source-template", Select).focus()
+        elif self._fixed_target:
+            self.query_one("#add", Button).focus()
         self._observed_fields = self._fields()
         if self._credentials_missing:
             self._missing_credentials_message()

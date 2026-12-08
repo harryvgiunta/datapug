@@ -12,11 +12,14 @@ from textual.widgets import Button, Checkbox, Input, OptionList, Select
 from datapug.ai import client
 from datapug.dbt import DbtError, DbtProject
 from datapug.dbt_setup import SetupInput, plan_scaffold, write_scaffold
+from datapug.engine import close_source
+from datapug.sql import relation_name
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
-from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_NAME
+from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME
+from tests.test_setup_guide_tui import activate
 
 
 @pytest.mark.parametrize("name", ["source", "ref", "adapter", "invocation_id"])
@@ -154,3 +157,68 @@ def test_create_d1_project_keeps_secure_credentials_out_of_advice_and_files(
     restored = Session(data_dir=state)
     assert restored.dbt_enabled and restored.dbt_project_dir == str(root) and restored.dialect == "sqlite"
     assert restored.ai_usage()["utility"]["accepts"] == 1
+
+
+def test_create_project_from_saved_d1_without_switching_workspace_before_create(
+    tmp_path, parquet_source, d1_source, d1_harness, credential_backend,
+):
+    root = tmp_path / "analytics"
+    state = tmp_path / "state"
+    # A cloned workspace can point at the same remote database with its own drafts and login.
+    d1_source.workspace_id = "ac" * 16
+    saved = Session({s.id: s for s in (parquet_source, d1_source)}, data_dir=state)
+    key = saved.source_key(d1_source.id)
+    saved.save_workspace(document="SELECT label FROM data", source=saved.source_key(), dialect="duckdb")
+    session = Session({parquet_source.id: parquet_source}, data_dir=state)
+    app = DataPugApp(session)
+
+    async def scenario():
+        requests = len(d1_harness.requests)
+        async with app.run_test(size=(110, 38)) as pilot:
+            app.action_new_dbt_project()
+            await pilot.pause()
+            wizard = app.screen
+            wizard.query_one("#dbt-setup-target", Select).value = "d1"
+            wizard.query_one("#dbt-setup-directory", Input).value = str(root)
+            wizard.query_one("#dbt-setup-name", Input).value = "analytics"
+            await activate(app, pilot, "#dbt-setup-next")
+            assert wizard.query_one("#dbt-setup-source", Select).value == key
+            assert wizard.query_one("#dbt-setup-relation", Select).disabled
+            for cancel in (True, False):
+                await activate(app, pilot, "#dbt-setup-reconnect")
+                form = app.screen
+                assert isinstance(form, AddSourceModal)
+                database = form.query_one("#d1-database", Input)
+                token = form.query_one("#d1-token", Input)
+                assert database.value == DATABASE_ID and database.disabled
+                assert token.password and not token.value and token.has_focus
+                assert not form.query_one("#remember-credentials", Checkbox).value
+                assert len(d1_harness.requests) == requests
+                if cancel:
+                    await pilot.press("escape")
+                    assert app.screen is wizard and session.source is parquet_source and not root.exists()
+                else:
+                    token.value = API_TOKEN
+                    await activate(app, pilot, "#add")
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+            assert app.screen is wizard and session.source is parquet_source
+            selected = wizard.query_one("#dbt-setup-source", Select).value
+            assert session.source_connected(selected) and session.source_key(selected) == key
+            assert not wizard.query_one("#dbt-setup-reconnect", Button).display
+            assert wizard.query_one("#dbt-setup-relation", Select).value == relation_name("records")
+            requests = len(d1_harness.requests)
+            await activate(app, pilot, "#dbt-setup-next")
+            assert wizard.stage == 3 and not root.exists()
+            await activate(app, pilot, "#dbt-setup-create")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert session.source_key() == key and session.dbt_project_dir == str(root)
+            assert (root / "models" / "sources.yml").is_file() and not session.history
+            assert len(d1_harness.requests) == requests and not credential_backend.values
+        close_source(session.source)
+        restored = Session(data_dir=state)
+        assert restored.source_key() == key and restored.dbt_project_dir == str(root)
+        assert not restored.workspace["source_workspaces"][parquet_source.connection_key].get("dbt_project_dir")
+
+    asyncio.run(scenario())

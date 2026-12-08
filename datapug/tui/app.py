@@ -79,7 +79,7 @@ from .dbt import (DBTScreen, DbtCreateScreen, DbtDepsScreen, DbtExplorer, DbtMod
 from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
-from .destinations import ProjectConnectionScreen, ProtectionScreen
+from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .editing import CursorPosition, adjust_sql_indent
 from .editor_tools import FindBar, format_editor
@@ -97,7 +97,7 @@ from .query_toolbar import DbtModelRun, QueryActions, QueryToolbar, RunMode, Wor
 from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .runs import RunsPanel
-from .session import ExplainQueryError, RunOutcome, Session, project_bookmark
+from .session import ConnectionEditError, ExplainQueryError, RunOutcome, Session, project_bookmark
 from .settings import AIProviderScreen, CompletionKeyScreen, DefaultRowsScreen, SettingsScreen, binding_tooltip
 from .setup_guide import ExampleProject, GuidePageName, SetupGuide
 from .fn import FnEditor, FnExplorer
@@ -2822,6 +2822,30 @@ class DataPugApp(App):
 
         self.push_screen(SetupGuide(self), closed)
 
+    def use_setup_source(self, source_id: str, use: Callable[[DataSource], None]) -> None:
+        """Reuse an open handle or confirm a reconnect before changing the wizard's source."""
+        if self._closing or self.refuse_busy("Use existing data source"):
+            return
+        if self.session.source_connected(source_id):
+            use(self.session.sources[source_id])
+            return
+        try:
+            profile = self.session.setup_reconnect_profile(source_id)
+        except ConnectionEditError as exc:
+            self.notify(str(exc), severity="warning")
+            return
+
+        def connected(source: DataSource | None) -> None:
+            if source is None:
+                return
+            if self._closing:
+                release_source(source)
+                return
+            self._source_added(source, activate=False)
+            use(source)
+
+        self.push_screen(AddSourceModal(self.session, profile=profile, fixed_target=True), connected)
+
     def open_setup_action(self, action: str, refresh: Callable[[], None]) -> None:
         """Keep the current step underneath its normal source, project or settings form."""
         guide = self.screen
@@ -2851,6 +2875,18 @@ class DataPugApp(App):
 
         if action in {"postgres", "d1", "parquet"}:
             connect(action)
+        elif action == "existing-source":
+            choices = self.session.setup_source_options()
+            if choices:
+                def selected(source: DataSource) -> None:
+                    self.select_source(source.id)
+                    resumed()
+
+                def chosen(source_id: str | None) -> None:
+                    if source_id is not None and self.screen is guide:
+                        self.use_setup_source(source_id, selected)
+
+                self.push_screen(SetupSourceScreen(choices, self.session.active_id), chosen)
         elif action == "example":
             self.action_example_project()
         elif action == "page-name" and not self.function_mode and self._dbt_file is None:

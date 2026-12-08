@@ -15,7 +15,7 @@ Open a checkout or create a starter project, choose where dbt runs, and review p
 ## Create a starter project
 
 1. Choose **Settings → Workspace Settings → New dbt Project with AI**. You don't need to enable dbt first. Pick PostgreSQL, DuckDB for local Parquet, or remote Cloudflare D1 for SQLite SQL.
-2. Enter a project name and an empty directory, or a new directory under an existing parent. Reuse a connected source or open the secure connection form, then select the upstream table, view, or Parquet input. Enter credentials only in secure forms; **Remember** uses your OS keyring.
+2. Enter a project name and an empty directory, or a new directory under an existing parent. Pick an existing data source for the target, or choose **Add a new data source**. If the source is disconnected, choose **Connect selected source** and confirm its prefilled connection form. Then select the upstream table, view, or Parquet input. **Remember** stores credentials in your OS keyring.
 3. Choose what the models should prioritize and whether the input should always have rows. The configured AI provider receives only those two choices and the target type, not names, paths, connection details, or data. Accept its suggestions for views, tables, and starter tests, or choose your own settings without AI.
 4. Choose **Create** to write starter models, tests, and setup guidance, link the workspace, and open the project's `README.md`. This does not overwrite files or run dbt.
 

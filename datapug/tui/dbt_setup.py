@@ -81,8 +81,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         self._checkout = checkout_replica() if example == "sqlite" else None
         self._creating = False
         self.stage = 1
-        self.target = next((key for key, value in TARGETS.items() if value.source_kind == self.session.source.kind),
-                           "postgres")
+        self.target = "d1" if self.session.dialect == "sqlite" else self.session.dialect
         self._written_home: str | None = None
         self.advice: SetupAdvice | None = None
         self._advice_snapshot: tuple | None = None
@@ -130,12 +129,12 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 with Vertical(id="dbt-setup-step-2"):
                     yield Static("2 / 3 · Which source should the starter models read?")
                     yield Static("", id="dbt-setup-source-help", markup=False)
-                    yield Static("Reuse a connected source or open the secure connection form. Enter passwords and "
-                                 "tokens only in that form; its Remember option uses the OS keyring. Adding a "
-                                 "source is separate from creating the project.")
+                    yield Static("Choose an existing source or add a new one. Credentials stay in the secure "
+                                 "connection form; its Remember option uses the OS keyring.")
                     yield Label("Link the project to this DataPug source")
-                    yield Select([], prompt="Connect a matching source", id="dbt-setup-source")
-                    yield Button("Open secure source form", id="dbt-setup-connect", compact=True)
+                    yield Select([], prompt="Choose a data source", id="dbt-setup-source")
+                    yield Button("Connect selected source", id="dbt-setup-reconnect", compact=True)
+                    yield Button("Add a new data source", id="dbt-setup-connect", compact=True)
                     yield Label("Upstream table, view or local Parquet input")
                     yield Select([], prompt="Choose the input", id="dbt-setup-relation")
                     with Vertical(id="dbt-setup-custom"):
@@ -198,9 +197,8 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
     def _sources(self, preferred: str = "") -> None:
         picker = self.query_one("#dbt-setup-source", Select)
         preferred = preferred or self._value("source") or self.session.active_id
-        options = {source.id: Content(source.display) for source in self.session.sources.values()
-                   if source.kind == TARGETS[self.target].source_kind and self.session.source_connected(source.id)}
-        picker.set_options((label, key) for key, label in options.items())
+        options = self.session.setup_source_options(TARGETS[self.target].source_kind)
+        picker.set_options((Content(label), key) for key, label in options.items())
         picker.value = preferred if preferred in options else next(iter(options), Select.NULL)
         self._refresh_relations()
 
@@ -208,7 +206,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         source = self.session.sources.get(self._value("source"))
         if (source is None or source.kind != TARGETS[self.target].source_kind
                 or not self.session.source_connected(source.id)):
-            raise DbtError("Connect or select a source for this target first.")
+            raise DbtError("Connect the selected source or add a new data source first.")
         return source
 
     @on(Select.Changed, "#dbt-setup-source")
@@ -219,6 +217,10 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
     def _refresh_relations(self) -> None:
         picker = self.query_one("#dbt-setup-relation", Select)
         previous = picker.value
+        source_id = self._value("source")
+        offline = bool(source_id) and not self.session.source_connected(source_id)
+        self.query_one("#dbt-setup-reconnect", Button).display = offline
+        picker.disabled = not source_id or offline
         try:
             source = self._selected_source()
         except DbtError:
@@ -252,6 +254,16 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
             return entry
         raise DbtError("Choose a relation or enter the exact upstream table name and schema.")
 
+    def _source_ready(self, source: DataSource) -> None:
+        if self.is_mounted and self.stage == 2:
+            self._sources(source.id)
+            self._message("")
+
+    @on(Button.Pressed, "#dbt-setup-reconnect")
+    def _reconnect(self) -> None:
+        if self.stage == 2 and (source_id := self._value("source")):
+            self.ide.use_setup_source(source_id, self._source_ready)
+
     @on(Button.Pressed, "#dbt-setup-connect")
     def _connect(self) -> None:
         if self.stage != 2 or self.ide.refuse_busy("Connect a dbt source"):
@@ -260,9 +272,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         def added(source: DataSource | None) -> None:
             if source is not None:
                 self.ide._source_added(source, activate=False)
-                if self.is_mounted and self.stage == 2:
-                    self._sources(source.id)
-                    self._message("")
+                self._source_ready(source)
 
         backend = "parquet" if self.target == "duckdb" else self.target
         self.app.push_screen(AddSourceModal(self.session, backend=backend), added)

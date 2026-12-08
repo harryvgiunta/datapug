@@ -1550,6 +1550,26 @@ class Session:
     def source_options(self) -> list[tuple[str, str]]:
         return [(label, source_id) for label, source_id, _ in self._source_choices()]
 
+    def setup_source_options(self, kind: str | None = None) -> dict[str, str]:
+        """Live handles and saved native workspaces, without opening any of them."""
+        options = {source.id: source.display for source in self.sources.values()
+                   if (kind is None or source.kind == kind) and self.source_connected(source.id)}
+        live_keys = {self.source_key(source_id) for source_id in options}
+        for key, template in self.connection_templates().items():
+            if key not in live_keys and (kind is None or template["kind"] == kind):
+                options[key] = f"{template['display']} · disconnected"
+        return options
+
+    def setup_reconnect_profile(self, source_id: str) -> dict:
+        key = self.source_key(source_id)
+        profile, remember = self.connection_edit_profile(key)
+        target, scope = split_workspace_key(key)
+        if scope:
+            profile["workspace_id"] = scope
+        if _profile_target(profile) != target:
+            profile["workspace_key"] = key
+        return {**profile, "remember": remember}
+
     def remove_project_bookmark(self, key: str) -> None:
         """Remove an inactive project from the picker, retaining files and source-scoped drafts."""
         if not key.startswith("dbt:") or key == self.source_key():

@@ -33,6 +33,7 @@ _GUIDE_COMMANDS = [
 # All actions open the same controls used by the IDE. The guide owns no draft.
 _STEPS = (
     ("Data source", (
+        ("existing-source", "Use existing data source"),
         ("postgres", "Connect PostgreSQL"), ("d1", "Connect Cloudflare D1"),
         ("parquet", "Open local Parquet"),
         ("example", "Choose example project"),
@@ -222,8 +223,9 @@ class SetupGuide(ModalScreen[str]):
             return f"{session.source.display} (no native source)"
         if not session.source_connected():
             return "Disconnected"
-        return {"postgres-live": "PostgreSQL connected", "d1-live": "Cloudflare D1 connected",
-                "parquet": "Local Parquet open"}.get(session.source.kind, "Native source connected")
+        state = {"postgres-live": "PostgreSQL connected", "d1-live": "Cloudflare D1 connected",
+                 "parquet": "Local Parquet open"}[session.source.kind]
+        return f"{session.source.display} · {state}"
 
     def _workspace_state(self) -> str:
         session = self.ide.session
@@ -294,6 +296,8 @@ class SetupGuide(ModalScreen[str]):
         note.display = bool(description)
         self.query_one("#guide-state", Static).update(state)
         visible = {f"guide-{action}" for action, _ in actions}
+        if step == 0 and not session.setup_source_options():
+            visible.remove("guide-existing-source")
         for button in self.query(".guide-action").results(Button):
             button.display = button.id in visible
         if step == 2:
