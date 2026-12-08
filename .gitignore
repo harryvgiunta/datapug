@@ -6,6 +6,7 @@ __pycache__/
 .env
 .env.*
 .datapug/
+/.wrangler/cache/
 # Keep private state left by earlier checkouts ignored too.
 .p*tui/
 /memory.json*
