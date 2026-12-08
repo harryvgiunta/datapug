@@ -1103,15 +1103,14 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         relations = tuple(r for r in relations if not r.outer)[:1]
     join_target, join_left = None, ()
     source_tail = "after_from"
-    on_target = None
+    join_condition_started = False
     visible_sources = [s for s in scope.sources if tokens[s.start].start < offset]
     if clause in {"on", "using"} and visible_sources:
         join_target = visible_sources[-1].relation
-        on_target = join_target
         join_left = _join_left(visible_sources[:-1], visible_sources[-1].join_group)
         relations = _merge(join_left + (join_target,), tuple(r for r in relations if r.outer), dialect)
-        if clause == "on" and anchor + 1 < scope.hi and tokens[anchor + 1].start < qualifier_start:
-            join_target = None  # Don't propose a whole FK predicate as an operand of another.
+        join_condition_started = (clause == "on" and anchor + 1 < scope.hi
+                                  and tokens[anchor + 1].start < qualifier_start)
     elif clause == "join" and model.conditioned_join(scope, anchor):
         source_tail = "after_join"
         preceding = [s for s in visible_sources if s.start < anchor]
@@ -1254,7 +1253,7 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                 and (suffix is None or suffix.start >= offset and (
                     suffix.text in {",", ")", ";"} or model.upper(field_stop) in _STOP))):
             predicate_field = model.resolve(begin, field_stop, relations)
-            if infer_join_keys and on_target is not None and predicate_field is None:
+            if infer_join_keys and raw_clause == "on" and join_target is not None and predicate_field is None:
                 _, equal = model.identifier(begin, field_stop)
                 if equal > begin and equal < field_stop and tokens[equal].text == "=":
                     left = model.resolve(begin, equal, relations)
@@ -1262,14 +1261,12 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                     # Never offer a cast for part of an arithmetic expression.
                     if left and (right or equal + 1 == field_stop or previous == equal):
                         join_equality = (left, right, tokens[field_stop - 1].end)
-                        join_target = on_target
             if predicate_field is None and raw_clause == "having":
                 name, opening = model.identifier(begin, field_stop)
                 if name and opening < field_stop and model.pairs.get(opening) == field_stop - 1:
                     predicate_field = model.expression(begin, field_stop, relations)
             if predicate_field is not None:
                 clause, start, end, token, qualifier, quote = "predicate_operator", offset, offset, "", "", ""
-                join_target = on_target
     conflict_table = None
     if dialect == "postgres" and not blocked:
         if slot := _catalog_slot(model, scope, previous):
@@ -1348,8 +1345,6 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
             if value_field is not None and sign_start is not None:
                 start = sign_start
                 token = document[start:offset]
-    if value_field is not None and raw_clause == "on":
-        join_target = on_target
     if literal and value_field is not None:
         blocked = False
     used: list[str] = []
@@ -1394,4 +1389,5 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    tuple(projected), predicate_field, value_operator,
                    projection_unbound, projection_source_start, join_equality, start in scope.editable_stars,
                    projection_after_comma=(clause == "select" and not containing and array_open is None
-                                           and previous > anchor and tokens[previous].text == ","))
+                                           and previous > anchor and tokens[previous].text == ","),
+                   join_condition_started=join_condition_started)

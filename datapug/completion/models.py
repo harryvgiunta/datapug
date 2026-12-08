@@ -76,6 +76,8 @@ class Context:
     # True only for a standalone projection star with a known ordered input.
     editable_star: bool = False
     projection_after_comma: bool = False
+    # The active join still owns its operands after a whole-predicate edit stops being legal.
+    join_condition_started: bool = False
 
 
 @dataclass(frozen=True)

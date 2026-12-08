@@ -157,7 +157,38 @@ def test_join_cast_edits_work_through_typed_equality(index, suffix):
     sql = base + suffix
     schema = SchemaContext((TableDef('local_input', columns=(ColumnDef('model_key', 'text'),)),))
     result = at(index, sql, schema)
-    assert applied(sql, result, result.items[0]) == base + ' ON a.model_key = m.model_key::text'
+    if suffix == ' ON |':
+        assert result.items[0].insert == 'm.'
+        edit = next(item for item in result.items if item.kind == 'join')
+    else:
+        edit = result.items[0]
+    assert applied(sql, result, edit) == base + ' ON a.model_key = m.model_key::text'
+
+
+@pytest.mark.parametrize('operand', ['', 'true AND '])
+def test_join_operand_prefers_current_ref_without_overriding_a_qualifier(index, operand):
+    head = ("SELECT * FROM first_input z_base LEFT JOIN prior_input a_old ON true "
+            "LEFT JOIN {{ ref('model') }} AS zz_new ON " + operand)
+    tail = ' LEFT JOIN first_input a_future ON true'
+    schema = SchemaContext((table('first_input', 'model_key'), table('prior_input', 'model_key')))
+    for marked, edit in [('|', 'zz_new.'), ('zz|', 'zz_new.'), ('mo|', 'zz_new.model_key'),
+                         ('a_old.mo|', 'a_old.model_key'), ('zz|.model_key', 'zz_new.model_key')]:
+        sql = head + marked + tail
+        result = at(index, sql, schema)
+        assert applied(sql, result, result.items[0]) == head + edit + tail
+        assert not any('a_future' in item.insert for item in result.items)
+
+
+@pytest.mark.parametrize('base_type, winner', [('int4', 'z_base'), ('text', 'b_prior'), ('', 'b_prior')])
+@pytest.mark.parametrize('operand', ['zz_new.model_key|', 'zz_new.model_key = |', 'zz_new.model_key = mo|'])
+def test_chosen_key_prefers_exact_type_then_from_order(index, base_type, winner, operand):
+    sql = ("SELECT * FROM first_input z_base LEFT JOIN prior b_prior ON true LEFT JOIN prior a_later ON true "
+           "LEFT JOIN {{ ref('model') }} AS zz_new ON " + operand)
+    schema = SchemaContext((TableDef('first_input', columns=(ColumnDef('model_key', base_type),)),
+                            table('prior', 'model_key', 'other_int')))
+    result = at(index, sql, schema)
+    assert applied(sql, result, result.items[0]) == sql[:sql.rindex(' ON ')] + (
+        f' ON zz_new.model_key = {winner}.model_key')
 
 
 @pytest.mark.parametrize(('dialect', 'dtype', 'cast'), [('postgres', 'varchar(12)', '::integer'),
