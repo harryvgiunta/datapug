@@ -103,8 +103,8 @@ protected_changes is explicitly planned.
 New SQL must explicitly project columns, not SELECT *. Declare drops/renames and grain changes, with
 downstream impact and incremental full-refresh/backfill warnings. A failed batch stages nothing; correct
 the identified edit and resubmit the batch without replanning unless the contract changes. No final SQL fence is needed.
-Review/Apply never runs SQL or dbt. Validation and error-driven repairs need separate execution permission
-and normal review. Repair only planned files, preserve evidence and output contracts, at most three rounds.
+Apply saves files. Only the user's configured post-apply hooks may run dbt afterward. Do not ask for
+verification or choose hooks. Repair only planned files through normal review, at most three rounds.
 If validation remains unsuccessful, report exact pending/failed checks without claiming readiness.
 """
 
@@ -753,7 +753,7 @@ class DbtWorkflow:
             rows.extend(f"\n**{cell(file.name or file.path)} warning:** {cell(warning)}" for warning in file.warnings)
             if file.drops or file.renames or file.grain_change:
                 rows.append(f"\nBreaking contract: drops={file.drops}, renames={file.renames}, grain_change={file.grain_change}.")
-        rows.append("\nRead-only evidence only. Apply saves reviewed files; it does not execute dbt or SQL.")
+        rows.append("\nApply saves the reviewed files. Only hooks enabled in AI Settings run afterward.")
         return "\n".join(rows)
 
     def _view(self, path: str, drafts: dict[str, DbtDraft]) -> DbtFile:
@@ -1265,7 +1265,8 @@ class DbtWorkflow:
                     rows.append(f"\n{file.name}: renamed columns: " + ", ".join(f"{old} → {new}" for old, new in file.renames) + ".")
                 if file.grain_change:
                     rows.append(f"\n{file.name}: grain changed; planned grain: {file.grain}.")
-        rows.append(f"\nParse: {statuses.get('parse', 'not-run')}; build: {statuses.get('build', 'not-run')}. "
+        rows.append(f"\nParse: {statuses.get('parse', 'not-run')}; list: {statuses.get('list', 'not-run')}; "
+                    f"build: {statuses.get('build', 'not-run')}. "
                     "Validation columns describe the selected model scope, including downstream compilation; "
                     "a scope failure does not mean every listed file failed.")
         return "\n".join(rows)

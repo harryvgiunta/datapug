@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles, file_revision
+from datapug.dbt_preferences import DBT_EXECUTION_HOOKS, POST_AI_HOOKS
 from datapug.dbt_run import (DbtRun, DbtRunResult, _check_execution_project,
                              prepare_dbt_models, select_dbt_models)
 
@@ -129,14 +130,17 @@ async def _execute_guarded(run: DbtRun, guard: Callable[[], None], progress: Cal
 
 
 async def validate_workflow(session: Session, source_id: str, home: str, model_paths: tuple[str, ...], *,
-                            brownfield: bool, build: bool, current: Callable[[], bool],
+                            brownfield: bool, hooks: tuple[str, ...], current: Callable[[], bool],
                             progress: Callable[[str], None], timeout: float = 120) -> WorkflowValidation:
-    """Parse, compile changed models (+ descendants for brownfield), optionally build only changed models.
-
-    The caller must obtain explicit execution approval, and its current guard must
-    bind that approval to its request, published bundle, target settings and runtime.
-    """
-    statuses = dict.fromkeys(("parse", "compile", "build", "run", "test"), "not-run")
+    """Run only the configured hooks, binding each invocation to this request and saved target."""
+    statuses = dict.fromkeys(("parse", *POST_AI_HOOKS), "not-run")
+    if (not isinstance(hooks, tuple) or len(hooks) > len(POST_AI_HOOKS)
+            or any(not isinstance(hook, str) or hook not in POST_AI_HOOKS for hook in hooks)
+            or len(set(hooks)) != len(hooks)):
+        return WorkflowValidation(False, statuses, "Invalid Post AI Code Assistance Hooks; nothing was run.", False)
+    if not hooks:
+        return WorkflowValidation(True, statuses, "Files saved; no dbt hooks configured.", False)
+    executes_queries = not DBT_EXECUTION_HOOKS.isdisjoint(hooks)
     stage = "parse"
     source = session.sources.get(source_id)
     connection = source.con if source is not None else None
@@ -156,15 +160,17 @@ async def validate_workflow(session: Session, source_id: str, home: str, model_p
         if (session.dbt_runtime_path != runtime or _environment_revision() != environment
                 or settings is not None and session.dbt_target_settings(home, source_id) != settings):
             raise _Stopped("Validation stopped: the approved dbt target, runtime or environment changed.")
-        if build and not session.ai_allow_query_execution:
-            raise _Stopped("Build denied: AI query execution is disabled. No execution permission was granted by this workflow.")
+        if not session.ai_test_queries:
+            raise _Stopped("dbt hooks denied: Test AI Queries is disabled.")
+        if executes_queries and not session.ai_allow_query_execution:
+            raise _Stopped("dbt hooks denied: AI query execution is disabled.")
         if _page_inputs(session, home) != pages:
             raise _Stopped("Validation stopped: a linked dbt draft changed after approval.")
         if plan is not None:
             session.check_dbt_dispatch(plan.target)
 
     try:
-        if not math.isfinite(timeout) or timeout <= 0:
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise _Stopped("Validation requires a finite positive timeout.")
         guard()
         settings = session.dbt_target_settings(home, source_id)
@@ -184,45 +190,36 @@ async def validate_workflow(session: Session, source_id: str, home: str, model_p
                     feedback = _feedback(stage, parsed)
                     return WorkflowValidation(False, statuses, feedback, _repairable(feedback))
                 statuses[stage] = "passed"
-                stage = "compile"
-                guard()
-                compiled = await asyncio.to_thread(select_dbt_models, plan, parsed, downstream=brownfield)
-                guard()
-                built = None
-                if build:
-                    built = await asyncio.to_thread(select_dbt_models, plan, parsed, command="build")
+                for stage in hooks:
                     guard()
-                for command, run in (("compile", compiled), ("build", built)):
-                    if run is None:
-                        continue
-                    stage = command
+                    run = await asyncio.to_thread(select_dbt_models, plan, parsed, command=stage,
+                                                  downstream=stage == "compile" and brownfield)
+                    # Keep parse evidence intact, and never consume another hook's artifacts.
+                    run = replace(run, artifact_dir=root / stage / "target", log_dir=root / stage / "logs")
                     await asyncio.to_thread(_dirty_pages, session, home)
                     guard()
-                    progress("Compiling changed models and downstream models…" if stage == "compile" and brownfield
-                             else "Compiling changed models…" if stage == "compile" else "Building changed models and their tests…")
+                    progress(f"Running dbt {stage} for the saved model selection…")
                     result = await _execute_guarded(run, guard, progress)
-                    good = (result.exit_code == 0 and bool(result.artifact_revision)
-                            and all(node.status in {"success", "pass", "warn"} for node in result.nodes))
-                    statuses[stage] = "passed" if good else "failed"
-                    if stage == "build":
-                        models = [node for node in result.nodes if node.unique_id.startswith("model.")]
-                        tests = [node for node in result.nodes if node.unique_id.startswith(("test.", "unit_test."))]
-                        if models:
-                            statuses["run"] = "passed" if all(node.status == "success" for node in models) else "failed"
-                        if tests:
-                            statuses["test"] = ("failed" if any(node.status not in {"pass", "success", "warn"} for node in tests)
-                                                else "warn" if any(node.status == "warn" for node in tests) else "passed")
-                    if not good:
+                    verified = result.listed_ids if stage == "list" else result.artifact_revision
+                    if (result.exit_code or not verified or any(
+                            node.status != "success" if node.unique_id.startswith("model.")
+                            else node.status not in {"success", "pass", "warn"} for node in result.nodes)):
+                        statuses[stage] = "failed"
                         feedback = _feedback(stage, result)
                         return WorkflowValidation(False, statuses, feedback, _repairable(feedback))
+                    if not result.nodes and stage == "test":
+                        statuses[stage] = "no-matching-tests"
+                    elif not result.nodes and stage in {"run", "build"}:
+                        statuses[stage] = "no-models-run"
+                    else:
+                        statuses[stage] = "warn" if any(node.status == "warn" for node in result.nodes) else "passed"
                 guard()
                 await asyncio.to_thread(_dirty_pages, session, home)
                 guard()
-                await asyncio.to_thread(_check_execution_project, built or compiled)
+                await asyncio.to_thread(_check_execution_project, plan)
                 guard()
-        return WorkflowValidation(True, statuses, "Fresh parse and scoped compile verified. " +
-                                  ("Changed-model build verified; test status reflects actual results." if build else
-                                   "Build, model execution and tests were not run."), False)
+        return WorkflowValidation(True, statuses, "Scoped dbt hooks completed: " + ", ".join(
+            f"{hook} ({statuses[hook]})" for hook in hooks) + ".", False)
     except TimeoutError:
         statuses[stage] = "timeout"
         return WorkflowValidation(False, statuses, "Validation timed out; the dbt process tree was cancelled and reaped.", False)

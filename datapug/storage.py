@@ -21,7 +21,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from datapug.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from datapug.credentials import CredentialError, CredentialVault
-from datapug.dbt_preferences import DbtPreferences
+from datapug.dbt_preferences import DbtPreferences, POST_AI_HOOKS
 from datapug.formatting import normalize_formatting_profiles
 from datapug.keybindings import completion_keymap
 from datapug.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key
@@ -203,6 +203,7 @@ def _settings(value: object) -> dict:
         "ai_allow_schema_refreshes": True,
         "ai_test_queries": True,
         "ai_allow_query_execution": False,
+        "ai_post_hooks": [],
         "ai_completion": False,
         "ai_providers": [],
         "ai_active_provider": "",
@@ -230,6 +231,12 @@ def _settings(value: object) -> dict:
     for field in ("ai_allow_sample_data", "ai_allow_schema_refreshes", "ai_test_queries", "ai_allow_query_execution", "ai_completion"):
         if type(document[field]) is not bool:
             raise ValueError(f"{field} must be a boolean")
+    hooks = document["ai_post_hooks"]
+    if (type(hooks) not in (list, tuple) or len(hooks) > len(POST_AI_HOOKS)
+            or any(type(hook) is not str or hook not in POST_AI_HOOKS for hook in hooks)
+            or len(set(hooks)) != len(hooks)):
+        raise ValueError(f"ai_post_hooks must be an ordered list of distinct commands from: {', '.join(POST_AI_HOOKS)}.")
+    document["ai_post_hooks"] = list(hooks)
     if type(document["value_cache_enabled"]) is not bool:
         raise ValueError("Cache column values must be a boolean.")
     if type(document["value_cache_limit"]) is not int or not 1 <= document["value_cache_limit"] <= 10_000:

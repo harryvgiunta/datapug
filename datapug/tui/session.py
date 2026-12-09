@@ -779,6 +779,11 @@ class Session:
         return self._settings.document["ai_allow_query_execution"]
 
     @property
+    def ai_post_hooks(self) -> tuple[str, ...]:
+        """Ordered dbt commands to request after AI file publication; empty means save only."""
+        return tuple(self._settings.document["ai_post_hooks"])
+
+    @property
     def ai_completion(self) -> bool:
         """Whether typing pauses may request provider SQL completion proposals."""
         return self._settings.document["ai_completion"]
@@ -844,11 +849,11 @@ class Session:
     def _save_provider_settings(self, document: dict) -> None:
         before = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
         shared = self.ai_allow_schema_refreshes
-        execution = self.ai_test_queries, self.ai_allow_query_execution
+        execution = self.ai_test_queries, self.ai_allow_query_execution, self.ai_post_hooks
         self._settings.save(document)
         if shared != self.ai_allow_schema_refreshes:
             self.ai_schema_permission_revision += 1
-        if execution != (self.ai_test_queries, self.ai_allow_query_execution):
+        if execution != (self.ai_test_queries, self.ai_allow_query_execution, self.ai_post_hooks):
             self.ai_execution_permission_revision += 1
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
@@ -918,6 +923,7 @@ class Session:
         ai_allow_schema_refreshes: bool | None = None,
         ai_test_queries: bool | None = None,
         ai_allow_query_execution: bool | None = None,
+        ai_post_hooks: tuple[str, ...] | list[str] | EllipsisType = ...,
         ai_completion: bool | None = None,
         pane_sizes: dict[str, int] | None = None,
         value_cache_enabled: bool | None = None,
@@ -989,6 +995,8 @@ class Session:
             document["ai_test_queries"] = ai_test_queries
         if ai_allow_query_execution is not None:
             document["ai_allow_query_execution"] = ai_allow_query_execution
+        if ai_post_hooks is not ...:
+            document["ai_post_hooks"] = ai_post_hooks
         if ai_completion is not None:
             document["ai_completion"] = ai_completion
         if value_cache_enabled is not None:
