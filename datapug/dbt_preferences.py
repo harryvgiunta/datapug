@@ -1,5 +1,8 @@
-"""Source-workspace preferences for models generated in dbt chat."""
+"""Preferences for AI-assisted dbt workflows."""
 from dataclasses import dataclass
+
+POST_AI_HOOKS = ("list", "compile", "run", "build", "test")
+DBT_EXECUTION_HOOKS = frozenset({"run", "build", "test"})
 
 
 @dataclass(frozen=True)

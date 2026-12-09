@@ -294,6 +294,29 @@ def test_auto_complete_settings_default_and_round_trip(tmp_path):
         assert path.read_bytes() == saved
 
 
+def test_post_hooks_restore_order_without_rewriting_legacy_settings(tmp_path):
+    from datapug.tui.session import Session
+
+    path = tmp_path / "settings.json"
+    original = b'{"version":3,"ai_providers":[],"ai_test_queries":true}'
+    path.write_bytes(original)
+    session = Session(data_dir=tmp_path)
+    assert session.ai_post_hooks == () and path.read_bytes() == original
+    hooks = ["test", "list", "compile"]
+    session.update_settings(ai_post_hooks=hooks)
+    hooks.reverse()
+    saved = path.read_bytes()
+    assert json.loads(saved)["ai_post_hooks"] == ["test", "list", "compile"]
+    assert session.ai_post_hooks == Session(data_dir=tmp_path).ai_post_hooks == ("test", "list", "compile")
+    for invalid in (None, False, "list", {"test"}, {"compile": True}, ["run", "run"], ["build --full-refresh"],
+                    ["run; echo hello"], ["seed"], ["COMPILE"], [1], [["run"]]):
+        with pytest.raises(ValueError, match="ai_post_hooks"):
+            session.update_settings(ai_post_hooks=invalid)
+        assert path.read_bytes() == saved and session.ai_post_hooks == ("test", "list", "compile")
+    session.update_settings(ai_post_hooks=())
+    assert Session(data_dir=tmp_path).ai_post_hooks == ()
+
+
 def test_formatting_profiles_accept_older_settings_and_reject_invalid_or_stale_saves(tmp_path):
     path = tmp_path / "settings.json"
     before = b'{"version":3,"ai_providers":[],"default_rows":23}'

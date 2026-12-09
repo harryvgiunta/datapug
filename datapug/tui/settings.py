@@ -24,6 +24,7 @@ from datapug.ai import client as ai_client
 from datapug.ai.client import AIConfig
 from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
 from datapug.credentials import CredentialError
+from datapug.dbt_preferences import POST_AI_HOOKS
 from datapug.keybindings import key_identity, key_label, validate_completion_key
 from datapug.storage import MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
@@ -59,6 +60,8 @@ _UPDATE_CHOICES = (
     ("notify", "Updates: Check and notify"),
     ("auto", "Updates: Automatically install after normal exit"),
 )
+
+_POST_HOOKS_LABEL = "Post AI Code Assistance Hooks"
 
 # Model section, stored preference, default choice, opted-in choice.
 _MODEL_SECTIONS = (
@@ -137,6 +140,7 @@ def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
         ("default rows", DefaultRowsScreen.BINDINGS),
         ("value cache limit", ValueCacheLimitScreen.BINDINGS),
         ("AI provider", AIProviderScreen.BINDINGS),
+        ("post AI hooks", PostAIHooksScreen.BINDINGS),
         # Only what the framework still answers to: `IdeScreen` drops Textual's
         # tab/shift+tab focus keys, so listing them would be a lie.
         ("textual", TextualApp.BINDINGS),
@@ -255,7 +259,7 @@ class SettingsScreen(ModalScreen[None]):
                   "Run read-only test queries opts into bounded execution instead; reads can still be expensive. "
                   "PostgreSQL plans may expose schema details and literals. Result samples require Allow Sample Data. "
                   "Sample records per read limits fetched rows. Request timeout caps checks and plans at 30 seconds. "
-                  "Automatically applied edits can create and update dbt project files as one change. They never run SQL or dbt or save functions. "
+                  "Automatically applied edits can create and update dbt project files. After publication, only opted-in dbt hooks may run. "
                   "AI completion while typing sends the current SQL window and permitted cached schema after an idle pause; "
                   "it never samples rows or auto-applies; SQL literals may contain sensitive data. F4 or Ctrl+Shift+Space requests it manually. "
                   "Disabling reads does not remove data already shared in chat.",
@@ -388,6 +392,7 @@ class SettingsScreen(ModalScreen[None]):
                     "off · offline validation only", "ai-test-queries"),
                 Row("Run read-only test queries", "on · execute when testing" if self.session.ai_allow_query_execution else
                     "off · plan only", "ai-query-execution"),
+                Row(_POST_HOOKS_LABEL, " → ".join(self.session.ai_post_hooks) or "Save files only", "ai-post-hooks"),
                 Row("Automatically Apply AI Edits", "on · includes dbt project files" if self.session.ai_auto_accept else
                     "off · review and Apply manually", "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
@@ -496,6 +501,9 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(ai_test_queries=not self.session.ai_test_queries)
         elif row.action == "ai-query-execution":
             self.ide.update_settings(ai_allow_query_execution=not self.session.ai_allow_query_execution)
+        elif row.action == "ai-post-hooks":
+            self.app.push_screen(PostAIHooksScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
         elif row.action == "value-cache":
             self.ide.update_settings(value_cache_enabled=not self.session.value_cache_enabled)
         elif row.action == "clear-values":
@@ -673,6 +681,95 @@ class CompletionKeyScreen(ModalScreen[None]):
             self.dismiss(None)
 
     @on(Button.Pressed, "#completion-key-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class PostAIHooksScreen(ModalScreen[None]):
+    """Edit the order locally; only Save changes the durable configuration."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel"),
+                Binding("shift+up", "move(-1)", "Move hook earlier"),
+                Binding("shift+down", "move(1)", "Move hook later")]
+    DEFAULT_CSS = """
+    PostAIHooksScreen { align: center middle; background: $background; }
+    #post-hooks { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #post-hooks Static { height: auto; margin-bottom: 1; }
+    #post-hooks-list { height: 7; }
+    #post-hooks Horizontal { height: auto; }
+    #post-hooks Button { min-width: 10; margin-right: 1; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+        self.hooks = list(ide.session.ai_post_hooks)
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="post-hooks"):
+            yield Static(_POST_HOOKS_LABEL)
+            yield Static("After files are saved, selected dbt commands run in numbered order. "
+                         "With none selected, files are saved without running dbt.")
+            yield Static("All hooks require Test AI Queries. Compile can execute project macros. "
+                         "Run, build and test can affect the warehouse and also require Run read-only test queries. "
+                         "Protected targets stay blocked.")
+            choices = OptionList(id="post-hooks-list")
+            choices.tooltip = "Enter or click to select or deselect a command"
+            yield choices
+            with Horizontal():
+                yield Button("↑ Earlier", id="post-hooks-earlier", tooltip="Move the selected hook earlier (Shift+Up)")
+                yield Button("↓ Later", id="post-hooks-later", tooltip="Move the selected hook later (Shift+Down)")
+                yield Button("Clear", id="post-hooks-clear", tooltip="Deselect all commands")
+            with Horizontal():
+                yield Button("Save", id="post-hooks-save", variant="primary")
+                yield Button("Cancel", id="post-hooks-cancel")
+
+    def on_mount(self) -> None:
+        self._draw_hooks()
+        self.query_one(OptionList).focus()
+
+    def _draw_hooks(self, highlight: str | None = None) -> None:
+        menu = self.query_one(OptionList)
+        menu.clear_options()
+        menu.add_options([Option(f"{i}.  dbt {hook}", id=hook) for i, hook in enumerate(self.hooks, 1)]
+                         + [Option(f"Off  dbt {hook}", id=hook) for hook in POST_AI_HOOKS if hook not in self.hooks])
+        menu.highlighted = menu.get_option_index(highlight) if highlight else 0
+
+    @on(OptionList.OptionSelected)
+    def _toggle(self, event: OptionList.OptionSelected) -> None:
+        hook = event.option.id
+        if hook in self.hooks:
+            self.hooks.remove(hook)
+        else:
+            self.hooks.append(hook)
+        self._draw_hooks(hook)
+
+    def action_move(self, delta: int) -> None:
+        index = self.query_one(OptionList).highlighted
+        if index is not None and index < len(self.hooks) and 0 <= index + delta < len(self.hooks):
+            hook = self.hooks.pop(index)
+            self.hooks.insert(index + delta, hook)
+            self._draw_hooks(hook)
+
+    @on(Button.Pressed, "#post-hooks-earlier")
+    def _earlier(self) -> None:
+        self.action_move(-1)
+
+    @on(Button.Pressed, "#post-hooks-later")
+    def _later(self) -> None:
+        self.action_move(1)
+
+    @on(Button.Pressed, "#post-hooks-clear")
+    def _clear(self) -> None:
+        self.hooks.clear()
+        self._draw_hooks()
+
+    @on(Button.Pressed, "#post-hooks-save")
+    def _save(self) -> None:
+        if self.ide.update_settings(ai_post_hooks=self.hooks):
+            self.dismiss(None)
+
+    @on(Button.Pressed, "#post-hooks-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 

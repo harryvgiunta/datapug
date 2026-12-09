@@ -1,16 +1,15 @@
-"""Explicit, request-local validation and repair after reviewed dbt file publication."""
+"""Run configured dbt hooks after a reviewed workflow is fully published."""
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from datapug.ai import client
-from datapug.ai.context import AIQuestion, AIQuestionOption
 from datapug.ai.dbt_workflow_run import validate_workflow
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
+from datapug.dbt_preferences import DBT_EXECUTION_HOOKS
 
 if TYPE_CHECKING:
     from datapug.ai.context import AIProposal
@@ -19,13 +18,10 @@ if TYPE_CHECKING:
 
 
 MAX_DBT_REPAIRS = 3
-_KEEP_FILES = "Keep files only"
-_COMPILE = "Parse and compile"
-_BUILD = "Parse, compile and build"
 
 
 class DbtWorkflowRun:
-    """Never persisted or resumed. File approval is not execution approval."""
+    """A request may use only the hook sequence enabled when its files were saved."""
 
     def __init__(self, manager: AIChats, chat: AIChat, context: DbtAIContext) -> None:
         self.manager, self.chat, self.context = manager, chat, context
@@ -34,7 +30,9 @@ class DbtWorkflowRun:
         self.runtime = manager.session.dbt_runtime_path
         self.target = None
         self.project_revision: str | None = None
-        self.mode: str | None = None
+        self.hooks = manager.session.ai_post_hooks
+        self.permission_revision = manager.session.ai_execution_permission_revision
+        self.destination_revision = manager.app._destination_request
         self.repairs = 0
         self.config = replace(manager.session.ai_config, **{
             name: value for name in ("thinking_level", "reasoning_effort")
@@ -43,10 +41,30 @@ class DbtWorkflowRun:
 
     def start(self, proposal: AIProposal) -> None:
         chat = self.chat
+        try:
+            self.context.workflow.publication_complete(proposal)
+            self.context._published.clear()  # Repairs start from the fully published baseline.
+        except DbtError as exc:
+            chat.status = "error"
+            self._summary({}, f"Files retained. {exc}")
+            return
+        except OSError:
+            chat.status = "error"
+            self._summary({}, "Files retained. Could not read the saved dbt project to finish the review.")
+            return
+        if not self.hooks:
+            self._summary({}, "Files saved. No dbt hooks ran.")
+            return
+        if not self.manager.session.ai_test_queries:
+            self._summary({}, "Files saved. No dbt hooks ran: Test AI Queries is disabled.")
+            return
+        if not DBT_EXECUTION_HOOKS.isdisjoint(self.hooks) and not self.manager.session.ai_allow_query_execution:
+            self._summary({}, "Files saved. No dbt hooks ran: run, build and test require Run read-only test queries.")
+            return
         chat.status = "working"
-        chat.status_text = "Files saved · preparing scoped dbt validation"
+        chat.status_text = "Files saved · preparing dbt hooks: " + " → ".join(self.hooks)
         chat.worker = self.manager.app.run_worker(
-            partial(self._run, proposal), name="dbt workflow validation", group=f"ai-{chat.id}",
+            self._run, name="dbt workflow hooks", group=f"ai-{chat.id}",
             exclusive=False, exit_on_error=False,
         )
         self.manager.changed(chat)
@@ -56,8 +74,9 @@ class DbtWorkflowRun:
         if (chat.context is not context or manager._mutation_guard(chat, self.generation, background=True) is not None
                 or context._workspace_error() is not None
                 or manager.session.dbt_target_settings(context.yaml.home, context.source_id) != self.settings
+                or manager.app._destination_request != self.destination_revision
                 or manager.session.dbt_runtime_path != self.runtime
-                or self.mode in {_COMPILE, _BUILD} and not manager.session.ai_test_queries):
+                or manager.session.ai_execution_permission_revision != self.permission_revision):
             return False
         try:
             context.ensure_request_grants()
@@ -72,7 +91,7 @@ class DbtWorkflowRun:
 
     def _guard(self) -> None:
         if not self._current():
-            raise DbtError("The workflow target, provider or settings changed. Files remain saved; validation stopped.")
+            raise DbtError("The workflow target, provider or settings changed; dbt hooks stopped.")
         self.context.ensure_request_grants()
 
     def _progress(self, message: str) -> None:
@@ -88,71 +107,46 @@ class DbtWorkflowRun:
         summary = self.context.workflow.summary(statuses)
         self.chat.transcript += "DataPug: " + message + "\n\n" + summary + "\n\n"
         self.chat.messages.append({"role": "assistant", "content":
-                                   "DataPug verification receipt:\n" + message + "\n" + summary})
+                                   "DataPug workflow receipt:\n" + message + "\n" + summary})
 
-    async def _permission(self) -> str:
+    def _bind_target(self) -> None:
         project = DbtFiles(self.context.yaml.home)
         self.project_revision = project.read("dbt_project.yml").revision
         self.target = self.settings.resolve(project.root, project.config)
         if self.target is None:
-            raise DbtError("Files saved. Select a dbt profile and target before running validation.")
+            raise DbtError("Select a dbt profile and target before running hooks.")
+        if self.target != self.manager.app._destination_target:
+            raise DbtError("The selected dbt target changed; hooks stopped. Refresh the workspace target.")
         self.manager.session.check_dbt_dispatch(self.target)
-        options = [AIQuestionOption(_KEEP_FILES, "Do not execute dbt; keep the reviewed file changes."),
-                   AIQuestionOption(_COMPILE, "Parse, then compile changed models and downstream dependents for updates.")]
-        if self.manager.session.ai_allow_query_execution:
-            options.append(AIQuestionOption(_BUILD, "Also materialize the changed models and run their dbt tests."))
-        answer = await self.manager._ask_user(self.chat, self.generation, AIQuestion(
-            f"Files are saved. Run scoped dbt verification on {self.target.destination}? "
-            "dbt compile can execute project macros; build can write data and run hooks. "
-            f"This permission covers this workflow and at most {MAX_DBT_REPAIRS} repair validations only. "
-            "It is not restored after restart.", tuple(options), 0,
-        ))
-        self._guard()
-        return answer if answer in {option.label for option in options} else _KEEP_FILES
 
-    async def _run(self, proposal: AIProposal) -> None:
+    async def _run(self) -> None:
         manager, chat, context = self.manager, self.chat, self.context
         review_ready = False
-        statuses = dict.fromkeys(("parse", "compile", "build", "run", "test"), "not run")
+        statuses: dict[str, str] = {}
         try:
             self._guard()
-            context.workflow.publication_complete(proposal)
-            context._published.clear()  # A later repair starts at the complete, newly published baseline.
-            if not manager.session.ai_test_queries:
-                chat.status = "idle"
-                self._summary(statuses, "Files saved. dbt validation not run: Test AI Queries is disabled.")
-                return
-            if self.mode is None:
-                self.mode = await self._permission()
-            if self.mode == _KEEP_FILES:
-                chat.status = "idle"
-                self._summary(statuses, "Files saved. dbt validation declined; no dbt command was run.")
-                return
-            self._guard()
             await manager._await_context_lane(chat, self.generation)
+            self._guard()
             if manager.session.busy:
-                raise DbtError("Files saved. Another operation is running; dbt validation was not started.")
+                raise DbtError("Another operation is running; dbt hooks were not started.")
+            self._bind_target()
+            self._progress(f"dbt hooks on {self.target.destination}: " + " → ".join(self.hooks))
             manager.session.busy = "AI dbt workflow validation running"
             try:
                 result = await validate_workflow(
                     manager.session, context.source_id, context.yaml.home, context.workflow.model_paths,
-                    brownfield=context.workflow.brownfield, build=self.mode == _BUILD,
+                    brownfield=context.workflow.brownfield, hooks=self.hooks,
                     current=self._current, progress=self._progress,
                 )
             finally:
                 if manager.session.busy == "AI dbt workflow validation running":
                     manager.session.busy = ""
-            self._guard()
             statuses = result.statuses
+            self._guard()
             if result.success:
                 chat.status = "idle"
-                message = "dbt workflow verified. Parse and scoped compile passed. "
-                if self.mode == _BUILD:
-                    message += "; ".join(f"{name}: {statuses.get(name, 'not-run').replace('-', ' ')}"
-                                         for name in ("build", "run", "test")) + "."
-                else:
-                    message += "Build, model execution and tests were not run."
-                self._summary(statuses, message)
+                receipt = "; ".join(f"{hook}: {statuses[hook].replace('-', ' ')}" for hook in self.hooks)
+                self._summary(statuses, f"Files saved. dbt hooks completed: {receipt}.")
                 return
             if not result.retryable or self.repairs >= MAX_DBT_REPAIRS:
                 chat.status = "error"
@@ -185,7 +179,7 @@ class DbtWorkflowRun:
             review_ready = chat.validation_error is None
             chat.status = "idle" if review_ready else "error"
             chat.status_text = chat.validation_error or (
-                "dbt repair ready for review. Applying the full repair resumes the authorized scoped verification.")
+                "dbt repair ready for review. Applying the full repair repeats the configured hooks.")
         except asyncio.CancelledError:
             if self.generation == chat.generation:
                 chat.status = "cancelled"
