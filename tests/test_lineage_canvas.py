@@ -547,3 +547,89 @@ async def test_lineage_search_and_selector_suggest_sources_models_tests_and_colu
         assert not canvas.query_one('#lineage-close', Button).disabled
         await pilot.click('#lineage-close')
         assert len(app.action_events) == before + 2 and app.action_events[-1][1] == 'close'
+
+
+@async_test
+async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp_path):
+    from math import floor
+
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(180, 40)) as pilot:
+        canvas = app.canvas
+        view = canvas.view
+        await pilot.pause()
+        view.action_fit()
+        await pilot.pause()
+
+        raw_orders = next(k for k, node in graph.nodes.items() if node.kind == 'source')
+        stg_orders = key(graph.index, 'stg_orders')
+        int_orders = key(graph.index, 'int_orders')
+        fct_orders = key(graph.index, 'fct_orders')
+        peer_orders = key(graph.index, 'peer_orders')
+
+        pred_style = view.get_component_rich_style('dag-pred-edge')
+        succ_style = view.get_component_rich_style('dag-succ-edge')
+        muted_style = view.get_component_rich_style('dag-muted')
+        assert len({pred_style, succ_style, muted_style}) == 3
+
+        def edge_midpoint_cell(source: str, target: str):
+            cubics = next(c for s, t, c, traced in canvas._routes if (s, t, traced) == (source, target, False))
+            cubic = cubics[len(cubics) // 2]
+            wx = (cubic.x0 + 3 * cubic.x1 + 3 * cubic.x2 + cubic.x3) / 8
+            wy = (cubic.y0 + 3 * cubic.y1 + 3 * cubic.y2 + cubic.y3) / 8
+            sx, sy = view.world_to_screen(wx, wy)
+            cx, cy = floor(sx), floor(sy)
+            strip = view.render_line(cy)
+            col = 0
+            for segment in strip:
+                for ch in segment.text:
+                    if col == cx:
+                        return ch, segment.style
+                    col += 1
+            raise AssertionError(f'cell ({cx}, {cy}) out of bounds')
+
+        def click_card_coords(node_key: str, *, row_offset: float = 0.5):
+            box = canvas.graph_layout.boxes[node_key]
+            sx, sy = view.world_to_screen(box.x + 3, box.y + row_offset)
+            return int(sx), int(sy)
+
+        # Click int_orders: predecessor stg->int highlighted as pred, successor int->fct as succ, others muted.
+        await pilot.click('#lineage-dag', offset=click_card_coords(int_orders))
+        await pilot.pause()
+        assert canvas.focused_key == int_orders
+
+        ch_pred, st_pred = edge_midpoint_cell(stg_orders, int_orders)
+        ch_succ, st_succ = edge_midpoint_cell(int_orders, fct_orders)
+        ch_other_up, st_other_up = edge_midpoint_cell(raw_orders, stg_orders)
+        ch_other_sib, st_other_sib = edge_midpoint_cell(stg_orders, peer_orders)
+        assert '\u2800' < ch_pred <= '\u28ff' and st_pred == pred_style
+        assert '\u2800' < ch_succ <= '\u28ff' and st_succ == succ_style
+        assert '\u2800' < ch_other_up <= '\u28ff' and st_other_up == muted_style
+        assert '\u2800' < ch_other_sib <= '\u28ff' and st_other_sib == muted_style
+
+        # Click stg_orders: raw->stg becomes pred, both stg->int and stg->peer become succ, int->fct becomes muted.
+        await pilot.click('#lineage-dag', offset=click_card_coords(stg_orders))
+        await pilot.pause()
+        assert canvas.focused_key == stg_orders
+
+        assert edge_midpoint_cell(raw_orders, stg_orders)[1] == pred_style
+        assert edge_midpoint_cell(stg_orders, int_orders)[1] == succ_style
+        assert edge_midpoint_cell(stg_orders, peer_orders)[1] == succ_style
+        assert edge_midpoint_cell(int_orders, fct_orders)[1] == muted_style
+
+        # With Columns ON and an active column trace, clicking a card border clears the trace and highlights pred/succ lines.
+        canvas.show_trace(stg_orders, 'id')
+        await pilot.pause()
+        assert canvas.trace is not None
+        view.action_fit()
+        await pilot.pause()
+        camera_before = (view.camera_x, view.camera_y)
+        await pilot.click('#lineage-dag', offset=click_card_coords(int_orders, row_offset=0.5))
+        await pilot.pause()
+        assert canvas.focused_key == int_orders
+        assert canvas.trace is None
+        assert (view.camera_x, view.camera_y) == camera_before
+        assert edge_midpoint_cell(stg_orders, int_orders)[1] == pred_style
+        assert edge_midpoint_cell(int_orders, fct_orders)[1] == succ_style
+        assert edge_midpoint_cell(stg_orders, peer_orders)[1] == muted_style

@@ -240,6 +240,8 @@ class LineageWorkspace:
                 self.canvas.focus_view()
                 self.ide._set_status(f'Traced {node.display_name}.{matched_col} in Lineage')
                 return True
+            if self.canvas.trace is not None:
+                self.canvas.clear_trace(center=False)
             self.canvas.focus_node(key, center=True)
             self.focus_node(key)
             self.canvas.focus_view()
@@ -247,6 +249,8 @@ class LineageWorkspace:
             self.canvas.update_status(message)
             self.ide._set_status(message)
             return True
+        if self.canvas.trace is not None:
+            self.canvas.clear_trace(center=False)
         self.canvas.focus_node(key, center=True)
         self.focus_node(key)
         self.canvas.update_status(f'Focused {node.display_name}')

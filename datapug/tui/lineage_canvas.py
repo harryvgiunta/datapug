@@ -249,7 +249,8 @@ class _HopBar(Widget, can_focus=True):
 
 class DagView(Widget, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
-    COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-trace', 'dag-trace-edge',
+    COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
+                         'dag-trace', 'dag-trace-edge',
                          'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test'}
     DEFAULT_CSS = """
     DagView { height: 1fr; min-height: 3; background: $surface; }
@@ -257,6 +258,8 @@ class DagView(Widget, can_focus=True):
     DagView .dag-focus { color: $primary; text-style: bold; }
     DagView .dag-muted { color: $text-muted; text-style: dim; }
     DagView .dag-edge { color: $text-muted; }
+    DagView .dag-pred-edge { color: $success; text-style: bold; }
+    DagView .dag-succ-edge { color: $warning; text-style: bold; }
     DagView .dag-trace { color: $text; text-style: bold underline; }
     DagView .dag-trace-edge { color: $primary; text-style: bold; }
     DagView .dag-source { color: $success; }
@@ -489,6 +492,8 @@ class DagView(Widget, can_focus=True):
                 self.action_menu()
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
+            elif event.button == 1 and self.canvas.trace is not None:
+                self.canvas.clear_trace(center=False)
             event.stop()
 
     def _scroll(self, event: events.MouseEvent, dx: int, dy: int) -> None:
@@ -514,7 +519,8 @@ class DagView(Widget, can_focus=True):
 
     def render_line(self, y: int) -> Strip:
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
-        frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles)
+        frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
+                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace)
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -575,19 +581,45 @@ class DagView(Widget, can_focus=True):
             return left or right
 
         trace = self.canvas.trace
-        edge_style = self.get_component_rich_style('dag-muted' if trace else 'dag-edge')
+        focused = self.canvas.focused_key
+        has_focus = bool(not trace and focused)
+        edge_style = self.get_component_rich_style('dag-muted' if (trace or has_focus) else 'dag-edge')
         trace_style = self.get_component_rich_style('dag-trace')
         trace_edge_style = self.get_component_rich_style('dag-trace-edge')
+        pred_edge_style = self.get_component_rich_style('dag-pred-edge')
+        succ_edge_style = self.get_component_rich_style('dag-succ-edge')
         right, bottom = self.screen_to_world(width, height)
-        for (cubics, traced), (left, top, edge_right, edge_bottom) in zip(self.canvas._routes, self.canvas._route_bounds):
-            if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
-                continue
+        highlighted_routes: list[tuple[tuple, Style]] = []
+
+        def draw_route(cubics: tuple, route_style: Style) -> None:
             visible = False
             for cubic in cubics:
                 points = tuple(self.world_to_screen(x, y) for x, y in
                                ((cubic.x0, cubic.y0), (cubic.x1, cubic.y1), (cubic.x2, cubic.y2), (cubic.x3, cubic.y3)))
-                visible = curve(points, trace_edge_style if traced else edge_style) or visible
+                visible = curve(points, route_style) or visible
             self.rendered_edges += int(visible)
+
+        for (source, target, cubics, traced), (left, top, edge_right, edge_bottom) in zip(
+                self.canvas._routes, self.canvas._route_bounds):
+            if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
+                continue
+            highlight_style: Style | None = None
+            if trace:
+                if traced:
+                    highlight_style = trace_edge_style
+            elif has_focus:
+                if source == focused and target == focused:
+                    highlight_style = trace_edge_style
+                elif target == focused:
+                    highlight_style = pred_edge_style
+                elif source == focused:
+                    highlight_style = succ_edge_style
+            if highlight_style is not None:
+                highlighted_routes.append((cubics, highlight_style))
+            else:
+                draw_route(cubics, edge_style)
+        for cubics, route_style in highlighted_routes:
+            draw_route(cubics, route_style)
         for (x, y), (mask, style) in dots.items():
             chars[y][x], styles[y][x] = chr(0x2800 + mask), style
 
@@ -735,7 +767,7 @@ class LineageCanvas(Vertical):
         self.effective_expanded: frozenset[str] = frozenset()
         self._revealed: set[str] = set()
         self.graph_layout: GraphLayout | None = None
-        self._routes: list[tuple[tuple, bool]] = []
+        self._routes: list[tuple[str, str, tuple, bool]] = []
         self._route_bounds: list[tuple[float, float, float, float]] = []
         self._node_order: tuple[str, ...] = ()
         self._node_tops: tuple[float, ...] = ()
@@ -852,16 +884,18 @@ class LineageCanvas(Vertical):
         self.graph_layout = layout_graph(self.graph, self.visible_keys, self.effective_expanded)
         self._node_order = tuple(sorted(self.graph_layout.boxes, key=lambda key: (self.graph_layout.boxes[key].y, key)))
         self._node_tops = tuple(self.graph_layout.boxes[key].y for key in self._node_order)
-        self._routes = [(route_edge(self.graph_layout, source, target), False) for source, target in self.graph_layout.edges]
+        self._routes = [(source, target, route_edge(self.graph_layout, source, target), False)
+                        for source, target in self.graph_layout.edges]
         if self.trace:
             ports = {(key, column.name): position + 1.5 for key in traced
                      for position, column in enumerate(self.graph.node(key).columns)}
-            self._routes.extend((route_edge(self.graph_layout, edge.source_model, edge.target_model,
+            self._routes.extend((edge.source_model, edge.target_model,
+                                 route_edge(self.graph_layout, edge.source_model, edge.target_model,
                                             source_row=ports[edge.source_model, edge.source_col],
                                             target_row=ports[edge.target_model, edge.target_col]), True)
                                 for edge in self.trace.edges)
         self._route_bounds = []
-        for cubics, _ in self._routes:
+        for _, _, cubics, _ in self._routes:
             xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
             ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
             self._route_bounds.append((min(xs), min(ys), max(xs), max(ys)))
@@ -929,12 +963,13 @@ class LineageCanvas(Vertical):
         if changed and notify:
             self.post_message(self.TraceChanged(key, column))
 
-    def clear_trace(self, *, notify: bool = True) -> None:
+    def clear_trace(self, *, notify: bool = True, center: bool = True) -> None:
         changed = self.trace is not None or bool(self.selected_column)
         self.trace, self._trace_origin, self.selected_column = None, None, ''
         self._rebuild()
         self._sync_controls()
-        self.view.center_node(self.focused_key)
+        if center:
+            self.view.center_node(self.focused_key)
         if changed and notify:
             self.post_message(self.TraceChanged(self.focused_key))
 

@@ -1062,3 +1062,198 @@ async def test_background_chat_stages_but_cannot_save_or_auto_apply(session, mon
         await pilot.pause()
         assert app.ai_chats.apply(chat, panel)
         assert app.applied[0].body == "SELECT 7"
+
+
+@async_test
+async def test_ai_works_without_open_page_and_stays_open_across_page_switches(session, monkeypatch):
+    session.update_settings(ai_auto_accept=False, ai_test_queries=False)
+    seen_systems = []
+    replies = iter([
+        "```sql\nSELECT 42 AS answer\n```",
+        "That page looks good.",
+        '```sql\nSELECT 1 AS ok\n```\n```json\n{"kind":"function","original_name":null,"name":"always_one","description":"Returns one","parameters":[],"arguments":""}\n```',
+        "Legacy chat works without a page.",
+    ])
+
+    async def provider(config, messages, tools, callback, **kwargs):
+        seen_systems.append(messages[0]["content"])
+        answer = next(replies)
+        messages.append({"role": "assistant", "content": answer})
+        yield AIEvent("text", answer)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+    # Seed a legacy page-scoped workspace chat whose page no longer exists.
+    legacy_id = "legacy-chat-id"
+    session.save_chat(legacy_id, {
+        "target_key": json.dumps(["workspace", session.source_key(), "deleted-old-page"]),
+        "title": "Legacy chat", "messages": [], "transcript": "", "input": "", "turns": 0,
+        "visible": False, "selected": False, "closed": False, "status": "idle",
+        "status_text": "", "unread": False,
+    })
+
+    app = DataPugApp(session)
+    async with app.run_test(size=(150, 55)) as pilot:
+        # Close the default page so NO page is open.
+        app.action_close_dbt_file()
+        await pilot.pause()
+        assert app._document_identity == ""
+        assert app.editor.read_only
+
+        # Open AI assistant with no open page: never blocked by "Open a page before using the assistant."
+        app.action_ai()
+        await pilot.pause()
+        panel = app.ai_panel
+        assert panel.display
+        status = str(panel.query_one("#ai-status", Static).content)
+        assert "Open a page before using the assistant" not in status
+        assert not panel.query_one("#ai-send", Button).disabled
+        assert "none (workspace)" in str(panel.query_one("#ai-target", Static).content)
+
+        # Send a SQL request with no open page: proposal previews in #ai-proposal and Apply opens a new page.
+        panel.action_clear()
+        await pilot.pause()
+        chat = panel.chat
+        assert chat is not None
+        composer = panel.query_one("#ai-input", TextArea)
+        composer.load_text("Give me the answer")
+        panel.action_send()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert chat.status == "idle" and chat.proposal is not None, chat.status_text
+        assert "No editor page is currently open" in seen_systems[-1]
+        proposal_view = panel.query_one("#ai-proposal", TextArea)
+        assert proposal_view.display and "SELECT 42 AS answer" in proposal_view.text
+        assert not panel.query_one("#ai-apply", Button).disabled
+
+        assert await pilot.click("#ai-apply")
+        await pilot.pause()
+        first_page = app._document_identity
+        assert first_page != "" and app.editor.text == "SELECT 42 AS answer"
+        assert not session.history
+
+        # Switch to a new page: the exact same workspace chat stays open and receives the new page as extra context.
+        app.action_new_query()
+        await pilot.pause()
+        second_page = app._document_identity
+        assert second_page != first_page
+        app.editor.load_text("SELECT 99 AS second_ctx")
+        await pilot.pause()
+        assert panel.chat is chat
+        assert not panel.query_one("#ai-send", Button).disabled
+        assert "Saved chat for another target" not in str(panel.query_one("#ai-status", Static).content)
+        composer.load_text("Check this query")
+        panel.action_send()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "SELECT 99 AS second_ctx" in seen_systems[-1]
+        assert "optional extra context" in seen_systems[-1]
+
+        # Deleting a page never deletes the workspace AI chat.
+        app.delete_page(first_page)
+        await pilot.pause()
+        assert chat.id in app.ai_chats.chats
+
+        # Close remaining page and save a proposed function with NO page open.
+        app.action_close_dbt_file()
+        await pilot.pause()
+        assert app._document_identity == "" and panel.chat is chat
+        composer.load_text("Create a helper function")
+        panel.action_send()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not panel.query_one("#ai-apply", Button).disabled
+        assert await pilot.click("#ai-apply")
+        await pilot.pause()
+        assert "always_one" in session.functions_for()
+        assert app._document_identity == ""
+
+        # Legacy page-scoped chat opens and works without jumping pages or requiring its deleted page.
+        app.open_ai_chat(legacy_id)
+        await pilot.pause()
+        assert panel.chat_id == legacy_id and app._document_identity == ""
+        assert not panel.query_one("#ai-send", Button).disabled
+        composer.load_text("Continue legacy conversation")
+        panel.action_send()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.ai_chats.chats[legacy_id].status == "idle"
+        assert "Legacy chat works without a page." in app.ai_chats.chats[legacy_id].transcript
+
+
+@async_test
+async def test_ai_adopts_reconnected_source_mid_turn_and_source_menu_offers_reconnect(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from datapug.engine import DataSource
+    from datapug.tui.app import _SourceAction
+    from tests.test_dbt_exchange import project, put
+
+    home = project(tmp_path)
+    put(home, "models/orders.sql", "select 1 as id\n")
+    sources_yml = put(home, "models/sources.yml", "version: 2\nsources: []\n")
+
+    workspace_key = "postgres:127.0.0.1:5432/hr"
+    disconnected = DataSource(
+        id=workspace_key, display="hr · disconnected", doc="",
+        kind="disconnected", dialect="postgres",
+        connection_key="127.0.0.1:5432/hr", workspace_key=workspace_key,
+    )
+    session = Session({disconnected.id: disconnected}, data_dir=tmp_path / "reconnect-state")
+    session.update_settings(ai=AIConfig("https://provider.invalid/v1", "test", "test-only-key"),
+                            remember_ai_key=False, ai_auto_accept=False, ai_allow_schema_refreshes=True)
+
+    started, reconnected = asyncio.Event(), asyncio.Event()
+    tool_receipts = []
+
+    async def provider(config, messages, tools, callback, **kwargs):
+        started.set()
+        await asyncio.wait_for(reconnected.wait(), 5)
+        for table in ("flp", "emp_mentor", "exec_coaching"):
+            receipt = json.loads(await callback("stage_dbt_source", {"schema": "staging", "table": table}))
+            tool_receipts.append(receipt)
+        schema_receipt = json.loads(await callback("schema", {"query": "flp"}))
+        tool_receipts.append(schema_receipt)
+        answer = "Staged staging.flp, staging.emp_mentor, and staging.exec_coaching in models/sources.yml."
+        messages.append({"role": "assistant", "content": answer})
+        yield AIEvent("text", answer)
+
+    monkeypatch.setattr(client, "run_turn", provider)
+
+    app = DataPugApp(session)
+    async with app.run_test(size=(150, 55)) as pilot:
+        assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+        await pilot.pause()
+
+        # Disconnected active source offers explicit "Reconnect current source" in the source menu.
+        assert any(value is _SourceAction.RECONNECT for _, value in app._source_options())
+
+        # Start an AI dbt turn while disconnected, then finish reconnecting the exact same source mid-turn.
+        app.action_ai()
+        await pilot.pause()
+        composer = app.ai_panel.query_one("#ai-input", TextArea)
+        composer.load_text('Add "flp", "emp_mentor", "exec_coaching" from staging as sources')
+        app.ai_panel.action_send()
+        await asyncio.wait_for(started.wait(), 5)
+
+        live_source = DataSource(
+            id="hr-live", display="hr", doc="",
+            kind="postgres-live", dialect="postgres",
+            con=SimpleNamespace(closed=False, info=SimpleNamespace(transaction_status=0)),
+            connection_key="127.0.0.1:5432/hr", workspace_key=workspace_key,
+            datasets={'"staging"."flp"': {"rows": None, "columns": (ColumnDef("id", "integer"),)}},
+        )
+        app._source_added(live_source, activate=False)
+        reconnected.set()
+
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        chat = app.ai_panel.chat
+        assert chat is not None and chat.status == "idle", chat.status_text
+        assert all("error" not in r for r in tool_receipts), tool_receipts
+        assert tool_receipts[-1]["connected"] is True
+        assert chat.proposal is not None and not app.query_one("#ai-apply", Button).disabled
+        assert await pilot.click("#ai-apply")
+        await pilot.pause()
+        written = sources_yml.read_text(encoding="utf-8")
+        assert "flp" in written and "emp_mentor" in written and "exec_coaching" in written
+        assert not any(value is _SourceAction.RECONNECT for _, value in app._source_options())

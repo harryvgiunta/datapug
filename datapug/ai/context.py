@@ -314,17 +314,46 @@ class AIContext:
             return "Schema refreshes are disabled in AI settings."
         return None
 
+    def _source_current(self) -> bool:
+        """Check whether this context's source is current, adopting a same-target reconnect."""
+        live = self.session.sources.get(self.source_id)
+        if live is self.source:
+            return True
+        was_disconnected = (
+            self.source.kind == "disconnected"
+            or self.source.con is None
+            or getattr(self.source.con, "closed", False)
+        )
+        if not was_disconnected:
+            return False
+        candidate = self.session.sources.get(self.session.active_id)
+        if candidate is None or self.session.source_key(candidate.id) != self.source_key:
+            candidate = next(
+                (item for item in self.session.sources.values()
+                 if self.session.source_key(item.id) == self.source_key),
+                None,
+            )
+        if (candidate is not None
+                and candidate.dialect == self.source.dialect
+                and candidate.con is not None
+                and not getattr(candidate.con, "closed", False)):
+            self.source_id = candidate.id
+            self.source = candidate
+            return True
+        return False
+
     def ensure_request_grants(self) -> None:
         """Recheck permissions for data already present in this provider turn."""
-        if self._history_grant is not None and (self.session.sources.get(self.source_id) is not self.source
-                                                or self._read_permission_error("query_history")):
+        if not self._source_current():
+            raise AIError("The source changed; start a new chat.")
+        if self._history_grant is not None and self._read_permission_error("query_history"):
             raise AIError("Workspace query history access changed. Start a new chat.")
 
     def guard_result(self, name: str, result: str) -> str:
         """Check the live permission at publication, even after a clarification or retry."""
         error = self._read_permission_error(name)
         if name in {"schema", "sample_rows", "query_history", "test_query", "explain_query"}:
-            if self.session.sources.get(self.source_id) is not self.source:
+            if not self._source_current():
                 error = "The source changed; start a new chat."
         if error and name == "query_history":
             # Later assistant messages and tool arguments can quote the original SQL.
@@ -372,7 +401,7 @@ class AIContext:
             return "The proposal is empty."
         if len(text) > self._query_text_limit:
             return f"The proposal exceeds {self._query_text_limit:,} characters."
-        if self.session.sources.get(self.source_id) is not self.source:
+        if not self._source_current():
             return "The source changed; start a new chat."
         if self.parameters is not None:
             try:
@@ -451,7 +480,7 @@ class AIContext:
 
     def replacement_guard(self, proposal: AIProposal) -> str | None:
         """Cheap source/definition guards, safe to recheck while the UI redraws."""
-        if self.session.sources.get(self.source_id) is not self.source:
+        if not self._source_current():
             return "The source changed; start a new chat."
         if self._history_grant is not None and (error := self._read_permission_error("query_history")):
             return error
@@ -568,7 +597,7 @@ class AIContext:
             return {"error": "The recommended option must be a zero-based integer within the options."}
         if self._ask_user is None:
             return {"error": "Unknown or unavailable AI tool."}
-        if self.session.sources.get(self.source_id) is not self.source:
+        if not self._source_current():
             return {"error": "The source changed; start a new chat."}
         try:
             answer = await self._ask_user(AIQuestion(question.strip(), tuple(options), recommended))
@@ -621,7 +650,7 @@ class AIContext:
                 )
             ):
                 return json.dumps({**failure, "error": "Invalid tool argument type or range."})
-        if self.session.sources.get(self.source_id) is not self.source:
+        if not self._source_current():
             return json.dumps({**failure, "error": "The source changed; start a new chat."})
         try:
             if name == "save_function":
@@ -639,7 +668,7 @@ class AIContext:
                 permission_error = self._read_permission_error(name)
                 if permission_error is not None:
                     return json.dumps({**failure, "error": permission_error})
-                if self.session.sources.get(self.source_id) is not self.source:
+                if not self._source_current():
                     return json.dumps({**failure, "error": "The source changed; start a new chat."})
             elif name == "query_history":
                 query = args.get("query", "").casefold()
@@ -720,7 +749,7 @@ class AIContext:
                 "next_offset": next_offset, "oversized_records_omitted": omitted, "note": note}
 
     def _query_check_guard(self, execute: bool) -> str | None:
-        if self.session.sources.get(self.source_id) is not self.source:
+        if not self._source_current():
             return "The source changed; start a new chat."
         return self._read_permission_error("test_query" if execute else "prepare_query")
 
