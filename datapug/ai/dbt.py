@@ -67,8 +67,8 @@ or applying files. DataPug handles the entire bundle with one Apply (or auto-app
 Apply saves files; configured dbt workflow hooks may run afterward. Never claim pending files were saved or verified.
 """
 
-_YAML_GUIDE = """For new models, or requests to convert SQL and add sources, call stage_dbt_source for
-physical schema.table inputs not already known as models. Use only the SQL being converted, never unrelated pages. Use the returned source_expression
+_YAML_GUIDE = """For new models, or requests to convert SQL and add sources on the open query or model, call stage_dbt_source for
+physical schema.table inputs not already known as models—do not call discover_dbt_project for single-file edits or source additions. Use only the SQL being converted, never unrelated pages. Use the returned source_expression
 in place of that relation in the SQL. Preserve joins, filters, aliases, literals and CTEs; do not
 declare CTEs, SQL aliases or dbt models as sources. Use the cached schema tool when supplied to
 resolve unclear relations, not sample rows or query execution. If schema sharing is off, use names
@@ -462,8 +462,9 @@ class DbtAIContext(AIContext):
             len(self.document) <= _DOCUMENT_LIMIT)
 
     def system_prompt(self) -> str:
-        workflow_guide = (f"Request date (UTC): {self._request_date}. Resolve relative dates from this date; "
-                          "distinguish the reporting range from any deadline for eligible decisions.\n\n" + WORKFLOW_GUIDE)
+        date_note = (f"Request date (UTC): {self._request_date}. Resolve relative dates from this date; "
+                     "distinguish the reporting range from any deadline for eligible decisions.\n\n")
+        workflow_guide = date_note + WORKFLOW_GUIDE
         if self.workflow.active:
             snapshot = {"dialect": self.source.dialect, "server_version": self.source.server_version,
                         "connected": self.session.source_connected(self.source_id), "open_path": self.path}
@@ -479,22 +480,22 @@ class DbtAIContext(AIContext):
                     + json.dumps({"source": request.source, "destination": request.destination}, ensure_ascii=False)
                     + ". Do not change file contents, SQL, refs, selectors or configuration. No tool saves or "
                     "executes anything. Finish with a plain-text summary of the pending move, without code fences.")
-        workflow_guide += "\n\n"
-        if self._review_run is not None:
-            workflow_guide = _ACTION_GUIDE + '\n\n' + workflow_guide
+        action_prefix = (_ACTION_GUIDE + "\n\n") if self._review_run is not None else ""
         if self._destination is not None:
             snapshot = {"dialect": self.source.dialect, "model_folder": self._model_folder or None}
             if self._model_folder is None and (self.path is None or self.path.lower().endswith(".sql")):
                 snapshot.update(document=self.document[:_DOCUMENT_LIMIT], document_truncated=len(self.document) > _DOCUMENT_LIMIT)
-            return workflow_guide + "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, model_guidance(self.preferences),
-                                                "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
+            return action_prefix + date_note + "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
+                                                            model_guidance(self.preferences), WORKFLOW_GUIDE,
+                                                            "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
         if self._model_folder is not None:
-            return workflow_guide + "No file is attached. For questions use guidance; for project changes use the multi-model workflow."
+            return action_prefix + workflow_guide + "\n\nNo file is attached. For questions use guidance; for project changes use the multi-model workflow."
         if self.project is None:
-            return (workflow_guide + super().system_prompt() + "\n\nThis workspace is linked to a dbt project. "
+            return (action_prefix + date_note + super().system_prompt() + "\n\nThis workspace is linked to a dbt project. "
                     "For native SQL keep using the native tools and proposal format.\n" + JINJA_GUIDANCE + "\n" + _YAML_GUIDE
                     + "\n\n" + model_guidance(self.preferences) + "\n\nFor a dbt conversion return the converted SQL "
-                    'with {"kind":"dbt","edit_model":true} in a json fence. This updates the open query page (or opens a new page if none is open), not a new .sql file.')
+                    'with {"kind":"dbt","edit_model":true} in a json fence. This updates the open query page (or opens a new page if none is open), not a new .sql file.'
+                    + "\n\n" + WORKFLOW_GUIDE)
         metadata = None
         if self.model is not None and self.properties is not None and self.properties.text:
             try:
@@ -513,8 +514,9 @@ class DbtAIContext(AIContext):
             sections.extend((model_guidance(self.preferences), _PROPOSAL_GUIDE, "Bundled dbt skills:"))
             sections.extend(skill_root.joinpath(_SKILL_SLUGS[field], "SKILL.md").read_text(encoding="utf-8").strip()
                             for field in fields)
+        sections.append(WORKFLOW_GUIDE)
         sections.append("Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False))
-        return workflow_guide + "\n\n".join(sections)
+        return action_prefix + date_note + "\n\n".join(sections)
 
     def _native_proposal(self, answer: str) -> AIProposal | None:
         proposal = super().read_proposal(answer)
@@ -533,6 +535,10 @@ class DbtAIContext(AIContext):
         if self._revoked:
             raise DbtError(self._revoked)
         if self.workflow.active:
+            if (self.workflow.plan is None and not self.workflow._failed and not self.workflow.drafts
+                    and not re.search(r"^[ \t]*(?:`{3,}|~{3,})", answer, re.M)):
+                self.workflow._review_grants()
+                return None
             return self.workflow.proposal()
         if self._failed_edits:
             raise DbtError("A requested dbt change was not staged: " + next(iter(self._failed_edits.values())))

@@ -430,3 +430,137 @@ def test_disconnected_workflow_stops_before_provider_planning(tmp_path, monkeypa
             assert not (home / _MART).exists() and (home / _STAGING).read_text() == _ORIGINAL
             assert (home / _PROPERTIES).read_text() == _PROPERTY_TEXT
     asyncio.run(scenario())
+
+
+def test_workflow_recovers_from_mid_turn_atem_leaked_tool_call_without_plan_error(tmp_path, monkeypatch, d1_source):
+    home = setup_project(tmp_path)
+    leaked = (
+        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
+        '<atem:invoke name="read_dbt_project">\n'
+        '<atem:parameter name="path">models/staging/stg_records.sql</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls><|eom|>'
+    )
+    steps = [
+        calls(("discover_dbt_project", {})),
+        stream_response(completed(leaked)),
+        calls(("read_dbt_project", {"path": "dbt_project.yml"}), ("read_dbt_project", {"path": _STAGING}),
+              ("read_dbt_project", {"path": _SOURCES}), ("read_dbt_project", {"path": _PROPERTIES}),
+              ("refresh_dbt_schema", {})),
+        calls(("inspect_dbt_model", {"name": "stg_records"})),
+        calls(("plan_dbt_workflow", {"plan": plan_payload()})),
+        calls(("stage_dbt_workflow", {"edits": stage_payload()})),
+        stream_response(completed("The planned files are staged for review.")),
+    ]
+    seen_steps = 0
+
+    def respond(messages, tools):
+        nonlocal seen_steps
+        seen_steps += 1
+        return steps.pop(0)
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = make_app(tmp_path, d1_source)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Update stg_records and add dim_records with sources")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.status == "idle", chat.status_text
+            assert chat.proposal is not None, chat.status_text
+            assert seen_steps == 7
+            assert "<|start|>" not in chat.transcript and "<atem:" not in chat.transcript
+            assert "complete workflow plan" not in chat.status_text.lower()
+    asyncio.run(scenario())
+
+
+def test_unrecovered_leaked_atem_tool_call_never_leaks_or_reports_missing_plan(tmp_path, monkeypatch, d1_source):
+    home = setup_project(tmp_path)
+    leaked = (
+        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
+        '<atem:invoke name="read_dbt_project">\n'
+        '<atem:parameter name="path">models/staging/stg_records.sql</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls><|eom|>'
+    )
+    seen = []
+
+    def respond(messages, tools):
+        seen.append(len(seen))
+        if len(seen) == 1:
+            return calls(("discover_dbt_project", {}))
+        return stream_response(completed(leaked))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = make_app(tmp_path, d1_source)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Update this model to add sources and make it dbt")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.status == "error"
+            assert chat.proposal is None
+            assert "structured tool call" in chat.status_text
+            assert "complete workflow plan" not in chat.status_text.lower()
+            assert "<|start|>" not in chat.transcript and "<atem:" not in chat.transcript
+    asyncio.run(scenario())
+
+
+def test_readonly_project_discovery_plain_answer_does_not_fail_with_missing_plan(tmp_path, monkeypatch, d1_source):
+    home = setup_project(tmp_path)
+    step = 0
+
+    def respond(messages, tools):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return calls(("discover_dbt_project", {}))
+        if step == 2:
+            return calls(("read_dbt_project", {"path": _STAGING}))
+        return stream_response(completed("stg_records selects id from source('landing', 'records')."))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = make_app(tmp_path, d1_source)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Which source does stg_records read from?")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.status == "idle", chat.status_text
+            assert chat.proposal is None
+            assert "complete workflow plan" not in chat.status_text.lower()
+            assert "landing" in chat.transcript
+    asyncio.run(scenario())
+
+
+def test_workflow_unplanned_sql_fence_after_discovery_still_requires_plan(tmp_path, monkeypatch, d1_source):
+    home = setup_project(tmp_path)
+    step = 0
+
+    def respond(messages, tools):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return calls(("discover_dbt_project", {}))
+        return stream_response(completed("```sql\nselect 1 as id\n```"))
+
+    provider(monkeypatch, respond)
+
+    async def scenario():
+        app = make_app(tmp_path, d1_source)
+        async with app.run_test(size=(160, 66)) as pilot:
+            await attach_project(app, pilot, home)
+            await send(app, pilot, "Rewrite the model")
+            chat = app.ai_panel.chat
+            assert chat is not None
+            assert chat.status == "error"
+            assert chat.proposal is None
+            assert "complete workflow plan" in chat.status_text.lower()
+            assert (home / _STAGING).read_text() == _ORIGINAL
+    asyncio.run(scenario())

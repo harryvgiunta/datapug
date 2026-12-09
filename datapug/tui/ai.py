@@ -611,10 +611,12 @@ class AIChats:
                         page["dbt_model_target"] = context.model_target_label
                         page["dbt_model_target_kind"] = context.model_target_kind
                         system = ("The open page above is optional extra context; work is not restricted to that page. "
-                                  "For a single-file edit on the open file, target that file. For broader or multi-model dbt "
-                                  "requests use discover_dbt_project, inspect and plan the project files before staging "
-                                  "changes; the plan explicitly defines those targets. Never infer a model target "
-                                  "from unrelated conversation history.\n" + system)
+                                  "For editing or converting the open SQL page/model (including adding its sources), use "
+                                  "stage_dbt_source / YAML tools and return the SQL proposal directly without calling "
+                                  "discover_dbt_project. For multi-model or cross-file dbt requests use "
+                                  "discover_dbt_project, inspect and plan the project files before staging changes; the "
+                                  "plan explicitly defines those targets. Never infer a model target from unrelated "
+                                  "conversation history.\n" + system)
                     else:
                         system = ("The open page above is optional extra context from the workspace; "
                                   "the user's request is not scoped only to that page.\n" + system)

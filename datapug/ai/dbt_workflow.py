@@ -37,9 +37,11 @@ _PAGE = 12_000
 _JINJA = Environment()
 
 WORKFLOW_TOOLS = (
-    _tool("discover_dbt_project", "Opt into a planned multi-model workflow. Read-only project inventory, "
-          "layout, local DAG and macros. Paginated; no execution. Invoke for greenfield, propagation or refactor "
-          "requests rather than deciding from keywords.", {"offset": _OFFSET}),
+    _tool("discover_dbt_project", "Opt into a planned multi-model workflow (requires plan_dbt_workflow and "
+          "stage_dbt_workflow for file edits). Read-only project inventory, layout, local DAG and macros. "
+          "Paginated; no execution. Do not call for single-file edits or adding sources to the open SQL "
+          "model—use stage_dbt_source and a SQL proposal instead. Invoke for multi-model greenfield, "
+          "propagation or refactor requests.", {"offset": _OFFSET}),
     _tool("read_dbt_project", "Read an exact discovered project file (SQL, YAML, config or macro), with pagination.",
           {"path": _TEXT, "offset": _OFFSET}, ("path",)),
     _tool("inspect_dbt_model", "Inspect exact model name, known output columns, upstream/downstream and unknown evidence.",
