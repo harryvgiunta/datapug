@@ -38,6 +38,19 @@ def test_model_overlay_matches_full_graph_without_disk_reads(tmp_path, monkeypat
         assert model_overlay(base, {}, changed) is None
 
 
+def test_changed_config_reindexes_metadata_but_body_edits_stay_incremental(tmp_path):
+    root = project(tmp_path)
+    path = 'models/subject.sql'
+    config = "{{ config(meta={'layer': 'staging'}) }}\n"
+    put(root, path, config + 'select 1 as id')
+    index = DbtIndex(DbtFiles(root), {})
+    assert model_overlay(index, {}, {path: config + 'select 2 as id'}) is not None
+    changed = config.replace('staging', 'mart') + 'select 1 as id'
+    assert model_overlay(index, {}, {path: changed}) is None
+    refreshed = DbtIndex(DbtFiles(root), {path: changed})
+    assert refreshed.for_path(path)[0].layer == 'mart'
+
+
 def test_history_ranking_only_parses_new_rows_and_rebinds_new_snapshot(tmp_path, monkeypatch):
     source = DataSource('offline', 'Offline', '', 'disconnected', 'postgres', default_schema='sales',
                         datasets={'sales.orders': {'rows': None, 'columns': (ColumnDef('id', 'integer'),)}})

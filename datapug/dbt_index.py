@@ -8,7 +8,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
@@ -388,6 +388,13 @@ class DbtResource:
     properties_path: str = ""
     properties_row: int = 0
     latest_version: str = ""
+    layer: str = ""
+    schema: str = ""
+    database: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.name
 
     @property
     def label(self) -> str:
@@ -395,6 +402,42 @@ class DbtResource:
         package = f"{self.package}." if self.package else ""
         version = f" (v{self.version})" if self.version else ""
         return f"{package}{name}{version} [{self.kind}]"
+
+
+@dataclass(frozen=True, slots=True)
+class DbtTest:
+    key: str
+    type: str
+    column: str = ""
+    status: str = "unknown"
+    path: str = ""
+    row: int = 0
+
+
+def _metadata_layer(*owners: Mapping) -> str:
+    layer = ''
+    for owner in owners:
+        config = owner.get('config')
+        for settings in (owner, config if isinstance(config, dict) else {}):
+            meta = settings.get('meta', settings.get('+meta'))
+            value = meta.get('layer') if isinstance(meta, dict) else None
+            if _resource_name(value) and value.strip():
+                layer = value
+    return layer
+
+
+def _resource_layer(kind: str, name: str, path: str) -> str:
+    if kind != 'model':
+        return {'semantic_model': 'metric', 'unit_test': 'test'}.get(kind, kind)
+    name = name.casefold()
+    for prefix, layer in (('stg_', 'staging'), ('int_', 'intermediate'), ('fct_', 'mart'), ('dim_', 'mart')):
+        if name.startswith(prefix):
+            return layer
+    for part in reversed(Path(path).parent.parts):
+        layer = {'staging': 'staging', 'intermediate': 'intermediate', 'marts': 'mart'}.get(part.casefold())
+        if layer:
+            return layer
+    return 'model'
 
 
 @dataclass(frozen=True, slots=True)
@@ -627,6 +670,34 @@ class DbtIndex:
                 down[target].append(key)
         self.upstream = MappingProxyType(up)
         self.downstream = MappingProxyType({key: tuple(down[key]) for key in self.resources})
+        tests: dict[str, list[DbtTest]] = defaultdict(list)
+        for key, test in builder.tests.items():
+            owners = builder.test_targets.get(key)
+            if owners is None:
+                selectors = builder.test_inputs.get(key)
+                if selectors is None:  # Singular SQL tests belong to each indexed dependency.
+                    owners = up.get(key, ())
+                else:
+                    selected: dict[str, None] = {}
+                    package = self.resources[key].package
+                    for kind, args, version in selectors:
+                        if kind == 'unit_models':
+                            versions = self._refs.get(args[0], {}).get(package, {})
+                            excluded = frozenset(args[1:])
+                            selected.update((item.key, None) for v, item in versions.items()
+                                            if item is not None and item.kind == 'model' and v == item.version
+                                            and v not in excluded and (v or not excluded))
+                        else:
+                            owner = self.resolve(kind, args, {'v': version} if version else {}, package=package)
+                            if owner is not None:
+                                selected[owner.key] = None
+                    owners = selected
+            dependencies = up.get(key, ())
+            for owner in owners:
+                if owner in dependencies:
+                    tests[owner].append(test)
+        self.tests: Mapping[str, tuple[DbtTest, ...]] = MappingProxyType(
+            {key: tuple(values) for key, values in tests.items()})
         self.unresolved = MappingProxyType({key: tuple(calls) for key, calls in unresolved.items()})
         self.warnings = tuple(builder.warnings)
         revisions = {path: file_revision(builder.texts[path]) for path in {p for p, _ in builder.warnings.values()}
@@ -716,6 +787,12 @@ class _IndexBuilder:
         self.warnings: dict[str, tuple[str, int | None]] = {}
         self.resources: dict[str, DbtResource] = {}
         self.macros: dict[tuple[str, str], DbtMacro] = {}
+        self.tests: dict[str, DbtTest] = {}
+        self.test_inputs: dict[str, tuple] = {}
+        self.test_targets: dict[str, tuple[str, ...]] = {}
+        self.explicit_layers: dict[str, str] = {}
+        self.layer_roots: dict[str, tuple[Path, ...]] = {}
+        self.inline_layers: dict[str, str] = {}
         self.symbols: dict[tuple[str, str], DbtResource | None] = {}
         self.symbol_columns: dict[str, int] = {}
         self.description_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
@@ -840,16 +917,26 @@ class _IndexBuilder:
     def add(self, kind: str, name: str, path: str, *, row: int = 0, source: str = "", version: str = "",
             props: tuple[str, int] = ("", 0), columns: tuple[ColumnDef, ...] = (), latest: str = "",
             relation: str = "", columns_complete: bool = False, calls: Iterable[DbtCall] = (),
-            inputs: Iterable[tuple[str, tuple[str, ...], str]] = ()) -> str | None:
-        key = f"{kind}:{path}:{row}:{(source, name, version)!r}"
+            inputs: Iterable[tuple[str, tuple[str, ...], str]] = (), metadata: tuple[Mapping, ...] = (),
+            location: int | None = None) -> str | None:
+        key = f"{kind}:{path}:{row}:{(source, name, version)!r}" + (f':{location}' if location is not None else '')
         if key in self.resources:
             self.warn(f"{path}: duplicate {kind} {name!r}.", path)
             return
         if len(self.resources) >= _MAX_RESOURCES:
             self.warn("dbt resource limit exceeded; some resources were omitted.")
             return
+        layer = self.local_layer(kind, path, metadata)
+        parts = relation_parts(relation, dialect=self.dialect) if relation else ()
+        schema = parts[-2] if parts and len(parts) >= 2 else ''
+        database = parts[-3] if parts and len(parts) >= 3 else ''
         self.resources[key] = DbtResource(key, kind, name, path, row, self.package, version, source,
-                                          columns, relation, columns_complete, *props, latest)
+                                          columns, relation, columns_complete, *props, latest,
+                                          layer or _resource_layer(kind, name, path), schema, database)
+        if layer:
+            self.explicit_layers[key] = layer
+        if kind in {'test', 'unit_test'}:
+            self.tests[key] = DbtTest(key, 'singular' if kind == 'test' else 'unit', path=path, row=row)
         remaining = _MAX_EDGES - self.total_calls
         recorded = []
         for call in calls:
@@ -871,6 +958,46 @@ class _IndexBuilder:
         if named:
             self.named_inputs[key] = tuple(named)
         return key
+
+    def local_layer(self, kind: str, path: str, metadata: tuple[Mapping, ...]) -> str:
+        layer = ''
+        settings = self.config.get({'analysis': 'analyses'}.get(kind, kind + 's'))
+        roots = self.layer_roots.get(kind, ())
+        relative = Path(path)
+        root = max((root for root in roots if relative.is_relative_to(root)),
+                   key=lambda root: len(root.parts), default=None)
+        if isinstance(settings, dict) and root is not None:
+            for part in (self.package, *relative.relative_to(root).with_suffix('').parts):
+                layer = _metadata_layer(settings) or layer
+                settings = settings.get(part)
+                if not isinstance(settings, dict):
+                    break
+            if isinstance(settings, dict):
+                layer = _metadata_layer(settings) or layer
+        layer = _metadata_layer(*metadata) or layer
+        if path in self.inline_layers:
+            return self.inline_layers[path] or layer
+        inline = ''
+        text = self.texts.get(path, '')
+        if path.lower().endswith('.sql') and 'config' in text:
+            for tag in _tags(text):
+                tokens = tag.tokens
+                if (tag.closed and not tag.broken and tag.kind == '{' and len(tokens) >= 3
+                        and tokens[0].text == 'config' and tokens[1].text == '(' and tokens[-1].text == ')'):
+                    try:
+                        call = ast.parse(text[tokens[0].start:tokens[-1].end], mode='eval').body
+                    except (SyntaxError, ValueError, RecursionError):
+                        continue
+                    if isinstance(call, ast.Call):
+                        for keyword in call.keywords:
+                            if keyword.arg == 'meta':
+                                try:
+                                    meta = ast.literal_eval(keyword.value)
+                                except (ValueError, TypeError, RecursionError):
+                                    continue
+                                inline = _metadata_layer({'meta': meta}) or inline
+        self.inline_layers[path] = inline
+        return inline or layer
 
     def variable(self, name: object, path: str, priority: int) -> None:
         if not isinstance(name, str) or not _resource_name(name) or not name.isprintable() or not name.strip():
@@ -936,6 +1063,7 @@ class _IndexBuilder:
 
     def discover(self) -> None:
         roots = {kind: self.roots(*settings) for kind, settings in _PATH_DEFAULTS.items()}
+        self.layer_roots = roots
         root_kinds: dict[Path, set[str]] = defaultdict(set)
         for kind, directories in roots.items():
             for directory in directories:
@@ -1077,7 +1205,7 @@ class _IndexBuilder:
                             calls = template_calls(relation if _OPEN.search(relation) else "{{ " + relation + " }}")
                         else:
                             self.warn(f"{path}: invalid relation on snapshot {name!r}.", path, mark.start_mark.index if mark else None)
-                        self.add(kind, name, path, row=row, columns=_columns(item), calls=calls)
+                        self.add(kind, name, path, row=row, columns=_columns(item), calls=calls, metadata=(item,))
                     elif (kind, name) not in properties:
                         properties[kind, name] = path, row, item
                     else:
@@ -1096,7 +1224,7 @@ class _IndexBuilder:
             if model not in scanned:
                 scanned[model] = self.file_calls(model)
             self.add("model", name, model, version=version, latest=latest, props=(props_path, row),
-                     columns=columns, calls=scanned[model])
+                     columns=columns, calls=scanned[model], metadata=(item, spec))
         for path in files["model"]:
             if path not in claimed:
                 name = Path(path).stem
@@ -1110,7 +1238,8 @@ class _IndexBuilder:
                 header = self.seed_header(path, item, roots["seed"])
                 described = {col.name: col for col in _columns(item)}
                 columns = tuple(described.get(col, ColumnDef(col, "")) for col in header) or tuple(described.values())
-                self.add("seed", name, path, props=(props_path, row), columns=columns, columns_complete=bool(header))
+                self.add('seed', name, path, props=(props_path, row), columns=columns,
+                         columns_complete=bool(header), metadata=(item,))
 
         for kind in ("macro", "doc", "snapshot", "test", "analysis"):
             for path in files[kind]:
@@ -1217,7 +1346,7 @@ class _IndexBuilder:
                     continue
                 row = table_mark.start_mark.line if table_mark else mark.start_mark.line if mark else 0
                 self.add("source", name, path, row=row, source=group, columns=_columns(table),
-                         relation=self.source_relation(source, table, path))
+                         relation=self.source_relation(source, table, path), metadata=(source, table))
                 self.add_tests(table, table_mark, path, ('source', (group, name), ''))
 
     def add_consumers(self, path: str, data: dict, node: yaml.Node) -> None:
@@ -1244,24 +1373,24 @@ class _IndexBuilder:
                     inputs.extend(('metric', (dep,), '') for metric in metrics if (dep := _input_name(metric)))
             if 'model' in item:
                 inputs.extend(self.literal_inputs([item['model']], path))
-            self.add('metric', name, path, row=mark.start_mark.line, inputs=inputs)
+            self.add('metric', name, path, row=mark.start_mark.line, inputs=inputs, metadata=(item,))
 
         for item, mark in self.entries(data, node, 'exposures', path):
             if _resource_name(item.get('name')) and self.enabled(item, path):
                 self.add('exposure', item['name'], path, row=mark.start_mark.line,
-                         inputs=self.literal_inputs(item.get('depends_on', []), path))
+                         inputs=self.literal_inputs(item.get('depends_on', []), path), metadata=(item,))
         for item, mark in self.entries(data, node, 'semantic_models', path):
             if not _resource_name(item.get('name')) or not self.enabled(item, path):
                 continue
             key = self.add('semantic_model', item['name'], path, row=mark.start_mark.line,
-                           inputs=self.literal_inputs([item.get('model')], path))
+                           inputs=self.literal_inputs([item.get('model')], path), metadata=(item,))
             if key:
                 for measure, place in self.entries(item, mark, 'measures', path):
                     if name := _input_name(measure):
                         self.measures[name].append(key)
                         if measure.get('create_metric') is True:
                             self.add('metric', name, path, row=place.start_mark.line,
-                                     inputs=[('semantic_model', (item['name'],), '')])
+                                     inputs=[('semantic_model', (item['name'],), '')], metadata=(item, measure))
         for item, mark in self.entries(data, node, 'metrics', path):
             add_metric(item, mark)
         for group in ('models', 'seeds', 'snapshots'):
@@ -1279,7 +1408,8 @@ class _IndexBuilder:
                 if group == 'models' and (semantic is True or isinstance(semantic, dict)):
                     name = semantic.get('name', item['name']) if isinstance(semantic, dict) else item['name']
                     if _resource_name(name) and (not isinstance(semantic, dict) or self.enabled(semantic, path)):
-                        self.add('semantic_model', name, path, row=mark.start_mark.line, inputs=[owner])
+                        self.add('semantic_model', name, path, row=mark.start_mark.line, inputs=[owner],
+                                 metadata=(item, semantic) if isinstance(semantic, dict) else (item,))
                         for metric, place in self.entries(item, mark, 'metrics', path):
                             add_metric(metric, place, name)
         for item, mark in self.entries(data, node, 'unit_tests', path):
@@ -1296,9 +1426,12 @@ class _IndexBuilder:
             else:
                 self.warn(f'{path}: unsupported model version selection for unit test.', path, mark.start_mark.index)
                 continue
+            owners = tuple(inputs)
             inputs.extend(self.literal_inputs([entry.get('input') for entry, _ in
                                                self.entries(item, mark, 'given', path) if entry.get('input') != 'this'], path))
-            self.add('unit_test', item['name'], path, row=mark.start_mark.line, inputs=inputs)
+            key = self.add('unit_test', item['name'], path, row=mark.start_mark.line, inputs=inputs, metadata=(item,))
+            if key:
+                self.test_inputs[key] = owners
 
     def literal_inputs(self, values: object, path: str) -> Iterator[tuple[str, tuple[str, ...], str]]:
         if not isinstance(values, list):
@@ -1339,13 +1472,17 @@ class _IndexBuilder:
                         continue
                     args = options.get('arguments', options)
                     dependencies = [owner]
-                    if name == 'relationships' and isinstance(args, dict) and 'to' in args:
+                    if name.rsplit('.', 1)[-1] == 'relationships' and isinstance(args, dict) and 'to' in args:
                         dependencies.extend(self.literal_inputs([args['to']], path))
                     label = options.get('name') or f"{name} on {'.'.join(owner[1])}{'.' + column if column else ''}"
                     if owner[2] and _resource_name(label):
                         label += f' (v{owner[2]})'
                     if _resource_name(label):
-                        self.add('test', label, path, row=loc.start_mark.line, inputs=dependencies)
+                        key = self.add('test', label, path, row=loc.start_mark.line, inputs=dependencies,
+                                       metadata=(options,), location=loc.start_mark.index)
+                        if key:
+                            self.tests[key] = DbtTest(key, name, column, path=path, row=loc.start_mark.line)
+                            self.test_inputs[key] = (owner,)
 
         if inherited is not None:
             base, base_mark = inherited
@@ -1357,10 +1494,13 @@ class _IndexBuilder:
             rule = filters[0] if len(filters) == 1 else {}
             include = rule.get('include', '*') if len(filters) <= 1 and isinstance(columns, list) else None
             exclude = rule.get('exclude', [])
+            overrides = {entry['name'] for entry in columns if isinstance(entry, dict)
+                         and _resource_name(entry.get('name'))} if isinstance(columns, list) else set()
             if (include == '*' or isinstance(include, list)) and isinstance(exclude, list):
                 for col, place in self.entries(base, base_mark, 'columns', path):
                     name = col.get('name')
-                    if _resource_name(name) and (include == '*' or name in include) and name not in exclude:
+                    if (_resource_name(name) and name not in overrides
+                            and (include == '*' or name in include) and name not in exclude):
                         tests(col, place, name)
             else:
                 self.warn(f'{path}: unsupported version column selection; test lineage is partial.', path, mark.start_mark.index)
@@ -1472,18 +1612,61 @@ class _IndexBuilder:
                 lo = bisect_left(starts, decl.body_start)
                 hi = bisect_left(starts, decl.body_end)
                 self.add(kind, decl.name, path, row=bisect_right(newlines, decl.start), props=(props_path, row),
-                         columns=_columns(item), calls=calls[lo:hi])
+                         columns=_columns(item), calls=calls[lo:hi], metadata=(item,))
         if not matching:
             name = Path(path).stem
             props_path, row, item = properties.get((kind, name), ("", 0, {}))
             if _resource_name(name) and self.enabled(item, props_path):
-                self.add(kind, name, path, props=(props_path, row), columns=_columns(item), calls=calls)
+                self.add(kind, name, path, props=(props_path, row), columns=_columns(item), calls=calls, metadata=(item,))
 
     def add_macro(self, name: str, package: str, path: str = "", row: int = 0) -> None:
         if len(self.macros) < _MAX_RESOURCES:
             self.macros.setdefault((package, name), DbtMacro(name, package, path, row))
         else:
             self.warn("dbt macro limit exceeded; some macros were omitted.")
+
+    def artifact_test(self, item: DbtResource, node: dict, ids: Mapping[str, str]) -> None:
+        if item.kind not in {'test', 'unit_test'}:
+            return
+        metadata = node.get('test_metadata')
+        if item.kind == 'unit_test':
+            self.tests[item.key] = DbtTest(item.key, 'unit')
+            model = node.get('model')
+            self.test_targets[item.key] = tuple(
+                ids[uid] for uid in node.get('depends_on', {}).get('nodes', [])
+                if isinstance(uid, str) and uid in ids and self.resources[ids[uid]].kind == 'model'
+                and self.resources[ids[uid]].package == item.package and self.resources[ids[uid]].name == model)
+        elif isinstance(metadata, dict):
+            name, namespace = metadata.get('name'), metadata.get('namespace')
+            typ = name if _resource_name(name) else 'generic'
+            if _resource_name(namespace):
+                typ = namespace + '.' + typ
+            kwargs = metadata.get('kwargs')
+            kwargs = kwargs if isinstance(kwargs, dict) else {}
+            column = node.get('column_name', kwargs.get('column_name', ''))
+            self.tests[item.key] = DbtTest(item.key, typ, column if _resource_name(column) else '')
+            attached = node.get('attached_node')
+            if isinstance(attached, str) and attached in ids:
+                self.test_targets[item.key] = (ids[attached],)
+            else:
+                # Only the declared model argument identifies ownership; relationship targets do not.
+                model = kwargs.get('model')
+                if isinstance(model, str) and len(model) <= 8192:
+                    calls = template_calls(model if _OPEN.search(model) else '{{ ' + model + ' }}')
+                else:
+                    calls = ()
+                self.test_inputs[item.key] = tuple((call.kind, call.args,
+                                                   _version(next(iter(call.kwargs.values()))) if call.kwargs else '')
+                                                  for call in calls if not call.dynamic)
+        else:
+            self.tests[item.key] = DbtTest(item.key, 'singular')
+
+    def artifact_metadata(self, node: dict, relation: str = '') -> tuple[str, str]:
+        parts = relation_parts(relation, dialect=self.dialect) if relation else ()
+        schema = node.get('schema')
+        database = node.get('database')
+        return (schema if _resource_name(schema) else parts[-2] if parts and len(parts) >= 2 else '',
+                database if _resource_name(database) else parts[-3] if parts and len(parts) >= 3 else '')
 
     def artifact(self, settings: DbtTargetSettings | None) -> dict[str, tuple[str, ...]]:
         if not self.package:
@@ -1508,6 +1691,7 @@ class _IndexBuilder:
             live[_identity(item)].append(item.key)
         ids = {}
         external = []
+        local_metadata = []
         malformed = False
         collections = {'nodes': _NODE_KINDS, 'sources': {'source'}, 'exposures': {'exposure'},
                        'metrics': {'metric'}, 'semantic_models': {'semantic_model'}, 'unit_tests': {'unit_test'}}
@@ -1551,6 +1735,7 @@ class _IndexBuilder:
                     matching = live.get((kind, package, source, name, node_version), ())
                     if len(matching) == 1:
                         ids[uid] = matching[0]
+                        local_metadata.append((matching[0], node))
                     continue  # Never reintroduce deleted/renamed local resources or stale edges.
                 if len(self.resources) + len(external) >= _MAX_RESOURCES:
                     self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
@@ -1565,21 +1750,32 @@ class _IndexBuilder:
                         relation = ""
                     elif len(parts) == 2:
                         relation = quote_identifier(database) + "." + relation
+                schema, database = self.artifact_metadata(node, relation)
+                origin = node.get('original_file_path')
+                layer = _metadata_layer(node) or _resource_layer(kind, name, origin if isinstance(origin, str) else '')
                 item = DbtResource(uid, kind, name, package=package, version=node_version, source=source,
-                                   columns=_columns(node), relation=relation, latest_version=latest)
-                external.append((item, node.get("depends_on")))
+                                   columns=_columns(node), relation=relation, latest_version=latest,
+                                   layer=layer, schema=schema, database=database)
+                external.append((item, node))
 
         # Older/minimal artifacts may not name the root project. Only accept them
         # when a node independently matches the live local project namespace.
         if manifest_project is None and not ids:
             self.warn("Artifact ignored: manifest.json has no matching local project metadata.")
             return {}
+        for key, node in local_metadata:
+            item = self.resources[key]
+            relation = node.get('relation_name')
+            schema, database = self.artifact_metadata(node, relation if _resource_name(relation) else '')
+            self.resources[key] = replace(item, layer=self.explicit_layers.get(key) or _metadata_layer(node) or item.layer,
+                                          schema=item.schema or schema, database=item.database or database)
         for item, _ in external:
             self.resources[item.key] = item
             ids[item.key] = item.key
         edges = {}
         total_edges = 0
-        for item, depends in external:
+        for item, node in external:
+            depends = node.get('depends_on')
             if depends is None:
                 continue
             if not isinstance(depends, dict) or not isinstance(depends.get("nodes", []), list):
@@ -1595,6 +1791,7 @@ class _IndexBuilder:
                     total_edges += 1
             if targets:
                 edges[item.key] = tuple(targets)
+            self.artifact_test(item, node, ids)
 
         macros = value.get("macros", {})
         if isinstance(macros, dict):

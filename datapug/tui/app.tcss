@@ -410,11 +410,7 @@ DbtExplorer { height: 1fr; }
 #dbt-tree { height: 1fr; background: $surface; }
 #dbt-explorer-status { max-height: 4; height: auto; color: $text-muted; }
 #dbt-panels, #dbt-panels ContentSwitcher, #dbt-panels TabPane, DbtLineage, DbtProblems { height: 1fr; padding: 0; }
-#dbt-lineage-tree, #dbt-problems-list { height: 1fr; background: $surface; }
-ColumnFlow { height: 1fr; display: none; }
-ColumnFlow > Horizontal { height: 1; }
-ColumnFlow Button { min-width: 0; width: auto; margin-right: 1; }
-#dbt-column-flow { height: 1fr; padding: 0; border: none; background: $surface; }
+#dbt-problems-list { height: 1fr; background: $surface; }
 .dbt-panel-status { max-height: 4; height: auto; color: $text-muted; }
 
 #page-actions {
@@ -492,6 +488,14 @@ ColumnFlow Button { min-width: 0; width: auto; margin-right: 1; }
 /* -- editor + palette --------------------------------------------------- */
 
 #dbt-compile-split { height: 1fr; }
+#dbt-compile-split.lineage-full > #editor-pane,
+#dbt-compile-split.lineage-full > #yaml-form,
+#dbt-compile-split.lineage-full > #dbt-compiled-pane { display: none !important; }
+#lineage-tab { display: none; width: auto; height: 2; min-width: 0; }
+#lineage-tab Button { height: 1; min-width: 0; padding: 0 1; }
+#lineage-tab.active-lineage-tab { border-bottom: solid $primary; }
+#page-pin-bar #active-page-tab.inactive-document-tab { border-bottom: solid $foreground 20%; }
+#lineage-tab-close { width: 3; color: $text-muted; }
 #dbt-compiled-pane {
     display: none;
     height: 1fr;

@@ -76,7 +76,10 @@ from .connection import ConnectionProgress, build_saved_source, release_source, 
 from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteModelScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen,
                   DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice,
                   DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
-from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
+from .dbt_authoring import DbtAuthoring, DbtProblems
+from .lineage_inspector import DbtLineage
+from .lineage_canvas import LineageCanvas
+from .lineage_workspace import LineageActions, LineageWorkspace
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
@@ -391,6 +394,7 @@ class DataPugApp(App):
         Binding("alt+y", "toggle_yaml_form", "Switch YAML RAW / UI", show=False),
         Binding("alt+g", "git_status", "Git status", show=False),
         Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False),
+        Binding("alt+l", "lineage_graph", "Open Lineage Graph", show=False),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
         Binding("f12", "dbt_definition", "Open relation definition", show=False),
@@ -429,6 +433,7 @@ class DataPugApp(App):
         self._dbt_autosave_text = ""
         self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
+        self.lineage = LineageWorkspace(self)
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
@@ -540,6 +545,10 @@ class DataPugApp(App):
                         yield Button("×", id="dbt-close-file", compact=True,
                                      tooltip=binding_tooltip(EditorSlot.BINDINGS, "app.close_dbt_file",
                                                              context="Editor focused") + " · Keep draft in Pages")
+                with Horizontal(id="lineage-tab", classes="document-tab"):
+                    yield Button("Lineage", id="lineage-tab-open", compact=True,
+                                 tooltip=binding_tooltip(self.BINDINGS, "lineage_graph"))
+                    yield Button("×", id="lineage-tab-close", compact=True, tooltip="Close Lineage tab")
                 yield Button("+", id="tab-new", compact=True, tooltip=binding_tooltip(self.BINDINGS, "new_query"))
             yield Static("Function editor", id="function-heading")
             yield Button("◨", id="show-sidebar", name="Toggle Conversations / Runs", classes="pane-opener",
@@ -614,6 +623,7 @@ class DataPugApp(App):
                                 yield Button("Preview CTE", id="dbt-preview-cte", compact=True,
                                              tooltip="Preview the top-level CTE at the source editor's caret")
                                 yield Button("Close", id="dbt-close-compiled", compact=True)
+                        yield LineageCanvas(id="lineage-canvas")
                     yield Static("No files open", id="editor-empty", markup=False)
                     yield FnEditor(self, id="function-editor")
                 with Horizontal(id="editor-context"):
@@ -1216,6 +1226,7 @@ class DataPugApp(App):
         browsing = self._workspace_query is not None and self._query_runner.running
         if not browsing and self._navigation_busy("Open query page"):
             return
+        self.lineage.show_sql()
         if page_id == self._document_identity:
             if self.function_mode:
                 self.action_workspace()
@@ -1262,6 +1273,7 @@ class DataPugApp(App):
 
     def _restore_page(self, page: dict | None) -> None:
         """Swap the stable draft and its offline target without running or connecting."""
+        self.lineage.visible = self.lineage.split = False
         self.query_one(FindBar).close(restore_focus=False)
         for palette in self.query(CommandPalette):
             palette.close()
@@ -1369,6 +1381,7 @@ class DataPugApp(App):
         return self.function_editor.query_one("#fn-body", QueryTextArea) if self.function_mode else self.editor
 
     def _focus_editor(self) -> None:
+        self.lineage.show_sql()
         self.workspace_layout.show_editor()
         if not self.function_mode and not self._document_identity:
             self.query_one("#tab-new", Button).focus()
@@ -1888,16 +1901,18 @@ class DataPugApp(App):
         self._sync_layout()
 
     def _sync_document_frame(self) -> None:
+        self.lineage.sync()
+        graph_only = self.lineage.visible and not self.lineage.split
         page = bool(self._document_identity) and not self.function_mode
         editing = page or self.function_mode
-        self.query_one("#editor-empty").display = not editing
-        self.query_one("#query-toolbar").display = editing
+        self.query_one("#editor-empty").display = not editing and not graph_only
+        self.query_one("#query-toolbar").display = editing and not graph_only
         self.query_one("#run-tools").display = page
-        self.query_one("#editor-context").visible = editing
+        self.query_one("#editor-context").visible = editing and not graph_only
         self.query_one("#page-duplicate", Button).disabled = not self._document_identity
-        self.query_one("#query-header").display = page
+        self.query_one("#query-header").display = page and not graph_only
         self.query_one("#document-tools").display = page
-        self.query_one("#dbt-compile-split").display = page
+        self.query_one("#dbt-compile-split").display = page or self.lineage.visible
 
     def _sync_layout(self) -> None:
         """Swap slot contents, never the slots or their user-selected dimensions."""
@@ -1977,8 +1992,15 @@ class DataPugApp(App):
             return action in {"focus_next", "focus_previous"}
         if self.screen_stack and isinstance(self.screen, (CompletionKeyScreen, DbtTestScreen, DbtRenameScreen,
                                                           DbtRunScreen, CopyPageScreen,
-                                                          GitStatusScreen, QueryActions)):
+                                                          GitStatusScreen, QueryActions, LineageActions)):
             return False  # Keep workspace shortcuts out of the modal editor.
+        if action == 'lineage_graph':
+            return self._workspace_ready and self.session.dbt_enabled and not self.function_mode and not self._modal_open()
+        if self.lineage.visible and (not self.lineage.split or self.lineage.canvas.has_focus_within):
+            if action in {'run', 'run_default', 'run_selected', 'compile', 'explain', 'format_sql', 'query_sections'}:
+                return False  # Never execute or mutate the SQL hidden behind the graph tab.
+            if action == 'run_or_chat' and not self.ai_panel.has_focus_within:
+                return False
         if action == "compile":
             return self._workspace_ready and not self._modal_open()
         if action == "git_status":
@@ -2210,6 +2232,8 @@ class DataPugApp(App):
     def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False) -> None:
         """Execute editor SQL/Jinja only; toolbar actions have a separate dispatcher."""
         if self._modal_open() or self.query_one(AssistantSlot).has_focus_within:
+            return
+        if self.lineage.visible and (not self.lineage.split or self.lineage.canvas.has_focus_within):
             return
         if self.function_mode:
             if paged_read is None:
@@ -3460,6 +3484,11 @@ class DataPugApp(App):
         if self.inline_git:
             self.inline_git.sync(force=True)
 
+    @on(GitStatusButton.SnapshotChanged)
+    def _lineage_git_changed(self) -> None:
+        if self._workspace_ready and self.session.dbt_enabled:
+            self.dbt_authoring.request()
+
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.
         if self._yaml_form_page is None or self.query_one(YamlForm).finish_edit():
@@ -4317,6 +4346,39 @@ class DataPugApp(App):
 
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
+
+    @on(Button.Pressed, '#lineage-tab-open')
+    def action_lineage_graph(self) -> None:
+        self.lineage.open_graph()
+
+    @on(Button.Pressed, '#lineage-tab-close')
+    def _close_lineage_tab(self) -> None:
+        self.lineage.close()
+
+    @on(LineageCanvas.Focused)
+    def _lineage_focused(self, event: LineageCanvas.Focused) -> None:
+        event.stop()
+        self.lineage.focus_node(event.key)
+
+    @on(LineageCanvas.OpenNode)
+    def _lineage_open_node(self, event: LineageCanvas.OpenNode) -> None:
+        event.stop()
+        self.lineage.open_node(event.key, split=event.split)
+
+    @on(LineageCanvas.TraceChanged)
+    def _lineage_trace_changed(self, event: LineageCanvas.TraceChanged) -> None:
+        event.stop()
+        self.lineage.select_column(event.key, event.column)
+
+    @on(LineageCanvas.ActionRequested)
+    def _lineage_action(self, event: LineageCanvas.ActionRequested) -> None:
+        event.stop()
+        if event.action == 'menu':
+            self.lineage.menu(event.key)
+        elif event.action == 'close':
+            self.lineage.close()
+        else:
+            self.lineage.perform(event.key, event.action)
 
     def action_dbt_inspect(self) -> None:
         self.dbt_authoring.inspect()

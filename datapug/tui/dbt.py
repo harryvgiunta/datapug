@@ -43,7 +43,8 @@ from datapug.dbt_run import (
     MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
-from .dbt_authoring import DbtLineage, DbtProblems
+from .dbt_authoring import DbtProblems
+from .lineage_inspector import DbtLineage
 from .dbt_completion import DbtTestCompletion, model_columns
 from .editing import DraftTextArea
 from .palette import CommandPalette, CompletionTextArea, FormEditorPane
