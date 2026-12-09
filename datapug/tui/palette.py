@@ -1099,6 +1099,12 @@ class CompletionTextArea(QueryTextArea):
     def _pane(self) -> EditorPane | None:
         return self.parent if isinstance(self.parent, EditorPane) else None
 
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        if (key == "tab" and self.tab_behavior == "indent"
+                and (pane := self._pane()) is not None and pane.palette.suggestions_visible):
+            return False
+        return super().check_consume_key(key, character)
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         pane = self._pane()
         if action in {"indent_or_advance", "dedent_sql", "complete_local", "complete_ai"}:
