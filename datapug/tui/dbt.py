@@ -15,6 +15,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.suggester import SuggestFromList
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree
@@ -28,7 +29,10 @@ from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_create import (
     ARTIFACT_ROOTS, ArtifactFolder, project_file_destination, singular_test_destination,
 )
-from datapug.dbt_delete import DbtModelDelete, apply_model_delete, deletable_models, plan_model_delete
+from datapug.dbt_delete import (
+    DbtFolderDelete, DbtModelDelete, apply_folder_delete, apply_model_delete, deletable_folders, deletable_models,
+    plan_folder_delete, plan_model_delete,
+)
 from datapug.dbt_docs import DbtDocs
 from datapug.dbt_edits import DbtDraft, model_ref, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
@@ -43,6 +47,7 @@ from datapug.dbt_run import (
     MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
+from datapug.keybindings import key_label
 from .dbt_authoring import DbtProblems
 from .lineage_inspector import DbtLineage
 from .dbt_completion import DbtTestCompletion, model_columns
@@ -1462,6 +1467,141 @@ class DbtDeleteModelScreen(DbtDialog):
             self.dismiss(None)
 
 
+class DbtDeleteFolderScreen(DbtDialog):
+    AUTO_FOCUS = "#dbt-close"
+    DEFAULT_CSS = """
+    DbtDeleteFolderScreen #dbt-folders { height: auto; max-height: 16; }
+    DbtDeleteFolderScreen #dbt-folder-contents { height: auto; max-height: 10; }
+    """
+
+    def __init__(self, ide: DataPugApp, home: str, path: str | None) -> None:
+        super().__init__()
+        self.ide, self.home, self.path = ide, home, path
+        self.source = ide.session.source
+        self.origin = ide._workspace_key, ide._document_identity
+        self.plan: DbtFolderDelete | None = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static("Delete Folder")
+            yield Static(self.home, id="dbt-delete-path", markup=False)
+            if self.path is None:
+                yield OptionList(id="dbt-folders", markup=False)
+            contents_label = Static("", id="dbt-folder-contents-label", markup=False)
+            contents_label.display = False
+            yield contents_label
+            contents = OptionList(id="dbt-folder-contents", markup=False)
+            contents.display = False
+            yield contents
+            yield Static("Loading folders…" if self.path is None else "", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close")
+                yield Button("Delete Folder", id="dbt-delete-confirm", variant="error", disabled=True)
+
+    def _check_workspace(self) -> None:
+        ide = self.ide
+        if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
+                or ide.session.dbt_project_dir != self.home or ide._dbt_home != self.home
+                or self.origin != (ide._workspace_key, ide._document_identity)
+                or ide._workspace_key != ide.session.source_key() or ide.function_mode):
+            raise DbtError("The workspace changed. Reopen Delete Folder in the intended project.")
+        if ide.session.busy or ide.runs.busy:
+            raise DbtError("Wait for the current operation to finish, then reopen Delete Folder.")
+
+    async def on_mount(self) -> None:
+        if self.path is not None:
+            self._review(self.path)
+            return
+        try:
+            self._check_workspace()
+            folders = await asyncio.to_thread(lambda: deletable_folders(DbtFiles(self.home)))
+            self._check_workspace()
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+            return
+        picker = self.query_one("#dbt-folders", OptionList)
+        picker.add_options(Option(Text(f"{folder}/"), id=folder) for folder in folders)
+        if folders:
+            self._message("Select a folder to review.")
+            picker.focus()
+        else:
+            self._message("No deletable subfolders found in this dbt project.")
+
+    @on(OptionList.OptionSelected, "#dbt-folders")
+    def _select_folder(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is not None and event.option_list.display:
+            self._review(event.option_id)
+
+    def _review(self, path: str) -> None:
+        self.query_one("#dbt-delete-path", Static).update(str(Path(self.home) / path))
+        try:
+            self._check_workspace()
+            plan = plan_folder_delete(DbtFiles(self.home), path,
+                                      dirty=self.ide._dbt_rename_dirty(self.home),
+                                      occupied=self.ide._dbt_open_paths(self.home))
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+            return
+        self.plan = plan
+        if self.path is None:
+            self.query_one("#dbt-folders", OptionList).display = False
+        subfolders = [item.path for item in plan.directories if item.path != plan.path]
+        file_parents = {parent.as_posix() for item in plan.files for parent in Path(item.path).parents}
+        dir_parents = {Path(item.path).parent.as_posix() for item in plan.directories if item.path != plan.path}
+        empty_subfolders = sorted(sub for sub in subfolders if sub not in file_parents and sub not in dir_parents)
+        items = [*(item.path for item in plan.files), *(f"{sub}/ (empty)" for sub in empty_subfolders)]
+        contents_label = self.query_one("#dbt-folder-contents-label", Static)
+        contents = self.query_one("#dbt-folder-contents", OptionList)
+        if items:
+            parts = []
+            if plan.files:
+                parts.append(f"{len(plan.files)} file{'s' if len(plan.files) != 1 else ''}")
+            if subfolders:
+                parts.append(f"{len(subfolders)} subfolder{'s' if len(subfolders) != 1 else ''}")
+            contents_label.update(f"Contents to delete ({', '.join(parts)}):")
+            contents_label.display = True
+            contents.clear_options()
+            contents.add_options(Option(Text(item)) for item in items)
+            contents.display = True
+        else:
+            contents_label.display = False
+            contents.display = False
+        if plan.files:
+            self._message("Permanently delete this local folder and its listed files? Linked Pages are kept as unlinked drafts. "
+                          "Properties, tests and downstream references elsewhere are not updated. No database objects are dropped.")
+        elif subfolders:
+            self._message("Permanently delete this empty local folder and its empty subfolders? "
+                          "No files or database objects will be changed.")
+        else:
+            self._message("Permanently delete this empty local folder? No files or database objects will be changed.")
+        self.query_one("#dbt-delete-confirm", Button).disabled = False
+        self.query_one("#dbt-close", Button).focus()
+
+    @on(Button.Pressed, "#dbt-delete-confirm")
+    def _delete(self) -> None:
+        if self.plan is None:
+            return
+        ide, plan = self.ide, self.plan
+        self.plan = None
+        self.query_one("#dbt-delete-confirm", Button).disabled = True
+        try:
+            self._check_workspace()
+            file_paths = tuple(item.path for item in plan.files)
+            with ide.session.guard_dbt_files(self.home, *file_paths, folders=(plan.path,)):
+                apply_folder_delete(DbtFiles(self.home), plan,
+                                    dirty=ide._dbt_rename_dirty(self.home),
+                                    occupied=ide._dbt_open_paths(self.home))
+                updates = {Path(item.path): (None, item.before) for item in plan.files}
+                count = len(plan.files)
+                detail = f" ({count} file{'s' if count != 1 else ''})" if count else ""
+                ide._finish_dbt_paths(self.home, updates,
+                                      f"Deleted folder {plan.path}/{detail} · no database objects changed")
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+        else:
+            self.dismiss(None)
+
+
 class DbtTestScreen(DbtDialog):
     DEFAULT_CSS = """
     DbtTestScreen .dbt-dialog { height: 24; }
@@ -1677,6 +1817,26 @@ class DbtRenameScreen(DbtDialog):
                 button.disabled = False
 
 
+class DbtFilesTree(Tree):
+    """Delete applies only to the highlighted project folder in dbt → Files."""
+
+    BINDINGS = [Binding("delete", "delete_selected", "Delete folder", show=False, id="dbt_tree_delete_folder")]
+
+    class DeleteRequested(Message):
+        def __init__(self, tree: DbtFilesTree, node: TreeNode) -> None:
+            super().__init__()
+            self.tree = tree
+            self.node = node
+
+        @property
+        def control(self) -> DbtFilesTree:
+            return self.tree
+
+    def action_delete_selected(self) -> None:
+        if self.cursor_node is not None:
+            self.post_message(self.DeleteRequested(self, self.cursor_node))
+
+
 class DbtExplorer(Vertical):
     """Display project paths and explicit dbt actions in the shared explorer."""
 
@@ -1690,6 +1850,8 @@ class DbtExplorer(Vertical):
         self.model_paths: frozenset[str] = frozenset()
         self.singular_test_paths: frozenset[str] = frozenset()
         self._folder_nodes: dict[ArtifactFolder, TreeNode] = {}
+        self._actions_node: TreeNode | None = None
+        self._status_warning: str = ""
         self._files_worker = None
         self.docs = DbtDocs()
 
@@ -1700,7 +1862,7 @@ class DbtExplorer(Vertical):
                     yield Button("Project Home", id="dbt-home", compact=True)
                     yield Button("Refresh", id="dbt-refresh", compact=True,
                                  tooltip="Reload project files and native or SQLite dbt catalog metadata")
-                yield Tree("dbt", id="dbt-tree")
+                yield DbtFilesTree("dbt", id="dbt-tree")
                 yield Static("", id="dbt-explorer-status", markup=False)
             with TabPane("Lineage", id="dbt-panel-lineage"):
                 yield DbtLineage(self.ide)
@@ -1723,7 +1885,7 @@ class DbtExplorer(Vertical):
             self.model_paths = frozenset()
             self.singular_test_paths = frozenset()
             self._folder_nodes.clear()
-            self._reset_tree(tree, home)
+            self._actions_node = self._reset_tree(tree, home)
         self.query_one("#dbt-explorer-status", Static).update("Loading files…" if home else "Open a project home to browse dbt files.")
         if home:
             self._files_worker = self.run_worker(partial(self._populate, home, workspace, refresh=same),
@@ -1731,7 +1893,7 @@ class DbtExplorer(Vertical):
 
     _PROJECT_ACTIONS = (
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
-        ("dbt-delete-model", "Delete Model"),
+        ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
         ("lineage", "Project Lineage"), ("compile-project", "Compile Project"), ("debug", "Debug dbt Connection"),
@@ -1749,20 +1911,22 @@ class DbtExplorer(Vertical):
             return
         for key, label in self._PROJECT_ACTIONS:
             enabled = ide.runs.available if key == "results" else not ide.session.busy
-            if key == "dbt-delete-model":
+            if key in {"dbt-delete-model", "dbt-delete-folder"}:
                 enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
 
     @classmethod
-    def _reset_tree(cls, tree: Tree, home: str, *, actions_open: bool = False) -> None:
+    def _reset_tree(cls, tree: Tree, home: str, *, actions_open: bool = False) -> TreeNode | None:
         tree.move_cursor(None)
         tree.clear()
         tree.root.set_label(Text(Path(home).name if home else "No dbt project open"))
+        actions = None
         if home:
             actions = tree.root.add("Actions", data="actions", expand=actions_open)
             for key, label in cls._TREE_ACTIONS:
                 actions.add_leaf(label, data=("action", key))
         tree.root.expand()
+        return actions
 
     @staticmethod
     def _expanded(node):
@@ -1871,7 +2035,7 @@ class DbtExplorer(Vertical):
             tests_expanded = next((node.is_expanded or not node.children for node in tree.root.children
                                    if node.data == self._TESTS_NODE), True)
             root_open = tree.root.is_expanded
-            self._reset_tree(tree, home, actions_open="actions" in expanded)
+            self._actions_node = self._reset_tree(tree, home, actions_open="actions" in expanded)
             if not root_open:
                 tree.root.collapse()
 
@@ -1929,11 +2093,20 @@ class DbtExplorer(Vertical):
                 if node is not None and node.data == cursor.data:
                     tree.move_cursor(node)  # Selecting the node would reopen its file or run its action.
                     break
-        status.update(warning or "Enter open · Ctrl+click / F12 follow dbt references")
+        self._status_warning = warning
+        self.refresh_status_hint()
         self.model_paths = frozenset(models)
         self.singular_test_paths = singular_tests
         self.ide._sync_dbt_controls()
         self.ide.ai_panel.target_changed()
+
+    def refresh_status_hint(self) -> None:
+        if not self.home:
+            return
+        delete_key = key_label(self.ide.session.keybindings.get("dbt_tree_delete_folder", DbtFilesTree.BINDINGS[0].key))
+        self.query_one("#dbt-explorer-status", Static).update(
+            self._status_warning or f"Enter open · {delete_key} delete folder · Ctrl+click / F12 follow dbt references"
+        )
 
     @on(Button.Pressed, "#dbt-home")
     def _home(self) -> None:
@@ -1953,6 +2126,20 @@ class DbtExplorer(Vertical):
     @on(TabbedContent.TabActivated, "#dbt-panels")
     def _panel_changed(self) -> None:
         self.ide.dbt_authoring.request()
+
+    @on(DbtFilesTree.DeleteRequested, "#dbt-tree")
+    def _delete_folder_requested(self, event: DbtFilesTree.DeleteRequested) -> None:
+        if (not self.ide.session.dbt_enabled or self.home != self.ide.session.dbt_project_dir
+                or self.workspace != self.ide.session.source_key()):
+            return
+        node = event.node
+        if node is self._actions_node or node is event.tree.root:
+            return
+        if node.data == self._TESTS_NODE:
+            self.ide._set_status("Configured dbt root folders cannot be deleted.")
+            return
+        if isinstance(node.data, str):
+            self.ide.action_dbt_delete_folder(node.data)
 
     @on(Tree.NodeSelected, "#dbt-tree")
     def _select(self, event: Tree.NodeSelected) -> None:
@@ -1995,6 +2182,8 @@ class DbtExplorer(Vertical):
             self.ide._dispatch_command(value)
         elif value == "dbt-delete-model":
             self.ide.action_dbt_delete_model()
+        elif value == "dbt-delete-folder":
+            self.ide.action_dbt_delete_folder()
         elif value == "rename":
             self.ide.action_dbt_rename()
         elif value in {"format-project", "document-project"}:

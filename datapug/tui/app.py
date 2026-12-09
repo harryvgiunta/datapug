@@ -73,9 +73,10 @@ from .add_source import AddSourceModal
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteModelScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen,
-                  DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice,
-                  DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
+from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen, DbtDeleteModelScreen, DbtDepsScreen,
+                  DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen,
+                  DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
+                  DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtProblems
 from .lineage_inspector import DbtLineage
 from .lineage_canvas import LineageCanvas
@@ -1744,6 +1745,8 @@ class DataPugApp(App):
             return False
         if "completion_keys" in changes or "keybindings" in changes:
             self.set_keymap(self.session.keymap)
+            if "keybindings" in changes:
+                self.query_one(DbtExplorer).refresh_status_hint()
         if {"intellisense", "completion_keys", "keybindings", "completion_auto_from", "completion_auto_cte_from",
                 "completion_qualify_columns", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
             for palette in self.query(CommandPalette):
@@ -4702,6 +4705,16 @@ class DataPugApp(App):
             return
         self.palette.close()
         self.push_screen(DbtDeleteModelScreen(self, home, path))
+
+    def action_dbt_delete_folder(self, path: str | None = None) -> None:
+        if not self._dbt_action_allowed("Delete folder") or not self._finish_yaml_edit():
+            return
+        home = self.session.dbt_project_dir
+        if not home or self._dbt_home != home:
+            self._set_status("Open this workspace's dbt project first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtDeleteFolderScreen(self, home, path))
 
     def action_dbt_rename(self) -> None:
         if (not self.session.dbt_enabled or self._modal_open() or self.function_mode

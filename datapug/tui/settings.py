@@ -33,7 +33,7 @@ from datapug.storage import MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
-from .dbt import DBTScreen
+from .dbt import DBTScreen, DbtFilesTree
 from .editing import DraftTextArea
 from .formatting_settings import FormattingSettings
 from .palette import CompletionTextArea, EditorPane, prompt
@@ -166,6 +166,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Results", ResultsTable.BINDINGS),
         ("menus", "AI", AIPanel.BINDINGS),
         ("menus", "Page / Conversation lists", DeleteOptionList.BINDINGS),
+        ("menus", "dbt Files", DbtFilesTree.BINDINGS),
         ("menus", "Settings", SettingsScreen.BINDINGS),
         ("menus", "Actions menu", QueryActions.BINDINGS),
         ("menus", "Add source", AddSourceModal.BINDINGS),
@@ -764,7 +765,7 @@ class CompletionKeyScreen(ModalScreen[None]):
         catalog = binding_catalog()
         pane_gated_global = {"app_close_output", "app_close_result_tab"}
         non_modal_menu_groups = {"Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
-                                 "Page / Conversation lists"}
+                                 "Page / Conversation lists", "dbt Files"}
 
         def overlaps(other: BindingEntry) -> bool:
             if other.binding.id == self.binding_id:
