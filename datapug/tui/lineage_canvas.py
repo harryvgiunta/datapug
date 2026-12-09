@@ -1,0 +1,1308 @@
+"""Native, viewport-sized lineage drawing over cached graph metadata."""
+from __future__ import annotations
+
+from bisect import bisect_right
+from dataclasses import dataclass
+from heapq import nsmallest
+from itertools import islice
+from math import floor
+import re
+
+from rich.cells import cell_len
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, HorizontalScroll, Vertical
+from textual.content import Content
+from textual.message import Message
+from textual.strip import Strip
+from textual.widget import Widget
+from textual.widgets import Button, Input, OptionList, Static
+
+from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
+from datapug.lineage_layout import GraphLayout, NodeBox, layout_graph, route_edge
+
+
+def _ellipsis(value: str, width: int) -> str:
+    if cell_len(value) <= width:
+        return value
+    result = ''
+    for character in value:
+        if cell_len(result) + cell_len(character) >= width:
+            break
+        result += character
+    return result + '…' if width > 0 else ''
+
+
+_SELECTOR_PARTS = re.compile(r'^(\s*\d*\+?)(.*?)(\+?\d*\s*)$')
+
+
+@dataclass(frozen=True)
+class _ProjectMatch:
+    kind: str       # 'source', 'model', 'test', 'column', etc.
+    key: str        # graph node key (in nodes or test_nodes)
+    column: str     # non-empty for column matches
+    insert: str     # selector token for #lineage-selector
+    label: str      # display string in OptionList
+
+
+class _SelectorInput(Input):
+    """Top lineage selector/search bar with project intellisense navigation."""
+
+    def _canvas(self) -> LineageCanvas | None:
+        for ancestor in self.ancestors:
+            if isinstance(ancestor, LineageCanvas):
+                return ancestor
+        return None
+
+    def on_key(self, event: events.Key) -> None:
+        canvas = self._canvas()
+        if canvas is None:
+            return
+        options = canvas.query_one('#lineage-selector-results', OptionList)
+        if event.key in {'up', 'down'} and options.display and options.option_count:
+            options.highlighted = ((options.highlighted or 0) + (1 if event.key == 'down' else -1)) % options.option_count
+            canvas._selector_navigated = True
+            event.stop()
+            event.prevent_default()
+        elif event.key == 'tab' and options.display and options.option_count:
+            canvas._choose_selector_match(options.highlighted, apply=False)
+            event.stop()
+            event.prevent_default()
+        elif event.key == 'escape':
+            if options.display:
+                canvas._hide_selector_results()
+            else:
+                canvas.focus_view()
+            event.stop()
+            event.prevent_default()
+
+
+class _SearchInput(Input):
+    def on_key(self, event: events.Key) -> None:
+        canvas = self.parent
+        if not isinstance(canvas, LineageCanvas):
+            return
+        if event.key in {'up', 'down'}:
+            options = canvas.query_one('#lineage-search-results', OptionList)
+            if options.option_count:
+                options.highlighted = ((options.highlighted or 0) + (1 if event.key == 'down' else -1)) % options.option_count
+            event.stop()
+            event.prevent_default()
+        elif event.key == 'escape':
+            canvas.close_search()
+            event.stop()
+            event.prevent_default()
+
+
+class _HopBar(Widget, can_focus=True):
+    """Show linear provenance as a chain; page actual edges at branches/cycles."""
+    BINDINGS = [Binding('left,h', 'step(-1)', 'Previous edge'), Binding('right,l', 'step(1)', 'Next edge'),
+                Binding('enter', 'endpoint(1)', 'Target'), Binding('shift+enter', 'endpoint(0)', 'Source')]
+    DEFAULT_CSS = '_HopBar { height: 2; width: 1fr; color: $text; }'
+
+    def __init__(self, canvas: LineageCanvas) -> None:
+        super().__init__(id='lineage-hops')
+        self.canvas = canvas
+        self.position = 0
+        self._trace: ColumnTrace | None = None
+        self._chain: tuple[tuple[str, str], ...] = ()
+        self._edges = ()
+        self._labels: tuple[str, ...] = ()
+        self._chain_width = 0
+        self._hits: list[tuple[int, int, str, str, int]] = []
+
+    def _label(self, key: str, column: str) -> str:
+        graph = self.canvas.graph
+        assert graph is not None
+        node = graph.node(key)
+        name = node.display_name
+        if node.kind == 'source' and node.schema:
+            name = f'{node.schema}.{name}'
+        return f'{name}.{column}'
+
+    def _prepare(self) -> None:
+        trace = self.canvas.trace
+        if trace is self._trace:
+            return
+        self._trace = trace
+        self._chain, self._edges, self._labels = (), (), ()
+        self._chain_width = 0
+        self._hits.clear()
+        if not trace or not trace.edges:
+            return
+        self._edges = trace.edges
+        outgoing, incoming = {}, set()
+        for edge in trace.edges:
+            source, target = (edge.source_model, edge.source_col), (edge.target_model, edge.target_col)
+            if source in outgoing or target in incoming:
+                return
+            outgoing[source] = (target, edge)
+            incoming.add(target)
+        starts = outgoing.keys() - incoming
+        if len(starts) != 1:
+            return
+        current = next(iter(starts))
+        chain_nodes, chain_edges = [current], []
+        visited = {current}
+        while current in outgoing:
+            target, edge = outgoing[current]
+            if target in visited:
+                return
+            visited.add(target)
+            chain_nodes.append(target)
+            chain_edges.append(edge)
+            current = target
+        if len(chain_edges) != len(trace.edges):
+            return
+        self._chain, self._edges = tuple(chain_nodes), tuple(chain_edges)
+        self._labels = tuple(self._label(key, column) for key, column in self._chain)
+        self._chain_width = sum(map(cell_len, self._labels)) + 3 * (len(self._labels) - 1)
+
+    @staticmethod
+    def _detail(edge) -> str:
+        return (edge.transformation or 'Unknown transformation') + (f' · line {edge.line}' if edge.line is not None else '')
+
+    def render(self) -> Text:
+        self._prepare()
+        self._hits.clear()
+        trace, graph = self.canvas.trace, self.canvas.graph
+        if not trace or not graph:
+            return Text('')
+        if not trace.edges:
+            return Text('No indexed column hops · provenance unknown')
+        self.position %= len(self._edges)
+        edge = self._edges[self.position]
+        detail = self._detail(edge)
+        self.tooltip = Content(f'{graph.node(edge.source_model).full_name}.{edge.source_col} → '
+                               f'{graph.node(edge.target_model).full_name}.{edge.target_col}\n{detail}')
+        if self._chain:
+            whole = self._chain_width <= self.size.width
+            start = 0 if whole else self.position
+            line = '' if start == 0 else '‹ '
+            limit = self.size.width if whole else max(0, self.size.width - 2)
+            label_width = self.size.width if whole else max(1, (limit - cell_len(line) - 3) // 2)
+            end = start
+            for position in range(start, len(self._chain)):
+                label = _ellipsis(self._labels[position], label_width)
+                separator = ' → ' if position > start else ''
+                if cell_len(line) + cell_len(separator) + cell_len(label) > limit:
+                    break
+                line += separator
+                left = cell_len(line)
+                line += label
+                key, column = self._chain[position]
+                self._hits.append((left, cell_len(line), key, column, position))
+                end = position + 1
+            if end < len(self._chain):
+                line += ' ›'
+        else:
+            line = f'{self.position + 1}/{len(self._edges)} '
+            width = max(1, (self.size.width - cell_len(line) - 3) // 2)
+            for position, (key, column) in enumerate(((edge.source_model, edge.source_col),
+                                                     (edge.target_model, edge.target_col))):
+                if position:
+                    line += ' → '
+                left = cell_len(line)
+                line += _ellipsis(self._label(key, column), width)
+                self._hits.append((left, cell_len(line), key, column, position))
+        return Text(line + '\n' + _ellipsis(f'Edge {self.position + 1}/{len(self._edges)} · {detail}', self.size.width))
+
+    def action_step(self, direction: int) -> None:
+        self._prepare()
+        if self._edges:
+            self.position = (self.position + direction) % len(self._edges)
+            self.refresh()
+
+    def action_endpoint(self, target: int) -> None:
+        self._prepare()
+        if self._edges:
+            edge = self._edges[self.position % len(self._edges)]
+            self.canvas.focus_hop(edge.target_model if target else edge.source_model,
+                                  edge.target_col if target else edge.source_col)
+
+    def on_click(self, event: events.Click) -> None:
+        self._prepare()
+        if event.button == 1 and event.y == 0:
+            for left, right, key, column, position in self._hits:
+                if left <= event.x < right:
+                    if self._chain:
+                        self.position = max(0, position - 1)
+                        self.refresh()
+                    self.canvas.focus_hop(key, column)
+                    break
+            event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        self._prepare()
+        graph = self.canvas.graph
+        if graph and self._edges:
+            for left, right, key, column, position in self._hits:
+                if event.y == 0 and left <= event.x < right:
+                    edge = self._edges[max(0, position - 1)] if self._chain else self._edges[self.position]
+                    self.tooltip = Content(f'{graph.node(key).full_name}.{column}\n{self._detail(edge)}')
+                    break
+
+
+class DagView(Widget, can_focus=True):
+    """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
+    COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
+                         'dag-trace', 'dag-trace-edge',
+                         'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test'}
+    DEFAULT_CSS = """
+    DagView { height: 1fr; min-height: 3; background: $surface; }
+    DagView .dag-card { color: $text; background: $surface; }
+    DagView .dag-focus { color: $primary; text-style: bold; }
+    DagView .dag-muted { color: $text-muted; text-style: dim; }
+    DagView .dag-edge { color: $text-muted; }
+    DagView .dag-pred-edge { color: $success; text-style: bold; }
+    DagView .dag-succ-edge { color: $warning; text-style: bold; }
+    DagView .dag-trace { color: $text; text-style: bold underline; }
+    DagView .dag-trace-edge { color: $primary; text-style: bold; }
+    DagView .dag-source { color: $success; }
+    DagView .dag-staging { color: $primary; }
+    DagView .dag-intermediate { color: $secondary; }
+    DagView .dag-mart { color: $warning; }
+    DagView .dag-test { color: $warning; }
+    """
+    BINDINGS = [
+        Binding('left,h', 'navigate(-1,0)', 'Upstream', show=False, id='lineage_nav_left'),
+        Binding('right,l', 'navigate(1,0)', 'Downstream', show=False, id='lineage_nav_right'),
+        Binding('up,k', 'navigate(0,-1)', 'Previous', show=False, id='lineage_nav_up'),
+        Binding('down,j', 'navigate(0,1)', 'Next', show=False, id='lineage_nav_down'),
+        Binding('shift+left', 'pan(-8,0)', 'Pan left', show=False, id='lineage_pan_left'),
+        Binding('shift+right', 'pan(8,0)', 'Pan right', show=False, id='lineage_pan_right'),
+        Binding('shift+up', 'pan(0,-4)', 'Pan up', show=False, id='lineage_pan_up'),
+        Binding('shift+down', 'pan(0,4)', 'Pan down', show=False, id='lineage_pan_down'),
+        Binding('plus,equals', 'zoom(1.2)', 'Zoom in', show=False, id='lineage_zoom_in'),
+        Binding('minus', 'zoom(0.833333333333)', 'Zoom out', show=False, id='lineage_zoom_out'),
+        Binding('0', 'reset', 'Reset', id='lineage_zoom_reset'), Binding('f', 'fit', 'Fit', id='lineage_fit'),
+        Binding('c', 'columns', 'Columns', id='lineage_columns'), Binding('t', 'trace', 'Trace', id='lineage_trace'),
+        Binding('escape', 'clear_trace', 'Clear trace / close lineage', id='lineage_escape'),
+        Binding('slash', 'search', 'Search', id='lineage_search'),
+        Binding('enter', 'open(False)', 'Open', id='lineage_open'),
+        Binding('shift+enter', 'open(True)', 'Open split', id='lineage_open_split'),
+        Binding('shift+f10', 'menu', 'Actions', id='lineage_menu'),
+    ]
+
+    def __init__(self, canvas: LineageCanvas) -> None:
+        super().__init__(id='lineage-dag')
+        self.canvas = canvas
+        self.zoom = 1.0
+        self.camera_x = 0.0
+        self.camera_y = 0.0
+        self._frame: list[Strip] = []
+        self._frame_key: tuple = ()
+        self._drag: tuple[int, int] | None = None
+        self._dragged = False
+        self.rendered_nodes: tuple[str, ...] = ()
+        self.rendered_edges = 0
+
+    def invalidate(self) -> None:
+        self._frame_key = ()
+        self.refresh()
+
+    def world_to_screen(self, x: float, y: float) -> tuple[float, float]:
+        return (x - self.camera_x) * self.zoom, (y - self.camera_y) * self.zoom
+
+    def screen_to_world(self, x: float, y: float) -> tuple[float, float]:
+        return x / self.zoom + self.camera_x, y / self.zoom + self.camera_y
+
+    def _port_row(self, box: NodeBox, relative_row: float) -> int:
+        """Rasterize row centers, the same coordinates used by column-edge ports."""
+        return floor((box.y + relative_row - self.camera_y) * self.zoom)
+
+    def _screen_box(self, box: NodeBox) -> tuple[int, int, int, int]:
+        left = floor((box.x - self.camera_x) * self.zoom)
+        top = self._port_row(box, 0.5)
+        bottom = self._port_row(box, box.height - 0.5)
+        return left, top, max(1, round(box.width * self.zoom)), max(1, bottom - top + 1)
+
+    def center_node(self, key: str) -> None:
+        layout = self.canvas.graph_layout
+        if layout and key in layout.boxes:
+            box = layout.boxes[key]
+            self.camera_x = box.x + box.width / 2 - self.size.width / (2 * self.zoom)
+            target_y = box.y + min(box.height / 2, self.size.height / (4 * self.zoom))
+            if key == self.canvas.focused_key and self.canvas.selected_column and self.canvas.graph:
+                position = next((i for i, column in enumerate(self.canvas.graph.node(key).columns)
+                                 if column.name == self.canvas.selected_column), None)
+                if position is not None and key in self.canvas.effective_expanded:
+                    target_y = box.y + position + 1.5
+            self.camera_y = target_y - self.size.height / (2 * self.zoom)
+            self.invalidate()
+
+    def action_pan(self, dx: float, dy: float) -> None:
+        self.camera_x += dx / self.zoom
+        self.camera_y += dy / self.zoom
+        self.invalidate()
+
+    def zoom_at(self, factor: float, x: float | None = None, y: float | None = None) -> None:
+        x = self.size.width / 2 if x is None else x
+        y = self.size.height / 2 if y is None else y
+        wx, wy = self.screen_to_world(x, y)
+        self.zoom = min(2.5, max(0.15, self.zoom * factor))
+        self.camera_x, self.camera_y = wx - x / self.zoom, wy - y / self.zoom
+        self.invalidate()
+        self.canvas.update_status()
+
+    def action_zoom(self, factor: float) -> None:
+        self.zoom_at(factor)
+
+    def action_reset(self) -> None:
+        self.zoom = 1.0
+        self.center_node(self.canvas.focused_key)
+        self.canvas.update_status()
+
+    def action_fit(self) -> None:
+        layout = self.canvas.graph_layout
+        if layout and layout.boxes:
+            self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
+                                              (self.size.height - 2) / max(1, layout.height))))
+            self.camera_x = (layout.width - self.size.width / self.zoom) / 2
+            self.camera_y = (layout.height - self.size.height / self.zoom) / 2
+            if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
+                self.center_node(self.canvas.focused_key)
+            self.invalidate()
+            self.canvas.update_status()
+
+    def action_navigate(self, horizontal: int, vertical: int) -> None:
+        canvas, layout = self.canvas, self.canvas.graph_layout
+        if not canvas.graph or not layout or canvas.focused_key not in layout.boxes:
+            return
+        key = canvas.focused_key
+        if horizontal:
+            choices = [target if horizontal > 0 else source for source, target in layout.edges
+                       if (source if horizontal > 0 else target) == key]
+            if choices:
+                current = layout.boxes[key]
+                canvas.focus_node(min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item)))
+        elif key in canvas.effective_expanded and canvas.graph.node(key).columns:
+            columns = canvas.graph.node(key).columns
+            position = next((i for i, column in enumerate(columns) if column.name == canvas.selected_column),
+                            -1 if vertical > 0 else 0)
+            position = (position + vertical) % len(columns)
+            canvas.selected_column = columns[position].name
+            row = (layout.boxes[key].y + position + 1.5 - self.camera_y) * self.zoom
+            if not 1 <= row < self.size.height - 1:
+                self.center_node(key)
+            self.invalidate()
+        else:
+            siblings = layout.ranks[layout.boxes[key].rank]
+            canvas.focus_node(siblings[(siblings.index(key) + vertical) % len(siblings)])
+
+    def action_columns(self) -> None:
+        self.canvas.toggle_columns()
+
+    def action_trace(self) -> None:
+        canvas = self.canvas
+        if canvas.trace:
+            canvas.clear_trace()
+        elif canvas.selected_column:
+            canvas.show_trace(canvas.focused_key, canvas.selected_column)
+
+    def action_clear_trace(self) -> None:
+        if self.canvas.trace is not None or self.canvas.selected_column:
+            self.canvas.clear_trace()
+        else:
+            self.canvas.action_close()
+
+    def action_search(self) -> None:
+        self.canvas.open_search()
+
+    def action_open(self, split: bool = False) -> None:
+        if self.canvas.graph and self.canvas.focused_key:
+            self.canvas.post_message(LineageCanvas.OpenNode(self.canvas.focused_key, split))
+
+    def action_menu(self) -> None:
+        if self.canvas.graph and self.canvas.focused_key:
+            self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu'))
+
+    def action_close(self) -> None:
+        self.canvas.action_close()
+
+    def _hit(self, x: float, y: float) -> tuple[str, str]:
+        layout, graph = self.canvas.graph_layout, self.canvas.graph
+        if not layout or not graph:
+            return '', ''
+        for key in reversed(self.rendered_nodes):
+            box = layout.boxes[key]
+            left, top, width, height = self._screen_box(box)
+            if left <= x < left + width and top <= y < top + height:
+                columns = graph.node(key).columns
+                if key in self.canvas.effective_expanded and self.zoom >= 0.8 and top < y < top + height - 1:
+                    for position in reversed(range(len(columns))):
+                        row = self._port_row(box, position + 1.5)
+                        if row == y:
+                            return key, columns[position].name
+                return key, ''
+        return '', ''
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 1:
+            self.focus()
+            self._drag = event.screen_x, event.screen_y
+            self._dragged = False
+            self.capture_mouse()
+            event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._drag is not None:
+            dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
+            if dx or dy:
+                self._dragged = True
+                self.action_pan(-dx, -dy)
+                self._drag = event.screen_x, event.screen_y
+            event.stop()
+            return
+        key, column = self._hit(event.x, event.y)
+        if key and self.canvas.graph:
+            node = self.canvas.graph.node(key)
+            detail = node.full_name
+            if column:
+                field = next(field for field in node.columns if field.name == column)
+                detail += f'.{column}\n{field.type or "Unknown type"}'
+                evidence = [edge for edge in self.canvas.graph.column_edges
+                            if (edge.target_model, edge.target_col) == (key, column)]
+                detail += ''.join(f'\n{edge.transformation or "Unknown transformation"}' +
+                                  (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
+            detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
+            self.tooltip = Content(detail)
+        else:
+            self.tooltip = None
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.release_mouse()
+            event.stop()
+
+    def on_click(self, event: events.Click) -> None:
+        if self._dragged:
+            self._dragged = False
+            event.stop()
+            return
+        key, column = self._hit(event.x, event.y)
+        if key:
+            self.canvas.focus_node(key, center=False)
+            if event.button == 3:
+                self.action_menu()
+            elif event.button == 1 and column:
+                self.canvas.show_trace(key, column)
+            elif event.button == 1 and self.canvas.trace is not None:
+                self.canvas.clear_trace(center=False)
+            event.stop()
+
+    def _scroll(self, event: events.MouseEvent, dx: int, dy: int) -> None:
+        if event.ctrl:
+            self.zoom_at(1.2 if dx + dy < 0 else 1 / 1.2, event.x, event.y)
+        elif event.shift:
+            self.action_pan((dx or dy) * 4, 0)
+        else:
+            self.action_pan(dx * 4, dy * 3)
+        event.stop()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._scroll(event, 0, -1)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._scroll(event, 0, 1)
+
+    def on_mouse_scroll_left(self, event: events.MouseEvent) -> None:
+        self._scroll(event, -1, 0)
+
+    def on_mouse_scroll_right(self, event: events.MouseEvent) -> None:
+        self._scroll(event, 1, 0)
+
+    def render_line(self, y: int) -> Strip:
+        styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
+        frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
+                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace)
+        if self._frame_key != frame_key:
+            self._frame = self._draw_frame()
+            self._frame_key = frame_key
+        return self._frame[y] if 0 <= y < len(self._frame) else Strip.blank(self.size.width)
+
+    def _draw_frame(self) -> list[Strip]:
+        width, height = self.size
+        base = self.get_component_rich_style('dag-card')
+        chars = [[' '] * width for _ in range(height)]
+        styles = [[base] * width for _ in range(height)]
+        layout, graph = self.canvas.graph_layout, self.canvas.graph
+        self.rendered_nodes, self.rendered_edges = (), 0
+        if not layout or not graph or not width or not height:
+            return [Strip.blank(width, base) for _ in range(height)]
+
+        def text(x: int, y: int, value: str, style: Style, limit: int) -> None:
+            if not 0 <= y < height:
+                return
+            remaining = limit
+            for character in value:
+                cells = cell_len(character)
+                if cells > remaining:
+                    break
+                if cells and 0 <= x and x + cells <= width:
+                    chars[y][x], styles[y][x] = character, style
+                    for extra in range(1, cells):
+                        chars[y][x + extra], styles[y][x + extra] = '', style
+                x += cells
+                remaining -= cells
+
+        dots: dict[tuple[int, int], tuple[int, Style]] = {}
+        bits = ((1, 8), (2, 16), (4, 32), (64, 128))
+
+        def dot(x: float, y: float, style: Style) -> None:
+            sx, sy = floor(x * 2), floor(y * 4)
+            cx, cy = sx // 2, sy // 4
+            if 0 <= cx < width and 0 <= cy < height:
+                mask = dots.get((cx, cy), (0, style))[0]
+                dots[cx, cy] = mask | bits[sy % 4][sx % 2], style
+
+        def curve(points: tuple[tuple[float, float], ...], style: Style, depth: int = 0) -> bool:
+            xs, ys = tuple(p[0] for p in points), tuple(p[1] for p in points)
+            if max(xs) < 0 or min(xs) >= width or max(ys) < 0 or min(ys) >= height:
+                return False
+            if depth >= 24 or max(max(xs) - min(xs), (max(ys) - min(ys)) * 2) < 0.45:
+                dot(*points[0], style)
+                dot(*points[-1], style)
+                return True
+            a, b, c, d = points
+            ab = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            bc = ((b[0] + c[0]) / 2, (b[1] + c[1]) / 2)
+            cd = ((c[0] + d[0]) / 2, (c[1] + d[1]) / 2)
+            abc = ((ab[0] + bc[0]) / 2, (ab[1] + bc[1]) / 2)
+            bcd = ((bc[0] + cd[0]) / 2, (bc[1] + cd[1]) / 2)
+            mid = ((abc[0] + bcd[0]) / 2, (abc[1] + bcd[1]) / 2)
+            left = curve((a, ab, abc, mid), style, depth + 1)
+            right = curve((mid, bcd, cd, d), style, depth + 1)
+            return left or right
+
+        trace = self.canvas.trace
+        focused = self.canvas.focused_key
+        has_focus = bool(not trace and focused)
+        edge_style = self.get_component_rich_style('dag-muted' if (trace or has_focus) else 'dag-edge')
+        trace_style = self.get_component_rich_style('dag-trace')
+        trace_edge_style = self.get_component_rich_style('dag-trace-edge')
+        pred_edge_style = self.get_component_rich_style('dag-pred-edge')
+        succ_edge_style = self.get_component_rich_style('dag-succ-edge')
+        right, bottom = self.screen_to_world(width, height)
+        highlighted_routes: list[tuple[tuple, Style]] = []
+
+        def draw_route(cubics: tuple, route_style: Style) -> None:
+            visible = False
+            for cubic in cubics:
+                points = tuple(self.world_to_screen(x, y) for x, y in
+                               ((cubic.x0, cubic.y0), (cubic.x1, cubic.y1), (cubic.x2, cubic.y2), (cubic.x3, cubic.y3)))
+                visible = curve(points, route_style) or visible
+            self.rendered_edges += int(visible)
+
+        for (source, target, cubics, traced), (left, top, edge_right, edge_bottom) in zip(
+                self.canvas._routes, self.canvas._route_bounds):
+            if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
+                continue
+            highlight_style: Style | None = None
+            if trace:
+                if traced:
+                    highlight_style = trace_edge_style
+            elif has_focus:
+                if source == focused and target == focused:
+                    highlight_style = trace_edge_style
+                elif target == focused:
+                    highlight_style = pred_edge_style
+                elif source == focused:
+                    highlight_style = succ_edge_style
+            if highlight_style is not None:
+                highlighted_routes.append((cubics, highlight_style))
+            else:
+                draw_route(cubics, edge_style)
+        for cubics, route_style in highlighted_routes:
+            draw_route(cubics, route_style)
+        for (x, y), (mask, style) in dots.items():
+            chars[y][x], styles[y][x] = chr(0x2800 + mask), style
+
+        rendered = []
+        bottom = self.camera_y + height / self.zoom
+        end = bisect_right(self.canvas._node_tops, bottom)
+        traced_keys = {key for key, _ in trace.columns} if trace else set()
+        for key in islice(self.canvas._node_order, end):
+            box = layout.boxes[key]
+            x, y, w, h = self._screen_box(box)
+            if x >= width or x + w <= 0 or y >= height or y + h <= 0:
+                continue
+            rendered.append(key)
+            node = graph.node(key)
+            muted = bool(trace and key not in traced_keys)
+            style = self.get_component_rich_style('dag-muted') if muted else base
+            layer = node.layer.lower()
+            accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
+            if muted:
+                accent = style
+            if key == self.canvas.focused_key:
+                accent = self.get_component_rich_style('dag-focus')
+            for row in range(max(0, y), min(height, y + h)):
+                text(x, row, ' ' * w, style, w)
+            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '')
+            label = node.display_name + marks
+            if h < 3:
+                text(x, y, _ellipsis(label, w), accent, w)
+                continue
+            badge = layer_badge(node.layer)
+            expanded = key in self.canvas.effective_expanded
+            if expanded:
+                # Columns ON: draw a border around the columns, labeled on the top border as the table.
+                border_avail = max(0, w - 5)
+                name_floor = min(cell_len(node.display_name), max(10, border_avail // 2))
+                shown_marks = marks if border_avail - cell_len(marks) >= name_floor else ''
+                title = _ellipsis(node.display_name, max(0, border_avail - cell_len(shown_marks))) + shown_marks
+                if cell_len(label) + cell_len(badge) + 1 <= border_avail:
+                    title = label + ' ' + badge
+                if title and w >= 6:
+                    fill = max(0, w - 5 - cell_len(title))
+                    top_bar = '╭─ ' + title + ' ' + '─' * fill + '╮'
+                else:
+                    top_bar = '╭' + '─' * max(0, w - 2) + '╮'
+                text(x, y, top_bar, accent, w)
+            else:
+                text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
+            text(x, y + h - 1, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
+            for row in range(max(0, y + 1), min(height, y + h - 1)):
+                text(x, row, '│', accent, 1)
+                text(x + w - 1, row, '│', accent, 1)
+            available = max(0, w - 4)
+            if not expanded:
+                # Columns OFF: render just the compact table card.
+                name_floor = min(cell_len(node.display_name), max(12, available // 2))
+                shown_marks = marks if available - cell_len(marks) >= name_floor else ''
+                title = _ellipsis(node.display_name, max(0, available - cell_len(shown_marks))) + shown_marks
+                if cell_len(label) + cell_len(badge) + 1 <= available:
+                    title = label + ' ' + badge
+                header = self._port_row(box, 1.5)
+                text(x + 2, header, title, accent, available)
+            elif self.zoom >= 0.8:
+                if node.columns:
+                    for position, column in enumerate(node.columns):
+                        row = self._port_row(box, position + 1.5)
+                        if row <= y or row >= y + h - 1:
+                            continue
+                        selected = key == self.canvas.focused_key and column.name == self.canvas.selected_column
+                        active = trace and (key, column.name) in trace.columns
+                        column_style = trace_style if active or selected else style
+                        suffix = compact_type(column.type)
+                        name_width = max(0, available - cell_len(suffix) - 1)
+                        value = _ellipsis(column.name, name_width)
+                        value += ' ' * max(1, available - cell_len(value) - cell_len(suffix)) + suffix
+                        text(x + 2, row, value, column_style, available)
+                elif y + 1 < y + h - 1:
+                    muted_style = self.get_component_rich_style('dag-muted')
+                    text(x + 2, y + 1, _ellipsis('(no columns)', available), muted_style, available)
+        self.rendered_nodes = tuple(rendered)
+        result = []
+        for row_chars, row_styles in zip(chars, styles):
+            segments = []
+            start = 0
+            for position in range(1, width + 1):
+                if position == width or row_styles[position] != row_styles[start]:
+                    segments.append(Segment(''.join(row_chars[start:position]), row_styles[start]))
+                    start = position
+            result.append(Strip(segments, width))
+        return result
+
+
+class LineageCanvas(Vertical):
+    BINDINGS = [
+        Binding('ctrl+w', 'close', 'Close lineage', show=False, id='lineage_close'),
+    ]
+    DEFAULT_CSS = """
+    LineageCanvas { height: 1fr; min-width: 0; }
+    #lineage-toolbar { height: 3; overflow-x: auto; }
+    #lineage-selector { width: 30; min-width: 18; }
+    #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
+    #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
+    #lineage-selector-results { height: auto; max-height: 8; }
+    #lineage-status { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
+    #lineage-status.error { color: $error; }
+    #lineage-search { height: 3; }
+    #lineage-search-results { height: auto; max-height: 8; }
+    #lineage-hop-controls { height: 2; }
+    #lineage-hop-controls Button { min-width: 3; width: 3; height: 1; margin: 0; padding: 0; }
+    """
+
+    class Focused(Message):
+        def __init__(self, key: str) -> None:
+            super().__init__()
+            self.key = key
+
+    class OpenNode(Message):
+        def __init__(self, key: str, split: bool = False) -> None:
+            super().__init__()
+            self.key, self.split = key, split
+
+    class TraceChanged(Message):
+        def __init__(self, key: str, column: str = '') -> None:
+            super().__init__()
+            self.key, self.column = key, column
+
+    class ActionRequested(Message):
+        def __init__(self, key: str, action: str) -> None:
+            super().__init__()
+            self.key, self.action = key, action
+
+    def __init__(self, *, id: str = 'lineage-canvas') -> None:
+        super().__init__(id=id)
+        self.graph: LineageGraph | None = None
+        self.focused_key = ''
+        self.selected_column = ''
+        self.trace: ColumnTrace | None = None
+        self._trace_origin: tuple[str, str] | None = None
+        self.selector = 'All'
+        self.tests = False
+        self.sources = True
+        self.exposures = True
+        self.columns = False
+        self.visible_keys: frozenset[str] = frozenset()
+        self.expanded: set[str] = set()
+        self.effective_expanded: frozenset[str] = frozenset()
+        self._revealed: set[str] = set()
+        self.graph_layout: GraphLayout | None = None
+        self._routes: list[tuple[str, str, tuple, bool]] = []
+        self._route_bounds: list[tuple[float, float, float, float]] = []
+        self._node_order: tuple[str, ...] = ()
+        self._node_tops: tuple[float, ...] = ()
+        self._search_matches: list[_ProjectMatch] = []
+        self._selector_matches: list[_ProjectMatch] = []
+        self._selector_navigated = False
+        self.view = DagView(self)
+        self.hops = _HopBar(self)
+
+    def compose(self) -> ComposeResult:
+        with HorizontalScroll(id='lineage-toolbar'):
+            yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
+            for name, label in [('tests', 'Tests Off'), ('sources', 'Sources On'),
+                                ('exposures', 'Exposures On'), ('columns', 'Columns Off'),
+                                ('fit', 'Fit View'), ('actions', 'Actions')]:
+                yield Button(label, id='lineage-' + name, compact=True)
+            yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
+                         tooltip='Close Lineage (Esc / Ctrl+W)')
+        yield OptionList(id='lineage-selector-results')
+        yield _SearchInput(placeholder='Search sources, models, tests, columns…', id='lineage-search')
+        yield OptionList(id='lineage-search-results')
+        yield self.view
+        with Horizontal(id='lineage-hop-controls'):
+            yield Button('‹', id='lineage-hop-prev', compact=True, tooltip='Previous actual column edge')
+            yield self.hops
+            yield Button('›', id='lineage-hop-next', compact=True, tooltip='Next actual column edge')
+        yield Static('', id='lineage-status', markup=False)
+
+    def on_mount(self) -> None:
+        self.query_one('#lineage-selector-results').display = False
+        self.query_one('#lineage-search').display = False
+        self.query_one('#lineage-search-results').display = False
+        for button in self.query(Button):
+            button.active_effect_duration = 0
+        self.call_after_refresh(self._sync_controls)
+        if self.graph:
+            self.call_after_refresh(self.view.center_node, self.focused_key)
+
+    def action_close(self) -> None:
+        self.post_message(self.ActionRequested(self.focused_key, 'close'))
+
+    def _sync_controls(self) -> None:
+        if not self.is_mounted:
+            return
+        for name in ('tests', 'sources', 'exposures', 'columns'):
+            self.query_one('#lineage-' + name, Button).label = f'{name.title()} {"On" if getattr(self, name) else "Off"}'
+        for control in self.query('#lineage-toolbar Button, #lineage-selector'):
+            if control.id == 'lineage-close':
+                control.disabled = False
+            else:
+                control.disabled = self.graph is None
+        self.query_one('#lineage-actions', Button).disabled = not self.graph or not self.focused_key
+        self.query_one('#lineage-hop-controls').display = self.trace is not None
+        self.update_status()
+
+    def update_status(self, error: str = '') -> None:
+        if not self.is_mounted:
+            return
+        status = self.query_one('#lineage-status', Static)
+        status.set_class(bool(error), 'error')
+        if error:
+            status.update(error)
+        elif not self.graph:
+            status.update('No lineage graph · open an indexed resource · Esc/Ctrl+W close')
+        else:
+            status.update(f'{len(self.visible_keys)} nodes · {round(self.view.zoom * 100)}% · '
+                          + ('Partial column evidence · ' if self.graph.limited else '')
+                          + ('Overview limited to readable scale; / search · ' if self.view.zoom <= 0.15 else '')
+                          + 'h/l dependencies · j/k rows · c columns · t trace · / search · Esc/Ctrl+W close')
+
+    def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
+        previous = self.graph
+        self.graph = graph
+        available = graph.nodes.keys() | graph.test_nodes.keys()
+        self._revealed.intersection_update(available)
+        self.expanded.intersection_update(available)
+        if previous is None:
+            self.selector = 'All'
+            self.focused_key = focus if focus in available else next(iter(graph.roots), next(iter(graph.nodes), ''))
+        elif focus in available:
+            self.focused_key = focus
+        elif self.focused_key not in available:
+            self.focused_key = next(iter(graph.roots), next(iter(graph.nodes), ''))
+            self.selected_column = ''
+        if self._trace_origin:
+            key, column = self._trace_origin
+            if key in graph.nodes and any(field.name == column for field in graph.node(key).columns):
+                self.trace = graph.trace(key, column)
+            else:
+                self.trace, self._trace_origin, self.selected_column = None, None, ''
+        try:
+            selected = graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+        except ValueError:
+            self.selector = 'All'
+            selected = graph.select('All', tests=self.tests, sources=self.sources, exposures=self.exposures)
+        self._rebuild(selected)
+        self._sync_controls()
+        if self.is_mounted:
+            selector_input = self.query_one('#lineage-selector', Input)
+            with selector_input.prevent(Input.Changed):
+                selector_input.value = self.selector
+            if previous is None:
+                self.call_after_refresh(self.view.center_node, self.focused_key)
+
+    def _rebuild(self, selected: frozenset[str] | None = None) -> None:
+        if not self.graph:
+            return
+        if selected is None:
+            selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+        traced = {key for key, _ in self.trace.columns} if self.trace else set()
+        self.visible_keys = frozenset(selected | self._revealed | traced)
+        expanded = (self.visible_keys if self.columns else self.expanded) | traced
+        self.effective_expanded = frozenset(expanded)
+        self.graph_layout = layout_graph(self.graph, self.visible_keys, self.effective_expanded)
+        self._node_order = tuple(sorted(self.graph_layout.boxes, key=lambda key: (self.graph_layout.boxes[key].y, key)))
+        self._node_tops = tuple(self.graph_layout.boxes[key].y for key in self._node_order)
+        self._routes = [(source, target, route_edge(self.graph_layout, source, target), False)
+                        for source, target in self.graph_layout.edges]
+        if self.trace:
+            ports = {(key, column.name): position + 1.5 for key in traced
+                     for position, column in enumerate(self.graph.node(key).columns)}
+            self._routes.extend((edge.source_model, edge.target_model,
+                                 route_edge(self.graph_layout, edge.source_model, edge.target_model,
+                                            source_row=ports[edge.source_model, edge.source_col],
+                                            target_row=ports[edge.target_model, edge.target_col]), True)
+                                for edge in self.trace.edges)
+        self._route_bounds = []
+        for _, _, cubics, _ in self._routes:
+            xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
+            ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
+            self._route_bounds.append((min(xs), min(ys), max(xs), max(ys)))
+        self.view.invalidate()
+        self.hops.refresh()
+
+    def clear(self) -> None:
+        self.graph, self.graph_layout, self.trace, self._trace_origin = None, None, None, None
+        self.focused_key = self.selected_column = ''
+        self.visible_keys = self.effective_expanded = frozenset()
+        self.expanded.clear()
+        self._revealed.clear()
+        self._routes.clear()
+        self._route_bounds.clear()
+        self._node_order = self._node_tops = ()
+        self._search_matches.clear()
+        self._selector_matches.clear()
+        self._selector_navigated = False
+        self.view.tooltip = self.hops.tooltip = None
+        self.view.invalidate()
+        if self.is_mounted:
+            self._hide_selector_results()
+            self.close_search(restore_focus=False)
+            self.query_one('#lineage-search', Input).value = ''
+            self.query_one('#lineage-search-results', OptionList).clear_options()
+            self.query_one('#lineage-selector-results', OptionList).clear_options()
+        self._sync_controls()
+
+    def focus_view(self) -> None:
+        self.view.focus()
+
+    def focus_node(self, key: str, *, center: bool = True, notify: bool = True) -> None:
+        if not self.graph or key not in self.graph.nodes and key not in self.graph.test_nodes:
+            return
+        changed = key != self.focused_key
+        self.focused_key = key
+        if changed:
+            self.selected_column = ''
+        if key not in self.visible_keys:
+            self._revealed.add(key)
+            self._rebuild()
+        if center:
+            self.view.center_node(key)
+        self.view.invalidate()
+        if changed and notify:
+            self.post_message(self.Focused(key))
+
+    def show_trace(self, key: str, column: str, *, notify: bool = True) -> None:
+        if not self.graph:
+            return
+        try:
+            trace = self.graph.trace(key, column)
+        except ValueError as error:
+            self.update_status(str(error))
+            return
+        changed = self._trace_origin != (key, column)
+        self.focus_node(key, center=False, notify=notify)
+        self.selected_column = column
+        self.trace, self._trace_origin = trace, (key, column)
+        self.hops.position = 0
+        self._rebuild()
+        self.view.zoom = max(1.0, self.view.zoom)
+        self._sync_controls()
+        self.view.center_node(key)
+        if changed and notify:
+            self.post_message(self.TraceChanged(key, column))
+
+    def clear_trace(self, *, notify: bool = True, center: bool = True) -> None:
+        changed = self.trace is not None or bool(self.selected_column)
+        self.trace, self._trace_origin, self.selected_column = None, None, ''
+        self._rebuild()
+        self._sync_controls()
+        if center:
+            self.view.center_node(self.focused_key)
+        if changed and notify:
+            self.post_message(self.TraceChanged(self.focused_key))
+
+    def focus_hop(self, key: str, column: str) -> None:
+        self.focus_node(key)
+        self.selected_column = column
+        self.view.center_node(key)
+        self.focus_view()
+        self.post_message(self.TraceChanged(key, column))
+
+    def toggle_columns(self) -> None:
+        key = self.focused_key
+        if not self.graph or not key:
+            return
+        if key in self.effective_expanded:
+            if self.trace:
+                self.clear_trace()
+            if self.columns:
+                self.expanded.update(self.visible_keys)
+                self.columns = False
+            self.expanded.discard(key)
+            self.selected_column = ''
+        else:
+            self.expanded.add(key)
+            columns = self.graph.node(key).columns
+            self.selected_column = columns[0].name if columns else ''
+            self.view.zoom = max(1.0, self.view.zoom)
+        self._rebuild()
+        self._sync_controls()
+        self.view.center_node(key)
+
+    def apply_selector(self, selector: str) -> bool:
+        if not self.graph:
+            return False
+        try:
+            selected = self.graph.select(selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+        except ValueError as error:
+            self.update_status(str(error))
+            return False
+        self.selector = selector.strip()
+        had_trace = self.trace is not None or bool(self.selected_column)
+        self._revealed.clear()
+        self.trace, self._trace_origin, self.selected_column = None, None, ''
+        self._rebuild(selected)
+        if self.focused_key not in self.visible_keys:
+            if self.visible_keys:
+                self.focus_node(min(self.visible_keys))
+            else:
+                self.focused_key = ''
+        if had_trace:
+            self.post_message(self.TraceChanged(self.focused_key))
+        self._sync_controls()
+        self.view.center_node(self.focused_key)
+        return True
+
+    def _selector_split(self, value: str) -> tuple[str, str, str]:
+        match = _SELECTOR_PARTS.match(value)
+        if not match:
+            return '', value.strip(), ''
+        return match.group(1), match.group(2).strip(), match.group(3)
+
+    def _project_matches(self, query: str) -> list[_ProjectMatch]:
+        if not self.graph:
+            return []
+        folded = query.casefold().strip()
+
+        def fuzzy(primary: str, secondary: str = '') -> tuple[int, int, int, int] | None:
+            if not folded:
+                return (0, 0, 0, len(primary))
+            p = primary.casefold()
+            if p == folded:
+                return (0, 0, 0, len(p))
+            if p.startswith(folded):
+                return (1, 0, 0, len(p))
+            idx = p.find(folded)
+            if idx >= 0:
+                return (2, 0, idx, len(p))
+            haystack = p + (' ' + secondary.casefold() if secondary else '')
+            pos, gaps, first = -1, 0, -1
+            for ch in folded:
+                found = haystack.find(ch, pos + 1)
+                if found < 0:
+                    return None
+                if first < 0:
+                    first = found
+                gaps += found - pos - 1
+                pos = found
+            return (3 if first < len(p) else 4, gaps, first, len(p))
+
+        kind_order = {'model': 0, 'source': 1, 'seed': 1, 'snapshot': 1, 'exposure': 2,
+                      'metric': 2, 'semantic_model': 2, 'analysis': 2, 'test': 3, 'unit_test': 3, 'column': 4}
+        kind_tag = {'model': 'MDL', 'source': 'SRC', 'seed': 'SEED', 'snapshot': 'SNAP',
+                    'exposure': 'EXP', 'metric': 'MET', 'semantic_model': 'SEM',
+                    'analysis': 'ANA', 'test': 'TST', 'unit_test': 'UTST', 'column': 'COL'}
+        scored: list[tuple[tuple, _ProjectMatch]] = []
+        for node in self.graph.nodes.values():
+            rank = fuzzy(node.display_name, node.full_name)
+            if rank is not None:
+                tag = kind_tag.get(node.kind, node.kind.upper()[:4])
+                scored.append((
+                    (rank[0], kind_order.get(node.kind, 2), rank[1], rank[2], rank[3], node.key),
+                    _ProjectMatch(node.kind, node.key, '', node.display_name,
+                                  f'[{tag}] {node.display_name} · {node.full_name}'),
+                ))
+            for column in node.columns:
+                qualified = f'{node.display_name}.{column.name}'
+                col_rank = fuzzy(column.name, f'{qualified} {node.full_name}')
+                if col_rank is not None:
+                    # Also check direct match on qualified `model.column`.
+                    q_rank = fuzzy(qualified, node.full_name)
+                    if q_rank is not None and q_rank < col_rank:
+                        col_rank = q_rank
+                    col_type = compact_type(column.type)
+                    scored.append((
+                        (col_rank[0], kind_order['column'], col_rank[1], col_rank[2], col_rank[3],
+                         node.key, column.name),
+                        _ProjectMatch('column', node.key, column.name, qualified,
+                                      f'[COL] {qualified} · {col_type} · {node.full_name}'),
+                    ))
+        seen_tests: set[str] = set()
+        for node in self.graph.test_nodes.values():
+            seen_tests.add(node.key)
+            rank = fuzzy(node.display_name, node.full_name)
+            if rank is not None:
+                tag = kind_tag.get(node.kind, 'TST')
+                scored.append((
+                    (rank[0], kind_order['test'], rank[1], rank[2], rank[3], node.key),
+                    _ProjectMatch('test', node.key, '', node.display_name,
+                                  f'[{tag}] {node.display_name} · {node.full_name}'),
+                ))
+        for node in self.graph.nodes.values():
+            for test in node.tests:
+                if test.key in seen_tests:
+                    continue
+                seen_tests.add(test.key)
+                test_name = f'{test.type}({test.column})' if test.column else test.type
+                rank = fuzzy(test_name, f'{node.display_name} {test.key}')
+                if rank is not None:
+                    scored.append((
+                        (rank[0], kind_order['test'], rank[1], rank[2], rank[3], node.key, test.key),
+                        _ProjectMatch('test', node.key, test.column or '', node.display_name,
+                                      f'[TST] {test_name} · on {node.display_name}'),
+                    ))
+        return [match for _, match in nsmallest(12, scored, key=lambda pair: pair[0])]
+
+    def _activate_match(self, match: _ProjectMatch) -> None:
+        if not self.graph:
+            return
+        if match.kind == 'column' and match.column:
+            self.show_trace(match.key, match.column)
+            return
+        if match.kind == 'test' and match.key in self.graph.test_nodes and not self.tests:
+            self._revealed.add(match.key)
+            self._rebuild()
+            self._sync_controls()
+        self.focus_node(match.key)
+        if match.column:
+            self.show_trace(match.key, match.column)
+        else:
+            self.call_after_refresh(self.view.center_node, self.focused_key)
+
+    def _hide_selector_results(self) -> None:
+        self._selector_navigated = False
+        if self.is_mounted:
+            self.query_one('#lineage-selector-results').display = False
+
+    def _update_selector_suggestions(self, value: str) -> None:
+        if not self.graph or not self.is_mounted:
+            return
+        options = self.query_one('#lineage-selector-results', OptionList)
+        _, core, _ = self._selector_split(value)
+        if not core or core.casefold() == 'all':
+            self._selector_matches = []
+            options.clear_options()
+            options.display = False
+            self._selector_navigated = False
+            return
+        matches = self._project_matches(core)
+        self._selector_matches = matches
+        self._selector_navigated = False
+        options.clear_options()
+        if not matches:
+            options.display = False
+            return
+        options.add_options([Content(match.label) for match in matches])
+        options.highlighted = 0
+        options.display = True
+
+    def _choose_selector_match(self, position: int | None, *, apply: bool = True) -> bool:
+        if position is None or not (0 <= position < len(self._selector_matches)):
+            return False
+        match = self._selector_matches[position]
+        selector_input = self.query_one('#lineage-selector', Input)
+        self._hide_selector_results()
+        if match.kind == 'column' or (match.kind == 'test' and match.key in (self.graph.test_nodes if self.graph else {})):
+            self._activate_match(match)
+            self.focus_view()
+            return True
+        prefix, _, suffix = self._selector_split(selector_input.value)
+        completed = f'{prefix}{match.insert}{suffix}'
+        with selector_input.prevent(Input.Changed):
+            selector_input.value = completed
+            selector_input.cursor_position = len(completed)
+        if apply:
+            if self.apply_selector(completed):
+                self.focus_view()
+        return True
+
+    @on(Input.Changed, '#lineage-selector')
+    def _selector_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        if self.query_one('#lineage-selector', Input).has_focus:
+            self._update_selector_suggestions(event.value)
+
+    @on(events.DescendantBlur)
+    def _selector_blurred(self, event: events.DescendantBlur) -> None:
+        if event.widget.id == 'lineage-selector':
+            focused = self.app.focused if self.is_mounted else None
+            if focused is None or focused.id != 'lineage-selector-results':
+                self._hide_selector_results()
+
+    @on(OptionList.OptionSelected, '#lineage-selector-results')
+    def _selector_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._choose_selector_match(event.option_index, apply=True)
+
+    @on(Input.Submitted, '#lineage-selector')
+    def _selector_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        options = self.query_one('#lineage-selector-results', OptionList)
+        if options.display and self._selector_navigated and self._selector_matches:
+            if self._choose_selector_match(options.highlighted, apply=True):
+                return
+        self._hide_selector_results()
+        if self.apply_selector(event.value):
+            self.focus_view()
+
+    @on(Button.Pressed)
+    def _button(self, event: Button.Pressed) -> None:
+        name = (event.button.id or '').removeprefix('lineage-')
+        if name == 'close':
+            event.stop()
+            self.action_close()
+            return
+        if name not in {'tests', 'sources', 'exposures', 'columns', 'fit', 'actions', 'hop-prev', 'hop-next'}:
+            return
+        event.stop()
+        if not self.graph:
+            return
+        if name in {'tests', 'sources', 'exposures'}:
+            old = getattr(self, name)
+            setattr(self, name, not old)
+            try:
+                selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+            except ValueError as error:
+                setattr(self, name, old)
+                self.update_status(str(error))
+                return
+            self._revealed.clear()
+            had_trace = self.trace is not None or bool(self.selected_column)
+            self.trace, self._trace_origin, self.selected_column = None, None, ''
+            self._rebuild(selected)
+            if self.focused_key not in self.visible_keys:
+                if self.visible_keys:
+                    self.focus_node(min(self.visible_keys))
+                else:
+                    self.focused_key = ''
+            if had_trace:
+                self.post_message(self.TraceChanged(self.focused_key))
+        elif name == 'columns':
+            self.columns = not self.columns
+            self.expanded.clear()
+            if self.columns:
+                self.view.zoom = max(1.0, self.view.zoom)
+            self._rebuild()
+        elif name == 'fit':
+            self.view.action_fit()
+        elif name == 'actions':
+            self.view.action_menu()
+        else:
+            self.hops.action_step(-1 if name == 'hop-prev' else 1)
+        self._sync_controls()
+        if name in {'tests', 'sources', 'exposures', 'columns'}:
+            self.view.center_node(self.focused_key)
+        self.focus_view()
+
+    def open_search(self) -> None:
+        if self.graph and self.is_mounted:
+            self._hide_selector_results()
+            search = self.query_one('#lineage-search', Input)
+            search.display = self.query_one('#lineage-search-results').display = True
+            search.focus()
+            self._search(search.value)
+
+    def close_search(self, *, restore_focus: bool = True) -> None:
+        if self.is_mounted:
+            was_open = self.query_one('#lineage-search').display
+            self.query_one('#lineage-search').display = False
+            self.query_one('#lineage-search-results').display = False
+            if restore_focus and self.display and (was_open or self.has_focus_within):
+                self.focus_view()
+
+    def _search(self, query: str) -> None:
+        if not self.graph:
+            return
+        top = self._project_matches(query)
+        self._search_matches = top
+        options = self.query_one('#lineage-search-results', OptionList)
+        options.clear_options()
+        options.add_options([Content(match.label) for match in top])
+        options.highlighted = 0 if top else None
+        if not top:
+            self.update_status('No indexed source, model, test, or column matches this search')
+        else:
+            self.update_status()
+
+    @on(Input.Changed, '#lineage-search')
+    def _search_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self._search(event.value)
+
+    def _choose_search(self, position: int | None) -> None:
+        if position is not None and 0 <= position < len(self._search_matches):
+            match = self._search_matches[position]
+            self.close_search()
+            self._activate_match(match)
+
+    @on(Input.Submitted, '#lineage-search')
+    def _search_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._choose_search(self.query_one('#lineage-search-results', OptionList).highlighted)
+
+    @on(OptionList.OptionSelected, '#lineage-search-results')
+    def _search_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._choose_search(event.option_index)

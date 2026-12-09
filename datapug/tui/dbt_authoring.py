@@ -10,22 +10,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rich.text import Text
-from textual import on
-from textual.app import ComposeResult
 from textual.containers import Vertical
-from textual.widgets import OptionList, Static, TabbedContent, TextArea, Tree
-from textual.widgets.tree import TreeNode
+from textual.widgets import TabbedContent, TextArea
 
 from datapug.dbt import DbtError
-from datapug.dbt_analysis import ColumnOrigin, DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
+from datapug.dbt_analysis import DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
 from datapug.dbt_compiled_mapping import counterpart
 from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_index import DbtIndex, IndexNote
+from datapug.dbt_lineage import LineageGraph
 from datapug.dbt_model_overlay import model_overlay
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_references import DbtReference, find_references, local_symbol_at
 from datapug.dbt_source_edits import _SourceScan, scan_missing_sources
-from .dbt_column_graph import ColumnFlow, ColumnGraph
+from .lineage_inspector import DbtLineage
 from .dbt_completion import complete_dbt_sql
 from .dbt_model_completion import complete_dbt, complete_description
 from .problems import ProblemsPanel
@@ -37,11 +35,8 @@ if TYPE_CHECKING:
 
 
 _DELAY = 0.32
-_TRACE_FILES = 16
-_TRACE_SITES = 512  # Bound non-SQL dependencies and high fan-out, too.
-_TREE_ROWS = 300
-_TREE_DEPTH = 14
-_DIAGNOSTICS_PAGE = 100
+_TRACE_FILES = 32
+_TRACE_SITES = 1024  # Bound non-SQL dependencies and high fan-out, too.
 
 
 @dataclass(frozen=True)
@@ -63,12 +58,14 @@ class _Site:
     source_id: str
     source_identity: int
     sources_path: str
+    graph_focus: str = ''
+    dirty_paths: frozenset[str] = frozenset()
 
 
 @dataclass
 class _Feedback:
     analysis: DbtAnalysis
-    graph: ColumnGraph | None = None
+    graph: LineageGraph | None = None
     trace_limited: bool = False
     index_notes: tuple[IndexNote, ...] = ()
     source_scan: _SourceScan | None = None
@@ -82,8 +79,11 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
         analysis = analyze_file(index, site.path, site.text, site.dialect, schema) if site.path else DbtAnalysis()
     graph = None
     limited = False
-    if site.trace and site.linked and index is not None:
-        roots = index.for_path(site.path)
+    if site.trace and index is not None:
+        roots = tuple(r for r in index.for_path(site.path) if site.linked
+                      and r.kind in {'model', 'source', 'seed', 'snapshot', 'exposure', 'metric', 'semantic_model', 'analysis'})
+        if not roots and site.graph_focus in index.resources:
+            roots = (index.resources[site.graph_focus],)
         limited = len(roots) > _TRACE_SITES // 2
         roots = roots[:_TRACE_SITES // 2]
         try:
@@ -93,8 +93,12 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
         source_analysis = (analysis if authored == site.text else
                            analyze_file(index, site.path, authored, site.dialect, schema))
         related = {resource.key: source_analysis for resource in roots if resource.path == site.path}
-        pending = deque((resource.key, edges) for resource in roots
-                        for edges in (index.upstream, index.downstream))
+        starts = tuple(dict.fromkeys((*(r.key for r in roots),
+                                     *((site.graph_focus,) if site.graph_focus in index.resources else ()))))
+        # The focused card is first: large projects inspect columns lazily around it.
+        if site.graph_focus in starts:
+            starts = (site.graph_focus, *(key for key in starts if key != site.graph_focus))
+        pending = deque((key, edges) for key in starts for edges in (index.upstream, index.downstream))
         remaining = _TRACE_SITES - len(pending)
         visited: set[tuple[str, bool]] = set()
         parsed: dict[str, DbtAnalysis] = {site.path: source_analysis}
@@ -117,12 +121,14 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
                         continue
                     parsed[path] = analyze_file(index, path, text, site.dialect, schema)
                 related[key] = parsed[path]
-            children = edges.get(key, ())
+            children = tuple(child for child in edges.get(key, ())
+                             if index.resources[child].kind not in {'test', 'unit_test'})
             count = min(remaining, len(children))
             limited |= count < len(children)
             pending.extend((child, edges) for child in islice(children, count))
             remaining -= count
-        graph = ColumnGraph(index, related, roots)
+        graph = LineageGraph(index, related, tuple(r.key for r in roots),
+                             dirty_paths=site.dirty_paths, limited=limited)
     return _Feedback(analysis, graph, limited, index.warning_notes if index is not None else ())
 
 
@@ -162,15 +168,17 @@ class DbtAuthoring:
         native = editor.file_format == 'sql' and (not enabled or converted or not (link or editor.dbt_template))
         if not native and not enabled:
             path = ''
-        trace = (enabled and ide.pane_visible('schema')
+        trace = (enabled and (ide.lineage.is_open or ide.pane_visible('schema')
                  and ide.query_one('#explorer-tabs', TabbedContent).active == 'tab-dbt'
-                 and ide.query_one('#dbt-panels', TabbedContent).active == 'dbt-panel-lineage')
+                 and ide.query_one('#dbt-panels', TabbedContent).active == 'dbt-panel-lineage'))
         home = ide._dbt_home if enabled else ''
         page = ide.function_editor._draft_identity if function else ide._document_identity
         target = ide.session.dbt_target_settings(home, source_id)
         return _Site(ide._workspace_key, page, home, target, path, editor.text if path else '',
                      editor.dialect, schema_id, bool(link), trace, self._epoch, native, id(editor),
-                     editor._syntax_revision, source_id, id(source), ide.session.dbt_sources_path if enabled else '')
+                     editor._syntax_revision, source_id, id(source), ide.session.dbt_sources_path if enabled else '',
+                     ide.lineage.requested_focus if enabled else '',
+                     ide.lineage.dirty_paths(home) if enabled and trace else frozenset())
 
     def _schema(self, source_id: str) -> SchemaContext:
         session = self.ide.session
@@ -211,6 +219,7 @@ class DbtAuthoring:
                 previous.workspace, previous.home, previous.target, previous.dialect, previous.source_identity):
             self._index = self._index_key = None
             self._index_drafts = {}
+            self.ide.lineage.sync()
         if self._editor is not None:
             self._editor.set_dbt_feedback()
         self._editor = self.ide.active_sql_editor() if site else None
@@ -298,7 +307,8 @@ class DbtAuthoring:
                                     can_open=self._can_open, navigate=self._navigate_hover, add_source=self._add_missing_source)
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
-                self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
+                self.ide.lineage.publish(site, feedback.graph)
+                await self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and not site.native):
                 self.ide.palette.queue_sync()
             if self._pending_navigation is not None and self._pending_navigation[0] == site:
@@ -645,164 +655,3 @@ class DbtProblems(ProblemsPanel):
 
     def show(self, site: _Site, feedback: _Feedback) -> None:
         self.publish(site, feedback.analysis, feedback.index_notes)
-
-
-@dataclass(frozen=True, slots=True)
-class _ColumnPage:
-    key: str
-    start: int = 0
-
-
-class DbtLineage(Vertical):
-    """Resource edges and traced output-column edges, bounded for terminal display."""
-
-    def __init__(self, ide: DataPugApp) -> None:
-        super().__init__()
-        self.ide = ide
-        self._diagnostics: tuple[Diagnostic, ...] = ()
-        self._graph: ColumnGraph | None = None
-
-    def compose(self) -> ComposeResult:
-        yield Tree("Lineage", id="dbt-lineage-tree")
-        yield ColumnFlow(self.ide)
-        yield Static("Open a dbt resource.", classes="dbt-panel-status", markup=False)
-
-    def focus_view(self) -> None:
-        flow = self.query_one(ColumnFlow)
-        (flow.query_one(OptionList) if flow.display else self.query_one(Tree)).focus()
-
-    @on(ColumnFlow.Closed)
-    def _close_flow(self) -> None:
-        self.query_one(ColumnFlow).reset()
-        tree = self.query_one(Tree)
-        tree.display = True
-        tree.focus()
-
-    def clear(self, label: str) -> None:
-        self._diagnostics = ()
-        self._graph = None
-        flow = self.query_one(ColumnFlow)
-        was_focused = flow.has_focus_within
-        flow.reset()
-        tree = self.query_one(Tree)
-        tree.display = True
-        if was_focused:
-            tree.focus()
-        tree.clear()
-        tree.root.set_label(label)
-        self.query_one('.dbt-panel-status', Static).update('')
-
-    def show(self, index: DbtIndex | None, path: str, feedback: _Feedback) -> None:
-        self.clear("Lineage")
-        tree = self.query_one(Tree)
-        roots = index.for_path(path) if index is not None and path else ()
-        tree.root.expand()
-        self._diagnostics = diagnostics = feedback.analysis.diagnostics
-        if diagnostics:
-            group = tree.root.add(f'File diagnostics ({len(diagnostics)})')
-            if len(diagnostics) <= _DIAGNOSTICS_PAGE:
-                self._add_diagnostics(group, range(len(diagnostics)))
-            else:
-                for first in range(0, len(diagnostics), _DIAGNOSTICS_PAGE):
-                    page = range(first, min(first + _DIAGNOSTICS_PAGE, len(diagnostics)))
-                    group.add(f'{page.start + 1}–{page.stop}', data=page)
-        if feedback.index_notes:
-            group = tree.root.add(f'Project index notes ({len(feedback.index_notes)})')
-            for note in feedback.index_notes:
-                group.add_leaf(Text(note.message), data=note)
-        if not roots or index is None:
-            tree.root.set_label("No lineage for the open file" if path else "Open a dbt resource")
-            return
-        tree.root.set_label(Text(path))
-        left = _TREE_ROWS
-        clipped = False
-        status = ['Partial lineage: indexed dependencies only']
-        self._graph = feedback.graph
-
-        def add(parent, label, data=None, *, branch=False):
-            nonlocal left, clipped
-            if left <= 0:
-                clipped = True
-                return None
-            left -= 1
-            return parent.add(Text(label), data=data, expand=False) if branch else parent.add_leaf(Text(label), data=data)
-
-        def target(key):
-            resource = index.resources.get(key)
-            return (resource.path, resource.row) if resource and resource.path else None
-
-        def walk(parent, key, edges, chain, seen):
-            nonlocal clipped
-            for child in edges.get(key, ()):
-                resource = index.resources[child]
-                repeated = child in seen or child in chain
-                note = ' · cycle' if child in chain else ' · shown above' if repeated else ''
-                node = add(parent, resource.label + note, target(child), branch=not repeated and bool(edges.get(child)))
-                if node is None:
-                    return
-                if not repeated:
-                    seen.add(child)
-                    if len(chain) < _TREE_DEPTH:
-                        walk(node, child, edges, (*chain, child), seen)
-                    elif edges.get(child):
-                        clipped = True
-
-        for resource in roots:
-            root = add(tree.root, resource.label, target(resource.key), branch=True)
-            if root is None:
-                break
-            root.expand()
-            if self._graph and (fields := self._graph.fields.get(resource.key)):
-                add(root, f'Column graph ({len(fields)})', _ColumnPage(resource.key), branch=True)
-            else:
-                add(root, 'No traced columns')
-            for label, edges in (('Upstream', index.upstream), ('Downstream', index.downstream)):
-                count = len(edges.get(resource.key, ()))
-                coverage = 'no indexed consumers' if label == 'Downstream' and not count else f'{count} indexed'
-                group = add(root, f'{label} ({coverage})', branch=bool(count))
-                if group is not None and edges.get(resource.key):
-                    group.expand()
-                    walk(group, resource.key, edges, (resource.key,), set())
-        if clipped:
-            status.append('Lineage display truncated')
-        if feedback.trace_limited or (self._graph and self._graph.limited):
-            status.append('Column trace limited to nearby evidence')
-        self.query_one('.dbt-panel-status', Static).update(' · '.join(status))
-
-    def _add_diagnostics(self, parent: TreeNode, page: range) -> None:
-        for index in page:
-            problem = self._diagnostics[index]
-            parent.add_leaf(_diagnostic_label(self.ide, problem), data=problem)
-
-    @on(Tree.NodeExpanded)
-    def _expand_page(self, event: Tree.NodeExpanded) -> None:
-        node = event.node
-        if node.children or not self.ide.dbt_authoring.current:
-            return
-        if isinstance(node.data, range):
-            self._add_diagnostics(node, node.data)
-        elif isinstance(page := node.data, _ColumnPage) and self._graph:
-            resource = self._graph.index.resources[page.key]
-            fields = self._graph.fields[page.key]
-            end = page.start + _DIAGNOSTICS_PAGE
-            for name, dtype in islice(fields.items(), page.start, end):
-                node.add_leaf(Text(f'{name} · {dtype or "unknown type"}'),
-                              data=ColumnOrigin(page.key, resource.label, name))
-            if end < len(fields):
-                node.add(f'More columns ({len(fields) - end})', data=_ColumnPage(page.key, end))
-
-    @on(Tree.NodeSelected)
-    def _open(self, event: Tree.NodeSelected) -> None:
-        if isinstance(event.node.data, IndexNote):
-            self.ide.query_one(DbtProblems).open_index_note(event.node.data)
-            return
-        if isinstance(event.node.data, Diagnostic):
-            self.ide.dbt_authoring.jump_to_diagnostic(event.node.data)
-            return
-        if isinstance(event.node.data, ColumnOrigin) and self._graph and self.ide.dbt_authoring.current:
-            self.query_one(Tree).display = False
-            self.query_one(ColumnFlow).show_column(self._graph, event.node.data)
-            return
-        if isinstance(event.node.data, tuple) and self.ide.dbt_authoring.current:
-            path, row = event.node.data
-            self.ide.open_dbt_file(self.ide._dbt_home, path, row=row)

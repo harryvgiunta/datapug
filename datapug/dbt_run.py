@@ -17,6 +17,7 @@ from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from functools import cache
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
@@ -28,6 +29,7 @@ from datapug.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, 
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
+from datapug.dbt_preferences import POST_AI_HOOKS
 from datapug.dbt_preview import _literal_sql, dbt_preview_query, query_preview_inline
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, PostgresRoute, postgres_route
 from datapug.dbt_vars import validate_run_vars
@@ -221,6 +223,7 @@ class DbtRunResult:
     invocation_id: str = ""
     invocation_route: PostgresRoute | None = field(default=None, repr=False)
     manifest_revision: tuple = ()  # Parse evidence is not compile/run/test evidence.
+    listed_ids: tuple[str, ...] = ()  # Verified list output is not execution evidence.
 
 
 @dataclass(frozen=True)
@@ -289,7 +292,7 @@ class DbtRun:
         args.extend(("--target-path", str(artifact_dir)))
         if self.verb == "parse":
             return tuple(args)
-        if self.singular_test and verb != "show":
+        if self.model_inputs or self.singular_test and verb != "show":
             args.extend(("--indirect-selection", "empty"))
         args.append("--defer" if self.defer else "--no-defer")
         if self.state_path:
@@ -311,7 +314,7 @@ class DbtRun:
                 args.extend(("--select", *self.selector.split(" ")))
             if self.exclude:
                 args.extend(("--exclude", *self.exclude))
-        if list_nodes:
+        if verb == "list":
             args.extend(("--output", "json", "--output-keys", "unique_id"))
         return tuple(args)
 
@@ -423,6 +426,15 @@ class DbtRun:
         code = await _execute(self, args, events)
         if self.dispatch_guard:
             self.dispatch_guard()
+        if self.verb == "list":
+            await asyncio.to_thread(_check_execution_project, self)
+            if code:
+                return DbtRunResult(code, message=events.failure())
+            if (not events.invocation or events.conflict or events.invalid_list or not self.selected_ids
+                    or events.list_count != len(self.selected_ids) or set(events.listed) != set(self.selected_ids)
+                    or await asyncio.to_thread(_compile_inputs, self) != before.inputs):
+                return DbtRunResult(code, message="dbt list did not verify the exact saved models.")
+            return DbtRunResult(code, listed_ids=tuple(events.listed), invocation_id=events.invocation)
         if self.verb == "parse":
             return await asyncio.to_thread(_parse_result, self, before, code, events)
         return await asyncio.to_thread(_run_result, self, before, code, events)
@@ -952,7 +964,7 @@ class _Events:
         self.last_progress = ""
         self.listed: list[str] = []
         self.list_count = 0
-        self.resource_types: set[str] = set()
+        self.resource_types: set[str] | None = None  # Manual list previews filter to the proposed command's types.
         self.invalid_list = False
         self.no_packages = False
         self.route: PostgresRoute | None = None
@@ -1068,7 +1080,7 @@ class _Events:
             except (ValueError, TypeError, RecursionError, KeyError):
                 self.invalid_list = True
             else:
-                if node.partition(".")[0] in self.resource_types:
+                if self.resource_types is None or node.partition(".")[0] in self.resource_types:
                     self.list_count += 1
                     if len(self.listed) < _LIST_LIMIT:
                         self.listed.append(node)
@@ -1544,15 +1556,22 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         rows = _result_rows(results, manifest)
         if run.model_inputs:
             _check_execution_project(run)
-            if (_compile_inputs(run) != before.inputs or not run.selected_ids
-                    or args.get("select") != run.selector.split()
-                    or args.get("exclude") or args.get("selector")
-                    or any(uid.startswith("model.") and uid not in run.selected_ids for uid in rows)):
+            if (_compile_inputs(run) != before.inputs or not run.selected_ids or args.get("which") != run.verb
+                    or args.get("select") != run.selector.split() or args.get("indirect_selection") != "empty"
+                    or args.get("exclude") or args.get("selector") or rows.keys() - run.selected_ids):
                 raise ValueError
             for uid in run.selected_ids:
-                node = nodes.get(uid)
-                if not isinstance(node, dict) or node.get("resource_type") != "model":
+                node = _lookup(manifest, uid)
+                if not node or node.get("resource_type") != uid.partition(".")[0]:
                     raise ValueError
+                if node["resource_type"] != "model":
+                    if uid not in rows:
+                        raise ValueError
+                    continue
+                if run.verb == "test":
+                    if uid in rows:
+                        raise ValueError
+                    continue
                 ephemeral = _object(node.get("config")).get("materialized") == "ephemeral"
                 if not ephemeral and uid not in rows:
                     raise ValueError
@@ -1833,7 +1852,8 @@ def dbt_project_inputs(project: DbtFiles) -> tuple:
 def prepare_dbt_models(home: str, model_paths: tuple[str, ...], settings: DbtTargetSettings, *,
                        runtime_path: str = "") -> DbtRun:
     """Prepare a parse bound to saved models in configured roots; never accept selection syntax."""
-    if not model_paths or len(model_paths) > 128 or len(set(model_paths)) != len(model_paths):
+    if (not isinstance(model_paths, tuple) or not 1 <= len(model_paths) <= 128
+            or any(not isinstance(path, str) for path in model_paths) or len(set(model_paths)) != len(model_paths)):
         raise DbtError("Choose between 1 and 128 distinct saved dbt model paths.")
     run = prepare_dbt_run(home, "", "", settings, "parse", runtime_path=runtime_path)
     project = DbtFiles(run.root)
@@ -1870,8 +1890,12 @@ def _parse_result(run: DbtRun, before: _Before, code: int, events: _Events) -> D
 
 
 def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = False,
-                      command: Literal["compile", "build"] = "compile") -> DbtRun:
-    """Resolve exact model identities from this parse, expanding descendants without '+' intersections."""
+                      command: str = "compile") -> DbtRun:
+    """Resolve exact saved models and, for test/build, their tests from the verified preflight."""
+    if run.verb != "parse" or not run.model_inputs:
+        raise DbtError("Scoped hooks require a parse bound to saved models.")
+    if command not in POST_AI_HOOKS or downstream and command != "compile":
+        raise DbtError("Choose a scoped dbt hook; only compile can include downstream models.")
     try:
         _check_execution_project(run)
         artifact = _read_current(run.artifact_dir / "manifest.json", parse=True)
@@ -1910,19 +1934,43 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
                         pending.append(uid)
                         if nodes.get(uid, {}).get("resource_type") == "model":
                             selected[uid] = None
-        fqns: Counter[tuple[str, str]] = Counter()
-        prefixes: set[tuple[str, str]] = set()
-        for node in nodes.values():
-            fqn, package = node.get("fqn"), node.get("package_name")
-            if (node.get("resource_type") == "model" and isinstance(package, str)
+        # Select tests explicitly. Core otherwise expands each part of an intersection
+        # independently, which is not equivalent to taking the tests of the final model set.
+        unit_tests = manifest.get("unit_tests", {}) if command in {"test", "build"} else {}
+        if not isinstance(unit_tests, dict):
+            raise ValueError
+        if command in {"test", "build"}:
+            model_ids = frozenset(selected)
+            for uid, node in chain(nodes.items(), unit_tests.items()):
+                if node["resource_type"] in {"test", "unit_test"}:
+                    parents = node["depends_on"]["nodes"]
+                    if not isinstance(parents, list):
+                        raise ValueError
+                    if not model_ids.isdisjoint(parents):
+                        selected[uid] = None
+        kinds = {"model", "test", "unit_test"} if command in {"test", "build"} else {"model"}
+        fqns: Counter[tuple[str, str, str]] = Counter()
+        prefixes: set[tuple[str, str, str]] = set()
+        for node in chain(nodes.values(), unit_tests.values()):
+            fqn, package, kind = node.get("fqn"), node.get("package_name"), node.get("resource_type")
+            if (kind in kinds and isinstance(package, str)
                     and isinstance(fqn, list) and all(isinstance(part, str) for part in fqn)):
                 name = ".".join(fqn)
-                fqns[package, name] += 1
+                fqns[kind, package, name] += 1
                 pieces = name.split(".")
-                prefixes.update((package, ".".join(pieces[:end])) for end in range(1, len(pieces)))
+                prefixes.update((kind, package, ".".join(pieces[:end])) for end in range(1, len(pieces)))
+                # Core also tries the FQN without the package, and matches literal leaves.
+                # Either can alias a different full FQN in the same schema file.
+                if len(fqn) > 1:
+                    unscoped = ".".join(fqn[1:]).split(".")
+                    prefixes.add((kind, package, fqn[-1]))
+                    prefixes.update((kind, package, ".".join(unscoped[:end])) for end in range(1, len(unscoped) + 1))
         selectors = []
         for uid in selected:
-            node = nodes[uid]
+            node = _lookup(manifest, uid)
+            kind = node.get("resource_type")
+            if kind not in kinds or not _NODE_ID.fullmatch(uid) or not uid.startswith(kind + "."):
+                raise ValueError
             # Full FQN plus package intersection avoids filesystem globbing into dependencies.
             fqn, package = node.get("fqn"), node.get("package_name")
             if (not isinstance(fqn, list) or not fqn or not isinstance(package, str)
@@ -1930,7 +1978,7 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
                     or any(not isinstance(part, str) or not _SELECTOR_NAME.fullmatch(part) for part in fqn)):
                 raise ValueError
             name = ".".join(fqn)
-            if fqns[package, name] != 1 or (package, name) in prefixes:
+            if fqns[kind, package, name] != 1 or (kind, package, name) in prefixes:
                 raise ValueError
             criterion = ""
             if package == run.package:
@@ -1938,7 +1986,7 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
                 if not _selector_literal(path):
                     raise ValueError
                 criterion = f"path:{path},"
-            selectors.append(f"package:{package},{criterion}fqn:{name},resource_type:model")
+            selectors.append(f"package:{package},{criterion}fqn:{name},resource_type:{kind}")
         return replace(run, verb=command, selector=" ".join(selectors), selected_ids=tuple(selected))
     except (KeyError, TypeError, ValueError):
         raise DbtError("Cannot identify every exact model in the fresh parse manifest; nothing was executed.") from None

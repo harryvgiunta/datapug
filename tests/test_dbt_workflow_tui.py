@@ -5,7 +5,7 @@ import asyncio
 import json
 
 import pytest
-from textual.widgets import Button, OptionList, Static, TextArea
+from textual.widgets import Button, OptionList, TextArea
 from textual.worker import WorkerCancelled
 
 from datapug.ai import client
@@ -122,16 +122,6 @@ async def attach_project(app, pilot, home):
     await pilot.pause()
 
 
-async def wait_for_question(app, pilot, chat):
-    async def ready():
-        while chat.question is None and chat.worker is not None and not chat.worker.is_finished:
-            await asyncio.sleep(0.01)
-    await asyncio.wait_for(ready(), 10)
-    assert chat.question is not None, chat.status_text + "\n" + chat.diagnostics.text
-    await pilot.pause()
-    assert app.query_one("#ai-question").is_on_screen
-
-
 async def wait_for_workflow(chat):
     async with asyncio.timeout(15):
         while chat.worker is not None:
@@ -140,23 +130,12 @@ async def wait_for_workflow(chat):
             assert chat.worker is not worker, "A finished workflow worker was not released"
 
 
-async def answer(app, pilot, label):
-    chat = app.ai_panel.chat
-    assert chat is not None and chat.question is not None
-    options = app.query_one("#ai-question-options", OptionList)
-    assert options.is_on_screen and not options.disabled
-    options.highlighted = next(i for i, option in enumerate(chat.question.options) if option.label == label)
-    options.focus()
-    await pilot.press("enter")
-    await wait_for_workflow(chat)
-    await pilot.pause()
-
-
 def test_workflow_hunk_file_bundle_review_and_execution_gate(tmp_path, monkeypatch, d1_source, d1_harness):
     home = setup_project(tmp_path)
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(home))
     workflow_provider(monkeypatch)
     async def forbidden(*args, **kwargs):
-        pytest.fail("File approval or declining validation executed dbt")
+        pytest.fail("Save-only Apply must not execute dbt")
     monkeypatch.setattr(workflow_ui, "validate_workflow", forbidden)
 
     async def scenario():
@@ -185,16 +164,15 @@ def test_workflow_hunk_file_bundle_review_and_execution_gate(tmp_path, monkeypat
             assert (home / _MART).read_text() == _MART_SQL and chat.question is None
             assert await pilot.click(f"#conversation-{chat.id} .conversation-select")
             await pilot.pause()
+            (home / "profiles.yml").unlink()  # Saving does not require a runnable dbt target.
             assert await pilot.click("#ai-apply")
-            await wait_for_question(app, pilot, chat)
-            assert chat.question is not None
-            assert chat.question.recommended == 0 and "macros" in chat.question.question
-            assert "isolated_workflow" in str(app.query_one("#ai-question-text", Static).content)
+            await pilot.pause()
+            assert chat.worker is None and chat.question is None
+            assert not app.query_one("#ai-question").is_on_screen
             assert "Keep key description" in (home / _PROPERTIES).read_text()
             assert "owner: analytics" in (home / _SOURCES).read_text()
-            await answer(app, pilot, "Keep files only")
             assert chat.status == "idle" and chat.proposal is None, chat.status_text
-            assert "not run" in chat.transcript.lower() and "declined" in chat.status_text
+            assert "Files saved" in chat.status_text and "published" in chat.transcript
             assert not app.session.history and not (home / "target").exists()
     asyncio.run(scenario())
     manifest = offline_manifest(tmp_path, home)
@@ -213,7 +191,7 @@ def test_authorized_workflow_repairs_are_reviewed_and_bounded(tmp_path, monkeypa
     validations = []
 
     async def validate(session, source_id, root, model_paths, **options):
-        assert options["current"]() and options["brownfield"] and not options["build"]
+        assert options["current"]() and options["brownfield"] and options["hooks"] == ("compile",)
         assert tuple(model_paths) == (_STAGING, _MART)
         validations.append((home / _MART).read_text())
         options["progress"]("Running dbt compile with downstream dependents")
@@ -226,6 +204,7 @@ def test_authorized_workflow_repairs_are_reviewed_and_bounded(tmp_path, monkeypa
 
     async def scenario():
         app = make_app(tmp_path, d1_source, automatic=automatic)
+        app.session.update_settings(ai_post_hooks=("compile",))
         async with app.run_test(size=(160, 66)) as pilot:
             await attach_project(app, pilot, home)
             await choose_action(app, pilot, "open-ai")
@@ -236,10 +215,12 @@ def test_authorized_workflow_repairs_are_reviewed_and_bounded(tmp_path, monkeypa
             if not automatic:
                 await app.workers.wait_for_complete()
                 assert chat.proposal is not None and not (home / _MART).exists(), chat.status_text
+                await pilot.pause()
+                await apply_area(pilot, app.editor, 1)
+                assert not validations and (home / _STAGING).read_text() == _UPDATED
                 assert await pilot.click("#ai-apply")
-            await wait_for_question(app, pilot, chat)
-            assert not validations and (home / _MART).read_text() == _MART_SQL
-            await answer(app, pilot, "Parse and compile")
+            await wait_for_workflow(chat)
+            await pilot.pause()
             if not automatic:
                 assert len(validations) == 1 and chat.proposal is not None, chat.status_text
                 assert (home / _MART).read_text() == _MART_SQL  # A repair remains a diff until Apply.
@@ -255,7 +236,7 @@ def test_authorized_workflow_repairs_are_reviewed_and_bounded(tmp_path, monkeypa
             assert all(validations[i] != validations[i - 1] for i in range(1, len(validations)))
             assert chat.question is None and chat.proposal is None
             assert chat.status == ("idle" if failures == 1 else "error"), chat.status_text
-            assert "verified" in chat.status_text if failures == 1 else "Repair limit" in chat.status_text
+            assert "compile: passed" in chat.status_text if failures == 1 else "Repair limit" in chat.status_text
             assert "not run" in chat.transcript and not app.session.history
     asyncio.run(scenario())
 
@@ -275,6 +256,7 @@ def test_cancel_validation_keeps_saved_files_and_revokes_repair(tmp_path, monkey
 
     async def scenario():
         app = make_app(tmp_path, d1_source, automatic=True)
+        app.session.update_settings(ai_post_hooks=("compile",))
         async with app.run_test(size=(160, 66)) as pilot:
             await attach_project(app, pilot, home)
             await choose_action(app, pilot, "open-ai")
@@ -282,8 +264,6 @@ def test_cancel_validation_keeps_saved_files_and_revokes_repair(tmp_path, monkey
             app.ai_panel.action_send()
             chat = app.ai_panel.chat
             assert chat is not None
-            await wait_for_question(app, pilot, chat)
-            assert app.ai_chats.answer_question(chat, "Parse and compile")
             await asyncio.wait_for(started.wait(), 5)
             count = len(requests)
             worker = chat.worker
@@ -298,23 +278,37 @@ def test_cancel_validation_keeps_saved_files_and_revokes_repair(tmp_path, monkey
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mode", ["checks-disabled", "profile-changed", "build-authorized"])
+@pytest.mark.parametrize("mode", ["checks-disabled", "execution-disabled", "profile-changed", "hooks-restored", "configured"])
 def test_workflow_execution_respects_settings_and_reviewed_target(tmp_path, monkeypatch, d1_source, mode):
     home = setup_project(tmp_path)
     requests = workflow_provider(monkeypatch)
     dispatched = []
+    hooks = ("list", "test", "compile", "run", "build")
 
     async def validate(*args, **kwargs):
-        assert mode == "build-authorized" and kwargs["build"] and kwargs["current"]()
-        dispatched.append(True)
-        return WorkflowValidation(success=True, statuses=dict.fromkeys(("parse", "compile", "build", "run", "test"), "passed"),
+        assert mode == "configured" and kwargs["current"]()
+        dispatched.append(kwargs["hooks"])
+        return WorkflowValidation(success=True, statuses=dict.fromkeys(("parse", *hooks), "passed"),
                                   feedback="", retryable=False)
     monkeypatch.setattr(workflow_ui, "validate_workflow", validate)
 
     async def scenario():
         app = make_app(tmp_path, d1_source, automatic=True)
-        app.session.update_settings(ai_test_queries=mode != "checks-disabled",
-                                    ai_allow_query_execution=mode == "build-authorized")
+        app.session.update_settings(ai_post_hooks=hooks, ai_test_queries=mode != "checks-disabled",
+                                    ai_allow_query_execution=mode != "execution-disabled")
+        if mode in {"profile-changed", "hooks-restored"}:
+            await_lane = app.ai_chats._await_context_lane
+
+            async def change_while_queued(chat, generation):
+                await await_lane(chat, generation)
+                if chat.dbt_workflow_run is not None:
+                    if mode == "profile-changed":
+                        put(home, "profiles.yml", "demo: {target: other, outputs: {other: {type: postgres, schema: prod}}}\n")
+                    else:
+                        app.session.update_settings(ai_post_hooks=())
+                        app.session.update_settings(ai_post_hooks=hooks)
+
+            monkeypatch.setattr(app.ai_chats, "_await_context_lane", change_while_queued)
         async with app.run_test(size=(160, 66)) as pilot:
             await attach_project(app, pilot, home)
             await choose_action(app, pilot, "open-ai")
@@ -322,23 +316,16 @@ def test_workflow_execution_respects_settings_and_reviewed_target(tmp_path, monk
             app.ai_panel.action_send()
             chat = app.ai_panel.chat
             assert chat is not None
-            if mode == "checks-disabled":
-                await wait_for_workflow(chat)
-                assert chat.question is None and "disabled" in chat.status_text, chat.status_text
+            await wait_for_workflow(chat)
+            assert chat.question is None and not app.query_one("#ai-question").is_on_screen
+            assert dispatched == ([hooks] if mode == "configured" else [])
+            if mode == "configured":
+                assert chat.status == "idle" and "isolated_workflow" in chat.transcript
+                assert "; ".join(f"{hook}: passed" for hook in hooks) in chat.status_text
+            elif mode in {"profile-changed", "hooks-restored"}:
+                assert chat.status == "error" and "stopped" in chat.status_text
             else:
-                await wait_for_question(app, pilot, chat)
-                assert chat.question is not None
-                labels = {option.label for option in chat.question.options}
-                if mode == "profile-changed":
-                    assert "Parse, compile and build" not in labels
-                    put(home, "profiles.yml", "demo: {target: other, outputs: {other: {type: postgres, schema: prod}}}\n")
-                    await answer(app, pilot, "Parse and compile")
-                    assert chat.status == "error" and "stopped" in chat.status_text
-                else:
-                    assert "Parse, compile and build" in labels
-                    await answer(app, pilot, "Parse, compile and build")
-                    assert chat.status == "idle" and "build: passed; run: passed; test: passed" in chat.status_text
-            assert dispatched == ([True] if mode == "build-authorized" else [])
+                assert chat.status == "idle" and "No dbt hooks ran" in chat.status_text
             assert (home / _MART).read_text() == _MART_SQL and not app.session.busy
             if mode == "checks-disabled":
                 count = len(requests)

@@ -102,10 +102,8 @@ async def test_mixed_workspace_walk(d1_source, d1_harness, seed):
         await key('pageup')
         assert editor.cursor_location[0] < 79 and editor.scroll_y < bottom
         await key('pagedown')
-        await key('alt+p')
         await key('ctrl+n')
         await paste(documents[1])
-        await key('alt+p')
         page = 1
 
         async def switch_page():

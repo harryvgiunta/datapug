@@ -78,6 +78,10 @@ class Context:
     projection_after_comma: bool = False
     # The active join still owns its operands after a whole-predicate edit stops being legal.
     join_condition_started: bool = False
+    # True immediately after SELECT (before the first projection expression).
+    at_select_start: bool = False
+    # True when SELECT contains aggregates and non-aggregate expressions without a GROUP BY clause.
+    missing_group_by: bool = False
 
 
 @dataclass(frozen=True)

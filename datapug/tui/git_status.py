@@ -196,6 +196,9 @@ class GitStatusButton(Button):
     class HeadChanged(Message):
         """A different HEAD, worktree, or repository availability was observed."""
 
+    class SnapshotChanged(Message):
+        """Saved-file changes changed in the existing background status snapshot."""
+
     def __init__(self, tooltip: str) -> None:
         super().__init__(id="git-status", compact=True, tooltip=tooltip)
         self.display = False
@@ -247,6 +250,8 @@ class GitStatusButton(Button):
         ):
             self.post_message(self.HeadChanged())
         self._snapshot = status, error
+        if status != previous:
+            self.post_message(self.SnapshotChanged())
         self.display = status is not None or bool(error)
         dirty = bool(status and status.changes)
         self.set_class(dirty or bool(error), "git-warning")

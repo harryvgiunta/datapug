@@ -28,7 +28,7 @@ def project(tmp_path, monkeypatch):
     settings = DbtTargetSettings(str(tmp_path))
     session = SimpleNamespace(
         sources={"source": source}, active_id="source", dbt_enabled=True,
-        dbt_project_dir=str(tmp_path), dbt_runtime_path="", ai_allow_query_execution=True,
+        dbt_project_dir=str(tmp_path), dbt_runtime_path="", ai_allow_query_execution=True, ai_test_queries=True,
         workspace={"pages": []}, settings=settings,
         source_key=lambda source_id: "postgres:source", source_connected=lambda source_id: not source.con.closed,
         check_dbt_dispatch=lambda target: None,
@@ -37,11 +37,11 @@ def project(tmp_path, monkeypatch):
     return tmp_path, session
 
 
-def _validate(project, **options):
+def _validate(project, model_paths=("sql/a.sql", "sql/b.sql"), **options):
     root, session = project
-    defaults = dict(brownfield=False, build=False, current=lambda: True, progress=lambda message: None, timeout=5)
+    defaults = dict(brownfield=False, hooks=("compile",), current=lambda: True, progress=lambda message: None, timeout=5)
     defaults.update(options)
-    return asyncio.run(validate_workflow(session, "source", str(root), ("sql/a.sql", "sql/b.sql"), **defaults))
+    return asyncio.run(validate_workflow(session, "source", str(root), model_paths, **defaults))
 
 
 def _event(events, invocation, name="MainReportVersion", code="A001", **data):
@@ -51,6 +51,11 @@ def _event(events, invocation, name="MainReportVersion", code="A001", **data):
 
 def _publish(run, events, invocation, *, missing=(), failed_test=False):
     _event(events, invocation)
+    if run.verb == "list":
+        for uid in run.selected_ids:
+            if uid not in missing:
+                _event(events, invocation, "PrintEvent", "Z052", msg=json.dumps({"unique_id": uid}))
+        return
     nodes = {}
     for name in ("a", "b", "child", "unrelated"):
         uid = f"model.demo.{name}"
@@ -60,22 +65,35 @@ def _publish(run, events, invocation, *, missing=(), failed_test=False):
                           config={"materialized": "view"}, compiled=run.verb != "parse", compiled_code="select 1 as id")
     test = "test.demo.not_null_a_id"
     nodes[test] = dict(unique_id=test, name="not_null_a_id", resource_type="test", package_name="demo",
-                       original_file_path="sql/schema.yml", depends_on={"nodes": ["model.demo.a"]})
+                       original_file_path="sql/schema.yml", fqn=["demo", "not_null_a_id"], depends_on={"nodes": ["model.demo.a"]})
+    unrelated = "test.demo.unrelated_id"
+    nodes[unrelated] = dict(unique_id=unrelated, resource_type="test", package_name="demo", fqn=["demo", "unrelated_id"],
+                            original_file_path="sql/schema.yml", depends_on={"nodes": ["model.demo.unrelated"]})
+    unit = "unit_test.demo.a.a_values"
+    units = {unit: dict(unique_id=unit, resource_type="unit_test", package_name="demo", fqn=["demo", "a_values"],
+                        original_file_path="sql/schema.yml", depends_on={"nodes": ["model.demo.a"]})}
     manifest = {"metadata": {"invocation_id": invocation,
                               "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
                               "project_name": "demo", "adapter_type": "postgres"},
-                "nodes": nodes, "child_map": {"model.demo.a": ["model.demo.child", test],
-                                               "model.demo.b": [], "model.demo.child": [], test: []}}
+                "nodes": nodes, "unit_tests": units, "child_map": {"model.demo.a": ["model.demo.child", test, unit],
+                    "model.demo.b": [], "model.demo.child": [], test: [], unit: []}}
     run.artifact_dir.mkdir(parents=True, exist_ok=True)
     (run.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     if run.verb != "parse":
-        rows = [{"unique_id": uid, "status": "success"} for uid in run.selected_ids if uid not in missing]
-        if run.verb == "build":
-            rows.append({"unique_id": test, "status": "fail" if failed_test else "pass", "failures": 2 if failed_test else 0})
+        rows = []
+        for uid in run.selected_ids:
+            if uid in missing:
+                continue
+            if uid.startswith("model."):
+                if run.verb != "test":
+                    rows.append({"unique_id": uid, "status": "success"})
+            else:
+                failed = failed_test and uid == test
+                rows.append({"unique_id": uid, "status": "fail" if failed else "pass", "failures": 2 if failed else 0})
         results = {"metadata": {"invocation_id": invocation,
                                  "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json"},
                    "args": {"profile": "demo", "target": "dev", "profiles_dir": str(run.target.profiles_dir),
-                            "which": run.verb, "select": run.selector.split()}, "results": rows}
+                            "which": run.verb, "select": run.selector.split(), "indirect_selection": "empty"}, "results": rows}
         (run.artifact_dir / "run_results.json").write_text(json.dumps(results), encoding="utf-8")
 
 
@@ -87,7 +105,7 @@ def _execution(monkeypatch, *, change=None, missing=(), failed_test=False):
         _publish(run, events, str(UUID(int=len(calls))), missing=missing, failed_test=failed_test)
         if change:
             change(run)
-        return 1 if failed_test and run.verb == "build" else 0
+        return int(failed_test and run.verb in {"build", "test"})
 
     monkeypatch.setattr(runtime, "_execute", execute)
     return calls
@@ -95,16 +113,17 @@ def _execution(monkeypatch, *, change=None, missing=(), failed_test=False):
 
 def test_brownfield_order_and_scoped_build(project, monkeypatch):
     calls = _execution(monkeypatch)
-    result = _validate(project, brownfield=True, build=True)
+    result = _validate(project, brownfield=True, hooks=("compile", "build"))
     assert result.success, result.feedback
     assert [run.verb for run in calls] == ["parse", "compile", "build"]
     assert set(calls[1].selected_ids) == {"model.demo.a", "model.demo.b", "model.demo.child"}
-    assert set(calls[2].selected_ids) == {"model.demo.a", "model.demo.b"}
+    assert set(calls[2].selected_ids) == {"model.demo.a", "model.demo.b", "test.demo.not_null_a_id", "unit_test.demo.a.a_values"}
     assert calls[1].args[calls[1].args.index("--select") + 1:] == (
         "package:demo,path:sql/a.sql,fqn:demo.a,resource_type:model",
         "package:demo,path:sql/b.sql,fqn:demo.b,resource_type:model",
         "package:demo,path:sql/child.sql,fqn:demo.child,resource_type:model")
-    assert result.statuses == dict.fromkeys(("parse", "compile", "build", "run", "test"), "passed")
+    assert result.statuses == {"parse": "passed", "compile": "passed", "build": "passed",
+                               "list": "not-run", "run": "not-run", "test": "not-run"}
     assert not (project[0] / "target").exists()
     assert all(not run.artifact_dir.exists() for run in calls)
     assert all("--full-refresh" not in run.args for run in calls)
@@ -117,15 +136,117 @@ def test_greenfield_compiles_only_changed_models_without_running_tests(project, 
     assert [run.verb for run in calls] == ["parse", "compile"]
     assert calls[1].selected_ids == ("model.demo.a", "model.demo.b")
     assert not calls[1].project_compile
-    assert result.statuses == {"parse": "passed", "compile": "passed", "build": "not-run", "run": "not-run", "test": "not-run"}
+    assert result.statuses == {"parse": "passed", "compile": "passed", "build": "not-run",
+                               "list": "not-run", "run": "not-run", "test": "not-run"}
 
 
-def test_build_permission_denial_never_starts_parse(project, monkeypatch):
+@pytest.mark.parametrize("verb", ["run", "build", "test"])
+def test_execution_permission_denial_never_starts_parse(project, monkeypatch, verb):
     calls = _execution(monkeypatch)
     project[1].ai_allow_query_execution = False
-    result = _validate(project, build=True)
+    result = _validate(project, hooks=("list", verb))
     assert not result.success and not result.retryable and not calls
     assert "denied" in result.feedback
+
+
+def test_all_hooks_run_only_in_configured_order(project, monkeypatch):
+    calls = _execution(monkeypatch)
+    hooks = ("run", "list", "test", "build", "compile")
+    result = _validate(project, hooks=hooks, brownfield=True)
+    assert result.success, result.feedback
+    assert [run.verb for run in calls] == ["parse", *hooks]
+    assert len({run.artifact_dir for run in calls}) == len(calls)
+    assert set(result.statuses.values()) == {"passed"}
+    for run in calls[1:]:
+        assert run.args[run.args.index("--indirect-selection") + 1] == "empty"
+        assert run.verb in run.args and "--select" in run.args
+        models = {"model.demo.a", "model.demo.b"}
+        if run.verb == "compile":
+            models.add("model.demo.child")
+        elif run.verb in {"test", "build"}:
+            models.update(("test.demo.not_null_a_id", "unit_test.demo.a.a_values"))
+        assert set(run.selected_ids) == models
+
+
+def test_empty_configuration_is_save_only(project, monkeypatch):
+    calls = _execution(monkeypatch)
+    result = _validate(project, hooks=(), current=lambda: False)
+    assert result.success and not calls and set(result.statuses.values()) == {"not-run"}
+
+
+@pytest.mark.parametrize("hooks", ["run", ["compile"], ("--help",), ("parse",), ("run", "run"), ([],), None])
+def test_invalid_hook_sequence_never_starts_parse(project, monkeypatch, hooks):
+    calls = _execution(monkeypatch)
+    result = _validate(project, hooks=hooks)
+    assert not result.success and not result.retryable and not calls
+    assert set(result.statuses.values()) == {"not-run"}
+
+
+def test_no_matching_tests_is_not_a_passed_test(project, monkeypatch):
+    calls = _execution(monkeypatch)
+    result = _validate(project, model_paths=("sql/b.sql",), hooks=("test", "list"))
+    assert result.success and result.statuses["test"] == "no-matching-tests"
+    assert [run.verb for run in calls] == ["parse", "test", "list"]
+    assert calls[1].selected_ids == ("model.demo.b",)
+
+
+@pytest.mark.parametrize("hook,missing", [("list", "model.demo.b"), ("run", "model.demo.a"),
+                                           ("test", "test.demo.not_null_a_id"), ("build", "unit_test.demo.a.a_values")])
+def test_incomplete_hook_evidence_stops_the_sequence(project, monkeypatch, hook, missing):
+    calls = _execution(monkeypatch, missing=(missing,))
+    result = _validate(project, hooks=(hook, "compile"))
+    assert not result.success and result.statuses[hook] == "failed" and result.statuses["compile"] == "not-run"
+    assert [run.verb for run in calls] == ["parse", hook]
+
+
+@pytest.mark.parametrize("hook,unexpected", [("list", "test.demo.unrelated_id"), ("test", "model.demo.a"),
+                                             ("build", "test.demo.unrelated_id")])
+def test_extraneous_nodes_invalidate_hook_evidence(project, monkeypatch, hook, unexpected):
+    async def execute(run, args, events):
+        invocation = str(UUID(int=1 if run.verb == "parse" else 2))
+        _publish(run, events, invocation)
+        if run.verb == "list":
+            _event(events, invocation, "PrintEvent", "Z052", msg=json.dumps({"unique_id": unexpected}))
+        elif run.verb == hook:
+            path = run.artifact_dir / "run_results.json"
+            results = json.loads(path.read_text())
+            results["results"].append({"unique_id": unexpected, "status": "success"})
+            path.write_text(json.dumps(results))
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    result = _validate(project, hooks=(hook, "run"))
+    assert not result.success and result.statuses[hook] == "failed" and result.statuses["run"] == "not-run"
+
+
+def test_ambiguous_package_less_test_fqn_cannot_dispatch(project, monkeypatch):
+    calls = []
+
+    async def execute(run, args, events):
+        calls.append(run.verb)
+        _publish(run, events, str(UUID(int=len(calls))))
+        if run.verb == "parse":
+            path = run.artifact_dir / "manifest.json"
+            manifest = json.loads(path.read_text())
+            manifest["nodes"]["test.demo.unrelated_id"]["fqn"] = ["demo", "demo", "not_null_a_id"]
+            path.write_text(json.dumps(manifest))
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    result = _validate(project, hooks=("test",))
+    assert not result.success and not result.retryable and calls == ["parse"]
+
+
+@pytest.mark.parametrize("revoke_at", [None, "parse", "list"])
+def test_query_testing_gate_can_stop_at_each_boundary(project, monkeypatch, revoke_at):
+    project[1].ai_test_queries = revoke_at is not None
+    def revoke(run):
+        if run.verb == revoke_at:
+            project[1].ai_test_queries = False
+    calls = _execution(monkeypatch, change=revoke)
+    result = _validate(project, hooks=("list", "run"))
+    assert not result.success and not result.retryable
+    assert [run.verb for run in calls] == {None: [], "parse": ["parse"], "list": ["parse", "list"]}[revoke_at]
 
 
 @pytest.mark.parametrize("kind", ["disabled", "disconnected", "stale", "protected"])
@@ -196,17 +317,19 @@ def test_zero_exit_without_manifest_is_not_parse_success(project, monkeypatch):
 
 def test_missing_selected_compile_result_is_not_success(project, monkeypatch):
     calls = _execution(monkeypatch, missing=("model.demo.b",))
-    result = _validate(project, build=True)
+    result = _validate(project, hooks=("compile", "build"))
     assert not result.success and result.statuses["compile"] == "failed"
     assert [run.verb for run in calls] == ["parse", "compile"]
 
 
-def test_test_failure_is_distinct_and_repairable(project, monkeypatch):
+@pytest.mark.parametrize("hook", ["test", "build"])
+def test_test_failure_is_distinct_and_repairable(project, monkeypatch, hook):
     calls = _execution(monkeypatch, failed_test=True)
-    result = _validate(project, build=True)
-    assert len(calls) == 3 and not result.success and result.retryable
-    assert result.statuses["compile"] == "passed" and result.statuses["run"] == "passed"
-    assert result.statuses["build"] == result.statuses["test"] == "failed"
+    result = _validate(project, hooks=("compile", hook, "run"))
+    assert [run.verb for run in calls] == ["parse", "compile", hook] and not result.success and result.retryable
+    assert result.statuses["compile"] == "passed" and result.statuses["run"] == "not-run"
+    assert result.statuses[hook] == "failed"
+    assert result.statuses["build" if hook == "test" else "test"] == "not-run"
     assert "2 failures" in result.feedback
 
 
@@ -251,7 +374,7 @@ def test_active_execution_is_cancelled_and_awaited(project, monkeypatch, mode):
         nonlocal live
         root, session = project
         task = asyncio.create_task(validate_workflow(session, "source", str(root), ("sql/a.sql",),
-                                  brownfield=False, build=False, current=lambda: live,
+                                  brownfield=False, hooks=("list", "build"), current=lambda: live,
                                   progress=lambda _: None, timeout=0.15 if mode == "timeout" else 5))
         await started.wait()
         if mode == "stale":
@@ -285,6 +408,15 @@ def test_parse_manifest_evidence_is_not_compile_or_test_evidence(project):
     assert set(scoped.selected_ids) == {"model.demo.a", "model.demo.b", "model.demo.child"}
     assert "--select" in scoped.args and not scoped.project_compile
     assert not (run.artifact_dir / "run_results.json").exists()
+
+
+def test_native_core_list_and_empty_test_without_a_warehouse(project):
+    # The profile points at a closed port. Neither listing nor an empty test selection needs it.
+    result = _validate(project, hooks=("list", "test"), timeout=30)
+    assert result.success, result.feedback
+    assert result.statuses["list"] == "passed" and result.statuses["test"] == "no-matching-tests"
+    assert result.statuses["compile"] == result.statuses["run"] == result.statuses["build"] == "not-run"
+    assert not (project[0] / "target").exists()
 
 
 def test_parse_rejects_stale_or_mismatched_manifest(project, monkeypatch):
@@ -324,7 +456,7 @@ def test_build_permission_revoked_after_compile_stops_before_build(project, monk
         if run.verb == "compile":
             project[1].ai_allow_query_execution = False
     calls = _execution(monkeypatch, change=revoke)
-    result = _validate(project, build=True)
+    result = _validate(project, hooks=("compile", "build"))
     assert not result.success and not result.retryable
     assert [run.verb for run in calls] == ["parse", "compile"]
     assert result.statuses["build"] == "not-run"
@@ -363,7 +495,7 @@ def test_incomplete_or_broad_selection_evidence_is_rejected(project, monkeypatch
         path.write_text(json.dumps(artifact))
         return 0
     monkeypatch.setattr(runtime, "_execute", execute)
-    result = _validate(project, brownfield=True, build=True)
+    result = _validate(project, brownfield=True, hooks=("compile", "build"))
     assert not result.success and not result.retryable
     assert calls == (["parse", "compile"] if corruption == "wrong-scope" else ["parse"])
     assert result.statuses["build"] == "not-run"

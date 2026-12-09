@@ -934,7 +934,7 @@ class CommandPalette(OptionList):
 
 
 class EditorPane(Vertical):
-    """Scope completion keys to editors, leaving results column selection intact."""
+    """Scope Intellisense-open keys to the pane so remaps never clobber TextArea bindings."""
     BINDINGS = [
         *(
             Binding(DEFAULT_COMPLETION_KEYS[action], action, description, show=False, priority=True, id=action)
@@ -942,14 +942,13 @@ class EditorPane(Vertical):
                 ("completion_toggle", "Toggle IntelliSense"),
                 ("completion_previous", "Previous suggestion"),
                 ("completion_next", "Next suggestion"),
+                ("completion_accept", "Accept suggestion"),
             )
         ),
-        Binding("tab", "app.indent_sql", "Indent SQL", show=False),
-        Binding("shift+tab", "app.indent_sql(True)", "Dedent SQL lines", show=False),
-        Binding("ctrl+space", "complete_local", "SQL completion", show=False, priority=True),
-        Binding("ctrl+shift+space,f4", "complete_ai", "AI completion", show=False, priority=True),
-        Binding("alt+up", "scroll_details(-3)", "Scroll completion details up", show=False, priority=True),
-        Binding("alt+down", "scroll_details(3)", "Scroll completion details down", show=False, priority=True),
+        Binding("alt+up", "scroll_details(-3)", "Scroll completion details up",
+                show=False, priority=True, id="scroll_details_up"),
+        Binding("alt+down", "scroll_details(3)", "Scroll completion details down",
+                show=False, priority=True, id="scroll_details_down"),
     ]
 
     @property
@@ -1025,6 +1024,15 @@ class EditorPane(Vertical):
     def action_completion_next(self) -> None:
         self._move_suggestion(1)
 
+    def action_completion_accept(self) -> None:
+        editor = self.editor
+        palette = self.palette
+        if (isinstance(editor, QueryTextArea)
+                and editor.owns_snippet_key(palette.session.completion_keys["completion_accept"])):
+            raise SkipAction()
+        if not palette.accept_highlighted():
+            raise SkipAction()
+
     def action_completion_toggle(self) -> None:
         if self.palette.raw_dbt_yaml():
             self.palette.close()
@@ -1045,20 +1053,21 @@ class EditorPane(Vertical):
     def action_complete_ai(self) -> None:
         self.palette.request_ai()
 
+    def action_indent_or_advance(self) -> None:
+        self.app.action_indent_sql()
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # The raw YAML editor accepts only local description completion actions.
         if self.is_mounted and self.app.focused is not self.editor:
             return False
         if getattr(self.editor, "file_format", "sql") != "sql":
-            if (action not in DEFAULT_COMPLETION_KEYS and action != "complete_local") or not self.palette.raw_dbt_yaml():
+            if action not in DEFAULT_COMPLETION_KEYS or not self.palette.raw_dbt_yaml():
                 return False
             if action == "completion_toggle" and not self.palette.is_open:
                 return False
         # Textual remaps custom shortcuts after filtering ancestor bindings.
         if (action in DEFAULT_COMPLETION_KEYS and isinstance(self.editor, QueryTextArea)
                 and self.editor.owns_snippet_key(self.palette.session.completion_keys[action])):
-            return False
-        if action == "complete_ai" and self.palette.local_completion is not None:
             return False
         if action == "scroll_details":
             return self._scrollable_details() is not None
@@ -1077,23 +1086,68 @@ class EditorPane(Vertical):
 
 
 class CompletionTextArea(QueryTextArea):
-    # Textual replaces other same-key bindings on a widget when applying a
-    # remap. Keep acceptance on the editor and the physical Tab fallback on its pane.
-    BINDINGS = [Binding(DEFAULT_COMPLETION_KEYS["completion_accept"], "completion_accept", "Accept suggestion",
-                        show=False, priority=True, id="completion_accept")]
+    # Intellisense-closed editor shortcuts live here, separated from EditorPane's
+    # Intellisense-open bindings so remapping completion_accept to e.g. Right Arrow
+    # or Tab never overwrites TextArea navigation or indentation bindings.
+    BINDINGS = [
+        Binding("tab", "indent_or_advance", "Indent SQL", show=False, id="indent_sql"),
+        Binding("shift+tab", "dedent_sql", "Dedent SQL lines", show=False, id="dedent_sql"),
+        Binding("ctrl+space", "complete_local", "SQL completion", show=False, priority=True, id="complete_local"),
+        Binding("ctrl+shift+space,f4", "complete_ai", "AI completion", show=False, priority=True, id="complete_ai"),
+    ]
 
-    def action_completion_accept(self) -> None:
-        pane = self.parent
-        assert isinstance(pane, EditorPane)
-        palette = pane.palette
-        if self.owns_snippet_key(palette.session.completion_keys["completion_accept"]) or not palette.accept_highlighted():
-            raise SkipAction()
+    def _pane(self) -> EditorPane | None:
+        return self.parent if isinstance(self.parent, EditorPane) else None
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        if (key == "tab" and self.tab_behavior == "indent"
+                and (pane := self._pane()) is not None and pane.palette.suggestions_visible):
+            return False
+        return super().check_consume_key(key, character)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        pane = self._pane()
+        if action in {"indent_or_advance", "dedent_sql", "complete_local", "complete_ai"}:
+            if pane is None or self.app.focused is not self:
+                return False
+            if self.file_format != "sql":
+                return action == "complete_local" and pane.palette.raw_dbt_yaml()
+            if action == "complete_ai" and pane.palette.local_completion is not None:
+                return False
+            if action == "indent_or_advance":
+                if self.owns_snippet_key("tab"):
+                    return False
+                if isinstance(pane, FormEditorPane):
+                    return True
+                return bool(self.app.check_action("indent_sql", (False,)))
+            if action == "dedent_sql":
+                if self.owns_snippet_key("shift+tab") or isinstance(pane, FormEditorPane):
+                    return False
+                return bool(self.app.check_action("indent_sql", (True,)))
+            return True
+        return super().check_action(action, parameters)
+
+    def action_indent_or_advance(self) -> None:
+        if pane := self._pane():
+            pane.action_indent_or_advance()
+
+    def action_dedent_sql(self) -> None:
+        self.app.action_indent_sql(True)
+
+    def action_complete_local(self) -> None:
+        if pane := self._pane():
+            pane.action_complete_local()
+
+    def action_complete_ai(self) -> None:
+        if pane := self._pane():
+            pane.action_complete_ai()
 
 
 class FormEditorPane(EditorPane):
     """In a form's SQL field, Tab accepts a suggestion or advances focus."""
 
-    BINDINGS = [Binding("tab", "complete_or_advance", "Accept suggestion or next field", show=False)]
+    def action_indent_or_advance(self) -> None:
+        self.action_complete_or_advance()
 
     def action_complete_or_advance(self) -> None:
         # Don't retry a Tab acceptance against a highlight changed by its refresh.

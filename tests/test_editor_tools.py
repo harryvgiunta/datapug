@@ -729,6 +729,34 @@ def test_enter_carries_only_indent_to_the_left_of_the_replaced_range():
     asyncio.run(exercise())
 
 
+def test_enter_does_not_continue_indentation_after_semicolon():
+    async def exercise():
+        app = Workspace()
+        async with app.run_test() as pilot:
+            editor = app.query_one("#body", QueryTextArea)
+            editor.focus()
+
+            for text, col in (
+                ("    SELECT 1;", 13),
+                ("    SELECT 1;   ", 16),
+                ("    SELECT 1; -- done", 21),
+            ):
+                editor.load_text(text)
+                editor.move_cursor((0, col))
+                await pilot.press("enter")
+                assert editor.text == text + "\n"
+                assert editor.cursor_location == (1, 0)
+
+            # Semicolons inside string literals are not statement terminators.
+            editor.load_text("    SELECT 'a;'")
+            editor.move_cursor((0, 15))
+            await pilot.press("enter")
+            assert editor.text == "    SELECT 'a;'\n    "
+            assert editor.cursor_location == (1, 4)
+
+    asyncio.run(exercise())
+
+
 def test_format_selected_span_is_one_undoable_edit_on_both_editors():
     async def exercise():
         app = Workspace()

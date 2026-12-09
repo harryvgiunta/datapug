@@ -124,6 +124,13 @@ class _Budget:
         return self.fields >= 0
 
 
+_FROM_CALLS = {"EXTRACT", "TRIM", "SUBSTRING", "OVERLAY"}
+_UNCLOSED_CLAUSE_STOPS = {
+    "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
+    "WINDOW", "QUALIFY", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "INTO",
+}
+
+
 class _Model:
     def __init__(self, text: str, tokens: tuple[Token, ...], schema: SchemaContext, dialect: str,
                  depth: int = 0, bindings: dict[str, Field] | None = None,
@@ -140,9 +147,84 @@ class _Model:
                     "(" if token.text == ")" else "["):
                 opening = stack.pop()
                 self.pairs[opening] = i
-        for opening in stack:
-            self.pairs[opening] = len(tokens)
+        if stack:
+            # Unbalanced delimiters: keep an unclosed call like `max(x. FROM t)`
+            # from stealing a surrounding CTE or subquery closing parenthesis.
+            self.pairs = self._recover_unbalanced_pairs(tokens)
         self.budget = budget if budget is not None else _Budget(_MAX_TOKENS * 4, _MAX_FIELDS)
+
+    @staticmethod
+    def _recover_unbalanced_pairs(tokens: tuple[Token, ...]) -> dict[int, int]:
+        pairs: dict[int, int] = {}
+        # Each frame: [opening_index, is_query, allow_from, seen_from]
+        stack: list[list[object]] = []
+        for i, token in enumerate(tokens):
+            if token.kind == "symbol" and token.text in {"(", "["}:
+                is_query = (token.text == "(" and i + 1 < len(tokens)
+                            and tokens[i + 1].kind == "word"
+                            and tokens[i + 1].text.upper() in {"SELECT", "WITH", "VALUES"})
+                allow_from = (token.text == "(" and i > 0 and tokens[i - 1].kind == "word"
+                              and tokens[i - 1].text.upper() in _FROM_CALLS)
+                stack.append([i, is_query, allow_from, False])
+            elif token.kind == "symbol" and token.text in {")", "]"}:
+                want = "(" if token.text == ")" else "["
+                if want == "(":
+                    while (len(stack) > 1 and tokens[int(stack[-1][0])].text == "("
+                           and not stack[-1][1] and stack[-1][3]
+                           and any(frame[1] for frame in stack[:-1])):
+                        pairs[int(stack.pop()[0])] = len(tokens)
+                if stack and tokens[int(stack[-1][0])].text == want:
+                    pairs[int(stack.pop()[0])] = i
+            elif (token.kind == "word" and token.text.upper() == "FROM"
+                  and stack and tokens[int(stack[-1][0])].text == "("
+                  and not stack[-1][1] and not stack[-1][2]
+                  and not (i > 0 and tokens[i - 1].kind == "word" and tokens[i - 1].text.upper() == "DISTINCT")):
+                stack[-1][3] = True
+        for frame in stack:
+            pairs[int(frame[0])] = len(tokens)
+        return pairs
+
+    def _unclosed_stop(self, opening: int, hi: int) -> int:
+        if (self.tokens[opening].text != "(" or self.pairs.get(opening, opening) < len(self.tokens)
+                or self.upper(opening + 1) in {"SELECT", "WITH", "VALUES"}):
+            return min(self.pairs.get(opening, hi), hi)
+        prev = self.upper(opening - 1)
+        allow_from = prev in _FROM_CALLS
+        allow_where = prev == "FILTER"
+        allow_order = prev in {"OVER", "GROUP"} or (self.tokens[opening - 1].kind in _IDS if opening > 0 else False)
+        j = opening + 1
+        while j < hi:
+            if self.tokens[j].text in {"(", "["}:
+                close = self.pairs.get(j, j)
+                j = (close + 1) if close < hi else (j + 1)
+                continue
+            word = self.upper(j)
+            if word in _UNCLOSED_CLAUSE_STOPS:
+                if word == "FROM" and (allow_from or self.upper(j - 1) == "DISTINCT"):
+                    j += 1
+                    continue
+                if word == "WHERE" and allow_where:
+                    j += 1
+                    continue
+                if word == "ORDER" and allow_order:
+                    j += 1
+                    continue
+                return j
+            j += 1
+        return hi
+
+    def _step(self, i: int, hi: int) -> int:
+        if self.tokens[i].text == "(" and self.pairs.get(i, i) >= len(self.tokens):
+            stop = self._unclosed_stop(i, hi)
+            return stop if stop < hi else hi
+        return self.pairs.get(i, i) + 1
+
+    def _paren_open_at(self, opening: int, scope_hi: int, offset: int) -> bool:
+        close = self.pairs.get(opening, scope_hi)
+        if close < len(self.tokens):
+            return self.tokens[close].start >= offset
+        stop = self._unclosed_stop(opening, scope_hi)
+        return stop >= scope_hi or self.tokens[stop].start >= offset
 
     def upper(self, i: int) -> str:
         return self.tokens[i].text.upper() if 0 <= i < len(self.tokens) and self.tokens[i].kind == "word" else ""
@@ -150,7 +232,7 @@ class _Model:
     def top(self, lo: int, hi: int):
         while lo < hi:
             yield lo
-            lo = self.pairs.get(lo, lo) + 1
+            lo = self._step(lo, hi)
 
     def split(self, lo: int, hi: int) -> list[tuple[int, int]]:
         parts, start = [], lo
@@ -356,7 +438,7 @@ class _Model:
     def grouping(self, scope: _Scope, start: int, end: int, clause: str, anchor: int):
         """Retain SQL expressions, not output names, for a complete GROUP BY edit."""
         if scope.projection_span is None:
-            return (), (), "", False
+            return (), (), "", False, False, False
         native = keywords_for(self.dialect)
         routines = self.schema.routines or functions_for(self.dialect)
         kinds: dict[tuple[str, ...], set[str]] = {}
@@ -391,6 +473,7 @@ class _Model:
         outputs: list[Field] = []
         ordinals: list[tuple | None] = []
         unknown_star = False
+        has_aggregate = False
         for a, b, alias in self.projection_parts(*scope.projection_span):
             if a >= b:
                 continue
@@ -401,7 +484,7 @@ class _Model:
                            and (not qualifier or _key(r.reference, self.dialect) == _key(qualifier, self.dialect))]
                 unknown_star |= self.tokens[b - 1].start not in scope.editable_stars
                 if not self.budget.take_fields(sum(len(r.fields) for r in sources)):
-                    return (), (), "", False
+                    return (), (), "", False, False, False
                 for relation in sources:
                     for column in relation.fields:
                         key = ("field", _key(relation.reference, self.dialect), column.name)
@@ -439,6 +522,7 @@ class _Model:
                         if "aggregate" in routine_kinds and self.upper(tail) != "OVER":
                             # Aggregate inputs (including FILTER/ordered-set keys)
                             # do not become grouping keys. Window inputs do.
+                            has_aggregate = True
                             i = tail
                             continue
                 elif self.resolve(i, after, scope.relations) is not None:
@@ -492,7 +576,8 @@ class _Model:
                     pending.pop(key, None)
             else:
                 prefix, slot = "BY ", True
-        return (() if unknown_star else tuple(pending.values())), tuple(outputs), prefix, slot
+        has_non_agg = bool(pending) or unknown_star
+        return (() if unknown_star else tuple(pending.values())), tuple(outputs), prefix, slot, has_aggregate, has_non_agg
 
     def renamed(self, relation: Relation, opening: int, hi: int) -> tuple[Relation, int]:
         close = min(self.pairs.get(opening, hi), hi)
@@ -673,7 +758,7 @@ class _Model:
                 i += 1
                 continue
             if not expect:
-                i = self.pairs.get(i, i) + 1
+                i = self._step(i, hi)
                 continue
             lateral = word == "LATERAL" and self.dialect != "sqlite"
             if lateral or (word == "ONLY" and self.dialect == "postgres"):
@@ -1118,7 +1203,7 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     # The innermost open call supplies the active argument, not commas in children.
     call = None
     containing = [i for i in range(scope.lo, scope.hi) if tokens[i].text == "(" and tokens[i].end <= offset
-                  and (model.pairs.get(i, scope.hi) >= len(tokens) or tokens[model.pairs[i]].start >= offset)]
+                  and model._paren_open_at(i, scope.hi, offset)]
     if any(model.upper(i - 1) == "OVER" for i in containing):
         clause = "window"
     for opening in reversed(containing):
@@ -1373,15 +1458,27 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         projection_unbound, projection_source_start = False, None
     identifiers = tuple(dict.fromkeys([r.reference for r in relations] + [r.reference for r in scope.ctes] + list(parameters)))
     group_expressions, group_outputs, group_prefix, group_slot = (), None, "", False
-    if (clause in {"group", "by_keyword"} and model.upper(anchor) == "GROUP"
-            or clause in {"after_from", "after_on", "after_where"} and token and "group by".startswith(token.lower())):
-        group_expressions, group_outputs, group_prefix, group_slot = model.grouping(
+    missing_group_by = False
+    has_group_by = any(model.upper(i) == "GROUP" for i in model.top(scope.lo, scope.hi))
+    if clause in {"group", "by_keyword"} and model.upper(anchor) == "GROUP":
+        group_expressions, group_outputs, group_prefix, group_slot, _, _ = model.grouping(
             scope, start, end, "group" if clause == "by_keyword" else clause, anchor)
+    elif not has_group_by and (
+            clause in {"after_from", "after_on", "after_where"}
+            or (clause == "predicate_operator" and raw_clause == "where" and predicate_field is not None
+                and "bool" in predicate_field.type.casefold())):
+        exprs, outs, gprefix, gslot, has_aggregate, has_non_agg = model.grouping(
+            scope, start, end, clause, anchor)
+        missing_group_by = has_aggregate and has_non_agg
+        wants_group = (not token and missing_group_by) or (bool(token) and "group by".startswith(token.lower()))
+        if wants_group:
+            group_expressions, group_outputs, group_prefix, group_slot = exprs, outs, gprefix, gslot
     statement_relation_start = None
     if clause == "statement" and scope is root:
         relation_start = qualifier_start
         if not any(tokens[i].start < relation_start for i in range(lo, hi)):
             statement_relation_start = relation_start
+    at_select_start = (clause == "select" and not containing and array_open is None and previous == anchor)
     return Context(start, end, token, qualifier, quote, clause, blocked, relations, scope.ctes, scope.outputs,
                    join_target, join_left, call, value_field, token if value_field else "", literal,
                    tuple(used), statement_start, statement_end, identifiers,
@@ -1390,4 +1487,6 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
                    projection_unbound, projection_source_start, join_equality, start in scope.editable_stars,
                    projection_after_comma=(clause == "select" and not containing and array_open is None
                                            and previous > anchor and tokens[previous].text == ","),
-                   join_condition_started=join_condition_started)
+                   join_condition_started=join_condition_started,
+                   at_select_start=at_select_start,
+                   missing_group_by=missing_group_by)

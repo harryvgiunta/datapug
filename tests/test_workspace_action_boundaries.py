@@ -64,7 +64,7 @@ async def test_duplicate_then_delete_filtered_background_page_preserves_original
         assert await pilot.click("#page-duplicate")
         assert app.editor.text == original + "\n" and app.editor.has_focus
         app.editor.load_text(copy)
-        await pilot.press("alt+p", "ctrl+n")
+        await pilot.press("ctrl+n")
         survivor = "SELECT 'keep active'"
         app.editor.load_text(survivor)
         await pilot.pause()
@@ -76,6 +76,9 @@ async def test_duplicate_then_delete_filtered_background_page_preserves_original
         await pilot.press("delete")
         assert pages.option_count == 0 and app.query_one("#page-delete", Button).disabled
         await pilot.press("delete", "ctrl+pagedown")
+        # Deleted page is skipped; remaining open horizontal tabs cycle between original and survivor.
+        assert app.editor.text == original + "\n"
+        await pilot.press("ctrl+pagedown")
         assert app.editor.text == survivor and not session.history
     saved = Session(data_dir=tmp_path).workspace
     assert [p["document"] for p in saved["pages"]] == [original + "\n", survivor]

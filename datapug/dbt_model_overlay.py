@@ -25,10 +25,18 @@ def model_overlay(index: DbtIndex, previous: dict[str, str], drafts: dict[str, s
         old = index.read(path)
         chars += len(text) - len(old)
         try:
-            new_calls = tuple(_calls(_tags(text, strict=True)))
+            new_tags = tuple(_tags(text, strict=True))
+            old_tags = tuple(_tags(old))
+            # Model metadata belongs to discovery, not the dependency-only overlay.
+            def configs(tags):
+                return tuple(tuple(token.text for token in tag.tokens) for tag in tags
+                             if any(token.text == 'config' for token in tag.tokens))
+            if configs(new_tags) != configs(old_tags):
+                return None
+            new_calls = tuple(_calls(new_tags))
         except DbtError:
             return None  # Full discovery publishes the normal parser warning.
-        calls += len(owners) * (len(new_calls) - sum(1 for _ in _calls(_tags(old))))
+        calls += len(owners) * (len(new_calls) - sum(1 for _ in _calls(old_tags)))
         for resource in owners:
             targets, missing = {}, []
             for call in new_calls:

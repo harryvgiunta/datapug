@@ -76,7 +76,10 @@ from .connection import ConnectionProgress, build_saved_source, release_source, 
 from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteModelScreen, DbtDepsScreen, DbtExplorer, DbtModelScreen,
                   DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice,
                   DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
-from .dbt_authoring import DbtAuthoring, DbtLineage, DbtProblems
+from .dbt_authoring import DbtAuthoring, DbtProblems
+from .lineage_inspector import DbtLineage
+from .lineage_canvas import LineageCanvas
+from .lineage_workspace import LineageActions, LineageWorkspace
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
@@ -215,11 +218,11 @@ class IdeScreen(Screen):
 
 
 class EditorSlot(Vertical):
-    BINDINGS = [Binding("alt+w", "app.close_dbt_file", "Close file", show=False)]
+    BINDINGS = [Binding("alt+w", "app.close_dbt_file", "Close file", show=False, id="close_dbt_file")]
 
 
 class ExplorerSlot(Vertical):
-    BINDINGS = [Binding("escape", "app.dismiss_explorer", "Hide explorer", show=False, priority=True)]
+    BINDINGS = [Binding("escape", "app.dismiss_explorer", "Hide explorer", show=False, priority=True, id="explorer_dismiss")]
 
 
 class ExplorerTabs(TabbedContent):
@@ -257,7 +260,7 @@ class ExplorerTabs(TabbedContent):
 class AssistantSlot(Vertical):
     # None means explicitly closed without changing the saved Conversations preference.
     view: str | None = "conversations"
-    BINDINGS = [Binding("escape", "close", "Hide sidebar", show=False)]
+    BINDINGS = [Binding("escape", "close", "Hide sidebar", show=False, id="assistant_close")]
 
     def select_view(self, view: str | None) -> None:
         self.view = view
@@ -285,6 +288,7 @@ def dataset_label(name: str, rows: int | None) -> Text:
 
 
 class _SourceAction(Enum):
+    RECONNECT = "reconnect-source"
     ADD = "add-source"
     EDIT = "edit-source"
     CLONE = "clone-source"
@@ -360,47 +364,47 @@ class DataPugApp(App):
     # Priority bindings so they win over the focused editor's own keys — the
     # editor claims ctrl+k for "delete to line end" and the app needs it.
     BINDINGS = [
-        Binding("ctrl+q", "back_or_quit", "Back / Quit", show=False),
-        Binding("ctrl+j", "conversations", "Conversations", priority=True),
-        Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False),
-        Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False),
-        Binding("alt+3", "runs", "Runs", priority=True, show=False),
-        Binding("ctrl+enter", "run_or_chat", "Run SQL / send chat", priority=True),
-        Binding("f5", "run_default", "Run", priority=True, show=False),
-        Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False),
-        Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action (dbt runner)", priority=True),
-        Binding("shift+f5", "run(True)", "Read-only page", priority=True),
-        Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True),
-        Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False),
-        Binding("f10", "query_actions", "Query actions", show=False),
-        Binding("shift+f8", "go_to_run_error", "Go to query error", show=False),
-        Binding("ctrl+f", "find_sql", "Find / Replace", priority=True, show=False),
-        Binding("ctrl+shift+f", "format_sql", "Format SQL", priority=True, show=False),
-        Binding("f7", "query_sections", "Collapse or expand all SQL sections", priority=True, show=False),
-        Binding("ctrl+k", "compile", "SQL preview", priority=True),
-        Binding("ctrl+w", "close_result_tab", "Close result tab", show=False),
-        Binding("escape", "close_output", "Hide results window", show=False),
-        Binding("f6", "compile", "SQL preview", priority=True, show=False),
-        Binding("ctrl+r", "preview_function", "Preview function", show=False),
-        Binding("ctrl+d", "delete_function", "Delete function", priority=True, show=False),
-        Binding("ctrl+o", "add_source", "Data source", priority=True),
-        Binding("ctrl+n", "new_query", "New query", priority=True),
-        Binding("alt+p", "toggle_page_pin", "Pin / unpin page", show=False),
-        Binding("ctrl+pageup", "cycle_pinned(-1)", "Previous pinned page", show=False),
-        Binding("ctrl+pagedown", "cycle_pinned(1)", "Next pinned page", show=False),
-        Binding("alt+y", "toggle_yaml_form", "Switch YAML RAW / UI", show=False),
-        Binding("alt+g", "git_status", "Git status", show=False),
-        Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False),
+        Binding("ctrl+q", "back_or_quit", "Back / Quit", show=False, id="app_back_or_quit"),
+        Binding("ctrl+j", "conversations", "Conversations", priority=True, id="app_conversations"),
+        Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False, id="app_workspace_drawer"),
+        Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False, id="app_workspace_surface"),
+        Binding("alt+3", "runs", "Runs", priority=True, show=False, id="app_runs"),
+        Binding("ctrl+enter", "run_or_chat", "Run SQL / send chat", priority=True, id="editor_run_or_chat"),
+        Binding("f5", "run_default", "Run", priority=True, show=False, id="editor_run_default"),
+        Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False, id="editor_preview_test_query"),
+        Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action (dbt runner)", priority=True, id="editor_run_selected"),
+        Binding("shift+f5", "run(True)", "Read-only page", priority=True, id="editor_run_readonly"),
+        Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True, id="editor_run_native"),
+        Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False, id="editor_cancel_operation"),
+        Binding("f10", "query_actions", "Query actions", show=False, id="app_query_actions"),
+        Binding("shift+f8", "go_to_run_error", "Go to query error", show=False, id="editor_go_to_run_error"),
+        Binding("ctrl+f", "find_sql", "Find / Replace", priority=True, show=False, id="editor_find_sql"),
+        Binding("ctrl+shift+f", "format_sql", "Format SQL", priority=True, show=False, id="editor_format_sql"),
+        Binding("f7", "query_sections", "Collapse or expand all SQL sections", priority=True, show=False, id="editor_query_sections"),
+        Binding("ctrl+k", "compile", "SQL preview", priority=True, id="editor_compile"),
+        Binding("ctrl+w", "close_result_tab", "Close result tab", show=False, id="app_close_result_tab"),
+        Binding("escape", "close_output", "Hide results window", show=False, id="app_close_output"),
+        Binding("f6", "compile", "SQL preview", priority=True, show=False, id="editor_compile_f6"),
+        Binding("ctrl+r", "preview_function", "Preview function", show=False, id="editor_preview_function"),
+        Binding("ctrl+d", "delete_function", "Delete function", priority=True, show=False, id="editor_delete_function"),
+        Binding("ctrl+o", "add_source", "Data source", priority=True, id="app_add_source"),
+        Binding("ctrl+n", "new_query", "New query", priority=True, id="app_new_query"),
+        Binding("ctrl+pageup", "cycle_pinned(-1)", "Previous open tab", show=False, id="app_prev_tab"),
+        Binding("ctrl+pagedown", "cycle_pinned(1)", "Next open tab", show=False, id="app_next_tab"),
+        Binding("alt+y", "toggle_yaml_form", "Switch YAML RAW / UI", show=False, id="editor_toggle_yaml_form"),
+        Binding("alt+g", "git_status", "Git status", show=False, id="editor_git_status"),
+        Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False, id="editor_inline_git_diff"),
+        Binding("alt+l", "lineage_graph", "Toggle Lineage Graph", show=False, id="app_lineage_graph"),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
-        Binding("f12", "dbt_definition", "Open relation definition", show=False),
-        Binding("alt+f12", "dbt_compiled_counterpart", "Go to source / compiled counterpart", priority=True, show=False),
-        Binding("shift+f12", "dbt_references", "Find dbt references", show=False),
-        Binding("f2", "dbt_rename", "Rename dbt model", show=False),
-        Binding("shift+f2", "dbt_rename_column", "Rename dbt output column", show=False),
-        Binding("f9", "dbt_inspect", "Inspect SQL at caret", show=False),
-        Binding("shift+f9", "dbt_expand_star", "Expand dbt SELECT *", show=False),
-        Binding("ctrl+comma", "settings", "Settings", priority=True),
+        Binding("f12", "dbt_definition", "Open relation definition", show=False, id="editor_dbt_definition"),
+        Binding("alt+f12", "dbt_compiled_counterpart", "Go to source / compiled counterpart", priority=True, show=False, id="editor_dbt_compiled_counterpart"),
+        Binding("shift+f12", "dbt_references", "Find dbt references", show=False, id="editor_dbt_references"),
+        Binding("f2", "dbt_rename", "Rename dbt model", show=False, id="editor_dbt_rename"),
+        Binding("shift+f2", "dbt_rename_column", "Rename dbt output column", show=False, id="editor_dbt_rename_column"),
+        Binding("f9", "dbt_inspect", "Inspect SQL at caret", show=False, id="editor_dbt_inspect"),
+        Binding("shift+f9", "dbt_expand_star", "Expand dbt SELECT *", show=False, id="editor_dbt_expand_star"),
+        Binding("ctrl+comma", "settings", "Settings", priority=True, id="app_settings"),
     ]
 
     def __init__(self, session: Session | None = None, *, show_opening: bool = False,
@@ -412,7 +416,7 @@ class DataPugApp(App):
         self._update_ticket: str | None = None
         self._update_check_task: asyncio.Task[None] | None = None
         self._opening = PugSplash() if show_opening and self.session.entry_screen else None
-        self.update_keymap(self.session.completion_keys)
+        self.set_keymap(self.session.keymap)
         for theme in CUSTOM_THEMES:
             self.register_theme(theme)
         self.theme = self.session.theme
@@ -429,6 +433,7 @@ class DataPugApp(App):
         self._dbt_autosave_text = ""
         self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
+        self.lineage = LineageWorkspace(self)
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
@@ -540,6 +545,10 @@ class DataPugApp(App):
                         yield Button("×", id="dbt-close-file", compact=True,
                                      tooltip=binding_tooltip(EditorSlot.BINDINGS, "app.close_dbt_file",
                                                              context="Editor focused") + " · Keep draft in Pages")
+                with Horizontal(id="lineage-tab", classes="document-tab"):
+                    yield Button("Lineage", id="lineage-tab-open", compact=True,
+                                 tooltip=binding_tooltip(self.BINDINGS, "lineage_graph"))
+                    yield Button("×", id="lineage-tab-close", compact=True, tooltip="Close Lineage tab")
                 yield Button("+", id="tab-new", compact=True, tooltip=binding_tooltip(self.BINDINGS, "new_query"))
             yield Static("Function editor", id="function-heading")
             yield Button("◨", id="show-sidebar", name="Toggle Conversations / Runs", classes="pane-opener",
@@ -582,8 +591,8 @@ class DataPugApp(App):
                             yield DbtModelRun()
                         with Horizontal(id="query-tools"):
                             with Horizontal(id="document-tools"):
-                                yield Button("Pin", id="page-pin", name="Toggle page pin", compact=True,
-                                             tooltip=binding_tooltip(self.BINDINGS, "toggle_page_pin", description="Pin Page"))
+                                yield Button("AI Doc", id="page-doc-ai", name="Document with AI", compact=True,
+                                             tooltip="Document this page with AI in the background; never runs SQL")
                                 yield DocumentView()
                             with Horizontal(id="editor-actions"):
                                 yield Button("⌕", id="open-find", name="Find / Replace", compact=True,
@@ -614,6 +623,7 @@ class DataPugApp(App):
                                 yield Button("Preview CTE", id="dbt-preview-cte", compact=True,
                                              tooltip="Preview the top-level CTE at the source editor's caret")
                                 yield Button("Close", id="dbt-close-compiled", compact=True)
+                        yield LineageCanvas(id="lineage-canvas")
                     yield Static("No files open", id="editor-empty", markup=False)
                     yield FnEditor(self, id="function-editor")
                 with Horizontal(id="editor-context"):
@@ -1009,16 +1019,11 @@ class DataPugApp(App):
         pages = [page for page in self.session.workspace["pages"] if page["source"] == self._workspace_key]
         query = self._workspace_query
         self.query_one(PinnedPageTabs).sync(pages, self._document_identity,
-                                           running=(query.page, query.started) if query else None)
+                                            open_pages=self._open_pages,
+                                            running=(query.page, query.started) if query else None)
         self.query_one("#run-query", QueryRunButton).set_activity(
             query.started if query and query.page == self._document_identity else None)
         active = next((page for page in pages if page["id"] == self._document_identity), {})
-        pinned = active.get("pinned", False)
-        pin = self.query_one("#page-pin", Button)
-        label = "Unpin" if pinned else "Pin"
-        if pin.label.plain != label:
-            pin.label = label
-            pin.tooltip = binding_tooltip(self.BINDINGS, "toggle_page_pin", description=f"{label} Page")
         tab = self.query_one("#active-page-tab")
         heading = self.query_one("#page-title", Static)
         heading.display = tab.display and self._dbt_file is None
@@ -1069,20 +1074,6 @@ class DataPugApp(App):
         if self._workspace_ready:
             self._flush_workspace()
 
-    @on(Button.Pressed, "#page-pin")
-    def action_toggle_page_pin(self) -> None:
-        if not self._workspace_ready or not self._document_identity or self.function_mode or self._modal_open():
-            return
-        pinned = not self._active_page().get("pinned", False)
-        self._remember_open_page(self._document_identity)
-        self._capture_workspace()
-        details = self.query_one(PageDetails)
-        values = details.values() if details.page_id == self._document_identity else {}
-        if self.save_workspace(page_details={**values, "pinned": pinned}, **self._workspace_snapshot):
-            self._set_status("Page pinned" if pinned else "Page unpinned · draft kept in Pages")
-        else:
-            self._refresh_pages()  # The in-memory draft is still usable.
-
     @on(Button.Pressed, ".pinned-page")
     def _open_pinned_page(self, event: Button.Pressed) -> None:
         if event.button.name is not None:
@@ -1095,12 +1086,21 @@ class DataPugApp(App):
             self._dismiss_document_tab(page_id)
 
     def action_cycle_pinned(self, direction: int) -> None:
+        open_set = set(self._open_pages)
+        if self._document_identity:
+            open_set.add(self._document_identity)
         query = self._workspace_query
+        if query is not None:
+            open_set.add(query.page)
         ids = [page["id"] for page in self.session.workspace["pages"]
-               if page["source"] == self._workspace_key and (page.get("pinned") or (query and page["id"] == query.page))]
+               if page["source"] == self._workspace_key and page["id"] in open_set]
         if ids:
             current = ids.index(self._document_identity) if self._document_identity in ids else (-1 if direction > 0 else 0)
             self.open_page(ids[(current + direction) % len(ids)])
+
+    @on(Button.Pressed, "#page-doc-ai")
+    def _document_page_ai(self) -> None:
+        self.query_one("#page-details", PageDetails).generate_background()
 
     def _toggle_page_details(self) -> None:
         if self.session.dbt_enabled and self._dbt_file:
@@ -1150,7 +1150,6 @@ class DataPugApp(App):
             self.action_workspace()
         self.ai_panel._flush_chat()
         self._flush_workspace()
-        self._cancel_connection()
         self._load_document("")
 
     @on(Button.Pressed, "#page-duplicate")
@@ -1160,7 +1159,6 @@ class DataPugApp(App):
         if self._navigation_busy("Duplicate query page"):
             return
         self._flush_workspace()
-        self._cancel_connection()
         self._load_document(self.editor.text)
 
     @on(OptionList.OptionSelected, "#pages-list")
@@ -1194,14 +1192,10 @@ class DataPugApp(App):
         remaining = [page for page in pages if page["id"] != page_id]
         for panel in self.ai_chats.panels():
             panel._flush_chat()
-        chat_ids = [chat.id for chat in self.ai_chats.chats.values() if chat.page_id == page_id]
-        self.ai_chats.discard(chat_ids)
         self._close_page_tab(page_id)
         self._capture_workspace()
-        removed_chats = set(chat_ids)
         saved = self.save_workspace(
             pages=remaining,
-            chats={key: chat for key, chat in self.session.workspace["chats"].items() if key not in removed_chats},
             **self._workspace_snapshot,
         )
         self._refresh_pages()
@@ -1216,6 +1210,7 @@ class DataPugApp(App):
         browsing = self._workspace_query is not None and self._query_runner.running
         if not browsing and self._navigation_busy("Open query page"):
             return
+        self.lineage.show_sql()
         if page_id == self._document_identity:
             if self.function_mode:
                 self.action_workspace()
@@ -1262,11 +1257,12 @@ class DataPugApp(App):
 
     def _restore_page(self, page: dict | None) -> None:
         """Swap the stable draft and its offline target without running or connecting."""
+        self.lineage.visible = self.lineage.split = False
         self.query_one(FindBar).close(restore_focus=False)
         for palette in self.query(CommandPalette):
             palette.close()
-        self._cancel_connection()
         if page is not None and page["source"] != self._workspace_key:
+            self._cancel_connection()
             self._prepare_workspace_switch()
             self.session.restore_source(page["source"])
             self._load_source_workspace(page)
@@ -1369,6 +1365,7 @@ class DataPugApp(App):
         return self.function_editor.query_one("#fn-body", QueryTextArea) if self.function_mode else self.editor
 
     def _focus_editor(self) -> None:
+        self.lineage.show_sql()
         self.workspace_layout.show_editor()
         if not self.function_mode and not self._document_identity:
             self.query_one("#tab-new", Button).focus()
@@ -1423,29 +1420,29 @@ class DataPugApp(App):
     def _ai_target(self) -> AITarget:
         if self.function_mode:
             return self.function_editor._ai_target()
-        link = self._dbt_file
-        target_file = (link["project_dir"], link["path"], link["revision"]) if link else None
+        has_page = bool(self._document_identity)
         home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        link = self._dbt_file if has_page else None
+        editable_link = (link if link and home and link["project_dir"] == home
+                         and not self.editor.read_only and self._dbt_preview_key() is None else None)
+        target_file = (editable_link["project_dir"], editable_link["path"], editable_link["revision"]) if editable_link else None
         unavailable = ""
-        if not self._document_identity:
-            unavailable = "Open a page before using the assistant."
-        elif self._workspace_key != self.session.source_key():
-            unavailable = "The workspace source changed. Reopen the page before sending."
+        if self._workspace_key != self.session.source_key():
+            unavailable = "The workspace source changed. Wait for the workspace to finish loading."
         elif self._workspace_key.startswith("dbt:") and self.session.dbt_enabled and not self._destination_resolved:
             unavailable = "Checking the project's dbt target. Try again when it is ready."
-        elif link and (not home or link["project_dir"] != home):
-            unavailable = "This file is not in the workspace's enabled dbt project."
-        elif self.editor.read_only or (link and self._dbt_preview_key() is not None):
-            unavailable = "Open the editable draft before using the assistant on this page."
-        elif self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
+        elif has_page and self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
             unavailable = "Finish or cancel the edited YAML field before using the assistant."
         details = self.query_one(PageDetails)
-        title = (self.query_one("#page-name", Input).value if details.page_id == self._document_identity
-                 else self._active_page().get("title", ""))
+        title = ""
+        if has_page and not editable_link:
+            title = (self.query_one("#page-name", Input).value if details.page_id == self._document_identity
+                     else self._active_page().get("title", ""))
+        document = "" if (unavailable or not has_page) else self._page_document(self.editor.text)
         return AITarget(
             (self.session.source_key(), self._document_identity),
-            self.session.active_id, "" if unavailable else self._page_document(self.editor.text), dbt_file=target_file,
-            page_title=title if not link else "",
+            self.session.active_id, document, dbt_file=target_file,
+            page_title=title,
             dbt_home="" if unavailable else home, unavailable=unavailable,
             dbt_settings=self.session.dbt_target_settings(home) if home and not unavailable else None,
         )
@@ -1474,6 +1471,8 @@ class DataPugApp(App):
         home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
         if target.dbt_home != home or (home and self.session.dbt_target_settings(home) != target.dbt_settings):
             return False
+        if not target.identity[1]:
+            return target.dbt_file is None and target.document == ""
         page = next((p for p in self.session.workspace["pages"] if p["id"] == target.identity[1]
                      and p["source"] == self._workspace_key), None)
         if page is None or page["document"] != target.document:
@@ -1495,36 +1494,41 @@ class DataPugApp(App):
     def _apply_ai_document(self, proposal: AIProposal) -> str | None:
         if proposal.kind == "dbt":
             return self._apply_dbt_drafts(proposal)
-        if not self.function_mode and not self._document_identity:
-            raise DbtError("Open a page before applying a proposal.")
         if self.function_mode:
             self.function_editor._apply_ai_draft(proposal)
             return None
-        if self.editor.read_only:
-            raise DbtError("This file draft is read-only while dbt is disabled for the workspace.")
-        if self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
-            raise DbtError("Finish or cancel the edited YAML field before applying a replacement.")
         if proposal.function is not None:
             fn = proposal.function
             self.session.save_fn(fn.name, format_parameters(fn), proposal.body, fn.doc)
             self.refresh_functions()
             self._set_status(f'Function "{fn.name}" saved locally · query unchanged and not executed')
-            return
+            return None
+        if self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
+            raise DbtError("Finish or cancel the edited YAML field before applying a replacement.")
+        in_place = bool(self._document_identity) and not self.editor.read_only
         if proposal.queries:
             if not self.pane_visible("schema") and not self.update_settings(panes={"schema": True}):
                 raise ValueError("Pages could not be shown; resolve the settings error and retry.")
             pages = list(self.session.workspace["pages"])
-            # Applying the first draft edits the open page in place. Only the
-            # additional drafts are new pages; append them in proposal order.
-            slot = next((i for i, page in enumerate(pages) if page["id"] == self._document_identity), len(pages))
+            # Applying the first draft edits an open editable page in place;
+            # when no editable page is open, create new pages for every draft.
+            slot = (next((i for i, page in enumerate(pages) if page["id"] == self._document_identity), len(pages))
+                    if in_place else len(pages))
+            first_id = self._document_identity if in_place else str(uuid4())
             for index, query in enumerate(proposal.queries):
-                draft = {"id": self._document_identity if index == 0 else str(uuid4()),
+                draft = {"id": first_id if index == 0 else str(uuid4()),
                          "title": query.title, "document": query.body, "cursor": [0, 0],
                          "source": self.session.source_key(), "dialect": self.session.dialect}
-                if index == 0 and slot < len(pages):
+                if index == 0 and in_place and slot < len(pages):
                     pages[slot] = {**pages[slot], **draft}
                 else:
                     pages.append(draft)
+            if not in_place:
+                self._document_identity = first_id
+                self._dbt_file = None
+                self._remember_open_page(first_id)
+                self._sync_document_frame()
+                self._sync_dbt_controls()
             self.editor.load_text(proposal.queries[0].body)
             self.editor.move_cursor((0, 0))
             self.palette.close()
@@ -1536,7 +1540,24 @@ class DataPugApp(App):
             self.set_pane("schema", True)
             if saved:
                 self._set_status("AI query drafts applied · nothing executed")
-            return
+            return None
+        if not in_place:
+            new_id = str(uuid4())
+            pages = list(self.session.workspace["pages"])
+            pages.append({"id": new_id, "title": "", "document": proposal.body, "cursor": [0, 0],
+                          "source": self.session.source_key(), "dialect": self.session.dialect})
+            self._document_identity = new_id
+            self._dbt_file = None
+            self._remember_open_page(new_id)
+            self.editor.load_text(proposal.body)
+            self.editor.move_cursor((0, 0))
+            self._sync_document_frame()
+            self._sync_dbt_controls()
+            self.palette.close()
+            self._capture_workspace()
+            self.save_workspace(pages=pages, **self._workspace_snapshot)
+            self._set_status("AI query opened in a new page · not executed")
+            return None
         self._replace_dbt_draft(self.editor, proposal.body, keep_cursor=True)
         self._flush_workspace()
         self._set_status("AI replacement applied · not executed")
@@ -1582,8 +1603,13 @@ class DataPugApp(App):
             readout.show_editor(editor, edited=isinstance(event, TextArea.Changed))
 
     def _source_options(self) -> list[tuple[Content, str | _SourceAction]]:
-        actions = [(Content("Add data source…"), _SourceAction.ADD),
-                   (Content("Load example project…"), _SourceAction.EXAMPLE)]
+        actions: list[tuple[Content, str | _SourceAction]] = []
+        if (not self._workspace_key.startswith("dbt:") and not self.session.source_connected()
+                and (self.session.saved_source_profile(self.session.active_id) is not None
+                     or self.session.source.kind == "disconnected")):
+            actions.append((Content("Reconnect current source"), _SourceAction.RECONNECT))
+        actions.extend([(Content("Add data source…"), _SourceAction.ADD),
+                        (Content("Load example project…"), _SourceAction.EXAMPLE)])
         if self._workspace_key.startswith("dbt:"):
             actions.append((Content("Remove project from list…"), _SourceAction.REMOVE_PROJECT))
         if self._project_link_available:
@@ -1716,12 +1742,14 @@ class DataPugApp(App):
             self._set_status(str(exc))
             self.notify(str(exc), title="Settings could not be saved", severity="error")
             return False
-        if "completion_keys" in changes:
-            self.update_keymap(self.session.completion_keys)
-        if {"intellisense", "completion_keys", "completion_auto_from", "completion_auto_cte_from",
+        if "completion_keys" in changes or "keybindings" in changes:
+            self.set_keymap(self.session.keymap)
+        if {"intellisense", "completion_keys", "keybindings", "completion_auto_from", "completion_auto_cte_from",
                 "completion_qualify_columns", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
             for palette in self.query(CommandPalette):
                 palette.close()
+        if changes.get("ai_auto_document_pages") is False:
+            self.query_one("#page-details", PageDetails).cancel_automatic_generations()
         if self.session.value_cache_epoch != value_epoch:
             self.value_cache_changed()
         if "theme" in changes:
@@ -1888,16 +1916,18 @@ class DataPugApp(App):
         self._sync_layout()
 
     def _sync_document_frame(self) -> None:
+        self.lineage.sync()
+        graph_only = self.lineage.visible and not self.lineage.split
         page = bool(self._document_identity) and not self.function_mode
         editing = page or self.function_mode
-        self.query_one("#editor-empty").display = not editing
-        self.query_one("#query-toolbar").display = editing
+        self.query_one("#editor-empty").display = not editing and not graph_only
+        self.query_one("#query-toolbar").display = editing and not graph_only
         self.query_one("#run-tools").display = page
-        self.query_one("#editor-context").visible = editing
+        self.query_one("#editor-context").visible = editing and not graph_only
         self.query_one("#page-duplicate", Button).disabled = not self._document_identity
-        self.query_one("#query-header").display = page
+        self.query_one("#query-header").display = page and not graph_only
         self.query_one("#document-tools").display = page
-        self.query_one("#dbt-compile-split").display = page
+        self.query_one("#dbt-compile-split").display = page or self.lineage.visible
 
     def _sync_layout(self) -> None:
         """Swap slot contents, never the slots or their user-selected dimensions."""
@@ -1977,15 +2007,22 @@ class DataPugApp(App):
             return action in {"focus_next", "focus_previous"}
         if self.screen_stack and isinstance(self.screen, (CompletionKeyScreen, DbtTestScreen, DbtRenameScreen,
                                                           DbtRunScreen, CopyPageScreen,
-                                                          GitStatusScreen, QueryActions)):
+                                                          GitStatusScreen, QueryActions, LineageActions)):
             return False  # Keep workspace shortcuts out of the modal editor.
+        if action == 'lineage_graph':
+            return self._workspace_ready and self.session.dbt_enabled and not self.function_mode and not self._modal_open()
+        if self.lineage.visible and (not self.lineage.split or self.lineage.canvas.has_focus_within):
+            if action in {'run', 'run_default', 'run_selected', 'compile', 'explain', 'format_sql', 'query_sections'}:
+                return False  # Never execute or mutate the SQL hidden behind the graph tab.
+            if action == 'run_or_chat' and not self.ai_panel.has_focus_within:
+                return False
         if action == "compile":
             return self._workspace_ready and not self._modal_open()
         if action == "git_status":
             return self._workspace_ready and not self._modal_open() and self.git_badge.display
         if action == "inline_git_diff":
             return self._workspace_ready and not self._modal_open() and self._inline_git_target() is not None
-        if action in {"toggle_page_pin", "cycle_pinned"}:
+        if action == "cycle_pinned":
             return self._workspace_ready and not self._modal_open() and not self.function_mode
         if action == "close_dbt_file":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
@@ -2210,6 +2247,8 @@ class DataPugApp(App):
     def action_run(self, paged_read: bool | None = None, *, at_caret: bool = False) -> None:
         """Execute editor SQL/Jinja only; toolbar actions have a separate dispatcher."""
         if self._modal_open() or self.query_one(AssistantSlot).has_focus_within:
+            return
+        if self.lineage.visible and (not self.lineage.split or self.lineage.canvas.has_focus_within):
             return
         if self.function_mode:
             if paged_read is None:
@@ -2450,6 +2489,8 @@ class DataPugApp(App):
         if foreground and self.editor.has_run_highlight:
             # Opening Results can shrink the editor viewport.
             self.call_after_refresh(self.editor.reveal_run_error)
+        if not outcomes[-1].error and self.session.ai_auto_document_pages and not self._closing and page:
+            self.query_one("#page-details", PageDetails).generate_background(page_id=page, automatic=True)
 
     def action_explain(self) -> None:
         """Inspect an estimate for the selected SQL or current draft."""
@@ -3181,6 +3222,11 @@ class DataPugApp(App):
         run.display = not self.function_mode
         run.disabled = picker.disabled
         self._sync_run_hint()
+        doc_button = self.query_one("#page-doc-ai", Button)
+        doc_button.display = (not self.function_mode and bool(self._document_identity)
+                              and self.editor.file_format == "sql" and not self.editor.read_only
+                              and not (self.session.dbt_enabled and self._dbt_file))
+        self.query_one("#page-details", PageDetails).sync_doc_button()
         self.query_one(DocumentView).display = (not self.function_mode and self.session.dbt_enabled
                                                 and (self.editor.file_format == "sql" or self._can_edit_yaml()))
         self.query_one("#open-find", Button).disabled = not self.function_mode and self._yaml_form_page is not None
@@ -3205,8 +3251,7 @@ class DataPugApp(App):
         yield "query-new", "New Query", can_navigate, self.action_new_query
         if self._document_identity:
             yield "dbt-close-file", "Close File", can_navigate, self.action_close_dbt_file
-        if not self.editor.read_only:
-            yield "open-ai", "Ask AI", True, self.action_ai
+        yield "open-ai", "Ask AI", True, self.action_ai
         sql = self.editor.file_format == "sql"
         project_only = self._workspace_key.startswith("dbt:")
         current_project = self.session.dbt_enabled and self._dbt_home == self.session.dbt_project_dir
@@ -3459,6 +3504,11 @@ class DataPugApp(App):
     def _git_baseline_changed(self) -> None:
         if self.inline_git:
             self.inline_git.sync(force=True)
+
+    @on(GitStatusButton.SnapshotChanged)
+    def _lineage_git_changed(self) -> None:
+        if self._workspace_ready and self.session.dbt_enabled:
+            self.dbt_authoring.request()
 
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.
@@ -4318,6 +4368,45 @@ class DataPugApp(App):
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
 
+    @on(Button.Pressed, '#lineage-tab-open')
+    def _open_lineage_tab(self) -> None:
+        self.lineage.open_graph()
+
+    def action_lineage_graph(self) -> None:
+        if self.lineage.visible:
+            self.lineage.close()
+        else:
+            self.lineage.open_graph()
+
+    @on(Button.Pressed, '#lineage-tab-close')
+    def _close_lineage_tab(self) -> None:
+        self.lineage.close()
+
+    @on(LineageCanvas.Focused)
+    def _lineage_focused(self, event: LineageCanvas.Focused) -> None:
+        event.stop()
+        self.lineage.focus_node(event.key)
+
+    @on(LineageCanvas.OpenNode)
+    def _lineage_open_node(self, event: LineageCanvas.OpenNode) -> None:
+        event.stop()
+        self.lineage.open_node(event.key, split=event.split)
+
+    @on(LineageCanvas.TraceChanged)
+    def _lineage_trace_changed(self, event: LineageCanvas.TraceChanged) -> None:
+        event.stop()
+        self.lineage.select_column(event.key, event.column)
+
+    @on(LineageCanvas.ActionRequested)
+    def _lineage_action(self, event: LineageCanvas.ActionRequested) -> None:
+        event.stop()
+        if event.action == 'menu':
+            self.lineage.menu(event.key)
+        elif event.action == 'close':
+            self.lineage.close()
+        else:
+            self.lineage.perform(event.key, event.action)
+
     def action_dbt_inspect(self) -> None:
         self.dbt_authoring.inspect()
 
@@ -4392,7 +4481,8 @@ class DataPugApp(App):
 
     def _apply_dbt_drafts(self, proposal: AIProposal, target: AITarget | None = None, *,
                           written: dict[str, DbtFile] | None = None) -> str:
-        target = target or self.ai_panel.snapshot()
+        chat = self.ai_panel.chat
+        target = target or (chat.target if chat and chat.target and proposal.dbt_document is None else self.ai_panel.snapshot())
         if (not target.dbt_home or target.dbt_home != self._dbt_home or target.source_id != self.session.active_id
                 or target.unavailable) or proposal.dbt_document is not None and (
                 target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
@@ -4450,7 +4540,18 @@ class DataPugApp(App):
             pages.append(page)
         pages.extend(self._dbt_file_page(home, path, contents) for path, contents in saved.items())
         if document is not None:
-            self._replace_dbt_draft(self.editor, document, keep_cursor=True)
+            if not self._document_identity or self.editor.read_only:
+                new_id = str(uuid4())
+                pages.append({"id": new_id, "title": "", "document": document, "cursor": [0, 0],
+                              "source": self.session.source_key(), "dialect": self.session.dialect})
+                self._document_identity = new_id
+                self._dbt_file = None
+                self._remember_open_page(new_id)
+                self.editor.load_text(document)
+                self.editor.move_cursor((0, 0))
+                self._sync_document_frame()
+            else:
+                self._replace_dbt_draft(self.editor, document, keep_cursor=True)
         if drafts:
             self._mark_dbt_compile_stale(home)
             self.git_badge.request_status()
@@ -4490,13 +4591,12 @@ class DataPugApp(App):
             return
         active = page_id == self._document_identity
         pages = self.session.workspace["pages"]
-        pinned = next((page for page in pages if page["id"] == page_id and page["source"] == self._workspace_key
-                       and page.get("pinned")), None)
-        if not active and pinned is None:
-            return  # The clicked pin no longer belongs to this workspace.
+        target = next((page for page in pages if page["id"] == page_id and page["source"] == self._workspace_key), None)
+        if not active and page_id not in self._open_pages:
+            return  # The clicked tab no longer belongs to this workspace.
         changes = {}
-        if pinned is not None:
-            changes["pages"] = [{**page, "pinned": False} if page is pinned else page for page in pages]
+        if target is not None and target.get("pinned"):
+            changes["pages"] = [{**page, "pinned": False} if page is target else page for page in pages]
         self._close_page_tab(page_id)
         self._capture_workspace()
         if self.save_workspace(**changes, **self._workspace_snapshot):
@@ -4930,7 +5030,7 @@ class DataPugApp(App):
 
     def action_ai(self) -> None:
         """Open the in-layout assistant without changing the document."""
-        if self._modal_open() or (not self.function_mode and self.editor.read_only):
+        if self._modal_open():
             return
         self.palette.close()
         self.ai_panel.open(editor=True)
@@ -4997,13 +5097,8 @@ class DataPugApp(App):
             return
         if function_mode:
             self._open_fn(reveal_list=False)
-        else:
-            if chat.page_id and chat.page_id != self._document_identity:
-                self.open_page(chat.page_id)
-                if self._document_identity != chat.page_id:
-                    return
-            elif self.function_mode:
-                self.action_workspace()
+        elif self.function_mode:
+            self.action_workspace()
         self.ai_panel.select_chat(chat.id)
 
     def _open_fn(self, focus: str = "", new_name: str = "", new_body: str = "", *,
@@ -5014,7 +5109,6 @@ class DataPugApp(App):
         if reveal_list and not self.session.pane_visibility["schema"]:
             if not self.update_settings(panes={"schema": True}):
                 return
-        self._cancel_connection()
         self.query_one(FindBar).close(restore_focus=False)
         self.palette.close()
         self.ai_panel._flush_chat()
@@ -5036,7 +5130,6 @@ class DataPugApp(App):
         """Return to the unchanged query, preserving draft, chat and pane sizes."""
         if self._modal_open():
             return
-        self._cancel_connection()
         self.query_one(FindBar).close(restore_focus=False)
         self.function_editor.flush_draft()
         self.function_editor.query_one(CommandPalette).close()
@@ -5324,6 +5417,10 @@ class DataPugApp(App):
             return
         function_key = self.session.source_key(self.function_editor.source_id)
         self.session.register(source, activate=False)
+        key = self.session.source_key(source.id)
+        for chat in self.ai_chats.chats.values():
+            if chat.context is not None and chat.context.source_key == key:
+                self.ai_chats._sync_reconnected_source(chat)
         self._show_registered_source(source, function_key, activate=activate)
 
     def _source_edited(self, source: DataSource | None) -> None:
@@ -5373,7 +5470,9 @@ class DataPugApp(App):
         if isinstance(event.value, _SourceAction):
             self._sync_source_select()
             if not self._modal_open():
-                if event.value is _SourceAction.LINK_PROJECT:
+                if event.value is _SourceAction.RECONNECT:
+                    self.reconnect_source(self.session.active_id, self._source_added)
+                elif event.value is _SourceAction.LINK_PROJECT:
                     self.action_project_connection()
                 elif event.value is _SourceAction.PROTECTION:
                     self._edit_target_protection()
@@ -5702,12 +5801,21 @@ class DataPugApp(App):
         editor = self.function_editor.query_one("#fn-body", TextArea) if self.function_mode else self.editor
         palette = self.function_editor.query_one(CommandPalette) if self.function_mode else self.palette
         if data.get("kind") == "dataset":
+            if self.lineage.visible and not self.function_mode:
+                self.lineage.focus_schema_target(data["name"])
+                event.node.toggle()
+                return
             if palette.accept_table(data["name"]):
                 self._set_status(f"inserted {data['name']}")
                 return
             event.node.toggle()
             return
-        if data.get("kind") != "column" or editor.read_only:
+        if data.get("kind") != "column":
+            return
+        if self.lineage.visible and not self.function_mode:
+            self.lineage.focus_schema_target(data["dataset"], data["name"])
+            return
+        if editor.read_only:
             return
         with self.session.target_source(palette.source_id):
             reference = self.session.column_reference(

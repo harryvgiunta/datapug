@@ -315,14 +315,12 @@ async def test_analysis_command_navigates_to_its_authored_evidence(tmp_path, act
             while not app.dbt_authoring.current:
                 await pilot.pause()
         if action == "dbt-lineage":
-            tree = app.query_one("#dbt-lineage-tree", Tree)
-            assert tree.is_on_screen and tree.root.label.plain == "models/subject.sql"
-            node = tree_node(tree.root, ("models/up.sql", 0))
-            assert node is not None
-            node.parent.expand()
-            tree.focus()
-            tree.move_cursor(node)
-            await pilot.press("enter")
+            from datapug.tui.lineage_inspector import DbtLineage, LineageRow
+            inspector = app.query_one(DbtLineage)
+            assert inspector.is_on_screen and inspector.path == 'models/subject.sql'
+            row = next(r for r in inspector.query_one('#lineage-upstream-rows').query(LineageRow) if r.label == 'up')
+            row.focus()
+            await pilot.press('enter')
             assert app.editor.text == upstream.read_text() and app.editor.has_focus
         else:
             listing = app.query_one("#problems-output-list")

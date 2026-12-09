@@ -84,14 +84,18 @@ async def test_chat_finishes_on_original_model_during_page_navigation(tmp_path, 
             release.set()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert chat.status == "idle" and chat.unread and chat.proposal is not None, chat.status_text
+        # Workspace chat stays open across page navigation; auto-accept does not clobber another page or disk.
+        assert chat.status == "idle" and app.ai_panel.chat is chat and chat.proposal is not None, chat.status_text
         assert "original_value" in sent[-1] and path in sent[-1] and "scratch only" not in sent[-1]
         assert app.editor.text == "select 'another page'" and "original_value" in model.read_text()
-        assert await pilot.click(f"#conversation-{chat.id} .conversation-select")
-        await pilot.pause()
-        assert app._document_identity == origin and app.ai_panel.chat is chat
+        # Manual Apply writes the targeted dbt model without clobbering the unrelated active query page.
         assert await pilot.click("#ai-apply")
-        assert app.editor.text == model.read_text() == "select 11 as revised_value\n"
+        await pilot.pause()
+        assert model.read_text() == "select 11 as revised_value\n"
+        assert app.editor.text == "select 'another page'"
+        app.open_page(origin)
+        await pilot.pause()
+        assert app._document_identity == origin and app.editor.text == "select 11 as revised_value\n"
         app.query_one("#ai-input", TextArea).load_text("Summarize this revision")
         app.ai_panel.action_send()
         await app.workers.wait_for_complete()

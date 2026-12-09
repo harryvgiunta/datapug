@@ -38,7 +38,7 @@ If a join has no column suggestions, press **Ctrl+Space** at the qualifier. Chec
 
 1. Open `\problems` and click a finding, or press **Enter**. DataPug opens the affected text when the checker supplied a position; a file-level finding opens the file. Project-wide or stale findings offer recovery actions instead of guessing a location. **N** and **P** move between issues; **S** switches to explicitly checked project files.
 2. Click **FIX** beside the finding, or press **Shift+F**. The configured AI proposes a repair for that target. Review and **Apply** as in chat, unless you enabled automatic apply. For a skipped check or project-wide limitation, the AI gives guidance without editing a file. A clean file summary has no **FIX** action.
-3. **Quick fix** (**F**) still applies a known single edit locally without AI. In **Lineage**, file diagnostics and project index notes also navigate to their source or recovery actions.
+3. **Quick fix** (**F**) still applies a known single edit locally without AI. The **Problems** button in **Lineage** opens file diagnostics and project index notes, with source navigation or recovery actions.
 
 The editor checks known columns, types, function arguments, joins, and grouping. PostgreSQL and DuckDB flag ungrouped fields; D1 can warn that SQLite may pick a value from any row in the group. Missing type information isn't a mismatch.
 

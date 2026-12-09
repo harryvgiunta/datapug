@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
+from functools import lru_cache
 from heapq import nsmallest
 from itertools import chain, islice
 import math
@@ -18,7 +19,7 @@ import re
 
 from datapug.sql import FnDef, RoutineDef, SchemaContext
 
-from .catalog import continuations_for, dialect_name, keywords_for, types_for
+from .catalog import continuations_for, dialect_name, expressions_for, functions_for, keywords_for, types_for
 from .context import analyze
 from .index import completion_table, parts as _parts, routine_index, table_index
 from .matching import name_match
@@ -100,6 +101,13 @@ class _Offers:
         self.token = context.token
         self.list_columns = context.projection_after_comma
         self.usage = usage
+        self.function_usage: dict[str, int] = {}
+        for (category, table, name), rank in usage.items():
+            if category == "function" and not table:
+                folded = name.casefold()
+                previous = self.function_usage.get(folded)
+                if previous is None or rank < previous:
+                    self.function_usage[folded] = rank
         self.rows: list[tuple[tuple, int, Suggestion]] = []
         self.identities: set[tuple] = set()
         self.serial = 0
@@ -124,7 +132,10 @@ class _Offers:
         identity = (item.label, item.insert, item.start, item.end)
         if identity in self.identities:
             return
-        recent = self.usage.get((category, table, usage_name or name or item.label), 1 << 60)
+        lookup = usage_name or name or item.label
+        recent = self.usage.get((category, table, lookup), 1 << 60)
+        if recent == (1 << 60) and category == "function" and not table:
+            recent = self.function_usage.get(lookup.casefold(), 1 << 60)
         key = (*match, relevance, source_order, recent, item.label.casefold(), item.insert)
         if len(self.rows) == _LIMIT and key >= self.rows[-1][0]:
             return
@@ -156,11 +167,23 @@ def _signature(context: Context, routines: tuple[RoutineDef, ...]) -> tuple[Sign
     if not routines or context.call is None:
         return None, ""
     argument = context.call.argument
-    routine = min(routines, key=lambda item: (
-        not (argument < len(item.parameters) or item.variadic),
-        abs(len(item.parameters) - argument - 1), item.name, item.parameters))
+    def rank(item: RoutineDef) -> tuple[bool, int, str, tuple[str, ...]]:
+        return (not (argument < len(item.parameters) or item.variadic),
+                abs(len(item.parameters) - argument - 1), item.name, item.parameters)
+    routine = min(routines, key=rank)
+    best_fit = rank(routine)[:2]
     active = min(argument, max(0, len(routine.parameters) - 1)) if routine.variadic else argument
     expected = routine.parameter_types[active] if active < len(routine.parameter_types) else ""
+    if expected:
+        families = {
+            _type_family(item.parameter_types[min(argument, max(0, len(item.parameters) - 1)) if item.variadic else argument])
+            for item in routines
+            if rank(item)[:2] == best_fit
+            and (min(argument, max(0, len(item.parameters) - 1)) if item.variadic else argument) < len(item.parameter_types)
+        }
+        families.discard("")
+        if len(families) > 1:
+            expected = ""  # Polymorphic/overloaded function (e.g. max(anyarray|date|numeric|text)).
     separator = {"cast": " AS ", "extract": " FROM "}.get(routine.name.casefold(), ", ")
     return Signature(routine.name, routine.parameters, active, routine.return_type,
                      routine.doc, separator), expected
@@ -476,6 +499,43 @@ def _conflict_targets(document: str, context: Context, schema: SchemaContext, of
                    name=index.keys[0], relevance=0)
 
 
+_EXTRA_COMMON_POSTGRES_FUNCTIONS = frozenset({
+    "any_value", "array_append", "array_cat", "array_dims", "array_length", "array_lower",
+    "array_position", "array_positions", "array_prepend", "array_remove", "array_replace",
+    "array_to_json", "array_to_string", "array_upper", "ascii", "bit_and", "bit_or", "bit_xor",
+    "btrim", "cardinality", "ceil", "ceiling", "chr", "corr", "covar_pop", "covar_samp",
+    "cume_dist", "current_database", "current_schema", "current_schemas", "currval",
+    "date_bin", "decode", "div", "encode", "every", "exp", "floor", "gen_random_uuid",
+    "generate_subscripts", "initcap", "isfinite", "json_array_elements", "json_array_elements_text",
+    "json_array_length", "json_build_array", "json_build_object", "json_each", "json_each_text",
+    "json_extract_path", "json_extract_path_text", "json_object_agg", "json_object_keys",
+    "json_populate_record", "json_strip_nulls", "json_to_record", "json_typeof",
+    "jsonb_array_elements_text", "jsonb_array_length", "jsonb_build_array", "jsonb_each",
+    "jsonb_each_text", "jsonb_extract_path", "jsonb_insert", "jsonb_object_agg",
+    "jsonb_object_keys", "jsonb_pretty", "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof",
+    "justify_days", "justify_hours", "justify_interval", "lastval", "left", "ln", "log",
+    "lpad", "make_date", "make_interval", "make_time", "make_timestamp", "make_timestamptz",
+    "md5", "mod", "mode", "nextval", "num_nonnulls", "num_nulls", "overlay", "percent_rank",
+    "percentile_cont", "percentile_disc", "pg_backend_pid", "pg_column_size", "pg_database_size",
+    "pg_indexes_size", "pg_relation_size", "pg_size_pretty", "pg_table_size",
+    "pg_total_relation_size", "position", "power", "quote_ident", "quote_literal",
+    "quote_nullable", "random", "regexp_count", "regexp_like", "regexp_split_to_array",
+    "regexp_split_to_table", "regexp_substr", "repeat", "reverse", "right", "row_to_json",
+    "rpad", "setseed", "setval", "sha256", "sign", "sqrt", "stddev", "stddev_pop", "stddev_samp",
+    "string_to_array", "strpos", "to_json", "to_jsonb", "to_number", "translate", "trunc",
+    "txid_current", "uuid_generate_v4", "var_pop", "var_samp", "variance", "version",
+    "width_bucket",
+})
+
+
+@lru_cache(maxsize=8)
+def _common_functions(dialect: str) -> frozenset[str]:
+    names = {routine.name.casefold() for routine in (*functions_for(dialect), *expressions_for(dialect))}
+    if dialect_name(dialect) == "postgres":
+        names.update(_EXTRA_COMMON_POSTGRES_FUNCTIONS)
+    return frozenset(names)
+
+
 def _functions(document: str, context: Context, schema: SchemaContext,
                offers: _Offers, dialect: str, relation_only: bool) -> None:
     explicit = bool(context.token or context.qualifier)
@@ -499,11 +559,22 @@ def _functions(document: str, context: Context, schema: SchemaContext,
         return
     if not explicit and relation_only and schema.routines and not schema.fns:
         return
+    common = _common_functions(dialect)
     index = routine_index(schema, dialect)
     for routine, parts in index.by_kind.get((qualifier or None, kind), ()):
         if not explicit and relation_only and schema.routines and schema.fn_by_name(routine.name) is None:
             continue  # Native table routines stay discoverable by explicit name or namespace.
         if _match(context.token, parts[-1]) is None:
+            continue
+        folded = parts[-1].casefold()
+        is_used = folded in offers.function_usage
+        is_pg_obscure = (not qualifier and len(parts) > 1 and parts[0] == "pg_catalog"
+                         and schema.fn_by_name(routine.name) is None
+                         and folded not in common and not is_used)
+        if is_pg_obscure and len(context.token) < 5 and "_" not in context.token:
+            # Keep internal pg_catalog helpers (e.g. dispell_init, dist_*) out of
+            # short unqualified prefixes like `SELECT dis`, unless historically used
+            # or explicitly qualified with `pg_catalog.`.
             continue
         implicit = (len(parts) > 1 and parts[0] in {"pg_catalog", schema.default_schema}
                     and parts[-1] not in index.ambiguous)
@@ -517,9 +588,10 @@ def _functions(document: str, context: Context, schema: SchemaContext,
             detail += " → " + routine.return_type
         if len(parts) > 1:
             detail += " · " + routine.name
+        relevance = 6 if (relation_only or is_pg_obscure) else 3
         offers.add(Suggestion(label, insert + call_suffix, detail,
                               "function", routine.doc, 0 if has_paren or not routine.parameters else 1, end=call_end),
-                   name=parts[-1], relevance=6 if relation_only else 3, category="function", usage_name=parts[-1])
+                   name=parts[-1], relevance=relevance, category="function", usage_name=parts[-1])
 
 
 def function_insertion(document: str, offset: int, fn: FnDef, schema: SchemaContext,
@@ -871,11 +943,12 @@ def _clause_separator(document: str, start: int) -> str:
         document[start - 1].isspace() or document[start - 1] in "(,;") else ""
 
 
-def _group_edit(context: Context, offers: _Offers) -> None:
+def _group_edit(document: str, context: Context, offers: _Offers) -> None:
     if context.group_expressions:
+        lead = "" if context.group_slot else _clause_separator(document, context.start)
         prefix = context.group_prefix if context.group_slot else "GROUP BY "
         offers.add(Suggestion("GROUP BY all nonaggregate SELECT expressions",
-                              prefix + ", ".join(context.group_expressions),
+                              lead + prefix + ", ".join(context.group_expressions),
                               "complete nonaggregate projection; known stars expanded", "snippet"),
                    force=True, relevance=-2)
 
@@ -1050,6 +1123,11 @@ def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaC
     if family == "text":
         ops.extend(["LIKE", "NOT LIKE", *(["ILIKE"] if dialect_name(dialect) != "sqlite" else [])])
     if family == "boolean" and context.join_target is None:
+        if context.missing_group_by:
+            _group_edit(document, context, offers)
+            insert, end, back = _keyword_edit(document, context, "GROUP BY")
+            offers.add(Suggestion("GROUP BY", lead + insert, "native SQL continuation", "keyword",
+                                  cursor_back=back, end=end), relevance=-1)
         ops[:0] = ["AND", "OR"]  # A boolean field is already a complete predicate.
     for rank, phrase in enumerate(ops):
         if phrase == "IN":
@@ -1112,7 +1190,9 @@ def _continuations(document: str, context: Context, phrases: tuple[str, ...], of
                        relevance=rank)
             continue
         insert, end, back = _keyword_edit(document, context, insert)
-        offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end), relevance=rank)
+        effective_rank = -1 if (phrase == "GROUP BY" and context.missing_group_by and context.clause == "after_where") else rank
+        offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end),
+                   relevance=effective_rank)
 
 
 def _snippet(label: str, template: str, detail: str) -> Suggestion:
@@ -1141,12 +1221,23 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
     words = _CLAUSE_KEYWORDS.get(context.clause, "NOT NULL CASE").split()
     for rank, word in enumerate(words):
         if word in native:
+            if word == "DISTINCT" and context.clause == "select" and not (
+                    context.at_select_start or (context.call is not None and context.call.argument == 0)):
+                continue
             statement = context.clause == "statement"
             insert, end, back = _keyword_edit(document, context, word, space=_has_operand(word))
+            if statement:
+                relevance = rank
+            elif word == "DISTINCT" and context.at_select_start:
+                relevance = 2
+            elif ("keyword", "", word) in offers.usage:
+                relevance = 3
+            else:
+                relevance = 4
             offers.add(Suggestion(word, insert, "native SQL keyword", "keyword", cursor_back=back, end=end),
-                       relevance=rank if statement else 4)
+                       relevance=relevance, category="keyword", usage_name=word)
     if context.group_slot:
-        _group_edit(context, offers)
+        _group_edit(document, context, offers)
     if context.clause == "select" and not context.token:
         for relation in context.relations:
             if relation.outer or not relation.reference or not _addressable_fields(relation, dialect):
@@ -1223,10 +1314,18 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         if context.clause == "after_join":
             _joins(document, context, offers, schema, dialect, infer_join_keys)
         if not context.quote and not context.qualifier:
-            _group_edit(context, offers)
+            _group_edit(document, context, offers)
         return Completion(context, offers.result())
     call_routines = _call_routines(context, schema, dialect)
     signature, expected = _signature(context, call_routines)
+    relation_qualifier = bool(context.qualifier and any(
+        _same_name(relation.reference, context.qualifier, dialect) for relation in context.relations))
+    alias_token = bool(not context.qualifier and context.token and any(
+        relation.reference and _same_name(relation.reference, context.token, dialect) for relation in context.relations))
+    if context.call is not None and (relation_qualifier or alias_token):
+        # Typing a relation alias inside a function call prioritizes column/alias
+        # suggestions over the function's signature hint.
+        signature = None
     if context.value_field is not None:
         expected = context.value_field.type
         if context.value_operator == "ARRAY_ELEMENT":

@@ -115,6 +115,56 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
 
 
 @async_test
+async def test_post_hooks_keyboard_order_deselect_clear_and_cancel(no_provider_calls):
+    session = Session()
+    app = DataPugApp(session)
+    async with app.run_test(size=(100, 36)) as pilot:
+        settings = SettingsScreen(app, menu="ai")
+        app.push_screen(settings)
+        await pilot.pause()
+        index = next(i for i, row in enumerate(settings.rows) if row.label == "Post AI Code Assistance Hooks")
+        menu = settings.query_one("#settings-menu", OptionList)
+
+        async def open_hooks():
+            menu.focus()
+            menu.highlighted = index
+            await pilot.press("enter")
+            choices = app.screen.query_one("#post-hooks-list", OptionList)
+            assert choices.has_focus
+            return choices
+
+        async def button(name):
+            app.screen.query_one(f"#post-hooks-{name}", Button).focus()
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert settings.rows[index].detail == "Save files only"
+        choices = await open_hooks()
+        assert [choices.get_option_at_index(i).id for i in range(choices.option_count)] == [
+            "list", "compile", "run", "build", "test"]
+        for hook in ("build", "test", "list", "run"):
+            choices.highlighted = choices.get_option_index(hook)
+            await pilot.press("enter")
+        await pilot.press("enter")  # Deselect run, keeping the other hooks in order.
+        choices.highlighted = choices.get_option_index("test")
+        await pilot.press("shift+up")
+        assert session.ai_post_hooks == ()
+        await button("save")
+        assert settings.rows[index].detail == "test → build → list"
+        assert Session().ai_post_hooks == ("test", "build", "list")
+
+        await open_hooks()
+        before = session.settings_path.read_bytes()
+        await button("clear")
+        await pilot.press("escape")
+        assert settings.rows[index].detail == "test → build → list" and session.settings_path.read_bytes() == before
+        await open_hooks()
+        await button("clear")
+        await button("save")
+        assert settings.rows[index].detail == "Save files only" and Session().ai_post_hooks == ()
+
+
+@async_test
 async def test_output_tokens_settings_row_accepts_shortcuts_and_restores_auto(no_provider_calls):
     session = Session()
     app = DataPugApp(session)

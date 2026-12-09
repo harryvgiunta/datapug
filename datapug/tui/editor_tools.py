@@ -69,11 +69,11 @@ class FindBar(Horizontal):
     """
 
     BINDINGS = [
-        Binding("shift+enter,shift+f3", "previous", "Previous match", show=False),
-        Binding("f3", "next", "Next match", show=False),
+        Binding("shift+enter,shift+f3", "previous", "Previous match", show=False, id="find_previous"),
+        Binding("f3", "next", "Next match", show=False, id="find_next"),
         Binding("tab", "cycle_control(False)", "Next find control", show=False),
         Binding("shift+tab", "cycle_control(True)", "Previous find control", show=False),
-        Binding("escape", "dismiss", "Close find", show=False, priority=True),
+        Binding("escape", "dismiss", "Close find", show=False, priority=True, id="find_close"),
     ]
     DEFAULT_CSS = """
     FindBar { display: none; height: auto; }

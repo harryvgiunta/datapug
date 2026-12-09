@@ -97,6 +97,7 @@ class ColumnLineage:
     # edge says the output's *name* belongs to an upstream column.
     name_from: ColumnOrigin | None = None
     definition: ColumnDefinition | None = None
+    transformation: str = 'passthrough'
 
 
 @dataclass(frozen=True)
@@ -1234,7 +1235,9 @@ def _renamed(shape: _Shape, names: list[str]) -> _Shape:
     if not shape.complete or len(names) > len(shape.fields):
         return _Shape()
     return replace(shape, fields=tuple(
-        replace(field, column=replace(field.column, name=names[i]), name_from=None, definition=None)
+        replace(field, column=replace(field.column, name=names[i]), name_from=None, definition=None,
+                transformation=('renamed' if field.transformation in {'passthrough', 'renamed'}
+                                and names[i] != field.column.name else field.transformation))
         if i < len(names) else field
         for i, field in enumerate(shape.fields)
     ))
@@ -2124,22 +2127,31 @@ class _Projection:
             definition = ColumnDefinition(start, end, alias_at=end)
         direct = resolved.get(id(value))
         if direct is not None:
+            transformation = direct.transformation
+            if transformation == 'passthrough' and name != direct.column.name:
+                transformation = 'renamed'
             return replace(direct, column=replace(direct.column, name=name), definition=definition,
-                           name_from=None if isinstance(projection, exp.Alias) else direct.name_from)
+                           name_from=None if isinstance(projection, exp.Alias) else direct.name_from,
+                           transformation=transformation)
         inputs = []
+        aggregated = False
         for node in walk_in_scope(value):
+            aggregated |= isinstance(node, exp.AggFunc)
             if isinstance(node, exp.Query):
                 child = self.outputs.get(id(node.unnest()), _Shape()) if isinstance(node, exp.Subquery) else _Shape()
                 if child.complete and len(child.fields) == 1:
                     inputs.extend(child.fields[0].origins)
+                    aggregated |= child.fields[0].transformation == 'aggregated'
             elif (field := resolved.get(id(node))) is not None:
                 inputs.extend(field.origins)
+                aggregated |= field.transformation == 'aggregated'
             if len(inputs) > _MAX_TOKENS:
                 inputs = []
                 break
         implicit = resolved.get(id(value.this)) if isinstance(value, exp.Cast) and not isinstance(projection, exp.Alias) else None
         return ColumnLineage(ColumnDef(name, self.type_of(value, resolved)), _deduplicate(inputs),
-                             implicit.name_from if implicit is not None else None, definition)
+                             implicit.name_from if implicit is not None else None, definition,
+                             'aggregated' if aggregated else 'derived/expression')
 
     def type_of(self, value: exp.Expr, resolved: dict[int, ColumnLineage] | None = None) -> str:
         value = value.unnest()
@@ -2219,7 +2231,8 @@ class _Projection:
         if not (left.complete and right.complete and len(left.fields) == len(right.fields)):
             return self.unsupported()
         fields = tuple(replace(a, column=replace(a.column, type=a.column.type if a.column.type == b.column.type else ''),
-                               origins=_deduplicate((*a.origins, *b.origins))) for a, b in zip(left.fields, right.fields))
+                               origins=_deduplicate((*a.origins, *b.origins)),
+                               transformation='derived/expression') for a, b in zip(left.fields, right.fields))
         return _Shape(fields, True)
 
 
@@ -2469,7 +2482,7 @@ class _FieldProjection(_Projection):
             id(node) not in resolved or getattr(resolved[id(node)], 'partial', False)) for node in walk_in_scope(value))
         operation = '' if isinstance(value, exp.Column) else kind if constant else f'{kind} ({value.key.upper()})'
         return _FieldEvidence(field.column, field.origins, definition=field.definition, kind=kind, partial=partial,
-                              local_expression=operation)
+                              local_expression=operation, transformation=field.transformation)
 
     @staticmethod
     def constant(value: exp.Expr) -> bool:
@@ -2485,6 +2498,7 @@ class _FieldProjection(_Projection):
             return shape
         left, right = (self.outputs[id(branch.expression)] for branch in scope.set_operation_scopes)
         fields = tuple(_FieldEvidence(f.column, f.origins, kind='UNION output', local_expression='UNION output',
+                                      transformation=f.transformation,
                                       partial=getattr(a, 'partial', False) or getattr(b, 'partial', False))
                        for f, a, b in zip(shape.fields, left.fields, right.fields))
         order = scope.expression.args.get('order')
