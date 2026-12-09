@@ -167,10 +167,10 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar #query-tools { width: 1fr; height: 1; }
     QueryToolbar #document-tools { width: auto; height: 1; }
     QueryToolbar #editor-actions { width: 1fr; height: 1; align-horizontal: right; }
-    QueryToolbar #toolbar-new-query, QueryToolbar #editor-actions Button, QueryToolbar #page-pin {
+    QueryToolbar #toolbar-new-query, QueryToolbar #editor-actions Button, QueryToolbar #page-doc-ai {
         width: 3; min-width: 0; height: 1; padding: 0; line-pad: initial;
     }
-    QueryToolbar #page-pin { width: 7; }
+    QueryToolbar #page-doc-ai { width: 8; margin-right: 1; }
     QueryToolbar #run-query { width: auto; min-width: 0; height: 1; padding: 0 1; text-style: bold; }
     QueryToolbar #run-query.-default { background: $primary 18%; color: $text-accent; }
     QueryToolbar #run-mode { width: 9; height: 1; margin: 0 1; }

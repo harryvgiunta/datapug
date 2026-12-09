@@ -274,10 +274,10 @@ def _mark_span(line: Text, start: int, end: int, style: Style) -> None:
 class QueryTextArea(DraftTextArea):
     """SQL editor; caret, selection, wrapping and undo remain TextArea's."""
 
-    BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False),
-                Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True),
-                Binding("alt+j", "next_change", "Next proposed change", priority=True),
-                Binding("alt+a", "apply_change", "Apply selected change", priority=True)]
+    BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False, id="editor_toggle_fold"),
+                Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True, id="editor_add_missing_source"),
+                Binding("alt+j", "next_change", "Next proposed change", priority=True, id="editor_next_change"),
+                Binding("alt+a", "apply_change", "Apply selected change", priority=True, id="editor_apply_change")]
 
     class ApplyHunk(Message):
         def __init__(self, editor: QueryTextArea, patch: LinePatch, hunk: LineHunk) -> None:
@@ -966,6 +966,23 @@ class QueryTextArea(DraftTextArea):
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if event.button == 1 and self._selecting and not self.selection.is_empty and self._dbt_insights:
             self.call_after_refresh(self._show_selected_relation, self.selection_revision)
+
+    def _ends_with_statement_terminator(self, row: int, column: int) -> bool:
+        if self.file_format != "sql":
+            return False
+        prefix = self.document.get_text_range((0, 0), (row, column))
+        if ";" not in prefix:
+            return False
+        if len(prefix) > 100_000:
+            prefix = self.document[row][:column]
+        try:
+            tokens = lex_sql(prefix, dialect=self.dialect, allow_incomplete=True)
+        except SqlError:
+            return False
+        for token in reversed(tokens):
+            if token.kind not in {"whitespace", "comment"}:
+                return token.kind == "symbol" and token.text == ";"
+        return False
 
     def on_key(self, event: events.Key) -> None:
         self.dismiss_feedback_hover()

@@ -25,7 +25,10 @@ from datapug.ai.client import AIConfig
 from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
 from datapug.credentials import CredentialError
 from datapug.dbt_preferences import POST_AI_HOOKS
-from datapug.keybindings import key_identity, key_label, validate_completion_key
+from datapug.keybindings import (
+    DEFAULT_COMPLETION_KEYS, KEYBINDING_SCOPES, SCOPE_LABELS,
+    key_identities, key_identity, key_label, validate_binding_key,
+)
 from datapug.storage import MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
 
@@ -118,45 +121,121 @@ def binding_tooltip(bindings: list[Binding], action: str, *, context: str = "", 
     return f"{description or matches[0].description} · {keys}" + (f" · {context}" if context else "")
 
 
-def binding_rows(completion_keys: dict[str, str]) -> list[Row]:
-    """Describe effective shortcuts using the app and widget binding definitions."""
+@dataclass(frozen=True)
+class BindingEntry:
+    binding: Binding
+    scope: str
+    group: str
+    editable: bool
 
+
+def binding_catalog() -> list[BindingEntry]:
+    """Collect widget bindings organized by pane state scope."""
     from .ai import AIDiagnosticsScreen, AIPanel, DeleteOptionList
-    from .app import DataPugApp, ExplorerSlot
+    from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot
+    from .editor_tools import FindBar
+    from .lineage_canvas import DagView, LineageCanvas
+    from .lineage_inspector import DbtLineage
+    from .lineage_workspace import LineageActions
+    from .page_details import CopyPageScreen, PageDetails
+    from .query_editor import QueryTextArea
+    from .query_toolbar import QueryActions
     from .results import ExportModal, ResultsTable
 
-    groups = (
-        ("app", DataPugApp.BINDINGS),
-        ("explorer", ExplorerSlot.BINDINGS),
-        ("SQL editor", _EDITOR_BINDINGS),
-        ("results", ResultsTable.BINDINGS),
-        ("settings", SettingsScreen.BINDINGS),
-        ("add source", AddSourceModal.BINDINGS),
-        ("AI", AIPanel.BINDINGS),
-        ("AI logs", AIDiagnosticsScreen.BINDINGS),
-        ("page / conversation lists", DeleteOptionList.BINDINGS),
-        ("export", ExportModal.BINDINGS),
-        ("dbt settings", DBTScreen.BINDINGS),
-        ("default rows", DefaultRowsScreen.BINDINGS),
-        ("value cache limit", ValueCacheLimitScreen.BINDINGS),
-        ("AI provider", AIProviderScreen.BINDINGS),
-        ("post AI hooks", PostAIHooksScreen.BINDINGS),
+    app_bindings = tuple(Binding.make_bindings(DataPugApp.BINDINGS))
+    editor_app_bindings = tuple(b for b in app_bindings if b.id and b.id.startswith("editor_"))
+    global_app_bindings = tuple(b for b in app_bindings if not (b.id and b.id.startswith("editor_")))
+
+    sources: tuple[tuple[str, str, tuple], ...] = (
+        # 1. Query Editing — Intellisense Window Open
+        ("query_intellisense_open", "IntelliSense", EditorPane.BINDINGS),
+        # 2. Query Editing — Intellisense Window Closed
+        ("query_intellisense_closed", "SQL editor", CompletionTextArea.BINDINGS),
+        ("query_intellisense_closed", "SQL editor", QueryTextArea.BINDINGS),
+        ("query_intellisense_closed", "SQL editor", EditorSlot.BINDINGS),
+        ("query_intellisense_closed", "SQL editor", editor_app_bindings),
+        # 3. Lineage
+        ("lineage", "Lineage canvas", DagView.BINDINGS),
+        ("lineage", "Lineage canvas", LineageCanvas.BINDINGS),
+        ("lineage", "Lineage inspector", DbtLineage.BINDINGS),
+        # 4. Menus
+        ("menus", "Page Details", PageDetails.BINDINGS),
+        ("menus", "Explorer", ExplorerSlot.BINDINGS),
+        ("menus", "Sidebar", AssistantSlot.BINDINGS),
+        ("menus", "Find / Replace", FindBar.BINDINGS),
+        ("menus", "Results", ResultsTable.BINDINGS),
+        ("menus", "AI", AIPanel.BINDINGS),
+        ("menus", "Page / Conversation lists", DeleteOptionList.BINDINGS),
+        ("menus", "Settings", SettingsScreen.BINDINGS),
+        ("menus", "Actions menu", QueryActions.BINDINGS),
+        ("menus", "Add source", AddSourceModal.BINDINGS),
+        ("menus", "Export", ExportModal.BINDINGS),
+        ("menus", "dbt settings", DBTScreen.BINDINGS),
+        ("menus", "Default rows", DefaultRowsScreen.BINDINGS),
+        ("menus", "Value cache limit", ValueCacheLimitScreen.BINDINGS),
+        ("menus", "AI provider", AIProviderScreen.BINDINGS),
+        ("menus", "Post AI hooks", PostAIHooksScreen.BINDINGS),
+        ("menus", "AI logs", AIDiagnosticsScreen.BINDINGS),
+        ("menus", "Copy page", CopyPageScreen.BINDINGS),
+        ("menus", "Lineage actions", LineageActions.BINDINGS),
+        # 5. Global
+        ("global", "Global", global_app_bindings),
         # Only what the framework still answers to: `IdeScreen` drops Textual's
         # tab/shift+tab focus keys, so listing them would be a lie.
-        ("textual", TextualApp.BINDINGS),
+        ("global", "Textual", TextualApp.BINDINGS),
     )
-    rows = [
-        Row(key_label(completion_keys[binding.id]), f"{binding.description} · IntelliSense",
-            "completion-key", binding.id)
-        for binding in _EDITOR_BINDINGS if binding.id is not None and binding.id in completion_keys
-    ]
-    for group, bindings in groups:
-        for binding in bindings:
-            key = str(binding.key)
-            # Multi-key aliases (`ctrl+c,super+c`) are for terminals, not people.
-            if binding.id in completion_keys or not binding.description or "," in key:
+    entries: list[BindingEntry] = []
+    seen_ids: set[str] = set()
+    for scope, group, raw in sources:
+        for binding in Binding.make_bindings(raw):
+            if not binding.description:
                 continue
-            rows.append(Row(binding.key_display or key, f"{binding.description} · {group}"))
+            if binding.id is not None:
+                if binding.id in seen_ids:
+                    continue
+                seen_ids.add(binding.id)
+                entries.append(BindingEntry(binding, scope, group, True))
+            else:
+                # Multi-key aliases (`ctrl+c,super+c`) without an ID are framework defaults.
+                if "," in str(binding.key):
+                    continue
+                entries.append(BindingEntry(binding, scope, group, False))
+    return entries
+
+
+def binding_rows(completion_keys: dict[str, str], keybindings: dict[str, str] | None = None) -> list[Row]:
+    """Describe effective shortcuts grouped by pane state scope."""
+    overrides = keybindings or {}
+    effective = {**completion_keys, **overrides}
+    custom_count = (
+        sum(1 for key, value in completion_keys.items()
+            if key in DEFAULT_COMPLETION_KEYS and key_identity(value) != key_identity(DEFAULT_COMPLETION_KEYS[key]))
+        + len(overrides)
+    )
+    rows: list[Row] = [
+        Row(
+            "Restore Defaults",
+            f"{custom_count} customized · reset all keybindings to defaults"
+            if custom_count else "All keybindings are at defaults",
+            "restore-default-keys",
+        )
+    ]
+    catalog = binding_catalog()
+    for scope_key, scope_title in KEYBINDING_SCOPES:
+        scope_entries = [entry for entry in catalog if entry.scope == scope_key]
+        if not scope_entries:
+            continue
+        rows.append(Row(f"── {scope_title} ──", "", "section", scope_key))
+        for entry in scope_entries:
+            binding = entry.binding
+            if entry.editable and binding.id is not None:
+                active_key = effective.get(binding.id, binding.key)
+                modified = key_identities(active_key) != key_identities(binding.key)
+                detail = f"{binding.description} · {entry.group}" + (" · customized" if modified else "")
+                rows.append(Row(key_label(active_key), detail, "edit-key", binding.id))
+            else:
+                rows.append(Row(binding.key_display or key_label(str(binding.key)),
+                                f"{binding.description} · {entry.group}"))
     return rows
 
 
@@ -164,7 +243,7 @@ class SettingsScreen(ModalScreen[None]):
     """The `\\settings` menu; every change lands in the IDE behind it at once."""
 
     BINDINGS = [
-        Binding("escape", "back", "Back"),
+        Binding("escape", "back", "Back", id="settings_back"),
         Binding("left", "sidebar", "Categories", show=False),
         Binding("right", "details", "Details", show=False),
     ]
@@ -231,7 +310,8 @@ class SettingsScreen(ModalScreen[None]):
         menu.display = bool(self.rows)
         menu.clear_options()
         menu.add_options(
-            [Option(self._row_prompt(row), id=f"row-{index}") for index, row in enumerate(self.rows)]
+            [Option(self._row_prompt(row), id=f"row-{index}", disabled=row.action == "section")
+             for index, row in enumerate(self.rows)]
         )
         if self.rows:
             menu.highlighted = min(max(highlight, 0), len(self.rows) - 1)
@@ -262,9 +342,11 @@ class SettingsScreen(ModalScreen[None]):
                   "Automatically applied edits can create and update dbt project files. After publication, only opted-in dbt hooks may run. "
                   "AI completion while typing sends the current SQL window and permitted cached schema after an idle pause; "
                   "it never samples rows or auto-applies; SQL literals may contain sensitive data. F4 or Ctrl+Shift+Space requests it manually. "
+                  "Auto-document page details sends only the query text after a successful run when a page has no title or description. "
                   "Disabling reads does not remove data already shared in chat.",
-            "keys": "Select an IntelliSense shortcut to change it. Other shortcuts are read-only. "
-                    "Keys can be reused where the contexts do not overlap.",
+            "keys": "Shortcuts are scoped by pane state: Query Editing (Intellisense Open / Closed), "
+                    "Lineage, Menus, and Global. Select any editable shortcut to change it, or choose "
+                    "Restore Defaults to reset all custom keybindings. Keys can be reused across non-overlapping scopes.",
         }
         description_widget.update(
             descriptions[self.menu] if self.menu == "dbt-preferences" else
@@ -282,7 +364,7 @@ class SettingsScreen(ModalScreen[None]):
             "dbt-preferences": "enter / click change choice",
             "autocomplete": "enter / click toggle",
             "ai": "enter / click toggle or edit",
-            "keys": "enter / click edit IntelliSense shortcuts",
+            "keys": "enter / click edit shortcut or restore defaults",
         }[self.menu]
         hint.update(f"↑↓ navigate · {action} · tab switch panel · esc back / close")
 
@@ -321,7 +403,7 @@ class SettingsScreen(ModalScreen[None]):
                 Row("Clear cache", f"{self.session.cached_value_columns} cached columns", "clear-values"),
             ]
         if self.menu == "keys":
-            return binding_rows(self.session.completion_keys)
+            return binding_rows(self.session.completion_keys, self.session.keybindings)
         if self.menu == "formatting":
             return []
         if self.menu == "autocomplete":
@@ -397,6 +479,10 @@ class SettingsScreen(ModalScreen[None]):
                     "off · review and Apply manually", "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
                     "off · F4 / Ctrl+Shift+Space requests manually", "ai-completion"),
+                Row("Auto-document page details",
+                    "on · names and describes blank SQL pages after a successful run"
+                    if self.session.ai_auto_document_pages else "off · manual Document with AI only",
+                    "ai-auto-document-pages"),
                 *ai_usage_rows(self.session.ai_usage()),
                 *([Row("AI usage storage", "Workspace save failed; recent counters may be session-only.")]
                   if self.session.workspace_error else []),
@@ -482,6 +568,8 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(ai_auto_accept=not self.session.ai_auto_accept)
         elif row.action == "ai-completion":
             self.ide.update_settings(ai_completion=not self.session.ai_completion)
+        elif row.action == "ai-auto-document-pages":
+            self.ide.update_settings(ai_auto_document_pages=not self.session.ai_auto_document_pages)
         elif row.action == "ai-sample-data":
             self.ide.update_settings(ai_allow_sample_data=not self.session.ai_allow_sample_data)
         elif row.action == "ai-query-history":
@@ -529,14 +617,20 @@ class SettingsScreen(ModalScreen[None]):
 
             self.app.push_screen(QueryTimeoutScreen(self.ide), timeout_saved)
             return
-        elif row.action == "completion-key":
-            binding = next(binding for binding in _EDITOR_BINDINGS if binding.id == row.value)
+        elif row.action == "restore-default-keys":
+            if self.ide.update_settings(completion_keys=dict(DEFAULT_COMPLETION_KEYS), keybindings={}):
+                self.ide.notify("Keybindings restored to defaults.")
+            self._draw(highlight=0)
+            self.action_details()
+            return
+        elif row.action in {"completion-key", "edit-key"}:
+            entry = next(item for item in binding_catalog() if item.binding.id == row.value)
 
             def key_saved(_) -> None:
                 self._draw(event.option_index)
                 self.action_details()
 
-            self.app.push_screen(CompletionKeyScreen(self.ide, binding), key_saved)
+            self.app.push_screen(CompletionKeyScreen(self.ide, entry.binding, entry=entry), key_saved)
             return
         elif row.action == "dbt-preference":
             prefs = asdict(self.session.dbt_preferences)
@@ -578,13 +672,13 @@ class SettingsScreen(ModalScreen[None]):
 
 
 class CompletionKeyScreen(ModalScreen[None]):
-    """Record one key for one IntelliSense action; apply only on Save."""
+    """Record one key for one scoped action; apply only on Save."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     CompletionKeyScreen { align: center middle; background: $background; }
     #completion-key-settings {
-        width: 66; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent;
+        width: 68; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent;
     }
     #completion-key-settings Static { height: auto; margin-top: 1; }
     #completion-key-buttons { height: auto; margin-top: 1; }
@@ -592,20 +686,26 @@ class CompletionKeyScreen(ModalScreen[None]):
     #completion-key-error { color: $error; }
     """
 
-    def __init__(self, ide: "DataPugApp", binding: Binding) -> None:
+    def __init__(self, ide: "DataPugApp", binding: Binding, *, entry: BindingEntry | None = None) -> None:
         assert binding.id is not None
         super().__init__()
         self.ide = ide
         self.binding = binding
         self.binding_id = binding.id
+        self.entry = entry or next(
+            (item for item in binding_catalog() if item.binding.id == binding.id),
+            BindingEntry(binding, "query_intellisense_open", "IntelliSense", True),
+        )
+        self.scope = self.entry.scope
         self._recording = True
         self._candidate: str | None = None
 
     def compose(self) -> ComposeResult:
-        current = self.ide.session.completion_keys[self.binding_id]
+        current = self.ide.session.keymap.get(self.binding_id, self.binding.key)
+        scope_title = SCOPE_LABELS.get(self.scope, self.entry.group)
         with VerticalScroll(id="completion-key-settings"):
-            yield Static(f"{self.binding.description} · IntelliSense", markup=False)
-            yield Static(f"Current: {key_label(current)}", markup=False)
+            yield Static(f"{self.binding.description} · {scope_title}", markup=False)
+            yield Static(f"Current: {key_label(current)}  (Default: {key_label(self.binding.key)})", markup=False)
             yield Static("Press the new shortcut, then Save. After recording, Esc cancels.",
                          id="completion-key-choice", markup=False)
             yield Static("", id="completion-key-error", markup=False)
@@ -631,9 +731,9 @@ class CompletionKeyScreen(ModalScreen[None]):
 
     @on(Button.Pressed, "#completion-key-default")
     def _restore_default(self) -> None:
-        self._stage(self.binding.key)
+        self._stage(self.binding.key, allow_multiple=True)
 
-    def _stage(self, key: str) -> None:
+    def _stage(self, key: str, *, allow_multiple: bool = False) -> None:
         self._recording = False
         self._candidate = None
         save = self.query_one("#completion-key-save", Button)
@@ -642,10 +742,11 @@ class CompletionKeyScreen(ModalScreen[None]):
         label = key_label(key)
         choice.update(f"New shortcut: {label}")
         try:
-            validate_completion_key(key, action=self.binding_id)
+            validate_binding_key(key, action=self.binding_id, scope=self.scope, allow_multiple=allow_multiple)
             conflict = self._conflicting_action(key)
             if conflict:
-                raise ValueError(f"{label} is already used for {conflict} in the SQL editor.")
+                scope_name = SCOPE_LABELS.get(self.scope, self.entry.group)
+                raise ValueError(f"{label} is already used for {conflict} in {scope_name}.")
         except ValueError as exc:
             error.update(str(exc))
             save.disabled = True
@@ -657,27 +758,88 @@ class CompletionKeyScreen(ModalScreen[None]):
         save.focus()
 
     def _conflicting_action(self, key: str) -> str:
-        # Check overlapping completion/application actions, not bindings local
-        # to Settings, the explorer, results, or other focused widgets.
-        keys = self.ide.session.completion_keys
-        identity = key_identity(key)
-        for binding in Binding.make_bindings((*_EDITOR_BINDINGS, *self.ide.BINDINGS, *TextualApp.BINDINGS)):
-            if binding.id == self.binding_id or binding.action in {"close_output", "close_result_tab"}:
+        """Check overlapping actions within the active pane-state scope."""
+        identities = set(key_identities(key))
+        effective = self.ide.session.keymap
+        catalog = binding_catalog()
+        pane_gated_global = {"app_close_output", "app_close_result_tab"}
+        non_modal_menu_groups = {"Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
+                                 "Page / Conversation lists"}
+
+        def overlaps(other: BindingEntry) -> bool:
+            if other.binding.id == self.binding_id:
+                return False
+            if self.scope == "query_intellisense_open":
+                if other.scope == "query_intellisense_open":
+                    return True
+                if other.scope == "global":
+                    return other.binding.id not in pane_gated_global
+                if other.scope == "query_intellisense_closed":
+                    if self.binding_id == "completion_accept" and other.binding.id == "indent_sql":
+                        return False  # Indent is the fallback when Tab cannot accept a suggestion.
+                    return other.binding.priority
+                return False
+            if self.scope == "query_intellisense_closed":
+                if other.scope == "query_intellisense_closed":
+                    return True
+                if other.scope == "global":
+                    return other.binding.id not in pane_gated_global
+                return False
+            if self.scope == "lineage":
+                if other.scope == "lineage":
+                    return other.group == self.entry.group
+                if other.scope == "global":
+                    return other.binding.id not in pane_gated_global
+                return False
+            if self.scope == "menus":
+                if other.scope == "menus":
+                    return other.group == self.entry.group
+                if other.scope == "global" and self.entry.group in non_modal_menu_groups:
+                    return other.binding.priority and other.binding.id not in pane_gated_global
+                return False
+            # Global scope overlaps with global, query-editing, and lineage bindings
+            # unless this binding itself is pane-gated (Escape output / Ctrl+W result tab).
+            if self.binding_id in pane_gated_global:
+                return other.scope == "global" and other.binding.id in pane_gated_global
+            if other.scope == "global":
+                return other.binding.id not in pane_gated_global
+            return other.scope in {"query_intellisense_closed", "query_intellisense_open", "lineage"}
+
+        for other in catalog:
+            if not overlaps(other):
                 continue
-            if self.binding_id == "completion_accept" and binding.action == "app.indent_sql":
-                continue  # Indent is the fallback when Tab cannot accept a suggestion.
-            other = keys.get(binding.id, binding.key) if binding.id is not None else binding.key
-            if key_identity(other) == identity:
-                return binding.description or "an application command"
-        if self.ide.ENABLE_COMMAND_PALETTE and identity == self.ide.COMMAND_PALETTE_BINDING:
+            active_key = effective.get(other.binding.id, other.binding.key) if other.binding.id else other.binding.key
+            if identities & set(key_identities(active_key)):
+                return other.binding.description or "an application command"
+
+        if self.scope == "query_intellisense_closed":
+            # Prevent remapping closed-editor actions onto built-in TextArea editing/navigation keys.
+            for built_in in Binding.make_bindings((*TextArea.BINDINGS, *DraftTextArea.BINDINGS)):
+                if identities & set(key_identities(built_in.key)):
+                    return built_in.description or f"editor {built_in.action}"
+
+        if (self.ide.ENABLE_COMMAND_PALETTE
+                and self.scope != "menus"
+                and key_identity(self.ide.COMMAND_PALETTE_BINDING) in identities):
             return "the command palette"
         return ""
 
     @on(Button.Pressed, "#completion-key-save")
     def _save(self) -> None:
-        if self._candidate is not None and self.ide.update_settings(
-            completion_keys={**self.ide.session.completion_keys, self.binding_id: self._candidate},
-        ):
+        if self._candidate is None:
+            return
+        if self.binding_id in DEFAULT_COMPLETION_KEYS:
+            saved = self.ide.update_settings(
+                completion_keys={**self.ide.session.completion_keys, self.binding_id: self._candidate},
+            )
+        else:
+            updated = dict(self.ide.session.keybindings)
+            if key_identities(self._candidate) == key_identities(self.binding.key):
+                updated.pop(self.binding_id, None)
+            else:
+                updated[self.binding_id] = self._candidate
+            saved = self.ide.update_settings(keybindings=updated)
+        if saved:
             self.dismiss(None)
 
     @on(Button.Pressed, "#completion-key-cancel")

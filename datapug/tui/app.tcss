@@ -496,6 +496,7 @@ DbtExplorer { height: 1fr; }
 #lineage-tab.active-lineage-tab { border-bottom: solid $primary; }
 #page-pin-bar #active-page-tab.inactive-document-tab { border-bottom: solid $foreground 20%; }
 #lineage-tab-close { width: 3; color: $text-muted; }
+#lineage-tab-close:hover { color: $error; }
 #dbt-compiled-pane {
     display: none;
     height: 1fr;
@@ -588,6 +589,11 @@ DbtExplorer { height: 1fr; }
 #page-details-heading Button {
     min-width: 0;
     margin-left: 1;
+}
+
+#page-details-heading #page-details-close {
+    width: 5;
+    min-width: 5;
 }
 
 #page-name {

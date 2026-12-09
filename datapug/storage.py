@@ -23,7 +23,7 @@ from datapug.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
 from datapug.credentials import CredentialError, CredentialVault
 from datapug.dbt_preferences import DbtPreferences, POST_AI_HOOKS
 from datapug.formatting import normalize_formatting_profiles
-from datapug.keybindings import completion_keymap
+from datapug.keybindings import completion_keymap, normalize_keybindings
 from datapug.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key
 from datapug.themes import DEFAULT_THEME, THEMES
 
@@ -184,6 +184,7 @@ def _settings(value: object) -> dict:
     defaults = {
         "version": 3, "intellisense": True,
         "completion_keys": {},
+        "keybindings": {},
         "completion_auto_from": True,
         "completion_auto_cte_from": True,
         "completion_qualify_columns": True,
@@ -205,6 +206,7 @@ def _settings(value: object) -> dict:
         "ai_allow_query_execution": False,
         "ai_post_hooks": [],
         "ai_completion": False,
+        "ai_auto_document_pages": False,
         "ai_providers": [],
         "ai_active_provider": "",
     }
@@ -217,6 +219,7 @@ def _settings(value: object) -> dict:
         if type(document[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     document["completion_keys"] = completion_keymap(document["completion_keys"])
+    document["keybindings"] = normalize_keybindings(document["keybindings"])
     document["formatting"] = normalize_formatting_profiles(document["formatting"])
     if type(document["entry_screen"]) is not bool:
         raise ValueError("entry_screen must be a boolean")
@@ -228,7 +231,8 @@ def _settings(value: object) -> dict:
         raise ValueError("Choose a supported theme from Settings → Theme.")
     if type(document["ai_auto_accept"]) is not bool:
         raise ValueError("ai_auto_accept must be a boolean")
-    for field in ("ai_allow_sample_data", "ai_allow_schema_refreshes", "ai_test_queries", "ai_allow_query_execution", "ai_completion"):
+    for field in ("ai_allow_sample_data", "ai_allow_schema_refreshes", "ai_test_queries",
+                  "ai_allow_query_execution", "ai_completion", "ai_auto_document_pages"):
         if type(document[field]) is not bool:
             raise ValueError(f"{field} must be a boolean")
     hooks = document["ai_post_hooks"]

@@ -125,7 +125,7 @@ def _order(ranks: dict[int, list[str]], node_rank: Mapping[str, int],
 
 
 def _width(node: LineageNode, expanded: bool) -> float:
-    width = cell_len(node.display_name) + cell_len(layer_badge(node.layer)) + 6
+    width = cell_len(node.display_name) + cell_len(layer_badge(node.layer)) + 7
     if expanded:
         for column in node.columns:
             if width >= 44:
@@ -185,7 +185,7 @@ def layout_graph(graph: LineageGraph, visible: Collection[str],
     for key in keys:
         ranks[node_rank[key]].append(key)
     _order(ranks, node_rank, up, down)
-    heights = {key: float(len(nodes[key].columns) + 3 if key in expanded else 3) for key in keys}
+    heights = {key: float(max(3, len(nodes[key].columns) + 2) if key in expanded else 3) for key in keys}
     rank_heights = {rank: sum(heights[key] for key in members) + _ROW_GAP * (len(members) - 1)
                     for rank, members in ranks.items()}
     total_height = max(rank_heights.values(), default=0.0)

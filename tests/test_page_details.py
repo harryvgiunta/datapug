@@ -142,3 +142,142 @@ def test_decoded_credential_in_metadata_does_not_change_fields_or_workspace(tmp_
 
     asyncio.run(scenario())
     assert CONFIG.api_key not in json.dumps(Session(data_dir=tmp_path).workspace)
+
+
+def test_page_details_close_with_escape_and_x_button(tmp_path):
+    session = Session(data_dir=tmp_path)
+    app = DataPugApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(150, 48)) as pilot:
+            await pilot.pause()
+            app.editor.load_text("SELECT 1")
+            details = app.query_one("#page-details")
+            assert not details.display
+
+            # Open Page Details and close via Escape from #page-name.
+            await choose_action(app, pilot, "page-details-toggle")
+            assert details.display and app.query_one("#page-name", Input).has_focus
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not details.display and app.editor.has_focus
+
+            # Open again, focus #page-description, close via Escape.
+            await choose_action(app, pilot, "page-details-toggle")
+            assert details.display
+            app.query_one("#page-description", TextArea).focus()
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not details.display and app.editor.has_focus
+
+            # Open again and close via [x] button.
+            await choose_action(app, pilot, "page-details-toggle")
+            assert details.display
+            assert await pilot.click("#page-details-close")
+            await pilot.pause()
+            assert not details.display and app.editor.has_focus
+
+    asyncio.run(scenario())
+
+
+def test_exposed_document_with_ai_button_runs_in_background_across_page_switch(tmp_path, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request):
+        started.set()
+        await release.wait()
+        return stream_response(completed(json.dumps({
+            "title": "Orders summary",
+            "description": "Counts orders by status.",
+        })))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    session = Session(data_dir=tmp_path)
+    session.ai_config = CONFIG
+    app = DataPugApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(150, 48)) as pilot:
+            await pilot.pause()
+            app.editor.load_text("SELECT status, count(*) FROM orders GROUP BY status")
+            first_id = app._document_identity
+            assert not app.query_one("#page-details").display
+            assert app.query_one("#page-doc-ai").is_on_screen
+
+            # Click the exposed toolbar button while Page Details is closed, then switch to a new page.
+            assert await pilot.click("#page-doc-ai")
+            await asyncio.wait_for(started.wait(), 3)
+            await pilot.press("ctrl+n")
+            app.editor.load_text("SELECT 2")
+            second_id = app._document_identity
+            assert second_id != first_id
+
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # Original page was documented in the background without disturbing the active page.
+            assert app._document_identity == second_id and app.editor.text == "SELECT 2"
+            first_page = next(p for p in session.workspace["pages"] if p["id"] == first_id)
+            assert first_page["title"] == "Orders summary"
+            assert first_page["description"] == "Counts orders by status."
+            second_page = next(p for p in session.workspace["pages"] if p["id"] == second_id)
+            assert second_page["title"] == ""
+            assert not session.history
+
+    asyncio.run(scenario())
+
+
+def test_auto_document_page_details_setting_runs_after_successful_query_only(parquet_source, tmp_path, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        return stream_response(completed(json.dumps({
+            "title": "Parquet records",
+            "description": "Selects ids from the local parquet dataset.",
+        })))
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    session.save_ai_provider("Test AI", CONFIG, remember=False)
+    assert session.ai_auto_document_pages is False
+    app = DataPugApp(session)
+
+    async def scenario():
+        async def wait_run(pilot):
+            for _ in range(80):
+                await pilot.pause(0.02)
+                if not app._query_runner.running:
+                    break
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+        async with app.run_test(size=(150, 48)) as pilot:
+            await pilot.pause()
+            app.editor.load_text("SELECT id FROM data")
+            # Default off: running a query does not call AI.
+            await pilot.press("f5")
+            await wait_run(pilot)
+            assert not calls
+
+            # Enable via settings: toggling on does not fire retroactively.
+            assert app.update_settings(ai_auto_document_pages=True)
+            await pilot.pause()
+            assert not calls
+
+            # Successful query run on blank page triggers background documentation.
+            await pilot.press("f5")
+            await wait_run(pilot)
+            assert len(calls) == 1
+            assert app.query_one("#page-name", Input).value == "Parquet records"
+            assert app.query_one("#page-description", TextArea).text == "Selects ids from the local parquet dataset."
+
+            # Re-running an already-documented page does not call AI again.
+            await pilot.press("f5")
+            await wait_run(pilot)
+            assert len(calls) == 1
+
+    asyncio.run(scenario())
+    assert Session({parquet_source.id: parquet_source}, data_dir=tmp_path).ai_auto_document_pages is True

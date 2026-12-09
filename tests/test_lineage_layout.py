@@ -135,13 +135,13 @@ def test_expansion_keeps_cards_and_skip_routes_clear(tmp_path):
     expanded = layout_graph(graph, graph.nodes, set(keys.values()))
     assert all(box.height == 3 for box in collapsed.boxes.values())
     for name, resource_key in keys.items():
-        assert expanded.boxes[resource_key].height == len(graph.node(resource_key).columns) + 3
+        assert expanded.boxes[resource_key].height == max(3, len(graph.node(resource_key).columns) + 2)
     assert expanded.boxes[keys[names[4]]].width == 44
     assert_nonoverlap(expanded)
     for source, target in expanded.edges:
         assert_clear(expanded, source, target)
-    assert len(assert_clear(expanded, keys['a'], keys['d'], 3.5, 2.5)) > 1
-    assert_clear(expanded, keys['b'], keys['c'], 13.5, 1.5)
+    assert len(assert_clear(expanded, keys['a'], keys['d'], 2.5, 1.5)) > 1
+    assert_clear(expanded, keys['b'], keys['c'], 12.5, 1.5)
 
 
 def test_empty_semantic_ranks_leave_direct_routes_clear(tmp_path):

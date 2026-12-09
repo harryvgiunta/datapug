@@ -248,7 +248,7 @@ async def test_resource_toggles_and_expand_all(tmp_path):
         assert all(graph.node(key).kind != 'exposure' for key in canvas.visible_keys)
         await pilot.click('#lineage-columns')
         assert canvas.effective_expanded == canvas.visible_keys
-        assert all(canvas.graph_layout.boxes[key].height == len(graph.node(key).columns) + 3 for key in canvas.visible_keys)
+        assert all(canvas.graph_layout.boxes[key].height == max(3, len(graph.node(key).columns) + 2) for key in canvas.visible_keys)
         await pilot.click('#lineage-columns')
         assert not canvas.effective_expanded
         assert all(box.height == 3 for box in canvas.graph_layout.boxes.values())
@@ -349,12 +349,12 @@ async def test_mouse_columns_menu_drag_and_native_curve_cells(tmp_path):
         await pilot.press('c')
         root = canvas.focused_key
         box = canvas.graph_layout.boxes[root]
-        x, y = canvas.view.world_to_screen(box.x + 3, box.y + 2.5)
+        x, y = canvas.view.world_to_screen(box.x + 3, box.y + 1.5)
         await pilot.click('#lineage-dag', offset=(int(x), int(y)))
         assert canvas.trace == canvas.graph.trace(root, 'id')
         assert app.trace_events[-1] == (root, 'id')
         box = canvas.graph_layout.boxes[root]
-        x, y = canvas.view.world_to_screen(box.x + 3, box.y + 1.5)
+        x, y = canvas.view.world_to_screen(box.x + 3, box.y + 0.5)
         canvas.view.post_message(events.Click(canvas.view, x, y, 0, 0, 3, False, False, False))
         await pilot.pause()
         assert app.action_events[-1] == (root, 'menu')
@@ -430,7 +430,7 @@ async def test_fractional_camera_column_center_click_matches_displayed_port(tmp_
         view.camera_y = box.y - 5.6
         view.invalidate()
         await pilot.pause()
-        x, y = view.world_to_screen(box.x + 3, box.y + 2.5)
+        x, y = view.world_to_screen(box.x + 3, box.y + 1.5)
         assert 'id' in view.render_line(int(y)).text
         await pilot.click('#lineage-dag', offset=(int(x), int(y)))
         assert (canvas.focused_key, canvas.selected_column) == (root, 'id')
@@ -474,3 +474,76 @@ async def test_long_linear_hop_bar_windows_every_real_edge(tmp_path):
                 await pilot.press('right')
         await pilot.press('enter')
         assert (canvas.focused_key, canvas.selected_column) == (key(index, 'model_009'), 'id')
+
+
+@async_test
+async def test_columns_on_draws_table_labeled_border_around_columns_and_off_shows_table_only(tmp_path):
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(150, 35)) as pilot:
+        canvas = app.canvas
+        await pilot.pause()
+        root = canvas.focused_key
+        # Columns OFF: table name sits inside a compact 3-row box without column rows.
+        box = canvas.graph_layout.boxes[root]
+        assert box.height == 3
+        off_lines = [canvas.view.render_line(y).text for y in range(canvas.view.size.height)]
+        assert any('│ stg_orders' in line for line in off_lines)
+        assert not any('╭─ stg_orders' in line for line in off_lines)
+
+        # Columns ON: top border is labeled with the table name and encloses the columns.
+        await pilot.click('#lineage-columns')
+        await pilot.pause()
+        assert canvas.columns is True and canvas.view.zoom >= 1.0
+        on_lines = [canvas.view.render_line(y).text for y in range(canvas.view.size.height)]
+        assert any('╭─ stg_orders' in line for line in on_lines)
+        assert any('│ id' in line for line in on_lines)
+        assert any('│ name' in line for line in on_lines)
+
+
+@async_test
+async def test_lineage_search_and_selector_suggest_sources_models_tests_and_columns(tmp_path):
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(150, 35)) as pilot:
+        canvas = app.canvas
+        await pilot.pause()
+        # Top selector bar intellisense suggests models, sources, tests (even with Tests Off), and columns.
+        selector = canvas.query_one('#lineage-selector', Input)
+        selector.focus()
+        selector.value = 'order_id'
+        await pilot.pause()
+        sel_opts = canvas.query_one('#lineage-selector-results', OptionList)
+        assert sel_opts.display and sel_opts.option_count > 0
+        assert any('[COL]' in str(sel_opts.get_option_at_index(i).prompt) and 'order_id' in str(sel_opts.get_option_at_index(i).prompt)
+                   for i in range(sel_opts.option_count))
+        await pilot.press('tab')
+        await pilot.pause()
+        assert canvas.trace is not None and canvas.selected_column == 'order_id'
+
+        # `/` overlay search includes sources, models, tests (even when Tests Off), and columns.
+        assert not canvas.tests
+        await pilot.press('slash')
+        search = canvas.query_one('#lineage-search', Input)
+        search.value = 'not_null'
+        await pilot.pause()
+        results = canvas.query_one('#lineage-search-results', OptionList)
+        assert results.option_count > 0
+        assert any('[TST]' in str(results.get_option_at_index(i).prompt) for i in range(results.option_count))
+        await pilot.press('enter')
+        await pilot.pause()
+        assert canvas.focused_key in graph.test_nodes
+
+        # First Escape clears the active trace; second Escape with no trace active requests close.
+        await pilot.press('escape')
+        assert canvas.trace is None
+        await pilot.press('escape')
+        assert app.action_events[-1][1] == 'close'
+        before = len(app.action_events)
+        await pilot.click('#lineage-close')
+        assert len(app.action_events) == before + 1 and app.action_events[-1][1] == 'close'
+        canvas.clear()
+        await pilot.pause()
+        assert not canvas.query_one('#lineage-close', Button).disabled
+        await pilot.click('#lineage-close')
+        assert len(app.action_events) == before + 2 and app.action_events[-1][1] == 'close'

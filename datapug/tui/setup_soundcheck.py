@@ -36,7 +36,7 @@ class KeyRehearsal(Static, can_focus=True):
                                 ("SQL editor", QueryTextArea.BINDINGS),
                                 ("Results grid", ResultsTable.BINDINGS)):
             effective = BindingsMap(bindings)
-            effective.apply_keymap(ide.session.completion_keys)
+            effective.apply_keymap(ide.session.keymap)
             for chord, actions in effective.key_to_bindings.items():
                 identity = key_identity(chord)
                 for binding in actions:

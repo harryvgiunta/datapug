@@ -1282,3 +1282,88 @@ def test_array_predicate_offers_native_delimiter_and_cached_elements(dialect, ar
     assert result.items[0].kind == "value"
     assert by_label(result, "'amber'").kind == "value"
     assert apply_marked(result, document, by_label(result, "'red'")) == marked.replace("|", "'red'|")
+
+
+def test_select_dis_prefers_distinct_over_obscure_pg_catalog_functions():
+    schema = SchemaContext(
+        tables=(TableDef("orders", columns=(ColumnDef("id", "integer"), ColumnDef("total", "numeric"))),),
+        routines=(
+            RoutineDef("pg_catalog.dispell_init", ("internal",), "internal"),
+            RoutineDef("pg_catalog.dispell_lexize", ("internal", "internal", "internal", "internal"), "internal"),
+            RoutineDef("pg_catalog.dist_bp", ("box", "point"), "double precision"),
+            RoutineDef("pg_catalog.dist_lb", ("line", "box"), "double precision"),
+            RoutineDef("pg_catalog.count", ("value any",), "bigint", kind="aggregate"),
+        ),
+    )
+    result, document = complete_marked("SELECT dis| FROM orders", schema)
+    assert result.items[0].label == "DISTINCT"
+    assert apply_marked(result, document, result.items[0]) == "SELECT DISTINCT |FROM orders"
+    labels = {item.label for item in result.items}
+    assert not (labels & {"dispell_init", "dispell_lexize", "dist_bp", "dist_lb"})
+
+    # Historically used pg_catalog functions or explicit pg_catalog qualification remain discoverable.
+    used_result, _ = complete_marked("SELECT dis| FROM orders", schema, usage={("function", "", "DIST_BP"): 0})
+    assert by_label(used_result, "dist_bp").kind == "function"
+    qualified_result, _ = complete_marked("SELECT pg_catalog.dis| FROM orders", schema)
+    assert by_label(qualified_result, "dispell_init").kind == "function"
+
+
+def test_alias_inside_aggregate_shows_columns_without_signature_hint():
+    schema = SchemaContext(
+        tables=(TableDef("events", columns=(ColumnDef("date", "date"), ColumnDef("amount", "numeric"))),),
+        routines=(
+            RoutineDef("pg_catalog.min", ("anyarray",), "anyelement", kind="aggregate", parameter_types=("anyarray",)),
+            RoutineDef("pg_catalog.max", ("anyarray",), "anyelement", kind="aggregate", parameter_types=("anyarray",)),
+            RoutineDef("pg_catalog.max", ("date",), "date", kind="aggregate", parameter_types=("date",)),
+            RoutineDef("pg_catalog.max", ("numeric",), "numeric", kind="aggregate", parameter_types=("numeric",)),
+        ),
+    )
+    for sql in (
+        "SELECT min(x.date) as earliest_date, max(x.| FROM events as x",
+        "SELECT min(x.date) as earliest_date, max(x.|) FROM events as x",
+        "WITH cte AS (SELECT min(x.date), max(x.| FROM events as x) SELECT * FROM cte",
+    ):
+        result, document = complete_marked(sql, schema)
+        assert result.signature is None
+        assert by_label(result, "x.date").kind == "column"
+        assert by_label(result, "x.amount").kind == "column"
+        applied = apply_marked(result, document, by_label(result, "x.date"))
+        assert "max(x.date|" in applied
+
+    # Without an alias, function hints still show inside the call.
+    no_alias, _ = complete_marked("SELECT min(x.date) as earliest_date, max(|) FROM events as x", schema)
+    assert no_alias.signature is not None and no_alias.signature.label == "pg_catalog.max"
+
+
+def test_aggregates_prioritize_group_by_after_from_and_completed_where(schema):
+    # After FROM with aggregates + non-aggregates: suggest GROUP BY all non-agg at top (with separator if flush).
+    for marked, suffix in (
+        ("SELECT u.id, max(u.display_name) FROM users u |", "FROM users u GROUP BY u.id|"),
+        ("SELECT u.id, max(u.display_name) FROM users u|", "FROM users u GROUP BY u.id|"),
+    ):
+        result, document = complete_marked(marked, schema)
+        assert result.items[0].label == "GROUP BY all nonaggregate SELECT expressions"
+        assert apply_marked(result, document, result.items[0]).endswith(suffix)
+
+    # After completed WHERE with missing GROUP BY: GROUP BY outranks AND.
+    result, document = complete_marked("SELECT u.id, count(*) FROM users u WHERE u.email = 'a' |", schema)
+    assert result.items[0].label == "GROUP BY all nonaggregate SELECT expressions"
+    assert result.items[1].label == "GROUP BY"
+    assert result.items[2].label == "AND"
+    assert apply_marked(result, document, result.items[0]).endswith("WHERE u.email = 'a' GROUP BY u.id|")
+
+    # Completed boolean predicate in WHERE with missing GROUP BY also prioritizes GROUP BY.
+    result, document = complete_marked("SELECT u.id, count(*) FROM users u WHERE u.active |", schema)
+    assert result.items[0].label == "GROUP BY all nonaggregate SELECT expressions"
+    assert result.items[1].label == "GROUP BY"
+    assert result.items[2].label == "AND"
+
+    # Typing 'an' explicitly still matches AND, not GROUP BY.
+    result, _ = complete_marked("SELECT u.id, count(*) FROM users u WHERE u.email = 'a' an|", schema)
+    assert result.items[0].label == "AND"
+
+    # Existing GROUP BY or aggregate-only query keeps AND at the top.
+    result, _ = complete_marked("SELECT u.id, count(*) FROM users u WHERE u.email = 'a' | GROUP BY u.id", schema)
+    assert result.items[0].label == "AND"
+    result, _ = complete_marked("SELECT count(*) FROM users u WHERE u.email = 'a' |", schema)
+    assert result.items[0].label == "AND"

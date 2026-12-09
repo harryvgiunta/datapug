@@ -227,3 +227,72 @@ async def test_lazy_column_focus_retains_trace_and_camera_on_refresh(tmp_path, p
         assert (canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom) == camera
         assert app.lineage.selected == (key, 'id')
         assert not app.session.history
+
+
+@async_test
+async def test_schema_tree_clicks_focus_and_trace_in_open_lineage_and_close_paths(tmp_path, d1_source, d1_harness):
+    from textual.widgets import TabbedContent, Tree
+
+    root, sql = lineage_project(tmp_path)
+    d1_source.datasets['raw.orders'] = {
+        'rows': None,
+        'columns': (
+            __import__('datapug.sql', fromlist=['ColumnDef']).ColumnDef('id', 'integer'),
+            __import__('datapug.sql', fromlist=['ColumnDef']).ColumnDef('amount', 'numeric'),
+        ),
+    }
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(150, 55)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        app._refresh_tree()
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.query_one(LineageCanvas)
+        assert canvas.is_on_screen and app.lineage.visible
+
+        # Switch Explorer to Schema tab and click a table, then a column: focuses/traces in Lineage, never edits hidden SQL.
+        app.query_one('#explorer-tabs', TabbedContent).active = 'tab-schema'
+        await pilot.pause()
+        tree = app.query_one('#schema-tree', Tree)
+
+        def find_node(node, predicate):
+            if predicate(node):
+                return node
+            for child in node.children:
+                found = find_node(child, predicate)
+                if found is not None:
+                    return found
+            return None
+
+        table_node = find_node(tree.root, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'dataset'
+                               and 'orders' in n.data.get('name', ''))
+        assert table_node is not None
+        tree.post_message(Tree.NodeSelected(table_node))
+        await pilot.pause()
+        assert canvas.is_on_screen and canvas.graph.node(canvas.focused_key).display_name == 'orders'
+        assert app.editor.text == sql
+
+        col_node = find_node(table_node, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'column'
+                             and n.data.get('name') == 'id')
+        assert col_node is not None
+        tree.post_message(Tree.NodeSelected(col_node))
+        await pilot.pause()
+        assert canvas.is_on_screen and canvas.trace is not None and canvas.selected_column == 'id'
+        assert app.editor.text == sql
+
+        # Escape clears trace first, then a second Escape closes Lineage!
+        await pilot.press('escape')
+        await pilot.pause()
+        assert canvas.is_on_screen and canvas.trace is None
+        await pilot.press('escape')
+        await pilot.pause()
+        assert not canvas.is_on_screen and not app.lineage.visible and app.editor.has_focus
+
+        # Alt+L toggles Lineage open and closed.
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        assert canvas.is_on_screen and app.lineage.visible
+        await pilot.press('alt+l')
+        await pilot.pause()
+        assert not canvas.is_on_screen and not app.lineage.visible

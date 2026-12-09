@@ -186,6 +186,73 @@ class LineageWorkspace:
         self.ide._sync_layout()
         self.ide._focus_editor()
 
+    def _match_schema_node(self, dataset: str) -> str:
+        """Resolve an Explorer Schema table name to its matching LineageGraph node key."""
+        graph = self.graph
+        if graph is None:
+            return ''
+        parts = relation_parts(dataset, dialect=graph.index.dialect) or (dataset,)
+        folded_parts = tuple(part.casefold() for part in parts)
+        table_name = folded_parts[-1]
+        schema_name = folded_parts[-2] if len(folded_parts) >= 2 else ''
+        best: tuple[int, str] | None = None
+        for node in graph.nodes.values():
+            score: int | None = None
+            if node.relation:
+                node_parts = tuple(p.casefold() for p in (relation_parts(node.relation, dialect=graph.index.dialect) or (node.relation,)))
+                if node_parts == folded_parts:
+                    score = 0
+                elif len(node_parts) >= 2 and len(folded_parts) >= 2 and node_parts[-2:] == folded_parts[-2:]:
+                    score = 1
+                elif node_parts[-1] == table_name and (not schema_name or not node.schema or node.schema.casefold() == schema_name):
+                    score = 2
+            if score is None:
+                resource = graph.index.resources.get(node.key)
+                res_schema = (node.schema or (resource.source if resource and resource.kind == 'source' else '')).casefold()
+                res_name = ((resource.name if resource else node.display_name) or node.display_name).casefold()
+                if schema_name and res_schema == schema_name and res_name == table_name:
+                    score = 1
+                elif node.display_name.casefold() == table_name or res_name == table_name:
+                    score = 2 if (not schema_name or not res_schema or res_schema == schema_name) else 3
+                elif node.full_name.casefold() == '.'.join(folded_parts):
+                    score = 1
+            if score is not None:
+                candidate = (score, node.key)
+                if best is None or candidate < best:
+                    best = candidate
+        return best[1] if best is not None else ''
+
+    def focus_schema_target(self, dataset: str, column: str = '') -> bool:
+        """Focus or trace a Schema tree table/column inside the open Lineage canvas."""
+        if not self.visible or self.graph is None:
+            return False
+        key = self._match_schema_node(dataset)
+        if not key:
+            message = f'No lineage node matches {dataset}'
+            self.canvas.update_status(message)
+            self.ide._set_status(message)
+            return False
+        node = self.graph.node(key)
+        if column:
+            matched_col = next((col.name for col in node.columns if col.name.casefold() == column.casefold()), '')
+            if matched_col:
+                self.canvas.show_trace(key, matched_col)
+                self.canvas.focus_view()
+                self.ide._set_status(f'Traced {node.display_name}.{matched_col} in Lineage')
+                return True
+            self.canvas.focus_node(key, center=True)
+            self.focus_node(key)
+            self.canvas.focus_view()
+            message = f'Focused {node.display_name} · column {column} not indexed in lineage'
+            self.canvas.update_status(message)
+            self.ide._set_status(message)
+            return True
+        self.canvas.focus_node(key, center=True)
+        self.focus_node(key)
+        self.canvas.update_status(f'Focused {node.display_name}')
+        self.ide._set_status(f'Focused {node.display_name} in Lineage')
+        return True
+
     def focus_node(self, key: str) -> None:
         graph = self.graph
         if graph is None or key not in graph.nodes or self._context != self.context():

@@ -70,7 +70,7 @@ class LineageRow(Horizontal, can_focus=True):
 
 
 class DbtLineage(Vertical):
-    BINDINGS = [Binding('g', 'open_graph', 'Open Graph')]
+    BINDINGS = [Binding('g', 'open_graph', 'Open Graph', id='lineage_inspector_open')]
     DEFAULT_CSS = """
     DbtLineage { height: 1fr; min-width: 0; }
     #lineage-heading { height: 1; }

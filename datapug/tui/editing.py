@@ -200,6 +200,9 @@ class DraftTextArea(TextArea):
     def on_blur(self, event: events.Blur) -> None:
         self.cancel_snippet()
 
+    def _ends_with_statement_terminator(self, row: int, column: int) -> bool:
+        return False
+
     def on_key(self, event: events.Key) -> None:
         if self.owns_snippet_key(event.key):
             event.stop()
@@ -209,9 +212,10 @@ class DraftTextArea(TextArea):
         if event.key == "enter" and not self.read_only:
             row, column = min(self.selection)
             if indent := _LEADING_INDENT.match(self.document[row], 0, column):
-                event.stop()
-                event.prevent_default()
-                self._replace_via_keyboard("\n" + indent[0], *self.selection)
+                if not self._ends_with_statement_terminator(row, column):
+                    event.stop()
+                    event.prevent_default()
+                    self._replace_via_keyboard("\n" + indent[0], *self.selection)
 
     def on_click(self, event: events.Click) -> None:
         if event.button != 1 or event.chain not in (2, 3) or event.shift or event.ctrl or event.meta:

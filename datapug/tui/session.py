@@ -29,6 +29,7 @@ from typing import TextIO
 from uuid import uuid4
 
 from datapug.ai.client import AIConfig, AIUsage, UsageCallback
+from datapug.completion.catalog import keywords_for
 from datapug.completion.context import analyze
 from datapug.completion.lineage import projection_origins
 from datapug.credentials import CredentialError
@@ -789,6 +790,11 @@ class Session:
         return self._settings.document["ai_completion"]
 
     @property
+    def ai_auto_document_pages(self) -> bool:
+        """Whether successful SQL runs automatically document blank page details in the background."""
+        return self._settings.document["ai_auto_document_pages"]
+
+    @property
     def entry_screen(self) -> bool:
         """Whether startup plays the optional terminal entry animation."""
         return self._settings.document["entry_screen"]
@@ -811,6 +817,16 @@ class Session:
     def completion_keys(self) -> dict[str, str]:
         """The effective IntelliSense shortcuts, independent of the workspace."""
         return dict(self._settings.document["completion_keys"])
+
+    @property
+    def keybindings(self) -> dict[str, str]:
+        """Custom keybinding overrides across Query Editing, Lineage, Menus, and Global scopes."""
+        return dict(self._settings.document["keybindings"])
+
+    @property
+    def keymap(self) -> dict[str, str]:
+        """Combined effective keymap applied to Textual widgets."""
+        return {**self.completion_keys, **self.keybindings}
 
     @property
     def theme(self) -> str:
@@ -913,6 +929,7 @@ class Session:
     def update_settings(
         self, *, intellisense: bool | None = None,
         completion_keys: dict[str, str] | None = None,
+        keybindings: dict[str, str] | None = None,
         completion_auto_from: bool | None = None,
         completion_auto_cte_from: bool | None = None,
         completion_qualify_columns: bool | None = None,
@@ -925,6 +942,7 @@ class Session:
         ai_allow_query_execution: bool | None = None,
         ai_post_hooks: tuple[str, ...] | list[str] | EllipsisType = ...,
         ai_completion: bool | None = None,
+        ai_auto_document_pages: bool | None = None,
         pane_sizes: dict[str, int] | None = None,
         value_cache_enabled: bool | None = None,
         value_cache_limit: int | None = None,
@@ -945,6 +963,8 @@ class Session:
             document["intellisense"] = intellisense
         if completion_keys is not None:
             document["completion_keys"] = completion_keys
+        if keybindings is not None:
+            document["keybindings"] = keybindings
         if completion_auto_from is not None:
             document["completion_auto_from"] = completion_auto_from
         if completion_auto_cte_from is not None:
@@ -999,6 +1019,8 @@ class Session:
             document["ai_post_hooks"] = ai_post_hooks
         if ai_completion is not None:
             document["ai_completion"] = ai_completion
+        if ai_auto_document_pages is not None:
+            document["ai_auto_document_pages"] = ai_auto_document_pages
         if value_cache_enabled is not None:
             document["value_cache_enabled"] = value_cache_enabled
         if value_cache_limit is not None:
@@ -1825,6 +1847,12 @@ class Session:
             except SqlError:
                 continue
             words = {token.text.lower() for token in tokens if token.kind == "word"}
+            native_keywords = set(keywords_for(entry.dialect))
+            for token in tokens:
+                if token.kind == "word":
+                    upper = token.text.upper()
+                    if upper in native_keywords:
+                        usage.setdefault(("keyword", "", upper), rank)
             quoted = {(relation_parts(token.text, dialect=entry.dialect) or (token.text,))[0]
                       for token in tokens if token.kind == "quoted_identifier"}
             for opened in open_tables(entry.doc, dialect=entry.dialect):
@@ -1839,6 +1867,9 @@ class Session:
             for token, following in zip(tokens, tokens[1:]):
                 if token.kind == "word" and following.text == "(":
                     usage.setdefault(("function", "", token.text), rank)
+                    folded = token.text.casefold()
+                    if folded != token.text:
+                        usage.setdefault(("function", "", folded), rank)
         if previous_usage:
             for key, rank in previous_usage.items():
                 usage.setdefault(key, rank + new_rows)

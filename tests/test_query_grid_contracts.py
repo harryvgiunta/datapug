@@ -78,7 +78,7 @@ async def test_running_query_follows_its_tab_without_replacing_focus_or_buffer(d
         grid = app.query_one("#results-table", ResultsTable)
         saved = app._document_identity
         app.editor.load_text("SELECT 17 AS previous")
-        await pilot.press("alt+p", "f5")
+        await pilot.press("f5")
         await finish(app, pilot)
         assert grid.raw_rows == ((17,),)
         await pilot.press("ctrl+n")
@@ -110,7 +110,9 @@ async def test_running_query_follows_its_tab_without_replacing_focus_or_buffer(d
         await finish(app, pilot)
         assert grid.raw_rows == ((23,),) and app._document_identity == saved
         assert app.editor.has_focus and app.editor.is_on_screen and not button.disabled
-        assert not list(app.query(".pinned-page")) and mark.render_line(0).text.strip() == "▤"
+        owner_tab, = app.query(".pinned-page").results(Button)
+        assert owner_tab.name == owner and not owner_tab.parent.query_one(".tab-orbit").display
+        assert mark.render_line(0).text.strip() == "▤"
         assert "Running query" not in status.render_line(0).text
         assert not next(p for p in session.workspace["pages"] if p["id"] == owner).get("pinned")
 

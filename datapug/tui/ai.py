@@ -1370,7 +1370,7 @@ def chat_manager(app, session) -> AIChats:
 class DeleteOptionList(OptionList):
     """Delete belongs to a highlighted roster row, never an editor field."""
 
-    BINDINGS = [Binding("delete", "delete_selected", "Delete", show=False)]
+    BINDINGS = [Binding("delete", "delete_selected", "Delete", show=False, id="list_delete_selected")]
 
     class DeleteRequested(Message):
         def __init__(self, option_list: DeleteOptionList, option_id: str) -> None:
@@ -1691,8 +1691,8 @@ class AIPanel(Vertical):
     BINDINGS = [
         Binding("tab", "next_control", "Next control", show=False, priority=True),
         Binding("shift+tab", "previous_control", "Previous control", show=False, priority=True),
-        Binding("ctrl+enter", "send", "Send", show=False, priority=True),
-        Binding("escape", "close", "Back to query", show=False, priority=True),
+        Binding("ctrl+enter", "send", "Send", show=False, priority=True, id="ai_send"),
+        Binding("escape", "close", "Back to query", show=False, priority=True, id="ai_close"),
     ]
 
     def __init__(self, session, snapshot: Callable[[], AITarget],
