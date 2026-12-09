@@ -256,12 +256,15 @@ class DagView(Widget, can_focus=True):
     DagView { height: 1fr; min-height: 3; background: $surface; }
     DagView .dag-card { color: $text; background: $surface; }
     DagView .dag-focus { color: $primary; text-style: bold; }
-    DagView .dag-muted { color: $text-muted; text-style: dim; }
-    DagView .dag-edge { color: $text-muted; }
-    DagView .dag-pred-edge { color: $success; text-style: bold; }
-    DagView .dag-succ-edge { color: $warning; text-style: bold; }
+    DagView .dag-muted { color: $text-muted 32%; text-style: dim; }
+    DagView .dag-edge { color: $text-muted 65%; }
+    DagView .dag-pred-edge { color: #4ade80; text-style: bold; }
+    DagView .dag-succ-edge { color: #fbbf24; text-style: bold; }
     DagView .dag-trace { color: $text; text-style: bold underline; }
-    DagView .dag-trace-edge { color: $primary; text-style: bold; }
+    DagView .dag-trace-edge { color: #38bdf8; text-style: bold; }
+    DagView:light .dag-pred-edge { color: #059669; text-style: bold; }
+    DagView:light .dag-succ-edge { color: #d97706; text-style: bold; }
+    DagView:light .dag-trace-edge { color: #0284c7; text-style: bold; }
     DagView .dag-source { color: $success; }
     DagView .dag-staging { color: $primary; }
     DagView .dag-intermediate { color: $secondary; }
@@ -379,7 +382,10 @@ class DagView(Widget, can_focus=True):
                        if (source if horizontal > 0 else target) == key]
             if choices:
                 current = layout.boxes[key]
-                canvas.focus_node(min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item)))
+                target_key = min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item))
+                if canvas.trace is not None:
+                    canvas.clear_trace(center=False)
+                canvas.focus_node(target_key)
         elif key in canvas.effective_expanded and canvas.graph.node(key).columns:
             columns = canvas.graph.node(key).columns
             position = next((i for i, column in enumerate(columns) if column.name == canvas.selected_column),
@@ -392,7 +398,10 @@ class DagView(Widget, can_focus=True):
             self.invalidate()
         else:
             siblings = layout.ranks[layout.boxes[key].rank]
-            canvas.focus_node(siblings[(siblings.index(key) + vertical) % len(siblings)])
+            target_key = siblings[(siblings.index(key) + vertical) % len(siblings)]
+            if target_key != key and canvas.trace is not None:
+                canvas.clear_trace(center=False)
+            canvas.focus_node(target_key)
 
     def action_columns(self) -> None:
         self.canvas.toggle_columns()
@@ -582,14 +591,39 @@ class DagView(Widget, can_focus=True):
 
         trace = self.canvas.trace
         focused = self.canvas.focused_key
-        has_focus = bool(not trace and focused)
-        edge_style = self.get_component_rich_style('dag-muted' if (trace or has_focus) else 'dag-edge')
+        active_trace = bool(trace and trace.edges)
+        has_focus = bool(not active_trace and focused)
+        ancestors: set[str] = set()
+        descendants: set[str] = set()
+        if has_focus:
+            up: dict[str, list[str]] = {}
+            down: dict[str, list[str]] = {}
+            for src, dst in layout.edges:
+                up.setdefault(dst, []).append(src)
+                down.setdefault(src, []).append(dst)
+            pending = list(up.get(focused, ()))
+            while pending:
+                node_key = pending.pop()
+                if node_key not in ancestors:
+                    ancestors.add(node_key)
+                    pending.extend(up.get(node_key, ()))
+            pending = list(down.get(focused, ()))
+            while pending:
+                node_key = pending.pop()
+                if node_key not in descendants:
+                    descendants.add(node_key)
+                    pending.extend(down.get(node_key, ()))
+        up_nodes = ancestors | {focused} if has_focus else set()
+        down_nodes = descendants | {focused} if has_focus else set()
+
+        edge_style = self.get_component_rich_style('dag-muted' if (active_trace or has_focus) else 'dag-edge')
         trace_style = self.get_component_rich_style('dag-trace')
         trace_edge_style = self.get_component_rich_style('dag-trace-edge')
         pred_edge_style = self.get_component_rich_style('dag-pred-edge')
         succ_edge_style = self.get_component_rich_style('dag-succ-edge')
         right, bottom = self.screen_to_world(width, height)
-        highlighted_routes: list[tuple[tuple, Style]] = []
+        transitive_routes: list[tuple[tuple, Style]] = []
+        direct_routes: list[tuple[tuple, Style]] = []
 
         def draw_route(cubics: tuple, route_style: Style) -> None:
             visible = False
@@ -603,22 +637,27 @@ class DagView(Widget, can_focus=True):
                 self.canvas._routes, self.canvas._route_bounds):
             if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
                 continue
-            highlight_style: Style | None = None
-            if trace:
+            if active_trace:
                 if traced:
-                    highlight_style = trace_edge_style
+                    direct_routes.append((cubics, trace_edge_style))
+                else:
+                    draw_route(cubics, edge_style)
             elif has_focus:
-                if source == focused and target == focused:
-                    highlight_style = trace_edge_style
-                elif target == focused:
-                    highlight_style = pred_edge_style
-                elif source == focused:
-                    highlight_style = succ_edge_style
-            if highlight_style is not None:
-                highlighted_routes.append((cubics, highlight_style))
+                is_pred = source in ancestors and target in up_nodes
+                is_succ = source in down_nodes and target in descendants
+                if is_pred and is_succ:
+                    direct_routes.append((cubics, trace_edge_style))
+                elif is_pred:
+                    (direct_routes if target == focused else transitive_routes).append((cubics, pred_edge_style))
+                elif is_succ:
+                    (direct_routes if source == focused else transitive_routes).append((cubics, succ_edge_style))
+                else:
+                    draw_route(cubics, edge_style)
             else:
                 draw_route(cubics, edge_style)
-        for cubics, route_style in highlighted_routes:
+        for cubics, route_style in transitive_routes:
+            draw_route(cubics, route_style)
+        for cubics, route_style in direct_routes:
             draw_route(cubics, route_style)
         for (x, y), (mask, style) in dots.items():
             chars[y][x], styles[y][x] = chr(0x2800 + mask), style
@@ -626,7 +665,7 @@ class DagView(Widget, can_focus=True):
         rendered = []
         bottom = self.camera_y + height / self.zoom
         end = bisect_right(self.canvas._node_tops, bottom)
-        traced_keys = {key for key, _ in trace.columns} if trace else set()
+        traced_keys = {key for key, _ in trace.columns} if active_trace and trace else set()
         for key in islice(self.canvas._node_order, end):
             box = layout.boxes[key]
             x, y, w, h = self._screen_box(box)
@@ -634,7 +673,7 @@ class DagView(Widget, can_focus=True):
                 continue
             rendered.append(key)
             node = graph.node(key)
-            muted = bool(trace and key not in traced_keys)
+            muted = bool(active_trace and key not in traced_keys)
             style = self.get_component_rich_style('dag-muted') if muted else base
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
@@ -1125,6 +1164,8 @@ class LineageCanvas(Vertical):
             self._revealed.add(match.key)
             self._rebuild()
             self._sync_controls()
+        if not match.column and self.trace is not None:
+            self.clear_trace(center=False)
         self.focus_node(match.key)
         if match.column:
             self.show_trace(match.key, match.column)

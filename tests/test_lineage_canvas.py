@@ -533,8 +533,12 @@ async def test_lineage_search_and_selector_suggest_sources_models_tests_and_colu
         await pilot.press('enter')
         await pilot.pause()
         assert canvas.focused_key in graph.test_nodes
+        assert canvas.trace is None
 
-        # First Escape clears the active trace; second Escape with no trace active requests close.
+        # First Escape clears an active trace; second Escape with no trace active requests close.
+        canvas.show_trace(key(graph.index, 'fct_orders'), 'order_id')
+        await pilot.pause()
+        assert canvas.trace is not None
         await pilot.press('escape')
         assert canvas.trace is None
         await pilot.press('escape')
@@ -594,28 +598,39 @@ async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp
             sx, sy = view.world_to_screen(box.x + 3, box.y + row_offset)
             return int(sx), int(sy)
 
-        # Click int_orders: predecessor stg->int highlighted as pred, successor int->fct as succ, others muted.
+        # Click int_orders: full upstream chain (raw->stg, stg->int) highlighted as pred,
+        # full downstream chain (int->fct) highlighted as succ, unrelated sibling branch (stg->peer) muted.
         await pilot.click('#lineage-dag', offset=click_card_coords(int_orders))
         await pilot.pause()
         assert canvas.focused_key == int_orders
 
         ch_pred, st_pred = edge_midpoint_cell(stg_orders, int_orders)
+        ch_pred_up, st_pred_up = edge_midpoint_cell(raw_orders, stg_orders)
         ch_succ, st_succ = edge_midpoint_cell(int_orders, fct_orders)
-        ch_other_up, st_other_up = edge_midpoint_cell(raw_orders, stg_orders)
         ch_other_sib, st_other_sib = edge_midpoint_cell(stg_orders, peer_orders)
         assert '\u2800' < ch_pred <= '\u28ff' and st_pred == pred_style
+        assert '\u2800' < ch_pred_up <= '\u28ff' and st_pred_up == pred_style
         assert '\u2800' < ch_succ <= '\u28ff' and st_succ == succ_style
-        assert '\u2800' < ch_other_up <= '\u28ff' and st_other_up == muted_style
         assert '\u2800' < ch_other_sib <= '\u28ff' and st_other_sib == muted_style
 
-        # Click stg_orders: raw->stg becomes pred, both stg->int and stg->peer become succ, int->fct becomes muted.
+        # Click stg_orders: raw->stg is pred; entire downstream tree (stg->int, int->fct, stg->peer) is succ.
         await pilot.click('#lineage-dag', offset=click_card_coords(stg_orders))
         await pilot.pause()
         assert canvas.focused_key == stg_orders
 
         assert edge_midpoint_cell(raw_orders, stg_orders)[1] == pred_style
         assert edge_midpoint_cell(stg_orders, int_orders)[1] == succ_style
+        assert edge_midpoint_cell(int_orders, fct_orders)[1] == succ_style
         assert edge_midpoint_cell(stg_orders, peer_orders)[1] == succ_style
+
+        # Click peer_orders: raw->stg and stg->peer are pred; unrelated int->fct and stg->int are muted.
+        await pilot.click('#lineage-dag', offset=click_card_coords(peer_orders))
+        await pilot.pause()
+        assert canvas.focused_key == peer_orders
+
+        assert edge_midpoint_cell(raw_orders, stg_orders)[1] == pred_style
+        assert edge_midpoint_cell(stg_orders, peer_orders)[1] == pred_style
+        assert edge_midpoint_cell(stg_orders, int_orders)[1] == muted_style
         assert edge_midpoint_cell(int_orders, fct_orders)[1] == muted_style
 
         # With Columns ON and an active column trace, clicking a card border clears the trace and highlights pred/succ lines.
@@ -630,6 +645,74 @@ async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp
         assert canvas.focused_key == int_orders
         assert canvas.trace is None
         assert (view.camera_x, view.camera_y) == camera_before
+        assert edge_midpoint_cell(raw_orders, stg_orders)[1] == pred_style
         assert edge_midpoint_cell(stg_orders, int_orders)[1] == pred_style
         assert edge_midpoint_cell(int_orders, fct_orders)[1] == succ_style
         assert edge_midpoint_cell(stg_orders, peer_orders)[1] == muted_style
+
+        # Keyboard navigation while a column trace is active clears the trace and highlights the new node's lineage.
+        canvas.show_trace(stg_orders, 'id')
+        await pilot.pause()
+        assert canvas.trace is not None
+        view.action_fit()
+        await pilot.pause()
+        await pilot.press('left')
+        await pilot.pause()
+        assert canvas.focused_key == raw_orders
+        assert canvas.trace is None
+        assert edge_midpoint_cell(raw_orders, stg_orders)[1] == succ_style
+        assert edge_midpoint_cell(stg_orders, int_orders)[1] == succ_style
+        assert edge_midpoint_cell(int_orders, fct_orders)[1] == succ_style
+
+
+@async_test
+async def test_zero_hop_column_click_keeps_node_predecessor_and_successor_highlights(tmp_path):
+    from math import floor
+
+    index = indexed(tmp_path, {
+        'stg_a': 'select 1 as id',
+        'int_b': "select id, 42 as computed_flag from {{ ref('stg_a') }}",
+        'fct_c': "select id from {{ ref('int_b') }}",
+    })
+    graph = LineageGraph(index, analyzed(index), (key(index, 'int_b'),))
+    app = CanvasApp(graph)
+    async with app.run_test(size=(160, 36)) as pilot:
+        canvas, view = app.canvas, app.canvas.view
+        await pilot.pause()
+        await pilot.click('#lineage-columns')
+        await pilot.pause()
+        view.action_fit()
+        await pilot.pause()
+
+        stg_a, int_b, fct_c = key(index, 'stg_a'), key(index, 'int_b'), key(index, 'fct_c')
+        pred_style = view.get_component_rich_style('dag-pred-edge')
+        succ_style = view.get_component_rich_style('dag-succ-edge')
+
+        # Click the computed_flag column row (0 column hops): pred/succ edges must still highlight.
+        box = canvas.graph_layout.boxes[int_b]
+        sx, sy = view.world_to_screen(box.x + 3, box.y + 2.5)
+        await pilot.click('#lineage-dag', offset=(int(sx), int(sy)))
+        await pilot.pause()
+        assert canvas.focused_key == int_b
+        assert canvas.selected_column == 'computed_flag'
+        assert canvas.trace is not None and not canvas.trace.edges
+
+        def midpoint_style(source: str, target: str):
+            cubics = next(c for s, t, c, traced in canvas._routes if (s, t, traced) == (source, target, False))
+            cubic = cubics[len(cubics) // 2]
+            wx = (cubic.x0 + 3 * cubic.x1 + 3 * cubic.x2 + cubic.x3) / 8
+            wy = (cubic.y0 + 3 * cubic.y1 + 3 * cubic.y2 + cubic.y3) / 8
+            px, py = view.world_to_screen(wx, wy)
+            cx, cy = floor(px), floor(py)
+            col = 0
+            for segment in view.render_line(cy):
+                for ch in segment.text:
+                    if col == cx:
+                        return ch, segment.style
+                    col += 1
+            raise AssertionError(f'cell ({cx}, {cy}) out of bounds')
+
+        ch_up, st_up = midpoint_style(stg_a, int_b)
+        ch_down, st_down = midpoint_style(int_b, fct_c)
+        assert '\u2800' < ch_up <= '\u28ff' and st_up == pred_style
+        assert '\u2800' < ch_down <= '\u28ff' and st_down == succ_style
