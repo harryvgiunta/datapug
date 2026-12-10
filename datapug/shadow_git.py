@@ -154,6 +154,15 @@ def _is_binary_bytes(data: bytes) -> bool:
     return b"\x00" in data[:8192]
 
 
+def _decode_utf8_text(data: bytes) -> str | None:
+    if _is_binary_bytes(data):
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _unquote_git_path(raw: bytes) -> str:
     if len(raw) >= 2 and raw[:1] == b'"' and raw[-1:] == b'"':
         inner = raw[1:-1]
@@ -1127,9 +1136,7 @@ class ShadowGit:
         if blob is None:
             return None
         _, data = blob
-        if _is_binary_bytes(data):
-            return None
-        return data.decode("utf-8")
+        return _decode_utf8_text(data)
 
     def _is_externally_modified(self, ws_rel: str, entry: dict[str, object]) -> bool:
         recorded = entry.get("post_ai")

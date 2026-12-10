@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -47,10 +48,10 @@ class DbtDocs:
     """Own one loopback-only dbt docs server and its disposable artifact directory."""
 
     def __init__(self) -> None:
-        self._task: asyncio.Task | None = None
+        self._task: asyncio.Task[Any] | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._job: _WindowsJob | None = None
-        self._temp: tempfile.TemporaryDirectory | None = None
+        self._temp: tempfile.TemporaryDirectory[str] | None = None
         self.port: int | None = None
 
     async def _spawn(self, args: tuple[str, ...], cwd: Path):
@@ -86,6 +87,19 @@ class DbtDocs:
                 self._job = job
             raise
 
+    @staticmethod
+    async def _await_worker(worker: asyncio.Task[Any]) -> None:
+        """Wait for an offloaded thread worker to exit before touching its workspace."""
+        while True:
+            try:
+                await asyncio.shield(worker)
+                return
+            except asyncio.CancelledError:
+                if worker.done():
+                    return
+            except Exception:
+                return
+
     async def start(self, project: DbtFiles, port: int) -> str:
         if type(port) is not int or not 1 <= port <= 65535:
             raise DbtError("Choose a port between 1 and 65535.")
@@ -93,12 +107,15 @@ class DbtDocs:
             raise DbtError("Stop the current documentation server before starting another.")
         if project.config_error:
             raise DbtError(project.config_error)
-        assets = await asyncio.to_thread(_assets, project)
         self._task = asyncio.current_task()
-        self._temp = tempfile.TemporaryDirectory(prefix="datapug-dbt-docs-")
-        workspace = Path(self._temp.name)
-        generated, site = workspace / "generated", workspace / "site"
+        worker: asyncio.Task[Any] | None = None
         try:
+            worker = asyncio.create_task(asyncio.to_thread(_assets, project))
+            assets = await asyncio.shield(worker)
+            worker = None
+            self._temp = tempfile.TemporaryDirectory(prefix="datapug-dbt-docs-")
+            workspace = Path(self._temp.name)
+            generated, site = workspace / "generated", workspace / "site"
             site.mkdir()
             # An offline profile satisfies dbt's parse requirement. --no-compile and
             # --empty-catalog need neither a running warehouse nor user credentials.
@@ -119,6 +136,7 @@ class DbtDocs:
                 await self._generate(("docs", "generate", *project_args, "--no-compile", "--empty-catalog"), project.root)
             if not all((generated / name).is_file() for name in _DOCS_FILES):
                 raise DbtError("dbt did not generate the required documentation artifacts.")
+
             def _stage_site() -> None:
                 for name in _DOCS_FILES:
                     shutil.copyfile(generated / name, site / name)
@@ -126,7 +144,9 @@ class DbtDocs:
                     if (generated / relative).is_dir():
                         shutil.copytree(generated / relative, site / relative, dirs_exist_ok=True)
 
-            await asyncio.to_thread(_stage_site)
+            worker = asyncio.create_task(asyncio.to_thread(_stage_site))
+            await asyncio.shield(worker)
+            worker = None
             self._process = await self._spawn(("docs", "serve", *flags, "--project-dir", str(workspace),
                                                "--target-path", str(site), "--host", "127.0.0.1",
                                                "--port", str(port), "--no-browser"), workspace)
@@ -143,8 +163,12 @@ class DbtDocs:
             raise DbtError("dbt docs did not start. Check project files and the requested port.") from exc
         finally:
             if self.port is None:
-                await self._cleanup()
-                self._task = None
+                try:
+                    if worker is not None:
+                        await self._await_worker(worker)
+                    await self._cleanup()
+                finally:
+                    self._task = None
 
     async def _generate(self, args: tuple[str, ...], root: Path) -> None:
         process = self._process = await self._spawn(args, root)
@@ -159,13 +183,17 @@ class DbtDocs:
 
 
     async def _drain(self, process: asyncio.subprocess.Process) -> None:
-        assert process.stdout is not None
-        while await process.stdout.read(8192):
-            pass
-        await process.wait()
-        if self._process is process:
-            await self._cleanup()
-            self._task = None
+        try:
+            assert process.stdout is not None
+            while await process.stdout.read(8192):
+                pass
+            await process.wait()
+        finally:
+            if self._process is process:
+                try:
+                    await self._cleanup()
+                finally:
+                    self._task = None
 
     async def stop(self) -> None:
         task = self._task
@@ -183,14 +211,17 @@ class DbtDocs:
             _stop_process_tree(process, job)
 
     async def _cleanup(self) -> None:
-        if self._process is not None:
-            self._kill(self._process, self._job)
-            await self._process.communicate()
-            self._process = None
-        if self._job is not None:
-            self._job.close()
-            self._job = None
-        self.port = None
-        if self._temp is not None:
-            self._temp.cleanup()
-            self._temp = None
+        try:
+            if self._process is not None:
+                self._kill(self._process, self._job)
+                await self._process.communicate()
+                self._process = None
+        finally:
+            if self._job is not None:
+                self._job.close()
+                self._job = None
+            self.port = None
+            if self._temp is not None:
+                temp = self._temp
+                self._temp = None
+                temp.cleanup()

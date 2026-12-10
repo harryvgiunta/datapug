@@ -8,10 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import sysconfig
 from time import monotonic
+from typing import Any
 from urllib.parse import parse_qsl
 
 from datapug import upgrade
@@ -180,37 +182,138 @@ def _probe(deadline: float | None = None) -> str | None:
         return None
 
 
+class _UpdateJob:
+    """Best-effort Windows Job Object so timeout/cancel terminates helper and Git children."""
+
+    api: Any
+    handle: Any
+    assigned: bool = False
+
+    def __init__(self) -> None:
+        if sys.platform != 'win32':
+            raise OSError('Windows Job Objects require Windows')
+        import ctypes
+        from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+
+        self.api = ctypes.WinDLL('kernel32', use_last_error=True)
+        for name, args, result in (('CreateJobObjectW', (LPVOID, LPCWSTR), HANDLE),
+                                   ('AssignProcessToJobObject', (HANDLE, HANDLE), BOOL),
+                                   ('TerminateJobObject', (HANDLE, DWORD), BOOL)):
+            func = getattr(self.api, name)
+            func.argtypes, func.restype = args, result
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.assigned = False
+
+    def assign(self, pid: int) -> None:
+        if sys.platform != 'win32':
+            raise OSError('Windows Job Objects require Windows')
+        import _winapi
+        import ctypes
+
+        handle = _winapi.OpenProcess(0x0100 | 0x0001, False, pid)
+        try:
+            if not self.api.AssignProcessToJobObject(self.handle, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.assigned = True
+        finally:
+            _winapi.CloseHandle(handle)
+
+    def terminate(self) -> None:
+        if sys.platform != 'win32':
+            raise OSError('Windows Job Objects require Windows')
+        import ctypes
+
+        if not self.api.TerminateJobObject(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        if sys.platform != 'win32':
+            return
+        import _winapi
+
+        _winapi.CloseHandle(self.handle)
+
+
+def _terminate_tree(proc: asyncio.subprocess.Process, job: _UpdateJob | None) -> None:
+    if sys.platform == 'win32':
+        if job is not None and job.assigned:
+            with suppress(OSError):
+                job.terminate()
+                return
+    else:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
+def _worker_deadline(argv: list[str]) -> float:
+    budget = max(0.0, float(argv[1]))
+    now = monotonic()
+    if len(argv) >= 3:
+        target = float(argv[2])
+        return now + max(0.0, min(budget, target - now))
+    return now + budget
+
+
 async def available_update() -> str | None:
     """Return a revalidatable opaque token, or None when no safe update is proven."""
     if os.environ.get('UV_OFFLINE', '').strip().lower() in ('1', 'true', 'yes', 'on'):
         return None
     # Socket timeouts do not bound DNS or trickled headers. Isolate the whole check,
     # including local Git, from the TUI and give it one hard wall-clock timeout.
-    proc = None
+    proc: asyncio.subprocess.Process | None = None
+    job: _UpdateJob | None = None
+    completed = False
     try:
         script = Path(__file__).resolve()
-        # Leave the worker time to reap a timed-out Git child before terminating it.
-        budget = _SECONDS - 0.25
+        # Account for interpreter startup elapsed time and keep a 250ms cleanup margin
+        # before the parent timeout terminates the entire process tree.
+        budget = max(0.0, _SECONDS - 0.25)
+        child_deadline = monotonic() + budget
+        if sys.platform == 'win32':
+            with suppress(OSError):
+                job = _UpdateJob()
         async with asyncio.timeout(_SECONDS):
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, '-I', '-B', str(script), str(budget), cwd=script.parent,
+            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                sys.executable, '-I', '-B', str(script), str(budget), str(child_deadline),
+                cwd=script.parent,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=sys.platform != 'win32',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 env={k: v for k, v in os.environ.items() if k.upper() != 'SSLKEYLOGFILE'},
-            )
-            stdout, _ = await proc.communicate()
-        if proc.returncode == 0 and re.fullmatch(b'[0-9a-f]{64}', stdout):
+            ))
+            try:
+                child = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                with suppress(OSError, subprocess.SubprocessError, NotImplementedError):
+                    proc = await spawn
+                raise
+            proc = child
+            if job is not None:
+                with suppress(OSError):
+                    job.assign(child.pid)
+            stdout, _ = await child.communicate()
+            completed = True
+        if child.returncode == 0 and re.fullmatch(b'[0-9a-f]{64}', stdout):
             return stdout.decode('ascii')
-    except (OSError, subprocess.SubprocessError, NotImplementedError):
+    except (TimeoutError, OSError, subprocess.SubprocessError, NotImplementedError):
         pass
     finally:
-        if proc is not None and proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+        try:
+            if proc is not None and (not completed or proc.returncode is None):
+                _terminate_tree(proc, job)
+                await proc.wait()
+        finally:
+            if job is not None:
+                job.close()
     return None
 
 
-if (__name__ == '__main__' and len(sys.argv) == 2
+if (__name__ == '__main__' and len(sys.argv) in (2, 3)
         and Path(upgrade.__file__).resolve().parent == Path(__file__).resolve().parent):
-    if token := _probe(monotonic() + float(sys.argv[1])):
+    if token := _probe(_worker_deadline(sys.argv)):
         sys.stdout.write(token)

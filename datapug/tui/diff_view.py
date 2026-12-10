@@ -25,6 +25,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_run import prepare_dbt_run
 from datapug.dbt_selector import DbtBuildPlan, SelectorScope, generate_dbt_build_plan
 from datapug.diff_state import DiffMode, DiffStateManager, file_diff_to_inline_changes
@@ -468,21 +469,33 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         index: DbtIndex | None = None,
         default_state_path: str = "",
         can_run: bool = True,
+        target: DbtTarget | None = None,
+        target_settings: DbtTargetSettings | None = None,
     ) -> None:
         super().__init__()
         self._state = state
         self._report = report
         self._index = index
+        self._target = target
+        self._target_settings = target_settings
         self._scope = SelectorScope.DOWNSTREAM
         self._defer = False
         self._state_path = default_state_path
         self._can_run = can_run
         proj_file = state.workspace / "dbt_project.yml"
         proj_text = proj_file.read_text(encoding="utf-8", errors="replace") if proj_file.is_file() else None
-        self._manifest = _load_manifest_json(state.workspace, proj_text)
+        self._manifest = (
+            _load_manifest_json(
+                state.workspace,
+                proj_text,
+                target=target,
+                target_settings=target_settings,
+            )
+            or {}
+        )
         self.plan: DbtBuildPlan = generate_dbt_build_plan(
             state, report=report, index=index, scope=self._scope, defer=self._defer, state_path=self._state_path,
-            manifest=self._manifest,
+            manifest=self._manifest, target=target, target_settings=target_settings,
         )
 
     def compose(self) -> ComposeResult:
@@ -517,6 +530,8 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
             defer=self._defer,
             state_path=self._state_path,
             manifest=self._manifest,
+            target=self._target,
+            target_settings=self._target_settings,
         )
         for btn_id, sc in (
             ("#scope-changed", SelectorScope.CHANGED_ONLY),
@@ -1312,6 +1327,7 @@ class DiffController:
                 graph = ide.lineage.graph
                 index = graph.index if graph is not None else ide.dbt_authoring._index
                 dialect = ide.session.dialect
+                target_settings = ide.session.dbt_target_settings(home)
 
                 def compute(manager: DiffStateManager) -> LineageImpactReport | None:
                     manager.refresh(drafts=drafts)
@@ -1321,6 +1337,7 @@ class DiffController:
                         graph=graph,
                         drafts=drafts,
                         dialect=dialect,
+                        target_settings=target_settings,
                     )
                     if (
                         manager.mode == DiffMode.GIT_DIFF
@@ -1454,6 +1471,7 @@ class DiffController:
         drafts = self._live_drafts(home)
         graph = self.ide.lineage.graph
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
+        target_settings = self.ide.session.dbt_target_settings(home)
         try:
             mgr.refresh(drafts=drafts)
             report = analyze_lineage_diff(
@@ -1462,6 +1480,7 @@ class DiffController:
                 graph=graph,
                 drafts=drafts,
                 dialect=self.ide.session.dialect,
+                target_settings=target_settings,
             )
         except (ShadowGitError, DbtError):
             return None
@@ -1604,10 +1623,16 @@ class DiffController:
         drafts = self._live_drafts(home)
         graph = self.ide.lineage.graph
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
+        target_settings = self.ide.session.dbt_target_settings(home)
         try:
             mgr.refresh(drafts=drafts)
             report = self.impact_report or analyze_lineage_diff(
-                mgr, index=index, graph=graph, drafts=drafts, dialect=self.ide.session.dialect
+                mgr,
+                index=index,
+                graph=graph,
+                drafts=drafts,
+                dialect=self.ide.session.dialect,
+                target_settings=target_settings,
             )
         except (ShadowGitError, DbtError) as exc:
             self.ide._set_status(str(exc))
@@ -1638,6 +1663,7 @@ class DiffController:
                 report,
                 index=index,
                 can_run=self.ide.session.dbt_enabled,
+                target_settings=target_settings,
             ),
             run_selected,
         )

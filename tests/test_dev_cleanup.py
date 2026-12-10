@@ -1,27 +1,39 @@
 """Regression tests for dev-branch reliability, concurrency, and dbt cleanup fixes."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import pytest
 
+from datapug.dbt import DbtError
+from datapug import dbt_docs as dbt_docs_mod
+from datapug.dbt_docs import DbtDocs
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_impact import _MANIFEST, _RESULTS
+from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run import _preview
-from datapug.dbt_selector import _downstream_closure_by_name
+from datapug.dbt_selector import SelectorScope, _downstream_closure_by_name, generate_dbt_build_plan
 from datapug.diff_state import DiffStateManager
 from datapug.engine.d1api import CloudflareD1
 from datapug.engine.datasources import DataSource, EngineError
 from datapug.engine.execute import _page_read_by_default, _pg_previewable
 from datapug.engine.pg_definition import _format_definition
-from datapug.lineage_diff import _load_manifest_json
+from datapug.lineage_diff import _load_manifest_json, analyze_lineage_diff
 from datapug.project_tools import CheckedFile, _sqlfmt_scope
-from datapug.shadow_git import ShadowGitError, _is_binary_bytes, _safe_read_disk_bytes
+from datapug.shadow_git import FileDiff, ShadowGitError, _is_binary_bytes, _safe_read_disk_bytes
 from datapug.sql import lex_sql
+from datapug.storage import _JSONStore
 from datapug.tui import session as session_mod
 from datapug.tui.session import Session
+from datapug import update_check as update_check_mod
 
 
 def test_session_register_closes_previous_outside_value_cache_lock(tmp_path, monkeypatch):
@@ -123,16 +135,152 @@ def test_d1_schema_resolves_case_insensitive_implicit_fk_primary_keys():
     assert fks[0].target_columns == ("id",)
 
 
-def test_lineage_diff_loads_target_scoped_manifest(tmp_path):
-    scoped = tmp_path / "target" / "dev"
-    scoped.mkdir(parents=True)
-    payload = {"metadata": {"project_name": "demo"}, "nodes": {"model.demo.a": {"name": "a"}}}
-    (scoped / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+def _write_validated_target_artifacts(
+    workspace: Path,
+    profiles_dir: Path,
+    *,
+    project_name: str,
+    profile: str,
+    target_name: str,
+    manifest_extra: dict | None = None,
+    invocation_id: str = "11111111-1111-4111-8111-111111111111",
+) -> Path:
+    scoped = workspace / "target" / target_name
+    scoped.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+            "project_name": project_name,
+            "adapter_type": "postgres",
+            "invocation_id": invocation_id,
+        },
+        "nodes": {},
+        "sources": {},
+        "child_map": {},
+    }
+    if manifest_extra:
+        manifest.update(manifest_extra)
+    results = {
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/run-results/v6.json",
+            "invocation_id": invocation_id,
+        },
+        "args": {
+            "profile": profile,
+            "target": target_name,
+            "profiles_dir": str(profiles_dir),
+        },
+        "results": [],
+    }
+    manifest_path = scoped / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (scoped / "run_results.json").write_text(json.dumps(results), encoding="utf-8")
+    return manifest_path
 
-    loaded_auto = _load_manifest_json(tmp_path, "name: demo\ntarget-path: target\n")
-    assert loaded_auto == payload
-    loaded_named = _load_manifest_json(tmp_path, "name: demo\ntarget-path: target\n", target_name="dev")
-    assert loaded_named == payload
+
+def test_lineage_diff_loads_active_target_manifest_not_newest(tmp_path):
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (project_dir / "dbt_project.yml").write_text(
+        "name: demo\nprofile: demo_prof\ntarget-path: target\nmodel-paths: [models]\n",
+        encoding="utf-8",
+    )
+    (profiles_dir / "profiles.yml").write_text(
+        "demo_prof:\n"
+        "  target: dev\n"
+        "  outputs:\n"
+        "    dev:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      user: u\n"
+        "      password: p\n"
+        "      port: 5432\n"
+        "      dbname: db\n"
+        "      schema: dev_s\n"
+        "    prod:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      user: u\n"
+        "      password: p\n"
+        "      port: 5432\n"
+        "      dbname: db\n"
+        "      schema: prod_s\n",
+        encoding="utf-8",
+    )
+
+    dev_manifest = _write_validated_target_artifacts(
+        project_dir,
+        profiles_dir,
+        project_name="demo",
+        profile="demo_prof",
+        target_name="dev",
+        invocation_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        manifest_extra={
+            "nodes": {
+                "model.demo.a": {"resource_type": "model", "name": "a"},
+                "model.demo.b": {"resource_type": "model", "name": "b"},
+            },
+            "child_map": {"model.demo.a": [], "model.demo.b": []},
+        },
+    )
+    prod_manifest = _write_validated_target_artifacts(
+        project_dir,
+        profiles_dir,
+        project_name="demo",
+        profile="demo_prof",
+        target_name="prod",
+        invocation_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        manifest_extra={
+            "nodes": {
+                "model.demo.a": {"resource_type": "model", "name": "a"},
+                "model.demo.b": {"resource_type": "model", "name": "b"},
+            },
+            # Prod falsely says b is downstream of a; dev does not.
+            "child_map": {"model.demo.a": ["model.demo.b"], "model.demo.b": []},
+        },
+    )
+    # Make prod manifest strictly newer than dev manifest.
+    now = time.time()
+    os.utime(dev_manifest, (now - 100, now - 100))
+    os.utime(prod_manifest, (now + 100, now + 100))
+
+    dev_settings = DbtTargetSettings(str(profiles_dir), "dev")
+    prod_settings = DbtTargetSettings(str(profiles_dir), "prod")
+
+    loaded_dev = _load_manifest_json(project_dir, target_settings=dev_settings)
+    assert loaded_dev is not None
+    assert loaded_dev["child_map"]["model.demo.a"] == []
+
+    loaded_prod = _load_manifest_json(project_dir, target_settings=prod_settings)
+    assert loaded_prod is not None
+    assert loaded_prod["child_map"]["model.demo.a"] == ["model.demo.b"]
+
+    # Without a target, never scan target subdirectories by mtime.
+    assert _load_manifest_json(project_dir) is None
+
+    # Build selector pruning respects the active target's graph (keeps both a+ and b+ on dev).
+    models = project_dir / "models"
+    models.mkdir()
+    (models / "a.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (models / "b.sql").write_text("select 2 as id\n", encoding="utf-8")
+    state = DiffStateManager(project_dir, cache_dir=tmp_path / "cache")
+    state.refresh()  # Establish initial shadow baseline before modifying models.
+    (models / "a.sql").write_text("select 10 as id\n", encoding="utf-8")
+    (models / "b.sql").write_text("select 20 as id\n", encoding="utf-8")
+    state.refresh()
+    plan_dev = generate_dbt_build_plan(state, scope=SelectorScope.DOWNSTREAM, target_settings=dev_settings)
+    assert set(plan_dev.selectors) == {"a+", "b+"}
+    plan_prod = generate_dbt_build_plan(state, scope=SelectorScope.DOWNSTREAM, target_settings=prod_settings)
+    assert plan_prod.selectors == ("a+",)
+
+    # Corrupted invocation_id on prod fails validation rather than falling back to dev.
+    (project_dir / "target" / "prod" / "run_results.json").write_text(
+        json.dumps({"metadata": {"invocation_id": "mismatch"}, "args": {}}),
+        encoding="utf-8",
+    )
+    assert _load_manifest_json(project_dir, target_settings=prod_settings) is None
 
 
 def test_dbt_run_preview_accepts_nested_json_and_wide_rows():
@@ -202,3 +350,286 @@ def test_sqlfmt_scope_respects_sqlite_dialect(tmp_path):
     project = DbtFiles(tmp_path)
     entry = CheckedFile("models/m.sql", DbtFile(sql, "rev", False))
     assert _sqlfmt_scope(project, entry, "sqlite") is True
+
+
+def test_storage_windows_retry_revalidates_external_update(tmp_path, monkeypatch):
+    store = _JSONStore(tmp_path, "meta", {"v": "initial"}, lambda d: dict(d))
+    store._save({"v": "first"})
+
+    external_bytes = (json.dumps({"v": "external"}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    real_replace = os.replace
+    calls = 0
+
+    def racing_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Another process updates the destination while holding the sharing lock.
+            Path(dst).write_bytes(external_bytes)
+            raise PermissionError("sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(os, "replace", racing_replace)
+
+    with pytest.raises(ValueError, match="changed outside this session"):
+        store._save({"v": "mine"})
+    assert calls == 1
+    assert store.path.read_bytes() == external_bytes
+
+    # A transient PermissionError without destination changes still retries and succeeds.
+    store_ok = _JSONStore(tmp_path / "ok", "meta", {"v": "initial"}, lambda d: dict(d))
+    store_ok._save({"v": "before"})
+
+    transient_calls = 0
+
+    def transient_replace(src, dst):
+        nonlocal transient_calls
+        transient_calls += 1
+        if transient_calls == 1:
+            raise PermissionError("transient lock")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", transient_replace)
+    store_ok._save({"v": "after"})
+    assert transient_calls == 2
+    assert json.loads(store_ok.path.read_text(encoding="utf-8"))["v"] == "after"
+
+
+def test_shadow_git_non_utf8_committed_blob_returns_none(tmp_path):
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run([git, "init", "-q"], cwd=repo, env=env, check=True)
+    (repo / "dbt_project.yml").write_text("name: demo\nmodel-paths: [models]\n", encoding="utf-8")
+    models = repo / "models"
+    models.mkdir()
+    latin1_bytes = "select 'café' as label\n".encode("latin-1")
+    assert not _is_binary_bytes(latin1_bytes)
+    (models / "legacy.sql").write_bytes(latin1_bytes)
+    subprocess.run([git, "add", "."], cwd=repo, env=env, check=True)
+    subprocess.run([git, "commit", "-qm", "latin1"], cwd=repo, env=env, check=True)
+
+    # Convert working copy to UTF-8 while HEAD still holds Latin-1 bytes.
+    (models / "legacy.sql").write_text("select 'café' as label\n", encoding="utf-8")
+
+    state = DiffStateManager(repo, cache_dir=tmp_path / "cache")
+    assert state.shadow.show_ref_file("HEAD", "models/legacy.sql") is None
+    state.refresh()
+    report = analyze_lineage_diff(state)
+    assert "models/legacy.sql" in report.file_diffs
+
+
+def test_diff_state_refresh_does_not_block_live_draft_or_clobber_newer_edit(tmp_path, monkeypatch):
+    repo = tmp_path / "ws"
+    repo.mkdir()
+    (repo / "a.sql").write_text("select 1\n", encoding="utf-8")
+    state = DiffStateManager(repo, cache_dir=tmp_path / "cache")
+
+    entered = threading.Event()
+    release = threading.Event()
+    stale_diff = FileDiff(path="a.sql", old_path="a.sql", status="modified", hunks=(), binary=False)
+
+    def slow_diff(*, drafts=None):
+        entered.set()
+        assert release.wait(5.0)
+        return [stale_diff]
+
+    monkeypatch.setattr(state.shadow, "diff_working_tree_with_drafts", slow_diff)
+
+    bg = threading.Thread(target=state.refresh)
+    bg.start()
+    assert entered.wait(5.0)
+
+    # UI-side draft update and getters must not block while background Git refresh runs.
+    live = state.update_live_draft("a.sql", "select 3\n", "select 1\n")
+    assert live is not None and live.hunks
+    assert state.file_diff("a.sql") == live
+    assert state.is_editable("a.sql") is True
+    assert state.mode_badge()
+
+    release.set()
+    bg.join(5.0)
+    assert not bg.is_alive()
+    # Stale refresh must not overwrite the newer live draft diff.
+    assert state.file_diff("a.sql") == live
+
+
+def test_dbt_docs_ownership_during_discovery_and_staging_cancellation(tmp_path, monkeypatch):
+    (tmp_path / "dbt_project.yml").write_text("name: demo\n", encoding="utf-8")
+    project = DbtFiles(tmp_path)
+
+    async def exercise_discovery_cancel():
+        docs = DbtDocs()
+        entered = threading.Event()
+        release = threading.Event()
+        generate_called = False
+
+        def slow_assets(proj):
+            entered.set()
+            assert release.wait(5.0)
+            return ()
+
+        async def fake_generate(self, args, root):
+            nonlocal generate_called
+            generate_called = True
+
+        monkeypatch.setattr(dbt_docs_mod, "_assets", slow_assets)
+        monkeypatch.setattr(DbtDocs, "_generate", fake_generate)
+
+        start_task = asyncio.create_task(docs.start(project, 8123))
+        await asyncio.to_thread(entered.wait, 5.0)
+        assert docs._task is start_task
+
+        with pytest.raises(DbtError, match="Stop the current documentation server"):
+            await docs.start(project, 8124)
+
+        stop_task = asyncio.create_task(docs.stop())
+        await asyncio.sleep(0.02)
+        assert not stop_task.done()
+
+        release.set()
+        await asyncio.wait_for(stop_task, 5.0)
+        assert start_task.cancelled()
+        assert docs._task is None
+        assert generate_called is False
+
+    asyncio.run(exercise_discovery_cancel())
+
+    async def exercise_staging_cancel_waits_for_worker():
+        docs = DbtDocs()
+        entered = threading.Event()
+        release = threading.Event()
+        workspace_existed_after_wait: list[bool] = []
+        created_dirs: list[Path] = []
+        real_copyfile = shutil.copyfile
+
+        monkeypatch.setattr(dbt_docs_mod, "_assets", lambda proj: ())
+
+        async def fake_generate(self, args, root):
+            target_idx = args.index("--target-path") + 1
+            generated = Path(args[target_idx])
+            generated.mkdir(parents=True, exist_ok=True)
+            created_dirs.append(generated.parent)
+            for name in ("index.html", "manifest.json", "catalog.json"):
+                (generated / name).write_text("ok", encoding="utf-8")
+
+        def slow_copyfile(src, dst):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5.0)
+                workspace_existed_after_wait.append(Path(dst).parent.exists())
+            return real_copyfile(src, dst)
+
+        monkeypatch.setattr(DbtDocs, "_generate", fake_generate)
+        monkeypatch.setattr(shutil, "copyfile", slow_copyfile)
+
+        start_task = asyncio.create_task(docs.start(project, 8125))
+        await asyncio.to_thread(entered.wait, 5.0)
+
+        stop_task = asyncio.create_task(docs.stop())
+        await asyncio.sleep(0.02)
+        # Temp workspace must remain intact until the staging worker exits.
+        assert created_dirs and created_dirs[0].exists()
+        assert not stop_task.done()
+
+        release.set()
+        await asyncio.wait_for(stop_task, 5.0)
+        assert start_task.cancelled()
+        assert workspace_existed_after_wait == [True]
+        assert not created_dirs[0].exists()
+        assert docs._task is None
+
+    asyncio.run(exercise_staging_cancel_waits_for_worker())
+
+    async def exercise_cleanup_error_still_clears_task():
+        docs = DbtDocs()
+        monkeypatch.setattr(dbt_docs_mod, "_assets", lambda proj: ())
+
+        async def fail_generate(self, args, root):
+            raise DbtError("boom")
+
+        monkeypatch.setattr(DbtDocs, "_generate", fail_generate)
+        real_cleanup = tempfile.TemporaryDirectory.cleanup
+        real_temp_dirs: list[tempfile.TemporaryDirectory[str]] = []
+
+        def broken_cleanup(self):
+            real_temp_dirs.append(self)
+            raise PermissionError("locked by av")
+
+        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", broken_cleanup)
+        try:
+            with pytest.raises(PermissionError, match="locked by av"):
+                await docs.start(project, 8126)
+            assert docs._task is None
+        finally:
+            monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", real_cleanup)
+            for td in real_temp_dirs:
+                real_cleanup(td)
+
+    asyncio.run(exercise_cleanup_error_still_clears_task())
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import _winapi
+        import ctypes
+        from ctypes.wintypes import DWORD, HANDLE
+
+        try:
+            handle = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        except OSError:
+            return False
+        try:
+            code = DWORD()
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.GetExitCodeProcess.argtypes = (HANDLE, ctypes.POINTER(DWORD))
+            if not api.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def test_update_check_deadline_accounts_for_startup_and_reaps_process_tree(tmp_path, monkeypatch):
+    now = time.monotonic()
+    remaining_short = update_check_mod._worker_deadline(["s", "7.75", str(now + 2.0)]) - time.monotonic()
+    assert 0.5 < remaining_short <= 2.1
+    remaining_expired = update_check_mod._worker_deadline(["s", "7.75", str(now - 1.0)]) - time.monotonic()
+    assert remaining_expired <= 0.05
+
+    # Spawn a helper that spawns a long-lived grandchild process and writes its PID.
+    pid_file = tmp_path / "grandchild.pid"
+    helper = tmp_path / "spawner.py"
+    helper.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(update_check_mod, "__file__", str(helper))
+    monkeypatch.setattr(update_check_mod, "_SECONDS", 2.5)
+    assert asyncio.run(update_check_mod.available_update()) is None
+
+    assert pid_file.is_file(), "helper did not spawn grandchild before timeout"
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _pid_alive(grandchild_pid)

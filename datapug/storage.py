@@ -503,15 +503,16 @@ class _JSONStore:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            # Detect external edits made while the temporary file was being written.
-            if self._read() != current:
-                raise ValueError(
-                    f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
-                    "Retry after the other writer finishes."
-                )
+            # Detect external edits made while the temporary file was being written
+            # and before each Windows replacement retry.
             if os.name == "nt":
                 for attempt in range(5):
                     try:
+                        if self._read() != current:
+                            raise ValueError(
+                                f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
+                                "Retry after the other writer finishes."
+                            )
                         os.replace(temporary, self.path)
                         break
                     except PermissionError:
@@ -519,6 +520,11 @@ class _JSONStore:
                             raise
                         time.sleep(0.01 * (attempt + 1))
             else:
+                if self._read() != current:
+                    raise ValueError(
+                        f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
+                        "Retry after the other writer finishes."
+                    )
                 os.replace(temporary, self.path)
             temporary = None
         finally:

@@ -17,6 +17,7 @@ import shlex
 from typing import Any
 
 from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.diff_state import DiffStateManager
 from datapug.lineage_diff import (
     LineageImpactReport,
@@ -176,17 +177,30 @@ def generate_dbt_build_plan(
     defer: bool = False,
     state_path: str = "",
     manifest: Mapping[str, Any] | None = None,
+    target: DbtTarget | None = None,
+    target_settings: DbtTargetSettings | None = None,
 ) -> DbtBuildPlan:
     """Generate a deterministic, deduplicated ``dbt build`` plan from the active diff."""
     if report is None:
-        report = analyze_lineage_diff(state, index=index, manifest=manifest)
+        report = analyze_lineage_diff(
+            state,
+            index=index,
+            manifest=manifest,
+            target=target,
+            target_settings=target_settings,
+        )
 
     project_text = None
     proj_file = state.workspace / "dbt_project.yml"
     if proj_file.is_file():
         project_text = proj_file.read_text(encoding="utf-8", errors="replace")
     if manifest is None:
-        manifest = _load_manifest_json(state.workspace, project_text)
+        manifest = _load_manifest_json(
+            state.workspace,
+            project_text,
+            target=target,
+            target_settings=target_settings,
+        )
     path_roots = _load_project_paths(project_text)
 
     # Identify all deleted resource names so they NEVER enter --select.
