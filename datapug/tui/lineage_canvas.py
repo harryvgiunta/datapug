@@ -552,6 +552,14 @@ class DagView(Widget, can_focus=True):
                 detail += ''.join(f'\n{edge.transformation or "Unknown transformation"}' +
                                   (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
             detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
+            impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            if impact is not None and impact.status != NodeDiffStatus.UNCHANGED:
+                status_text = impact.status.value.replace('_', ' ').title()
+                if impact.file_diff is not None and not impact.file_diff.binary:
+                    status_text += f' (+{impact.file_diff.additions} -{impact.file_diff.deletions})'
+                if impact.impacted_by:
+                    status_text += ' · via ' + ', '.join(impact.impacted_by)
+                detail += f'\nDiff: {status_text}'
             detail += '\nDrag to move · Ctrl+click to open · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
@@ -763,6 +771,7 @@ class DagView(Widget, can_focus=True):
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
             impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            diff_accent = None
             if impact is not None and not muted:
                 diff_cls = {
                     NodeDiffStatus.ADDED: 'dag-diff-added',
@@ -771,24 +780,25 @@ class DagView(Widget, can_focus=True):
                     NodeDiffStatus.DOWNSTREAM_IMPACTED: 'dag-diff-impacted',
                 }.get(impact.status)
                 if diff_cls:
-                    accent = self.get_component_rich_style(diff_cls)
+                    diff_accent = self.get_component_rich_style(diff_cls)
+                    accent = diff_accent
             if muted:
                 accent = style
             if key == self.canvas.focused_key:
                 accent = self.get_component_rich_style('dag-focus')
             for row in range(max(0, y), min(height, y + h)):
                 text(x, row, ' ' * w, style, w)
-            impact_mark = ''
-            if impact is not None and impact.badge:
-                impact_mark = f' {impact.badge}' + ('!COL' if impact.has_breaking_column_change else '')
-            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + impact_mark
-            label = node.display_name + marks
+            impact_prefix = f'{impact.badge} ' if (impact is not None and impact.badge) else ''
+            col_warn = ' !COL' if (impact is not None and impact.has_breaking_column_change) else ''
+            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + col_warn
+            display_head = impact_prefix + node.display_name
+            label = display_head + marks
             if h < 3:
                 if w >= 8:
-                    text(x, y, _ellipsis(label, w - 2), accent, w - 2)
+                    text(x, y, _ellipsis(label, w - 2), diff_accent or accent, w - 2)
                     text(x + w - 1, y, '⋮', accent, 1)
                 else:
-                    text(x, y, _ellipsis(label, w), accent, w)
+                    text(x, y, _ellipsis(label, w), diff_accent or accent, w)
                 continue
             badge = layer_badge(node.layer)
             expanded = key in self.canvas.effective_expanded
@@ -796,9 +806,9 @@ class DagView(Widget, can_focus=True):
                 # Columns ON: draw a border around the columns, labeled on the top border as the table.
                 has_menu = w >= 10
                 border_avail = max(0, w - (8 if has_menu else 5))
-                name_floor = min(cell_len(node.display_name), max(10, border_avail // 2))
+                name_floor = min(cell_len(display_head), max(10, border_avail // 2))
                 shown_marks = marks if border_avail - cell_len(marks) >= name_floor else ''
-                title = _ellipsis(node.display_name, max(0, border_avail - cell_len(shown_marks))) + shown_marks
+                title = _ellipsis(display_head, max(0, border_avail - cell_len(shown_marks))) + shown_marks
                 if cell_len(label) + cell_len(badge) + 1 <= border_avail:
                     title = label + ' ' + badge
                 if title and w >= 10:
@@ -811,7 +821,19 @@ class DagView(Widget, can_focus=True):
                     top_bar = '╭' + '─' * max(0, w - 2) + '╮'
                 text(x, y, top_bar, accent, w)
             else:
-                text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
+                status_tag = {
+                    NodeDiffStatus.ADDED: 'ADDED',
+                    NodeDiffStatus.MODIFIED: 'MODIFIED',
+                    NodeDiffStatus.DELETED: 'DELETED',
+                    NodeDiffStatus.DOWNSTREAM_IMPACTED: 'IMPACTED',
+                }.get(impact.status, '') if impact is not None else ''
+                if status_tag and w >= cell_len(status_tag) + 6:
+                    fill = max(0, w - 5 - cell_len(status_tag))
+                    text(x, y, '╭─ ', accent, 3)
+                    text(x + 3, y, status_tag, diff_accent or accent, cell_len(status_tag))
+                    text(x + 3 + cell_len(status_tag), y, ' ' + '─' * fill + '╮', accent, fill + 2)
+                else:
+                    text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
             text(x, y + h - 1, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
             for row in range(max(0, y + 1), min(height, y + h - 1)):
                 text(x, row, '│', accent, 1)
@@ -821,9 +843,9 @@ class DagView(Widget, can_focus=True):
                 # Columns OFF: render just the compact table card with a clickable menu trigger.
                 has_menu = w >= 10
                 title_avail = max(0, available - 2) if has_menu else available
-                name_floor = min(cell_len(node.display_name), max(12, title_avail // 2))
+                name_floor = min(cell_len(display_head), max(12, title_avail // 2))
                 shown_marks = marks if title_avail - cell_len(marks) >= name_floor else ''
-                title = _ellipsis(node.display_name, max(0, title_avail - cell_len(shown_marks))) + shown_marks
+                title = _ellipsis(display_head, max(0, title_avail - cell_len(shown_marks))) + shown_marks
                 if cell_len(label) + cell_len(badge) + 1 <= title_avail:
                     title = label + ' ' + badge
                 header = self._port_row(box, 1.5)

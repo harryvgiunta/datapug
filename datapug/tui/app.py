@@ -1620,6 +1620,7 @@ class DataPugApp(App):
             self._sync_dbt_controls()
             if self.inline_git:
                 self.inline_git.changed()
+            self.diff_controller.schedule_draft_refresh()
             self.ai_panel.target_changed()
             self._queue_workspace_save()
 
@@ -3336,7 +3337,8 @@ class DataPugApp(App):
             yield "dbt-branch-compare", "Branch / PR Compare…", True, self.diff_controller.open_branch_compare
             yield "dbt-build-selector", "dbt Build Selector…", True, self.diff_controller.open_dbt_build_selector
             if self.inline_git and self._inline_git_target() is not None:
-                state = "on" if self.inline_git.enabled else "off"
+                active = self.diff_controller.git_diff_enabled or self.inline_git.enabled
+                state = "on" if active else "off"
                 yield "dbt-inline-toggle", f"Inline Git diff: {state}", True, self.action_inline_git_diff
             if self.is_dbt_model(link["path"]):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
@@ -3554,24 +3556,36 @@ class DataPugApp(App):
             self.inline_git.sync()
 
     def action_inline_git_diff(self) -> None:
-        if self.inline_git and self._inline_git_target() is not None and not self._modal_open():
-            self.inline_git.toggle()
-            self._sync_inline_git()
-            self.editor.focus()
+        if self._inline_git_target() is not None and not self._modal_open():
+            mgr = self.diff_controller.active_manager()
+            if mgr is not None and mgr.is_real_git:
+                enabled = self.diff_controller.toggle_git_diff()
+                if self.inline_git:
+                    self.inline_git.enabled = False
+                    self.inline_git.sync(force=True)
+                if enabled:
+                    self.diff_controller.sync_editor()
+                self.editor.focus()
+                return
+            if self.inline_git:
+                self.inline_git.toggle()
+                self._sync_inline_git()
+                self.editor.focus()
 
     @on(GitStatusButton.HeadChanged)
     def _git_baseline_changed(self) -> None:
         if self.inline_git:
             self.inline_git.sync(force=True)
-        self.diff_controller.sync_editor(check_external=True)
-        self.diff_controller.refresh_lineage_impact()
+        self.diff_controller.invalidate_head_cache(self._dbt_home or None)
+        self.diff_controller.schedule_draft_refresh(immediate=True)
+        self.diff_controller.request_lineage_impact(immediate=True)
 
     @on(GitStatusButton.SnapshotChanged)
     def _lineage_git_changed(self) -> None:
         if self._workspace_ready and self.session.dbt_enabled:
             self.dbt_authoring.request()
             self.diff_controller.sync_editor(check_external=True)
-            self.diff_controller.refresh_lineage_impact()
+            self.diff_controller.request_lineage_impact()
 
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.

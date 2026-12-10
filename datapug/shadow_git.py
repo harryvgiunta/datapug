@@ -8,6 +8,7 @@ branch, commit history, and Git hooks are never modified or invoked.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import unified_diff
 from hashlib import sha256
 import json
 import os
@@ -437,6 +438,58 @@ def _deleted_file_diff(path: str, data: bytes, *, externally_modified: bool = Fa
     )
     return FileDiff(path=path, old_path=path, status="deleted", hunks=(hunk,), binary=False,
                     externally_modified=externally_modified)
+
+
+def build_text_file_diff(
+    path: str,
+    old_text: str | None,
+    new_text: str | None,
+    *,
+    repo_path: str = "",
+    externally_modified: bool = False,
+) -> FileDiff | None:
+    """Build a Git-compatible FileDiff in memory between two UTF-8 strings."""
+    if old_text == new_text:
+        return None
+    if old_text is None and new_text is not None:
+        return _added_file_diff(path, new_text.encode("utf-8"), externally_modified=externally_modified)
+    if old_text is not None and new_text is None:
+        return _deleted_file_diff(path, old_text.encode("utf-8"), externally_modified=externally_modified)
+    assert old_text is not None and new_text is not None
+    target_path = repo_path or path
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    diff_lines = list(
+        unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{target_path}",
+            tofile=f"b/{target_path}",
+            n=3,
+        )
+    )
+    if not diff_lines:
+        return None
+    normalized: list[str] = [f"diff --git a/{target_path} b/{target_path}\n"]
+    for ln in diff_lines:
+        if ln.startswith(("--- ", "+++ ", "@@ ")):
+            normalized.append(ln if ln.endswith("\n") else ln + "\n")
+        elif ln.endswith(("\n", "\r")):
+            normalized.append(ln)
+        else:
+            normalized.append(ln + "\n\\ No newline at end of file\n")
+    parsed = parse_unified_diff("".join(normalized).encode("utf-8"))
+    if not parsed:
+        return None
+    item = parsed[0]
+    return FileDiff(
+        path=path,
+        old_path=path,
+        status="modified",
+        hunks=item.hunks,
+        binary=item.binary,
+        externally_modified=externally_modified,
+    )
 
 
 class ShadowGit:
@@ -1132,6 +1185,35 @@ class ShadowGit:
                         results.append(_added_file_diff(ws_rel, disk_path.read_bytes()))
                     seen_paths.add(ws_rel)
         return sorted(results, key=lambda d: d.path)
+
+    def diff_working_tree_with_drafts(
+        self,
+        drafts: dict[str, str] | None = None,
+        path: str | None = None,
+    ) -> list[FileDiff]:
+        """Return ``HEAD`` -> working tree diffs overlaid with any unsaved in-memory drafts."""
+        base_diffs = {item.path: item for item in self.diff_working_tree(path=path)}
+        if not self.is_real_git or not drafts:
+            return sorted(base_diffs.values(), key=lambda d: d.path)
+        head = self.head_commit()
+        for raw_path, live_text in drafts.items():
+            try:
+                ws_rel = _normalize_rel_path(raw_path)
+            except ShadowGitError:
+                continue
+            if path is not None and ws_rel != _normalize_rel_path(path):
+                continue
+            head_text = self.show_ref_file(head, ws_rel) if head else None
+            if head_text == live_text:
+                base_diffs.pop(ws_rel, None)
+                continue
+            repo_rel = self._to_repo_path(ws_rel)
+            draft_diff = build_text_file_diff(ws_rel, head_text, live_text, repo_path=repo_rel)
+            if draft_diff is not None:
+                base_diffs[ws_rel] = draft_diff
+            else:
+                base_diffs.pop(ws_rel, None)
+        return sorted(base_diffs.values(), key=lambda d: d.path)
 
     def revert_git_hunk(self, path: str, hunk_index: int) -> None:
         """Reverse-apply one hunk from ``HEAD`` -> working tree in ``GIT_DIFF`` mode."""

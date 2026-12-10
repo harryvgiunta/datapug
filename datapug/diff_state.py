@@ -19,6 +19,7 @@ from datapug.shadow_git import (
     ShadowGit,
     ShadowGitError,
     _normalize_rel_path,
+    build_text_file_diff,
 )
 
 
@@ -179,7 +180,7 @@ class DiffStateManager:
             return self.refresh()
         return diffs
 
-    def refresh(self) -> dict[str, FileDiff]:
+    def refresh(self, *, drafts: dict[str, str] | None = None) -> dict[str, FileDiff]:
         """Recompute diffs for the active mode (detecting external edits in AI_REVIEW)."""
         self._external_warnings.clear()
         if self.mode == DiffMode.AI_REVIEW:
@@ -193,14 +194,27 @@ class DiffStateManager:
                     )
             if not self._diffs and not self.shadow.has_active_ai_review():
                 self.mode = DiffMode.GIT_DIFF
-                return self.refresh()
+                return self.refresh(drafts=drafts)
             return dict(self._diffs)
         if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
             self._diffs = {item.path: item for item in self.comparison.files}
             return dict(self._diffs)
-        items = self.shadow.diff_working_tree()
+        items = self.shadow.diff_working_tree_with_drafts(drafts=drafts)
         self._diffs = {item.path: item for item in items}
         return dict(self._diffs)
+
+    def update_live_draft(self, path: str, live_text: str, head_text: str | None) -> FileDiff | None:
+        """Fast in-memory update of one file's GIT_DIFF against cached HEAD text."""
+        if self.mode != DiffMode.GIT_DIFF or not self.shadow.is_real_git:
+            return self.file_diff(path)
+        norm = _normalize_rel_path(path)
+        repo_rel = self.shadow._to_repo_path(norm)
+        fdiff = build_text_file_diff(norm, head_text, live_text, repo_path=repo_rel)
+        if fdiff is None:
+            self._diffs.pop(norm, None)
+        else:
+            self._diffs[norm] = fdiff
+        return fdiff
 
     def check_external_edits(self) -> dict[str, FileDiff]:
         """Re-check mtime/sha256 on locked AI_REVIEW files and re-diff if altered."""

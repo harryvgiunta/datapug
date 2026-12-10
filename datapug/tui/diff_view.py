@@ -780,7 +780,15 @@ class DiffController:
         self._managers: dict[str, DiffStateManager] = {}
         self._active_hunks: dict[tuple[str, str], int] = {}
         self._checked_orphans: set[str] = set()
-        self._git_diff_visible: set[str] = set()
+        self._git_diff_dismissed: set[str] = set()
+        self._head_cache: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+        self._draft_timer = None
+        self._draft_pending = False
+        self._draft_busy = False
+        self._impact_timer = None
+        self._impact_pending = False
+        self._impact_busy = False
+        self._refresh_epoch = 0
         self.impact_report: LineageImpactReport | None = None
 
     def _cache_dir(self) -> Path:
@@ -807,6 +815,47 @@ class DiffController:
         link = self.ide._dbt_file
         return link["path"] if link else ""
 
+    def _git_diff_active(self, mgr: DiffStateManager) -> bool:
+        return mgr.is_real_git and str(mgr.workspace) not in self._git_diff_dismissed
+
+    @property
+    def git_diff_enabled(self) -> bool:
+        mgr = self.active_manager()
+        return bool(mgr is not None and self._git_diff_active(mgr))
+
+    def toggle_git_diff(self) -> bool:
+        mgr = self.active_manager()
+        if mgr is None or not mgr.is_real_git:
+            self.ide._set_status("Inline Git diff requires a project in a Git repository.")
+            return False
+        ws = str(mgr.workspace)
+        if ws in self._git_diff_dismissed:
+            self._git_diff_dismissed.discard(ws)
+            self.schedule_draft_refresh(immediate=True)
+            self.request_lineage_impact(immediate=True)
+            self.ide._set_status("Inline Git diff on (HEAD → working tree).")
+            return True
+        self._git_diff_dismissed.add(ws)
+        if mgr.mode == DiffMode.GIT_DIFF:
+            self.impact_report = None
+            self.ide.lineage.set_impact_report(None)
+        self.sync_editor()
+        self.ide._set_status("Inline Git diff off.")
+        return False
+
+    def invalidate_head_cache(self, home: str | None = None) -> None:
+        if home is None:
+            self._head_cache.clear()
+        else:
+            ws = str(Path(home).expanduser().resolve())
+            self._head_cache = {k: v for k, v in self._head_cache.items() if k[0] != ws}
+
+    def _live_drafts(self, home: str) -> dict[str, str]:
+        try:
+            return dict(self.ide._dbt_project_drafts(home))
+        except Exception:
+            return {}
+
     def capture_before_ai(self, home: str, paths: list[str] | tuple[str, ...], *, prompt: str = "") -> None:
         if not paths:
             return
@@ -828,7 +877,7 @@ class DiffController:
             mgr.finish_ai_turn(paths)
         except ShadowGitError:
             return
-        self._git_diff_visible.add(str(mgr.workspace))
+        self._git_diff_dismissed.discard(str(mgr.workspace))
         self.sync_editor()
         self.refresh_lineage_impact()
 
@@ -847,6 +896,9 @@ class DiffController:
         except ShadowGitError:
             return
         if orphan is None:
+            if self._git_diff_active(mgr):
+                self.schedule_draft_refresh(immediate=True)
+                self.request_lineage_impact(immediate=True)
             return
 
         def resolved(choice: str | None) -> None:
@@ -855,7 +907,7 @@ class DiffController:
                 self.ide._set_status("Discarded orphaned AI Review shadow baseline.")
             else:
                 mgr.resume_orphaned_review()
-                self._git_diff_visible.add(key)
+                self._git_diff_dismissed.discard(key)
                 if orphan.paths:
                     self.ide.open_dbt_file(home, orphan.paths[0])
                 self.ide._set_status(f"Resumed AI Review ({len(orphan.paths)} pending file(s)).")
@@ -874,7 +926,7 @@ class DiffController:
         self._active_hunks[key] = idx
         return idx
 
-    def sync_editor(self, *, check_external: bool = False) -> None:
+    def _apply_editor_overlay(self, mgr: DiffStateManager, path: str) -> None:
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
             return
@@ -884,29 +936,6 @@ class DiffController:
         except Exception:
             return
         editor = ide.editor
-        home = ide._dbt_home
-        path = self.current_path()
-        if not home or not path or ide.function_mode:
-            editor.set_diff_lock("")
-            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
-            return
-        mgr = self.manager_for(home)
-        if mgr is None:
-            editor.set_diff_lock("")
-            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
-            return
-
-        if check_external and mgr.mode == DiffMode.AI_REVIEW:
-            try:
-                mgr.check_external_edits()
-            except ShadowGitError:
-                pass
-        elif mgr.mode == DiffMode.GIT_DIFF and str(mgr.workspace) in self._git_diff_visible:
-            try:
-                mgr.refresh()
-            except ShadowGitError:
-                pass
-
         fdiff = mgr.file_diff(path)
         locked_reason = mgr.lock_reason(path)
         editor.set_diff_lock(locked_reason)
@@ -914,7 +943,7 @@ class DiffController:
         show_overlay = (
             (mgr.mode == DiffMode.AI_REVIEW and fdiff is not None)
             or mgr.mode == DiffMode.BRANCH_COMPARE
-            or (mgr.mode == DiffMode.GIT_DIFF and str(mgr.workspace) in self._git_diff_visible and fdiff is not None)
+            or (mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr) and fdiff is not None)
         )
         if show_overlay:
             active_idx = self._active_hunk_index(mgr, path, fdiff)
@@ -933,6 +962,203 @@ class DiffController:
             if not (ide.inline_git and ide.inline_git.enabled):
                 editor.set_inline_diff(None)
             bar.update_state(visible=False, mode=mgr.mode, badge="", file_diff=None, active_hunk=0)
+
+    def sync_editor(self, *, check_external: bool = False) -> None:
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        base_screen = ide.screen_stack[0] if ide.screen_stack else ide.screen
+        try:
+            bar = base_screen.query_one(UnifiedDiffBar)
+        except Exception:
+            return
+        editor = ide.editor
+        home = ide._dbt_home
+        path = self.current_path()
+        if not home or not path or ide.function_mode:
+            editor.set_diff_lock("")
+            if not (ide.inline_git and ide.inline_git.enabled):
+                editor.set_inline_diff(None)
+            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            return
+        mgr = self.manager_for(home)
+        if mgr is None:
+            editor.set_diff_lock("")
+            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            return
+
+        if check_external and mgr.mode == DiffMode.AI_REVIEW:
+            try:
+                mgr.check_external_edits()
+            except ShadowGitError:
+                pass
+        elif mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr):
+            cache_key = (str(mgr.workspace), path)
+            if cache_key in self._head_cache:
+                _, head_text = self._head_cache[cache_key]
+                try:
+                    mgr.update_live_draft(path, ide._page_document(editor.text), head_text)
+                except ShadowGitError:
+                    pass
+            else:
+                self.schedule_draft_refresh(immediate=True)
+
+        self._apply_editor_overlay(mgr, path)
+
+    def schedule_draft_refresh(self, *, immediate: bool = False) -> None:
+        """Debounced live diff refresh for the active editor buffer (zero keystroke I/O)."""
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        if self._draft_timer is not None:
+            self._draft_timer.stop()
+            self._draft_timer = None
+        if immediate:
+            ide.call_after_refresh(self._start_draft_refresh)
+        else:
+            self._draft_timer = ide.set_timer(0.18, self._start_draft_refresh)
+
+    def _start_draft_refresh(self) -> None:
+        self._draft_timer = None
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        self._draft_pending = True
+        if not self._draft_busy:
+            self._draft_busy = True
+            ide.run_worker(self._run_draft_loop(), exit_on_error=False)
+
+    async def _run_draft_loop(self) -> None:
+        try:
+            while self._draft_pending:
+                self._draft_pending = False
+                ide = self.ide
+                if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+                    return
+                home = ide._dbt_home
+                path = self.current_path()
+                if not home or not path or ide.function_mode:
+                    continue
+                mgr = self.manager_for(home)
+                if mgr is None or mgr.mode != DiffMode.GIT_DIFF or not self._git_diff_active(mgr):
+                    continue
+                self._refresh_epoch += 1
+                epoch = self._refresh_epoch
+                rev = ide.editor.draft_revision
+                live_text = ide._page_document(ide.editor.text)
+                cache_key = (str(mgr.workspace), path)
+                cached = self._head_cache.get(cache_key)
+                if cached is None:
+                    try:
+                        head_oid = await asyncio.to_thread(mgr.shadow.head_commit)
+                        head_text = (
+                            await asyncio.to_thread(mgr.shadow.show_ref_file, head_oid, path)
+                            if head_oid
+                            else None
+                        )
+                    except ShadowGitError:
+                        continue
+                    self._head_cache[cache_key] = (head_oid, head_text)
+                else:
+                    _, head_text = cached
+
+                if (
+                    not ide.is_mounted
+                    or ide._closing
+                    or epoch != self._refresh_epoch
+                    or ide._dbt_home != home
+                    or self.current_path() != path
+                    or ide.editor.draft_revision != rev
+                ):
+                    continue
+                try:
+                    mgr.update_live_draft(path, live_text, head_text)
+                except ShadowGitError:
+                    continue
+                self._apply_editor_overlay(mgr, path)
+                self.request_lineage_impact()
+        finally:
+            self._draft_busy = False
+
+    def request_lineage_impact(self, *, immediate: bool = False) -> None:
+        """Schedule a background Lineage impact refresh reflecting disk + live editor drafts."""
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        if self._impact_timer is not None:
+            self._impact_timer.stop()
+            self._impact_timer = None
+        if immediate:
+            ide.call_after_refresh(self._start_lineage_impact)
+        else:
+            self._impact_timer = ide.set_timer(0.22, self._start_lineage_impact)
+
+    def _start_lineage_impact(self) -> None:
+        self._impact_timer = None
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        self._impact_pending = True
+        if not self._impact_busy:
+            self._impact_busy = True
+            ide.run_worker(self._run_lineage_impact_loop(), exit_on_error=False)
+
+    async def _run_lineage_impact_loop(self) -> None:
+        try:
+            while self._impact_pending:
+                self._impact_pending = False
+                ide = self.ide
+                if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+                    return
+                home = ide._dbt_home
+                if not home:
+                    self.impact_report = None
+                    ide.lineage.set_impact_report(None)
+                    continue
+                mgr = self.manager_for(home)
+                if mgr is None:
+                    self.impact_report = None
+                    ide.lineage.set_impact_report(None)
+                    continue
+                if mgr.mode == DiffMode.GIT_DIFF and not self._git_diff_active(mgr):
+                    self.impact_report = None
+                    ide.lineage.set_impact_report(None)
+                    continue
+                drafts = self._live_drafts(home)
+                graph = ide.lineage.graph
+                index = graph.index if graph is not None else ide.dbt_authoring._index
+                dialect = ide.session.dialect
+
+                def compute() -> LineageImpactReport | None:
+                    mgr.refresh(drafts=drafts)
+                    report = analyze_lineage_diff(
+                        mgr,
+                        index=index,
+                        graph=graph,
+                        drafts=drafts,
+                        dialect=dialect,
+                    )
+                    if (
+                        mgr.mode == DiffMode.GIT_DIFF
+                        and not report.file_diffs
+                        and not report.node_impacts
+                        and not report.deleted_nodes
+                    ):
+                        return None
+                    return report
+
+                try:
+                    report = await asyncio.to_thread(compute)
+                except (ShadowGitError, DbtError):
+                    continue
+                if not ide.is_mounted or ide._closing or ide._dbt_home != home:
+                    continue
+                self.impact_report = report
+                ide.lineage.set_impact_report(report)
+                if path := self.current_path():
+                    self._apply_editor_overlay(mgr, path)
+        finally:
+            self._impact_busy = False
 
     def _reload_paths_into_editor(self, home: str, paths: tuple[str, ...]) -> None:
         if not paths:
@@ -977,15 +1203,15 @@ class DiffController:
                 self._active_hunks[(str(mgr.workspace), path)] = idx
                 row = max(0, (fdiff.hunks[idx].new_start or 1) - 1)
                 self.ide.editor.move_cursor((min(row, max(0, self.ide.editor.document.line_count - 1)), 0))
-                self.sync_editor()
+                self._apply_editor_overlay(mgr, path)
                 return
             if action == "accept-hunk" and path:
                 tr = mgr.accept_hunk(path, idx)
-                self._git_diff_visible.add(str(mgr.workspace))
+                self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide._set_status(tr.message)
             elif action == "accept-all":
                 tr = mgr.accept_all()
-                self._git_diff_visible.add(str(mgr.workspace))
+                self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide._set_status(tr.message)
             elif action == "revert-hunk" and path:
                 tr = mgr.revert_hunk(path, idx)
@@ -996,6 +1222,7 @@ class DiffController:
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
             elif action == "revert-git-hunk" and path:
+                self.ide._flush_workspace()
                 tr = mgr.revert_git_hunk(path, idx)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
@@ -1018,30 +1245,42 @@ class DiffController:
         except (ShadowGitError, DbtError) as exc:
             self.ide._set_status(str(exc))
             return
-        self.sync_editor()
         self.refresh_lineage_impact()
+        self.sync_editor()
 
     def refresh_lineage_impact(self) -> LineageImpactReport | None:
         mgr = self.active_manager()
-        if mgr is None:
+        home = self.ide._dbt_home
+        if mgr is None or not home:
             self.impact_report = None
             self.ide.lineage.set_impact_report(None)
             return None
-        if mgr.mode == DiffMode.GIT_DIFF and str(mgr.workspace) not in self._git_diff_visible:
+        if mgr.mode == DiffMode.GIT_DIFF and not self._git_diff_active(mgr):
             self.impact_report = None
             self.ide.lineage.set_impact_report(None)
             return None
+        drafts = self._live_drafts(home)
         graph = self.ide.lineage.graph
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         try:
-            mgr.refresh()
+            mgr.refresh(drafts=drafts)
             report = analyze_lineage_diff(
                 mgr,
                 index=index,
                 graph=graph,
+                drafts=drafts,
                 dialect=self.ide.session.dialect,
             )
         except (ShadowGitError, DbtError):
+            return None
+        if (
+            mgr.mode == DiffMode.GIT_DIFF
+            and not report.file_diffs
+            and not report.node_impacts
+            and not report.deleted_nodes
+        ):
+            self.impact_report = None
+            self.ide.lineage.set_impact_report(None)
             return None
         self.impact_report = report
         self.ide.lineage.set_impact_report(report)
@@ -1059,14 +1298,14 @@ class DiffController:
         default_base = mgr.comparison.base_ref if mgr.comparison else mgr.shadow.default_branch()
         default_target = mgr.comparison.target_ref if mgr.comparison else "HEAD"
         three_dot = mgr.comparison.three_dot if mgr.comparison else True
-        dirty_count = len(mgr.shadow.diff_working_tree())
+        dirty_count = len(mgr.shadow.diff_working_tree_with_drafts(self._live_drafts(self.ide._dbt_home)))
 
         def chosen(result: tuple[str, str, bool] | str | None) -> None:
             if result is None:
                 return
             if result == "clear":
                 mgr.exit_branch_compare()
-                self._git_diff_visible.discard(str(mgr.workspace))
+                self._git_diff_dismissed.add(str(mgr.workspace))
                 self.impact_report = None
                 self.ide.lineage.set_impact_report(None)
                 self.sync_editor()
@@ -1074,9 +1313,9 @@ class DiffController:
                 return
             if result == "local":
                 mgr.exit_branch_compare()
-                self._git_diff_visible.add(str(mgr.workspace))
-                self.sync_editor()
+                self._git_diff_dismissed.discard(str(mgr.workspace))
                 report = self.refresh_lineage_impact()
+                self.sync_editor()
                 summary = report.summary_text() if report else "No changes"
                 self.ide._set_status(f"Local Git Diff active · {summary}")
                 return
@@ -1086,8 +1325,8 @@ class DiffController:
             except ShadowGitError as exc:
                 self.ide._set_status(str(exc))
                 return
-            self.sync_editor()
             report = self.refresh_lineage_impact()
+            self.sync_editor()
             summary = report.summary_text() if report else f"{len(comp.files)} changed files"
             self.ide._set_status(f"Branch Compare {comp.label} (read-only) · {summary}")
 
@@ -1108,12 +1347,13 @@ class DiffController:
         if mgr is None or not home:
             self.ide._set_status("Open a dbt project to generate a dbt build selector.")
             return
+        drafts = self._live_drafts(home)
         graph = self.ide.lineage.graph
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         try:
-            mgr.refresh()
+            mgr.refresh(drafts=drafts)
             report = self.impact_report or analyze_lineage_diff(
-                mgr, index=index, graph=graph, dialect=self.ide.session.dialect
+                mgr, index=index, graph=graph, drafts=drafts, dialect=self.ide.session.dialect
             )
         except (ShadowGitError, DbtError) as exc:
             self.ide._set_status(str(exc))
@@ -1149,6 +1389,12 @@ class DiffController:
         )
 
     def cleanup(self) -> None:
+        if self._draft_timer is not None:
+            self._draft_timer.stop()
+            self._draft_timer = None
+        if self._impact_timer is not None:
+            self._impact_timer.stop()
+            self._impact_timer = None
         for mgr in self._managers.values():
             try:
                 mgr.cleanup()

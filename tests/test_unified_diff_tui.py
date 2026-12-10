@@ -305,3 +305,85 @@ def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path)
             await pilot.pause()
 
     asyncio.run(scenario())
+
+
+def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in_file(tmp_path):
+    """Editing a file in a Git repo must automatically indicate the changed model in Lineage
+    and display Git diffs (HEAD -> working tree) right inside the file without manual toggles."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            # Clean repo initially: no diff bar.
+            bar = app.query_one(UnifiedDiffBar)
+            assert not bar.display
+
+            # Open Lineage view and spawn the in-graph Edit window on stg_orders.
+            app.lineage.open_graph()
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+            stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+
+            # Manually edit the model (drop legacy_flag -> add net_amount).
+            edited = (
+                "select\n"
+                "  order_id,\n"
+                "  amount,\n"
+                "  amount * 0.9 as net_amount\n"
+                "from {{ source('raw', 'orders') }}\n"
+            )
+            app.editor.load_text(edited)
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            # 1) Git diffs MUST automatically appear inside the file (red previous line + green new line)!
+            assert bar.display
+            assert "GIT DIFF" in str(bar.query_one("#diff-mode-badge", Static).content)
+            rendered_editor = "\n".join(_rendered_lines(app.editor))
+            assert "legacy_flag" in rendered_editor and "net_amount" in rendered_editor
+            assert "−" in rendered_editor and "+" in rendered_editor
+
+            # 2) Close the floating in-graph editor and verify Lineage View indicates the changed model
+            #    AND downstream impacted models automatically!
+            app.lineage.close_graph_editor()
+            await pilot.pause(0.3)
+            badge = app.query_one("#lineage-diff-badge", Static)
+            assert badge.display
+            assert "GIT DIFF" in str(badge.content)
+            assert "modified" in str(badge.content)
+            report = app.lineage.impact_report
+            assert report is not None
+            assert report.impact_for(stg_key).status.value == "modified"
+            fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_revenue")
+            assert report.impact_for(fct_key).status.value == "downstream_impacted"
+            # Verify the rendered Lineage Canvas frame visually shows MODIFIED / [~] and IMPACTED / [!]!
+            frame = app.export_screenshot().replace("&#160;", " ")
+            assert "MODIFIED" in frame or "[~]" in frame
+            assert "IMPACTED" in frame or "[!]" in frame
+
+            # 3) "Show" read-only viewer in Lineage ALSO displays the Git diff lines!
+            app.lineage.show_node(stg_key)
+            await pilot.pause(0.2)
+            show_viewer = app.query_one("#lineage-show-code")
+            show_rendered = "\n".join(_rendered_lines(show_viewer))
+            assert "legacy_flag" in show_rendered and "net_amount" in show_rendered
+            app.lineage.close_show()
+
+            # 4) Revert Git Hunk restores HEAD and clears the diff + Lineage modified badge!
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.3)
+            await pilot.click("#diff-revert-git-hunk")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            assert "legacy_flag" in app.editor.text and "net_amount" not in app.editor.text
+            assert not bar.display
+
+    asyncio.run(scenario())
+

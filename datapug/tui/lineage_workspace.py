@@ -20,7 +20,7 @@ from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, layer_badge
 from datapug.dbt_run import _selector_literal, prepare_dbt_run
-from datapug.diff_state import DiffMode
+from datapug.diff_state import DiffMode, file_diff_to_inline_changes
 from datapug.lineage_diff import LineageImpactReport
 from datapug.sql import quote_identifier, relation_parts
 from .ai import ComposerArea
@@ -504,6 +504,7 @@ class LineageWorkspace:
             self.canvas.set_graph(graph, focus=focus)
             if self.selected and self.canvas.trace != self.trace:
                 self.canvas.show_trace(*self.selected, notify=False)
+            self.ide.diff_controller.request_lineage_impact(immediate=True)
 
     def open_graph(self, key: str = '') -> None:
         ide = self.ide
@@ -530,6 +531,7 @@ class LineageWorkspace:
                 self.canvas.show_trace(*self.selected, notify=False)
         ide.call_after_refresh(self.canvas.focus_view)
         ide.dbt_authoring.request()
+        ide.diff_controller.request_lineage_impact(immediate=True)
 
     def show_sql(self) -> None:
         if self.visible:
@@ -782,6 +784,8 @@ class LineageWorkspace:
         self.ide._sync_layout()
         self._place_floating(self.ide.query_one('#editor-window'), reset=True)
         self.ide.focus_raw_editor()
+        self.ide.diff_controller.sync_editor()
+        self.ide.diff_controller.schedule_draft_refresh(immediate=True)
         self.ide._set_status(f'Editing {node.path} in Lineage')
 
     def show_node(self, key: str) -> None:
@@ -815,8 +819,12 @@ class LineageWorkspace:
         self.graph_show_key = key
         popup = self.code_popup
         popup.show_code(key, node.display_name, node.path, text, dialect=self.ide.session.dialect, row=node.row)
+        viewer = popup.query_one('#lineage-show-code', QueryTextArea)
+        mgr = self.ide.diff_controller.active_manager()
+        fdiff = mgr.file_diff(node.path) if mgr is not None else None
+        viewer.set_inline_diff(file_diff_to_inline_changes(fdiff))
         self._place_floating(popup, width_ratio=0.66, height_ratio=0.72, reset=True)
-        popup.query_one('#lineage-show-code', QueryTextArea).focus()
+        viewer.focus()
         self.ide._set_status(f'Showing {node.path} (read-only)')
 
     def ai_prompt(self, key: str) -> None:
