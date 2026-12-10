@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -355,6 +356,8 @@ def test_sqlfmt_scope_respects_sqlite_dialect(tmp_path):
 def test_storage_windows_retry_revalidates_external_update(tmp_path, monkeypatch):
     store = _JSONStore(tmp_path, "meta", {"v": "initial"}, lambda d: dict(d))
     store._save({"v": "first"})
+    store_ok = _JSONStore(tmp_path / "ok", "meta", {"v": "initial"}, lambda d: dict(d))
+    store_ok._save({"v": "before"})
 
     external_bytes = (json.dumps({"v": "external"}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
@@ -370,6 +373,7 @@ def test_storage_windows_retry_revalidates_external_update(tmp_path, monkeypatch
             raise PermissionError("sharing violation")
         return real_replace(src, dst)
 
+    monkeypatch.setattr(_JSONStore, "_writer_lock", lambda self: nullcontext())
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setattr(os, "replace", racing_replace)
 
@@ -379,9 +383,6 @@ def test_storage_windows_retry_revalidates_external_update(tmp_path, monkeypatch
     assert store.path.read_bytes() == external_bytes
 
     # A transient PermissionError without destination changes still retries and succeeds.
-    store_ok = _JSONStore(tmp_path / "ok", "meta", {"v": "initial"}, lambda d: dict(d))
-    store_ok._save({"v": "before"})
-
     transient_calls = 0
 
     def transient_replace(src, dst):
