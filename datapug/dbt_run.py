@@ -1221,7 +1221,13 @@ async def _lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
 class _WindowsJob:
     """The parent owns this handle even if the dbt launcher has already exited."""
 
+    api: Any
+    handle: Any
+    assigned: bool = False
+
     def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import ctypes
         from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
 
@@ -1237,6 +1243,8 @@ class _WindowsJob:
         self.assigned = False
 
     def assign(self, pid: int) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import _winapi
         import ctypes
 
@@ -1249,12 +1257,16 @@ class _WindowsJob:
             _winapi.CloseHandle(handle)
 
     def terminate(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import ctypes
 
         if not self.api.TerminateJobObject(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def close(self) -> None:
+        if sys.platform != "win32":
+            return
         import _winapi
 
         _winapi.CloseHandle(self.handle)
