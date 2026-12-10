@@ -2473,6 +2473,25 @@ class AIPanel(Vertical):
         if self.manager.start(chat, target, text):
             self._set_input("")
 
+    def start_follow_up(self, prompt: str) -> None:
+        """Open the AI sidebar pre-filled with a hunk Follow Up draft."""
+        text = prompt.strip()
+        if not text or self.manager.closing:
+            return
+        self.target_changed()
+        if not self._set_visible(True, persist=True):
+            return
+        self._flush_chat()
+        target = self._editor_target()
+        chat = self.chat if (self.chat is not None and self.chat.matches_target(target)) else None
+        if chat is None:
+            chat = self.manager.for_target(target) or self.manager.create(target, visible=True)
+        self._show_chat(chat, target)
+        self._set_input(text)
+        if self._composer is not None:
+            self._composer.move_cursor(self._composer.document.end)
+            self._composer.focus()
+
     def action_close(self) -> None:
         if self._set_visible(False, persist=True) and self.chat is not None:
             self.chat.visible = False

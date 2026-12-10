@@ -133,6 +133,7 @@ def binding_catalog() -> list[BindingEntry]:
     """Collect widget bindings organized by pane state scope."""
     from .ai import AIDiagnosticsScreen, AIPanel, DeleteOptionList
     from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot
+    from .diff_view import BranchCompareScreen, DbtBuildSelectorScreen, LineageDiffPopup, OrphanedReviewScreen
     from .editor_tools import FindBar
     from .lineage_canvas import DagView, LineageCanvas
     from .lineage_inspector import DbtLineage
@@ -180,7 +181,11 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Copy page", CopyPageScreen.BINDINGS),
         ("menus", "Lineage actions", LineageActions.BINDINGS),
         ("menus", "Lineage AI prompt", LineageAIPromptScreen.BINDINGS),
+        ("menus", "Branch compare", BranchCompareScreen.BINDINGS),
+        ("menus", "dbt build selector", DbtBuildSelectorScreen.BINDINGS),
+        ("menus", "AI review recovery", OrphanedReviewScreen.BINDINGS),
         ("lineage", "Lineage code preview", LineageCodePopup.BINDINGS),
+        ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
         # 5. Global
         ("global", "Global", global_app_bindings),
         # Only what the framework still answers to: `IdeScreen` drops Textual's

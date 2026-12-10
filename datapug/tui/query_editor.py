@@ -294,6 +294,16 @@ class QueryTextArea(DraftTextArea):
             super().__init__()
             self.offset = offset
 
+    class LockedEditAttempted(Message):
+        def __init__(self, editor: QueryTextArea, reason: str) -> None:
+            super().__init__()
+            self.editor = editor
+            self.reason = reason
+
+        @property
+        def control(self) -> QueryTextArea:
+            return self.editor
+
     file_format = reactive("sql")
     dbt_template = False
     dialect = reactive("postgres")
@@ -313,6 +323,7 @@ class QueryTextArea(DraftTextArea):
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
         self._pending_patch: LinePatch | None = None
+        self._diff_lock_reason = ""
         self._selected_change: int | None = None
         self._pressed_hunk: LineHunk | None = None
         self._run_span: tuple[Location, Location, bool] | None = None
@@ -575,6 +586,15 @@ class QueryTextArea(DraftTextArea):
         self._inline_diff = changes
         if self._pending_patch is None:
             self._refresh_overlay()
+
+    @property
+    def diff_lock_reason(self) -> str:
+        return self._diff_lock_reason
+
+    def set_diff_lock(self, reason: str) -> None:
+        self._diff_lock_reason = reason
+        if self.is_mounted:
+            self.set_class(bool(reason), "diff-locked")
 
     def _refresh_overlay(self, *, rewrap: bool = False) -> None:
         wrapped = self.wrapped_document
@@ -989,20 +1009,39 @@ class QueryTextArea(DraftTextArea):
 
     def on_paste(self, event: events.Paste) -> None:
         self.dismiss_feedback_hover()
+        if self._diff_lock_reason:
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+
+    def action_cut(self) -> None:
+        if self._diff_lock_reason:
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+            return
+        super().action_cut()
 
     def action_undo(self) -> None:
+        if self._diff_lock_reason:
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+            return
         before = self.text
         super().action_undo()
         if before != self.text:
             self.user_edit_serial += 1
 
     def action_redo(self) -> None:
+        if self._diff_lock_reason:
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+            return
         before = self.text
         super().action_redo()
         if before != self.text:
             self.user_edit_serial += 1
 
     def _replace_via_keyboard(self, insert: str, start: Location, end: Location) -> EditResult | None:
+        if self._diff_lock_reason:
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+            return None
         result = super()._replace_via_keyboard(insert, start, end)
         if (result is not None and
                 result.replaced_text != self.document.get_text_range(min(start, end), result.end_location)):
@@ -1011,6 +1050,9 @@ class QueryTextArea(DraftTextArea):
         return result
 
     def _delete_via_keyboard(self, start: Location, end: Location) -> EditResult | None:
+        if self._diff_lock_reason:
+            self.post_message(self.LockedEditAttempted(self, self._diff_lock_reason))
+            return None
         result = super()._delete_via_keyboard(start, end)
         if result is not None and result.replaced_text:
             self.user_edit_serial += 1

@@ -529,12 +529,29 @@ DbtExplorer { height: 1fr; }
     min-width: 3;
     padding: 0;
 }
-LineageCodePopup {
+LineageCodePopup, LineageDiffPopup {
     layer: overlay;
     position: absolute;
     display: none;
     border: round $accent;
     background: $surface;
+}
+#lineage-diff-tabs {
+    height: 1fr;
+}
+#lineage-diff-columns-table {
+    height: 1fr;
+}
+#lineage-diff-columns-empty {
+    padding: 1;
+    color: $text-muted;
+}
+#lineage-diff-impact-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+#editor.diff-locked {
+    border-left: outer $warning;
 }
 #lineage-show-code {
     height: 1fr;

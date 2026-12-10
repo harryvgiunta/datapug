@@ -86,6 +86,7 @@ from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
+from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
 from .editing import CursorPosition, adjust_sql_indent
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
@@ -436,6 +437,7 @@ class DataPugApp(App):
         self._dbt_load_baseline: tuple[str, str] | None = None
         self.dbt_authoring = DbtAuthoring(self)
         self.lineage = LineageWorkspace(self)
+        self.diff_controller = DiffController(self)
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
@@ -620,6 +622,7 @@ class DataPugApp(App):
                             with Horizontal(id="editor-body"):
                                 with EditorPane(id="editor-pane"):
                                     yield FileReviewBar()
+                                    yield UnifiedDiffBar(id="diff-review-bar")
                                     yield CompletionTextArea(self._initial_document, dialect=self.session.source.dialect,
                                                              formatting_profile=self.session.formatting_profile,
                                                              show_line_numbers=True, id="editor")
@@ -637,6 +640,7 @@ class DataPugApp(App):
                             yield FnEditor(self, id="function-editor")
                         yield LineageCanvas(id="lineage-canvas")
                         yield LineageCodePopup(id="lineage-code-popup")
+                        yield LineageDiffPopup(id="lineage-diff-popup")
                     yield Static("No files open", id="editor-empty", markup=False)
                 with Horizontal(id="editor-context"):
                     yield Static("", id="dbt-destination", markup=False)
@@ -820,6 +824,7 @@ class DataPugApp(App):
         self._cancel_connection()
         self.session.clear_value_cache()
         self.ai_chats.shutdown()
+        self.diff_controller.cleanup()
         self._flush_workspace()
 
     def exit(self, *args, **kwargs) -> None:
@@ -834,6 +839,7 @@ class DataPugApp(App):
             self.function_editor.flush_draft()
         self._flush_workspace()
         self.ai_chats.shutdown()
+        self.diff_controller.cleanup()
         super().exit(*args, **kwargs)
 
     def save_workspace(self, **changes) -> bool:
@@ -1507,6 +1513,27 @@ class DataPugApp(App):
     def _apply_inline_file(self, event: ApplyFileButton.Requested) -> None:
         event.stop()
         self.pending_edits.apply(event.patch)
+
+    @on(UnifiedDiffBar.ActionRequested)
+    def _unified_diff_action(self, event: UnifiedDiffBar.ActionRequested) -> None:
+        event.stop()
+        self.diff_controller.handle_bar_action(event.action)
+
+    @on(QueryTextArea.LockedEditAttempted, "#editor")
+    def _locked_edit_attempted(self, event: QueryTextArea.LockedEditAttempted) -> None:
+        event.stop()
+        self._set_status(event.reason)
+        self.notify(event.reason, severity="warning", timeout=4)
+
+    @on(Button.Pressed, "#lineage-diff-close")
+    def _lineage_diff_close(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.lineage.close_diff_popup()
+
+    @on(Button.Pressed, "#lineage-diff-build")
+    def _lineage_diff_build(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.diff_controller.open_dbt_build_selector()
 
     def _apply_ai_document(self, proposal: AIProposal) -> str | None:
         if proposal.kind == "dbt":
@@ -3082,6 +3109,8 @@ class DataPugApp(App):
         if self._workspace_ready and not self._workspace_key.startswith("dbt:"):
             self._refresh_tree()
         self._sync_dbt_controls()
+        if self.session.dbt_enabled and self._dbt_home:
+            self.call_after_refresh(self.diff_controller.check_orphaned_on_open, self._dbt_home)
         self.workspace_layout.apply()
 
     @property
@@ -3304,6 +3333,8 @@ class DataPugApp(App):
                 yield "dbt-close-compiled", "Close compiled SQL", True, self._close_dbt_compile_view
             yield "dbt-reload-file", "Reload File from Disk", not busy, self.reload_dbt_file
             yield "dbt-file-diff", "Git Diff", True, self.action_dbt_diff
+            yield "dbt-branch-compare", "Branch / PR Compare…", True, self.diff_controller.open_branch_compare
+            yield "dbt-build-selector", "dbt Build Selector…", True, self.diff_controller.open_dbt_build_selector
             if self.inline_git and self._inline_git_target() is not None:
                 state = "on" if self.inline_git.enabled else "off"
                 yield "dbt-inline-toggle", f"Inline Git diff: {state}", True, self.action_inline_git_diff
@@ -3508,6 +3539,7 @@ class DataPugApp(App):
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
         self.pending_edits.sync()
+        self.diff_controller.sync_editor()
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:
         link = self._dbt_file
@@ -3531,11 +3563,15 @@ class DataPugApp(App):
     def _git_baseline_changed(self) -> None:
         if self.inline_git:
             self.inline_git.sync(force=True)
+        self.diff_controller.sync_editor(check_external=True)
+        self.diff_controller.refresh_lineage_impact()
 
     @on(GitStatusButton.SnapshotChanged)
     def _lineage_git_changed(self) -> None:
         if self._workspace_ready and self.session.dbt_enabled:
             self.dbt_authoring.request()
+            self.diff_controller.sync_editor(check_external=True)
+            self.diff_controller.refresh_lineage_impact()
 
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.
@@ -4553,7 +4589,16 @@ class DataPugApp(App):
             if read_file(project, draft.path) != draft.before:
                 raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
         receipts = written if written is not None else {} if workflow is not None else None
+        target_paths = tuple(draft.path for draft in proposal.dbt_drafts)
+        ai_prompt = ""
+        if chat is not None:
+            user_msgs = [m.get("content", "") for m in chat.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
+            ai_prompt = user_msgs[-1] if user_msgs else chat.title
+        if target_paths:
+            self.diff_controller.capture_before_ai(home, target_paths, prompt=ai_prompt)
         status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
+        if target_paths:
+            self.diff_controller.finish_ai_write(home, target_paths)
         if workflow is not None and isinstance(context, DbtAIContext) and receipts is not None:
             for path, contents in receipts.items():
                 context.record_publication(path, contents)

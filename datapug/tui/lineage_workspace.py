@@ -20,8 +20,11 @@ from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, layer_badge
 from datapug.dbt_run import _selector_literal, prepare_dbt_run
+from datapug.diff_state import DiffMode
+from datapug.lineage_diff import LineageImpactReport
 from datapug.sql import quote_identifier, relation_parts
 from .ai import ComposerArea
+from .diff_view import LineageDiffPopup
 from .lineage_canvas import LineageCanvas
 from .lineage_inspector import DbtLineage
 from .query_editor import QueryTextArea
@@ -166,9 +169,10 @@ class LineageActions(ModalScreen[str | None]):
     LineageActions.anchored OptionList { position: absolute; }
     """
 
-    def __init__(self, graph: LineageGraph, key: str, *, anchor: tuple[int, int] | None = None) -> None:
+    def __init__(self, graph: LineageGraph, key: str, *, anchor: tuple[int, int] | None = None,
+                 has_diff: bool = False) -> None:
         super().__init__()
-        self.graph, self.key, self._anchor = graph, key, anchor
+        self.graph, self.key, self._anchor, self._has_diff = graph, key, anchor, has_diff
 
     def compose(self) -> ComposeResult:
         node = self.graph.node(self.key)
@@ -181,6 +185,7 @@ class LineageActions(ModalScreen[str | None]):
             Option('Edit', id='edit', disabled=not has_file),
             Option('Show', id='show', disabled=not has_file),
             Option('AI: New Prompt', id='ai-prompt'),
+            Option('Inspect Diff / Impact', id='inspect-diff', disabled=not self._has_diff),
             None,
             Option('Run · model only', id='run', disabled=not runnable),
             Option('Run · + predecessors', id='run-up', disabled=not runnable),
@@ -332,6 +337,7 @@ class LineageWorkspace:
         self.is_open = self.visible = self.split = self.graph_edit = False
         self.graph_edit_key = ''
         self.graph_show_key = ''
+        self.impact_report: LineageImpactReport | None = None
         self._context: tuple | None = None
 
     @property
@@ -356,13 +362,32 @@ class LineageWorkspace:
         return (published is not None and current is not None and
                 (current == published or replace(current, graph_focus=published.graph_focus) == published))
 
+    def _base_screen(self):
+        stack = self.ide.screen_stack
+        return stack[0] if stack else self.ide.screen
+
     @property
     def canvas(self) -> LineageCanvas:
-        return self.ide.query_one(LineageCanvas)
+        return self._base_screen().query_one(LineageCanvas)
 
     @property
     def code_popup(self) -> LineageCodePopup:
-        return self.ide.query_one(LineageCodePopup)
+        return self._base_screen().query_one(LineageCodePopup)
+
+    @property
+    def diff_popup(self) -> LineageDiffPopup:
+        return self._base_screen().query_one(LineageDiffPopup)
+
+    def set_impact_report(self, report: LineageImpactReport | None) -> None:
+        self.impact_report = report
+        if not self.ide.is_mounted or not self.ide._workspace_ready or self.ide._closing:
+            return
+        try:
+            self.canvas.set_impact_report(report)
+            if report is None and self.diff_popup.display:
+                self.diff_popup.close_popup()
+        except Exception:
+            pass
 
     def reset(self) -> None:
         self.graph = None
@@ -374,6 +399,7 @@ class LineageWorkspace:
         self.canvas.clear()
         if self.ide.is_mounted:
             self.code_popup.close_popup()
+            self.diff_popup.close_popup()
             self._clear_floating_styles(self.ide.query_one('#editor-window'))
 
     @staticmethod
@@ -412,6 +438,8 @@ class LineageWorkspace:
             self._place_floating(self.ide.query_one('#editor-window'), reset=False)
         if self.code_popup.display:
             self._place_floating(self.code_popup, width_ratio=0.66, height_ratio=0.72, reset=False)
+        if self.diff_popup.display:
+            self._place_floating(self.diff_popup, width_ratio=0.76, height_ratio=0.80, reset=False)
 
     def sync(self) -> None:
         context = self.context()
@@ -434,6 +462,8 @@ class LineageWorkspace:
             if self.code_popup.display:
                 self.code_popup.close_popup()
                 self.graph_show_key = ''
+            if self.diff_popup.display:
+                self.diff_popup.close_popup()
         tab = self.ide.query_one('#lineage-tab')
         tab.display = self.is_open and not self.ide.function_mode
         tab.set_class(self.visible, 'active-lineage-tab')
@@ -489,6 +519,7 @@ class LineageWorkspace:
         self.split = self.graph_edit = False
         self.graph_edit_key = ''
         self.code_popup.close_popup()
+        self.diff_popup.close_popup()
         self.graph_show_key = ''
         ide.palette.close()
         ide.workspace_layout.show_editor()
@@ -505,12 +536,14 @@ class LineageWorkspace:
             self.visible = self.split = self.graph_edit = False
             self.graph_edit_key = self.graph_show_key = ''
             self.code_popup.close_popup()
+            self.diff_popup.close_popup()
             self.ide._sync_layout()
 
     def close(self) -> None:
         self.is_open = self.visible = self.split = self.graph_edit = False
         self.requested_focus = self.graph_edit_key = self.graph_show_key = ''
         self.code_popup.close_popup()
+        self.diff_popup.close_popup()
         self.ide._sync_layout()
         self.ide._focus_editor()
 
@@ -539,6 +572,41 @@ class LineageWorkspace:
             self.graph_show_key = ''
             if self.visible:
                 self.canvas.focus_view()
+
+    def close_diff_popup(self) -> None:
+        if self.diff_popup.display:
+            self.diff_popup.close_popup()
+            if self.visible:
+                self.canvas.focus_view()
+
+    def inspect_node_diff(self, key: str = '') -> None:
+        """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""
+        report = self.impact_report or self.ide.diff_controller.refresh_lineage_impact()
+        if report is None:
+            self.ide._set_status('No active Git diff or Branch Compare overlay. Click Compare first.')
+            return
+        impact = report.impact_for(key) if key else None
+        if impact is None and key and self.graph and key in self.graph.nodes:
+            node = self.graph.node(key)
+            for candidate in (*report.node_impacts.values(), *report.deleted_nodes):
+                if candidate.path and candidate.path == node.path:
+                    impact = candidate
+                    break
+        if self.graph_edit:
+            if not self.ide._finish_yaml_edit():
+                return
+            self.graph_edit = False
+            self.graph_edit_key = ''
+            self.ide._sync_layout()
+        if self.code_popup.display:
+            self.code_popup.close_popup()
+            self.graph_show_key = ''
+        popup = self.diff_popup
+        popup.show_impact(report, impact)
+        self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
+        popup.focus()
+        target_name = impact.name if impact else report.label
+        self.ide._set_status(f'Inspecting diff for {target_name} ({report.mode.value})')
 
     def _match_schema_node(self, dataset: str) -> str:
         """Resolve an Explorer Schema table name to its matching LineageGraph node key."""
@@ -662,6 +730,10 @@ class LineageWorkspace:
             return
         graph = self.graph
         assert graph is not None
+        if (self.impact_report is not None and self.impact_report.mode == DiffMode.BRANCH_COMPARE
+                and not split and self.impact_report.impact_for(key) is not None):
+            self.inspect_node_diff(key)
+            return
         node = graph.node(key)
         if not node.path:
             if node.relation and (dataset := self._match_catalog_dataset(node.relation, graph.index.dialect)):
@@ -694,6 +766,7 @@ class LineageWorkspace:
             return
         home, workspace = self.ide._dbt_home, self.ide._workspace_key
         self.code_popup.close_popup()
+        self.diff_popup.close_popup()
         self.graph_show_key = ''
         self.ide.open_dbt_file(home, node.path, row=node.row, keep_lineage=True, focus_editor=False)
         link = self.ide._dbt_file
@@ -784,7 +857,10 @@ class LineageWorkspace:
             if action and self.graph is graph and self._context == context and self.current:
                 self.perform(key, action)
 
-        self.ide.push_screen(LineageActions(graph, key, anchor=anchor), selected)
+        self.ide.push_screen(
+            LineageActions(graph, key, anchor=anchor, has_diff=self.impact_report is not None),
+            selected,
+        )
 
     def reference(self, key: str) -> str:
         assert self.graph is not None
@@ -799,6 +875,15 @@ class LineageWorkspace:
         return f'ref({args})'
 
     def perform(self, key: str, action: str) -> None:
+        if action == 'compare':
+            self.ide.diff_controller.open_branch_compare()
+            return
+        if action == 'build-selector':
+            self.ide.diff_controller.open_dbt_build_selector()
+            return
+        if action == 'inspect-diff':
+            self.inspect_node_diff(key)
+            return
         if not self.current:
             return
         if action == 'edit':

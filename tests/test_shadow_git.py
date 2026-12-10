@@ -1,0 +1,362 @@
+"""Comprehensive tests for ShadowGit plumbing ledger and Git state isolation."""
+from __future__ import annotations
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from datapug.diff_state import DiffMode, DiffStateManager, file_diff_to_inline_changes
+from datapug.shadow_git import AI_BASE_REF, ShadowGit, ShadowGitError
+
+
+def _run_git(cwd: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_AUTHOR_NAME="Test Author",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test Author",
+        GIT_COMMITTER_EMAIL="test@example.com",
+    )
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    return proc.stdout
+
+
+def _init_repo(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "config", "core.autocrlf", "false")
+    return root
+
+
+def _snapshot_real_git(root: Path) -> tuple[str, str, bytes, int]:
+    index_path = root / ".git" / "index"
+    index_bytes = index_path.read_bytes() if index_path.exists() else b""
+    index_mtime = index_path.stat().st_mtime_ns if index_path.exists() else 0
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=root, env=env, capture_output=True, check=True, text=True
+    ).stdout
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, env=env, capture_output=True, check=True, text=True
+    ).stdout.strip()
+    return status, head, index_bytes, index_mtime
+
+
+def test_shadow_git_never_touches_real_git_state(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / "models").mkdir()
+    target = repo / "models" / "stg_orders.sql"
+    unrelated = repo / "models" / "human.sql"
+    target.write_text("select\n  1 as id,\n  2 as amount\n", encoding="utf-8")
+    unrelated.write_text("select 10 as x\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "init")
+
+    # Add a failing pre-commit/post-checkout hook to guarantee hooks never execute.
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+
+    # Prior uncommitted human edits in both staged and unstaged state.
+    unrelated.write_text("select 99 as x\n", encoding="utf-8")
+    _run_git(repo, "add", "models/human.sql")
+    target.write_text("select\n  1 as id,\n  2 as amount,\n  3 as human_col\n", encoding="utf-8")
+
+    before_state = _snapshot_real_git(repo)
+
+    sg = ShadowGit(repo, cache_dir=cache)
+    assert sg.is_real_git
+    sg.snapshot_before_ai(["models/stg_orders.sql"], prompt="Add status column")
+    assert _snapshot_real_git(repo) == before_state
+
+    # Simulate AI writing to target.
+    target.write_text("select\n  1 as id,\n  2 as amount,\n  3 as human_col,\n  'open' as status\n", encoding="utf-8")
+    sg.record_after_ai(["models/stg_orders.sql"])
+    diffs = sg.diff_ai_review()
+    assert len(diffs) == 1 and diffs[0].path == "models/stg_orders.sql"
+    # Real git index & HEAD still untouched!
+    assert _snapshot_real_git(repo)[1:] == before_state[1:]
+
+    # Revert AI change -> restores exact pre-AI state WITH prior human_col intact!
+    sg.revert_file("models/stg_orders.sql")
+    assert target.read_text(encoding="utf-8") == "select\n  1 as id,\n  2 as amount,\n  3 as human_col\n"
+    assert _snapshot_real_git(repo) == before_state
+    assert sg.ai_base_commit() is None
+
+
+def test_accept_and_revert_individual_hunks_and_new_deleted_files(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / "models").mkdir()
+    mod = repo / "models" / "orders.sql"
+    gone = repo / "models" / "legacy.sql"
+    lines = [f"  col_{i}," for i in range(1, 25)]
+    base_text = "select\n" + "\n".join(lines) + "\nfrom raw.orders\n"
+    mod.write_text(base_text, encoding="utf-8")
+    gone.write_text("select * from raw.legacy\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "initial")
+
+    # Pre-AI uncommitted human edit in middle of orders.sql.
+    human_text = base_text.replace("  col_12,", "  col_12 as human_mid,")
+    mod.write_text(human_text, encoding="utf-8")
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    state.begin_ai_turn(
+        ["models/orders.sql", "models/new_model.sql", "models/legacy.sql"],
+        prompt="Refactor orders and remove legacy",
+    )
+
+    # AI makes two separated hunks in orders.sql, creates new_model.sql, deletes legacy.sql.
+    ai_text = human_text.replace("  col_2,", "  col_2 as ai_top,").replace("  col_23,", "  col_23 as ai_bottom,")
+    mod.write_text(ai_text, encoding="utf-8")
+    (repo / "models" / "new_model.sql").write_text("select 1 as fresh\n", encoding="utf-8")
+    gone.unlink()
+
+    diffs = state.finish_ai_turn(["models/orders.sql", "models/new_model.sql", "models/legacy.sql"])
+    assert state.mode == DiffMode.AI_REVIEW
+    assert state.is_locked("models/orders.sql")
+    assert state.is_locked("models/new_model.sql")
+    assert state.is_locked("models/legacy.sql")
+    assert len(diffs["models/orders.sql"].hunks) == 2
+    assert diffs["models/new_model.sql"].status == "added"
+    assert diffs["models/legacy.sql"].status == "deleted"
+
+    # Follow-up turn keeps refs/ide/ai-base fixed for already-tracked files!
+    base_oid = state.shadow.ai_base_commit()
+    state.begin_ai_turn(["models/orders.sql"], prompt="Tweak bottom alias")
+    assert state.shadow.ai_base_commit() == base_oid
+
+    # Revert individual hunk 0 (top) in orders.sql -> hunk 1 (bottom) remains, human_mid untouched!
+    tr1 = state.revert_hunk("models/orders.sql", 0)
+    assert not tr1.unlocked
+    current = mod.read_text(encoding="utf-8")
+    assert "col_2," in current and "ai_top" not in current
+    assert "human_mid" in current and "ai_bottom" in current
+    assert len(state.file_diff("models/orders.sql").hunks) == 1
+
+    # Revert AI-created file -> deletes from disk.
+    state.revert_file("models/new_model.sql")
+    assert not (repo / "models" / "new_model.sql").exists()
+
+    # Revert AI-deleted file -> restores exact content from refs/ide/ai-base.
+    state.revert_file("models/legacy.sql")
+    assert gone.read_text(encoding="utf-8") == "select * from raw.legacy\n"
+
+    # Accept the remaining hunk in orders.sql -> immediately unlocks & transitions to GIT_DIFF!
+    tr_final = state.accept_hunk("models/orders.sql", 0)
+    assert tr_final.unlocked
+    assert tr_final.transitioned_to_git_diff
+    assert state.mode == DiffMode.GIT_DIFF
+    assert state.is_editable("models/orders.sql")
+    assert state.shadow.ai_base_commit() is None
+    # Native GIT_DIFF now shows HEAD..working_tree (both human_mid and accepted ai_bottom!).
+    git_diff = state.file_diff("models/orders.sql")
+    assert git_diff is not None
+    diff_added = [ln.text for h in git_diff.hunks for ln in h.lines if ln.kind == "added"]
+    assert any("human_mid" in text for text in diff_added)
+    assert any("ai_bottom" in text for text in diff_added)
+
+
+def test_non_git_workspace_supports_full_ai_review_without_creating_dot_git(tmp_path):
+    folder = tmp_path / "plain_folder"
+    folder.mkdir()
+    cache = tmp_path / "cache"
+    doc = folder / "query.sql"
+    doc.write_text("select 1 as a\nselect 2 as b\n", encoding="utf-8")
+    removed = folder / "drop_me.sql"
+    removed.write_text("select 'keep'\n", encoding="utf-8")
+
+    state = DiffStateManager(folder, cache_dir=cache)
+    assert not state.is_real_git
+    assert not (folder / ".git").exists()
+
+    state.begin_ai_turn(["query.sql", "created.sql", "drop_me.sql"], prompt="Edit plain folder")
+    assert not (folder / ".git").exists()
+
+    doc.write_text("select 10 as a\nselect 2 as b\n", encoding="utf-8")
+    (folder / "created.sql").write_text("select 99\n", encoding="utf-8")
+    removed.unlink()
+    diffs = state.finish_ai_turn(["query.sql", "created.sql", "drop_me.sql"])
+    assert not (folder / ".git").exists()
+    assert state.mode == DiffMode.AI_REVIEW
+    assert set(diffs.keys()) == {"query.sql", "created.sql", "drop_me.sql"}
+
+    # Revert new + deleted, accept modified.
+    state.revert_file("created.sql")
+    assert not (folder / "created.sql").exists()
+    state.revert_file("drop_me.sql")
+    assert removed.read_text(encoding="utf-8") == "select 'keep'\n"
+    tr = state.accept_file("query.sql")
+    assert tr.transitioned_to_git_diff
+    assert state.is_editable("query.sql")
+    assert not (folder / ".git").exists()
+
+
+def test_external_disk_edit_during_ai_review_warns_and_rediffs(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    f = repo / "model.sql"
+    f.write_text("select 1\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "init")
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    state.begin_ai_turn(["model.sql"], prompt="Update query")
+    f.write_text("select 2\n", encoding="utf-8")
+    state.finish_ai_turn(["model.sql"])
+    assert not state.external_warnings
+
+    # External formatter modifies locked file on disk.
+    f.write_text("SELECT 2\n  -- formatted externally\n", encoding="utf-8")
+    changed = state.check_external_edits()
+    assert "model.sql" in changed
+    assert changed["model.sql"].externally_modified
+    assert "model.sql" in state.external_warnings
+    # Re-diffed cleanly against refs/ide/ai-base so revert still restores original!
+    state.revert_file("model.sql")
+    assert f.read_text(encoding="utf-8") == "select 1\n"
+
+
+def test_gitignore_binary_files_renames_and_crash_recovery(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / ".gitignore").write_text("*.secret\n", encoding="utf-8")
+    (repo / "keep.sql").write_text("select 1\n", encoding="utf-8")
+    (repo / "old_name.sql").write_text("select 'rename me' as col\n" * 4, encoding="utf-8")
+    (repo / "blob.bin").write_bytes(b"\x00\x01\x02PNG\x00data")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "init")
+
+    # Binary file modified by AI -> file-level Accept/Revert, no inline hunks.
+    state = DiffStateManager(repo, cache_dir=cache)
+    (repo / "ignored.secret").write_text("should be skipped\n", encoding="utf-8")
+    state.begin_ai_turn(["ignored.secret", "blob.bin", "keep.sql"], prompt="Update assets")
+    (repo / "blob.bin").write_bytes(b"\x00\x09\x08NEW\x00bin")
+    (repo / "keep.sql").write_text("select 42\n", encoding="utf-8")
+    diffs = state.finish_ai_turn(["ignored.secret", "blob.bin", "keep.sql"])
+    assert "ignored.secret" not in diffs
+    assert diffs["blob.bin"].binary and diffs["blob.bin"].hunks == ()
+    assert "keep.sql" in diffs
+
+    # Simulate crash & fresh restart: detect orphaned refs/ide/ai-base!
+    restarted = DiffStateManager(repo, cache_dir=cache)
+    orphan = restarted.detect_orphaned_review()
+    assert orphan is not None
+    assert set(orphan.paths) == {"blob.bin", "keep.sql"}
+    assert orphan.prompt == "Update assets"
+    restarted.resume_orphaned_review()
+    assert restarted.mode == DiffMode.AI_REVIEW
+    # Revert binary file restores exact bytes.
+    restarted.revert_file("blob.bin")
+    assert (repo / "blob.bin").read_bytes() == b"\x00\x01\x02PNG\x00data"
+    restarted.accept_all()
+    restarted.cleanup()
+    assert not restarted.shadow.temp_index.exists()
+    assert not restarted.shadow.read_index.exists()
+
+    # Rename detection in GIT_DIFF and BRANCH_COMPARE.
+    _run_git(repo, "checkout", "-b", "feature")
+    (repo / "old_name.sql").unlink()
+    (repo / "new_name.sql").write_text("select 'rename me' as col\n" * 4, encoding="utf-8")
+    _run_git(repo, "add", "old_name.sql", "new_name.sql")
+    _run_git(repo, "commit", "-m", "rename")
+
+    # Make dirty uncommitted edits in working tree BEFORE running BRANCH_COMPARE!
+    (repo / "keep.sql").write_text("select 'dirty local edit'\n", encoding="utf-8")
+    before = _snapshot_real_git(repo)
+    comp = restarted.enter_branch_compare("main", "feature", three_dot=True)
+    assert comp.label == "main...feature"
+    assert restarted.mode == DiffMode.BRANCH_COMPARE
+    assert not restarted.is_editable("new_name.sql")
+    # Dirty local edit in keep.sql MUST NOT leak into BRANCH_COMPARE!
+    assert {f.path for f in comp.files} == {"new_name.sql"}
+    assert comp.files[0].status == "renamed"
+    assert comp.files[0].old_path == "old_name.sql"
+    # Working tree and git state completely untouched!
+    assert _snapshot_real_git(repo) == before
+    assert (repo / "keep.sql").read_text(encoding="utf-8") == "select 'dirty local edit'\n"
+
+
+def test_branch_compare_three_dot_vs_two_dot_and_inline_projection(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / "shared.sql").write_text("select 1\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "base")
+
+    # Feature branch changes feature.sql.
+    _run_git(repo, "checkout", "-b", "pr-branch")
+    (repo / "feature.sql").write_text("select 'pr'\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "pr work")
+
+    # Main advances independently with main_only.sql.
+    _run_git(repo, "checkout", "main")
+    (repo / "main_only.sql").write_text("select 'main'\n", encoding="utf-8")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "main work")
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    # 3-dot merge-base (GitHub PR style): shows ONLY feature.sql introduced by pr-branch!
+    three = state.enter_branch_compare("main", "pr-branch", three_dot=True)
+    assert [f.path for f in three.files] == ["feature.sql"]
+    assert three.label == "main...pr-branch"
+
+    # 2-dot direct tree diff: shows BOTH feature.sql and deleted main_only.sql!
+    two = state.enter_branch_compare("main", "pr-branch", three_dot=False)
+    assert {f.path for f in two.files} == {"feature.sql", "main_only.sql"}
+    assert two.label == "main..pr-branch"
+
+    # Inline projection maps hunks cleanly to added/removed lines.
+    proj = file_diff_to_inline_changes(three.files[0])
+    assert proj is not None and proj.added == frozenset({0})
+
+
+def test_revert_git_hunk_and_subdirectory_dbt_project_prefix(tmp_path):
+    repo = _init_repo(tmp_path / "monorepo")
+    cache = tmp_path / "cache"
+    dbt_dir = repo / "analytics"
+    (dbt_dir / "models").mkdir(parents=True)
+    m = dbt_dir / "models" / "stg.sql"
+    base = "select\n" + "\n".join(f"  c{i}," for i in range(1, 20)) + "\nfrom src\n"
+    m.write_text(base, encoding="utf-8", newline="\n")
+    (repo / "README.md").write_text("root readme\n", encoding="utf-8", newline="\n")
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "monorepo init")
+
+    state = DiffStateManager(dbt_dir, cache_dir=cache)
+    assert state.shadow.project_prefix == "analytics/"
+
+    # Modify two hunks in subdirectory dbt model via AI, then accept all and revert one Git hunk!
+    state.begin_ai_turn(["models/stg.sql"], prompt="Edit nested dbt project")
+    edited = base.replace("  c2,", "  c2 as two,").replace("  c18,", "  c18 as eighteen,")
+    m.write_text(edited, encoding="utf-8", newline="\n")
+    diffs = state.finish_ai_turn(["models/stg.sql"])
+    assert "models/stg.sql" in diffs and len(diffs["models/stg.sql"].hunks) == 2
+
+    # Accept hunk 0 -> 1 hunk remains; accept remaining -> transitions to GIT_DIFF.
+    tr0 = state.accept_hunk("models/stg.sql", 0)
+    assert not tr0.unlocked and len(state.file_diff("models/stg.sql").hunks) == 1
+    tr1 = state.accept_hunk("models/stg.sql", 0)
+    assert tr1.unlocked and tr1.transitioned_to_git_diff
+    assert state.mode == DiffMode.GIT_DIFF
+    assert "README.md" not in state.all_diffs()
+
+    # Revert Git hunk 0 in GIT_DIFF mode -> restores c2 while keeping c18 as eighteen!
+    state.revert_git_hunk("models/stg.sql", 0)
+    after = m.read_text(encoding="utf-8")
+    assert "  c2," in after and "c2 as two" not in after
+    assert "c18 as eighteen" in after
+

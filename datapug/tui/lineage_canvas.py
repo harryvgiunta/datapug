@@ -24,6 +24,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
+from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 
 
@@ -252,7 +253,8 @@ class DagView(Widget, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
-                         'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test'}
+                         'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
+                         'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted'}
     DEFAULT_CSS = """
     DagView { height: 1fr; min-height: 3; background: $surface; }
     DagView .dag-card { color: $text; background: $surface; }
@@ -271,6 +273,10 @@ class DagView(Widget, can_focus=True):
     DagView .dag-intermediate { color: $secondary; }
     DagView .dag-mart { color: $warning; }
     DagView .dag-test { color: $warning; }
+    DagView .dag-diff-added { color: #22c55e; text-style: bold; }
+    DagView .dag-diff-modified { color: #f59e0b; text-style: bold; }
+    DagView .dag-diff-deleted { color: #ef4444; text-style: bold; }
+    DagView .dag-diff-impacted { color: #c084fc; text-style: bold; }
     """
     BINDINGS = [
         Binding('left,h', 'navigate(-1,0)', 'Upstream', show=False, id='lineage_nav_left'),
@@ -608,7 +614,7 @@ class DagView(Widget, can_focus=True):
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
         frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
-                     self.canvas._layout_revision)
+                     self.canvas._layout_revision, id(self.canvas.impact_report))
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -756,13 +762,26 @@ class DagView(Widget, can_focus=True):
             style = self.get_component_rich_style('dag-muted') if muted else base
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
+            impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            if impact is not None and not muted:
+                diff_cls = {
+                    NodeDiffStatus.ADDED: 'dag-diff-added',
+                    NodeDiffStatus.MODIFIED: 'dag-diff-modified',
+                    NodeDiffStatus.DELETED: 'dag-diff-deleted',
+                    NodeDiffStatus.DOWNSTREAM_IMPACTED: 'dag-diff-impacted',
+                }.get(impact.status)
+                if diff_cls:
+                    accent = self.get_component_rich_style(diff_cls)
             if muted:
                 accent = style
             if key == self.canvas.focused_key:
                 accent = self.get_component_rich_style('dag-focus')
             for row in range(max(0, y), min(height, y + h)):
                 text(x, row, ' ' * w, style, w)
-            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '')
+            impact_mark = ''
+            if impact is not None and impact.badge:
+                impact_mark = f' {impact.badge}' + ('!COL' if impact.has_breaking_column_change else '')
+            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + impact_mark
             label = node.display_name + marks
             if h < 3:
                 if w >= 8:
@@ -813,16 +832,33 @@ class DagView(Widget, can_focus=True):
                     text(x + w - 3, header, '⋮', accent, 1)
             elif self.zoom >= 0.8:
                 if node.columns:
+                    col_diff_map = (
+                        {c.name.casefold(): c for c in impact.column_diffs}
+                        if impact is not None and impact.column_diffs
+                        else {}
+                    )
                     for position, column in enumerate(node.columns):
                         row = self._port_row(box, position + 1.5)
                         if row <= y or row >= y + h - 1:
                             continue
                         selected = key == self.canvas.focused_key and column.name == self.canvas.selected_column
                         active = trace and (key, column.name) in trace.columns
+                        cdiff = col_diff_map.get(column.name.casefold())
+                        prefix = ''
                         column_style = trace_style if active or selected else style
+                        if cdiff is not None and not (active or selected):
+                            if cdiff.status == 'added':
+                                prefix = '+ '
+                                column_style = self.get_component_rich_style('dag-diff-added')
+                            elif cdiff.status in {'removed', 'renamed'}:
+                                prefix = '- ' if cdiff.status == 'removed' else '~ '
+                                column_style = self.get_component_rich_style('dag-diff-deleted')
+                            elif cdiff.status in {'type_changed', 'docs_or_tests_changed'}:
+                                prefix = '~ '
+                                column_style = self.get_component_rich_style('dag-diff-modified')
                         suffix = compact_type(column.type)
                         name_width = max(0, available - cell_len(suffix) - 1)
-                        value = _ellipsis(column.name, name_width)
+                        value = _ellipsis(prefix + column.name, name_width)
                         value += ' ' * max(1, available - cell_len(value) - cell_len(suffix)) + suffix
                         text(x + 2, row, value, column_style, available)
                 elif y + 1 < y + h - 1:
@@ -848,10 +884,30 @@ class LineageCanvas(Vertical):
     DEFAULT_CSS = """
     LineageCanvas { height: 1fr; min-width: 0; }
     #lineage-toolbar { height: 3; overflow-x: auto; }
-    #lineage-selector { width: 30; min-width: 18; }
+    #lineage-selector { width: 24; min-width: 16; }
     #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
     #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
     #lineage-selector-results { height: auto; max-height: 8; }
+    #lineage-diff-bar {
+        display: none;
+        height: 1;
+        width: 100%;
+        background: $accent 20%;
+    }
+    #lineage-diff-bar.mode-git { background: $success 16%; }
+    #lineage-diff-bar.mode-ai { background: $warning 20%; }
+    #lineage-diff-badge {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        color: $accent;
+        text-style: bold;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #lineage-diff-bar.mode-git #lineage-diff-badge { color: $success; }
+    #lineage-diff-bar.mode-ai #lineage-diff-badge { color: $warning; }
+    #lineage-diff-bar Button { width: auto; min-width: 0; height: 1; margin: 0 0 0 1; }
     #lineage-status { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
     #lineage-status.error { color: $error; }
     #lineage-search { height: 3; }
@@ -907,6 +963,7 @@ class LineageCanvas(Vertical):
         self._search_matches: list[_ProjectMatch] = []
         self._selector_matches: list[_ProjectMatch] = []
         self._selector_navigated = False
+        self.impact_report: LineageImpactReport | None = None
         self.view = DagView(self)
         self.hops = _HopBar(self)
 
@@ -915,10 +972,19 @@ class LineageCanvas(Vertical):
             yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
             for name, label in [('tests', 'Tests Off'), ('sources', 'Sources On'),
                                 ('exposures', 'Exposures On'), ('columns', 'Columns Off'),
-                                ('fit', 'Fit View'), ('actions', 'Actions')]:
+                                ('fit', 'Fit View'), ('actions', 'Actions'),
+                                ('compare', 'Compare')]:
                 yield Button(label, id='lineage-' + name, compact=True)
             yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
                          tooltip='Close Lineage (Esc / Ctrl+W)')
+        with Horizontal(id='lineage-diff-bar'):
+            yield Static('', id='lineage-diff-badge', markup=False)
+            yield Button('Inspect Diff', id='lineage-inspect-diff', compact=True,
+                         tooltip='Inspect code, column, and source diffs for the selected node')
+            yield Button('dbt Build', id='lineage-build-selector', variant='primary', compact=True,
+                         tooltip='Generate dbt build --select command for impacted nodes')
+            yield Button('Switch Refs', id='lineage-compare-switch', compact=True,
+                         tooltip='Switch compared branches or local diff mode')
         yield OptionList(id='lineage-selector-results')
         yield _SearchInput(placeholder='Search sources, models, tests, columns…', id='lineage-search')
         yield OptionList(id='lineage-search-results')
@@ -948,13 +1014,41 @@ class LineageCanvas(Vertical):
         for name in ('tests', 'sources', 'exposures', 'columns'):
             self.query_one('#lineage-' + name, Button).label = f'{name.title()} {"On" if getattr(self, name) else "Off"}'
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
-            if control.id == 'lineage-close':
+            if control.id in {'lineage-close', 'lineage-compare'}:
                 control.disabled = False
             else:
                 control.disabled = self.graph is None
         self.query_one('#lineage-actions', Button).disabled = not self.graph or not self.focused_key
         self.query_one('#lineage-hop-controls').display = self.trace is not None
+        self._sync_diff_badge()
         self.update_status()
+
+    def set_impact_report(self, report: LineageImpactReport | None) -> None:
+        self.impact_report = report
+        self.view.invalidate()
+        self._sync_controls()
+
+    def _sync_diff_badge(self) -> None:
+        if not self.is_mounted:
+            return
+        bar = self.query_one('#lineage-diff-bar')
+        badge = self.query_one('#lineage-diff-badge', Static)
+        report = self.impact_report
+        if report is None:
+            bar.display = False
+            bar.remove_class('mode-git', 'mode-ai')
+            return
+        bar.display = True
+        bar.set_class(report.mode.value == 'GIT_DIFF', 'mode-git')
+        bar.set_class(report.mode.value == 'AI_REVIEW', 'mode-ai')
+        prefix = (
+            f'BRANCH COMPARE · {report.label} (Read-only)'
+            if report.mode.value == 'BRANCH_COMPARE'
+            else f'AI REVIEW · {report.label} (Locked)'
+            if report.mode.value == 'AI_REVIEW'
+            else f'GIT DIFF · {report.label}'
+        )
+        badge.update(f'{prefix} · {report.summary_text()}')
 
     def update_status(self, error: str = '') -> None:
         if not self.is_mounted:
@@ -1403,6 +1497,11 @@ class LineageCanvas(Vertical):
         if name == 'close':
             event.stop()
             self.action_close()
+            return
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector'}:
+            event.stop()
+            action = 'compare' if name == 'compare-switch' else name
+            self.post_message(self.ActionRequested(self.focused_key, action))
             return
         if name not in {'tests', 'sources', 'exposures', 'columns', 'fit', 'actions', 'hop-prev', 'hop-next'}:
             return
