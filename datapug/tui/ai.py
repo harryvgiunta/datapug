@@ -2455,6 +2455,24 @@ class AIPanel(Vertical):
         self._flush_chat()
         self._show_chat(self.manager.create(target, visible=True), target)
 
+    def start_new_prompt(self, prompt: str) -> None:
+        """Open a fresh AI chat for the current target and submit the user's prompt."""
+        text = prompt.strip()
+        if not text or self.manager.closing:
+            return
+        self.target_changed()
+        if not self._set_visible(True, persist=True):
+            return
+        self._flush_chat()
+        target = self._editor_target()
+        chat = self.manager.create(target, visible=True, draft=text)
+        self._show_chat(chat, target)
+        if target.dbt_file and target.dbt_home:
+            self.app._flush_workspace()
+            target = self._editor_target()
+        if self.manager.start(chat, target, text):
+            self._set_input("")
+
     def action_close(self) -> None:
         if self._set_visible(False, persist=True) and self.chat is not None:
             self.chat.visible = False

@@ -677,6 +677,7 @@ class FnEditor(Vertical):
             grid.add_rows([[result_cell(value) for value in row] for row in outcome.rows])
             grid.move_cursor(row=0, column=0)
         self._status(f"preview · {outcome.status}")
+        self.ide.workspace_layout.show_output()
 
     def action_delete(self) -> None:
         if self.ai_panel.has_focus_within:

@@ -7,6 +7,7 @@ from heapq import nsmallest
 from itertools import islice
 from math import floor
 import re
+from types import MappingProxyType
 
 from rich.cells import cell_len
 from rich.segment import Segment
@@ -23,7 +24,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
-from datapug.lineage_layout import GraphLayout, NodeBox, layout_graph, route_edge
+from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 
 
 def _ellipsis(value: str, width: int) -> str:
@@ -288,7 +289,7 @@ class DagView(Widget, can_focus=True):
         Binding('slash', 'search', 'Search', id='lineage_search'),
         Binding('enter', 'open(False)', 'Open', id='lineage_open'),
         Binding('shift+enter', 'open(True)', 'Open split', id='lineage_open_split'),
-        Binding('shift+f10', 'menu', 'Actions', id='lineage_menu'),
+        Binding('shift+f10,m', 'menu', 'Actions', id='lineage_menu'),
     ]
 
     def __init__(self, canvas: LineageCanvas) -> None:
@@ -300,6 +301,7 @@ class DagView(Widget, can_focus=True):
         self._frame: list[Strip] = []
         self._frame_key: tuple = ()
         self._drag: tuple[int, int] | None = None
+        self._drag_node = ''
         self._dragged = False
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
@@ -363,12 +365,24 @@ class DagView(Widget, can_focus=True):
     def action_fit(self) -> None:
         layout = self.canvas.graph_layout
         if layout and layout.boxes:
-            self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
-                                              (self.size.height - 2) / max(1, layout.height))))
-            self.camera_x = (layout.width - self.size.width / self.zoom) / 2
-            self.camera_y = (layout.height - self.size.height / self.zoom) / 2
-            if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
-                self.center_node(self.canvas.focused_key)
+            if self.canvas._box_offsets:
+                min_x = min(box.x for box in layout.boxes.values()) - 2.0
+                min_y = min(box.y for box in layout.boxes.values()) - 2.0
+                max_x = max(box.x + box.width for box in layout.boxes.values()) + 2.0
+                max_y = max(box.y + box.height for box in layout.boxes.values()) + 2.0
+                span_w, span_h = max(1.0, max_x - min_x), max(1.0, max_y - min_y)
+                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / span_w, (self.size.height - 2) / span_h)))
+                self.camera_x = min_x + (span_w - self.size.width / self.zoom) / 2
+                self.camera_y = min_y + (span_h - self.size.height / self.zoom) / 2
+                if span_w * self.zoom > self.size.width or span_h * self.zoom > self.size.height:
+                    self.center_node(self.canvas.focused_key)
+            else:
+                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
+                                                  (self.size.height - 2) / max(1, layout.height))))
+                self.camera_x = (layout.width - self.size.width / self.zoom) / 2
+                self.camera_y = (layout.height - self.size.height / self.zoom) / 2
+                if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
+                    self.center_node(self.canvas.focused_key)
             self.invalidate()
             self.canvas.update_status()
 
@@ -426,34 +440,79 @@ class DagView(Widget, can_focus=True):
         if self.canvas.graph and self.canvas.focused_key:
             self.canvas.post_message(LineageCanvas.OpenNode(self.canvas.focused_key, split))
 
-    def action_menu(self) -> None:
+    def action_menu(self, anchor: tuple[int, int] | None = None) -> None:
         if self.canvas.graph and self.canvas.focused_key:
-            self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu'))
+            self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu', anchor))
 
     def action_close(self) -> None:
         self.canvas.action_close()
 
-    def _hit(self, x: float, y: float) -> tuple[str, str]:
+    def menu_screen_offset(self, key: str) -> tuple[int, int] | None:
+        layout = self.canvas.graph_layout
+        if not layout or key not in layout.boxes:
+            return None
+        box = layout.boxes[key]
+        left, top, width, height = self._screen_box(box)
+        if height < 3:
+            return (left + width - 1, top) if width >= 8 else None
+        if width < 10:
+            return None
+        row = top if key in self.canvas.effective_expanded else self._port_row(box, 1.5)
+        return left + width - 3, row
+
+    def _hit_detail(self, x: float, y: float) -> tuple[str, str, bool]:
         layout, graph = self.canvas.graph_layout, self.canvas.graph
         if not layout or not graph:
-            return '', ''
+            return '', '', False
         for key in reversed(self.rendered_nodes):
             box = layout.boxes[key]
             left, top, width, height = self._screen_box(box)
             if left <= x < left + width and top <= y < top + height:
+                if height < 3:
+                    if width >= 8 and y == top and left + width - 2 <= x < left + width:
+                        return key, '', True
+                    return key, '', False
+                expanded = key in self.canvas.effective_expanded
+                menu_row = top if expanded else self._port_row(box, 1.5)
+                if width >= 10 and y == menu_row and left + width - 4 <= x < left + width - 1:
+                    return key, '', True
                 columns = graph.node(key).columns
-                if key in self.canvas.effective_expanded and self.zoom >= 0.8 and top < y < top + height - 1:
+                if expanded and self.zoom >= 0.8 and top < y < top + height - 1:
                     for position in reversed(range(len(columns))):
                         row = self._port_row(box, position + 1.5)
                         if row == y:
-                            return key, columns[position].name
-                return key, ''
-        return '', ''
+                            return key, columns[position].name, False
+                return key, '', False
+        return '', '', False
+
+    def _hit(self, x: float, y: float) -> tuple[str, str]:
+        key, column, _ = self._hit_detail(x, y)
+        return key, column
+
+    def _reset_drag(self) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self._drag_node = ''
+            self.release_mouse()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button == 1:
             self.focus()
+            if event.ctrl:
+                self._drag = None
+                self._drag_node = ''
+                self._dragged = False
+                event.stop()
+                return
+            key, _, menu_hit = self._hit_detail(event.x, event.y)
+            if menu_hit:
+                self._drag = None
+                self._drag_node = ''
+                self._dragged = False
+                event.stop()
+                return
             self._drag = event.screen_x, event.screen_y
+            self._drag_node = key
             self._dragged = False
             self.capture_mouse()
             event.stop()
@@ -462,14 +521,22 @@ class DagView(Widget, can_focus=True):
         if self._drag is not None:
             dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
             if dx or dy:
+                if not self._dragged and self._drag_node:
+                    self.canvas.focus_node(self._drag_node, center=False)
                 self._dragged = True
-                self.action_pan(-dx, -dy)
+                if self._drag_node:
+                    self.canvas.move_node(self._drag_node, dx / self.zoom, dy / self.zoom)
+                else:
+                    self.action_pan(-dx, -dy)
                 self._drag = event.screen_x, event.screen_y
             event.stop()
             return
-        key, column = self._hit(event.x, event.y)
+        key, column, menu_hit = self._hit_detail(event.x, event.y)
         if key and self.canvas.graph:
             node = self.canvas.graph.node(key)
+            if menu_hit:
+                self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
+                return
             detail = node.full_name
             if column:
                 field = next(field for field in node.columns if field.name == column)
@@ -479,26 +546,37 @@ class DagView(Widget, can_focus=True):
                 detail += ''.join(f'\n{edge.transformation or "Unknown transformation"}' +
                                   (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
             detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
+            detail += '\nDrag to move · Ctrl+click to open · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
             self.tooltip = None
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if self._drag is not None:
-            self._drag = None
-            self.release_mouse()
+            self._reset_drag()
             event.stop()
+
+    def on_mouse_release(self) -> None:
+        self._reset_drag()
+
+    def on_hide(self) -> None:
+        self._reset_drag()
+
+    def on_unmount(self) -> None:
+        self._reset_drag()
 
     def on_click(self, event: events.Click) -> None:
         if self._dragged:
             self._dragged = False
             event.stop()
             return
-        key, column = self._hit(event.x, event.y)
+        key, column, menu_hit = self._hit_detail(event.x, event.y)
         if key:
             self.canvas.focus_node(key, center=False)
-            if event.button == 3:
-                self.action_menu()
+            if event.button == 3 or (event.button == 1 and menu_hit and not event.ctrl):
+                self.action_menu((event.screen_x, event.screen_y))
+            elif event.button == 1 and event.ctrl:
+                self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
             elif event.button == 1 and self.canvas.trace is not None:
@@ -529,7 +607,8 @@ class DagView(Widget, can_focus=True):
     def render_line(self, y: int) -> Strip:
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
         frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
-                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace)
+                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
+                     self.canvas._layout_revision)
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -686,19 +765,27 @@ class DagView(Widget, can_focus=True):
             marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '')
             label = node.display_name + marks
             if h < 3:
-                text(x, y, _ellipsis(label, w), accent, w)
+                if w >= 8:
+                    text(x, y, _ellipsis(label, w - 2), accent, w - 2)
+                    text(x + w - 1, y, '⋮', accent, 1)
+                else:
+                    text(x, y, _ellipsis(label, w), accent, w)
                 continue
             badge = layer_badge(node.layer)
             expanded = key in self.canvas.effective_expanded
             if expanded:
                 # Columns ON: draw a border around the columns, labeled on the top border as the table.
-                border_avail = max(0, w - 5)
+                has_menu = w >= 10
+                border_avail = max(0, w - (8 if has_menu else 5))
                 name_floor = min(cell_len(node.display_name), max(10, border_avail // 2))
                 shown_marks = marks if border_avail - cell_len(marks) >= name_floor else ''
                 title = _ellipsis(node.display_name, max(0, border_avail - cell_len(shown_marks))) + shown_marks
                 if cell_len(label) + cell_len(badge) + 1 <= border_avail:
                     title = label + ' ' + badge
-                if title and w >= 6:
+                if title and w >= 10:
+                    fill = max(0, w - 8 - cell_len(title))
+                    top_bar = '╭─ ' + title + ' ' + '─' * fill + ' ⋮ ╮'
+                elif title and w >= 6:
                     fill = max(0, w - 5 - cell_len(title))
                     top_bar = '╭─ ' + title + ' ' + '─' * fill + '╮'
                 else:
@@ -712,14 +799,18 @@ class DagView(Widget, can_focus=True):
                 text(x + w - 1, row, '│', accent, 1)
             available = max(0, w - 4)
             if not expanded:
-                # Columns OFF: render just the compact table card.
-                name_floor = min(cell_len(node.display_name), max(12, available // 2))
-                shown_marks = marks if available - cell_len(marks) >= name_floor else ''
-                title = _ellipsis(node.display_name, max(0, available - cell_len(shown_marks))) + shown_marks
-                if cell_len(label) + cell_len(badge) + 1 <= available:
+                # Columns OFF: render just the compact table card with a clickable menu trigger.
+                has_menu = w >= 10
+                title_avail = max(0, available - 2) if has_menu else available
+                name_floor = min(cell_len(node.display_name), max(12, title_avail // 2))
+                shown_marks = marks if title_avail - cell_len(marks) >= name_floor else ''
+                title = _ellipsis(node.display_name, max(0, title_avail - cell_len(shown_marks))) + shown_marks
+                if cell_len(label) + cell_len(badge) + 1 <= title_avail:
                     title = label + ' ' + badge
                 header = self._port_row(box, 1.5)
-                text(x + 2, header, title, accent, available)
+                text(x + 2, header, title, accent, title_avail)
+                if has_menu:
+                    text(x + w - 3, header, '⋮', accent, 1)
             elif self.zoom >= 0.8:
                 if node.columns:
                     for position, column in enumerate(node.columns):
@@ -785,9 +876,9 @@ class LineageCanvas(Vertical):
             self.key, self.column = key, column
 
     class ActionRequested(Message):
-        def __init__(self, key: str, action: str) -> None:
+        def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None) -> None:
             super().__init__()
-            self.key, self.action = key, action
+            self.key, self.action, self.anchor = key, action, anchor
 
     def __init__(self, *, id: str = 'lineage-canvas') -> None:
         super().__init__(id=id)
@@ -805,8 +896,11 @@ class LineageCanvas(Vertical):
         self.expanded: set[str] = set()
         self.effective_expanded: frozenset[str] = frozenset()
         self._revealed: set[str] = set()
+        self._box_offsets: dict[str, tuple[float, float]] = {}
+        self._layout_revision = 0
         self.graph_layout: GraphLayout | None = None
         self._routes: list[tuple[str, str, tuple, bool]] = []
+        self._route_ports: list[tuple[float, float]] = []
         self._route_bounds: list[tuple[float, float, float, float]] = []
         self._node_order: tuple[str, ...] = ()
         self._node_tops: tuple[float, ...] = ()
@@ -875,11 +969,12 @@ class LineageCanvas(Vertical):
             status.update(f'{len(self.visible_keys)} nodes · {round(self.view.zoom * 100)}% · '
                           + ('Partial column evidence · ' if self.graph.limited else '')
                           + ('Overview limited to readable scale; / search · ' if self.view.zoom <= 0.15 else '')
-                          + 'h/l dependencies · j/k rows · c columns · t trace · / search · Esc/Ctrl+W close')
+                          + 'Ctrl+click open · drag boxes · m/⋮ menu · c columns · t trace · / search · Esc close')
 
     def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
         previous = self.graph
         self.graph = graph
+        self._box_offsets.clear()
         available = graph.nodes.keys() | graph.test_nodes.keys()
         self._revealed.intersection_update(available)
         self.expanded.intersection_update(available)
@@ -911,6 +1006,56 @@ class LineageCanvas(Vertical):
             if previous is None:
                 self.call_after_refresh(self.view.center_node, self.focused_key)
 
+    def _route_pair(self, layout: GraphLayout, source: str, target: str,
+                    source_row: float = 1.5, target_row: float = 1.5) -> tuple[Cubic, ...]:
+        if source not in self._box_offsets and target not in self._box_offsets:
+            return route_edge(layout, source, target, source_row=source_row, target_row=target_row)
+        a, b = layout.boxes[source], layout.boxes[target]
+        sx, sy = a.x + a.width, a.y + source_row
+        tx, ty = b.x, b.y + target_row
+        if tx >= sx + 2.0:
+            middle = (sx + tx) / 2
+            return (Cubic(sx, sy, middle, sy, middle, ty, tx, ty),)
+        spread = max(6.0, min(18.0, (sx - tx) * 0.35 + 6.0))
+        return (Cubic(sx, sy, sx + spread, sy, tx - spread, ty, tx, ty),)
+
+    @staticmethod
+    def _cubics_bounds(cubics: tuple[Cubic, ...]) -> tuple[float, float, float, float]:
+        xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
+        ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _apply_offsets(self, base: GraphLayout) -> GraphLayout:
+        if not self._box_offsets:
+            return base
+        boxes = {}
+        for key, box in base.boxes.items():
+            dx, dy = self._box_offsets.get(key, (0.0, 0.0))
+            boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank) if (dx or dy) else box
+        return GraphLayout(MappingProxyType(boxes), base.ranks, base.edges, base.width, base.height, base.cyclic)
+
+    def move_node(self, key: str, dx: float, dy: float) -> None:
+        layout = self.graph_layout
+        if layout is None or key not in layout.boxes or (dx == 0.0 and dy == 0.0):
+            return
+        prev_dx, prev_dy = self._box_offsets.get(key, (0.0, 0.0))
+        self._box_offsets[key] = (prev_dx + dx, prev_dy + dy)
+        boxes = dict(layout.boxes)
+        box = boxes[key]
+        boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank)
+        self.graph_layout = GraphLayout(MappingProxyType(boxes), layout.ranks, layout.edges,
+                                        layout.width, layout.height, layout.cyclic)
+        self._node_order = tuple(sorted(boxes, key=lambda item: (boxes[item].y, item)))
+        self._node_tops = tuple(boxes[item].y for item in self._node_order)
+        for index, (source, target, _, traced) in enumerate(self._routes):
+            if source == key or target == key:
+                source_row, target_row = self._route_ports[index]
+                cubics = self._route_pair(self.graph_layout, source, target, source_row, target_row)
+                self._routes[index] = (source, target, cubics, traced)
+                self._route_bounds[index] = self._cubics_bounds(cubics)
+        self._layout_revision += 1
+        self.view.invalidate()
+
     def _rebuild(self, selected: frozenset[str] | None = None) -> None:
         if not self.graph:
             return
@@ -920,24 +1065,24 @@ class LineageCanvas(Vertical):
         self.visible_keys = frozenset(selected | self._revealed | traced)
         expanded = (self.visible_keys if self.columns else self.expanded) | traced
         self.effective_expanded = frozenset(expanded)
-        self.graph_layout = layout_graph(self.graph, self.visible_keys, self.effective_expanded)
+        self.graph_layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
         self._node_order = tuple(sorted(self.graph_layout.boxes, key=lambda key: (self.graph_layout.boxes[key].y, key)))
         self._node_tops = tuple(self.graph_layout.boxes[key].y for key in self._node_order)
-        self._routes = [(source, target, route_edge(self.graph_layout, source, target), False)
+        self._routes = [(source, target, self._route_pair(self.graph_layout, source, target), False)
                         for source, target in self.graph_layout.edges]
+        self._route_ports = [(1.5, 1.5)] * len(self._routes)
         if self.trace:
             ports = {(key, column.name): position + 1.5 for key in traced
                      for position, column in enumerate(self.graph.node(key).columns)}
-            self._routes.extend((edge.source_model, edge.target_model,
-                                 route_edge(self.graph_layout, edge.source_model, edge.target_model,
-                                            source_row=ports[edge.source_model, edge.source_col],
-                                            target_row=ports[edge.target_model, edge.target_col]), True)
-                                for edge in self.trace.edges)
-        self._route_bounds = []
-        for _, _, cubics, _ in self._routes:
-            xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
-            ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
-            self._route_bounds.append((min(xs), min(ys), max(xs), max(ys)))
+            for edge in self.trace.edges:
+                s_row = ports[edge.source_model, edge.source_col]
+                t_row = ports[edge.target_model, edge.target_col]
+                cubics = self._route_pair(self.graph_layout, edge.source_model, edge.target_model,
+                                          source_row=s_row, target_row=t_row)
+                self._routes.append((edge.source_model, edge.target_model, cubics, True))
+                self._route_ports.append((s_row, t_row))
+        self._route_bounds = [self._cubics_bounds(cubics) for _, _, cubics, _ in self._routes]
+        self._layout_revision += 1
         self.view.invalidate()
         self.hops.refresh()
 
@@ -947,8 +1092,11 @@ class LineageCanvas(Vertical):
         self.visible_keys = self.effective_expanded = frozenset()
         self.expanded.clear()
         self._revealed.clear()
+        self._box_offsets.clear()
         self._routes.clear()
+        self._route_ports.clear()
         self._route_bounds.clear()
+        self._layout_revision += 1
         self._node_order = self._node_tops = ()
         self._search_matches.clear()
         self._selector_matches.clear()
@@ -1051,6 +1199,7 @@ class LineageCanvas(Vertical):
         self.selector = selector.strip()
         had_trace = self.trace is not None or bool(self.selected_column)
         self._revealed.clear()
+        self._box_offsets.clear()
         self.trace, self._trace_origin, self.selected_column = None, None, ''
         self._rebuild(selected)
         if self.focused_key not in self.visible_keys:
@@ -1270,6 +1419,7 @@ class LineageCanvas(Vertical):
                 self.update_status(str(error))
                 return
             self._revealed.clear()
+            self._box_offsets.clear()
             had_trace = self.trace is not None or bool(self.selected_column)
             self.trace, self._trace_origin, self.selected_column = None, None, ''
             self._rebuild(selected)

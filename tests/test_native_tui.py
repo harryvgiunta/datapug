@@ -356,9 +356,10 @@ async def test_close_first_result_then_remaining_tabs_and_run_again(parquet_sour
 
 
 @async_test
-async def test_escape_clears_result_selection_then_hides_window_across_runs(parquet_source):
+async def test_escape_clears_result_selection_hides_window_and_next_run_reopens_results(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(100, 36)) as pilot:
+        tabs = app.query_one("#result-tabs", TabbedContent)
         app.editor.load_text("SELECT 1 AS n; SELECT 2 AS n")
         app.editor.move_cursor((0, 6))
         await pilot.press("f5")
@@ -372,14 +373,33 @@ async def test_escape_clears_result_selection_then_hides_window_across_runs(parq
         assert not app.query_one("#output-slot").display
         assert app.editor.has_focus and app.editor.cursor_location == (0, 6)
 
+        # Executing a new query automatically pops up the query results.
         app.editor.load_text("SELECT 3 AS n; SELECT 4 AS n")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
+        assert app.query_one("#output-slot").display and tabs.active == "tab-results"
+        assert grid.raw_rows == ((3,),)
+
+        # Closing via [x] or switching to SQL tab also pops Results back up on next run.
+        await pilot.click("#output-close")
         assert not app.query_one("#output-slot").display
+        app.editor.load_text("SELECT 5 AS n")
+        await pilot.press("ctrl+enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.query_one("#output-slot").display and tabs.active == "tab-results"
+        assert grid.raw_rows == ((5,),)
+
         app.action_toggle_results()
         await pilot.pause()
-        assert app.query_one("#output-slot").display and grid.raw_rows == ((3,),)
+        assert not app.pane_visible("results")
+        app.editor.load_text("SELECT 6 AS n")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.query_one("#output-slot").display and tabs.active == "tab-results"
+        assert grid.raw_rows == ((6,),)
 
 
 @async_test

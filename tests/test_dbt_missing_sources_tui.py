@@ -120,3 +120,91 @@ def test_physical_hover_rechecks_changed_project_before_writing(tmp_path, parque
             assert editor.text == 'select * from data' and not app.session.history
 
     asyncio.run(scenario())
+
+
+def test_schema_explorer_add_as_source_injects_into_sources_yml_only_when_dbt_enabled(tmp_path, d1_source):
+    from textual.widgets import Static, TabbedContent, Tree
+    from datapug.sql import ColumnDef
+
+    home = project(tmp_path)
+    d1_source.datasets['"raw"."orders"'] = {
+        'rows': None,
+        'columns': (ColumnDef('id', 'integer'), ColumnDef('amount', 'numeric')),
+    }
+    d1_source.datasets['"raw"."customers"'] = {
+        'rows': None,
+        'columns': (ColumnDef('id', 'integer'), ColumnDef('email', 'text')),
+    }
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace')
+    app = DataPugApp(session)
+
+    def find_child(parent, predicate):
+        return next((n for n in parent.children if predicate(n)), None)
+
+    async def scenario():
+        async with app.run_test(size=(150, 52)) as pilot:
+            app.query_one('#explorer-tabs', TabbedContent).active = 'tab-schema'
+            await pilot.pause()
+            tree = app.query_one('#schema-tree', Tree)
+
+            # With dbt disabled, "Add as source" must NOT appear under tables.
+            orders = find_child(tree.root, lambda n: isinstance(n.data, dict) and n.data.get('name') == '"raw"."orders"')
+            assert orders is not None
+            orders.expand()
+            await pilot.pause()
+            assert find_child(orders, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'dbt_add_source') is None
+
+            # Enable dbt and set project home -> "Add as source" appears under each table.
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+            await pilot.pause()
+            orders = find_child(tree.root, lambda n: isinstance(n.data, dict) and n.data.get('name') == '"raw"."orders"')
+            assert orders is not None
+            orders.expand()
+            await pilot.pause()
+            add_leaf = find_child(orders, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'dbt_add_source')
+            assert add_leaf is not None and add_leaf.label.plain == 'Add as source'
+
+            # Selecting "Add as source" creates models/sources.yml with raw.orders.
+            tree.post_message(Tree.NodeSelected(add_leaf))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            sources_yml = home / 'models/sources.yml'
+            assert sources_yml.exists()
+            assert yaml.safe_load(sources_yml.read_text(encoding='utf-8')) == {
+                'version': 2,
+                'sources': [{'name': 'raw', 'tables': [{'name': 'orders'}]}],
+            }
+
+            # Adding a second table from the same schema appends under the existing group.
+            customers = find_child(tree.root, lambda n: isinstance(n.data, dict) and n.data.get('name') == '"raw"."customers"')
+            assert customers is not None
+            customers.expand()
+            await pilot.pause()
+            add_cust = find_child(customers, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'dbt_add_source')
+            assert add_cust is not None
+            tree.post_message(Tree.NodeSelected(add_cust))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert yaml.safe_load(sources_yml.read_text(encoding='utf-8')) == {
+                'version': 2,
+                'sources': [{'name': 'raw', 'tables': [{'name': 'orders'}, {'name': 'customers'}]}],
+            }
+
+            # Re-selecting "Add as source" on an already declared table is idempotent.
+            before = sources_yml.read_text(encoding='utf-8')
+            tree.post_message(Tree.NodeSelected(add_leaf))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert sources_yml.read_text(encoding='utf-8') == before
+            assert 'already declared' in str(app.query_one('#status', Static).content)
+
+            # Disabling dbt removes "Add as source" from the schema tree again.
+            assert app.set_dbt_enabled(False)
+            await pilot.pause()
+            orders = find_child(tree.root, lambda n: isinstance(n.data, dict) and n.data.get('name') == '"raw"."orders"')
+            assert orders is not None
+            orders.expand()
+            await pilot.pause()
+            assert find_child(orders, lambda n: isinstance(n.data, dict) and n.data.get('kind') == 'dbt_add_source') is None
+
+    asyncio.run(scenario())

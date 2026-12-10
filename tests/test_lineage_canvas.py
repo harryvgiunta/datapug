@@ -716,3 +716,116 @@ async def test_zero_hop_column_click_keeps_node_predecessor_and_successor_highli
         ch_down, st_down = midpoint_style(int_b, fct_c)
         assert '\u2800' < ch_up <= '\u28ff' and st_up == pred_style
         assert '\u2800' < ch_down <= '\u28ff' and st_down == succ_style
+
+
+@async_test
+async def test_ctrl_click_opens_node_and_menu_trigger_opens_node_menu(tmp_path):
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(180, 40)) as pilot:
+        canvas, view = app.canvas, app.canvas.view
+        await pilot.pause()
+        view.action_fit()
+        await pilot.pause()
+
+        raw_orders = next(k for k, node in graph.nodes.items() if node.kind == 'source')
+        int_orders = key(graph.index, 'int_orders')
+
+        # Ctrl+click on a model card emits OpenNode without dragging or tracing.
+        box = canvas.graph_layout.boxes[int_orders]
+        sx, sy = view.world_to_screen(box.x + 3, box.y + 1.5)
+        await pilot.click('#lineage-dag', offset=(int(sx), int(sy)), control=True)
+        await pilot.pause()
+        assert app.open_events[-1] == (int_orders, False)
+        assert canvas.trace is None
+
+        # Ctrl+click on a source card emits OpenNode for the source too.
+        src_box = canvas.graph_layout.boxes[raw_orders]
+        sx, sy = view.world_to_screen(src_box.x + 3, src_box.y + 1.5)
+        await pilot.click('#lineage-dag', offset=(int(sx), int(sy)), control=True)
+        await pilot.pause()
+        assert app.open_events[-1] == (raw_orders, False)
+
+        # Clicking the ⋮ menu icon on any card (collapsed and expanded) focuses it and opens its menu.
+        off_lines = [view.render_line(y).text for y in range(view.size.height)]
+        assert any('⋮' in line for line in off_lines)
+        menu_pos = view.menu_screen_offset(int_orders)
+        assert menu_pos is not None
+        await pilot.click('#lineage-dag', offset=menu_pos)
+        await pilot.pause()
+        assert canvas.focused_key == int_orders
+        assert app.action_events[-1] == (int_orders, 'menu')
+
+        # Keyboard shortcut 'm' also opens the focused node menu.
+        before = len(app.action_events)
+        await pilot.press('m')
+        await pilot.pause()
+        assert len(app.action_events) == before + 1 and app.action_events[-1] == (int_orders, 'menu')
+
+        # With Columns ON, ⋮ moves to the top border and remains clickable.
+        await pilot.click('#lineage-columns')
+        await pilot.pause()
+        view.action_fit()
+        await pilot.pause()
+        expanded_pos = view.menu_screen_offset(int_orders)
+        assert expanded_pos is not None
+        before = len(app.action_events)
+        await pilot.click('#lineage-dag', offset=expanded_pos)
+        await pilot.pause()
+        assert len(app.action_events) == before + 1 and app.action_events[-1] == (int_orders, 'menu')
+
+
+@async_test
+async def test_dragging_node_box_moves_box_reroutes_edges_and_resets_on_reload_or_selector(tmp_path):
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(180, 40)) as pilot:
+        canvas, view = app.canvas, app.canvas.view
+        await pilot.pause()
+        view.action_fit()
+        await pilot.pause()
+
+        stg_orders = key(graph.index, 'stg_orders')
+        int_orders = key(graph.index, 'int_orders')
+        fct_orders = key(graph.index, 'fct_orders')
+        original_box = canvas.graph_layout.boxes[int_orders]
+        other_box = canvas.graph_layout.boxes[stg_orders]
+        camera_before = (view.camera_x, view.camera_y)
+
+        # Drag int_orders box by (+10, +5) screen cells.
+        sx, sy = view.world_to_screen(original_box.x + 4, original_box.y + 1.5)
+        start_x, start_y = int(sx), int(sy)
+        screen_x = view.region.x + start_x
+        screen_y = view.region.y + start_y
+        view.post_message(events.MouseDown(view, start_x, start_y, 0, 0, 1, False, False, False, screen_x, screen_y))
+        view.post_message(events.MouseMove(view, start_x + 10, start_y + 5, 10, 5, 1, False, False, False, screen_x + 10, screen_y + 5))
+        view.post_message(events.MouseUp(view, start_x + 10, start_y + 5, 0, 0, 1, False, False, False, screen_x + 10, screen_y + 5))
+        await pilot.pause()
+
+        moved_box = canvas.graph_layout.boxes[int_orders]
+        assert moved_box.x == pytest.approx(original_box.x + 10 / view.zoom)
+        assert moved_box.y == pytest.approx(original_box.y + 5 / view.zoom)
+        assert canvas.graph_layout.boxes[stg_orders] == other_box
+        assert (view.camera_x, view.camera_y) == camera_before
+        assert app.mouse_captured is None
+
+        # Incident routes now attach to the moved box's ports.
+        in_cubics = next(c for s, t, c, tr in canvas._routes if (s, t, tr) == (stg_orders, int_orders, False))
+        out_cubics = next(c for s, t, c, tr in canvas._routes if (s, t, tr) == (int_orders, fct_orders, False))
+        assert (in_cubics[-1].x3, in_cubics[-1].y3) == pytest.approx((moved_box.x, moved_box.y + 1.5))
+        assert (out_cubics[0].x0, out_cubics[0].y0) == pytest.approx((moved_box.x + moved_box.width, moved_box.y + 1.5))
+
+        # Applying a selector resets dragged box positions.
+        assert canvas.apply_selector('All')
+        await pilot.pause()
+        assert canvas.graph_layout.boxes[int_orders] == original_box
+        assert not canvas._box_offsets
+
+        # Dragging again and reloading the graph via set_graph also resets dragged positions.
+        canvas.move_node(int_orders, 12.0, -4.0)
+        assert canvas.graph_layout.boxes[int_orders].x == pytest.approx(original_box.x + 12.0)
+        fresh = LineageGraph(graph.index, analyzed(graph.index), graph.roots)
+        canvas.set_graph(fresh)
+        await pilot.pause()
+        assert canvas.graph_layout.boxes[int_orders] == original_box
+        assert not canvas._box_offsets

@@ -296,3 +296,261 @@ async def test_schema_tree_clicks_focus_and_trace_in_open_lineage_and_close_path
         await pilot.press('alt+l')
         await pilot.pause()
         assert not canvas.is_on_screen and not app.lineage.visible
+
+
+@async_test
+async def test_ctrl_click_navigates_to_model_and_source(tmp_path, d1_source, d1_harness):
+    root, _ = lineage_project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.query_one(LineageCanvas)
+        canvas.view.action_fit()
+        await pilot.pause()
+
+        stg_key = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+        src_key = next(k for k, n in canvas.graph.nodes.items() if n.kind == 'source')
+
+        # Ctrl+click on a model brings you directly to that model's SQL file.
+        box = canvas.graph_layout.boxes[stg_key]
+        sx, sy = canvas.view.world_to_screen(box.x + 3, box.y + 1.5)
+        await pilot.click('#lineage-dag', offset=(int(sx), int(sy)), control=True)
+        await feedback_ready(app, pilot)
+        assert not app.lineage.visible and not canvas.is_on_screen
+        assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
+        assert app.editor.has_focus
+
+        # Reopen Lineage and Ctrl+click on a source brings you to its source YAML declaration.
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas.view.action_fit()
+        await pilot.pause()
+        src_box = canvas.graph_layout.boxes[src_key]
+        sx, sy = canvas.view.world_to_screen(src_box.x + 3, src_box.y + 1.5)
+        await pilot.click('#lineage-dag', offset=(int(sx), int(sy)), control=True)
+        await feedback_ready(app, pilot)
+        assert not app.lineage.visible
+        assert app._dbt_file['path'] == 'models/schema.yml'
+        assert app.editor.has_focus
+
+
+@async_test
+async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_source, d1_harness):
+    from datapug.tui.lineage_workspace import LineageCodePopup
+    from datapug.tui.results import ResultsTable
+
+    root, fct_sql = lineage_project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.query_one(LineageCanvas)
+        canvas.view.action_fit()
+        await pilot.pause()
+        stg_key = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+
+        # Open node menu via the card's ⋮ icon and verify expected menu structure.
+        menu_pos = canvas.view.menu_screen_offset(stg_key)
+        assert menu_pos is not None
+        await pilot.click('#lineage-dag', offset=menu_pos)
+        await pilot.pause()
+        assert isinstance(app.screen, LineageActions)
+        menu = app.screen.query_one(OptionList)
+        option_ids = [menu.get_option_at_index(i).id for i in range(menu.option_count)]
+        assert option_ids[:3] == ['edit', 'show', 'ai-prompt']
+        for prefix in ('run', 'test', 'build'):
+            for suffix in ('', '-up', '-down', '-both'):
+                assert f'{prefix}{suffix}' in option_ids
+
+        # "Show" opens read-only code in the graph without replacing the open editor page.
+        menu.highlighted = menu.get_option_index('show')
+        await pilot.press('enter')
+        await pilot.pause()
+        popup = app.query_one(LineageCodePopup)
+        assert popup.display and popup.is_on_screen
+        viewer = popup.query_one('#lineage-show-code')
+        assert viewer.read_only and "source('raw', 'orders')" in viewer.text
+        assert app._dbt_file['path'] == 'models/marts/fct_shutdown_scenarios.sql'
+        await pilot.click('#lineage-show-copy')
+        assert "source('raw', 'orders')" in app.clipboard
+        await pilot.press('escape')
+        await pilot.pause()
+        assert not popup.display and canvas.view.has_focus
+
+        # "Edit" spawns the full query window inside the graph with Intellisense and Run support.
+        app.lineage.perform(stg_key, 'edit')
+        await feedback_ready(app, pilot)
+        window = app.query_one('#editor-window')
+        assert app.lineage.visible and app.lineage.graph_edit and canvas.is_on_screen
+        assert window.has_class('in-graph') and app.query_one('#lineage-editor-header').is_on_screen
+        assert app.query_one('#query-toolbar').is_on_screen
+        assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
+        assert app.editor.is_on_screen and app.editor.has_focus
+
+        # Full Intellisense works inside the in-graph query window and paints on top.
+        app.editor.move_cursor(app.editor.document.end)
+        await pilot.press('enter')
+        app.editor.insert("SELECT * FROM {{ ref('")
+        await pilot.pause()
+        app.palette.sync(manual=True)
+        await pilot.pause()
+        assert app.palette.suggestions_visible and app.palette.is_on_screen
+        assert app.screen.get_widget_at(*app.palette.region.center)[0] is app.palette
+        app.palette.close()
+
+        # Dragging the floating header repositions the in-graph query window.
+        hdr = app.query_one('#lineage-editor-header')
+        win_before = window.region
+        sx, sy = hdr.region.x + 2, hdr.region.y
+        await pilot.mouse_down(offset=(sx, sy))
+        await pilot.hover(offset=(sx + 6, sy + 2))
+        await pilot.mouse_up(offset=(sx + 6, sy + 2))
+        await pilot.pause()
+        assert window.region.x != win_before.x or window.region.y != win_before.y
+
+        # Executing SQL inside the in-graph editor pops up Results even if Output was closed.
+        app.action_close_output()
+        await pilot.pause()
+        assert not app.query_one('#output-slot').display
+        app.editor.load_text('SELECT 42 AS answer')
+        app.editor.focus()
+        await pilot.press('ctrl+enter')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.query_one('#output-slot').display
+        assert app.query_one('#results-table', ResultsTable).raw_rows == ((42,),)
+        assert app.lineage.visible and app.lineage.graph_edit
+
+        # Closing the in-graph editor returns cleanly to the graph without closing Lineage.
+        await pilot.click('#lineage-editor-close')
+        await pilot.pause()
+        assert app.lineage.visible and not app.lineage.graph_edit
+        assert not window.has_class('in-graph') and canvas.view.has_focus
+
+        # Pop-out transitions from in-graph Edit into the full-screen editor.
+        app.lineage.perform(stg_key, 'edit')
+        await feedback_ready(app, pilot)
+        assert app.lineage.graph_edit
+        await pilot.click('#lineage-editor-popout')
+        await pilot.pause()
+        assert not app.lineage.visible and not app.lineage.graph_edit and app.editor.has_focus
+
+
+@async_test
+async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(tmp_path, d1_source, monkeypatch):
+    from datapug.ai import client
+    from datapug.tui.lineage_workspace import LineageAIPromptScreen
+
+    root, _ = lineage_project(tmp_path)
+    sent: list[dict] = []
+
+    async def fake_run_turn(config, messages, tools, call_tool, **kwargs):
+        sent.append({'messages': list(messages)})
+        reply = 'Looked at stg_orders.'
+        yield client.TextDelta(reply)
+        messages.append({'role': 'assistant', 'content': reply})
+
+    monkeypatch.setattr(client, 'run_turn', fake_run_turn)
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace')
+    session.update_settings(ai=client.AIConfig(base_url='http://localhost:11434/v1', model='test-model'))
+    app = DataPugApp(session)
+    async with app.run_test(size=(160, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.query_one(LineageCanvas)
+        stg_key = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+
+        # Choose "AI: New Prompt" from the node menu -> small prompt box appears.
+        app.lineage.perform(stg_key, 'ai-prompt')
+        await pilot.pause()
+        assert isinstance(app.screen, LineageAIPromptScreen)
+        prompt_box = app.screen.query_one('#lineage-ai-prompt-input')
+        assert prompt_box.has_focus
+        prompt_box.insert('Explain the grain of stg_orders')
+        await pilot.press('enter')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        # Prompt box dismissed, stg_orders loaded into AI context, AI assistant popped up & sent!
+        assert not isinstance(app.screen, LineageAIPromptScreen)
+        assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
+        assert app.ai_panel.display and app.query_one('#assistant-slot').display
+        assert app.lineage.visible and canvas.is_on_screen
+        assert sent and sent[-1]['messages'][-1]['content'] == 'Explain the grain of stg_orders'
+        assert app.ai_panel.chat is not None and app.ai_panel.chat.target is not None
+        assert app.ai_panel.chat.target.dbt_file[1] == 'models/staging/stg_orders.sql'
+
+        # Closing AI with Escape returns focus cleanly to the open Lineage graph.
+        app.ai_panel.query_one('#ai-input').focus()
+        await pilot.press('escape')
+        await pilot.pause()
+        assert not app.ai_panel.display and app.lineage.visible and canvas.view.has_focus
+
+
+@async_test
+async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monkeypatch):
+    from datapug import dbt_run
+    from tests.test_dbt_run import _event
+
+    root = project(tmp_path, extra={'profile': 'demo'})
+    put(root, 'profiles.yml', 'demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, dbname: analytics, schema: stage}\n')
+    monkeypatch.setenv('DBT_PROFILES_DIR', str(root))
+    put(root, 'models/sources.yml', yaml.safe_dump({'version': 2, 'sources': [{'name': 'raw', 'tables': [{'name': 'orders'}]}]}))
+    put(root, 'models/stg_base.sql', "select 1 as id from {{ source('raw', 'orders') }}")
+    put(root, 'models/fct_target.sql', "select id from {{ ref('stg_base') }}")
+    calls = []
+
+    async def execute(run, args, events):
+        calls.append((events.verb, args))
+        _event(events, 'MainReportVersion', 'A001')
+        return 0
+
+    monkeypatch.setattr(dbt_run, '_execute', execute)
+    app = DataPugApp(Session(dbt_root=root))
+    async with app.run_test(size=(145, 52)) as pilot:
+        app.open_dbt_file(str(root), 'models/fct_target.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        model_key = app.lineage.root
+        source_key = next(k for k, n in app.lineage.graph.nodes.items() if n.kind == 'source')
+
+        for verb in ('run', 'test', 'build'):
+            for suffix, before_op, after_op in (('', '', ''), ('-up', '+', ''), ('-down', '', '+'), ('-both', '+', '+')):
+                action = f'{verb}{suffix}'
+                expected_sel = f'{before_op}path:models/fct_target.sql{after_op}'
+                before_len = len(calls)
+                app.lineage.perform(model_key, action)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                verb_calls = [args for v, args in calls[before_len:] if v == verb]
+                assert len(verb_calls) == 1, (action, calls[before_len:])
+                assert verb_calls[0][verb_calls[0].index('--select') + 1] == expected_sel
+                await feedback_ready(app, pilot)
+
+        # Source nodes support test (only/+down) and run/build (+down), while upstream options stay disabled.
+        app.lineage.menu(source_key)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        assert not menu.get_option('test').disabled
+        assert not menu.get_option('test-down').disabled
+        assert not menu.get_option('run-down').disabled
+        assert not menu.get_option('build-down').disabled
+        assert menu.get_option('run-up').disabled
+        assert menu.get_option('build-up').disabled
+        await pilot.press('escape')
+        await pilot.pause()
+
+        before_len = len(calls)
+        app.lineage.perform(source_key, 'test-down')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        test_calls = [args for v, args in calls[before_len:] if v == 'test']
+        assert len(test_calls) == 1
+        assert test_calls[0][test_calls[0].index('--select') + 1] == 'source:raw.orders+'
