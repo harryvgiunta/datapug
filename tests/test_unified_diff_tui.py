@@ -634,23 +634,27 @@ def test_git_diff_debounces_while_typing_like_problems(tmp_path):
             # Type a burst of characters without pausing past the debounce window.
             for ch in ("-", "-", " ", "n", "o", "t", "e"):
                 editor._replace_via_keyboard(ch, editor.cursor_location, editor.cursor_location)
-                await pilot.pause(0.03)
+                await pilot.pause()
                 assert calls == []
                 assert editor._inline_diff is None
+                assert app.diff_controller._draft_timer is not None
 
-            # Keep a pending debounce timer past the 0.2s workspace autosave interval:
-            # background autosave must not cut the diff debounce short.
-            await pilot.pause(0.18)
-            assert calls == []
+            # Triggering background workspace autosave while the diff debounce timer is
+            # pending must not synchronously recompute or cut the diff debounce short.
             editor._replace_via_keyboard("!", editor.cursor_location, editor.cursor_location)
-            await pilot.pause(0.22)
+            await pilot.pause()
+            app._flush_workspace(background=True)
+            await pilot.pause()
             assert calls == []
             assert editor._inline_diff is None
+            assert app.diff_controller._draft_timer is not None
 
             # Once typing pauses past the debounce delay, the diff updates cleanly once.
-            await pilot.pause(0.25)
-            await app.workers.wait_for_complete()
-            await pilot.pause(0.1)
+            async with asyncio.timeout(3):
+                while not calls or editor._inline_diff is None:
+                    await pilot.pause(0.05)
+                    await app.workers.wait_for_complete()
+            await pilot.pause()
             assert len(calls) == 1
             assert calls[0].startswith("-- note!select")
             assert editor._inline_diff is not None

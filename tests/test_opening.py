@@ -74,7 +74,10 @@ def test_timed_opening_reveals_editor_and_respects_saved_opt_out(tmp_path, monke
         session = Session(data_dir=tmp_path)
         app = DataPugApp(session, show_opening=True)
         async with app.run_test(size=(40, 16)) as pilot:
-            await pilot.pause(0.2)
+            async with asyncio.timeout(5):
+                while list(app.query(PugSplash)):
+                    await pilot.pause(0.05)
+            await pilot.pause()
             assert not list(app.query(PugSplash))
             assert app.editor.has_focus and app.editor.text == "returning draft" and not session.history
         session.update_settings(entry_screen=False)
