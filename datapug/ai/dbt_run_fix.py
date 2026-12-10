@@ -238,8 +238,9 @@ class DbtRunFixContext(DbtAIContext):
     async def call_tool(self, name: str, args: dict) -> str:
         receipt = await super().call_tool(name, args)
         if name == "edit_dbt_file":
-            path = args.get("path") if isinstance(args, dict) and isinstance(args.get("path"), str) else ""
-            operation = (name, path)
+            raw_path = args.get("path") if isinstance(args, dict) else None
+            path = raw_path if isinstance(raw_path, str) else ""
+            operation: tuple[str, str] = (name, path)
             if error := json.loads(receipt).get("error"):
                 self._failed_edits[operation] = error
             else:

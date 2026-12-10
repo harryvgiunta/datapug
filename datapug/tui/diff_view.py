@@ -2143,7 +2143,7 @@ class DiffController:
 
         self._cancel_draft_timer()
         self._last_synced_draft = None
-        self.invalidate_head_cache(home)
+        self.invalidate_head_cache(str(home) if home is not None else None)
         self.sync_editor(check_external=True)
         self.schedule_draft_refresh(immediate=True)
         self.request_lineage_impact(immediate=True)

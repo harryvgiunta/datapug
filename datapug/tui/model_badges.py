@@ -700,17 +700,17 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         chat_home = ""
         if chat.target is not None and chat.target.dbt_home:
             chat_home = chat.target.dbt_home
-        elif chat.context is not None and hasattr(chat.context, "yaml") and getattr(chat.context.yaml, "home", None):
-            chat_home = str(chat.context.yaml.home)
+        elif chat.context is not None and (yaml_ctx := getattr(chat.context, "yaml", None)) is not None and getattr(yaml_ctx, "home", None):
+            chat_home = str(yaml_ctx.home)
         if not chat_home or _resolved_str(chat_home) != resolved_home:
             continue
         for draft in proposal.dbt_drafts:
             if draft.path:
                 ai_paths.add(_norm_path(draft.path))
         if proposal.dbt_move is not None:
-            for edit in proposal.dbt_move.edits:
-                if edit.path:
-                    ai_paths.add(_norm_path(edit.path))
+            for moved_path in (proposal.dbt_move.source, proposal.dbt_move.destination):
+                if moved_path:
+                    ai_paths.add(_norm_path(moved_path))
         if chat.target is not None and chat.target.dbt_file and (proposal.dbt_document is not None or proposal.queries):
             link_home, link_path, _ = chat.target.dbt_file
             if _resolved_str(link_home) == resolved_home and link_path:

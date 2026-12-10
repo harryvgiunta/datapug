@@ -307,7 +307,7 @@ class RunsPanel(Vertical):
         return bool(key and callable(can_fix_all) and can_fix_all(key))
 
     def _prompt(self, node: RunNode, *, fixable: bool = False) -> Text:
-        text = Text.assemble(('[FIX]', _Nodes.FIX_STYLE), ' ', self._status(node.status)) if fixable else self._status(node.status)
+        text = Text.assemble(self._status(node.status), ' ', ('[FIX]', _Nodes.FIX_STYLE)) if fixable else self._status(node.status)
         text.append('  ' + _name(node.unique_id))
         if node.status != 'running':
             text.append('\n  ' + _node_stats(node), style='dim')

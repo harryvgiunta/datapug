@@ -1057,7 +1057,6 @@ class _Analysis:
                     statement = body
                 if not isinstance(statement, exp.Query):
                     continue
-                parsed_spans.append(bshadow.span(begin, end))
                 derived_spans = _derived_spans(chunk)
                 local_warnings = _Warnings(text)
                 local_call_details: dict[Insight, Insight] = {}
@@ -1072,8 +1071,11 @@ class _Analysis:
                     query.analyze(statement, field_query)
                 except (OptimizeError, RecursionError):
                     continue
-                if any(field_query.binding_inputs.values()):
-                    any_relations = True
+                stmt_has_relations = any(field_query.binding_inputs.values())
+                if not stmt_has_relations:
+                    continue
+                any_relations = True
+                parsed_spans.append(bshadow.span(begin, end))
                 for diag in binding_problems:
                     bproblems[(diag.start, diag.end, diag.message, diag.source, diag.severity)] = diag
                 for diag in local_warnings.items:

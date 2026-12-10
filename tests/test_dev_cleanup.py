@@ -453,7 +453,7 @@ def _exercise_nonblocking_refresh(
     release = threading.Event()
     stale_diff = FileDiff(path="a.sql", old_path="a.sql", status="modified", hunks=(), binary=False)
 
-    def slow_diff(*, drafts=None):
+    def slow_diff(*, drafts=None, base_commit=None):
         entered.set()
         assert release.wait(wait_timeout), "background refresh timed out waiting for UI thread"
         return [stale_diff]
@@ -575,10 +575,10 @@ def test_live_draft_edit_preserves_unrelated_paths_from_concurrent_refresh(tmp_p
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_scan(*, drafts=None):
+    def slow_scan(*, drafts=None, base_commit=None):
         entered.set()
         assert release.wait(5.0)
-        return real_diff(drafts=drafts)
+        return real_diff(drafts=drafts, base_commit=base_commit)
 
     monkeypatch.setattr(state.shadow, "diff_working_tree_with_drafts", slow_scan)
 
@@ -631,7 +631,7 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
     monkeypatch.setattr(
         mgr_accept.shadow,
         "diff_working_tree_with_drafts",
-        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+        lambda *, drafts=None, base_commit=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
     tr_accept = mgr_accept.accept_all()
     assert tr_accept.unlocked is True and tr_accept.transitioned_to_git_diff is True
@@ -645,7 +645,7 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
     monkeypatch.setattr(
         mgr_revert.shadow,
         "diff_working_tree_with_drafts",
-        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+        lambda *, drafts=None, base_commit=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
     tr_revert = mgr_revert.revert_all()
     assert tr_revert.unlocked is True and tr_revert.reloaded_paths == ("a.sql",)
@@ -659,7 +659,7 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
     monkeypatch.setattr(
         mgr_final.shadow,
         "diff_working_tree_with_drafts",
-        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+        lambda *, drafts=None, base_commit=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
     tr_final = mgr_final.accept_file("a.sql")
     assert tr_final.unlocked is True and tr_final.transitioned_to_git_diff is True
@@ -1100,7 +1100,7 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
             monkeypatch.setattr(
                 mgr.shadow,
                 "diff_working_tree_with_drafts",
-                lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+                lambda *, drafts=None, base_commit=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
             )
 
             app.diff_controller.handle_bar_action("revert-all")
@@ -1124,7 +1124,7 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
             monkeypatch.setattr(
                 mgr.shadow,
                 "diff_working_tree_with_drafts",
-                lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+                lambda *, drafts=None, base_commit=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
             )
             app.diff_controller.handle_bar_action("accept-all")
             await pilot.pause(0.1)

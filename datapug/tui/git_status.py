@@ -151,7 +151,7 @@ class GitStatusScreen(DbtDialog):
         *,
         current: Callable[[], bool],
         publish: Callable[[GitStatus | None, str], None],
-        reconcile: Callable[[Path, bool], None] | None = None,
+        reconcile: Callable[[Path, bool], object] | None = None,
         open_terminal: Callable[[Path, str], None] | None = None,
     ) -> None:
         super().__init__()
@@ -647,7 +647,7 @@ class GitStatusButton(Button):
     def open_status(
         self,
         *,
-        reconcile: Callable[[Path, bool], None] | None = None,
+        reconcile: Callable[[Path, bool], object] | None = None,
         open_terminal: Callable[[Path, str], None] | None = None,
     ) -> None:
         target = self._target

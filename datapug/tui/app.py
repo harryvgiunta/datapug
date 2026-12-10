@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from threading import Event
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from uuid import uuid4
 
 from rich.text import Text
@@ -292,7 +292,7 @@ class OutputControls(Horizontal):
         if actions.display:
             for button in actions.query(Button):
                 if button.display:
-                    buttons += len(button.label.plain) + 1
+                    buttons += len(str(button.label)) + 1
         title_width = 23 if title._started is not None else len(str(title.content)) + 2
         show = self.size.width >= buttons + title_width + 3
         self.set_class(show, "has-grip")
@@ -4520,7 +4520,7 @@ class DataPugApp(App):
             return
         self.push_screen(ExposureEditorScreen(self, home, index, existing=exp))
 
-    def action_dbt_run_exposure_upstream(self, key: str, *, verb: str = "build") -> None:
+    def action_dbt_run_exposure_upstream(self, key: str, *, verb: Literal["build", "test"] = "build") -> None:
         if verb not in {"build", "test"}:
             return
         if not self._dbt_action_allowed(f"{verb.title()} exposure upstream") or not (home := self.session.dbt_project_dir):

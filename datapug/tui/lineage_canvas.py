@@ -601,7 +601,8 @@ class DagView(Widget, can_focus=True):
                     status_text += f' (+{impact.file_diff.additions} -{impact.file_diff.deletions})'
                 if impact.impacted_by:
                     status_text += ' · via ' + ', '.join(impact.impacted_by)
-                diff_kind = 'Branch compare' if self.canvas.impact_report.mode.value == 'BRANCH_COMPARE' else 'Diff'
+                impact_report = self.canvas.impact_report
+                diff_kind = 'Branch compare' if impact_report is not None and impact_report.mode.value == 'BRANCH_COMPARE' else 'Diff'
                 detail += f'\n{diff_kind}: {status_text}'
             elif node_badges.branch_status:
                 detail += f'\nBranch compare ({node_badges.branch_label or "refs"}): {node_badges.branch_status}'

@@ -481,7 +481,9 @@ def _extract_exposure(key: str, item: Mapping, *, path: str, row: int, package: 
     elif isinstance(raw_deps, Mapping) and isinstance(raw_deps.get("nodes"), list):
         deps = [str(entry).strip() for entry in raw_deps["nodes"] if isinstance(entry, str) and entry.strip()]
     tags_list: list[str] = []
-    for source_map in (item, item.get("config") if isinstance(item.get("config"), Mapping) else {}):
+    cfg_map = item.get("config")
+    tag_sources: tuple[Mapping, ...] = (item, cfg_map) if isinstance(cfg_map, Mapping) else (item,)
+    for source_map in tag_sources:
         raw_tags = source_map.get("tags")
         if isinstance(raw_tags, str) and raw_tags.strip():
             tags_list.append(raw_tags.strip())
