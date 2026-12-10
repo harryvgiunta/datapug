@@ -29,6 +29,7 @@ from datapug.themes import DEFAULT_THEME, THEMES
 
 # Orphaned staging files, unlike OS locks, can survive a crashed process.
 _STALE_SECONDS = 60.0
+_WINDOWS_REPLACE_RETRY = os.name == "nt"
 
 _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 
@@ -505,7 +506,7 @@ class _JSONStore:
                 os.fsync(stream.fileno())
             # Detect external edits made while the temporary file was being written
             # and before each Windows replacement retry.
-            if os.name == "nt":
+            if _WINDOWS_REPLACE_RETRY:
                 for attempt in range(5):
                     try:
                         if self._read() != current:

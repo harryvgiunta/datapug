@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -31,6 +30,7 @@ from datapug.lineage_diff import _load_manifest_json, analyze_lineage_diff
 from datapug.project_tools import CheckedFile, _sqlfmt_scope
 from datapug.shadow_git import FileDiff, ShadowGitError, _is_binary_bytes, _safe_read_disk_bytes
 from datapug.sql import lex_sql
+from datapug import storage as storage_mod
 from datapug.storage import _JSONStore
 from datapug.tui import session as session_mod
 from datapug.tui.session import Session
@@ -369,12 +369,11 @@ def test_storage_windows_retry_revalidates_external_update(tmp_path, monkeypatch
         calls += 1
         if calls == 1:
             # Another process updates the destination while holding the sharing lock.
-            Path(dst).write_bytes(external_bytes)
+            store.path.write_bytes(external_bytes)
             raise PermissionError("sharing violation")
         return real_replace(src, dst)
 
-    monkeypatch.setattr(_JSONStore, "_writer_lock", lambda self: nullcontext())
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(storage_mod, "_WINDOWS_REPLACE_RETRY", True)
     monkeypatch.setattr(os, "replace", racing_replace)
 
     with pytest.raises(ValueError, match="changed outside this session"):
