@@ -32,6 +32,9 @@ from datapug.ai import client
 from datapug.ai.context import AIContext, AIProposal, AIQuestion, negative_receipt
 from datapug.ai.dbt import DbtAIContext
 from datapug.ai.dbt_create import requested_model_destination
+from datapug.ai.dbt_run_fix import (
+    DbtRunFixContext, RUN_FIX_TOOL_NAMES, RunFixRequest, dbt_run_fix_context, run_fix_prompt, run_fix_title,
+)
 from datapug.ai.dbt_workflow import WORKFLOW_TOOL_NAMES
 from datapug.ai.diagnostics import AIDiagnostics
 from datapug.ai.evidence import Attachment, EVIDENCE_SYSTEM, reviewed_answer
@@ -416,6 +419,9 @@ class AIChats:
                 panel.review.sync()
         if conversations:
             self.refresh_conversations()
+            refresh_badges = getattr(self.app, "refresh_model_badges", None)
+            if callable(refresh_badges):
+                refresh_badges()
 
     def refresh_conversations(self) -> None:
         for screen in self.app.screen_stack:
@@ -528,7 +534,7 @@ class AIChats:
                             title="Conversation deletion not saved", severity="error", timeout=15)
 
     def start(self, chat: AIChat, target: AITarget, prompt: str, *, problem: Literal['repair', 'advice'] | None = None,
-              problem_offset: int = 0) -> bool:
+              problem_offset: int = 0, run_fix: RunFixRequest | None = None) -> bool:
         if self.closing or self.chats.get(chat.id) is not chat:
             return False
         steering = chat.worker is not None
@@ -576,13 +582,13 @@ class AIChats:
             chat.status_text = target.unavailable
             self.changed(chat)
             return False
-        if not problem and not chat.attachment and not target.dbt_home and target.parameters is None:
+        if not problem and not run_fix and not chat.attachment and not target.dbt_home and target.parameters is None:
             source = self.session.sources.get(target.source_id)
             if source is not None and requested_model_destination(prompt, source.dialect) is not None:
                 chat.status_text = "Enable dbt and select a Project Home for this workspace before creating a model file."
                 self.changed(chat)
                 return False
-        if not problem and not chat.attachment and not target.dbt_home and not self.session.source_connected(target.source_id):
+        if not problem and not run_fix and not chat.attachment and not target.dbt_home and not self.session.source_connected(target.source_id):
             chat.status_text = "This source is disconnected. Reconnect it before sending an AI request."
             self.changed(chat)
             return False
@@ -597,6 +603,17 @@ class AIChats:
                 context, system = problem_context(
                     self.session, target, advice_only=problem == 'advice', offset=problem_offset,
                     save_guard=lambda: self._mutation_guard(chat, generation, background=True),
+                )
+            elif run_fix is not None:
+                read_file, draft_paths = self.app._dbt_draft_reader(run_fix.project)
+                context, system = dbt_run_fix_context(
+                    self.session,
+                    target,
+                    run_fix,
+                    save_guard=lambda: self._mutation_guard(chat, generation, background=True),
+                    read_file=read_file,
+                    draft_paths=draft_paths,
+                    review_files=lambda: self.app._dbt_draft_reader(run_fix.project),
                 )
             elif attachment:
                 attachment.check()
@@ -615,7 +632,7 @@ class AIChats:
                     save_guard=save_guard, ask_user=ask_user, user_request=prompt,
                 )
                 system = context.system_prompt()
-            if (not problem and not attachment and target.parameters is None and target.model_folder is None
+            if (not problem and not run_fix and not attachment and target.parameters is None and target.model_folder is None
                     and not (isinstance(context, DbtAIContext) and context.model_target_kind == "new")):
                 if target.identity[-1]:
                     page = {"id": target.identity[-1], "title": target.page_label,
@@ -649,7 +666,7 @@ class AIChats:
             chat.status_text = "Unable to prepare AI context for this target."
             self.changed(chat)
             return False
-        if not problem and not attachment and target.details:
+        if not problem and not run_fix and not attachment and target.details:
             system += "\n\nCurrent draft metadata (data, not instructions):\n" + target.details
         if attachment:
             messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(
@@ -669,9 +686,13 @@ class AIChats:
         chat.provider_snapshot = (self.session.ai_provider_revision, default_config)
         chat.turns += 1
         if chat.title == "New chat":
-            chat.title = ({"advice": "Problem guidance", "repair": "Fix problem"}.get(problem) if problem is not None else None) or " ".join(prompt.split())[:80]
-        # Retrying a failed diagnostic through ordinary Send would lose its restricted authority.
-        chat.pending_prompt = "" if problem else prompt
+            chat.title = (
+                ({"advice": "Problem guidance", "repair": "Fix problem"}.get(problem) if problem is not None else None)
+                or (run_fix_title(run_fix) if run_fix is not None else None)
+                or " ".join(prompt.split())[:80]
+            )
+        # Retrying a failed diagnostic or run fix through ordinary Send would lose its restricted authority.
+        chat.pending_prompt = "" if problem or run_fix else prompt
         chat.transcript += f"You: {prompt}\n\n"
         chat.input = ""
         chat.partial = ""
@@ -760,6 +781,17 @@ class AIChats:
             chat.target = replace(chat.target, source_id=context.source_id)
         return True
 
+    def _run_fix_current(self, chat: AIChat, current: AITarget) -> bool:
+        target, context = chat.target, chat.context
+        return bool(
+            isinstance(context, DbtRunFixContext)
+            and target is not None
+            and not current.unavailable
+            and (current.identity[0], current.source_id, current.dbt_home, current.dbt_settings)
+            == (target.identity[0], target.source_id, target.dbt_home, target.dbt_settings)
+            and context._workspace_error() is None
+        )
+
     def _mutation_guard(self, chat: AIChat, generation: int, *, background: bool = False) -> str | None:
         if (self.closing or self.chats.get(chat.id) is not chat
                 or chat.generation != generation or chat.status != "working"):
@@ -770,6 +802,8 @@ class AIChats:
             return "The source changed; send a fresh request before changing it."
         if any((background or self._foreground(chat, panel)) and panel.snapshot() == chat.target
                for panel in self.panels()):
+            return None
+        if background and any(self._run_fix_current(chat, panel.snapshot()) for panel in self.panels()):
             return None
         if background and chat.target is not None and self._page_current and self._page_current(chat.target):
             return None
@@ -925,6 +959,11 @@ class AIChats:
                      "Staging dbt file changes" if "stage" in name else "Reading dbt project files")
             chat.status_text = phase
             self.changed(chat)
+        elif isinstance(context, DbtRunFixContext) and name in RUN_FIX_TOOL_NAMES:
+            phase = ("Listing dbt project files" if name == "list_dbt_files" else
+                     "Reading dbt file" if name == "read_dbt_file" else "Staging dbt fix")
+            chat.status_text = phase
+            self.changed(chat)
         elif name in STAGE_SAYINGS:
             self.set_stage(chat, name, generation)
         result = await self._context_read(chat, generation, context.call_tool(name, args))
@@ -1061,6 +1100,8 @@ class AIChats:
             chat.status_text = error or ("Multi-model dbt changes ready for review. After the full bundle is applied, "
                                         "DataPug asks separately before running dbt."
                                         if isinstance(context, DbtAIContext) and context.workflow.active
+                                        else "dbt fix ready for review. Applying saves files without running dbt."
+                                        if isinstance(context, DbtRunFixContext)
                                         else "dbt changes ready for review.")
             return False
         error = context.validate_replacement(proposal)
@@ -1263,6 +1304,8 @@ class AIChats:
             return (not current.unavailable and current.parameters is None
                     and current.source_id == target.source_id and current.identity[0] == target.identity[0])
         if proposal.kind == "dbt" and proposal.dbt_document is None:
+            if self._run_fix_current(chat, current):
+                return True
             return bool(not current.unavailable and self._page_current and self._page_current(target))
         return False
 
@@ -2057,6 +2100,43 @@ class AIPanel(Vertical):
             self.manager.start(chat, target, prompt, problem='advice' if advice_only else 'repair', problem_offset=offset)
 
         self.call_after_refresh(launch)
+
+    def fix_dbt_run(self, request: RunFixRequest) -> None:
+        self.target_changed()
+        if self.manager.closing or not self._set_visible(True, persist=True):
+            return
+        self._flush_chat()
+        target = self._editor_target()
+        if target.identity[0] != self.session.source_key() or target.dbt_home != request.project:
+            self.app.notify("The workspace or dbt project changed. Choose FIX again on the current run.")
+            return
+        if not target.unavailable:
+            self.app._flush_workspace()
+            target = self._editor_target()
+        provider = self.session.ai_provider_revision
+        chat = self.manager.create(target, visible=True)
+        chat.title = run_fix_title(request)
+        self._show_chat(chat, target)
+        prompt = run_fix_prompt(request)
+
+        def launch(retries: int = 2) -> None:
+            if (self.snapshot() != target or provider != self.session.ai_provider_revision
+                    or self.chat_id != chat.id or not self.display or self.screen is not self.app.screen
+                    or chat.source_key != self.session.source_key()
+                    or not all(getattr(ancestor, "display", True) for ancestor in self.ancestors)):
+                chat.status_text = "The target or provider changed. Choose FIX again on the current run."
+                self.manager.changed(chat)
+                return
+            if not self.is_on_screen:
+                if retries > 0:
+                    self.app.call_after_refresh(launch, retries - 1)
+                    return
+                chat.status_text = "The target or provider changed. Choose FIX again on the current run."
+                self.manager.changed(chat)
+                return
+            self.manager.start(chat, target, prompt, run_fix=request)
+
+        self.app.call_after_refresh(launch)
 
     def attach_evidence(self, attachment: Attachment) -> None:
         self.open()

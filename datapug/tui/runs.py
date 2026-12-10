@@ -8,6 +8,7 @@ from pathlib import PureWindowsPath
 from time import time
 from typing import TYPE_CHECKING, cast
 
+from rich.style import Style
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -72,24 +73,35 @@ def _node_stats(node: RunNode) -> str:
 class _Row(Option):
     stamps = count(1)
 
-    def __init__(self, node: RunNode, prompt: Text) -> None:
+    def __init__(self, node: RunNode, prompt: Text, *, fixable: bool = False) -> None:
         super().__init__(prompt, id=node.unique_id)
         self.node = node
+        self.fixable = fixable
         self.stamp = next(self.stamps)
 
 
 class _Nodes(OptionList):
     """Identify the painted row, including trailing cells and wrapped diagnostics."""
 
-    def __init__(self, activate: Callable[[RunNode], None]) -> None:
+    FIX_STYLE = Style(bold=True, underline=True, meta={'run_fix': True})
+    BINDINGS = [Binding('shift+f', 'request_fix', 'AI fix')]
+
+    def __init__(self, activate: Callable[[RunNode], None], fix: Callable[[RunNode], None]) -> None:
         super().__init__(id='runs-nodes', markup=False, compact=True)
         self._activate = activate
+        self._fix = fix
         self._pressed_stamp: int | None = None
+        self._pressed_fix = False
 
     def action_select(self) -> None:
         row = self.highlighted_option
         if isinstance(row, _Row):
             self._activate(row.node)
+
+    def action_request_fix(self) -> None:
+        row = self.highlighted_option
+        if isinstance(row, _Row) and row.fixable:
+            self._fix(row.node)
 
     def render_line(self, y: int) -> Strip:
         strip = super().render_line(y)
@@ -113,6 +125,7 @@ class _Nodes(OptionList):
     def on_mouse_down(self, event: events.MouseDown) -> None:
         row = self._hit(event)
         self._pressed_stamp = row.stamp if row else None
+        self._pressed_fix = bool(row and row.fixable and event.style.meta.get('run_fix'))
 
     def on_click(self, event: events.Click) -> None:
         # OptionList normally treats even an ordinary click as activation.
@@ -121,7 +134,9 @@ class _Nodes(OptionList):
         row = self._hit(event)
         if row is not None and row.stamp == self._pressed_stamp and event.button == 1:
             self.highlighted = self.get_option_index(row.node.unique_id)
-            if event.ctrl:
+            if self._pressed_fix and row.fixable and event.style.meta.get('run_fix'):
+                self._fix(row.node)
+            elif event.ctrl:
                 self.action_select()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
@@ -140,6 +155,8 @@ class _Nodes(OptionList):
             details.append(node.reason)
         if location and node.revision:
             details.append('Ctrl+click or Enter to open')
+        if row.fixable:
+            details.append('Click [FIX] or press Shift+F for AI fix')
         tip = Content('\n'.join(details))
         if self.tooltip != tip:
             self.tooltip = tip
@@ -167,7 +184,9 @@ class RunsPanel(Vertical):
     RunsPanel #runs-nodes > .option-list--option { padding: 0 1; }
     RunsPanel #runs-nodes > .option-list--option-highlighted { background: $primary 16%; color: $text; }
     RunsPanel #runs-nodes:focus > .option-list--option-highlighted { background: $primary 32%; }
-    RunsPanel #runs-actions { dock: bottom; height: 1; background: $panel; }
+    RunsPanel #runs-footer { dock: bottom; height: auto; background: $panel; }
+    RunsPanel #runs-fix-all { height: 1; width: 1fr; min-width: 1; padding: 0 1; border: none; display: none; }
+    RunsPanel #runs-actions { height: 1; background: $panel; }
     RunsPanel #runs-actions Button { height: 1; width: 1fr; min-width: 1; padding: 0; border: none; }
     RunsPanel > .runs--good { color: $success; }
     RunsPanel > .runs--bad { color: $error; }
@@ -196,12 +215,15 @@ class RunsPanel(Vertical):
             yield Static('', id='runs-startup', markup=False)
             with VerticalScroll(id='runs-messages'):
                 yield Static('', id='runs-message-text', markup=False)
-            yield _Nodes(self._activate)
-            with Horizontal(id='runs-actions'):
-                yield Button('Custom…', id='runs-selection', compact=True, tooltip='Configure a dbt selection')
-                yield Button('Cancel', id='runs-cancel', compact=True, tooltip='Cancel the active dbt run')
-                yield Button('Rerun', id='runs-rerun', compact=True, tooltip='Repeat this invocation')
-                yield Button('Investigate', id='runs-investigate', compact=True, tooltip='Inspect this failed test')
+            yield _Nodes(self._activate, self._fix_node)
+            with Vertical(id='runs-footer'):
+                yield Button('FIX ALL FAILURES', id='runs-fix-all', variant='error', compact=True,
+                             tooltip='Ask AI to fix all failures in this run')
+                with Horizontal(id='runs-actions'):
+                    yield Button('Custom…', id='runs-selection', compact=True, tooltip='Configure a dbt selection')
+                    yield Button('Cancel', id='runs-cancel', compact=True, tooltip='Cancel the active dbt run')
+                    yield Button('Rerun', id='runs-rerun', compact=True, tooltip='Repeat this invocation')
+                    yield Button('Investigate', id='runs-investigate', compact=True, tooltip='Inspect this failed test')
         yield Vertical(id='runs-config')
 
     def on_mount(self) -> None:
@@ -258,8 +280,16 @@ class RunsPanel(Vertical):
             tone = 'muted'
         return Text.assemble((status.capitalize(), self.get_component_rich_style('runs--' + tone, partial=True)))
 
-    def _prompt(self, node: RunNode) -> Text:
-        text = self._status(node.status)
+    def _can_fix_node(self, record: RunRecord | None, node: RunNode) -> bool:
+        can_fix = getattr(self.ide.runs, 'can_fix', None)
+        return bool(record is not None and callable(can_fix) and can_fix(record.id, node.unique_id))
+
+    def _can_fix_all(self, key: str | None) -> bool:
+        can_fix_all = getattr(self.ide.runs, 'can_fix_all', None)
+        return bool(key and callable(can_fix_all) and can_fix_all(key))
+
+    def _prompt(self, node: RunNode, *, fixable: bool = False) -> Text:
+        text = Text.assemble(('[FIX]', _Nodes.FIX_STYLE), ' ', self._status(node.status)) if fixable else self._status(node.status)
         text.append('  ' + _name(node.unique_id))
         if node.status != 'running':
             text.append('\n  ' + _node_stats(node), style='dim')
@@ -268,18 +298,19 @@ class RunsPanel(Vertical):
             text.append('\n  ' + (detail if len(detail) <= 160 else detail[:159] + '…'), style='dim')
         return text
 
-    def _upsert(self, listing: _Nodes, node: RunNode) -> None:
+    def _upsert(self, listing: _Nodes, node: RunNode, *, fixable: bool = False) -> None:
         try:
             row = listing.get_option(node.unique_id)
         except OptionDoesNotExist:
-            listing.add_option(_Row(node, self._prompt(node)))
+            listing.add_option(_Row(node, self._prompt(node, fixable=fixable), fixable=fixable))
             if listing.highlighted is None:
                 listing.highlighted = 0
         else:
-            if isinstance(row, _Row) and row.node != node:
+            if isinstance(row, _Row) and (row.node != node or row.fixable != fixable):
                 row.node = node
+                row.fixable = fixable
                 row.stamp = next(_Row.stamps)
-                listing.replace_option_prompt(node.unique_id, self._prompt(node))
+                listing.replace_option_prompt(node.unique_id, self._prompt(node, fixable=fixable))
                 listing.tooltip = None
 
     def _run_metrics(self, record: RunRecord) -> None:
@@ -321,7 +352,11 @@ class RunsPanel(Vertical):
             self._run_metrics(record)
             summary.update(text)
             if changed:
-                listing.add_options(_Row(n, self._prompt(n)) for n in record.nodes.values())
+                listing.add_options(
+                    _Row(n, self._prompt(n, fixable=fixable), fixable=fixable)
+                    for n in record.nodes.values()
+                    for fixable in (self._can_fix_node(record, n),)
+                )
                 if listing.option_count:
                     listing.highlighted = 0
             else:
@@ -329,7 +364,7 @@ class RunsPanel(Vertical):
                     if row.id is not None and row.id not in record.nodes:
                         listing.remove_option(row.id)
                 for node in record.nodes.values():
-                    self._upsert(listing, node)
+                    self._upsert(listing, node, fixable=self._can_fix_node(record, node))
         self._messages(record)
         if changed:
             self.query_one('#runs-messages', VerticalScroll).scroll_home(animate=False)
@@ -362,7 +397,7 @@ class RunsPanel(Vertical):
         if self._selected != record.id or not self.is_mounted:
             return
         if node is not None:
-            self._upsert(self.query_one('#runs-nodes', _Nodes), node)
+            self._upsert(self.query_one('#runs-nodes', _Nodes), node, fixable=self._can_fix_node(record, node))
             if node.rows_affected is not None:
                 self._run_metrics(record)
         if message:
@@ -377,6 +412,7 @@ class RunsPanel(Vertical):
         runs = self.ide.runs
         key = self._selected
         row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+        self.query_one('#runs-fix-all', Button).display = self._can_fix_all(key)
         self.query_one('#runs-selection', Button).disabled = not runs.available or runs.busy
         self.query_one('#runs-cancel', Button).display = bool(key and runs.can_cancel(key))
         self.query_one('#runs-rerun', Button).display = bool(key and runs.can_repeat(key))
@@ -393,12 +429,19 @@ class RunsPanel(Vertical):
         if record and record.nodes.get(node.unique_id) == node and node.revision and _location(node):
             self.ide._open_run_node(record, node)
 
-    @on(Button.Pressed, '#runs-actions Button')
+    def _fix_node(self, node: RunNode) -> None:
+        record = self._records.get(self._selected or '')
+        if record and record.nodes.get(node.unique_id) == node and self._can_fix_node(record, node):
+            self.ide._fix_run_node(record.id, node.unique_id)
+
+    @on(Button.Pressed, '#runs-footer Button')
     def _command(self, event: Button.Pressed) -> None:
         event.stop()
         key = self._selected
         runs = self.ide.runs
         match event.button.id:
+            case 'runs-fix-all' if key and self._can_fix_all(key):
+                self.ide._fix_run_failures(key)
             case 'runs-selection' if runs.available and not runs.busy:
                 self.ide.action_dbt_selection()
             case 'runs-cancel' if key and runs.can_cancel(key):

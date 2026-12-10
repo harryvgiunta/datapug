@@ -616,7 +616,13 @@ LineageCodePopup, LineageDiffPopup {
 #dbt-view-controls Button:focus,
 #git-diff-controls Button:focus { text-style: bold underline; }
 
-#refresh-schema {
+#refresh-schema, #schema-diff-baseline {
+    width: 1fr;
+    min-width: 0;
+}
+
+#schema-diff-baseline, #dbt-diff-baseline {
+    display: none;
     width: 1fr;
     min-width: 0;
 }

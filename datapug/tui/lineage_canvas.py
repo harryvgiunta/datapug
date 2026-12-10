@@ -26,6 +26,7 @@ from textual.widgets import Button, Input, OptionList, Static
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
+from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
 
 
 def _ellipsis(value: str, width: int) -> str:
@@ -254,7 +255,8 @@ class DagView(Widget, can_focus=True):
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
                          'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
-                         'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted'}
+                         'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted',
+                         'dag-run-fail', 'dag-ai-pending', 'dag-branch-diff'}
     DEFAULT_CSS = """
     DagView { height: 1fr; min-height: 3; background: $surface; }
     DagView .dag-card { color: $text; background: $surface; }
@@ -277,6 +279,11 @@ class DagView(Widget, can_focus=True):
     DagView .dag-diff-modified { color: #f59e0b; text-style: bold; }
     DagView .dag-diff-deleted { color: #ef4444; text-style: bold; }
     DagView .dag-diff-impacted { color: #c084fc; text-style: bold; }
+    DagView .dag-run-fail { color: #ef4444; text-style: bold; }
+    DagView .dag-ai-pending { color: #38bdf8; text-style: bold; }
+    DagView .dag-branch-diff { color: #a78bfa; text-style: bold; }
+    DagView:light .dag-ai-pending { color: #0284c7; text-style: bold; }
+    DagView:light .dag-branch-diff { color: #7c3aed; text-style: bold; }
     """
     BINDINGS = [
         Binding('left,h', 'navigate(-1,0)', 'Upstream', show=False, id='lineage_nav_left'),
@@ -556,13 +563,26 @@ class DagView(Widget, can_focus=True):
                                   (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
             detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
             impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            node_badges = self.canvas.model_badges.for_node(
+                key, node_path=node.path, kind=node.kind, name=node.display_name,
+            )
+            if node_badges.failed:
+                fail_line = 'Last run: FAILED' + (f' · {node_badges.fail_reason}' if node_badges.fail_reason else '')
+                detail += f'\n{fail_line}'
+            if node_badges.ai_pending:
+                detail += '\nPending AI review edits'
             if impact is not None and impact.status != NodeDiffStatus.UNCHANGED:
                 status_text = impact.status.value.replace('_', ' ').title()
                 if impact.file_diff is not None and not impact.file_diff.binary:
                     status_text += f' (+{impact.file_diff.additions} -{impact.file_diff.deletions})'
                 if impact.impacted_by:
                     status_text += ' · via ' + ', '.join(impact.impacted_by)
-                detail += f'\nDiff: {status_text}'
+                diff_kind = 'Branch compare' if self.canvas.impact_report.mode.value == 'BRANCH_COMPARE' else 'Diff'
+                detail += f'\n{diff_kind}: {status_text}'
+            elif node_badges.branch_status:
+                detail += f'\nBranch compare ({node_badges.branch_label or "refs"}): {node_badges.branch_status}'
+            elif node_badges.git_status:
+                detail += f'\nGit diff ({node_badges.git_baseline or "HEAD"}): {node_badges.git_status}'
             detail += '\nDouble-click to show · Drag to move · Ctrl+click to open · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
@@ -634,7 +654,7 @@ class DagView(Widget, can_focus=True):
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
         frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
-                     self.canvas._layout_revision, id(self.canvas.impact_report))
+                     self.canvas._layout_revision, id(self.canvas.impact_report), self.canvas._badges_revision)
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -792,7 +812,14 @@ class DagView(Widget, can_focus=True):
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
             impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            report_mode = self.canvas.impact_report.mode.value if self.canvas.impact_report is not None else ''
+            node_badges = self.canvas.model_badges.for_node(
+                key, node_path=node.path, kind=node.kind, name=node.display_name,
+            )
             diff_accent = None
+            fail_accent = self.get_component_rich_style('dag-run-fail') if (node_badges.failed and not muted) else None
+            ai_accent = self.get_component_rich_style('dag-ai-pending') if (node_badges.ai_pending and not muted) else None
+            branch_accent = self.get_component_rich_style('dag-branch-diff') if not muted else style
             if impact is not None and not muted:
                 diff_cls = {
                     NodeDiffStatus.ADDED: 'dag-diff-added',
@@ -803,23 +830,58 @@ class DagView(Widget, can_focus=True):
                 if diff_cls:
                     diff_accent = self.get_component_rich_style(diff_cls)
                     accent = diff_accent
+            elif not muted and node_badges.branch_status:
+                diff_accent = branch_accent
+                accent = branch_accent
+            elif not muted and node_badges.git_status:
+                git_cls = {
+                    'added': 'dag-diff-added',
+                    'modified': 'dag-diff-modified',
+                    'renamed': 'dag-diff-modified',
+                    'deleted': 'dag-diff-deleted',
+                    'impacted': 'dag-diff-impacted',
+                }.get(node_badges.git_status)
+                if git_cls:
+                    diff_accent = self.get_component_rich_style(git_cls)
+                    accent = diff_accent
+            if not muted:
+                if fail_accent is not None:
+                    accent = fail_accent
+                elif diff_accent is None and ai_accent is not None:
+                    accent = ai_accent
             if muted:
                 accent = style
             if key == self.canvas.focused_key:
                 accent = self.get_component_rich_style('dag-focus')
             for row in range(max(0, y), min(height, y + h)):
                 text(x, row, ' ' * w, style, w)
-            impact_prefix = f'{impact.badge} ' if (impact is not None and impact.badge) else ''
+            prefix_tokens: list[str] = []
+            if node_badges.failed:
+                prefix_tokens.append('[FAIL]')
+            if node_badges.ai_pending:
+                prefix_tokens.append('[AI]')
+            if impact is not None and impact.badge:
+                if report_mode == 'BRANCH_COMPARE':
+                    branch_map = {'[+]': '[BR+]', '[~]': '[BR~]', '[-]': '[BR-]', '[!]': '[BR!]'}
+                    prefix_tokens.append(branch_map.get(impact.badge, impact.badge))
+                else:
+                    prefix_tokens.append(impact.badge)
+            elif node_badges.branch_status:
+                prefix_tokens.append(node_badges.branch_token())
+            elif node_badges.git_status:
+                prefix_tokens.append(node_badges.git_token())
+            impact_prefix = (' '.join(prefix_tokens) + ' ') if prefix_tokens else ''
             col_warn = ' !COL' if (impact is not None and impact.has_breaking_column_change) else ''
             marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + col_warn
             display_head = impact_prefix + node.display_name
             label = display_head + marks
             if h < 3:
+                head_style = fail_accent or diff_accent or ai_accent or accent
                 if w >= 8:
-                    text(x, y, _ellipsis(label, w - 2), diff_accent or accent, w - 2)
+                    text(x, y, _ellipsis(label, w - 2), head_style, w - 2)
                     text(x + w - 1, y, '⋮', accent, 1)
                 else:
-                    text(x, y, _ellipsis(label, w), diff_accent or accent, w)
+                    text(x, y, _ellipsis(label, w), head_style, w)
                 continue
             badge = layer_badge(node.layer)
             expanded = key in self.canvas.effective_expanded
@@ -842,17 +904,47 @@ class DagView(Widget, can_focus=True):
                     top_bar = '╭' + '─' * max(0, w - 2) + '╮'
                 text(x, y, top_bar, accent, w)
             else:
+                border_tags: list[tuple[str, Style]] = []
+                if node_badges.failed:
+                    border_tags.append(('FAIL', fail_accent or accent))
+                if node_badges.ai_pending:
+                    border_tags.append(('AI', ai_accent or accent))
                 status_tag = {
                     NodeDiffStatus.ADDED: 'ADDED',
                     NodeDiffStatus.MODIFIED: 'MODIFIED',
                     NodeDiffStatus.DELETED: 'DELETED',
                     NodeDiffStatus.DOWNSTREAM_IMPACTED: 'IMPACTED',
                 }.get(impact.status, '') if impact is not None else ''
-                if status_tag and w >= cell_len(status_tag) + 6:
-                    fill = max(0, w - 5 - cell_len(status_tag))
+                if status_tag:
+                    if report_mode == 'BRANCH_COMPARE':
+                        border_tags.append((f'BR {status_tag}', diff_accent or branch_accent))
+                    else:
+                        border_tags.append((status_tag, diff_accent or accent))
+                elif node_badges.branch_status:
+                    border_tags.append((f'BR {node_badges.branch_status.upper()}', diff_accent or branch_accent))
+                elif node_badges.git_status:
+                    border_tags.append((f'GIT {node_badges.git_status.upper()}', diff_accent or accent))
+
+                shown_tags: list[tuple[str, Style]] = []
+                used_width = 0
+                max_tag_width = max(0, w - 6)
+                for tag_text, tag_style in border_tags:
+                    extra = cell_len(tag_text) + (3 if shown_tags else 0)
+                    if used_width + extra <= max_tag_width:
+                        shown_tags.append((tag_text, tag_style))
+                        used_width += extra
+                if shown_tags:
                     text(x, y, '╭─ ', accent, 3)
-                    text(x + 3, y, status_tag, diff_accent or accent, cell_len(status_tag))
-                    text(x + 3 + cell_len(status_tag), y, ' ' + '─' * fill + '╮', accent, fill + 2)
+                    cursor_x = x + 3
+                    for idx_tag, (tag_text, tag_style) in enumerate(shown_tags):
+                        if idx_tag:
+                            text(cursor_x, y, ' · ', accent, 3)
+                            cursor_x += 3
+                        tw = cell_len(tag_text)
+                        text(cursor_x, y, tag_text, tag_style, tw)
+                        cursor_x += tw
+                    fill = max(0, w - 5 - used_width)
+                    text(cursor_x, y, ' ' + '─' * fill + '╮', accent, fill + 2)
                 else:
                     text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
             text(x, y + h - 1, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
@@ -1007,6 +1099,8 @@ class LineageCanvas(Vertical):
         self._selector_matches: list[_ProjectMatch] = []
         self._selector_navigated = False
         self.impact_report: LineageImpactReport | None = None
+        self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
+        self._badges_revision = 0
         self.view = DagView(self)
         self.hops = _HopBar(self)
 
@@ -1072,6 +1166,12 @@ class LineageCanvas(Vertical):
         self.impact_report = report
         self.view.invalidate()
         self._sync_controls()
+
+    def set_model_badges(self, badges: WorkspaceModelBadges) -> None:
+        if badges.signature() != self.model_badges.signature():
+            self.model_badges = badges
+            self._badges_revision += 1
+            self.view.invalidate()
 
     def _sync_diff_badge(self) -> None:
         if not self.is_mounted:

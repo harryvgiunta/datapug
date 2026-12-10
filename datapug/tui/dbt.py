@@ -10,13 +10,15 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rich.style import Style
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.strip import Strip
 from textual.suggester import SuggestFromList
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree
 from textual.widgets.option_list import Option
@@ -50,6 +52,7 @@ from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_v
 from datapug.keybindings import key_label
 from .dbt_authoring import DbtProblems
 from .lineage_inspector import DbtLineage
+from .model_badges import WorkspaceModelBadges
 from .dbt_completion import DbtTestCompletion, model_columns
 from .editing import DraftTextArea
 from .palette import CommandPalette, CompletionTextArea, FormEditorPane
@@ -121,6 +124,41 @@ class DbtRunSelection:
     jump: DbtNodeResult | None = None
     rerun: bool = False
     vars_override: str = field(default="", repr=False)
+    fix_node: DbtNodeResult | None = None
+    fix_all: bool = False
+
+
+class _DbtRunNodeList(OptionList):
+    """Modal node listing with distinct row navigation and inline [FIX] hit regions."""
+
+    FIX_STYLE = Style(bold=True, underline=True, meta={"dbt_run_fix": True})
+    BINDINGS = [Binding("shift+f", "request_fix", "AI fix")]
+    publication = 0
+
+    class FixRequested(OptionList.OptionSelected):
+        """Ask AI to fix this exact failed node."""
+
+    def render_line(self, y: int) -> Strip:
+        return super().render_line(y).apply_meta({"dbt_run_publication": self.publication})
+
+    def on_click(self, event: events.Click) -> None:
+        event.prevent_default()
+        event.stop()
+        meta = event.style.meta
+        index = meta.get("option")
+        if event.button != 1 or meta.get("dbt_run_publication") != self.publication or index is None:
+            return
+        self.highlighted = index
+        if meta.get("dbt_run_fix"):
+            self.action_request_fix()
+        else:
+            self.action_select()
+
+    def action_request_fix(self) -> None:
+        if (index := self.highlighted) is not None:
+            option = self.get_option_at_index(index)
+            if option.id and option.id.isdecimal():
+                self.post_message(self.FixRequested(self, option, index))
 
 
 class DbtRunChoice(Vertical):
@@ -192,7 +230,8 @@ class DbtRunScreen(DbtDialog):
                  auto_close: bool = False, completed: tuple[DbtRun, DbtRunResult] | None = None,
                  can_rerun: bool = True, compile_reason: str = "", run_label: str = "",
                  vars_override: str = "", stale_reason: str = "", model_guard: Callable[[], bool] | None = None,
-                 investigate: Callable[[DbtRun, DbtNodeResult], None] | None = None) -> None:
+                 investigate: Callable[[DbtRun, DbtNodeResult], None] | None = None,
+                 can_fix: bool = False) -> None:
         super().__init__()
         if prepare is None and completed is None:
             raise ValueError("DbtRunScreen needs a command or a completed result.")
@@ -201,6 +240,7 @@ class DbtRunScreen(DbtDialog):
         self._auto_close = auto_close
         self._completed = completed
         self._can_rerun = can_rerun and not stale_reason
+        self._can_fix = can_fix and not stale_reason
         self._stale_reason = stale_reason
         self._compile_reason = compile_reason
         self._run_label = run_label
@@ -244,10 +284,14 @@ class DbtRunScreen(DbtDialog):
                 inspect = Button("Investigate test", id="dbt-investigate", compact=True)
                 inspect.display = False
                 yield inspect
+                fix_all = Button("FIX ALL FAILURES", id="dbt-run-fix-all", variant="error", compact=True,
+                                 tooltip="Ask AI to fix all failures in this dbt run")
+                fix_all.display = False
+                yield fix_all
             help_text = Static("", id="dbt-run-help", markup=False)
             help_text.display = False
             yield help_text
-            nodes = OptionList(id="dbt-run-nodes", markup=False)
+            nodes = _DbtRunNodeList(id="dbt-run-nodes", markup=False)
             nodes.display = False
             yield nodes
 
@@ -403,10 +447,15 @@ class DbtRunScreen(DbtDialog):
         self.query_one("#dbt-run-rerun", Button).display = self._can_rerun
         self.query_one("#dbt-investigate", Button).display = bool(self._investigate and not self._stale_reason
                                                                  and any(n.evidence for n in self._result_nodes))
+        has_failure = bool(
+            (result is not None and (result.exit_code != 0 or any(n.status.casefold() in self._FAILURES for n in self._result_nodes)))
+            or (result is None and selection.message and selection.message != self._CANCELLED)
+        )
+        self.query_one("#dbt-run-fix-all", Button).display = bool(self._can_fix and has_failure)
         if self._result_nodes:
             self._show_nodes(0)
             if self.app.screen is self:
-                self.query_one("#dbt-run-nodes", OptionList).focus()
+                self.query_one("#dbt-run-nodes", _DbtRunNodeList).focus()
         elif self.app.screen is self:
             button.focus()
 
@@ -422,7 +471,9 @@ class DbtRunScreen(DbtDialog):
         options = [Option("‹ Previous page", id="previous")] if first else []
         for index in range(first, stop):
             node = self._result_nodes[index]
-            prompt = Text.assemble((node.status, "bold"), " · ", node.unique_id)
+            failed = node.status.casefold() in self._FAILURES
+            prefix = (("[FIX]", _DbtRunNodeList.FIX_STYLE), " ") if self._can_fix and failed else ()
+            prompt = Text.assemble(*prefix, (node.status, "bold"), " · ", node.unique_id)
             if node.path:
                 line = f":{node.row + 1}" if node.row is not None else ""
                 prompt.append(f"\n  ↳ {node.path}{line}")
@@ -431,7 +482,8 @@ class DbtRunScreen(DbtDialog):
             options.append(Option(prompt, id=str(index)))
         if stop < len(self._result_nodes):
             options.append(Option("Next page ›", id="next"))
-        listing = self.query_one("#dbt-run-nodes", OptionList)
+        listing = self.query_one("#dbt-run-nodes", _DbtRunNodeList)
+        listing.publication += 1
         listing.display = True
         listing.set_options(options)
         listing.highlighted = int(bool(first))
@@ -442,7 +494,7 @@ class DbtRunScreen(DbtDialog):
 
     @on(Button.Pressed, "#dbt-investigate")
     def action_investigate(self) -> None:
-        listing = self.query_one("#dbt-run-nodes", OptionList)
+        listing = self.query_one("#dbt-run-nodes", _DbtRunNodeList)
         if self._stale_reason or not self._selection or not self._selection.run or not self._investigate:
             return
         option = listing.get_option_at_index(listing.highlighted).id if listing.highlighted is not None else None
@@ -451,9 +503,20 @@ class DbtRunScreen(DbtDialog):
         else:
             self._message("Select a local failed data test from this invocation to investigate.")
 
+    @on(Button.Pressed, "#dbt-run-fix-all")
+    def _fix_all(self) -> None:
+        if self._can_fix and self._selection is not None:
+            self.dismiss(replace(self._selection, fix_all=True))
+
     @on(OptionList.OptionSelected, "#dbt-run-nodes")
     def _open_node(self, event: OptionList.OptionSelected) -> None:
         if self._selection is None:
+            return
+        if isinstance(event, _DbtRunNodeList.FixRequested):
+            if self._can_fix and event.option_id and event.option_id.isdecimal():
+                node = self._result_nodes[int(event.option_id)]
+                if node.status.casefold() in self._FAILURES:
+                    self.dismiss(replace(self._selection, fix_node=node))
             return
         if event.option_id == "previous":
             self._show_nodes(self._first - self._PAGE_SIZE)
@@ -1873,6 +1936,8 @@ class DbtExplorer(Vertical):
                     yield Button("Project Home", id="dbt-home", compact=True)
                     yield Button("Refresh", id="dbt-refresh", compact=True,
                                  tooltip="Reload project files and native or SQLite dbt catalog metadata")
+                yield Button("Base: HEAD", id="dbt-diff-baseline", compact=True,
+                             tooltip="Active diff baseline or branch compare — click to set baseline (e.g. main) or compare refs")
                 yield DbtFilesTree("dbt", id="dbt-tree")
                 yield Static("", id="dbt-explorer-status", markup=False)
             with TabPane("Lineage", id="dbt-panel-lineage"):
@@ -1907,7 +1972,8 @@ class DbtExplorer(Vertical):
         ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
-        ("lineage", "Project Lineage"), ("compile-project", "Compile Project"), ("debug", "Debug dbt Connection"),
+        ("lineage", "Project Lineage"), ("branch-compare", "Diff Baseline / Branch Compare…"),
+        ("compile-project", "Compile Project"), ("debug", "Debug dbt Connection"),
         ("deps", "Install dbt Packages (deps)"), ("results", "Show dbt Runs"),
         ("docs", "Generate & Serve Documentation"), ("stop-docs", "Stop Documentation Server"),
     )
@@ -1972,7 +2038,7 @@ class DbtExplorer(Vertical):
         data = ("file", path)
         leaf = next((item for item in parent.children if item.data == data), None)
         if leaf is None:
-            leaf = parent.add_leaf(Text(relative.name), data=data)
+            leaf = parent.add_leaf(self._file_node_label(path), data=data)
         while parent is not None:
             parent.expand()
             parent = parent.parent
@@ -2076,7 +2142,7 @@ class DbtExplorer(Vertical):
                     self._add_folder_action(directory_node(directory), ArtifactFolder(kind, directory))
             for path in paths:
                 relative = Path(path)
-                directory_node(relative.parent).add_leaf(Text(relative.name), data=("file", path))
+                directory_node(relative.parent).add_leaf(self._file_node_label(path), data=("file", path))
 
         test_roots = roots.get("test", ())
         files, tests = [], []
@@ -2112,6 +2178,37 @@ class DbtExplorer(Vertical):
         self.singular_test_paths = singular_tests
         self.ide._sync_dbt_controls()
         self.ide.ai_panel.target_changed()
+        self.refresh_badges()
+
+    def _file_node_label(self, path: str, badges: WorkspaceModelBadges | None = None) -> Text:
+        label = Text(Path(path).name)
+        snapshot = badges if badges is not None else getattr(self.ide, "model_badges", None)
+        if snapshot is not None and snapshot.enabled:
+            file_badges = snapshot.for_file(path)
+            if file_badges.any:
+                label.append("  ")
+                label.append_text(file_badges.rich_text())
+        return label
+
+    def refresh_badges(self, badges: WorkspaceModelBadges | None = None) -> None:
+        if not self.is_mounted:
+            return
+        baseline_btn = self.query_one("#dbt-diff-baseline", Button)
+        active = bool(self.home and self.ide.session.dbt_enabled)
+        baseline_btn.display = active
+        if active:
+            baseline_btn.label = self.ide.diff_controller.baseline_button_label(self.home)
+        snapshot = badges if badges is not None else getattr(self.ide, "model_badges", None)
+        tree = self.query_one("#dbt-tree", Tree)
+        stack = list(tree.root.children)
+        while stack:
+            node = stack.pop()
+            if isinstance(node.data, tuple) and len(node.data) == 2 and node.data[0] == "file":
+                new_label = self._file_node_label(node.data[1], snapshot)
+                if node.label != new_label:
+                    node.set_label(new_label)
+            elif node.children:
+                stack.extend(node.children)
 
     def refresh_status_hint(self) -> None:
         if not self.home:
@@ -2122,6 +2219,12 @@ class DbtExplorer(Vertical):
         self.query_one("#dbt-explorer-status", Static).update(
             self._status_warning or f"Enter open · {delete_key} delete folder · Ctrl+click / F12 follow dbt references"
         )
+
+    @on(Button.Pressed, "#dbt-diff-baseline")
+    def _diff_baseline(self) -> None:
+        if not self.ide.session.dbt_enabled:
+            return
+        self.ide.diff_controller.open_branch_compare()
 
     @on(Button.Pressed, "#dbt-home")
     def _home(self) -> None:
@@ -2179,6 +2282,8 @@ class DbtExplorer(Vertical):
             self.ide._set_status("Open a file from this workspace's configured dbt project first.")
         elif value == "lineage":
             self.ide.action_dbt_lineage()
+        elif value == "branch-compare":
+            self.ide.diff_controller.open_branch_compare()
         elif value == "stop-docs":
             self.run_worker(self._stop_docs(), group="dbt-docs-stop", exit_on_error=False)
         elif value == "docs":

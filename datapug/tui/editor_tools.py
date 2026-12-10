@@ -30,9 +30,9 @@ def _mapped(index: int, edits: list[LayoutEdit]) -> int:
 
 
 def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = DEFAULT_FORMATTING,
-                  *, dbt_template: bool = False) -> bool:
+                  *, dbt_template: bool = False, strict: bool = False) -> bool:
     """Format the selection (or document) in one undo step, retaining caret/selection."""
-    if editor.read_only:
+    if editor.read_only or getattr(editor, "diff_lock_reason", ""):
         return False
     doc = editor.document
     assert isinstance(doc, Document)
@@ -41,7 +41,7 @@ def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = D
     start, end = sorted((anchor, caret)) if anchor != caret else (0, len(text))
     templated = dbt_template or has_query_jinja(text, dialect=dialect)
     plan = dbt_layout_edits if templated else layout_edits
-    edits = list(plan(text, dialect, start, end, profile))
+    edits = list(plan(text, dialect, start, end, profile, strict=strict))
     if not edits:
         return False
     pos = edits[0].start

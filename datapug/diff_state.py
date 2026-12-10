@@ -99,6 +99,9 @@ class DiffStateManager:
         self._lock = RLock()
         self._op_lock = RLock()
         self.mode: DiffMode = DiffMode.GIT_DIFF
+        self.base_ref: str = "HEAD"
+        self.base_three_dot: bool = True
+        self._base_used_two_dot_fallback: bool = False
         self.comparison: RefComparison | None = None
         self._diffs: dict[str, FileDiff] = {}
         self._external_warnings: dict[str, str] = {}
@@ -157,6 +160,93 @@ class DiffStateManager:
                 )
             return ""
 
+    def working_baseline_label(self) -> str:
+        if not self.shadow.is_real_git:
+            return "shadow-base → working tree"
+        with self._lock:
+            ref = self.base_ref
+            three_dot = self.base_three_dot
+            fallback = self._base_used_two_dot_fallback
+        if ref == "HEAD":
+            return "HEAD → working tree"
+        sep = "..." if (three_dot and not fallback) else ".."
+        return f"{ref}{sep}working tree"
+
+    def short_baseline_label(self) -> str:
+        with self._lock:
+            if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
+                return f"Compare: {self.comparison.label}"
+            if self.mode == DiffMode.AI_REVIEW:
+                return "AI Review"
+            ref = self.base_ref
+        if not self.shadow.is_real_git:
+            return "Base: shadow"
+        return f"Base: {ref}"
+
+    def effective_base_commit(self) -> str | None:
+        """Resolve the active baseline commit without holding ``_lock`` across Git I/O."""
+        with self._lock:
+            mode = self.mode
+            comparison = self.comparison
+            ref = self.base_ref
+            three_dot = self.base_three_dot
+        if mode == DiffMode.AI_REVIEW:
+            return self.shadow.ai_base_commit()
+        if mode == DiffMode.BRANCH_COMPARE and comparison is not None:
+            return comparison.base_commit
+        if not self.shadow.is_real_git:
+            return self.shadow.base_commit()
+        if ref == "HEAD":
+            return self.shadow.head_commit()
+        commit, fallback = self.shadow.resolve_baseline_commit(ref, three_dot=three_dot)
+        with self._lock:
+            if self.base_ref == ref and self.base_three_dot == three_dot:
+                self._base_used_two_dot_fallback = fallback
+        return commit
+
+    def set_working_baseline(
+        self,
+        base_ref: str,
+        *,
+        three_dot: bool = True,
+        drafts: dict[str, str] | None = None,
+    ) -> str:
+        """Set a custom Git baseline ref (e.g. ``main``) for editable working-tree diffs."""
+        if not self.shadow.is_real_git:
+            raise ShadowGitError("Setting a custom Git baseline requires a Git repository.")
+        clean = base_ref.strip() or "HEAD"
+        commit, fallback = self.shadow.resolve_baseline_commit(clean, three_dot=three_dot)
+        with self._op_lock:
+            has_ai = self.shadow.has_active_ai_review()
+            with self._lock:
+                self.base_ref = clean
+                self.base_three_dot = three_dot
+                self._base_used_two_dot_fallback = fallback
+            if has_ai:
+                tracked = self._read_tracked_ai_paths_best_effort()
+                self._publish_ai_review_ownership(tracked)
+                self._load_and_publish_post_ai_overlay(transitioned=False)
+            else:
+                self._publish_git_diff_ownership()
+                items = self.shadow.diff_working_tree_with_drafts(drafts=drafts, base_commit=commit)
+                diffs = {item.path: item for item in items}
+                with self._lock:
+                    if self.mode == DiffMode.GIT_DIFF and self.base_ref == clean:
+                        self._diffs = diffs
+                        self._external_warnings.clear()
+        return self.working_baseline_label()
+
+    def reset_working_baseline(self) -> None:
+        """Restore default working-tree baseline to ``HEAD``."""
+        with self._lock:
+            changed = self.base_ref != "HEAD" or not self.base_three_dot or self._base_used_two_dot_fallback
+            self.base_ref = "HEAD"
+            self.base_three_dot = True
+            self._base_used_two_dot_fallback = False
+            if changed:
+                self._mode_epoch += 1
+                self._path_epochs.clear()
+
     def mode_badge(self) -> str:
         with self._lock:
             if self.mode == DiffMode.AI_REVIEW:
@@ -165,7 +255,7 @@ class DiffStateManager:
             if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
                 return f"BRANCH COMPARE · {self.comparison.label} · Read-only"
         if self.shadow.is_real_git:
-            return "GIT DIFF · HEAD → working tree"
+            return f"GIT DIFF · {self.working_baseline_label()}"
         return "SHADOW DIFF (no .git) · baseline → working tree"
 
     def baseline_label(self) -> tuple[str, str]:
@@ -174,7 +264,8 @@ class DiffStateManager:
                 return "refs/ide/ai-base", "working tree"
             if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
                 return self.comparison.base_ref, self.comparison.target_ref
-        return ("HEAD" if self.shadow.is_real_git else "shadow-base"), "working tree"
+            ref = self.base_ref
+        return (ref if self.shadow.is_real_git else "shadow-base"), "working tree"
 
     @staticmethod
     def _build_external_warnings(items: list[FileDiff] | tuple[FileDiff, ...]) -> dict[str, str]:
@@ -298,7 +389,8 @@ class DiffStateManager:
             mode_epoch = self._mode_epoch
             path_epochs_snapshot = dict(self._path_epochs)
         try:
-            git_items = self.shadow.diff_working_tree_with_drafts()
+            base_oid = self.effective_base_commit()
+            git_items = self.shadow.diff_working_tree_with_drafts(base_commit=base_oid)
         except ShadowGitError as exc:
             return DiffMode.GIT_DIFF, self.all_diffs(), transitioned, str(exc)
         git_diffs = {item.path: item for item in git_items}
@@ -391,7 +483,8 @@ class DiffStateManager:
                     self._ai_locked_paths = frozenset(new_diffs.keys())
                     return dict(self._diffs)
 
-            items = self.shadow.diff_working_tree_with_drafts(drafts=drafts)
+            base_oid = self.effective_base_commit()
+            items = self.shadow.diff_working_tree_with_drafts(drafts=drafts, base_commit=base_oid)
             ai_locked = self._discover_shared_ai_locks()
             new_diffs = {item.path: item for item in items}
             with self._lock:
@@ -615,7 +708,8 @@ class DiffStateManager:
                 if self.mode != DiffMode.GIT_DIFF:
                     raise ShadowGitError("Revert Git Hunk is only available in Git Diff mode.")
             norm = _normalize_rel_path(path)
-            self.shadow.revert_git_hunk(norm, hunk_index)
+            base_oid = self.effective_base_commit()
+            self.shadow.revert_git_hunk(norm, hunk_index, base_commit=base_oid)
             with self._lock:
                 self._diffs.pop(norm, None)
                 self._mode_epoch += 1
@@ -626,7 +720,7 @@ class DiffStateManager:
                 path_epochs_snapshot = dict(self._path_epochs)
             overlay_error = ""
             try:
-                git_items = self.shadow.diff_working_tree_with_drafts()
+                git_items = self.shadow.diff_working_tree_with_drafts(base_commit=base_oid)
             except ShadowGitError as exc:
                 overlay_error = str(exc)
                 current_diff = self.file_diff(norm)

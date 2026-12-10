@@ -50,6 +50,7 @@ from textual.widgets.text_area import Document
 from datapug.ai.context import AIProposal
 from datapug.ai.dbt import DbtAIContext
 from datapug.ai.dbt_move import requested_file_move
+from datapug.ai.dbt_run_fix import DbtRunFixContext, RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.completion.engine import function_insertion
 from datapug.cte_selection import SelectedCte, selected_cte_query
 from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
@@ -91,6 +92,7 @@ from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
+from .model_badges import WorkspaceModelBadges, collect_workspace_badges
 from .editing import CursorPosition, adjust_sql_indent
 from .editor_tools import FindBar, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
@@ -456,6 +458,8 @@ class DataPugApp(App):
         self.dbt_authoring = DbtAuthoring(self)
         self.lineage = LineageWorkspace(self)
         self.diff_controller = DiffController(self)
+        self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
+        self._badge_sig: tuple = ()
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
@@ -585,6 +589,8 @@ class DataPugApp(App):
                         with Vertical(id="schema-pane"):
                             yield Button("Refresh schema", id="refresh-schema", compact=True,
                                          tooltip="Reload catalog metadata from the active source or SQLite dbt project")
+                            yield Button("Base: HEAD", id="schema-diff-baseline", compact=True,
+                                         tooltip="Active dbt diff baseline or branch compare — click to set baseline (e.g. main) or compare refs")
                             yield Tree(Text("datasets"), id="schema-tree")
                     with TabPane("Pages", id="tab-pages"):
                         with Horizontal(id="page-actions"):
@@ -1458,16 +1464,27 @@ class DataPugApp(App):
     @on(Button.Pressed, "#format-query")
     def action_format_sql(self) -> None:
         editor = self.active_sql_editor()
-        if editor.file_format != "sql" or editor.read_only:
+        if editor.file_format != "sql":
+            message = "Format SQL is only available for SQL files."
+            self._set_status(message)
+            self.notify(message, title="Format SQL", severity="warning")
+            return
+        lock_reason = getattr(editor, "diff_lock_reason", "")
+        if editor.read_only or lock_reason:
+            message = lock_reason or "Cannot format a read-only editor."
+            self._set_status(message)
+            self.notify(message, title="Format SQL", severity="warning")
             return
         self.query_one(FindBar).close(restore_focus=False)
         if editor.parent is not None:
             editor.parent.query_one(CommandPalette).close()
         try:
             changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect),
-                                    dbt_template=editor.dbt_template)
+                                    dbt_template=editor.dbt_template, strict=True)
         except ValueError as exc:
-            self._set_status(str(exc))
+            message = str(exc) or "Could not format SQL."
+            self._set_status(message)
+            self.notify(message, title="Format SQL", severity="warning", timeout=8)
         else:
             self._set_status("SQL formatted · undo to restore" if changed else "No formatting changes")
         editor.focus()
@@ -1756,15 +1773,80 @@ class DataPugApp(App):
         if not datasets and self._workspace_key.startswith("dbt:"):
             root.add_leaf(Text(self._project_catalog_note or "No native schema. Check the dbt target in Project Home.",
                                style="dim"), data={"kind": "note"})
+        self._sync_schema_baseline_button()
 
-    @staticmethod
-    def _add_dataset_node(parent, name: str, entry: dict) -> None:
+    def _dataset_node_label(self, name: str, entry: dict, badges: WorkspaceModelBadges | None = None) -> Text:
         label = dataset_label(name, entry["rows"])
         if (kind := entry.get("kind", "table")) != "table":
             label.append(Text("  " + kind, style="dim"))
         if entry.get("temp"):
             label.append(Text("  temp", style="dim italic"))
-        parent.add(label, data={"kind": "dataset", "name": name})
+        snapshot = badges if badges is not None else self.model_badges
+        if snapshot.enabled:
+            ds_badges = snapshot.for_dataset(name)
+            if ds_badges.any:
+                label.append("  ")
+                label.append_text(ds_badges.rich_text())
+        return label
+
+    def _add_dataset_node(self, parent, name: str, entry: dict) -> None:
+        parent.add(self._dataset_node_label(name, entry), data={"kind": "dataset", "name": name})
+
+    def _sync_schema_baseline_button(self) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        try:
+            btn = self.query_one("#schema-diff-baseline", Button)
+        except Exception:
+            return
+        active = bool(self.session.dbt_enabled and self._dbt_home)
+        btn.display = active
+        if active:
+            btn.label = self.diff_controller.baseline_button_label()
+
+    def refresh_model_badges(self) -> None:
+        """Recompute cached model/file/dataset badges and update Schema, dbt Explorer, and Lineage in place."""
+        if not self.is_mounted or self._closing:
+            return
+        badges = collect_workspace_badges(self)
+        sig = badges.signature()
+        self.model_badges = badges
+        self._sync_schema_baseline_button()
+        baseline_label = self.diff_controller.baseline_button_label() if badges.enabled else ""
+        changed = (sig, baseline_label) != self._badge_sig
+        self._badge_sig = (sig, baseline_label)
+        if not changed:
+            return
+        datasets = self.session.source.datasets
+        try:
+            tree = self.query_one("#schema-tree", Tree)
+            stack = list(tree.root.children)
+            while stack:
+                node = stack.pop()
+                if isinstance(node.data, dict) and node.data.get("kind") == "dataset":
+                    name = node.data.get("name", "")
+                    if name in datasets:
+                        new_label = self._dataset_node_label(name, datasets[name], badges)
+                        if node.label != new_label:
+                            node.set_label(new_label)
+                if node.children:
+                    stack.extend(node.children)
+        except Exception:
+            pass
+        try:
+            self.query_one(DbtExplorer).refresh_badges(badges)
+        except Exception:
+            pass
+        self.lineage.set_model_badges(badges)
+        try:
+            self.query_one(DbtLineage).refresh_badges(badges)
+        except Exception:
+            pass
+
+    @on(Button.Pressed, "#schema-diff-baseline")
+    def _schema_diff_baseline(self) -> None:
+        if self.session.dbt_enabled and self._dbt_home:
+            self.diff_controller.open_branch_compare()
 
     def _schema_updated(self, source: DataSource) -> None:
         for palette in self.query(CommandPalette):
@@ -1778,6 +1860,7 @@ class DataPugApp(App):
             self._refresh_tree()
         if self._workspace_ready:
             self.dbt_authoring.request()
+            self.refresh_model_badges()
 
     def _refresh_history(self) -> None:
         table = self.query_one("#history-table", DataTable)
@@ -3361,6 +3444,7 @@ class DataPugApp(App):
             explorer = self.query_one(DbtExplorer)
             if self.session.dbt_project_dir:
                 yield "dbt-project-actions", "Project Actions…", True, lambda: self._show_query_actions(explorer.project_action_items)
+                yield "dbt-branch-compare", "Diff Baseline / Branch Compare…", True, self.diff_controller.open_branch_compare
                 if not self.diff_controller.is_real_git_project():
                     yield "dbt-init-git", "Initialize Git Repository…", not busy, self.diff_controller.open_init_git
             else:
@@ -3380,7 +3464,6 @@ class DataPugApp(App):
                 yield "dbt-close-compiled", "Close compiled SQL", True, self._close_dbt_compile_view
             yield "dbt-reload-file", "Reload File from Disk", not busy, self.reload_dbt_file
             yield "dbt-file-diff", "Git Diff", True, self.action_dbt_diff
-            yield "dbt-branch-compare", "Branch / PR Compare…", True, self.diff_controller.open_branch_compare
             yield "dbt-build-selector", "dbt Build Selector…", True, self.diff_controller.open_dbt_build_selector
             if self.inline_git and self._inline_git_target() is not None:
                 mgr = self.diff_controller.cached_manager()
@@ -3570,6 +3653,8 @@ class DataPugApp(App):
             self.query_one(DocumentView).sync("dbt" if dbt_template else "sql")
         if self._workspace_ready:
             self.dbt_authoring.request()
+            if not defer_diff:
+                self.refresh_model_badges()
 
     def _can_edit_yaml(self) -> bool:
         return (not self.function_mode and self.session.dbt_enabled and self._dbt_file is not None
@@ -3667,6 +3752,7 @@ class DataPugApp(App):
         self.diff_controller.invalidate_head_cache(self._dbt_home or None)
         self.diff_controller.schedule_draft_refresh(immediate=True)
         self.diff_controller.request_lineage_impact(immediate=True)
+        self.refresh_model_badges()
 
     @on(GitStatusButton.SnapshotChanged)
     def _lineage_git_changed(self) -> None:
@@ -3674,6 +3760,7 @@ class DataPugApp(App):
             self.dbt_authoring.request()
             self.diff_controller.sync_editor(check_external=True)
             self.diff_controller.request_lineage_impact()
+            self.refresh_model_badges()
 
     def _finish_yaml_edit(self) -> bool:
         # Keyboard navigation may replace a page before its fields receive blur.
@@ -3894,7 +3981,41 @@ class DataPugApp(App):
             self._set_status(selection.message)
             self.dbt_authoring.invalidate()
             run, result = selection.run, selection.result
-            if selection.jump is not None and selection.jump.path:
+            if selection.fix_node is not None or selection.fix_all:
+                target_label = f"{run.target.profile} / {run.target.name}" if run and run.target else ""
+                verb_label = f"dbt {run.verb}" if run else "dbt run"
+                messages = tuple(filter(None, (result.message if result and result.message else selection.message,)))
+                nodes = (
+                    (selection.fix_node,)
+                    if selection.fix_node is not None
+                    else tuple(n for n in (result.nodes if result else ()) if is_failed_node_status(n.status))
+                )
+                failures = tuple(
+                    RunFailureItem(
+                        unique_id=n.unique_id,
+                        status=n.status,
+                        reason=n.reason,
+                        path=n.path,
+                        row=n.row,
+                        revision=n.source_revision,
+                        parents=n.evidence.parents if n.evidence is not None else (),
+                        failure_count=n.evidence.failures if n.evidence is not None else None,
+                        test_kind=n.evidence.kind if n.evidence is not None else "",
+                    )
+                    for n in nodes
+                )
+                self._fix_dbt_run(RunFixRequest(
+                    run_id=result.invocation_id if result and result.invocation_id else "dbt-dialog",
+                    project=home,
+                    label=verb_label,
+                    target=target_label,
+                    status="failed",
+                    exit_code=result.exit_code if result else 1,
+                    messages=messages,
+                    failures=failures,
+                    fix_all=selection.fix_all,
+                ))
+            elif selection.jump is not None and selection.jump.path:
                 self.open_dbt_file(home, selection.jump.path, row=selection.jump.row)
             elif run and result is not None and result.exit_code == 0 and accept is not None:
                 accept(run, result)
@@ -3902,7 +4023,7 @@ class DataPugApp(App):
         self.palette.close()
         screen = DbtRunScreen(checked, sql_source=self.session.native_destination(),
                               auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
-                              run_label=run_label, vars_override=vars_override)
+                              run_label=run_label, vars_override=vars_override, can_fix=True)
         self.push_screen(screen, closed)
 
     def _launch_dbt(self, prepare: Callable[[str], DbtRun], *, label: str,
@@ -3921,6 +4042,28 @@ class DataPugApp(App):
 
     def _investigate_run_node(self, run_id: str, node_id: str) -> None:
         self.runs.investigate(run_id, node_id)
+
+    def _fix_run_node(self, run_id: str, node_id: str) -> None:
+        if request := self.runs.fix_request(run_id, node_id):
+            self._fix_dbt_run(request)
+
+    def _fix_run_failures(self, run_id: str) -> None:
+        if request := self.runs.fix_request(run_id):
+            self._fix_dbt_run(request)
+
+    def _fix_dbt_run(self, request: RunFixRequest) -> None:
+        if self._modal_open() or self.function_mode:
+            return
+        if not self.session.dbt_enabled or self.session.dbt_project_dir != request.project:
+            self._set_status("Open the dbt project for this run before requesting an AI fix.")
+            return
+        config = self.session.ai_config
+        if not config.base_url or not config.model:
+            self.notify("Configure the AI provider, then choose FIX again. Nothing was sent.")
+            self.push_screen(AIProviderScreen(self))
+            return
+        self.palette.close()
+        self.ai_panel.fix_dbt_run(request)
 
     def _open_run_node(self, record: RunRecord, node: RunNode) -> None:
         if (self._modal_open() or not self.session.dbt_enabled or record.workspace != self._workspace_key
@@ -4705,7 +4848,9 @@ class DataPugApp(App):
         workflow = context.workflow if isinstance(context, DbtAIContext) and context.workflow.active else None
         for draft in proposal.dbt_drafts:
             if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
-                if workflow is None or draft.path not in workflow.model_paths:
+                if (workflow is None or draft.path not in workflow.model_paths) and not (
+                    isinstance(context, DbtRunFixContext) and draft.path in context.staged_paths
+                ):
                     raise DbtError("An unlinked query can only propose project YAML or reviewed dbt workflow models.")
             if read_file(project, draft.path) != draft.before:
                 raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")

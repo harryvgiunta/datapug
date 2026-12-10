@@ -31,6 +31,7 @@ from datapug.sql import SqlError, Token, _relation_end, _relation_sites, cte_dec
 
 from datapug.completion.catalog import KEYWORDS
 from .dbt_layout import DbtFormatError
+from .sql_layout import SqlFormatError
 from .diagnostic_style import error_span, supports_undercurl, terminal_strip
 from .editor_tools import format_editor
 from .editing import DraftTextArea
@@ -1199,8 +1200,8 @@ class QueryTextArea(DraftTextArea):
         if self.selection.is_empty and (profile := self._typing_profile()) is not None:
             try:
                 format_editor(self, self.dialect, profile, dbt_template=self.dbt_template)
-            except DbtFormatError:
-                # A partially typed template stays untouched; manual Format reports its location.
+            except (DbtFormatError, SqlFormatError):
+                # A partially typed query/template stays untouched; manual Format reports its location.
                 pass
 
     COMPONENT_CLASSES = {

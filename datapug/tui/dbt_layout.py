@@ -13,7 +13,7 @@ from datapug.dbt_analysis import _DbtParser, _JINJA, _tag_call
 from datapug.dbt_index import _Tag, _tags
 from datapug.formatting import FormattingProfile
 from datapug.sql import SqlError, Token, lex_sql, line_column
-from datapug.tui.sql_layout import LayoutEdit, _SQLITE_PARAMETER_SUFFIX, _statements, layout_edits
+from datapug.tui.sql_layout import LayoutEdit, SqlFormatError, _PAIRS, _SQLITE_PARAMETER_SUFFIX, _statements, layout_edits
 from datapug.tui.sql_style import _JOIN_PREFIX
 
 _MAX_CHARS = 128_000
@@ -213,17 +213,52 @@ _CLAUSE_CONTEXT = {
 }
 
 
-def _regions(shadow: str, cuts: list[int], dialect: str) -> Iterator[tuple[int, int, str]]:
+def _balanced_delimiters(shadow: str, dialect: str) -> bool:
+    """Check whether (), [], {}, and CASE...END balance across the whole masked SQL."""
+    try:
+        tokens = [t for t in lex_sql(shadow, dialect=dialect) if t.kind not in {"whitespace", "comment"}]
+    except SqlError:
+        return False
+    stack: list[tuple[str, int]] = [("", 0)]
+    prev = ""
+    for token in tokens:
+        text = token.text
+        word = token.text.upper() if token.kind == "word" and prev != "." else ""
+        if text in _PAIRS:
+            stack.append((_PAIRS[text], 0))
+        elif text in (")", "]", "}"):
+            close, cases = stack[-1]
+            if text != close or cases:
+                return False
+            stack.pop()
+        elif word == "CASE":
+            close, cases = stack[-1]
+            stack[-1] = (close, cases + 1)
+        elif word == "END" and stack[-1][1]:
+            close, cases = stack[-1]
+            stack[-1] = (close, cases - 1)
+        elif text == ";":
+            if len(stack) != 1 or stack[0][1]:
+                return False
+        prev = text
+    return len(stack) == 1 and stack[0][1] == 0
+
+
+def _regions(shadow: str, cuts: list[int], dialect: str, *, strict: bool = False,
+             skipped: list[tuple[str, int]] | None = None) -> Iterator[tuple[int, int, str]]:
     """Isolate branches, retaining native statement and opaque-body boundaries."""
     if not cuts:
         yield 0, len(shadow), ""
         return
-    for raw in _statements(shadow, dialect):
+    for raw in _statements(shadow, dialect, strict=strict):
         tokens = [t for t in raw if t.kind not in {"comment", "whitespace"}]
         if not tokens:
             continue
         head = tokens[0].text.upper()
         if head == "COPY" or any(t.text == "\\" for t in tokens):
+            if skipped is not None:
+                bad = next((t for t in tokens if t.text == "\\"), tokens[0])
+                skipped.append(("COPY and psql commands cannot be formatted automatically", bad.start))
             return
         lo, hi = raw[0].start, raw[-1].end
         # Include a query's original line indentation, never a preceding semicolon.
@@ -235,8 +270,12 @@ def _regions(shadow: str, cuts: list[int], dialect: str) -> Iterator[tuple[int, 
             continue
         if (head not in {"WITH", "SELECT", "FROM", "JOIN"} and head not in _JOIN_PREFIX
                 or any(t.text == ";" for t in tokens)):
+            if skipped is not None:
+                skipped.append(("This templated SQL statement cannot be formatted automatically", tokens[0].start))
             continue
         if dialect == "sqlite" and any(_SQLITE_PARAMETER_SUFFIX.match(shadow, t.start) for t in tokens):
+            if skipped is not None:
+                skipped.append(("SQLite parameter suffix syntax cannot be formatted automatically", tokens[0].start))
             continue
         cut_set = set(selected)
         first: Token | None = None
@@ -253,14 +292,21 @@ def _regions(shadow: str, cuts: list[int], dialect: str) -> Iterator[tuple[int, 
 
 
 def dbt_layout_edits(sql: str, dialect: str, start: int, end: int,
-                     profile: FormattingProfile) -> Iterator[LayoutEdit]:
+                     profile: FormattingProfile, *, strict: bool = False) -> Iterator[LayoutEdit]:
     """Yield ordered native edits only where their complete span is authored SQL."""
-    if dialect not in {"postgres", "duckdb", "sqlite"} or start >= end:
+    if start >= end:
+        return
+    if dialect not in {"postgres", "duckdb", "sqlite"}:
+        if strict:
+            raise DbtFormatError(f"SQL formatting is not supported for dialect '{dialect}'.")
         return
     if len(sql) > _MAX_CHARS:
         raise DbtFormatError("Document exceeds the dbt formatting size limit (starting at line 1).")
     if not _OPEN.search(sql):
-        yield from layout_edits(sql, dialect, start, end, profile)
+        try:
+            yield from layout_edits(sql, dialect, start, end, profile, strict=strict)
+        except SqlFormatError as exc:
+            raise DbtFormatError(str(exc)) from None
         return
     holes = _holes(sql)
     try:
@@ -270,14 +316,44 @@ def dbt_layout_edits(sql: str, dialect: str, start: int, end: int,
         raise DbtFormatError(f"Unclosed SQL quote or comment at line {line}, column {col}.") from None
     ends = [b for _, b in mask.protected]
     newline = _NEWLINE.search(sql)
-    for lo, hi, context in _regions(mask.text, mask.cuts, dialect):
+    buffered: list[LayoutEdit] = []
+    skipped: list[tuple[str, int]] = []
+    split_errors: list[tuple[str, int]] = []
+    handled = 0
+    balanced_whole: bool | None = None
+    try:
+        regions = list(_regions(mask.text, mask.cuts, dialect, strict=strict, skipped=skipped if strict else None))
+    except SqlFormatError as exc:
+        offset = max(0, min(len(sql), exc.offset)) if exc.offset is not None else 0
+        line, col = line_column(sql, offset)
+        reason = exc.reason or str(exc).rstrip(".")
+        raise DbtFormatError(f"{reason} at line {line}, column {col}.") from None
+    for lo, hi, context in regions:
         if hi <= start or end <= lo:
             continue
         # Retain the document's newline convention even for a one-line branch.
         prefix = (newline[0] if newline else "") + context
         base = lo - len(prefix)
         chunk = prefix + mask.text[lo:hi]
-        for edit in layout_edits(chunk, dialect, max(start, lo) - base, min(end, hi) - base, profile):
+        try:
+            region_edits = list(layout_edits(chunk, dialect, max(start, lo) - base, min(end, hi) - base,
+                                             profile, strict=strict))
+        except SqlFormatError as exc:
+            authored = max(lo, min(hi, exc.offset + base)) if exc.offset is not None else lo
+            line, col = line_column(sql, authored)
+            reason = exc.reason or str(exc).rstrip(".")
+            if mask.cuts and (
+                any(k in reason for k in ("Unclosed", "closing", "CASE"))
+                or "not supported" in reason.lower()
+            ):
+                if balanced_whole is None:
+                    balanced_whole = _balanced_delimiters(mask.text, dialect)
+                if balanced_whole:
+                    split_errors.append(("Cannot format SQL split across Jinja control tags", authored))
+                    continue
+            raise DbtFormatError(f"{reason} at line {line}, column {col}.") from None
+        handled += 1
+        for edit in region_edits:
             a, b = edit.start + base, edit.end + base
             i = bisect_right(ends, a) if a != b else bisect_left(ends, a)
             flexible = a in mask.flexible_edges or b in mask.flexible_edges
@@ -293,4 +369,18 @@ def dbt_layout_edits(sql: str, dialect: str, start: int, end: int,
             if not edit.replacement and not flexible and (
                     i and ends[i - 1] == a or i < len(ends) and mask.protected[i][0] == b):
                 continue
-            yield LayoutEdit(a, b, edit.replacement)
+            mapped = LayoutEdit(a, b, edit.replacement)
+            if strict:
+                buffered.append(mapped)
+            else:
+                yield mapped
+    if strict:
+        if split_errors:
+            reason, offset = next(((r, pos) for r, pos in split_errors if start <= pos < end), split_errors[0])
+            line, col = line_column(sql, offset)
+            raise DbtFormatError(f"{reason} at line {line}, column {col}.")
+        if handled == 0 and skipped:
+            reason, offset = next(((r, pos) for r, pos in skipped if start <= pos < end), skipped[0])
+            line, col = line_column(sql, offset)
+            raise DbtFormatError(f"{reason} at line {line}, column {col}.")
+        yield from buffered

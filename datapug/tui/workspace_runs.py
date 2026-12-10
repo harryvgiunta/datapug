@@ -8,8 +8,9 @@ from time import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.dbt import DbtError
-from datapug.dbt_run import DbtNodeResult, DbtNodeUpdate, DbtRun
+from datapug.dbt_run import DBT_STARTUP_MESSAGES, DbtNodeResult, DbtNodeUpdate, DbtRun
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ class WorkspaceRuns:
         self._records = sorted(recent, key=lambda r: r.started, reverse=True)
         self.ide.runs_panel.close_config()
         self.ide.runs_panel.show_runs(self._records)
+        self.ide.refresh_model_badges()
         if not scope[1]:
             return
 
@@ -91,6 +93,7 @@ class WorkspaceRuns:
             self._records.sort(key=lambda r: r.started, reverse=True)
             del self._records[MAX_RECORDS:]
             self.ide.runs_panel.show_runs(self._records)
+            self.ide.refresh_model_badges()
 
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
@@ -214,6 +217,7 @@ class WorkspaceRuns:
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
+                    app.refresh_model_badges()
                     app._set_status(warning or f"{record.label} · {record.status}")
                     if current() and target is not None and target.adapter == "sqlite":
                         # Even failed/cancelled builds may have committed earlier models.
@@ -254,6 +258,83 @@ class WorkspaceRuns:
     def can_investigate(self, run_id: str, node_id: str) -> bool:
         action = self._actions.get(run_id)
         return bool(action and node_id in action.evidence and action.current())
+
+    def run_record(self, run_id: str) -> RunRecord | None:
+        return next((r for r in self.records if r.id == run_id and self._here(r)), None)
+
+    def failed_nodes(self, run_id: str) -> tuple[RunNode, ...]:
+        record = self.run_record(run_id)
+        if record is None:
+            return ()
+        return tuple(node for node in record.nodes.values() if is_failed_node_status(node.status))
+
+    def can_fix(self, run_id: str, node_id: str) -> bool:
+        if self.busy:
+            return False
+        record = self.run_record(run_id)
+        if record is None or record.status == "running":
+            return False
+        node = record.nodes.get(node_id)
+        return bool(node is not None and is_failed_node_status(node.status))
+
+    def can_fix_all(self, run_id: str) -> bool:
+        if self.busy:
+            return False
+        record = self.run_record(run_id)
+        if record is None or record.status == "running":
+            return False
+        return record.status == "failed" or any(is_failed_node_status(node.status) for node in record.nodes.values())
+
+    def _failure_item(self, run_id: str, node: RunNode) -> RunFailureItem:
+        action = self._actions.get(run_id)
+        result = action.evidence.get(node.unique_id) if action and action.current() else None
+        evidence = result.evidence if result is not None else None
+        return RunFailureItem(
+            unique_id=node.unique_id,
+            status=node.status,
+            reason=node.reason,
+            path=node.path,
+            row=node.row,
+            revision=node.revision,
+            parents=evidence.parents if evidence is not None else (),
+            failure_count=evidence.failures if evidence is not None else None,
+            test_kind=evidence.kind if evidence is not None else "",
+        )
+
+    def fix_request(self, run_id: str, node_id: str | None = None) -> RunFixRequest | None:
+        record = self.run_record(run_id)
+        if record is None:
+            return None
+        messages = tuple(m for m in record.messages if m not in DBT_STARTUP_MESSAGES)
+        if node_id is not None:
+            if not self.can_fix(run_id, node_id):
+                return None
+            node = record.nodes[node_id]
+            return RunFixRequest(
+                run_id=record.id,
+                project=record.project,
+                label=record.label,
+                target=record.target,
+                status=record.status,
+                exit_code=record.exit_code,
+                messages=messages,
+                failures=(self._failure_item(run_id, node),),
+                fix_all=False,
+            )
+        if not self.can_fix_all(run_id):
+            return None
+        failures = tuple(self._failure_item(run_id, node) for node in self.failed_nodes(run_id))
+        return RunFixRequest(
+            run_id=record.id,
+            project=record.project,
+            label=record.label,
+            target=record.target,
+            status=record.status,
+            exit_code=record.exit_code,
+            messages=messages,
+            failures=failures,
+            fix_all=True,
+        )
 
     def investigate(self, run_id: str, node_id: str) -> None:
         if self.can_investigate(run_id, node_id):

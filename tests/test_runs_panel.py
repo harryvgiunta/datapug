@@ -56,6 +56,12 @@ class _Host(App):
     def _investigate_run_node(self, key, node_id):
         self.commands.append(('investigate', key, node_id))
 
+    def _fix_run_node(self, key, node_id):
+        self.commands.append(('fix', key, node_id))
+
+    def _fix_run_failures(self, key):
+        self.commands.append(('fix-all', key))
+
     def action_dbt_selection(self):
         self.commands.append('custom')
 
@@ -314,3 +320,116 @@ def test_superseded_history_loads_and_shutdown_do_not_leak_coroutines(tmp_path, 
     gc.collect()  # Release any references retained by the closed Textual message pumps.
     assert not [w.message for w in recwarn if issubclass(w.category, RuntimeWarning)
                 and 'WorkspaceRuns.sync' in str(w.message) and 'was never awaited' in str(w.message)]
+
+
+def _fix_cell(app, listing, node):
+    """Locate the rendered [FIX] region on the first painted line of a failed row."""
+    index = listing.get_option_index(node.unique_id)
+    area = listing.scrollable_content_region
+    for y in range(area.y, area.bottom):
+        for x in range(area.x, area.right):
+            meta = app.screen.get_style_at(x, y).meta
+            if meta.get('option') == index and meta.get('run_fix'):
+                return x - listing.region.x, y - listing.region.y
+    raise AssertionError(f'Expected [FIX] on screen for {node.unique_id}')
+
+
+def test_runs_panel_per_failure_fix_and_fix_all_failures_controls():
+    class _FixCapabilities(_Capabilities):
+        def __init__(self, records):
+            self._records = records
+
+        def can_fix(self, key, node_id):
+            record = self._records.get(key)
+            if self.busy or record is None or record.status == 'running':
+                return False
+            node = record.nodes.get(node_id)
+            return bool(node and node.status.casefold() in {'fail', 'failed', 'error', 'runtime error'})
+
+        def can_fix_all(self, key):
+            record = self._records.get(key)
+            if self.busy or record is None or record.status == 'running':
+                return False
+            return record.status == 'failed' or any(
+                n.status.casefold() in {'fail', 'failed', 'error', 'runtime error'} for n in record.nodes.values()
+            )
+
+    async def scenario():
+        app = _Host()
+        passed = RunNode('model.shop.ok', 'success', path='models/ok.sql', row=0, revision='a' * 64)
+        failed_model = RunNode('model.shop.orders', 'error', 'Column not found.', 'models/orders.sql', 2, 'b' * 64)
+        failed_test = RunNode('test.shop.orders_key.123456789a', 'fail', '1 failure reported.', 'models/schema.yml', 5, 'c' * 64)
+        skipped = RunNode('model.shop.downstream', 'skipped', 'Not executed.', 'models/downstream.sql', 0, 'd' * 64)
+        live = replace(_record('live', passed, failed_model, failed_test, skipped), status='running', finished=None)
+        clean = replace(_record('clean', passed), status='success', finished=1700000005, exit_code=0)
+        run_err = replace(RunRecord('parse', 'workspace', 'project', 'Build selection', 'local / dev', 1700000010,
+                                    status='failed', finished=1700000012, exit_code=2,
+                                    messages=['Invalid YAML structure.']), file='')
+        records = {'live': live, 'clean': clean, 'parse': run_err}
+        app.runs = _FixCapabilities(records)
+        app.runs.busy = True
+
+        async with app.run_test(size=(42, 26)) as pilot:
+            panel = app.query_one(RunsPanel)
+            listing = app.query_one('#runs-nodes', OptionList)
+            fix_all = app.query_one('#runs-fix-all', Button)
+            assert str(fix_all.label) == 'FIX ALL FAILURES'
+
+            # While running, neither [FIX] nor FIX ALL FAILURES is enabled.
+            panel.show_runs([live, clean, run_err])
+            await pilot.pause()
+            assert not fix_all.display
+            assert '[FIX]' not in str(listing.get_option(failed_model.unique_id).prompt)
+
+            # Transition to finished failed run: [FIX] appears on failed nodes only, and FIX ALL FAILURES appears.
+            app.runs.busy = False
+            live.status, live.finished, live.exit_code = 'failed', 1700000008, 1
+            panel.show_runs([live, clean, run_err])
+            await pilot.pause()
+            assert fix_all.display and fix_all.is_on_screen
+            assert '[FIX]' not in str(listing.get_option(passed.unique_id).prompt)
+            assert '[FIX]' not in str(listing.get_option(skipped.unique_id).prompt)
+            assert '[FIX]' in str(listing.get_option(failed_model.unique_id).prompt)
+            assert '[FIX]' in str(listing.get_option(failed_test.unique_id).prompt)
+
+            # Clicking non-[FIX] body selects the failed row without opening or fixing.
+            assert await pilot.click(listing, offset=_cell(app, listing, failed_model))
+            assert listing.highlighted_option.id == failed_model.unique_id
+            assert not app.commands and not app.opened
+
+            # Clicking [FIX] triggers AI fix for that exact node without opening it.
+            assert await pilot.click(listing, offset=_fix_cell(app, listing, failed_model))
+            assert app.commands == [('fix', 'live', failed_model.unique_id)] and not app.opened
+
+            # Shift+F on a failed row triggers fix; Shift+F on a passing row does nothing.
+            listing.focus()
+            listing.highlighted = listing.get_option_index(passed.unique_id)
+            await pilot.press('shift+f')
+            assert len(app.commands) == 1
+            listing.highlighted = listing.get_option_index(failed_test.unique_id)
+            await pilot.press('shift+f')
+            assert app.commands == [('fix', 'live', failed_model.unique_id), ('fix', 'live', failed_test.unique_id)]
+
+            # Clicking FIX ALL FAILURES triggers fix-all for this run.
+            assert await pilot.click('#runs-fix-all')
+            assert app.commands[-1] == ('fix-all', 'live')
+
+            # Hovering a fixable row advertises [FIX] / Shift+F.
+            await pilot.hover(listing, offset=_fix_cell(app, listing, failed_model))
+            await pilot.pause()
+            assert 'Shift+F' in str(listing.tooltip)
+
+            # Switching to a passing run hides FIX ALL FAILURES.
+            picker = app.query_one('#runs-history', Select)
+            picker.value = 'clean'
+            await pilot.pause()
+            assert not fix_all.display
+
+            # Switching to a run-level failure with 0 nodes still displays FIX ALL FAILURES.
+            picker.value = 'parse'
+            await pilot.pause()
+            assert fix_all.display
+            assert await pilot.click('#runs-fix-all')
+            assert app.commands[-1] == ('fix-all', 'parse')
+
+    asyncio.run(scenario())

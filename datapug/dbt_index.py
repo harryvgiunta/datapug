@@ -392,6 +392,8 @@ class DbtResource:
     layer: str = ""
     schema: str = ""
     database: str = ""
+    artifact_relation: str = ""
+    artifact_revision: str = ""
 
     @property
     def display_name(self) -> str:
@@ -569,6 +571,30 @@ def _identity(item: DbtResource) -> tuple[str, str, str, str, str]:
     return item.kind, item.package, item.source, item.name, item.version
 
 
+def _artifact_relation(node: Mapping, config: Mapping, dialect: str) -> str:
+    raw_relation = node.get("relation_name")
+    parts = relation_parts(raw_relation, dialect=dialect) if _resource_name(raw_relation) else None
+    if not _resource_name(raw_relation) or not parts or config.get("materialized") == "ephemeral":
+        return ""
+    if dialect == "postgres" and (database := node.get("database")):
+        # Do not match a relation from another database to a local schema.table.
+        if not _resource_name(database) or len(parts) == 1 or len(parts) == 3 and parts[0] != database:
+            return ""
+        if len(parts) == 2:
+            return quote_identifier(database) + "." + raw_relation
+        return raw_relation
+    return raw_relation
+
+
+def _artifact_revision(node: Mapping) -> str:
+    code = node.get("raw_code")
+    if code is None:
+        code = node.get("raw_sql")
+    if not isinstance(code, str) or len(code) > _MAX_TEXT:
+        return ""
+    return file_revision(code.replace("\r\n", "\n").strip())
+
+
 @dataclass(frozen=True, slots=True)
 class IndexNote:
     message: str
@@ -715,6 +741,20 @@ class DbtIndex:
             return self._texts[path]
         except KeyError:
             raise DbtError(f"No indexed text for {path}.") from None
+
+    def artifact_matches(self, resource: DbtResource) -> bool:
+        """True when a manifest relation matches the resource's current authored input."""
+        if not resource.artifact_relation:
+            return False
+        if not resource.path.lower().endswith(".sql"):
+            return True
+        if not resource.artifact_revision:
+            return True
+        try:
+            current = self.read(resource.path)
+        except DbtError:
+            return False
+        return file_revision(current.replace("\r\n", "\n").strip()) == resource.artifact_revision
 
     def sql_files(self) -> Iterator[tuple[str, str]]:
         return ((path, text) for path, text in self._texts.items() if path.lower().endswith('.sql'))
@@ -1743,20 +1783,7 @@ class _IndexBuilder:
                 if len(self.resources) + len(external) >= _MAX_RESOURCES:
                     self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
                     continue
-                raw_relation = node.get("relation_name")
-                parts = relation_parts(raw_relation, dialect=self.dialect) if _resource_name(raw_relation) else None
-                if not _resource_name(raw_relation) or not parts or config.get("materialized") == "ephemeral":
-                    relation = ""
-                elif self.dialect == "postgres" and (database := node.get("database")):
-                    # Do not match a relation from another database to a local schema.table.
-                    if not _resource_name(database) or len(parts) == 1 or len(parts) == 3 and parts[0] != database:
-                        relation = ""
-                    elif len(parts) == 2:
-                        relation = quote_identifier(database) + "." + raw_relation
-                    else:
-                        relation = raw_relation
-                else:
-                    relation = raw_relation
+                relation = _artifact_relation(node, config, self.dialect)
                 schema, database = self.artifact_metadata(node, relation)
                 origin = node.get('original_file_path')
                 layer = _metadata_layer(node) or _resource_layer(kind, name, origin if isinstance(origin, str) else '')
@@ -1772,10 +1799,21 @@ class _IndexBuilder:
             return {}
         for key, node in local_metadata:
             item = self.resources[key]
-            relation = node.get('relation_name')
-            schema, database = self.artifact_metadata(node, relation if _resource_name(relation) else '')
-            self.resources[key] = replace(item, layer=self.explicit_layers.get(key) or _metadata_layer(node) or item.layer,
-                                          schema=item.schema or schema, database=item.database or database)
+            config = node.get('config')
+            config = config if isinstance(config, dict) else {}
+            art_relation = _artifact_relation(node, config, self.dialect)
+            art_revision = _artifact_revision(node)
+            raw_relation = node.get('relation_name')
+            schema, database = self.artifact_metadata(
+                node, art_relation or (raw_relation if _resource_name(raw_relation) else ''))
+            self.resources[key] = replace(
+                item,
+                layer=self.explicit_layers.get(key) or _metadata_layer(node) or item.layer,
+                schema=item.schema or schema,
+                database=item.database or database,
+                artifact_relation=art_relation,
+                artifact_revision=art_revision,
+            )
         for item, _ in external:
             self.resources[item.key] = item
             ids[item.key] = item.key

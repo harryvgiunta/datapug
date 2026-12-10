@@ -8,8 +8,17 @@ import re
 from rich.cells import cell_len
 
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
-from datapug.sql import SqlError, Token, cte_declarations, lex_sql, statement_spans
+from datapug.sql import SqlError, Token, cte_declarations, lex_sql, line_column, statement_spans
 from datapug.tui.sql_style import _JOIN_PREFIX, formatting_head, style_tokens
+
+
+class SqlFormatError(ValueError):
+    """A source-free SQL formatting diagnostic suitable for display in the editor."""
+
+    def __init__(self, message: str, *, offset: int | None = None, reason: str = "") -> None:
+        super().__init__(message)
+        self.offset = offset
+        self.reason = reason
 
 
 @dataclass
@@ -26,6 +35,7 @@ class _Scope:
     distinct_on: bool = False
     clause_col: int = 0
     dml: str = ""
+    open_at: int = -1
 
     def continuation(self, profile: FormattingProfile) -> int:
         return self.clause_col + profile.continuation_indent + (
@@ -88,9 +98,14 @@ class _CaseLayout:
 
 def _breaks(
     tokens: list[Token], head: int, dialect: str, line_starts: set[int], profile: FormattingProfile,
-    cases: _CaseLayout | None, base_indent: int,
+    cases: _CaseLayout | None, base_indent: int, *, sql: str = "", strict: bool = False,
 ) -> tuple[dict[int, int], dict[int, int], list[tuple[list[int], int]]] | None:
     """Clause and projection breaks keyed by token index, plus local comma lists."""
+    def fail(reason: str, offset: int) -> None:
+        if strict:
+            line, col = line_column(sql, offset)
+            raise SqlFormatError(f"{reason} at line {line}, column {col}.", offset=offset, reason=reason)
+
     # Qualified names and prefixed parameters can contain clause keywords.
     words = [
         t.text.upper() if t.kind == "word" and not (
@@ -111,6 +126,7 @@ def _breaks(
     projections: dict[int, int] = {}
     groups: list[tuple[list[int], int]] = []
     case_stack: list[int] = []
+    open_cases: list[int] = []
     range_separator = -2
     for i, (word, token) in enumerate(zip(words, tokens)):
         scope = scopes[-1]
@@ -131,6 +147,7 @@ def _breaks(
                            and (prev in {'FROM', 'JOIN', 'LATERAL', 'ONLY'} or tokens[i - 1].text in {'(', ','}))
             depth = scope.indent + (profile.indent_size if query or table_group else 0)
             if depth - base_indent > _MAX_QUERY_DEPTH * profile.indent_size:
+                fail("Query nesting exceeds the formatting depth limit", token.start)
                 return None
             wrap = query and (profile.wrap_ctes if i in bodies else profile.wrap_subqueries)
             grouped = (text == "(" and not query and not scope.cases and not scope.between
@@ -139,12 +156,18 @@ def _breaks(
                             or i and tokens[i - 1].text == "("))
             clause = 'FROM' if table_group else scope.clause if grouped else ''
             scopes.append(_Scope(_PAIRS[text], depth, query, clause, wrap_query=wrap,
-                                 clause_col=scope.clause_col if grouped else depth))
+                                 clause_col=scope.clause_col if grouped else depth, open_at=i))
             if query:
                 if wrap or i + 1 in line_starts:
                     lines[i + 1] = _clause_column(depth, following, profile) if following else depth
         elif text in (")", "]", "}"):
             if text != scope.close or scope.cases:
+                if scope.cases:
+                    fail(f"Unclosed CASE expression before closing '{text}'", token.start)
+                elif scope.close:
+                    fail(f"Mismatched closing '{text}' (expected '{scope.close}')", token.start)
+                else:
+                    fail(f"Unexpected closing '{text}'", token.start)
                 return None
             scopes.pop()
             parent = scopes[-1]
@@ -160,8 +183,10 @@ def _breaks(
                     lines[i] = parent.indent
         elif word == "CASE":
             scope.cases += 1
+            open_cases.append(i)
             if cases is not None:
                 if len(case_stack) >= _MAX_QUERY_DEPTH:
+                    fail("CASE nesting exceeds the formatting depth limit", token.start)
                     return None
                 cases.owners[i] = case_stack[-1] if case_stack else i
                 case_stack.append(i)
@@ -187,6 +212,8 @@ def _breaks(
                     cases.inline.add(i + 1)
             if word == "END":
                 scope.cases -= 1
+                if open_cases:
+                    open_cases.pop()
             continue
         elif i == head and word in {"AND", "OR", "ON"}:
             scope.clause = "ON" if word == "ON" else "WHERE"
@@ -291,6 +318,11 @@ def _breaks(
         if i in lines and word != "AND":
             scope.between = False
     if len(scopes) != 1 or scopes[0].cases:
+        if scopes[-1].cases and open_cases:
+            fail("Unclosed CASE expression starting", tokens[open_cases[-1]].start)
+        elif len(scopes) != 1 and scopes[-1].open_at >= 0:
+            opener = tokens[scopes[-1].open_at]
+            fail(f"Unclosed '{opener.text}' starting", opener.start)
         return None
     scopes[0].finish_projection(len(tokens), projections, groups, profile)
     scopes[0].finish_ctes(groups)
@@ -304,16 +336,27 @@ class LayoutEdit:
     replacement: str
 
 
-def _statements(sql: str, dialect: str) -> Iterator[tuple[Token, ...]]:
+def _statements(sql: str, dialect: str, *, strict: bool = False) -> Iterator[tuple[Token, ...]]:
     try:
         raw = lex_sql(sql, dialect=dialect)
-    except SqlError:
+    except SqlError as exc:
+        if strict:
+            offset = exc.span[0] if exc.span else 0
+            reason = str(exc).rstrip(".") or "Invalid SQL syntax"
+            line, col = line_column(sql, offset)
+            raise SqlFormatError(f"{reason} at line {line}, column {col}.", offset=offset, reason=reason) from None
         return  # Incomplete quote, comment or dollar body: don't guess its boundary.
     # Without server settings an ordinary PostgreSQL string containing a backslash
     # before a quote has two possible boundaries (standard_conforming_strings).
-    if dialect == "postgres" and any(t.kind == "string" and t.text.startswith("'") and "\\'" in t.text
-                                     for t in raw):
-        return
+    if dialect == "postgres":
+        ambiguous = next((t for t in raw if t.kind == "string" and t.text.startswith("'") and "\\'" in t.text), None)
+        if ambiguous is not None:
+            if strict:
+                reason = "PostgreSQL backslash-escaped string cannot be formatted safely without server settings"
+                line, col = line_column(sql, ambiguous.start)
+                raise SqlFormatError(f"{reason} at line {line}, column {col}.",
+                                     offset=ambiguous.start, reason=reason)
+            return
     for span in statement_spans(raw, dialect=dialect):
         yield raw[span.start:span.stop]
 
@@ -439,9 +482,14 @@ def _spacing(tokens: list[Token], i: int, gap: str, dialect: str, profile: Forma
 
 def layout_edits(
     sql: str, dialect: str, start: int, end: int, profile: FormattingProfile = DEFAULT_FORMATTING,
+    *, strict: bool = False,
 ) -> Iterator[LayoutEdit]:
     """Plan ordered edits inside [start, end), lexing the whole draft for context."""
-    if dialect not in _DIALECT_LAYOUTS or start == end:
+    if start >= end:
+        return
+    if dialect not in _DIALECT_LAYOUTS:
+        if strict:
+            raise SqlFormatError(f"SQL formatting is not supported for dialect '{dialect}'.")
         return
     newline_match = re.search(r"\r\n|\r|\n", sql)
     newline = newline_match[0] if newline_match else "\n"
@@ -451,7 +499,10 @@ def layout_edits(
         profile.operator_spacing, profile.comma_spacing, profile.parenthesis_spacing))
     wrap_cases = profile.wrap_case and _CASE_WORD.search(sql) is not None
     output_at = column = 0  # Measured lazily, only at edits and CASE openers.
-    for raw in _statements(sql, dialect):
+    buffered: list[LayoutEdit] = []
+    handled = 0
+    skipped: tuple[str, int] | None = None
+    for raw in _statements(sql, dialect, strict=strict):
         if raw[0].start >= end:
             break
         significant = [i for i, t in enumerate(raw) if t.kind not in {"whitespace", "comment"}]
@@ -460,6 +511,9 @@ def layout_edits(
             continue
         # COPY payloads and shell commands can contain arbitrary text that looks like SQL.
         if tokens[0].text.upper() == "COPY" or any(t.text == "\\" for t in tokens):
+            if raw[-1].end > start and skipped is None:
+                bad = next((t for t in tokens if t.text == "\\"), tokens[0])
+                skipped = ("COPY and psql commands cannot be formatted automatically", bad.start)
             break
         if raw[-1].end <= start:
             continue
@@ -468,13 +522,19 @@ def layout_edits(
             _SQLITE_PARAMETER_SUFFIX.match(sql, t.start if t.kind == "parameter" else t.end - 1)
             for t in tokens if t.kind == "parameter" or t.kind == "symbol" and t.text[-1] in "$:@"
         ):
+            if skipped is None:
+                skipped = ("SQLite parameter suffix syntax cannot be formatted automatically", tokens[0].start)
             continue
         # Native routine and trigger bodies need not consist of standalone SQL
         # statements. Never interpret their contents as the outer query.
         if any(t.text == ";" for t in tokens):
+            if skipped is None:
+                skipped = ("Compound routine or trigger bodies cannot be formatted automatically", tokens[0].start)
             continue
         head = formatting_head(tokens, dialect)
         if head is None:
+            if skipped is None:
+                skipped = ("This SQL statement type is not supported by the formatter", tokens[0].start)
             continue
         line_starts = {i for i, j in enumerate(significant) if j and raw[j - 1].kind == "whitespace"
                        and _line_end(raw[j - 1].text)}
@@ -488,9 +548,10 @@ def layout_edits(
                 first -= 1
             if first < at and (not first or sql[first - 1] in '\r\n'):
                 base_indent = max(0, len(sql[first:at].expandtabs(4)) - _clause_column(0, tokens[head].text, profile))
-        plan = _breaks(tokens, head, dialect, line_starts, profile, cases, base_indent)
+        plan = _breaks(tokens, head, dialect, line_starts, profile, cases, base_indent, sql=sql, strict=strict)
         if plan is None:
             continue
+        handled += 1
         breaks, projections, groups = plan
         breaks.update(projections)
         comma_gaps = _comma_gaps(sql, tokens, groups, breaks, profile, newline, start, end)
@@ -549,12 +610,30 @@ def layout_edits(
                     case_columns[i] = min(column, 2 * _MAX_QUERY_DEPTH * profile.indent_size + _CLAUSE_WIDTH)
                 column += len(prefix)  # Token casing otherwise preserves the width of authored ASCII.
             if replacement != gap:
-                yield LayoutEdit(before, at, replacement)
+                edit = LayoutEdit(before, at, replacement)
+                if strict:
+                    buffered.append(edit)
+                else:
+                    yield edit
             if start <= at and token.end <= end:
                 if prefix:
-                    yield LayoutEdit(at, at, prefix)
+                    edit = LayoutEdit(at, at, prefix)
+                    if strict:
+                        buffered.append(edit)
+                    else:
+                        yield edit
                 if i in replacements:
-                    yield LayoutEdit(at, token.end, replacements[i])
+                    edit = LayoutEdit(at, token.end, replacements[i])
+                    if strict:
+                        buffered.append(edit)
+                    else:
+                        yield edit
+    if strict:
+        if handled == 0 and skipped is not None:
+            reason, offset = skipped
+            line, col = line_column(sql, offset)
+            raise SqlFormatError(f"{reason} at line {line}, column {col}.", offset=offset, reason=reason)
+        yield from buffered
 
 
 def format_sql(

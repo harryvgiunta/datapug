@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -12,6 +13,7 @@ from textual.message import Message
 from textual.widgets import Button, Collapsible, Select, Static
 
 from datapug.dbt_lineage import LineageGraph, compact_type, layer_badge
+from .model_badges import EMPTY_BADGES, ModelBadges, WorkspaceModelBadges
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -29,7 +31,7 @@ class LineageRow(Horizontal, can_focus=True):
     LineageRow.traced { color: $primary; text-style: bold; }
     LineageRow .lineage-pill { width: 4; color: $text-muted; }
     LineageRow .lineage-name { width: 1fr; min-width: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    LineageRow .lineage-badges { width: auto; max-width: 10; margin-left: 1; color: $text-muted;
+    LineageRow .lineage-badges { width: auto; max-width: 24; margin-left: 1; color: $text-muted;
                                text-wrap: nowrap; text-overflow: ellipsis; }
     """
 
@@ -39,10 +41,13 @@ class LineageRow(Horizontal, can_focus=True):
             self.row = row
 
     def __init__(self, label: str, *, kind: str, key: str = '', column: str = '', pill: str = '',
-                 badges: str = '', tooltip: str = '', path: str = '', row: int = 0) -> None:
+                 badges: str | Text = '', tooltip: str = '', path: str = '', row: int = 0,
+                 base_badges: str = '', base_tooltip: str = '') -> None:
         super().__init__(classes='lineage-row')
         self.kind, self.key, self.column = kind, key, column
         self.label, self.pill, self.badges = label, pill, badges
+        self.base_badges = base_badges or (badges if isinstance(badges, str) else badges.plain)
+        self.base_tooltip = base_tooltip or tooltip or label
         self.path, self.row = path, row
         self.tooltip = Content(tooltip or label)
 
@@ -50,8 +55,31 @@ class LineageRow(Horizontal, can_focus=True):
         if self.pill:
             yield Static(self.pill, classes='lineage-pill', markup=False)
         yield Static(self.label, classes='lineage-name', markup=False)
-        if self.badges:
-            yield Static(self.badges, classes='lineage-badges', markup=False)
+        if self.badges or self.kind == 'model':
+            widget = Static(self.badges, classes='lineage-badges', markup=False)
+            widget.display = bool(self.badges)
+            yield widget
+
+    def update_status_badges(self, status_badges: ModelBadges) -> None:
+        if self.kind != 'model':
+            return
+        combined = Text()
+        if status_badges.any:
+            combined.append_text(status_badges.rich_text())
+            if self.base_badges:
+                combined.append(' ')
+        if self.base_badges:
+            combined.append(self.base_badges, style='dim')
+        self.badges = combined
+        if self.is_mounted:
+            try:
+                badge_widget = self.query_one('.lineage-badges', Static)
+                badge_widget.display = bool(combined.plain)
+                badge_widget.update(combined)
+            except Exception:
+                pass
+        tip_lines = [self.base_tooltip, *status_badges.tooltip_lines()]
+        self.tooltip = Content('\n'.join(tip_lines))
 
     def action_activate(self) -> None:
         self.post_message(self.Chosen(self))
@@ -159,9 +187,8 @@ class DbtLineage(Vertical):
         self._generation += 1
         generation = self._generation
         node = graph.nodes[key]
-        title = self.query_one('#lineage-title', Static)
-        title.update(node.display_name)
-        title.tooltip = Content(node.full_name)
+        status_snapshot = getattr(self.ide, 'model_badges', None) or WorkspaceModelBadges.empty()
+        self._update_heading(node, status_snapshot)
         self.query_one('#lineage-layer', Static).update(layer_badge(node.layer))
         self.query_one('#lineage-open', Button).disabled = False
         self.query_one('#lineage-sections').display = True
@@ -208,8 +235,19 @@ class DbtLineage(Vertical):
                         resource = graph.index.resources.get(item.key)
                         qualifier = item.schema or (resource.package if resource else '')
                         label += f' · {qualifier}' if qualifier else ''
+                    item_badges = status_snapshot.for_node(
+                        item.key, node_path=item.path, kind=item.kind, name=item.display_name,
+                    )
+                    col_count = str(len(item.columns))
+                    rendered_badges = Text()
+                    if item_badges.any:
+                        rendered_badges.append_text(item_badges.rich_text())
+                        rendered_badges.append(' ')
+                    rendered_badges.append(col_count, style='dim')
+                    tip = '\n'.join([item.full_name, *item_badges.tooltip_lines()])
                     rows.append(LineageRow(label, kind='model', key=item.key, pill=layer_badge(item.layer),
-                                          badges=str(len(item.columns)), tooltip=item.full_name))
+                                          badges=rendered_badges, tooltip=tip, path=item.path,
+                                          base_badges=col_count, base_tooltip=item.full_name))
             if len(entries) > self._limits[section]:
                 rows.append(Button(f'More ({len(entries) - self._limits[section]})', name=section,
                                    classes='lineage-more', compact=True))
@@ -255,6 +293,30 @@ class DbtLineage(Vertical):
                 self.ide.open_dbt_file(self.ide._dbt_home, row.path, row=row.row)
         else:
             self.ide.lineage.open_node(row.key)
+
+    def _update_heading(self, node, status_snapshot: WorkspaceModelBadges) -> None:
+        title = self.query_one('#lineage-title', Static)
+        node_badges = status_snapshot.for_node(
+            node.key, node_path=node.path, kind=node.kind, name=node.display_name,
+        )
+        heading = Text(node.display_name)
+        if node_badges.any:
+            heading.append(' ')
+            heading.append_text(node_badges.rich_text())
+        title.update(heading)
+        title.tooltip = Content('\n'.join([node.full_name, *node_badges.tooltip_lines()]))
+
+    def refresh_badges(self, status_snapshot: WorkspaceModelBadges | None = None) -> None:
+        if not self.is_mounted or self.graph is None or self.key not in self.graph.nodes:
+            return
+        snapshot = status_snapshot or getattr(self.ide, 'model_badges', None) or WorkspaceModelBadges.empty()
+        self._update_heading(self.graph.nodes[self.key], snapshot)
+        for row in self.query(LineageRow):
+            if row.kind == 'model' and row.key in self.graph.nodes:
+                item = self.graph.nodes[row.key]
+                row.update_status_badges(snapshot.for_node(
+                    item.key, node_path=item.path, kind=item.kind, name=item.display_name,
+                ))
 
     def highlight_trace(self) -> None:
         trace = self.ide.lineage.trace

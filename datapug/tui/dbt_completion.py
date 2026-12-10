@@ -225,7 +225,7 @@ def _join_relations(index: DbtIndex | None, document: str, offset: int, schema: 
             return ''
         call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
         if call and index is not None and (resource := index.resolve(call.kind, call.args, call.kwargs)) is not None:
-            physical = relation_parts(resource.relation, dialect=dialect) if resource.relation else ()
+            physical = relation_parts(resource.relation or resource.artifact_relation, dialect=dialect) if (resource.relation or resource.artifact_relation) else ()
             reserved.add(physical[-1] if physical else resource.name)
         return marker
 
@@ -424,6 +424,8 @@ def _physical_table(schema: SchemaContext, relation: str, dialect: str) -> Table
 
     def identity(name: str) -> tuple[str, ...]:
         parts = relation_parts(name, dialect=dialect) or ()
+        if dialect == "duckdb" and len(parts) == 3 and parts[0].lower() == "memory":
+            parts = parts[1:]
         # DuckDB Parquet and D1 cache default-namespace tables unqualified.
         if len(parts) == 1 and default:
             parts = (default, *parts)
@@ -447,46 +449,80 @@ def _projected_columns(index: DbtIndex, native: _Identity[SchemaContext], dialec
     schema = _BoundSchema(native=native.value)
 
     @lru_cache(maxsize=32)
-    def columns(key: str) -> tuple[ColumnDef, ...]:
+    def columns(key: str) -> tuple[tuple[ColumnDef, ...], bool]:
         shape = _Analysis(index, dialect, schema).resource(index.resources[key])
-        return tuple(field.column for field in shape.fields)
+        return tuple(field.column for field in shape.fields), shape.complete
 
     return columns
 
 
 def _resource_table(index: DbtIndex, resource: DbtResource, schema: SchemaContext, dialect: str) -> TableDef:
     physical = _physical_table(schema, resource.relation, dialect)
+    relation = resource.relation
+    if physical is None and resource.artifact_relation:
+        physical = _physical_table(schema, resource.artifact_relation, dialect)
+        if physical is not None or not relation:
+            relation = resource.artifact_relation
     key = (lambda name: name) if dialect == "postgres" else str.lower
-    columns = {key(col.name): col for col in physical.columns} if physical else {}
-    for declared in resource.columns:
-        name = key(declared.name)
-        cached = columns.get(name)
-        columns[name] = (ColumnDef(cached.name, declared.type or cached.type,
-                                   declared.doc or cached.doc, cached.values) if cached else declared)
+    physical_by_key = {key(col.name): col for col in physical.columns} if physical else {}
+    columns: dict[str, ColumnDef] = {}
     if resource.path.lower().endswith(".sql"):
         try:
             sql = index.read(resource.path)  # DbtIndex.read is snapshot-only.
         except DbtError:
-            pass
+            sql = ""
+        projected: tuple[ColumnDef, ...] = ()
+        proj_complete = False
+        if sql and len(sql) <= _MAX_CHARS:
+            projected, proj_complete = _projected_columns(index, _Identity(schema), dialect)(resource.key)
+        if proj_complete:
+            # Complete static projection is authoritative for authored column names.
+            for column in projected:
+                name = key(column.name)
+                cached = physical_by_key.get(name)
+                if cached is not None and not column.type and cached.type:
+                    column = replace(column, type=cached.type)
+                columns[name] = column
+            for declared in resource.columns:
+                name = key(declared.name)
+                if name in columns:
+                    existing = columns[name]
+                    columns[name] = ColumnDef(existing.name, existing.type or declared.type,
+                                              declared.doc or existing.doc, existing.values)
         else:
-            if len(sql) <= _MAX_CHARS:
-                for column in _projected_columns(index, _Identity(schema), dialect)(resource.key):
-                    name = key(column.name)
-                    existing = columns.get(name)
-                    if existing is None or not existing.type and column.type:
-                        columns[name] = replace(existing, type=column.type) if existing else column
+            if physical:
+                columns = dict(physical_by_key)
+            for declared in resource.columns:
+                name = key(declared.name)
+                cached = columns.get(name)
+                columns[name] = (ColumnDef(cached.name, declared.type or cached.type,
+                                           declared.doc or cached.doc, cached.values) if cached else declared)
+            for column in projected:
+                name = key(column.name)
+                existing = columns.get(name)
+                if existing is None or not existing.type and column.type:
+                    columns[name] = replace(existing, type=column.type) if existing else column
+            if sql and len(sql) <= _MAX_CHARS:
                 # Keep explicit names even in an incomplete draft that the full
                 # offline parser cannot resolve; these carry no guessed type.
                 for name in _projection(sql, dialect):
                     columns.setdefault(key(name), ColumnDef(name, ""))
+    else:
+        if physical:
+            columns = dict(physical_by_key)
+        for declared in resource.columns:
+            name = key(declared.name)
+            cached = columns.get(name)
+            columns[name] = (ColumnDef(cached.name, declared.type or cached.type,
+                                       declared.doc or cached.doc, cached.values) if cached else declared)
     # Use the real table identity for FK/lineage metadata, never the shadow
     # identifier. A logical dbt name alone is not a physical SQL table name.
-    return TableDef(physical.name if physical else resource.relation or "", resource.label, tuple(columns.values()))
+    return TableDef(physical.name if physical else relation or "", resource.label, tuple(columns.values()))
 
 
 def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext,
                      *, dialect: str, manual: bool, qualify_columns: bool = True,
-                     auto_cte_from: bool = False) -> Completion | None:
+                     auto_cte_from: bool = False, path: str = "") -> Completion | None:
     """Complete the SQL outside template tags using only the two supplied snapshots."""
     if not 0 <= offset <= len(document):
         return None
@@ -517,6 +553,9 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     markers: dict[str | None, str] = {}
     qualifiers: dict[str, str] = {}
 
+    own = index.for_path(path) if index is not None and path else ()
+    own_resource = own[0] if len(own) == 1 else None
+
     def bind(tag: _Tag) -> str:
         if _empty_config(document, tag):
             return ''
@@ -525,6 +564,16 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
             if call:
                 resource = index.resolve(call.kind, call.args, call.kwargs)
+            elif (own_resource is not None and len(tag.tokens) == 1 and tag.tokens[0].text == "this"
+                  and tag.closed and not tag.broken):
+                physical = _physical_table(schema, own_resource.relation or own_resource.artifact_relation, dialect)
+                if physical is not None:
+                    key = f"__this__:{own_resource.key}"
+                    if key not in markers:
+                        marker = markers[key] = prefix + f"{len(markers):x}"
+                        bindings[marker] = TableDef(physical.name, own_resource.label, physical.columns)
+                    qualifiers.setdefault(markers[key], document[tag.start:tag.end])
+                    return markers[key]
         key = resource.key if resource else None
         if key not in markers:
             marker = markers[key] = prefix + f"{len(markers):x}"
@@ -532,7 +581,10 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
                                 if resource and index is not None else TableDef(""))
         if resource:
             qualifiers.setdefault(markers[key], document[tag.start:tag.end])
-        return markers[key]
+        marker = markers[key]
+        if resource is None and _pad(document[tag.start:tag.end], marker) is None:
+            return "0"
+        return marker
 
     # Analyze each reachable SQL scope independently. An edit must have the
     # same meaning and replacement span on every path; never render conditions.

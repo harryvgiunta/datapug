@@ -884,6 +884,30 @@ class ShadowGit:
             return self.head_commit()
         return self.ensure_work_base()
 
+    @_synchronized
+    def resolve_baseline_commit(self, base_ref: str = "HEAD", *, three_dot: bool = True) -> tuple[str | None, bool]:
+        """Resolve a working-tree baseline ref to ``(commit_oid, used_two_dot_fallback)``.
+
+        When ``base_ref`` is ``HEAD`` (or empty), returns the default HEAD commit.
+        For any other Git ref (e.g. ``main`` while working on a feature branch), uses
+        ``merge-base(base_ref, HEAD)`` when ``three_dot=True`` (falling back to the
+        direct ref commit if unrelated histories) or the direct ref commit when ``False``.
+        """
+        if not self.is_real_git:
+            return self.ensure_work_base(), False
+        clean = base_ref.strip() or "HEAD"
+        if clean == "HEAD":
+            return self.head_commit(), False
+        base_oid = self._validate_ref(clean)
+        if three_dot:
+            head_oid = self.head_commit()
+            if head_oid is not None:
+                mb = self.merge_base(clean, "HEAD")
+                if mb is not None:
+                    return mb, False
+            return base_oid, True
+        return base_oid, False
+
     def _read_meta(self) -> dict[str, Any]:
         if not self.meta_path.is_file():
             return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
@@ -1369,9 +1393,13 @@ class ShadowGit:
         return paths
 
     @_synchronized
-    def diff_working_tree(self, path: str | None = None) -> list[FileDiff]:
-        """Return native Git diff (``HEAD`` -> working tree) or shadow baseline diff for non-Git folders."""
-        base = self.head_commit() if self.is_real_git else self.ensure_work_base()
+    def diff_working_tree(self, path: str | None = None, *, base_commit: str | None = None) -> list[FileDiff]:
+        """Return native Git diff (``base_commit`` or ``HEAD`` -> working tree) or shadow baseline diff."""
+        base = (
+            base_commit
+            if base_commit is not None
+            else (self.head_commit() if self.is_real_git else self.ensure_work_base())
+        )
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if base is not None:
             self._exec("read-tree", base, index_file=self.read_index)
@@ -1453,12 +1481,14 @@ class ShadowGit:
         self,
         drafts: dict[str, str] | None = None,
         path: str | None = None,
+        *,
+        base_commit: str | None = None,
     ) -> list[FileDiff]:
-        """Return ``HEAD`` (or shadow ``work-base``) -> working tree diffs overlaid with live drafts."""
-        base_diffs = {item.path: item for item in self.diff_working_tree(path=path)}
+        """Return ``base_commit`` / ``HEAD`` (or shadow ``work-base``) -> working tree diffs overlaid with live drafts."""
+        base_diffs = {item.path: item for item in self.diff_working_tree(path=path, base_commit=base_commit)}
         if not drafts:
             return sorted(base_diffs.values(), key=lambda d: d.path)
-        base = self.base_commit()
+        base = base_commit if base_commit is not None else self.base_commit()
         for raw_path, live_text in drafts.items():
             try:
                 ws_rel = _normalize_rel_path(raw_path)
@@ -1479,10 +1509,10 @@ class ShadowGit:
         return sorted(base_diffs.values(), key=lambda d: d.path)
 
     @_synchronized
-    def revert_git_hunk(self, path: str, hunk_index: int) -> None:
-        """Reverse-apply one hunk from ``HEAD`` (or shadow baseline) -> working tree."""
+    def revert_git_hunk(self, path: str, hunk_index: int, *, base_commit: str | None = None) -> None:
+        """Reverse-apply one hunk from ``base_commit`` / ``HEAD`` (or shadow baseline) -> working tree."""
         ws_rel = _normalize_rel_path(path)
-        diffs = self.diff_working_tree(ws_rel)
+        diffs = self.diff_working_tree(ws_rel, base_commit=base_commit)
         if not diffs:
             return
         file_diff = diffs[0]
@@ -1490,7 +1520,7 @@ class ShadowGit:
             self._repo_file(self._to_repo_path(ws_rel)).unlink(missing_ok=True)
             return
         if file_diff.status == "deleted":
-            base = self.base_commit()
+            base = base_commit if base_commit is not None else self.base_commit()
             if base:
                 blob = self._read_ref_blob(base, self._to_repo_path(ws_rel))
                 if blob is not None:

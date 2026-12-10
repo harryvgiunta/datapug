@@ -27,6 +27,7 @@ from .ai import ComposerArea
 from .diff_view import LineageDiffPopup
 from .lineage_canvas import LineageCanvas
 from .lineage_inspector import DbtLineage
+from .model_badges import WorkspaceModelBadges
 from .query_editor import QueryTextArea
 
 if TYPE_CHECKING:
@@ -406,6 +407,14 @@ class LineageWorkspace:
         except Exception:
             pass
 
+    def set_model_badges(self, badges: WorkspaceModelBadges) -> None:
+        if not self.ide.is_mounted or not self.ide._workspace_ready or self.ide._closing:
+            return
+        try:
+            self.canvas.set_model_badges(badges)
+        except Exception:
+            pass
+
     def reset(self) -> None:
         self.graph = None
         self.trace = None
@@ -519,6 +528,7 @@ class LineageWorkspace:
         if self.is_open:
             focus = self.canvas.focused_key or self.requested_focus or self.root
             self.canvas.set_graph(graph, focus=focus)
+            self.canvas.set_model_badges(self.ide.model_badges)
             if self.selected and self.canvas.trace != self.trace:
                 self.canvas.show_trace(*self.selected, notify=False)
             self.ide.diff_controller.request_lineage_impact(immediate=True)
@@ -544,6 +554,7 @@ class LineageWorkspace:
         ide._sync_layout()
         if self.graph:
             self.canvas.set_graph(self.graph, focus=key or self.canvas.focused_key or self.root)
+            self.canvas.set_model_badges(self.ide.model_badges)
             if self.selected and self.canvas.trace != self.trace:
                 self.canvas.show_trace(*self.selected, notify=False)
         ide.call_after_refresh(self.canvas.focus_view)
