@@ -902,6 +902,8 @@ class DataPugApp(App):
 
     def _save_idle_workspace(self) -> None:
         self._workspace_timer = None
+        if self._closing or not self.is_mounted:
+            return
         remaining = self._WORKSPACE_SAVE_INTERVAL - (monotonic() - self._workspace_edited)
         if remaining > 0:
             self._workspace_timer = self.set_timer(max(0.01, remaining), self._save_idle_workspace)
@@ -913,12 +915,20 @@ class DataPugApp(App):
             self._workspace_timer.stop()
             self._workspace_timer = None
         self._capture_workspace()
+        command_palette_open = False
+        if background:
+            try:
+                palette = self.palette
+                command_palette_open = bool(
+                    palette.view and palette.view.phase == "command" and palette.suggestions_visible
+                )
+            except NoMatches:
+                return  # Exit already flushed the workspace before widgets unmounted.
         if (self.session.dbt_enabled and self._dbt_file
                 and self._workspace_snapshot["document"] != self._dbt_autosave_text
                 # A command is transient editor input. Keep the workspace draft,
                 # but don't publish a half-entered command to the project file.
-                and not (background and self.palette.view and self.palette.view.phase == "command"
-                         and self.palette.suggestions_visible)):
+                and not command_palette_open):
             self._save_active_dbt_file(self._workspace_snapshot["document"])
             self._capture_workspace()
         if self._workspace_snapshot:
