@@ -738,7 +738,7 @@ class LineageWorkspace:
             return
         node = graph.node(key)
         if not node.path:
-            if node.relation and (dataset := self._match_catalog_dataset(node.relation, graph.index.dialect)):
+            if self.visible and node.relation and (dataset := self._match_catalog_dataset(node.relation, graph.index.dialect)):
                 self.show_sql()
                 if self.ide.reveal_catalog_relation(dataset):
                     self.ide._set_status(f'Opened catalog table {dataset}')
