@@ -78,7 +78,7 @@ def execution_destinations(app: DataPugApp) -> None:
     if dbt.display:
         target = app._destination_target
         blocked = target is not None and target.protection_key in session.workspace["protected_dbt_outputs"]
-        command = _DBT_ACTION.get(mode) if target else None
+        command = _DBT_ACTION.get(mode) if target and mode is not None else None
         destination = (target.destination if target else "Not resolved" if app._destination_resolved
                        else "Checking profile…")
         content = Content.assemble(
@@ -122,7 +122,7 @@ class _ModeCurrent(SelectCurrent):
                  "Build & test": "Build", "Test file": "Test",
                  "Run dbt selection…": "Select…", "Build dbt model": "Build", "Test dbt model": "Test",
                  "Compile dbt project": "Project", "Debug dbt connection": "Debug"}
-        super().update(short.get(label, label))
+        super().update(short.get(label, label) if isinstance(label, str) else label)
 
 
 class RunMode(Select[str]):

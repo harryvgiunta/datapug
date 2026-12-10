@@ -212,6 +212,7 @@ def apply_file_move(project: DbtFiles, move: DbtFileMove, *, dirty: Collection[s
             try:
                 if held is not None:
                     _restore(project, held, move.source)
+                assert private is not None
                 _rollback_link(project, move, private)
             except (DbtError, OSError) as rollback:
                 raise DbtError(f"Move failed: {exc} Rollback incomplete: {rollback} "

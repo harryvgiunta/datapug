@@ -14,7 +14,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Callable, TypeGuard
 
 import yaml
 from jinja2 import TemplateError, TemplateSyntaxError
@@ -182,7 +183,7 @@ def yaml_error_hint(exc: Exception) -> str:
     return 'Check indentation, delimiters and mapping keys.'
 
 
-def _literal(value: Any) -> bool:
+def _literal(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and not any(
         marker in value for marker in ("{{", "{%", "{#", "\x00")
     )
@@ -287,7 +288,8 @@ def _load_manifest(directory: Path, resolve: Callable[[str], Path], project: str
         raise DbtError(f"Artifacts for target {target.name!r} do not share a dbt invocation.")
     profiles_dir = args.get("profiles_dir")
     if not (args.get("target") == target.name and args.get("profile") == target.profile
-            and isinstance(profiles_dir, str) and Path(profiles_dir) == target.profiles_dir):
+            and isinstance(profiles_dir, str)
+            and os.path.normcase(str(Path(profiles_dir))) == os.path.normcase(str(target.profiles_dir))):
         raise DbtError(f"Artifacts in {directory.as_posix()} were not compiled for profile {target.profile!r}, "
                        f"target {target.name!r}, with the selected profiles directory.")
     return manifest
@@ -344,7 +346,8 @@ def _cte_ranges(tokens: tuple[Token, ...], dialect: str) -> list[tuple[str, int,
     for i, token in enumerate(tokens):
         if token.kind != "word" or token.text.upper() != "WITH":
             continue
-        end = pairs.get(enclosing[i], len(tokens))
+        parent = enclosing[i]
+        end = pairs.get(parent, len(tokens)) if parent is not None else len(tokens)
         j = i + 1
         recursive = j < len(tokens) and tokens[j].text.upper() == "RECURSIVE"
         j += int(recursive)
@@ -397,7 +400,7 @@ def _call(expression: str) -> tuple[str, list[Any], dict[str, Any]]:
                 raise ValueError
             return value
         args = [literal(item) for item in node.args]
-        kwargs = {item.arg: literal(item.value) for item in node.keywords}
+        kwargs: dict[str, Any] = {item.arg: literal(item.value) for item in node.keywords if item.arg is not None}
         if len(kwargs) != len(node.keywords):
             raise ValueError
         return node.func.id, args, kwargs
@@ -461,9 +464,10 @@ class DbtProject:
         vars_text = self._read("vars.yml") if vars_file.exists() else None
         _, self._variables = _variable_owner(self.project, _yaml(vars_text, vars_file, allow_empty=True)
                                               if vars_text is not None else None)
-        self.name = self.project.get("name")
-        if not _literal(self.name):
+        project_name = self.project.get("name")
+        if not _literal(project_name):
             raise DbtError("dbt_project.yml needs a literal project name.")
+        self.name: str = project_name
         _relative(self.name)
         if "/" in self.name:
             raise DbtError("The dbt project name cannot contain path separators.")
@@ -575,26 +579,32 @@ class DbtProject:
                 if kind == "source" and package == self.name and _literal(source_name) and _literal(name):
                     manifest_local.add((source_name, name))
                     if config.get("enabled") is False:
-                        sources.setdefault((source_name, name), []).append(_Relation("source", package, name, "", source_name))
+                        sources.setdefault((source_name, name), []).append(_Relation("source", self.name, name, "", source_name))
                 if config.get("enabled") is False:
                     continue
                 if kind in {"model", "test", "analysis", "snapshot"}:
                     self.nodes.append(node)
                 if kind not in {"model", "seed", "snapshot", "source"}:
                     continue
-                if not _literal(package) or not _literal(name) or (kind == "source" and not _literal(source_name)):
+                if not _literal(package) or not _literal(name):
                     continue
-                relation = node.get("relation_name")
-                if (not _literal(relation) or relation_parts(relation, dialect=self.dialect) is None or
-                        config.get("materialized") == "ephemeral"):
-                    relation = ""
+                if kind == "source":
+                    if not _literal(source_name):
+                        continue
+                    source_label = source_name
+                else:
+                    source_label = source_name if isinstance(source_name, str) else ""
+                raw_relation = node.get("relation_name")
+                relation = (raw_relation if _literal(raw_relation)
+                            and relation_parts(raw_relation, dialect=self.dialect) is not None
+                            and config.get("materialized") != "ephemeral" else "")
                 database = node.get("database") or ""
                 if not isinstance(database, str):
                     raise DbtError("Manifest node database must be a string.")
                 item = _Relation("source" if kind == "source" else "ref", package, name, relation,
-                                 source_name, node.get("version"), node.get("latest_version"), database)
+                                 source_label, node.get("version"), node.get("latest_version"), database)
                 if kind == "source":
-                    sources.setdefault((source_name, name), []).append(item)
+                    sources.setdefault((source_label, name), []).append(item)
                 elif relation:
                     self.relations.append(item)
         authored, disabled = set(), set()
@@ -867,7 +877,7 @@ class DbtProject:
             return call if call.startswith("{{") else None
         return None
 
-    def _resolve(self, kind: str, args: list, kwargs: dict, *, database: str = "") -> str:
+    def _resolve(self, kind: str, args: Sequence[Any], kwargs: dict, *, database: str = "") -> str:
         if kind == "source":
             if len(args) != 2 or kwargs or not all(isinstance(arg, str) for arg in args):
                 message = "source() requires two literal names."

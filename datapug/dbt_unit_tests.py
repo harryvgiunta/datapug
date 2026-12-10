@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -51,7 +52,7 @@ def _input(value: object) -> tuple:
 
 
 def render_unit_test(model: str, name: str, given: list[dict], expect: dict, *, version: str | int | float | None = None) -> str:
-    entry = {'name': _name(name), 'model': _name(model)}
+    entry: dict[str, Any] = {'name': _name(name), 'model': _name(model)}
     if version is not None:
         entry['versions'] = {'include': [version]}
     if not isinstance(given, list) or len(given) > 128:
@@ -132,8 +133,8 @@ def unit_test_at_cursor(text: str, path: str, row: int) -> UnitEntry:
 
 
 def unit_test_selector(package: str, path: str, entry: UnitEntry) -> str:
-    path = _relative(path)
-    if any(not part.replace('_', '').replace('-', '').replace('.', '').isalnum() for part in path.parts):
+    relative = _relative(path)
+    if any(not part.replace('_', '').replace('-', '').replace('.', '').isalnum() for part in relative.parts):
         raise DbtError("This YAML path contains characters with special meaning to dbt selectors.")
-    fqn = '.'.join((_name(package), *path.parts[1:-1], _name(entry.model), _name(entry.name)))
-    return f"unit_test:{package}.{entry.name},path:{path.as_posix()},fqn:{fqn}"
+    fqn = '.'.join((_name(package), *relative.parts[1:-1], _name(entry.model), _name(entry.name)))
+    return f"unit_test:{package}.{entry.name},path:{relative.as_posix()},fqn:{fqn}"

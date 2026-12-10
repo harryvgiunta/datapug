@@ -15,18 +15,20 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from threading import Event
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 from uuid import uuid4
 
+from rich.text import Text
 from textual import constants, events, on
 from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.css.query import NoMatches
-from textual.content import Content, Text
+from textual.content import Content
 from textual.driver import Driver
 from textual.screen import ModalScreen, Screen
+from textual.widget import Widget
 from textual.widgets import (
     Button,
     DataTable,
@@ -43,6 +45,7 @@ from textual.widgets import (
 )
 from textual.widgets._select import SelectCurrent
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Document
 
 from datapug.ai.context import AIProposal
 from datapug.ai.dbt import DbtAIContext
@@ -193,15 +196,19 @@ class IdeScreen(Screen):
         Binding("escape", "dismiss_completion_ai", "Cancel inline AI suggestion", show=False, priority=True),
     ]
 
+    @property
+    def _ide(self) -> DataPugApp:
+        return cast("DataPugApp", self.app)
+
     def action_noop(self) -> None:
         """The function form has fields; the query workspace never walks panes."""
-        if self._in_header() or self.app.function_mode:
+        if self._in_header() or self._ide.function_mode:
             self.focus_next()
-        elif self.focused is self.app.editor and self.app.editor.file_format == "yaml":
+        elif self.focused is self._ide.editor and self._ide.editor.file_format == "yaml":
             raise SkipAction()
 
     def action_previous_field(self) -> None:
-        if self._in_header() or self.app.function_mode:
+        if self._in_header() or self._ide.function_mode:
             self.focus_previous()
 
     def _in_header(self) -> bool:
@@ -213,7 +220,7 @@ class IdeScreen(Screen):
         if isinstance(editor, QueryTextArea) and editor.dismiss_feedback_hover():
             return
         if (editor is None or not isinstance(pane := editor.parent, EditorPane) or editor is not pane.editor
-                or self.app.session.completion_keys["completion_toggle"] == "escape"
+                or self._ide.session.completion_keys["completion_toggle"] == "escape"
                 or not pane.palette.dismiss_ai()):
             raise SkipAction()
 
@@ -276,7 +283,7 @@ class AssistantSlot(Vertical):
             self.query_one("#sidebar-tabs", Tabs).active = f"sidebar-{view}"
 
     def action_close(self) -> None:
-        self.app._close_assistant()
+        cast("DataPugApp", self.app)._close_assistant()
 
 
 def column_label(column: ColumnDef) -> Text:
@@ -333,7 +340,7 @@ class HistoryPreview(Static):
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         # Like the palette, do not let a click focus a scrollable ancestor.
-        self.app._focus_editor()
+        cast("DataPugApp", self.app)._focus_editor()
         event.stop()
         event.prevent_default()
 
@@ -1338,17 +1345,20 @@ class DataPugApp(App):
 
     @on(TabbedContent.TabActivated, "#explorer-tabs")
     def _explorer_tab_changed(self, event: TabbedContent.TabActivated) -> None:
-        if event.pane.id == "tab-dbt" and not self.session.dbt_enabled:
+        pane_id = event.pane.id
+        if pane_id is None:
+            return
+        if pane_id == "tab-dbt" and not self.session.dbt_enabled:
             self.query_one(ExplorerTabs).active = "tab-schema"
             return
-        if event.pane.id != "tab-functions":
-            self._last_explorer_tab = event.pane.id
+        if pane_id != "tab-functions":
+            self._last_explorer_tab = pane_id
         if self._workspace_ready:
-            self.save_workspace(explorer_tab=event.pane.id.removeprefix("tab-"))
-            if event.pane.id == "tab-pages":
+            self.save_workspace(explorer_tab=pane_id.removeprefix("tab-"))
+            if pane_id == "tab-pages":
                 # Labels built while the tab was hidden used the floor width.
                 self.call_after_refresh(self._refresh_pages)
-            elif event.pane.id == "tab-dbt":
+            elif pane_id == "tab-dbt":
                 self.query_one(DbtExplorer).refresh_project()
             self.dbt_authoring.request()
 
@@ -1419,7 +1429,8 @@ class DataPugApp(App):
 
     def _open_find(self, *, from_toolbar: bool) -> None:
         editor = self.active_sql_editor()
-        editor.parent.query_one(CommandPalette).close()
+        if editor.parent is not None:
+            editor.parent.query_one(CommandPalette).close()
         self.query_one(FindBar).open(editor, from_toolbar=from_toolbar)
 
     def action_indent_sql(self, dedent: bool = False) -> None:
@@ -1433,7 +1444,8 @@ class DataPugApp(App):
         if editor.file_format != "sql" or editor.read_only:
             return
         self.query_one(FindBar).close(restore_focus=False)
-        editor.parent.query_one(CommandPalette).close()
+        if editor.parent is not None:
+            editor.parent.query_one(CommandPalette).close()
         try:
             changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect),
                                     dbt_template=editor.dbt_template)
@@ -1612,6 +1624,8 @@ class DataPugApp(App):
             self.save_workspace(pages=pages, **self._workspace_snapshot)
             self._set_status("AI query opened in a new page · not executed")
             return None
+        if self._dbt_file and self.diff_controller.is_git_init_busy(self._dbt_file["project_dir"]):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         self._replace_dbt_draft(self.editor, proposal.body, keep_cursor=True)
         self._flush_workspace()
         self._set_status("AI replacement applied · not executed")
@@ -2135,7 +2149,9 @@ class DataPugApp(App):
                 return False
             if action == "find_sql" and isinstance(self.focused, ResultsTable):
                 return True
-            return (self.active_sql_editor().parent.has_focus_within or self.query_one(FindBar).has_focus_within
+            parent = self.active_sql_editor().parent
+            return ((isinstance(parent, Widget) and parent.has_focus_within)
+                    or self.query_one(FindBar).has_focus_within
                     or self.query_one(QueryToolbar).has_focus_within)
         if action in {"close_result_tab", "close_output"}:
             if not self._workspace_ready or self._modal_open() or self.function_mode:
@@ -2272,7 +2288,7 @@ class DataPugApp(App):
 
     def _query_selection(self) -> tuple[int, int]:
         anchor, caret = self.editor.selection
-        offset = self.editor.document.get_index_from_location
+        offset = self.editor._doc().get_index_from_location
         return offset(anchor), offset(caret)
 
     def _selected_query(self, *, at_caret: bool = False, dialect: str | None = None) -> _QueryInput:
@@ -2282,7 +2298,7 @@ class DataPugApp(App):
         if at_caret:
             if self.session.dbt_enabled and has_query_jinja(document, dialect=dialect, dbt_file=editor.dbt_template):
                 raise SqlError("Switch to the native SQL view before running a statement at the caret.")
-            caret = editor.document.get_index_from_location(editor.cursor_location)
+            caret = editor._doc().get_index_from_location(editor.cursor_location)
             bounds = statement_at(document, caret, dialect=dialect)
             if bounds is None:
                 raise SqlError("Place the caret inside a SQL statement.")
@@ -2510,7 +2526,7 @@ class DataPugApp(App):
         if exact:
             location = f"{target} · editor line {row + 1}, column {column + 1}"
         else:
-            last, _ = self.editor.document.get_location_from_index(max(start, end - 1))
+            last, _ = self.editor._doc().get_location_from_index(max(start, end - 1))
             lines = f"line {row + 1}" if last == row else f"lines {row + 1}–{last + 1}"
             location = f"{target} · editor {lines}"
         return f"{generated}At {operation}: {location}"
@@ -3460,7 +3476,8 @@ class DataPugApp(App):
             return self._workspace_key, self._document_identity, self.function_mode, self.session.dbt_project_dir
 
         origin = context()
-        self.active_sql_editor().parent.query_one(CommandPalette).close()
+        if (parent := self.active_sql_editor().parent) is not None:
+            parent.query_one(CommandPalette).close()
         anchor = self.query_one("#query-actions", Button)
         options = [Option(label, id=key, disabled=not enabled) for key, label, enabled, _ in items()]
         options.sort(key=lambda option: str(option.prompt).casefold())
@@ -3522,7 +3539,9 @@ class DataPugApp(App):
             state.update(mode)
             state.set_class(mode == "✓ Saved", "saved")
             # Grow to the caption, up to the CSS cap. Truncate the path before the state or close button.
-            self.query_one("#active-page-tab").styles.width = file_path.content.cell_length + len(mode) + 8
+            path_width = (file_path.content.cell_length if isinstance(file_path.content, Content)
+                          else Content(str(file_path.content)).cell_length)
+            self.query_one("#active-page-tab").styles.width = path_width + len(mode) + 8
             details = self.query_one("#page-details", PageDetails)
             details.display = False
         self._sync_query_toolbar()
@@ -3609,13 +3628,16 @@ class DataPugApp(App):
     def action_toggle_yaml_form(self) -> None:
         if not self._can_edit_yaml() or self._modal_open():
             return
+        link = self._dbt_file
+        if link is None:
+            return
         opening = self._yaml_form_page is None
         if not opening and not self._finish_yaml_edit():
             return
         self._yaml_form_page = None
         if opening:
             try:
-                self.query_one(YamlForm).open_document(self.editor.text, Path(self._dbt_file["path"]).name)
+                self.query_one(YamlForm).open_document(self.editor.text, Path(link["path"]).name)
             except YamlFormError as exc:
                 self._set_status(str(exc))
             else:
@@ -3773,7 +3795,11 @@ class DataPugApp(App):
             self._set_status("Open a model from this workspace's configured dbt project first.")
             return None
         self._flush_workspace()
-        path, revision = link["path"], self._dbt_file["revision"]
+        link = self._dbt_file
+        if not link or link["project_dir"] != home:
+            self._set_status("Open a model from this workspace's configured dbt project first.")
+            return None
+        path, revision = link["path"], link["revision"]
         draft = self._active_dbt_draft()
         if not revision or draft.dirty:
             self._set_status(f"Save {path} before running dbt. Check for unsaved edits or a disk conflict.")
@@ -4143,7 +4169,7 @@ class DataPugApp(App):
         pane.display = bool(self.session.dbt_enabled and snapshot and link and self._workspace_key == snapshot.workspace
                             and link["path"] == snapshot.file and link["project_dir"] == home == str(snapshot.run.root))
         self.workspace_layout.apply()
-        if not pane.display or snapshot is None:
+        if not pane.display or snapshot is None or link is None:
             return
         draft = self._active_dbt_draft()
         snapshot.invalidated |= (snapshot.settings != self.session.dbt_target_settings(home)
@@ -4454,6 +4480,10 @@ class DataPugApp(App):
         if not self._modal_open():
             self.query_one(DbtProblems).open_surface()
 
+    def action_init_git_now(self, token: str = "") -> None:
+        if not self._modal_open():
+            self.diff_controller.initialize_git_from_toast(token)
+
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
 
@@ -4602,6 +4632,8 @@ class DataPugApp(App):
                 target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         if proposal.dbt_move is not None:
             return self.apply_dbt_file_move(home, proposal.dbt_move)
         project = DbtFiles(home)
@@ -4633,6 +4665,8 @@ class DataPugApp(App):
     def _publish_dbt_edits(self, project: DbtFiles, drafts: Sequence[DbtDraft], document: str | None = None, *,
                            written: dict[str, DbtFile] | None = None) -> str:
         home = str(project.root)
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         paths = {draft.path for draft in drafts}
         occupied = []
         for page, link, state in self._dbt_page_drafts(home, all_sources=True):
@@ -4777,6 +4811,7 @@ class DataPugApp(App):
                 yield page, link, self._page_document(self.editor.text) if current else page["document"]
 
     def _active_dbt_draft(self) -> _DbtDraftText:
+        assert self._dbt_file is not None
         return _DbtDraftText.from_page(self._dbt_file, self._page_document(self.editor.text), self._dbt_views)
 
     def _dbt_page_drafts(self, home: str, *, all_sources: bool = False):
@@ -4817,6 +4852,8 @@ class DataPugApp(App):
         if (self._closing or not self.session.dbt_enabled or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; review the move again.")
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         with self.session.guard_dbt_files(home, move.source, move.destination):
             saved = apply_file_move(DbtFiles(home), move, dirty=self._dbt_rename_dirty(home),
                                     occupied=self._dbt_open_paths(home))
@@ -4861,7 +4898,7 @@ class DataPugApp(App):
             return
         self._flush_workspace()
         self.palette.close()
-        offset = self.editor.document.get_index_from_location(self.editor.cursor_location)
+        offset = self.editor._doc().get_index_from_location(self.editor.cursor_location)
         self.push_screen(DbtRenameScreen(self, self._dbt_home, self._dbt_file['path'], column_offset=offset))
 
     def action_dbt_references(self) -> None:
@@ -5044,7 +5081,7 @@ class DataPugApp(App):
                 or offset is None and not editor.selection.is_empty):
             return
         if offset is None:
-            offset = editor.document.get_index_from_location(editor.cursor_location)
+            offset = editor._doc().get_index_from_location(editor.cursor_location)
         document = self.editor.text
         home = self._dbt_home
         try:
@@ -5065,6 +5102,8 @@ class DataPugApp(App):
 
     def _save_active_dbt_file(self, text: str) -> None:
         link = self._dbt_file
+        if link is None:
+            return
         # Observe each edit once. A conflict leaves the draft in Pages, and
         # cursor moves must not keep retrying the same failed write.
         self._dbt_autosave_text = text
@@ -5128,7 +5167,9 @@ class DataPugApp(App):
     def _replace_dbt_draft(self, editor: TextArea, text: str, *, keep_cursor: bool = False) -> None:
         cursor = editor.cursor_location if keep_cursor else (0, 0)
         editor.history.checkpoint()
-        end = editor.document.get_location_from_index(len(editor.text))
+        doc = editor.document
+        assert isinstance(doc, Document)
+        end = doc.get_location_from_index(len(editor.text))
         editor.replace(text, (0, 0), end, maintain_selection_offset=False)
         editor.move_cursor(cursor)
         editor.history.checkpoint()
@@ -5286,7 +5327,7 @@ class DataPugApp(App):
         self.palette.sync()
 
     def _function_pick_snapshot(self) -> tuple:
-        editor = self.function_editor.query_one("#fn-body", TextArea) if self.function_mode else self.editor
+        editor = self.active_sql_editor()
         source_id = self.function_editor.source_id if self.function_mode else self.session.active_id
         # Local insertion belongs to a saved source and document, not a live
         # connection instance or the other editor's inactive draft.
@@ -5323,7 +5364,7 @@ class DataPugApp(App):
         offset = editor.document.get_index_from_location(caret)
         with self.session.target_source(source.id):
             edit = function_insertion(document, offset, fn, self.session.schema, dialect=source.dialect)
-        if edit is None:
+        if edit is None or edit.start is None or edit.end is None:
             self._set_status("Local functions return tables; insert at a new statement or after FROM/JOIN, or use Run preview.")
             return
         editor.history.checkpoint()
@@ -5444,8 +5485,9 @@ class DataPugApp(App):
         outcome = self._result_for_tab(tabs.active)
         page = outcome.page if outcome else None
         pager = self.query_one("#result-pager")
-        pager.display = bool(tabs.display and page and page.source is self.session.source)
-        if pager.display:
+        show = bool(tabs.display and outcome is not None and page is not None and page.source is self.session.source)
+        pager.display = show
+        if show and outcome is not None and page is not None:
             self.query_one("#result-page-number", Static).update(f"Page {page.offset // page.size + 1:,}")
             self.query_one("#result-prev", Button).disabled = not page.offset
             self.query_one("#result-next", Button).disabled = not outcome.capped
@@ -5461,14 +5503,14 @@ class DataPugApp(App):
     def action_result_page(self, direction: int) -> None:
         tab_id = self.query_one("#result-tabs", TabbedContent).active
         previous = self._result_for_tab(tab_id)
-        if (self._modal_open() or not previous or not previous.page or previous.page.source is not self.session.source
-                or (direction < 0 and not previous.page.offset) or (direction > 0 and not previous.capped)
+        if (self._modal_open() or not previous or not (page := previous.page) or page.source is not self.session.source
+                or (direction < 0 and not page.offset) or (direction > 0 and not previous.capped)
                 or self.refuse_busy("Result page")):
             return
 
         def publish(source: DataSource, outcome: RunOutcome) -> None:
             # A closed/pinned/replaced tab must never receive a late page.
-            if self._result_for_tab(tab_id) is not previous or self.session.source is not previous.page.source:
+            if self._result_for_tab(tab_id) is not previous or self.session.source is not page.source:
                 self._set_status("Page discarded · result changed")
                 return
             if outcome.error:
@@ -5484,7 +5526,7 @@ class DataPugApp(App):
                 self._sync_result_pager()
             self._set_status("Ready")
 
-        self.submit_sql(previous.page.source, "Result page", lambda source, stop: self.session.result_page(previous, direction),
+        self.submit_sql(page.source, "Result page", lambda source, stop: self.session.result_page(previous, direction),
                         publish, reconnect=False)
 
     @on(Button.Pressed, "#results-pin")
@@ -5676,6 +5718,7 @@ class DataPugApp(App):
         tree = self.query_one("#schema-tree", Tree)
         root = tree.root
         branch = root
+        node = None
         for relation in (*reversed(parents), name):
             node = next((n for n in branch.children if n.data and n.data.get("kind") == "dataset"
                          and n.data["name"] == relation), None)
@@ -5690,6 +5733,8 @@ class DataPugApp(App):
                 if branch is None:
                     return False
                 branch.expand()
+        if node is None:
+            return False
         if not self.pane_visible("schema"):
             if not self.update_settings(panes={"schema": True}):
                 return False
@@ -5766,15 +5811,15 @@ class DataPugApp(App):
             return
         source = self.session.source
         parts = relation_parts(dataset, dialect=source.dialect)
-        if not parts or len(parts) > 3:
-            self._set_status(f"Cannot declare {dataset} as a dbt source.")
-            return
-        if len(parts) == 1:
-            schema = (self.session.schema.default_schema or source.default_schema
-                      or ("public" if source.dialect == "postgres" else "main"))
-            table = parts[0]
-        else:
-            schema, table = parts[-2], parts[-1]
+        match parts:
+            case (table,):
+                schema = (self.session.schema.default_schema or source.default_schema
+                          or ("public" if source.dialect == "postgres" else "main"))
+            case (schema, table) | (_, schema, table):
+                pass
+            case _:
+                self._set_status(f"Cannot declare {dataset} as a dbt source.")
+                return
         workspace = self._workspace_key
         sources_path = self.session.dbt_sources_path
         read_file, draft_paths = self._dbt_draft_reader(home)
@@ -5917,16 +5962,21 @@ class DataPugApp(App):
         preview = self.query_one("#history-preview", HistoryPreview)
         palette = self.palette
         pane = palette.parent
+        preview_parent = preview.parent
         if (preview.document is None or self.function_mode or not palette.is_open
-                or not palette.visible or pane is None or preview.parent is None):
+                or not palette.visible or not isinstance(pane, Widget) or not isinstance(preview_parent, Widget)):
             preview.display = False
             return
-        bounds = preview.parent.content_region.intersection(self.screen.region)
+        bounds = preview_parent.content_region.intersection(self.screen.region)
         offset = palette.styles.offset
         left = pane.content_region.x + int(offset.x.value)
         top = pane.content_region.y + int(offset.y.value)
-        palette_width = int(palette.styles.width.value)
-        palette_height = int(palette.styles.height.value)
+        width_scalar, height_scalar = palette.styles.width, palette.styles.height
+        if width_scalar is None or height_scalar is None:
+            preview.display = False
+            return
+        palette_width = int(width_scalar.value)
+        palette_height = int(height_scalar.value)
         right = left + palette_width
         bottom = top + palette_height
         right_space = bounds.right - right - 1
@@ -5953,8 +6003,8 @@ class DataPugApp(App):
         if width < 8 or height < 4:
             preview.display = False
             return
-        preview.styles.offset = (x - preview.parent.content_region.x,
-                                 y - preview.parent.content_region.y)
+        preview.styles.offset = (x - preview_parent.content_region.x,
+                                 y - preview_parent.content_region.y)
         preview.styles.width = width
         preview.styles.height = height
         preview.show_document(preview.document, width, height)
@@ -6007,7 +6057,7 @@ class DataPugApp(App):
         if data.get("kind") in {"schema_group", "catalog_group"} or event.node.is_root:
             event.node.toggle()
             return
-        editor = self.function_editor.query_one("#fn-body", TextArea) if self.function_mode else self.editor
+        editor = self.active_sql_editor()
         palette = self.function_editor.query_one(CommandPalette) if self.function_mode else self.palette
         if data.get("kind") == "dataset":
             if self.lineage.visible and not self.function_mode:
@@ -6029,7 +6079,7 @@ class DataPugApp(App):
         with self.session.target_source(palette.source_id):
             reference = self.session.column_reference(
                 editor.text, data["dataset"], data["name"],
-                offset=editor.document.get_index_from_location(editor.cursor_location))
+                offset=editor._doc().get_index_from_location(editor.cursor_location))
         editor.insert(reference)
         editor.focus()
         palette.sync()

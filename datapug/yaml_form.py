@@ -16,6 +16,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Any
 
 import yaml
 from yaml import tokens
@@ -251,7 +252,7 @@ class YamlFormDocument:
         node = self._node(path)
         return self._source[node.start:min(node.end, node.start + limit)].partition("\n")[0]
 
-    def _model(self, path=()):
+    def _model(self, path: YamlPath = ()) -> Any:
         """Detached, order- and type-sensitive semantics for the post-edit check."""
         node = self._nodes[path]
         if node.kind == "mapping":
@@ -260,7 +261,7 @@ class YamlFormDocument:
             return [self._model(p) for p in node.children]
         return node.kind, node.value
 
-    def _edit_model(self, path):
+    def _edit_model(self, path: YamlPath) -> tuple[Any, Any]:
         """Return the detached root and the container to edit within it."""
         root = owner = self._model()
         for part in path:
@@ -366,7 +367,9 @@ class YamlFormDocument:
             raise YamlFormError("Enter a nonempty, single-line name.")
 
         parent = None
-        if isinstance(collection, tuple) and collection and type(collection[-1]) is str:
+        key: str | None = None
+        if isinstance(collection, tuple) and collection and type(last := collection[-1]) is str:
+            key = last
             parent = self._node(collection[:-1])
             if parent.kind != "mapping":
                 raise YamlFormError("Select a list or a list field of a mapping.")
@@ -385,9 +388,8 @@ class YamlFormDocument:
             owner.append(item)
             patch = self._append(node, "- " + entry if node.block else "{" + entry + "}")
         else:
-            if parent is None or (node is not None and (node.kind, node.value) not in {("null", "null"), ("text", "")}):
+            if parent is None or key is None or (node is not None and (node.kind, node.value) not in {("null", "null"), ("text", "")}):
                 raise YamlFormError("Select a list or an empty list field. Existing values cannot be replaced.")
-            key = collection[-1]
             if node is None and (len(key) > 1024 or re.search(r"[\ud800-\udfff]", key)):
                 raise YamlFormError("Enter a Unicode mapping key of up to 1024 characters.")
             expected, owner = self._edit_model(collection[:-1])

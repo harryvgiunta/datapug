@@ -15,6 +15,7 @@ from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widgets import Button, OptionList, Static, TabbedContent
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Document
 
 from datapug.dbt_analysis import DbtAnalysis, Diagnostic
 from datapug.dbt_files import file_revision
@@ -37,6 +38,14 @@ class _ReportRow:
     end: int | None
     label: str
     kind: str = 'finding'
+
+
+@dataclass(frozen=True)
+class _WorkspaceActionRow:
+    kind: str
+    home: str
+    label: str
+    action_label: str = ''
 
 
 @dataclass(frozen=True)
@@ -92,6 +101,11 @@ class ProblemsDock(Vertical):
                 label = owner.label_diagnostic(row)
                 if row.replacement is not None:
                     label.append('  [Quick fix: remove extra closing parenthesis]')
+            elif isinstance(row, _WorkspaceActionRow):
+                parts: list[str | tuple[str, str | Style]] = [('Workspace', 'bold'), '  ', row.label]
+                if row.action_label:
+                    parts.extend(('  ', (row.action_label, _ProblemList.ACTION_STYLE)))
+                label = Text.assemble(*parts)
             else:
                 label = Text(row.label)
             if owner.can_request_fix(i):
@@ -157,7 +171,10 @@ class ProblemsDock(Vertical):
             owner.select(self._page_start + (_PAGE if key == 'next' else -_PAGE))
         elif key and key.isdecimal():
             index = int(key)
-            if isinstance(event, _ProblemList.FixRequested):
+            if isinstance(event, _ProblemList.ActionRequested):
+                owner.select(index, redraw=False)
+                owner.activate(action=True)
+            elif isinstance(event, _ProblemList.FixRequested):
                 if owner.can_request_fix(index):
                     owner.select(index, redraw=False)
                     owner.activate(ai=True)
@@ -194,14 +211,18 @@ class ProblemsDock(Vertical):
 
 
 class _ProblemList(OptionList):
-    """A single keyboard stop with distinct label and FIX hit regions."""
+    """A single keyboard stop with distinct label, action link, and FIX hit regions."""
 
     FIX_STYLE = Style(bold=True, underline=True, meta={'problem_fix': True})
+    ACTION_STYLE = Style(bold=True, underline=True, meta={'problem_action': True})
     BINDINGS = [Binding('shift+f', 'request_fix', 'AI fix')]
     publication = 0
 
     class FixRequested(OptionList.OptionSelected):
         """Select this exact option for AI review instead of navigation."""
+
+    class ActionRequested(OptionList.OptionSelected):
+        """Invoke this option's inline workspace action link."""
 
     def render_line(self, y: int) -> Strip:
         # A queued click carries the painted page, not merely a reusable row number.
@@ -215,7 +236,9 @@ class _ProblemList(OptionList):
         if meta.get('problem_publication') != self.publication or index is None:
             return
         self.highlighted = index
-        if meta.get('problem_fix'):
+        if meta.get('problem_action'):
+            self.action_run_row_action()
+        elif meta.get('problem_fix'):
             self.action_request_fix()
         else:
             self.action_select()
@@ -225,6 +248,12 @@ class _ProblemList(OptionList):
             option = self.get_option_at_index(index)
             if option.id and option.id.isdecimal():
                 self.post_message(self.FixRequested(self, option, index))
+
+    def action_run_row_action(self) -> None:
+        if (index := self.highlighted) is not None:
+            option = self.get_option_at_index(index)
+            if option.id and option.id.isdecimal():
+                self.post_message(self.ActionRequested(self, option, index))
 
 
 class _FunctionProblems(ModalScreen):
@@ -308,7 +337,7 @@ class ProblemsPanel(ProblemsDock):
         self.selected = 0
         self._positions = [0, 0]
         self._document = None
-        self.rows: tuple[Diagnostic | _ReportRow | IndexNote, ...] = ()
+        self.rows: tuple[Diagnostic | _ReportRow | IndexNote | _WorkspaceActionRow, ...] = ()
         self.status = self._live_status
 
     @property
@@ -385,6 +414,34 @@ class ProblemsPanel(ProblemsDock):
         self._match_file()
         self._update()
 
+    def _workspace_rows(self) -> tuple[_WorkspaceActionRow, ...]:
+        if self.ide.function_mode or not self.ide.session.dbt_enabled:
+            return ()
+        home = self.ide._dbt_home or self.ide.session.dbt_project_dir
+        if not home:
+            return ()
+        issue = self.ide.diff_controller.missing_git_problem(home)
+        if issue is None:
+            return ()
+        kind, home_key = issue
+        if kind == 'no_repo':
+            return (_WorkspaceActionRow(
+                'init-git',
+                home_key,
+                'No Git repository found — initialize Git with .gitignore & initial commit',
+                '[Initialize Git]',
+            ),)
+        if kind == 'no_git_cli':
+            return (_WorkspaceActionRow(
+                'missing-git-cli',
+                home_key,
+                'Git is not installed or not on PATH — install Git to enable Git diffs and Branch Compare',
+            ),)
+        return ()
+
+    def refresh_workspace_problems(self) -> None:
+        self._update()
+
     def _update(self) -> None:
         if self._report_scope != self._project_scope():
             self._files.clear()
@@ -394,11 +451,12 @@ class ProblemsPanel(ProblemsDock):
         if self.project and not self.project_available:
             self.project = False
             self.selected = self._positions[0]
+        workspace_rows = self._workspace_rows()
         if self.project:
-            self.rows = self._project_rows
+            self.rows = self._project_rows + workspace_rows
             self.status = self._project_status
         else:
-            self.rows = self.diagnostics + self._notes
+            self.rows = workspace_rows + self.diagnostics + self._notes
             self.status = 'Current file · ' + self._live_status
             file = self._current_file
             if file is not None and self.site is not None:
@@ -466,13 +524,17 @@ class ProblemsPanel(ProblemsDock):
                 return
 
     def can_request_fix(self, index: int) -> bool:
-        return (0 <= index < len(self.rows) and
-                not (isinstance(row := self.rows[index], _ReportRow) and row.kind == 'clean'))
+        if not 0 <= index < len(self.rows):
+            return False
+        row = self.rows[index]
+        if isinstance(row, _WorkspaceActionRow):
+            return False
+        return not (isinstance(row, _ReportRow) and row.kind == 'clean')
 
     def quick_fix(self) -> None:
         self.activate(fix=True)
 
-    def activate(self, *, fix: bool = False, ai: bool = False) -> None:
+    def activate(self, *, fix: bool = False, ai: bool = False, action: bool = False) -> None:
         if not 0 <= self.selected < len(self.rows):
             return
         row, site = self.rows[self.selected], self.site
@@ -483,13 +545,35 @@ class ProblemsPanel(ProblemsDock):
             return
         if isinstance(self.ide.screen, _FunctionProblems):
             self.ide.screen.dismiss()
-            self.ide.call_after_refresh(self._apply, row, site, fix, ai)
+            self.ide.call_after_refresh(self._apply, row, site, fix, ai, action)
         elif not self.ide._modal_open():
-            self._apply(row, site, fix, ai)
+            self._apply(row, site, fix, ai, action)
 
-    def _apply(self, row: Diagnostic | _ReportRow | IndexNote, site: _Site | None, fix: bool, ai: bool = False) -> None:
+    def _apply(
+        self,
+        row: Diagnostic | _ReportRow | IndexNote | _WorkspaceActionRow,
+        site: _Site | None,
+        fix: bool,
+        ai: bool = False,
+        action: bool = False,
+    ) -> None:
         ide = self.ide
         if ide._modal_open():
+            return
+        if isinstance(row, _WorkspaceActionRow):
+            if row not in self._workspace_rows():
+                return
+            if row.kind == 'init-git':
+                if action:
+                    ide.diff_controller.initialize_git_now(row.home)
+                else:
+                    ide.diff_controller.open_init_git(
+                        row.home,
+                        reason='No Git repository found in this workspace.',
+                    )
+            elif row.kind == 'missing-git-cli':
+                ide._set_status(row.label)
+                ide.notify(row.label, title='Git Not Found', severity='warning', timeout=8)
             return
         if isinstance(row, _ReportRow):
             file = self._files.get(row.path)
@@ -521,6 +605,7 @@ class ProblemsPanel(ProblemsDock):
             if editor.read_only or row.replacement is None:
                 return
             doc = editor.document
+            assert isinstance(doc, Document)
             editor.history.checkpoint()
             editor.replace(row.replacement, doc.get_location_from_index(start), doc.get_location_from_index(end))
             editor.history.checkpoint()
@@ -609,4 +694,6 @@ class ProblemsPanel(ProblemsDock):
             editor.reveal_relation_definition((start, end))
         else:
             editor.focus()
-            editor.move_cursor(editor.document.get_location_from_index(start), center=True)
+            doc = editor.document
+            assert isinstance(doc, Document)
+            editor.move_cursor(doc.get_location_from_index(start), center=True)

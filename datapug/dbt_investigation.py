@@ -8,7 +8,7 @@ from decimal import Decimal
 from hashlib import sha256
 import re
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from psycopg import sql as pg
@@ -148,6 +148,8 @@ def guarded_query(body: str, cte: str = "") -> tuple[str, tuple[str, ...]]:
                 raise DbtError("Unqualified physical tables cannot be verified against the dbt target.")
         ctes = tree.args.get("with_")
         names = ()
+        tokens = ()
+        top = []
         if ctes:
             tokens = tuple(t for t in lexed if t.kind not in {"whitespace", "comment"})
             top = [s for s in cte_spans(tokens) if s.depth == 0]
@@ -230,11 +232,13 @@ def read_sample(run: DbtRun, evidence: FailureEvidence, source: DataSource, conn
         verify_inputs(run, evidence, model)
         verify_target(run, evidence, source, connection)
     guard()
+    stored_parts: tuple[str, str, str] | None = None
     if mode == "stored":
         parts = evidence.relation
         if len(parts) != 3 or not evidence.route or parts[0] != evidence.route.database:
             raise DbtError("No verified stored failure table in the target database.")
-        query = "SELECT * FROM " + relation_name(*parts[1:])
+        stored_parts = (parts[0], parts[1], parts[2])
+        query = "SELECT * FROM " + relation_name(*stored_parts[1:])
     elif mode == "fresh" and evidence.sql:
         query, _ = guarded_query(evidence.sql)
     elif mode == "trace" and model in evidence.models and model is not None and _NAME.fullmatch(column):
@@ -255,10 +259,11 @@ def read_sample(run: DbtRun, evidence: FailureEvidence, source: DataSource, conn
         if (len(identity) != 1 or identity[0][:3] != expected or
                 [s for s in identity[0][3] if not re.fullmatch(r"pg_temp_[0-9]+", s)] != ["pg_catalog", source.default_schema]):
             raise DbtError("The live PostgreSQL database, role or schema search path no longer matches the dbt target.")
-        if mode == "stored":
+        if stored_parts is not None:
             # dbt configs and artifact names identify a candidate, not proof a table still exists.
+            conn: Any = connection
             check = ("SELECT c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-                     f"WHERE n.nspname={pg.Literal(parts[1]).as_string(connection)} AND c.relname={pg.Literal(parts[2]).as_string(connection)}")
+                     f"WHERE n.nspname={pg.Literal(stored_parts[1]).as_string(conn)} AND c.relname={pg.Literal(stored_parts[2]).as_string(conn)}")
             if read(check, 1)["rows"] != [["r"]]:
                 raise DbtError("The recorded stored failure table is missing, inaccessible or not an ordinary table.")
         result = read(f"SELECT * FROM (\n{query}\n) AS evidence LIMIT {LIMIT + 1}", LIMIT)

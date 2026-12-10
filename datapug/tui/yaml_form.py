@@ -242,8 +242,10 @@ class YamlForm(Vertical):
         if self._document is None or not path:
             return
         self._pending = _FieldEdit(self._document, path, "remove")
+        node = tree.cursor_node
+        node_label = str(node.label) if node is not None else ""
         subject = (f"field {path[-1]!r}" if isinstance(path[-1], str)
-                   else f"item {tree.cursor_node.label.plain.removeprefix('- ')}")
+                   else f"item {node_label.removeprefix('- ')}")
         self.query_one("#yaml-remove-label", Static).update(f"Remove {subject} and its contents?")
         self.query_one("#yaml-tools").display = False
         self.query_one("#yaml-removal").display = True

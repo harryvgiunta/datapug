@@ -306,6 +306,8 @@ class DagView(Widget, can_focus=True):
         self.camera_y = 0.0
         self._frame: list[Strip] = []
         self._frame_key: tuple = ()
+        self._adj_cache: tuple[int, dict[str, list[str]], dict[str, list[str]]] | None = None
+        self._focus_cache: tuple[int, str, set[str], set[str]] | None = None
         self._drag: tuple[int, int] | None = None
         self._drag_node = ''
         self._dragged = False
@@ -689,23 +691,32 @@ class DagView(Widget, can_focus=True):
         ancestors: set[str] = set()
         descendants: set[str] = set()
         if has_focus:
-            up: dict[str, list[str]] = {}
-            down: dict[str, list[str]] = {}
-            for src, dst in layout.edges:
-                up.setdefault(dst, []).append(src)
-                down.setdefault(src, []).append(dst)
-            pending = list(up.get(focused, ()))
-            while pending:
-                node_key = pending.pop()
-                if node_key not in ancestors:
-                    ancestors.add(node_key)
-                    pending.extend(up.get(node_key, ()))
-            pending = list(down.get(focused, ()))
-            while pending:
-                node_key = pending.pop()
-                if node_key not in descendants:
-                    descendants.add(node_key)
-                    pending.extend(down.get(node_key, ()))
+            layout_id = id(layout)
+            if self._focus_cache is not None and self._focus_cache[0] == layout_id and self._focus_cache[1] == focused:
+                ancestors, descendants = self._focus_cache[2], self._focus_cache[3]
+            else:
+                if self._adj_cache is not None and self._adj_cache[0] == layout_id:
+                    up, down = self._adj_cache[1], self._adj_cache[2]
+                else:
+                    up = {}
+                    down = {}
+                    for src, dst in layout.edges:
+                        up.setdefault(dst, []).append(src)
+                        down.setdefault(src, []).append(dst)
+                    self._adj_cache = (layout_id, up, down)
+                pending = list(up.get(focused, ()))
+                while pending:
+                    node_key = pending.pop()
+                    if node_key not in ancestors:
+                        ancestors.add(node_key)
+                        pending.extend(up.get(node_key, ()))
+                pending = list(down.get(focused, ()))
+                while pending:
+                    node_key = pending.pop()
+                    if node_key not in descendants:
+                        descendants.add(node_key)
+                        pending.extend(down.get(node_key, ()))
+                self._focus_cache = (layout_id, focused, ancestors, descendants)
         up_nodes = ancestors | {focused} if has_focus else set()
         down_nodes = descendants | {focused} if has_focus else set()
 
@@ -1188,11 +1199,12 @@ class LineageCanvas(Vertical):
         self.visible_keys = frozenset(selected | self._revealed | traced)
         expanded = (self.visible_keys if self.columns else self.expanded) | traced
         self.effective_expanded = frozenset(expanded)
-        self.graph_layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
-        self._node_order = tuple(sorted(self.graph_layout.boxes, key=lambda key: (self.graph_layout.boxes[key].y, key)))
-        self._node_tops = tuple(self.graph_layout.boxes[key].y for key in self._node_order)
-        self._routes = [(source, target, self._route_pair(self.graph_layout, source, target), False)
-                        for source, target in self.graph_layout.edges]
+        layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
+        self.graph_layout = layout
+        self._node_order = tuple(sorted(layout.boxes, key=lambda key: (layout.boxes[key].y, key)))
+        self._node_tops = tuple(layout.boxes[key].y for key in self._node_order)
+        self._routes = [(source, target, self._route_pair(layout, source, target), False)
+                        for source, target in layout.edges]
         self._route_ports = [(1.5, 1.5)] * len(self._routes)
         if self.trace:
             ports = {(key, column.name): position + 1.5 for key in traced
@@ -1200,7 +1212,7 @@ class LineageCanvas(Vertical):
             for edge in self.trace.edges:
                 s_row = ports[edge.source_model, edge.source_col]
                 t_row = ports[edge.target_model, edge.target_col]
-                cubics = self._route_pair(self.graph_layout, edge.source_model, edge.target_model,
+                cubics = self._route_pair(layout, edge.source_model, edge.target_model,
                                           source_row=s_row, target_row=t_row)
                 self._routes.append((edge.source_model, edge.target_model, cubics, True))
                 self._route_ports.append((s_row, t_row))

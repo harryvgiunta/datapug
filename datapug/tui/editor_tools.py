@@ -9,7 +9,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Static, TextArea
-from textual.widgets.text_area import Location, Selection
+from textual.widgets.text_area import Document, Location, Selection
 
 from datapug.dbt import has_query_jinja
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
@@ -35,6 +35,7 @@ def format_editor(editor: TextArea, dialect: str, profile: FormattingProfile = D
     if editor.read_only:
         return False
     doc = editor.document
+    assert isinstance(doc, Document)
     anchor, caret = (doc.get_index_from_location(loc) for loc in editor.selection)
     text = editor.text
     start, end = sorted((anchor, caret)) if anchor != caret else (0, len(text))
@@ -120,7 +121,9 @@ class FindBar(Horizontal):
             replacement.value = ""
         replacement.display = self.query_one("#find-replace-actions").display = not editor.read_only
         if editor is not self._editor or not self.has_focus_within:
-            self._anchor = editor.document.get_index_from_location(min(editor.selection))
+            doc = editor.document
+            assert isinstance(doc, Document)
+            self._anchor = doc.get_index_from_location(min(editor.selection))
             selected = editor.selected_text
             field.value = selected if len(selected) <= 512 and not any(c in selected for c in "\r\n") else ""
         self._editor, self._reveal = editor, reveal
@@ -150,6 +153,7 @@ class FindBar(Horizontal):
             status.update("")
             return
         doc = editor.document
+        assert isinstance(doc, Document)
         text = editor.text
         if initial:
             origin = self._anchor
@@ -180,6 +184,7 @@ class FindBar(Horizontal):
             return
         replacement = self.query_one("#find-replacement", Input).value
         status = self.query_one("#find-status", Static)
+        count = 0
         if replace_all:
             text = editor.text
             first = text.find(needle)
@@ -191,6 +196,7 @@ class FindBar(Horizontal):
                 return
             last = text.rfind(needle) + len(needle)
             doc = editor.document
+            assert isinstance(doc, Document)
             start, end = doc.get_location_from_index(first), doc.get_location_from_index(last)
             span = text[first:last]
             count = span.count(needle)

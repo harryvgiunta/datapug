@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeGuard
 
 import yaml
 
@@ -326,7 +327,7 @@ def template_declarations(text: str, *, strict: bool = False) -> tuple[DbtDeclar
     return tuple(sorted(_declarations(_tags(text, strict=strict), strict=strict), key=lambda item: item.start))
 
 
-def _resource_name(value: object) -> bool:
+def _resource_name(value: object) -> TypeGuard[str]:
     return (_literal(value) and len(value) <= 256 and
             not any(ord(char) < 32 for char in value))
 
@@ -1035,11 +1036,10 @@ class _IndexBuilder:
                         visit(item, declarations)
 
         # A standalone vars.yml can be passed directly to dbt's --vars option.
-        flat_vars = isinstance(data, dict) and 'vars' not in data and Path(path).stem.casefold() in {'vars', 'variables'}
-        if flat_vars:
+        if isinstance(data, dict) and 'vars' not in data and Path(path).stem.casefold() in {'vars', 'variables'}:
             for name in data:
                 self.variable(name, path, 1)
-        if not flat_vars:
+        else:
             visit(data, path != 'dbt_project.yml')
 
     @staticmethod
@@ -1117,7 +1117,7 @@ class _IndexBuilder:
             elif suffix == ".py" and "model" in kinds:
                 files["model"].append(value)
             elif suffix == ".sql":
-                kind = max((kind for kind in order if kind in kinds and kind != "seed"), key=kinds.get, default=None)
+                kind = max((kind for kind in order if kind in kinds and kind != "seed"), key=kinds.__getitem__, default=None)
                 if kind and not (kind == 'test' and reserved_test_directory(path.parent, roots['test'])):
                     files[kind].append(value)
 
@@ -1373,23 +1373,23 @@ class _IndexBuilder:
                     inputs.extend(('metric', (dep,), '') for metric in metrics if (dep := _input_name(metric)))
             if 'model' in item:
                 inputs.extend(self.literal_inputs([item['model']], path))
-            self.add('metric', name, path, row=mark.start_mark.line, inputs=inputs, metadata=(item,))
+            self.add('metric', name, path, row=mark.start_mark.line if mark else 0, inputs=inputs, metadata=(item,))
 
         for item, mark in self.entries(data, node, 'exposures', path):
             if _resource_name(item.get('name')) and self.enabled(item, path):
-                self.add('exposure', item['name'], path, row=mark.start_mark.line,
+                self.add('exposure', item['name'], path, row=mark.start_mark.line if mark else 0,
                          inputs=self.literal_inputs(item.get('depends_on', []), path), metadata=(item,))
         for item, mark in self.entries(data, node, 'semantic_models', path):
             if not _resource_name(item.get('name')) or not self.enabled(item, path):
                 continue
-            key = self.add('semantic_model', item['name'], path, row=mark.start_mark.line,
+            key = self.add('semantic_model', item['name'], path, row=mark.start_mark.line if mark else 0,
                            inputs=self.literal_inputs([item.get('model')], path), metadata=(item,))
             if key:
                 for measure, place in self.entries(item, mark, 'measures', path):
                     if name := _input_name(measure):
                         self.measures[name].append(key)
                         if measure.get('create_metric') is True:
-                            self.add('metric', name, path, row=place.start_mark.line,
+                            self.add('metric', name, path, row=place.start_mark.line if place else 0,
                                      inputs=[('semantic_model', (item['name'],), '')], metadata=(item, measure))
         for item, mark in self.entries(data, node, 'metrics', path):
             add_metric(item, mark)
@@ -1408,14 +1408,16 @@ class _IndexBuilder:
                 if group == 'models' and (semantic is True or isinstance(semantic, dict)):
                     name = semantic.get('name', item['name']) if isinstance(semantic, dict) else item['name']
                     if _resource_name(name) and (not isinstance(semantic, dict) or self.enabled(semantic, path)):
-                        self.add('semantic_model', name, path, row=mark.start_mark.line, inputs=[owner],
+                        self.add('semantic_model', name, path, row=mark.start_mark.line if mark else 0, inputs=[owner],
                                  metadata=(item, semantic) if isinstance(semantic, dict) else (item,))
                         for metric, place in self.entries(item, mark, 'metrics', path):
                             add_metric(metric, place, name)
         for item, mark in self.entries(data, node, 'unit_tests', path):
-            if not (_resource_name(item.get('name')) and _resource_name(item.get('model')) and self.enabled(item, path)):
+            unit_name, model = item.get('name'), item.get('model')
+            if not (_resource_name(unit_name) and _resource_name(model) and self.enabled(item, path)):
                 continue
-            model, rule = item['model'], item.get('versions')
+            rule = item.get('versions')
+            inputs: list[tuple[str, tuple[str, ...], str]]
             if rule is None:
                 inputs = [('unit_models', (model,), '')]
             elif (isinstance(rule, dict) and len(rule) == 1 and (mode := next(iter(rule))) in {'include', 'exclude'}
@@ -1424,12 +1426,12 @@ class _IndexBuilder:
                 inputs = ([('ref', (self.package, model), v) for v in versions] if mode == 'include' else
                           [('unit_models', (model, *versions), '')])
             else:
-                self.warn(f'{path}: unsupported model version selection for unit test.', path, mark.start_mark.index)
+                self.warn(f'{path}: unsupported model version selection for unit test.', path, mark.start_mark.index if mark else None)
                 continue
             owners = tuple(inputs)
             inputs.extend(self.literal_inputs([entry.get('input') for entry, _ in
                                                self.entries(item, mark, 'given', path) if entry.get('input') != 'this'], path))
-            key = self.add('unit_test', item['name'], path, row=mark.start_mark.line, inputs=inputs, metadata=(item,))
+            key = self.add('unit_test', unit_name, path, row=mark.start_mark.line if mark else 0, inputs=inputs, metadata=(item,))
             if key:
                 self.test_inputs[key] = owners
 
@@ -1456,8 +1458,8 @@ class _IndexBuilder:
                             continue
             self.warn(f'{path}: nonliteral or unsupported dependency; lineage is partial.', path)
 
-    def add_tests(self, item: dict, mark: yaml.Node, path: str, owner: tuple,
-                  *, inherited: tuple[dict, yaml.Node] | None = None) -> None:
+    def add_tests(self, item: dict, mark: yaml.Node | None, path: str, owner: tuple,
+                  *, inherited: tuple[dict, yaml.Node | None] | None = None) -> None:
         def tests(container, place, column=''):
             for field in ('tests', 'data_tests'):
                 values, marks = container.get(field), _child(place, field)
@@ -1503,7 +1505,7 @@ class _IndexBuilder:
                             and (include == '*' or name in include) and name not in exclude):
                         tests(col, place, name)
             else:
-                self.warn(f'{path}: unsupported version column selection; test lineage is partial.', path, mark.start_mark.index)
+                self.warn(f'{path}: unsupported version column selection; test lineage is partial.', path, mark.start_mark.index if mark else None)
         tests(item, mark)
         for col, place in self.entries(item, mark, 'columns', path):
             if _resource_name(col.get('name')):
@@ -1708,14 +1710,15 @@ class _IndexBuilder:
                 if not isinstance(kind, str) or kind not in permitted:
                     continue
                 package, name = node.get("package_name"), node.get("name")
-                source = node.get("source_name") if kind == "source" else ""
+                raw_source = node.get("source_name") if kind == "source" else ""
                 node_version = _version(node.get("version")) if kind == "model" else ""
                 latest = _version(node.get("latest_version")) if node_version else ""
                 if (not isinstance(package, str) or not _IDENTIFIER.fullmatch(package) or not _resource_name(name) or
-                        kind == "source" and not _resource_name(source) or
+                        kind == "source" and not _resource_name(raw_source) or
                         kind == "model" and node.get("version") is not None and not node_version):
                     malformed = True
                     continue
+                source = raw_source if _resource_name(raw_source) else ""
                 qualified = f"{kind}.{package}." + (source + "." if source else "") + name
                 if node_version:
                     qualified += f".v{node_version}"
@@ -1740,16 +1743,20 @@ class _IndexBuilder:
                 if len(self.resources) + len(external) >= _MAX_RESOURCES:
                     self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
                     continue
-                relation = node.get("relation_name")
-                parts = relation_parts(relation, dialect=self.dialect) if _resource_name(relation) else None
-                if not parts or config.get("materialized") == "ephemeral":
+                raw_relation = node.get("relation_name")
+                parts = relation_parts(raw_relation, dialect=self.dialect) if _resource_name(raw_relation) else None
+                if not _resource_name(raw_relation) or not parts or config.get("materialized") == "ephemeral":
                     relation = ""
                 elif self.dialect == "postgres" and (database := node.get("database")):
                     # Do not match a relation from another database to a local schema.table.
                     if not _resource_name(database) or len(parts) == 1 or len(parts) == 3 and parts[0] != database:
                         relation = ""
                     elif len(parts) == 2:
-                        relation = quote_identifier(database) + "." + relation
+                        relation = quote_identifier(database) + "." + raw_relation
+                    else:
+                        relation = raw_relation
+                else:
+                    relation = raw_relation
                 schema, database = self.artifact_metadata(node, relation)
                 origin = node.get('original_file_path')
                 layer = _metadata_layer(node) or _resource_layer(kind, name, origin if isinstance(origin, str) else '')

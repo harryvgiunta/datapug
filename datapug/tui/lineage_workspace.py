@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from textual import events, on
 from textual.app import ComposeResult
@@ -86,7 +86,7 @@ class FloatingHeader(Horizontal):
         if self._drag is None:
             return
         target = self._target()
-        if target is None or target.parent is None or target.styles.position != 'absolute':
+        if target is None or not isinstance(target.parent, Widget) or target.styles.position != 'absolute':
             self._cancel_drag()
             return
         origin_x, origin_y, start_x, start_y = self._drag
@@ -156,7 +156,7 @@ class LineageCodePopup(Vertical):
         self.code_text = ''
 
     def action_close(self) -> None:
-        self.app.lineage.close_show()
+        cast("DataPugApp", self.app).lineage.close_show()
 
 
 class LineageActions(ModalScreen[str | None]):
@@ -628,7 +628,7 @@ class LineageWorkspace:
                     score = 0
                 elif len(node_parts) >= 2 and len(folded_parts) >= 2 and node_parts[-2:] == folded_parts[-2:]:
                     score = 1
-                elif node_parts[-1] == table_name and (not schema_name or not node.schema or node.schema.casefold() == schema_name):
+                elif node_parts and node_parts[-1] == table_name and (not schema_name or not node.schema or node.schema.casefold() == schema_name):
                     score = 2
             if score is None:
                 resource = graph.index.resources.get(node.key)

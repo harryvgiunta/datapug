@@ -130,6 +130,7 @@ class DbtWorkflowRun:
             if manager.session.busy:
                 raise DbtError("Another operation is running; dbt hooks were not started.")
             self._bind_target()
+            assert self.target is not None
             self._progress(f"dbt hooks on {self.target.destination}: " + " → ".join(self.hooks))
             manager.session.busy = "AI dbt workflow validation running"
             try:

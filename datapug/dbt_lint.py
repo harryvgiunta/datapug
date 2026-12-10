@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from sqlglot import exp
 from sqlglot.optimizer.scope import walk_in_scope
-from sqlglot.tokens import Token, TokenType
+from sqlglot.tokenizer_core import Token, TokenType
 
 from datapug.sql import RoutineDef, relation_parts
 
@@ -304,8 +304,9 @@ def _fixed_projection(items: list[exp.Expr], dialect: str) -> bool:
 def _width_site(item: exp.Expr) -> WarningSpan | None:
     if site := _warning(item, ''):
         return site
-    if span := item.meta_get('width_span'):
-        return WarningSpan(*span, '')
+    span = item.meta_get('width_span')
+    if isinstance(span, tuple) and len(span) == 2 and isinstance(span[0], int) and isinstance(span[1], int):
+        return WarningSpan(span[0], span[1], '')
     return None
 
 

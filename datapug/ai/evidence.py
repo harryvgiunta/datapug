@@ -125,6 +125,7 @@ def fixture_models(run: DbtRun, result: DbtNodeResult) -> tuple[ModelFixture, ..
     """Use the exact verified invocation, including for a test-only invocation (no compiled parent)."""
     failure_preview(run, result)
     e = result.evidence
+    assert e is not None
     project = DbtFiles(run.root)
     artifact = _read_current(run.artifact_dir / 'manifest.json', parse=True)
     if not artifact or artifact[0] != e.stamps[0] or not isinstance(artifact[1], dict):

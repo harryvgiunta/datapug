@@ -1,6 +1,6 @@
 """Find undeclared live relations whose physical and authored ownership are unambiguous."""
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +30,7 @@ _UNKNOWN = object()
 _KEYS = {'alias', 'schema', 'target_schema', 'target_database', 'database', 'materialized'}
 
 
-def _identifier(value, quoted, dialect):
+def _identifier(value: object, quoted: bool, dialect: str) -> str | None:
     if not _resource_name(value) or not value.strip() or not value.isprintable():
         return None
     if not quoted:
@@ -99,17 +99,18 @@ def _inline_settings(index: DbtIndex, path: str):
         words = tag.tokens
         if not words:
             continue
-        if tag.kind == '%' and words[0].text.startswith('end'):
+        first = words[0]
+        if tag.kind == '%' and first.text.startswith('end'):
             depth = max(0, depth - 1)
         if any(w.text == 'config' and not (i + 2 < len(words) and words[i + 1].text == '.'
                                            and words[i + 2].text in {'get', 'require', 'meta_get', 'meta_require'})
                for i, w in enumerate(words)):
-            start = words[1].start if len(words) > 1 and words[0].text == 'do' else tag.body_start
+            start = words[1].start if len(words) > 1 and first.text == 'do' else tag.body_start
             settings = _config_expression(text[start:tag.body_end])
             if settings is None:
                 return unknown
             result.update(dict.fromkeys(settings, _UNKNOWN) if depth else settings)
-        if tag.kind == '%' and words[0].text in {'if', 'for', 'macro', 'call', 'block', 'filter', 'with'}:
+        if tag.kind == '%' and first.text in {'if', 'for', 'macro', 'call', 'block', 'filter', 'with'}:
             depth += 1
     return result
 
@@ -172,7 +173,7 @@ def _artifact_exclusions(index, target, database, excluded):
         if parts and len(parts) in (2, 3):
             db = parts[0] if len(parts) == 3 else node.get('database')
             if not database or not db or database == db:
-                excluded.add(tuple(_identifier(p, True, index.dialect) for p in parts[-2:]))
+                excluded.add((_identifier(parts[-2], True, index.dialect), _identifier(parts[-1], True, index.dialect)))
 
 
 def _model_properties(data, path, props):
@@ -189,7 +190,7 @@ def _model_properties(data, path, props):
                     props[path, kind, name, str(spec.get('v'))] = _settings(spec.get('config', {}))
 
 
-def _resource_outputs(index, props, target_schema, database):
+def _resource_outputs(index, props, target_schema, database) -> Iterator[tuple[DbtResource, tuple[str | None, str | None]]]:
     project, dialect = index.project, index.dialect
     key = lambda v: _identifier(v, True, dialect)
     custom = {part for part in ('alias', 'schema', 'database') for m in index.macros
@@ -208,7 +209,7 @@ def _resource_outputs(index, props, target_schema, database):
         if r.relation:
             parts = relation_parts(r.relation, dialect=dialect)
             if parts and len(parts) in {2, 3} and (len(parts) == 2 or not database or parts[0] == database):
-                yield r, tuple(key(p) for p in parts[-2:])
+                yield r, (key(parts[-2]), key(parts[-1]))
         if r.kind == 'source' or not r.path:
             continue
         if r.kind not in resource_roots:

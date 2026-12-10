@@ -124,6 +124,7 @@ async def test_linked_model_gestures_find_consumer_review_rename_and_expand_star
         await pilot.press('shift+f9')
         assert ed.text.replace('"', '') == consumer.replace('src.*', 'src.stable_key, src.extra')
         await pilot.press('ctrl+z')
+        app._flush_workspace()
         assert downstream.read_text() == ed.text == consumer and not app.session.history
 
 

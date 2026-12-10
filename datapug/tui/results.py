@@ -11,16 +11,16 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal
+from typing import Literal, TextIO, cast
 from weakref import ref
 
 from rich.measure import Measurement
 from rich.style import Style
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.content import Text
 from textual.coordinate import Coordinate
 from textual.geometry import Size
 from textual.screen import ModalScreen
@@ -473,7 +473,7 @@ class ResultsTable(DataTable):
             return None
         return Coordinate(row, column)
 
-    def _on_mouse_down(self, event: events.MouseDown) -> None:
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
         event.prevent_default()
         if event.button != 1 or not self.raw_rows:
             return
@@ -515,7 +515,7 @@ class ResultsTable(DataTable):
             self._dragging = False
             self.release_mouse()
 
-    def _on_mouse_up(self, event: events.MouseUp) -> None:
+    async def _on_mouse_up(self, event: events.MouseUp) -> None:
         event.prevent_default()
         if self._dragging:
             event.stop()
@@ -672,7 +672,7 @@ class ExportModal(ModalScreen):
         if indices is None:
             text = ("Export every row returned by this tab’s read-only query, plus headers.\n"
                     "The query runs again from the beginning. Its LIMIT and OFFSET still apply; data may have changed.")
-            if snapshot.page.source.kind == "d1-live":
+            if snapshot.page is not None and snapshot.page.source.kind == "d1-live":
                 text += "\nD1 reads separate pages. Use a unique ORDER BY; changes between pages can shift rows."
             summary.update(text)
             return
@@ -737,9 +737,11 @@ class ExportModal(ModalScreen):
     async def _export(self, path: Path, indices: tuple[int, ...] | range | None, overwrite: bool) -> None:
         try:
             if indices is None:
-                if self._session.busy:
-                    raise ValueError(f"{self._session.busy}; wait for it to finish before exporting the full result.")
-                self._session.busy = "Full CSV export running"
+                session = self._session
+                assert session is not None
+                if session.busy:
+                    raise ValueError(f"{session.busy}; wait for it to finish before exporting the full result.")
+                session.busy = "Full CSV export running"
             task = asyncio.create_task(asyncio.to_thread(self._write_csv, path, indices, overwrite))
             if indices is None:
                 # Closing the app cancels the UI worker, not the database thread.
@@ -763,7 +765,8 @@ class ExportModal(ModalScreen):
                 self._set_busy(False)
 
     def _release_connection(self, task: asyncio.Task) -> None:
-        self._session.busy = ""
+        if self._session is not None:
+            self._session.busy = ""
         if not task.cancelled():
             task.exception()  # Consume failures even if the dialog was unmounted.
 
@@ -776,7 +779,9 @@ class ExportModal(ModalScreen):
         try:
             with output:
                 if indices is None:
-                    count = self._session.export_result_csv(self.snapshot.page, output)
+                    assert self._session is not None
+                    assert self.snapshot.page is not None
+                    count = self._session.export_result_csv(self.snapshot.page, cast(TextIO, output))
                 else:
                     writer = csv.writer(output)
                     writer.writerow(self.snapshot.columns)

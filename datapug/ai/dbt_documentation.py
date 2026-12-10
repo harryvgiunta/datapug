@@ -6,6 +6,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 import json
 import re
+from typing import TypeGuard
 
 from .client import AIConfig, AIError, UsageCallback, credential_values, reject_credentials, run_turn
 
@@ -53,7 +54,7 @@ _TYPE = re.compile(rf'{_IDENT}(?:\.{_IDENT})*(?: (?:varying|precision))?'
                    r'(?:\( *\d+(?: *, *-?\d+)? *\))?(?: (?:with|without) time zone)?(?:\[\])*', re.I)
 
 
-def _name(value: object, limit: int = 256) -> bool:
+def _name(value: object, limit: int = 256) -> TypeGuard[str]:
     return (isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
             and bool(value.strip()) and not _TEMPLATE.search(value))
 

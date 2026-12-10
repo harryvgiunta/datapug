@@ -92,7 +92,7 @@ async def _invoke(executable: tuple[str, ...], cwd: Path, args: tuple[str, ...],
     argv = (*executable, *args)
     job = _WindowsJob() if os.name == 'nt' else None
     if job:
-        argv = (sys._base_executable, '-I', '-S', '-c', _GATE, *argv)
+        argv = (getattr(sys, '_base_executable'), '-I', '-S', '-c', _GATE, *argv)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         start_new_session=job is None, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)))
@@ -292,7 +292,7 @@ def _propose(entry: CheckedFile, output: str) -> CheckedFile:
     return replace(entry, draft=DbtDraft(entry.path, entry.before, output) if output != source else None)
 
 
-def _sqlfmt_scope(project: DbtFiles, entry: CheckedFile) -> bool:
+def _sqlfmt_scope(project: DbtFiles, entry: CheckedFile, dialect: str = 'postgres') -> bool:
     path = project.root / entry.path
     roots: dict[Path, bool] = {}
     for kind, setting in ARTIFACT_ROOTS.items():
@@ -311,8 +311,8 @@ def _sqlfmt_scope(project: DbtFiles, entry: CheckedFile) -> bool:
             chunks.extend((text[cursor:h.start], ' placeholder ' if h.kind in {'relation', 'value'} else ' '))
             cursor = h.end
         query = ''.join((*chunks, text[cursor:]))
-        tokens = lex_sql(query)
-        spans = iter(statement_spans(tokens))
+        tokens = lex_sql(query, dialect=dialect)
+        spans = iter(statement_spans(tokens, dialect=dialect))
         first = next(spans, None)
         return (first is not None and next(spans, None) is None
                 and tokens[first.head].text.upper() in {'SELECT', 'WITH', 'VALUES', 'TABLE'})
@@ -333,7 +333,7 @@ async def _check_file(report: ToolReport, project: DbtFiles, entry: CheckedFile,
         # suppressed parse/template errors. Never use the in-place file command.
         args = ('fix', '--config', safe_config, '--stdin-filename', path, '-')
     elif tool == 'sqlfmt':
-        if not _sqlfmt_scope(project, entry):
+        if not _sqlfmt_scope(project, entry, dialect):
             return replace(entry, note='Skipped: sqlfmt requires an authored dbt model query, not native DDL.')
         config = next((str(root / folder / 'pyproject.toml') for folder in Path(entry.path).parents
                        if report.controls.get((folder / 'pyproject.toml').as_posix()) is not None), None)

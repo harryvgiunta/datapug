@@ -606,8 +606,9 @@ def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple
             qualifiers[context.qualifier.strip()] = document[span[0]:span[1]]
     qualifier_pattern = rf"(?<![\w$]){prefix}[0-9a-f]+(?=\.)"
 
-    def authored(match: re.Match) -> str:
-        return qualifiers.get(match[0], match[0])
+    def authored(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return qualifiers.get(text, text)
 
     items = []
     for item in result.items:
@@ -653,6 +654,7 @@ def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple
         elif manual:
             hint = 'No matching columns for this alias. Try a shorter column prefix.'
     elif (manual and context.clause == 'after_join' and items and not any(i.kind == 'join' for i in items)
+          and context.join_target is not None
           and (not context.join_target.fields or not any(r.fields for r in context.join_left))):
         hint = 'No offline join keys for these inputs. Enter the predicate or supply upstream column metadata.'
     elif manual and not items and hint == 'Cached metadata only':

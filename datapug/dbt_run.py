@@ -20,7 +20,7 @@ from functools import cache
 from itertools import chain
 from pathlib import Path
 from threading import Lock
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 import yaml
 
@@ -1141,7 +1141,7 @@ def _preview(value: object, limit: int) -> tuple[dict[str, Any], ...] | None:
     columns = None
     clean = []
     for row in rows:
-        if not isinstance(row, dict) or len(row) > 256:
+        if not isinstance(row, dict) or len(row) > 1024:
             return None
         if columns is None:
             columns = list(row)
@@ -1151,14 +1151,20 @@ def _preview(value: object, limit: int) -> tuple[dict[str, Any], ...] | None:
             return None
         cells = {}
         for key, cell in row.items():
+            if isinstance(cell, (list, dict)):
+                try:
+                    cell = json.dumps(cell, ensure_ascii=False, separators=(",", ":"))
+                except (TypeError, ValueError, RecursionError):
+                    return None
             if cell is not None and type(cell) not in {str, bool, int, float}:
                 return None
             if type(cell) is float and not math.isfinite(cell):
-                return None
+                cell = str(cell)
             if isinstance(cell, str):
                 # Make data visible without allowing terminal control sequences.
-                cell = "".join(ch if ch.isprintable() else f"\\u{ord(ch):04x}" for ch in cell[:_CELL_MAX])
-                if len(cell) > _CELL_MAX or len(row[key]) > _CELL_MAX:
+                raw_cell = cell
+                cell = "".join(ch if ch.isprintable() else f"\\u{ord(ch):04x}" for ch in raw_cell[:_CELL_MAX])
+                if len(cell) > _CELL_MAX or len(raw_cell) > _CELL_MAX:
                     cell = cell[:_CELL_MAX - 1] + "…"
             cells[key] = cell
         clean.append(cells)
@@ -1215,7 +1221,13 @@ async def _lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
 class _WindowsJob:
     """The parent owns this handle even if the dbt launcher has already exited."""
 
+    api: Any
+    handle: Any
+    assigned: bool = False
+
     def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import ctypes
         from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
 
@@ -1231,6 +1243,8 @@ class _WindowsJob:
         self.assigned = False
 
     def assign(self, pid: int) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import _winapi
         import ctypes
 
@@ -1243,12 +1257,16 @@ class _WindowsJob:
             _winapi.CloseHandle(handle)
 
     def terminate(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Windows Job Objects require Windows")
         import ctypes
 
         if not self.api.TerminateJobObject(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def close(self) -> None:
+        if sys.platform != "win32":
+            return
         import _winapi
 
         _winapi.CloseHandle(self.handle)
@@ -1263,12 +1281,15 @@ _WINDOWS_GATE = ("import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:], 
 def _stop_process_tree(process: asyncio.subprocess.Process, job: _WindowsJob | None) -> None:
     try:
         if job is None:
-            os.killpg(process.pid, signal.SIGKILL)  # The group may outlive its leader.
+            if sys.platform != "win32":
+                os.killpg(process.pid, signal.SIGKILL)  # The group may outlive its leader.
+            elif process.returncode is None:
+                process.kill()
         elif job.assigned:
             job.terminate()
         elif process.returncode is None:
             process.kill()  # The gate has never been released.
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError, OSError):
         pass
 
 
@@ -1326,7 +1347,7 @@ async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
     if job is not None:
         # A Windows venv python.exe may itself be a forwarding launcher. Gate
         # the base interpreter so no forwarding child escapes job assignment.
-        argv = (sys._base_executable, "-I", "-S", "-c", _WINDOWS_GATE, *argv)
+        argv = (getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-c", _WINDOWS_GATE, *argv)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv, cwd=run.root, env=env, stdin=subprocess.PIPE if job else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1380,6 +1401,18 @@ def _stat_key(info: os.stat_result) -> _StatKey:
 
 class _OversizedArtifact(DbtError):
     pass
+
+
+@overload
+def _read_current(path: Path, *, parse: Literal[True]) -> tuple[_Stamp, dict[str, Any]] | None: ...
+
+
+@overload
+def _read_current(path: Path, *, parse: Literal[False] = False) -> tuple[_Stamp, None] | None: ...
+
+
+@overload
+def _read_current(path: Path, *, parse: bool) -> _Artifact: ...
 
 
 def _read_current(path: Path, *, parse: bool = False) -> _Artifact:
@@ -1547,7 +1580,8 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
         if (target is None or header.get("project_name") != project.name
                 or target.adapter and header.get("adapter_type") != target.adapter
                 or args.get("profile") != target.profile or args.get("target") != target.name
-                or not isinstance(profiles_dir, str) or Path(profiles_dir) != target.profiles_dir
+                or not isinstance(profiles_dir, str)
+                or os.path.normcase(str(Path(profiles_dir))) != os.path.normcase(str(target.profiles_dir))
                 or args.get("which", run.verb) != run.verb):
             raise ValueError
         nodes = manifest.get("nodes")
@@ -1810,7 +1844,7 @@ def _test_anchor(document: yaml.Node | None, manifest: dict, test: dict) -> int 
     if owner is None:
         return None
     spelling = f"{namespace}.{name}" if namespace else name
-    matches = []
+    matches: list[tuple[int, int]] = []
     for property_name in ("tests", "data_tests"):
         tests = _yaml_key(owner, property_name)
         if not isinstance(tests, yaml.SequenceNode):
@@ -1818,11 +1852,10 @@ def _test_anchor(document: yaml.Node | None, manifest: dict, test: dict) -> int 
         for item in tests.value:
             if _scalar(item) == spelling or (isinstance(item, yaml.MappingNode) and len(item.value) == 1
                                              and _scalar(item.value[0][0]) == spelling):
-                matches.append(item.start_mark.index)
-                line = item.start_mark.line
+                matches.append((item.start_mark.index, item.start_mark.line))
     # Aliases point to their definition's marks, not necessarily to this owner.
-    if len(matches) == 1 and owner.start_mark.index <= matches[0] < owner.end_mark.index:
-        return line
+    if len(matches) == 1 and owner.start_mark.index <= matches[0][0] < owner.end_mark.index:
+        return matches[0][1]
     return None
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import threading
 
 from rich.text import Text
 from textual import on
@@ -86,8 +87,17 @@ class InvestigationScreen(ModalScreen):
                              tooltip="Review test metadata and a synthetic fixture; no row values are attached")
                 yield Button("Close", id="invest-close", compact=True)
 
+    def _is_current(self) -> bool:
+        try:
+            app = self.app
+            if getattr(app, "_thread_id", None) not in (None, threading.get_ident()):
+                return bool(app.call_from_thread(self.current))
+        except Exception:
+            pass
+        return bool(self.current())
+
     def _local_guard(self, model=None) -> None:
-        if not self.current():
+        if not self._is_current():
             raise DbtError("Workspace or target changed. Reopen the report.")
         run = self.run_info
         verify_inputs(run, self.evidence, model)
@@ -167,7 +177,10 @@ class InvestigationScreen(ModalScreen):
     async def _read(self, event: Button.Pressed) -> None:
         if self._busy or self._unavailable:
             return
-        action = event.button.id.removeprefix("invest-")
+        button_id = event.button.id
+        if button_id is None:
+            return
+        action = button_id.removeprefix("invest-")
         trace = action in {"before", "after"}
         model = self._model() if trace else None
         stage = self.query_one("#invest-stage", Select).value
@@ -238,11 +251,13 @@ class InvestigationScreen(ModalScreen):
             else:
                 self.after = capture
             self._grid(self.query_one("#invest-trace", DataTable), sample)
-            lines = ["Before: " + self.before.describe()]
+            before = self.before
+            lines = ["Before: " + before.describe()] if before is not None else []
             if self.after:
                 lines.append("After: " + self.after.describe())
-                lines.append("Match-count change: " + ("not exact (capture limit reached)" if self.before.more or self.after.more
-                             else f"{self.after.count - self.before.count:+d}"))
+                if before is not None:
+                    lines.append("Match-count change: " + ("not exact (capture limit reached)" if before.more or self.after.more
+                                 else f"{self.after.count - before.count:+d}"))
             self.query_one("#invest-captures", Static).update("\n".join(lines))
             label = "Fresh key trace: " + capture.stage
         self._status(f"{label}: {sample.count} rows; cap {LIMIT}. "

@@ -5,7 +5,7 @@ import re
 from textual import events
 from textual.binding import Binding
 from textual.widgets import Static, TextArea
-from textual.widgets.text_area import Edit, EditResult, Location, Selection
+from textual.widgets.text_area import Document, Edit, EditResult, Location, Selection
 
 from datapug.formatting import FormattingProfile
 from datapug.keybindings import key_identity
@@ -96,6 +96,7 @@ class CursorPosition(Static):
     def show_editor(self, editor: TextArea, *, edited: bool) -> None:
         row, column = editor.cursor_location
         doc = editor.document
+        assert isinstance(doc, Document)
         # Moving within a long line need not rescan every preceding line.
         if edited or self._line_key != (doc, row):
             self._line_start = doc.get_index_from_location((row, 0))
@@ -125,9 +126,13 @@ class DraftTextArea(TextArea):
         Binding("alt+down", "cursor_page_down", "Page down", show=False),
     ]
 
+    def _doc(self) -> Document:
+        assert isinstance(self.document, Document)
+        return self.document
+
     def start_snippet(self, start: int, length: int, stops: tuple[int, ...]) -> None:
         self._snippet = _Snippet([(start + n, start + n) for n in stops], start + length)
-        self.move_cursor(self.document.get_location_from_index(start + stops[0]))
+        self.move_cursor(self._doc().get_location_from_index(start + stops[0]))
 
     def cancel_snippet(self) -> None:
         self._snippet = None
@@ -135,7 +140,7 @@ class DraftTextArea(TextArea):
     def check_snippet_selection(self) -> None:
         if snippet := self._snippet:
             start, end = snippet.fields[snippet.index]
-            offset = self.document.get_index_from_location
+            offset = self._doc().get_index_from_location
             if not all(start <= offset(point) <= end for point in self.selection):
                 self.cancel_snippet()
 
@@ -154,10 +159,10 @@ class DraftTextArea(TextArea):
         snippet.index = max(0, snippet.index + (1 if key == "tab" else -1))
         if snippet.index == len(snippet.fields):
             self.cancel_snippet()
-            self.move_cursor(self.document.get_location_from_index(snippet.exit))
+            self.move_cursor(self._doc().get_location_from_index(snippet.exit))
         else:
             start, end = snippet.fields[snippet.index]
-            location = self.document.get_location_from_index
+            location = self._doc().get_location_from_index
             self.selection = Selection(location(start), location(end))
             self.record_cursor_width()
 
@@ -165,7 +170,7 @@ class DraftTextArea(TextArea):
         snippet = self._snippet
         if snippet is None:
             return super().edit(edit)
-        offset = self.document.get_index_from_location
+        offset = self._doc().get_index_from_location
         start, end = snippet.fields[snippet.index]
         bottom = offset(edit.bottom)
         if not start <= offset(edit.top) <= bottom <= end:

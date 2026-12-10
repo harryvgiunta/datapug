@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from textual import on
 from textual.app import ComposeResult
@@ -22,8 +23,14 @@ from datapug.dbt_investigation import verify_inputs
 from datapug.dbt_profiles import postgres_route
 from datapug.dbt_run import prepare_dbt_run
 
+if TYPE_CHECKING:
+    from .app import DataPugApp
+
 
 class _EvidenceScreen(ModalScreen):
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
     BINDINGS = [Binding('escape', 'close', 'Close')]
     DEFAULT_CSS = '''
     _EvidenceScreen { align: center middle; background: $background 65%; }
@@ -145,7 +152,8 @@ class ResourcePicker(_EvidenceScreen):
     def preview(self):
         if not self.index:
             return
-        item = self.index.resources.get(self.query_one('#evidence-resource', Select).value)
+        selected_key = self.query_one('#evidence-resource', Select).value
+        item = self.index.resources.get(selected_key) if isinstance(selected_key, str) else None
         if item is None:
             return
         column = self.query_one('#evidence-column', Select).value
@@ -383,8 +391,8 @@ class RegressionScreen(_EvidenceScreen):
     def plan(self, event):
         from .dbt import DbtRunScreen
         command = event.button.id.removeprefix('regression-')
-        model, session, run = self.model, self.app.session, self.run_info
-        if not model or not self.applied or not self.workspace_current():
+        model, session, run, applied = self.model, self.app.session, self.run_info, self.applied
+        if not model or not applied or not self.workspace_current():
             return
         home, runtime = session.dbt_project_dir, session.dbt_runtime_path
         try:
@@ -423,7 +431,7 @@ class RegressionScreen(_EvidenceScreen):
             result = selection.result if selection and selection.run and selection.run.target == run.target else None
             status, detail = verification_outcome(command, result, model.unit_id, model.path)
             receipt = f' | invocation {result.invocation_id}' if result and result.invocation_id else ''
-            self.receipts[command] = f'{status} - {detail} [{self.applied[:12]}]{receipt}'
+            self.receipts[command] = f'{status} - {detail} [{applied[:12]}]{receipt}'
             self._render_receipts()
         self.app.push_screen(DbtRunScreen(prepare, sql_source=session.native_destination(), can_rerun=False,
                                           vars_override=run.vars_override, run_label='Approve ' + command,

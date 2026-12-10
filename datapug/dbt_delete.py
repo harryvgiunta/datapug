@@ -162,7 +162,7 @@ def apply_model_delete(project: DbtFiles, plan: DbtModelDelete, *, dirty: Collec
     try:
         # Ownership and ignore rules can change while the entry is being captured.
         _policy(_fresh(project), relative, dirty)
-        if (not _same_entry(change.original, plan._identity)
+        if (change.original is None or not _same_entry(change.original, plan._identity)
                 or project._read_file(change.original, plan.path) != plan.before):
             raise DbtError(f'{plan.path} changed on disk during deletion.')
         change.check(project)

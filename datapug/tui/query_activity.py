@@ -129,6 +129,8 @@ class QueryStatus(Static, _QueryActivity):
         radius = 3
         peak = int(elapsed * _FPS) % (len(label) + 2 * radius) - radius
         base = self.visual_style.foreground
+        if base is None:
+            return Content(text)
         accent = Color.parse(self.app.theme_variables["accent"])
         return Content(text, [
             Span(i, i + 1, Style(foreground=base.blend(accent, 1 - abs(i - peak) / radius)))

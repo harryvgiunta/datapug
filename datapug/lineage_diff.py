@@ -18,10 +18,12 @@ from typing import Any, Literal
 
 import yaml
 
-from datapug.dbt import _artifact_directory, _yaml
+from datapug.dbt import DbtError, _artifact_directory, _load_manifest, _yaml
 from datapug.dbt_analysis import analyze_native_sql
+from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex, DbtResource, template_calls, template_declarations
 from datapug.dbt_lineage import LineageGraph
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.diff_state import DiffMode, DiffStateManager
 from datapug.shadow_git import FileDiff, ShadowGit
 from datapug.sql import SchemaContext, lex_sql
@@ -719,21 +721,34 @@ def _classify_path(path: str, path_roots: Mapping[str, tuple[str, ...]]) -> str:
     return "other"
 
 
-def _load_manifest_json(workspace: Path, project_text: str | None = None) -> dict[str, Any] | None:
-    cfg = _safe_yaml_dict(project_text)
-    target_dir = cfg.get("target-path", "target")
-    if not isinstance(target_dir, str) or not target_dir.strip():
-        target_dir = "target"
-    manifest_path = workspace / target_dir / "manifest.json"
-    if not manifest_path.is_file():
+def _load_manifest_json(
+    workspace: Path,
+    project_text: str | None = None,
+    *,
+    target: DbtTarget | None = None,
+    target_settings: DbtTargetSettings | None = None,
+) -> dict[str, Any] | None:
+    try:
+        project = DbtFiles(workspace)
+    except (DbtError, OSError):
+        return None
+    if project.config_error or not project.name:
         return None
     try:
-        if manifest_path.stat().st_size > 32 * 1024 * 1024:
-            return None
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else None
-    except (OSError, json.JSONDecodeError):
+        resolved_target = (
+            target
+            if target is not None
+            else (
+                target_settings.resolve(project.root, project.config, for_artifacts=True)
+                if target_settings is not None
+                else None
+            )
+        )
+        directory = _artifact_directory(project.config, resolved_target)
+        loaded = _load_manifest(directory, project._path, project.name, resolved_target)
+    except (DbtError, OSError):
         return None
+    return loaded or None
 
 
 def _find_macro_callers(
@@ -838,6 +853,8 @@ def analyze_lineage_diff(
     drafts: Mapping[str, str] | None = None,
     dialect: str = "postgres",
     manifest: Mapping[str, Any] | None = None,
+    target: DbtTarget | None = None,
+    target_settings: DbtTargetSettings | None = None,
 ) -> LineageImpactReport:
     """Build a complete lineage impact report for the active diff mode."""
     shadow: ShadowGit = state.shadow
@@ -886,7 +903,12 @@ def analyze_lineage_diff(
     project_text = read_target("dbt_project.yml") or read_base("dbt_project.yml")
     path_roots = _load_project_paths(project_text)
     if manifest is None:
-        manifest = _load_manifest_json(state.workspace, project_text)
+        manifest = _load_manifest_json(
+            state.workspace,
+            project_text,
+            target=target,
+            target_settings=target_settings,
+        )
 
     # Index lookup helpers
     res_by_path: dict[str, list[DbtResource]] = {}

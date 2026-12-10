@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import unicodedata
 from dataclasses import dataclass
 from difflib import unified_diff
@@ -14,6 +16,7 @@ from time import monotonic
 
 from datapug.dbt import DbtError, _linked, _relative, _safe_root
 from datapug.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT
+from datapug.dbt_run import _WindowsJob
 from datapug.line_patch import changed_ranges
 
 
@@ -57,18 +60,38 @@ class _Git:
                         GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
 
     def run(self, cwd: Path, *args: str, limit: int = 65536) -> tuple[int, bytes]:
+        job = _WindowsJob() if os.name == "nt" else None
         try:
             with subprocess.Popen([*self.args, *args], cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  start_new_session=job is None,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+                if job is not None:
+                    try:
+                        job.assign(process.pid)
+                    except OSError:
+                        job.close()
+                        job = None
+
+                def _terminate() -> None:
+                    try:
+                        if job is not None and job.assigned:
+                            job.terminate()
+                        elif sys.platform != "win32":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        elif process.poll() is None:
+                            process.kill()
+                    except OSError:
+                        pass
+
                 deadline = monotonic() + 5
-                timer = Timer(5, process.kill)
+                timer = Timer(5, _terminate)
                 timer.start()
                 try:
                     assert process.stdout is not None
                     output = process.stdout.read(limit + 1)
                     if len(output) > limit:
-                        process.kill()
+                        _terminate()
                         raise DbtError("Git output exceeds the display limit; no partial result is shown.")
                     code = process.wait()
                     if monotonic() >= deadline:
@@ -80,6 +103,9 @@ class _Git:
             raise
         except (OSError, ValueError) as exc:
             raise DbtError("Could not run Git for the active project.") from exc
+        finally:
+            if job is not None:
+                job.close()
 
     def blob(self, directory: Path, revision: str, limit: int) -> str | None:
         code, size = self.run(directory, "cat-file", "-s", revision)

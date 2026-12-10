@@ -271,12 +271,13 @@ class _Binder:
         path, end = self.path(lo, hi)
         if not path or end != hi:
             return None
+        leaf = path[-1]
         if len(path) == 1 and self.word(lo) in _SPECIAL_VALUES:
             return None
         if not self.sqlite and len(path) > 1 and any(path[0] in s.by_name for s in sources):
             return None  # The same spelling may begin a struct path.
-        matches = [s.by_name[path[-1]] for s in sources if (len(path) == 1 or path[:-1] in s.qualifiers)
-                   and path[-1] in s.by_name]
+        matches = [s.by_name[leaf] for s in sources if (len(path) == 1 or path[:-1] in s.qualifiers)
+                   and leaf in s.by_name]
         return matches[0] if len(matches) == 1 else None
 
     def scalar_width(self, lo: int, hi: int) -> None:

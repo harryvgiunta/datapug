@@ -193,7 +193,8 @@ class AddSourceModal(ModalScreen):
 
     @staticmethod
     def _backend_for(profile: dict) -> str:
-        return {"parquet": "parquet", "d1-live": "d1"}.get(profile.get("kind"), "postgres")
+        kind = profile.get("kind")
+        return {"parquet": "parquet", "d1-live": "d1"}.get(kind, "postgres") if isinstance(kind, str) else "postgres"
 
     @staticmethod
     def _template_label(profile: dict) -> str:
@@ -261,12 +262,14 @@ class AddSourceModal(ModalScreen):
 
     @on(Select.Changed, "#source-template")
     def _template_selected(self, event: Select.Changed) -> None:
-        if not self._connection_form_closed and event.value in self._templates and event.value != self._template_key:
+        if (not self._connection_form_closed and isinstance(event.value, str)
+                and event.value in self._templates and event.value != self._template_key):
             self._invalidate()
             self._load_template(event.value)
 
     def _show_backend(self, *, focus: bool = False) -> None:
         backend = self.query_one("#source-backend", Select).value
+        assert isinstance(backend, str)
         if not self._templates and backend != self._shown_backend:
             remember = self.query_one("#remember-credentials", Checkbox)
             if self._shown_backend in {"postgres", "d1"}:
@@ -363,7 +366,7 @@ class AddSourceModal(ModalScreen):
                 if restore is not None and restore.is_mounted and not restore.disabled:
                     selection = restore.selection if isinstance(restore, Input) else None
                     self.set_focus(restore)
-                    if selection is not None:
+                    if isinstance(restore, Input) and selection is not None:
                         def restore_selection() -> None:
                             if self.focused is restore and not self._busy and not self._connection_form_closed:
                                 restore.selection = selection

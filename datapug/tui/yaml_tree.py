@@ -41,9 +41,10 @@ def _label(doc: YamlFormDocument, path: YamlPath, *, field: YamlPath | None = No
     item = bool(path) and isinstance(path[-1], int)
     label = Text("- " if item else filename)
     target = field or path
-    named = bool(target) and isinstance(target[-1], str)
-    if named:
-        label.append(_preview(target[-1]) or '""', _KEY)
+    last = target[-1] if target else None
+    named = isinstance(last, str)
+    if isinstance(last, str):
+        label.append(_preview(last) or '""', _KEY)
         label.append(":")
     kind = doc.kind(target)
     if kind not in _CONTAINERS:

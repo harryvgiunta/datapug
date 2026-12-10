@@ -25,7 +25,7 @@ def syntax_span(text: str, error: TemplateSyntaxError) -> tuple[tuple[int, int] 
         start = ending.end()
     ending = next(endings, None)
     end = ending.start() if ending else len(text)
-    if match := re.fullmatch(r'unexpected char .* at ([0-9]{1,10})', error.message, re.DOTALL):
+    if error.message and (match := re.fullmatch(r'unexpected char .* at ([0-9]{1,10})', error.message, re.DOTALL)):
         point = start + int(match[1]) - normalized_start
         if start <= point < end:
             return (point, point + 1), True

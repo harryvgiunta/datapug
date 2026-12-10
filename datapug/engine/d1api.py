@@ -36,6 +36,7 @@ _UNSAFE_FUNCTIONS = frozenset({
     "shell", "system", "exec", "http", "https", "curl", "set_config",
 })
 _UNSAFE_PREFIXES = ("http_", "https_", "fileio_", "sqlite_rename_", "sqlite_unsafe_", "pragma_")
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _CONTROL_OPCODES = frozenset({
     "OpenWrite", "SetCookie", "CreateBtree", "Destroy", "Clear", "ParseSchema",
     "LoadAnalysis", "DropTable", "DropIndex", "DropTrigger", "VCreate", "VDestroy",
@@ -92,6 +93,7 @@ def _d1_position(message, sql):
             if diagnostic[1]:
                 return position if token.text == name else None
             # A qualified name must corroborate every component, not just the alias.
+            component = token
             for n, part in enumerate(name.split('.')):
                 j = i + n * 2
                 if j >= len(tokens) or (n and tokens[j - 1].text != '.'):
@@ -374,7 +376,9 @@ class CloudflareD1:
                 raise _malformed()
             datasets[key] = {"columns": tuple(ColumnDef(column["name"], column["type"]) for column in entries if column["hidden"] != 1),
                              "doc": "", "rows": None, "foreign_keys": (), "temp": False}
-            primary_keys[name] = tuple(column["name"] for column in sorted(entries, key=lambda column: column["pk"]) if column["pk"])
+            primary_keys[name.translate(_ASCII_FOLD)] = tuple(
+                column["name"] for column in sorted(entries, key=lambda column: column["pk"]) if column["pk"]
+            )
             if kind == "table":
                 names, keys, _ = self.raw(f"PRAGMA foreign_key_list({literal})", operation)
                 if not {"id", "seq", "table", "from", "to"}.issubset(names):
@@ -389,7 +393,7 @@ class CloudflareD1:
                 target = group[0]["table"]
                 target_columns = tuple(entry["to"] for entry in group)
                 if all(column is None for column in target_columns):
-                    target_columns = primary_keys.get(target, ())
+                    target_columns = primary_keys.get(target.translate(_ASCII_FOLD), ())
                 if len(target_columns) != len(group) or any(not isinstance(column, str) for column in target_columns):
                     continue
                 fks.append(ForeignKey(tuple(entry["from"] for entry in group), relation_name(target), target_columns))

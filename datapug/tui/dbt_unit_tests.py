@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from textual import on
@@ -71,7 +71,7 @@ class UnitTestEditor(DbtDialog):
             version = None
             if model.version:
                 # Preserve dbt's declared YAML type: integer 1 and string '1' are distinct versions.
-                props = drafts.get(model.properties) if model.properties in drafts else project.read(model.properties).text
+                props = drafts[model.properties] if model.properties in drafts else project.read(model.properties).text
                 data, _ = _yaml_document(props, model.properties)
                 versions = [v.get('v') for owner in data.get('models', ()) if isinstance(owner, dict)
                             and owner.get('name') == model.name for v in owner.get('versions', ())
@@ -79,7 +79,7 @@ class UnitTestEditor(DbtDialog):
                 if len(versions) != 1:
                     raise DbtError('The model version is ambiguous. Review its YAML properties.')
                 version = versions[0]
-            body = render_unit_test(model.name, name, given, expect, version=version)
+            body = render_unit_test(model.name, name, cast(Any, given), cast(Any, expect), version=version)
             _, doc = _yaml_document(body, path)
             row = unit_test_anchor(doc, model.name, name)
             ide.create_dbt_file(self.home, path, body, model=False, folder=None, reviewed_path=path)

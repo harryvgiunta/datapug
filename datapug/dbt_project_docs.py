@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 import yaml
 
@@ -113,13 +114,16 @@ class _Changes:
     replacements: dict[YamlPath, str | dict] = field(default_factory=dict)
     removals: list[YamlPath] = field(default_factory=list)
 
-    def append(self, path, value):
-        if path not in self.additions:
+    def append(self, path: YamlPath, value: dict[str, Any] | list[Any]) -> None:
+        existing = self.additions.get(path)
+        if existing is None:
             self.additions[path] = value
-        elif isinstance(value, list):
-            self.additions[path].extend(value)
+        elif isinstance(existing, list) and isinstance(value, list):
+            existing.extend(value)
+        elif isinstance(existing, dict) and isinstance(value, dict):
+            existing.update(value)
         else:
-            self.additions[path].update(value)
+            raise TypeError(f'Cannot merge {type(value).__name__} into {type(existing).__name__} at {path!r}.')
 
     def extend_list(self, owner, path, key, items):
         if key in owner:

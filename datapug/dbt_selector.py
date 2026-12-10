@@ -17,6 +17,7 @@ import shlex
 from typing import Any
 
 from datapug.dbt_index import DbtIndex
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.diff_state import DiffStateManager
 from datapug.lineage_diff import (
     LineageImpactReport,
@@ -76,15 +77,28 @@ def _format_selector(base: str, scope: SelectorScope, *, is_source: bool = False
 def _downstream_closure_by_name(
     index: DbtIndex | None,
     manifest: Mapping[str, Any] | None,
+    *,
+    seeds: tuple[tuple[str, bool], ...] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Return ``(model_downstream, source_downstream)`` maps of resource names -> transitive downstream names."""
     model_down: dict[str, set[str]] = {}
     source_down: dict[str, set[str]] = {}
+    model_seeds = {tok for tok, is_src in seeds if not is_src} if seeds is not None else None
+    source_seeds = {tok for tok, is_src in seeds if is_src} if seeds is not None else None
 
     if index is not None:
         for key, res in index.resources.items():
             if res.kind not in {"model", "seed", "snapshot", "source"}:
                 continue
+            if seeds is not None:
+                if res.kind == "source":
+                    assert source_seeds is not None
+                    if f"source:{res.source}.{res.name}" not in source_seeds and f"source:{res.source}" not in source_seeds:
+                        continue
+                else:
+                    assert model_seeds is not None
+                    if res.name not in model_seeds:
+                        continue
             visited: set[str] = set()
             queue = deque(index.downstream.get(key, ()))
             names: set[str] = set()
@@ -105,7 +119,8 @@ def _downstream_closure_by_name(
 
     if manifest and isinstance(manifest.get("child_map"), dict) and isinstance(manifest.get("nodes"), dict):
         nodes = manifest["nodes"]
-        sources = manifest.get("sources") if isinstance(manifest.get("sources"), dict) else {}
+        raw_sources = manifest.get("sources")
+        sources = raw_sources if isinstance(raw_sources, dict) else {}
         child_map = manifest["child_map"]
         all_entries = {**nodes, **sources}
         for uid, entry in all_entries.items():
@@ -114,9 +129,20 @@ def _downstream_closure_by_name(
             rtype = entry.get("resource_type")
             if rtype not in {"model", "seed", "snapshot", "source"}:
                 continue
+            if seeds is not None:
+                if rtype == "source":
+                    assert source_seeds is not None
+                    sname = str(entry.get("source_name") or "")
+                    tname = str(entry.get("name") or "")
+                    if f"source:{sname}.{tname}" not in source_seeds and f"source:{sname}" not in source_seeds:
+                        continue
+                else:
+                    assert model_seeds is not None
+                    if str(entry.get("name") or "") not in model_seeds:
+                        continue
             visited = set()
             queue = deque(child_map.get(uid, ()))
-            names: set[str] = set()
+            names = set()
             while queue:
                 cid = queue.popleft()
                 if cid in visited:
@@ -151,17 +177,30 @@ def generate_dbt_build_plan(
     defer: bool = False,
     state_path: str = "",
     manifest: Mapping[str, Any] | None = None,
+    target: DbtTarget | None = None,
+    target_settings: DbtTargetSettings | None = None,
 ) -> DbtBuildPlan:
     """Generate a deterministic, deduplicated ``dbt build`` plan from the active diff."""
     if report is None:
-        report = analyze_lineage_diff(state, index=index, manifest=manifest)
+        report = analyze_lineage_diff(
+            state,
+            index=index,
+            manifest=manifest,
+            target=target,
+            target_settings=target_settings,
+        )
 
     project_text = None
     proj_file = state.workspace / "dbt_project.yml"
     if proj_file.is_file():
         project_text = proj_file.read_text(encoding="utf-8", errors="replace")
     if manifest is None:
-        manifest = _load_manifest_json(state.workspace, project_text)
+        manifest = _load_manifest_json(
+            state.workspace,
+            project_text,
+            target=target,
+            target_settings=target_settings,
+        )
     path_roots = _load_project_paths(project_text)
 
     # Identify all deleted resource names so they NEVER enter --select.
@@ -309,7 +348,8 @@ def generate_dbt_build_plan(
     # 6. Deduplicate & prune redundant downstream selectors when scope == DOWNSTREAM.
     pruned_redundant: list[str] = []
     if scope == SelectorScope.DOWNSTREAM and len(atoms) > 1:
-        model_down, source_down = _downstream_closure_by_name(index, manifest)
+        seeds = tuple((tok, is_src) for tok, is_src, is_tst in atoms if not is_tst)
+        model_down, source_down = _downstream_closure_by_name(index, manifest, seeds=seeds)
         covered_models: set[str] = set()
         for tok, is_src, is_tst in atoms:
             if is_tst:

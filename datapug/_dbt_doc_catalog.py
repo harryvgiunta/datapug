@@ -1,6 +1,8 @@
 """Read advisory documentation metadata from one target-scoped dbt docs invocation."""
 from pathlib import Path
+import os
 import re
+from typing import Any, TypeGuard
 
 from datapug.dbt import DbtError, _ARTIFACT_SCHEMA, _artifact_directory
 from datapug.dbt_index import DbtIndex, DbtResource, _resource_name
@@ -14,7 +16,7 @@ _MAX_RESOURCES = 10_000
 _MAX_COLUMNS = 2_000
 
 
-def _text(value: object, limit: int, *, multiline: bool = False) -> bool:
+def _text(value: object, limit: int, *, multiline: bool = False) -> TypeGuard[str]:
     return (isinstance(value, str) and len(value) <= limit
             and not any(token in value for token in ('{{', '{%', '{#'))
             and all(c.isprintable() or multiline and c in '\r\n\t' for c in value))
@@ -70,10 +72,13 @@ def advisory_catalog(index: DbtIndex, target: DbtTarget) -> tuple[dict[str, tupl
     if not paths[0].exists():
         return {}, (), ''
     try:
-        snapshots = tuple(_read_current(p, parse=True) for p in paths)
-        if any(item is None or not _unchanged(p, item[0][:-1]) for p, item in zip(paths, snapshots, strict=True)):
-            raise ValueError
-        (catalog, manifest, results) = (item[1] for item in snapshots)
+        raw_snapshots = tuple(_read_current(p, parse=True) for p in paths)
+        snapshots: list[tuple[tuple[int, int, int, int, int, str], dict[str, Any]]] = []
+        for p, item in zip(paths, raw_snapshots, strict=True):
+            if item is None or not _unchanged(p, item[0][:-1]):
+                raise ValueError
+            snapshots.append(item)
+        catalog, manifest, results = (item[1] for item in snapshots)
         header = catalog.get('metadata')
         invocation = header.get('invocation_id') if isinstance(header, dict) else None
         if not isinstance(invocation, str) or not _INVOCATION_ID.fullmatch(invocation):
@@ -86,8 +91,10 @@ def advisory_catalog(index: DbtIndex, target: DbtTarget) -> tuple[dict[str, tupl
                 or meta.get('adapter_type') != target.adapter or target.adapter != index.dialect
                 or not isinstance(args, dict) or args.get('which') != 'generate'
                 or args.get('target') != target.name or args.get('profile') != target.profile
-                or not isinstance(args.get('project_dir'), str) or Path(args['project_dir']) != project.root
-                or not isinstance(args.get('profiles_dir'), str) or Path(args['profiles_dir']) != target.profiles_dir
+                or not isinstance(args.get('project_dir'), str)
+                or os.path.normcase(str(Path(args['project_dir']))) != os.path.normcase(str(project.root))
+                or not isinstance(args.get('profiles_dir'), str)
+                or os.path.normcase(str(Path(args['profiles_dir']))) != os.path.normcase(str(target.profiles_dir))
                 or not isinstance(args.get('target_path'), str) or project.root / args['target_path'] != project.root / directory):
             raise ValueError
         for group in ('nodes', 'sources'):

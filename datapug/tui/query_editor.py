@@ -22,6 +22,7 @@ from textual.message import Message
 from textual.reactive import reactive
 from textual.strip import Strip
 from textual.timer import Timer
+from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.text_area import EditResult, Location, Selection
 
@@ -174,7 +175,7 @@ class RelationHover(VerticalScroll):
 
     def show(self, insight: Insight | None, x: int, y: int, problem: Diagnostic | None = None) -> bool:
         pane = self.parent
-        if pane is None:
+        if not isinstance(pane, Widget):
             return False
         visible = self.editor.content_region.intersection(pane.content_region).intersection(self.screen.region)
         if visible.width < 12 or Offset(x, y) not in visible:
@@ -194,7 +195,7 @@ class RelationHover(VerticalScroll):
         body = Text()
         if insight is not None and insight.definition is not None:
             start, end = insight.definition
-            document = self.editor.document
+            document = self.editor._doc()
             sql = document.get_text_range(document.get_location_from_index(start),
                                           document.get_location_from_index(min(end, start + _MAX_DEFINITION_PREVIEW)))
             body.append('Definition\n', style='bold')
@@ -204,15 +205,16 @@ class RelationHover(VerticalScroll):
             if insight.fields:
                 body.append('\n\nInferred output columns', style='bold')
         datatype = self.editor.get_component_rich_style('query--datatype', partial=True)
-        for field in insight.fields if insight is not None else ():
-            if body:
-                body.append('\n')
-            body.append(field.name, style='bold')
-            if field.type:
-                body.append(': ')
-                body.append(field.type, style=datatype)
-            elif insight.definition is not None:
-                body.append(': unknown type', style='dim')
+        if insight is not None:
+            for field in insight.fields:
+                if body:
+                    body.append('\n')
+                body.append(field.name, style='bold')
+                if field.type:
+                    body.append(': ')
+                    body.append(field.type, style=datatype)
+                elif insight.definition is not None:
+                    body.append(': unknown type', style='dim')
         if insight is not None and insight.note:
             if body:
                 body.append('\n')
@@ -343,9 +345,14 @@ class QueryTextArea(DraftTextArea):
         super().__init__(*args, **kwargs)
         self.dialect = dialect
 
-    async def on_mount(self) -> None:
+    @property
+    def _folded(self) -> FoldedDocument:
+        assert isinstance(self.wrapped_document, FoldedDocument)
+        return self.wrapped_document
+
+    async def on_mount(self) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         self._undercurl = supports_undercurl(self.app)
-        if self.parent is not None:
+        if isinstance(self.parent, Widget):
             self._feedback_hover = RelationHover(self)
             await self.parent.mount(self._feedback_hover)
 
@@ -423,9 +430,9 @@ class QueryTextArea(DraftTextArea):
 
     def reveal_relation_definition(self, definition: tuple[int, int]) -> None:
         start, end = definition
-        location = self.document.get_location_from_index(start)
+        location = self._doc().get_location_from_index(start)
         if self._collapsed:
-            last_row = self.document.get_location_from_index(end - 1)[0]
+            last_row = self._doc().get_location_from_index(end - 1)[0]
             self._set_collapsed({row for row in self._collapsed
                                  if row > last_row or self._sections()[row].stop <= location[0]})
         self.focus(scroll_visible=False)
@@ -501,8 +508,8 @@ class QueryTextArea(DraftTextArea):
             self.refresh()
 
     def mark_run_error(self, start: int, end: int, *, exact: bool) -> Location:
-        location = self.document.get_location_from_index(start)
-        self._run_span = (location, self.document.get_location_from_index(end), exact)
+        location = self._doc().get_location_from_index(start)
+        self._run_span = (location, self._doc().get_location_from_index(end), exact)
         self._line_cache.clear()
         self.refresh()
         return location
@@ -572,7 +579,7 @@ class QueryTextArea(DraftTextArea):
             return
         index = 0 if self._selected_change is None else (self._selected_change + 1) % len(patch.hunks)
         self._select_change(index)
-        self.scroll_to_region(Region(0, self.wrapped_document.action_y(index), 1, 1),
+        self.scroll_to_region(Region(0, self._folded.action_y(index), 1, 1),
                               x_axis=False, animate=False, immediate=True, force=True)
 
     def action_apply_change(self) -> None:
@@ -610,7 +617,7 @@ class QueryTextArea(DraftTextArea):
         self.post_message(self.FoldsChanged())
 
     def _project_folds(self, *, rewrap: bool = False) -> None:
-        wrapped = self.wrapped_document
+        wrapped = self._folded
         if rewrap:
             wrapped.wrap(self.wrap_width, self.indent_width)
         wrapped.project(hidden_lines(self._sections(), self._collapsed) if self._collapsed else (),
@@ -716,9 +723,9 @@ class QueryTextArea(DraftTextArea):
 
     def diagnostic_at_caret(self) -> Diagnostic | None:
         start, end = sorted(self.selection)
-        offset = self.document.get_index_from_location(start)
+        offset = self._doc().get_index_from_location(start)
         if start != end:
-            return self._diagnostic_at(offset, self.document.get_index_from_location(end))
+            return self._diagnostic_at(offset, self._doc().get_index_from_location(end))
         for point in self._caret_points(offset):
             if (problem := self._diagnostic_at(point)) is not None:
                 return problem
@@ -757,9 +764,9 @@ class QueryTextArea(DraftTextArea):
         if offset is not None:
             return self._insight_at(offset, offset)
         start, end = sorted(self.selection)
-        offset = self.document.get_index_from_location(start)
+        offset = self._doc().get_index_from_location(start)
         if start != end:
-            stop = offset + end[1] - start[1] if start[0] == end[0] else self.document.get_index_from_location(end)
+            stop = offset + end[1] - start[1] if start[0] == end[0] else self._doc().get_index_from_location(end)
             # Double-click selects a whitespace-delimited word, often including a
             # projection comma or statement terminator. Keep the authored selection.
             field_end = stop
@@ -798,9 +805,9 @@ class QueryTextArea(DraftTextArea):
         detail = ''
         if (self.has_focus and self._dbt_feedback_revision == self._syntax_revision
                 and event.x - self.gutter.left >= self.gutter_width and not self._selecting
-                and self.wrapped_document.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
+                and self._folded.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
             location = self.get_target_document_location(event)
-            offset = self.document.get_index_from_location(location)
+            offset = self._doc().get_index_from_location(location)
             insight = self.relation_insight(offset)
             popup = self._feedback_hover
             problem = self._diagnostic_at(offset)
@@ -833,7 +840,7 @@ class QueryTextArea(DraftTextArea):
                 self.call_after_refresh(self._show_selected_relation, self.selection_revision)
 
     def _vertical_target(self, target: Location, delta: int) -> Location:
-        wrapped = self.wrapped_document
+        wrapped = self._folded
         if not wrapped.folded or all(not row < target[0] < self._sections()[row].stop for row in self._collapsed):
             return target
         x, y = wrapped.location_to_offset(self.cursor_location)
@@ -881,13 +888,14 @@ class QueryTextArea(DraftTextArea):
                        bold=True, underline=selected)
         base = self.rich_style
         label = '> Apply <' if selected else _APPLY_LABEL
+        assert self._pending_patch is not None
         count = len(self._pending_patch.hunks)
         return Strip([Segment(' ' * self.gutter_width, base), Segment(label, button),
                       Segment(f'  Change {index + 1}/{count}', base)]).crop_extend(
                           0, self.scrollable_content_region.width, base)
 
     def _render_line(self, y: int) -> Strip:
-        wrapped = self.wrapped_document
+        wrapped = self._folded
         visual_y = y + self.scroll_offset.y
         ghost = wrapped.ghost(visual_y)
         if ghost is not None:
@@ -917,7 +925,7 @@ class QueryTextArea(DraftTextArea):
         if change is not None:
             component = f'query--{change}'
             strip = self._change_strip(strip, self.get_component_styles(component).color)
-            if self.gutter_width and not line[1]:
+            if self.gutter_width and line is not None and not line[1]:
                 col = self.gutter_width - 1
                 style = self.get_component_rich_style(component, partial=True)
                 marker = '−' if change == 'removed' else '+'
@@ -934,35 +942,36 @@ class QueryTextArea(DraftTextArea):
         if fold:
             mark = "▸" if row in self._collapsed else "▾"
         else:
+            assert diagnostic is not None
             mark = "!"
             severity = "error" if any(kind == "error" for _, _, kind in diagnostic) else "warning"
             style = self.get_component_rich_style(f"query--{severity}", partial=True)
         return Strip.join((strip.crop(0, column), Strip([Segment(mark, style)], 1), strip.crop(column + 1)))
 
-    def _on_mouse_down(self, event: events.MouseDown) -> None:
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
         self.dismiss_feedback_hover()
         self._pressed_hunk = self._hit_apply(event) if event.button == 1 else None
         if self._block_ghost_click(event):
             return
         if self._feedback_navigate is not None and self.file_format == "sql" and event.button == 1 and event.ctrl:
             if (event.x - self.gutter.left >= self.gutter_width
-                    and self.wrapped_document.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
+                    and self._folded.visual_line(event.y - self.gutter.top + self.scroll_offset.y) is not None):
                 location = self.get_target_document_location(event)
-                self.post_message(self.DefinitionRequested(self.document.get_index_from_location(location)))
+                self.post_message(self.DefinitionRequested(self._doc().get_index_from_location(location)))
                 event.prevent_default()
                 event.stop()
                 return
         if not self.show_line_numbers or event.button != 1 or event.x - self.gutter.left != self.gutter_width - 2:
             return  # Textual's normal mouse-selection handler still runs.
         y = event.y - self.gutter.top + self.scroll_offset.y
-        line = self.wrapped_document.visual_line(y)
+        line = self._folded.visual_line(y)
         if line is not None and line[1] == 0 and line[0] in self._sections():
             event.prevent_default()
             event.stop()
             self._toggle_to(self._collapsed ^ {line[0]})
 
     def _block_ghost_click(self, event: events.MouseEvent) -> bool:
-        if self.wrapped_document.ghost(event.y - self.gutter.top + self.scroll_offset.y) is None:
+        if self._folded.ghost(event.y - self.gutter.top + self.scroll_offset.y) is None:
             return False
         event.prevent_default()
         event.stop()
@@ -975,12 +984,13 @@ class QueryTextArea(DraftTextArea):
         offset = event.get_content_offset(self)
         if offset is None or not self.gutter_width <= offset.x < self.gutter_width + len(_APPLY_LABEL):
             return None
-        index = self.wrapped_document.action_index(offset.y + self.scroll_offset.y)
+        index = self._folded.action_index(offset.y + self.scroll_offset.y)
         return None if index is None else patch.hunks[index]
 
     def on_click(self, event: events.Click) -> None:
         pressed, self._pressed_hunk = self._pressed_hunk, None
-        if self._block_ghost_click(event) and pressed is not None and self._hit_apply(event) is pressed:
+        if (self._block_ghost_click(event) and pressed is not None
+                and self._pending_patch is not None and self._hit_apply(event) is pressed):
             self.post_message(self.ApplyHunk(self, self._pending_patch, pressed))
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
@@ -1200,6 +1210,8 @@ class QueryTextArea(DraftTextArea):
                 scanner = _SQLITE_TOKENS if self.dialect == "sqlite" else _TOKENS
                 tokens = ((token.lastgroup, *token.span()) for token in scanner.finditer(text))
             for kind, start, end in tokens:
+                if kind is None:
+                    continue
                 if start in tables:
                     kind = "table"
                 elif kind == "word":

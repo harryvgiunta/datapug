@@ -59,7 +59,8 @@ class WorkspaceLayout:
         body.set_class(default_explorer and 97 <= app.size.width <= 135, "medium-explorer")
         body.set_class(default_explorer and app.size.width >= 140 and not app.function_mode
                        and app.query_one("#dbt-compiled-pane").display, "wide-compare")
-        slot = app.query_one("#assistant-slot")
+        from .app import AssistantSlot
+        slot = app.query_one("#assistant-slot", AssistantSlot)
         sidebar = slot.view == "runs" or (slot.view == "conversations"
                                           and (app.ai_panel.display or app.session.pane_visibility["ai"]))
         slot.display = sidebar and not (compact and self._drawer)
@@ -138,8 +139,9 @@ class WorkspaceLayout:
 
     def show_editor(self) -> None:
         if self.compact:
+            from .app import AssistantSlot
             self._drawer = self._output = False
-            slot = self.app.query_one("#assistant-slot")
+            slot = self.app.query_one("#assistant-slot", AssistantSlot)
             if slot.view == "runs":
                 slot.select_view(None)
             self.apply()
@@ -229,7 +231,9 @@ class PaneSplitter(Widget, can_focus=True):
 
     @property
     def pane(self) -> Widget:
-        return self.parent.query_one(self.pane_selector, Widget)
+        parent = self.parent
+        assert parent is not None
+        return parent.query_one(self.pane_selector, Widget)
 
     def set_preferred_size(self, size: int) -> None:
         """Apply a saved cell preference without emitting a persistence request."""
@@ -238,12 +242,14 @@ class PaneSplitter(Widget, can_focus=True):
             self.refresh_size()
 
     def _space(self) -> tuple[list[PaneSplitter], int]:
-        children = [child for child in self.parent.children if child.display and child.styles.position != "absolute"]
+        parent = self.parent
+        assert isinstance(parent, Widget)
+        children = [child for child in parent.children if child.display and child.styles.position != "absolute"]
         handles = [child for child in children if isinstance(child, PaneSplitter)
                    and child.dimension == self.dimension and child.pane.display]
         targets = {handle.pane for handle in handles}
         reserved = max((handle.min_remaining for handle in handles), default=self.min_remaining)
-        available = getattr(self.parent.content_size, self.dimension)
+        available = getattr(parent.content_size, self.dimension)
         # Handles occupy one terminal cell. Target margins are outside their size.
         margins = sum(getattr(pane.styles.margin, self.dimension) for pane in targets)
         for child in children:
@@ -254,10 +260,11 @@ class PaneSplitter(Widget, can_focus=True):
 
     def refresh_size(self) -> None:
         """Reclamp all sibling panes to the viewport, preserving their preferences."""
-        if not self.is_mounted or not self.display or not self.pane.display:
+        parent = self.parent
+        if not self.is_mounted or not isinstance(parent, Widget) or not self.display or not self.pane.display:
             return
         handles, available = self._space()
-        if not handles or not getattr(self.parent.content_size, self.dimension):
+        if not handles or not getattr(parent.content_size, self.dimension):
             return
         sizes = []
         for handle in handles:
@@ -307,7 +314,7 @@ class PaneSplitter(Widget, can_focus=True):
         self.capture_mouse()
         self.add_class("dragging")
 
-    def on_mouse_move(self, event: events.MouseMove) -> None:
+    def _drag_to(self, event: events.MouseEvent) -> None:
         if self._drag is None:
             return
         if not self.pane.display:
@@ -322,6 +329,9 @@ class PaneSplitter(Widget, can_focus=True):
         else:
             self._adjust(size + (-delta if self.reverse else delta))
 
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        self._drag_to(event)
+
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if self._drag is None or event.button != 1:
             return
@@ -329,12 +339,12 @@ class PaneSplitter(Widget, can_focus=True):
         if not self.pane.display:
             self._cancel_drag()
             return
-        self.on_mouse_move(event)
+        self._drag_to(event)
         _, _, previous = self._drag
         self._drag = None
         self.release_mouse()
         self.remove_class("dragging")
-        if self.preferred_size != previous:
+        if self.preferred_size is not None and self.preferred_size != previous:
             self.post_message(self.Changed(self, self.preferred_size))
 
     def _cancel_drag(self) -> None:
@@ -367,7 +377,7 @@ class PaneSplitter(Widget, can_focus=True):
             delta = (-1 if key == keys[0] else 1) * (5 if event.key.startswith("shift+") else 1)
             before = self.preferred_size
             self._adjust(getattr(self.pane.outer_size, self.dimension) + (-delta if self.reverse else delta))
-            if self.preferred_size != before:
+            if self.preferred_size is not None and self.preferred_size != before:
                 self.post_message(self.Changed(self, self.preferred_size))
         event.stop()
         event.prevent_default()

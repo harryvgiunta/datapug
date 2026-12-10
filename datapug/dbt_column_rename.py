@@ -51,7 +51,7 @@ def _properties(index: DbtIndex, path: str, text: str, columns: dict[str, dict[s
 
     def rename(node, names):
         value = _string(node)
-        if value in names:
+        if value is not None and value in names:
             edits[id(node)] = [(0, len(value), names[value])]
 
     def changes_for(node):
@@ -115,7 +115,8 @@ def _properties(index: DbtIndex, path: str, text: str, columns: dict[str, dict[s
             target = arguments.get('to')
             if (names := changes_for(target)):
                 field = arguments.get('field')
-                if _string(field) is None or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', field.value):
+                field_name = _string(field)
+                if field_name is None or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', field_name):
                     raise DbtError('Cannot verify a relationships test with a nonliteral field.')
                 rename(field, names)
                 safe_refs.add(id(target))
@@ -145,15 +146,16 @@ def plan_column_rename(project: DbtFiles, path: str, offset: int, name: str, *, 
         raise DbtError('Select an output column in a local, non-ignored SQL model.')
     _check_dirty(project, roots, ignored, dirty)
     files, sources = [], {}
+    sources: dict[str, DbtFile]
     size = 0
     for candidate in _inventory(project, roots, ignored):
-        before, stamp = _read(project, candidate)
+        snapshot, stamp = _read(project, candidate)
         files.append((candidate, stamp))
-        if before is not None:
+        if snapshot is not None:
             size += stamp.identity[-1]
             if size > _SCAN_LIMIT:
                 raise DbtError('Too much source text to preview this column rename safely.')
-            sources[candidate] = before
+            sources[candidate] = snapshot
     if path not in sources:
         raise DbtError('The model is no longer in the rename inventory.')
     if revision is not None and revision != sources[path].revision:
@@ -216,10 +218,10 @@ def plan_column_rename(project: DbtFiles, path: str, offset: int, name: str, *, 
             continue
         try:
             item = binding(file)
-            before = sources[file].text
-            fields, edits = column_rename_sql(index, file, before, changes)
+            sql = sources[file].text
+            fields, edits = column_rename_sql(index, file, sql, changes)
             if edits:
-                replacements[file] = _patch(before, edits)
+                replacements[file] = _patch(sql, edits)
             inherited = {field.column.name: new for field in fields
                          if (source := field.name_from) is not None and
                          (new := changes.get((source.key, source.column))) is not None}
@@ -246,7 +248,7 @@ def plan_column_rename(project: DbtFiles, path: str, offset: int, name: str, *, 
     edits = []
     edit_size = 0
     for file, text in sorted(replacements.items()):
-        before: DbtFile = sources[file]
+        before = sources[file]
         size = len(text.encode('utf-8')) + (3 if before.bom else 0)
         edit_size += size + len(before.text.encode('utf-8'))
         if size > _FILE_LIMIT or edit_size > _EDIT_LIMIT:

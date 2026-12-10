@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from textual import events, on
 from textual.app import App as TextualApp, ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -109,9 +110,13 @@ def ai_usage_rows(stats: dict) -> list[Row]:
     return rows
 
 
-def binding_tooltip(bindings: list[Binding], action: str, *, context: str = "", description: str = "") -> str:
+def binding_tooltip(bindings: Sequence[BindingType], action: str, *, context: str = "", description: str = "") -> str:
     """Describe an actual binding, with its focus scope when it is local."""
-    matches = [binding for binding in bindings if binding.action == action]
+    matches = [
+        binding if isinstance(binding, Binding) else Binding(binding[0], binding[1], binding[2] if len(binding) > 2 else "")
+        for binding in bindings
+        if (binding.action if isinstance(binding, Binding) else binding[1]) == action
+    ]
     if not matches:
         return ""
     keys = " / ".join(
@@ -153,7 +158,7 @@ def binding_catalog() -> list[BindingEntry]:
     editor_app_bindings = tuple(b for b in app_bindings if b.id and b.id.startswith("editor_"))
     global_app_bindings = tuple(b for b in app_bindings if not (b.id and b.id.startswith("editor_")))
 
-    sources: tuple[tuple[str, str, tuple], ...] = (
+    sources: tuple[tuple[str, str, Sequence[BindingType]], ...] = (
         # 1. Query Editing — Intellisense Window Open
         ("query_intellisense_open", "IntelliSense", EditorPane.BINDINGS),
         # 2. Query Editing — Intellisense Window Closed
@@ -915,6 +920,8 @@ class PostAIHooksScreen(ModalScreen[None]):
     @on(OptionList.OptionSelected)
     def _toggle(self, event: OptionList.OptionSelected) -> None:
         hook = event.option.id
+        if hook is None:
+            return
         if hook in self.hooks:
             self.hooks.remove(hook)
         else:
@@ -1312,6 +1319,8 @@ class AIProviderScreen(ModalScreen[None]):
 
     def _read_config(self) -> AIConfig:
         output_tokens = _parse_output_tokens(self.query_one("#ai-max-output-tokens", Input).value)
+        thinking = self.query_one("#ai-thinking-level", Select).value
+        reasoning = self.query_one("#ai-reasoning-effort", Select).value
         try:
             return AIConfig(
                 base_url=self.query_one("#ai-base-url", Input).value.strip(),
@@ -1323,8 +1332,8 @@ class AIProviderScreen(ModalScreen[None]):
                 max_tool_rounds=int(self.query_one("#ai-tool-rounds", Input).value),
                 max_tool_calls=int(self.query_one("#ai-tool-calls", Input).value),
                 sample_rows=int(self.query_one("#ai-sample-rows", Input).value),
-                thinking_level=self.query_one("#ai-thinking-level", Select).value,
-                reasoning_effort=self.query_one("#ai-reasoning-effort", Select).value,
+                thinking_level=thinking if isinstance(thinking, str) else "",
+                reasoning_effort=reasoning if isinstance(reasoning, str) else "",
                 request_usage=self.query_one("#ai-request-usage", Checkbox).value,
                 max_output_tokens=output_tokens,
             )

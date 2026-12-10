@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from datapug import dbt_run
 from datapug.ai.context import AIQuestion, AIQuestionOption
@@ -12,6 +12,15 @@ from datapug.dbt import DbtError
 if TYPE_CHECKING:
     from datapug.ai.dbt import DbtAIContext
     from .ai import AIChat, AIChats, AITarget
+
+
+_CHAT_DBT_COMMANDS: dict[str, Literal["run", "build", "compile", "test", "debug"]] = {
+    "run": "run",
+    "build": "build",
+    "compile": "compile",
+    "test": "test",
+    "debug": "debug",
+}
 
 
 class ChatDbtAction:
@@ -52,9 +61,16 @@ class ChatDbtAction:
                 raise DbtError('Save the current model before requesting dbt execution.')
 
         def prepare(_vars: str):
-            plan = dbt_run.prepare_chat_dbt_run(target.dbt_home, target.dbt_settings, command, scope=scope,
+            if target.dbt_settings is None:
+                raise DbtError('Select a resolved dbt target before requesting execution from chat.')
+            dbt_command = _CHAT_DBT_COMMANDS.get(command)
+            if dbt_command is None:
+                raise DbtError('Choose dbt run, build, compile, test or debug.')
+            plan = dbt_run.prepare_chat_dbt_run(target.dbt_home, target.dbt_settings, dbt_command, scope=scope,
                                                 selection=selection, current_path=path, runtime_path=self.runtime)
-            if plan.target != self.destination or path and plan.source_revision != target.dbt_file[2]:
+            if plan.target != self.destination or (
+                path and target.dbt_file is not None and plan.source_revision != target.dbt_file[2]
+            ):
                 raise DbtError('The saved model or destination changed. Review it and send a new request.')
             return replace(plan, dispatch_guard=guard)
 

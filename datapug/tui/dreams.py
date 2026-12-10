@@ -357,7 +357,7 @@ class DreamScreen(ModalScreen):
     def _preview(self) -> None:
         self._revoke()
         review = self._review()
-        if not self._valid_review(review):
+        if review is None or not self._valid_review(review):
             self._message("Evidence or provider unavailable. Review this target and the AI settings.")
             return
         try:
@@ -372,7 +372,7 @@ class DreamScreen(ModalScreen):
 
     def _send(self) -> None:
         review, serial = self.review, self._serial
-        if self._worker is not None or not self._valid_review(review):
+        if self._worker is not None or review is None or not self._valid_review(review):
             self._reload()
             return
         self.query_one("#dream-send").display = False

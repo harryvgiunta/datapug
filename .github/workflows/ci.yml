@@ -40,12 +40,9 @@ jobs:
         with:
           version: "0.11.13"
       - run: uv sync --locked
-      - name: Check the AI stream contract
+      - name: Check package types with Pyright
         if: matrix.worker == 1
-        run: >-
-          uv run --locked pyright
-          datapug/ai/client.py datapug/ai/dbt_setup.py datapug/ai/page_details.py
-          datapug/ai/sql_completion.py tests/test_ai_client.py
+        run: uv run --locked pyright datapug tests/test_ai_client.py
       - name: Run this worker's default tests
         env:
           DATAPUG_TEST_SHARD: ${{ matrix.worker }}/${{ strategy.job-total }}
@@ -99,7 +96,11 @@ jobs:
         with:
           version: "0.11.13"
       - run: uv sync --locked
-      - run: uv run --locked pytest -q tests/test_dbt_move.py tests/test_workspace_writers.py
+      - run: >-
+          uv run --locked pytest -q
+          tests/test_dbt_move.py tests/test_workspace_writers.py
+          tests/test_shadow_git.py tests/test_lineage_diff_and_selector.py
+          tests/test_dev_cleanup.py
       - name: Prepare the pinned SQLite dbt tool
         run: >-
           uv run --locked python -c "import subprocess; from datapug.pagila_sqlite import SQLITE_UV_ARGS;
