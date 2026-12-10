@@ -1624,6 +1624,8 @@ class DataPugApp(App):
             self.save_workspace(pages=pages, **self._workspace_snapshot)
             self._set_status("AI query opened in a new page · not executed")
             return None
+        if self._dbt_file and self.diff_controller.is_git_init_busy(self._dbt_file["project_dir"]):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         self._replace_dbt_draft(self.editor, proposal.body, keep_cursor=True)
         self._flush_workspace()
         self._set_status("AI replacement applied · not executed")
@@ -4478,9 +4480,9 @@ class DataPugApp(App):
         if not self._modal_open():
             self.query_one(DbtProblems).open_surface()
 
-    def action_init_git_now(self) -> None:
+    def action_init_git_now(self, token: str = "") -> None:
         if not self._modal_open():
-            self.diff_controller.initialize_git_now()
+            self.diff_controller.initialize_git_from_toast(token)
 
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
@@ -4630,6 +4632,8 @@ class DataPugApp(App):
                 target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         if proposal.dbt_move is not None:
             return self.apply_dbt_file_move(home, proposal.dbt_move)
         project = DbtFiles(home)
@@ -4661,6 +4665,8 @@ class DataPugApp(App):
     def _publish_dbt_edits(self, project: DbtFiles, drafts: Sequence[DbtDraft], document: str | None = None, *,
                            written: dict[str, DbtFile] | None = None) -> str:
         home = str(project.root)
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         paths = {draft.path for draft in drafts}
         occupied = []
         for page, link, state in self._dbt_page_drafts(home, all_sources=True):
@@ -4846,6 +4852,8 @@ class DataPugApp(App):
         if (self._closing or not self.session.dbt_enabled or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; review the move again.")
+        if self.diff_controller.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         with self.session.guard_dbt_files(home, move.source, move.destination):
             saved = apply_file_move(DbtFiles(home), move, dirty=self._dbt_rename_dirty(home),
                                     occupied=self._dbt_open_paths(home))

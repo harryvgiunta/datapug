@@ -626,41 +626,44 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
         assert mgr.mode == DiffMode.AI_REVIEW
         return mgr
 
-    # 1. accept_all releases ownership even if loading the post-accept GIT_DIFF fails.
+    # 1. accept_all returns completed unlocked transition even if loading GIT_DIFF fails.
     mgr_accept = _make_ai_state("accept_all", {"a.sql": ("select 1\n", "select 2\n")})
     monkeypatch.setattr(
         mgr_accept.shadow,
         "diff_working_tree_with_drafts",
         lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
-    with pytest.raises(ShadowGitError, match="diff output limit"):
-        mgr_accept.accept_all()
+    tr_accept = mgr_accept.accept_all()
+    assert tr_accept.unlocked is True and tr_accept.transitioned_to_git_diff is True
+    assert "diff output limit" in tr_accept.overlay_error
     assert mgr_accept.mode == DiffMode.GIT_DIFF
     assert mgr_accept.locked_ai_paths() == frozenset()
     assert mgr_accept.is_locked("a.sql") is False
 
-    # 2. revert_all releases ownership even if loading the post-revert GIT_DIFF fails.
+    # 2. revert_all returns completed unlocked transition & reloaded_paths even if loading GIT_DIFF fails.
     mgr_revert = _make_ai_state("revert_all", {"a.sql": ("select 1\n", "select 2\n")})
     monkeypatch.setattr(
         mgr_revert.shadow,
         "diff_working_tree_with_drafts",
         lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
-    with pytest.raises(ShadowGitError, match="diff output limit"):
-        mgr_revert.revert_all()
+    tr_revert = mgr_revert.revert_all()
+    assert tr_revert.unlocked is True and tr_revert.reloaded_paths == ("a.sql",)
+    assert "diff output limit" in tr_revert.overlay_error
     assert mgr_revert.mode == DiffMode.GIT_DIFF
     assert mgr_revert.locked_ai_paths() == frozenset()
     assert mgr_revert.is_locked("a.sql") is False
 
-    # 3. Final single-file accept_file releases ownership even if GIT_DIFF loading fails.
+    # 3. Final single-file accept_file returns completed transition even if GIT_DIFF loading fails.
     mgr_final = _make_ai_state("accept_final", {"a.sql": ("select 1\n", "select 2\n")})
     monkeypatch.setattr(
         mgr_final.shadow,
         "diff_working_tree_with_drafts",
         lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
     )
-    with pytest.raises(ShadowGitError, match="diff output limit"):
-        mgr_final.accept_file("a.sql")
+    tr_final = mgr_final.accept_file("a.sql")
+    assert tr_final.unlocked is True and tr_final.transitioned_to_git_diff is True
+    assert "diff output limit" in tr_final.overlay_error
     assert mgr_final.mode == DiffMode.GIT_DIFF
     assert mgr_final.locked_ai_paths() == frozenset()
     assert mgr_final.is_locked("a.sql") is False
@@ -675,8 +678,9 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
         "diff_ai_review",
         lambda: (_ for _ in ()).throw(ShadowGitError("transient ai diff failure")),
     )
-    with pytest.raises(ShadowGitError, match="transient ai diff failure"):
-        mgr_partial.accept_file("a.sql")
+    tr_partial = mgr_partial.accept_file("a.sql")
+    assert tr_partial.unlocked is True and tr_partial.mode == DiffMode.AI_REVIEW
+    assert "transient ai diff failure" in tr_partial.overlay_error
     assert mgr_partial.mode == DiffMode.AI_REVIEW
     assert mgr_partial.is_locked("a.sql") is False
     assert mgr_partial.is_locked("b.sql") is True
@@ -1053,5 +1057,240 @@ def test_no_git_toast_link_runs_git_init_gitignore_and_initial_commit(tmp_path):
                 .stdout.splitlines()
             )
             assert {"dbt_project.yml", "models/orders.sql", ".gitignore"} == tracked
+
+    asyncio.run(scenario())
+
+
+def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkeypatch):
+    from datapug.tui.app import DataPugApp
+    from tests.test_dbt_analysis import feedback_ready
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    home = tmp_path / "tui_overlay_fail"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: overlay_demo\nmodel-paths: [models]\n", encoding="utf-8")
+    model = home / "models" / "orders.sql"
+    model.write_text("select 1 as id\n", encoding="utf-8")
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
+        async with app.run_test(size=(145, 52)) as pilot:
+            app.open_dbt_file(str(home), "models/orders.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None
+            mgr.refresh()
+
+            # 1. Simulate AI edit -> AI_REVIEW locks the editor widget.
+            app.diff_controller.capture_before_ai(str(home), ["models/orders.sql"], prompt="ai change")
+            model.write_text("select 999 as ai_edit\n", encoding="utf-8")
+            app.editor.load_text("select 999 as ai_edit\n")
+            app.diff_controller.finish_ai_write(str(home), ["models/orders.sql"])
+            await pilot.pause(0.1)
+            assert mgr.mode == DiffMode.AI_REVIEW
+            assert app.editor.diff_lock_reason
+
+            # Inject overlay failure during post-revert GIT_DIFF loading.
+            real_diff_wt = mgr.shadow.diff_working_tree_with_drafts
+            monkeypatch.setattr(
+                mgr.shadow,
+                "diff_working_tree_with_drafts",
+                lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+            )
+
+            app.diff_controller.handle_bar_action("revert-all")
+            await pilot.pause(0.1)
+            assert model.read_text(encoding="utf-8") == "select 1 as id\n"
+            assert app.editor.text == "select 1 as id\n"
+            assert not app.editor.diff_lock_reason
+            assert mgr.mode == DiffMode.GIT_DIFF
+            assert not mgr.is_locked("models/orders.sql")
+
+            # 2. Repeat for accept-all with the same overlay failure: editor must unlock cleanly.
+            monkeypatch.setattr(mgr.shadow, "diff_working_tree_with_drafts", real_diff_wt)
+            app.diff_controller.capture_before_ai(str(home), ["models/orders.sql"], prompt="ai change 2")
+            model.write_text("select 888 as accepted\n", encoding="utf-8")
+            app.editor.load_text("select 888 as accepted\n")
+            app.diff_controller.finish_ai_write(str(home), ["models/orders.sql"])
+            await pilot.pause(0.1)
+            assert mgr.mode == DiffMode.AI_REVIEW
+            assert app.editor.diff_lock_reason
+
+            monkeypatch.setattr(
+                mgr.shadow,
+                "diff_working_tree_with_drafts",
+                lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+            )
+            app.diff_controller.handle_bar_action("accept-all")
+            await pilot.pause(0.1)
+            assert app.editor.text == "select 888 as accepted\n"
+            assert not app.editor.diff_lock_reason
+            assert mgr.mode == DiffMode.GIT_DIFF
+            assert not mgr.is_locked("models/orders.sql")
+
+    asyncio.run(scenario())
+
+
+def test_no_git_toast_link_rejects_after_switching_project_or_disabling_dbt(tmp_path):
+    from textual.widgets._toast import Toast
+
+    from datapug.tui.app import DataPugApp
+    from tests.test_dbt_analysis import feedback_ready
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    def _make_project(name: str) -> Path:
+        root = tmp_path / name
+        (root / "models").mkdir(parents=True)
+        (root / "dbt_project.yml").write_text(f"name: {name}\nmodel-paths: [models]\n", encoding="utf-8")
+        (root / "models" / "m.sql").write_text("select 1 as id\n", encoding="utf-8")
+        return root
+
+    proj_a = _make_project("proj_a")
+    proj_b = _make_project("proj_b")
+    proj_c = _make_project("proj_c")
+
+    async def _click_toast_link(pilot, toast: Toast) -> None:
+        area = toast.content_region
+        for y in range(area.height):
+            text = toast.render_line(y).text
+            if "Initialize Git" in text:
+                col = text.index("Initialize Git") + 2
+                await pilot.click(toast, offset=(area.x - toast.region.x + col, area.y - toast.region.y + y))
+                return
+        raise AssertionError("Initialize Git link not found in toast")
+
+    async def scenario_switch():
+        app = DataPugApp(Session(data_dir=tmp_path / "ws_switch"))
+        async with app.run_test(size=(145, 52), notifications=True) as pilot:
+            assert app.set_dbt_enabled(True)
+            assert app.set_dbt_project_dir(str(proj_a))
+            app.open_dbt_file(str(proj_a), "models/m.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            toast_a = next(w for w in app.screen.query(Toast) if "Initialize Git" in w.render().plain)
+            # Switch to project B while project A's toast is still visible.
+            assert app.set_dbt_project_dir(str(proj_b))
+            app.open_dbt_file(str(proj_b), "models/m.sql")
+            await pilot.pause(0.1)
+
+            await _click_toast_link(pilot, toast_a)
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            assert not (proj_a / ".git").exists()
+            assert not (proj_b / ".git").exists()
+
+    asyncio.run(scenario_switch())
+
+    async def scenario_disable():
+        app = DataPugApp(Session(data_dir=tmp_path / "ws_disable"))
+        async with app.run_test(size=(145, 52), notifications=True) as pilot:
+            assert app.set_dbt_enabled(True)
+            assert app.set_dbt_project_dir(str(proj_c))
+            app.open_dbt_file(str(proj_c), "models/m.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            toast_c = next(w for w in app.screen.query(Toast) if "Initialize Git" in w.render().plain)
+            assert app.set_dbt_enabled(False)
+            await pilot.pause(0.1)
+
+            await _click_toast_link(pilot, toast_c)
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            assert not (proj_c / ".git").exists()
+
+    asyncio.run(scenario_disable())
+
+
+def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition(tmp_path, monkeypatch):
+    from datapug.ai.context import AIProposal
+    from datapug.dbt_edits import DbtDraft
+    from datapug.tui import diff_view as diff_view_mod
+    from datapug.tui.app import DataPugApp
+    from tests.test_dbt_analysis import feedback_ready
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    home = tmp_path / "init_race_project"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: race_demo\nmodel-paths: [models]\n", encoding="utf-8")
+    model = home / "models" / "orders.sql"
+    model.write_text("select 1 as id\n", encoding="utf-8")
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_init = diff_view_mod.initialize_git_repository
+
+    def blocking_init(workspace, **kwargs):
+        entered.set()
+        assert release.wait(5.0)
+        return real_init(workspace, **kwargs)
+
+    monkeypatch.setattr(diff_view_mod, "initialize_git_repository", blocking_init)
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
+        async with app.run_test(size=(145, 52)) as pilot:
+            app.open_dbt_file(str(home), "models/orders.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            before_file = DbtFiles(home).read("models/orders.sql")
+            proposal = AIProposal(
+                body="select 2 as mid_init_ai\n",
+                dbt_drafts=(DbtDraft("models/orders.sql", before_file, "select 2 as mid_init_ai\n"),),
+            )
+
+            # Launch background Git initialization and wait until it is running.
+            app.diff_controller.initialize_git_now(home)
+            assert await asyncio.to_thread(entered.wait, 5.0)
+
+            try:
+                # Applying an AI proposal while Git init is running must be refused cleanly.
+                with pytest.raises(DbtError, match="Git initialization is in progress"):
+                    app._apply_dbt_drafts(proposal)
+                assert model.read_text(encoding="utf-8") == "select 1 as id\n"
+                mgr = app.diff_controller.active_manager()
+                assert mgr is not None and mgr.mode != DiffMode.AI_REVIEW
+            finally:
+                release.set()
+
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+
+            # Real Git repo initialized cleanly with original pre-AI content in HEAD.
+            assert (home / ".git").exists()
+            committed = subprocess.run(
+                [git, "show", "HEAD:models/orders.sql"],
+                cwd=home,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            assert committed == "select 1 as id\n"
+
+            # After Git init finishes, the same AI proposal applies cleanly and enters AI_REVIEW.
+            app._apply_dbt_drafts(proposal)
+            await pilot.pause(0.1)
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_real_git and mgr.mode == DiffMode.AI_REVIEW
+            assert model.read_text(encoding="utf-8") == "select 2 as mid_init_ai\n"
+            assert app.editor.diff_lock_reason
 
     asyncio.run(scenario())

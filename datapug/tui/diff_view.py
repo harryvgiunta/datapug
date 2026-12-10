@@ -723,13 +723,25 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
     def _confirm(self) -> None:
         if self._busy:
             return
+        ide = cast("DataPugApp", self.app)
+        key = str(self._home)
+        if ide.diff_controller.is_git_init_busy(key):
+            return
+        existing = ide.diff_controller._managers.get(key)
+        if ide.diff_controller._has_pending_ai_review(existing):
+            msg = "Accept or Revert pending AI Review changes before initializing Git."
+            self._show_error(msg)
+            ide._set_status(msg)
+            return
         branch = self.query_one("#init-git-branch", Input).value.strip() or "main"
         create_gitignore = self.query_one("#init-git-gitignore", Checkbox).value
         create_commit = self.query_one("#init-git-commit", Checkbox).value
         self._set_busy(True)
         self._show_error("")
+        ide.diff_controller._set_git_init_busy(key, True)
 
         async def run_init() -> None:
+            result: GitInitResult | None = None
             try:
                 result = await asyncio.to_thread(
                     initialize_git_repository,
@@ -743,11 +755,16 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
                 if self.is_mounted:
                     self._set_busy(False)
                     self._show_error(msg)
-                cast("DataPugApp", self.app)._set_status(msg)
+                ide._set_status(msg)
                 self.app.notify(msg, title="Git Initialization Failed", severity="error", timeout=8)
                 return
+            finally:
+                if result is None:
+                    ide.diff_controller._set_git_init_busy(key, False)
             if self.is_mounted:
                 self.dismiss(result)
+            else:
+                ide.diff_controller._set_git_init_busy(key, False)
 
         self.run_worker(run_init(), exit_on_error=False)
 
@@ -937,6 +954,8 @@ class DiffController:
         self._notified_missing_git = False
         self._notified_non_git: set[str] = set()
         self._init_git_busy: set[str] = set()
+        self._init_git_tokens: dict[str, tuple[str, str]] = {}
+        self._init_git_seq: int = 0
         self.impact_report: LineageImpactReport | None = None
 
     def _cache_dir(self) -> Path:
@@ -980,6 +999,41 @@ class DiffController:
         if self._git_missing_error:
             return ("no_git_cli", key)
         return None
+
+    def is_git_init_busy(self, home: str | Path | None = None) -> bool:
+        if home is None:
+            return bool(self._init_git_busy)
+        target = str(home).strip()
+        if not target:
+            return False
+        key = str(Path(target).expanduser().resolve())
+        return key in self._init_git_busy
+
+    def _set_git_init_busy(self, key: str, busy: bool) -> None:
+        if busy:
+            self._init_git_busy.add(key)
+        else:
+            self._init_git_busy.discard(key)
+
+    @staticmethod
+    def _has_pending_ai_review(mgr: DiffStateManager | None) -> bool:
+        if mgr is None:
+            return False
+        if mgr.mode == DiffMode.AI_REVIEW or mgr.locked_ai_paths():
+            return True
+        try:
+            return mgr.shadow.has_active_ai_review()
+        except ShadowGitError:
+            return False
+
+    def _register_init_git_token(self, home_key: str) -> str:
+        self._init_git_seq += 1
+        token = f"g{self._init_git_seq}"
+        self._init_git_tokens[token] = (self.ide._workspace_key, home_key)
+        while len(self._init_git_tokens) > 32:
+            oldest = next(iter(self._init_git_tokens))
+            self._init_git_tokens.pop(oldest, None)
+        return token
 
     def _refresh_problems(self) -> None:
         if not self.ide.is_mounted or self.ide._closing:
@@ -1048,6 +1102,8 @@ class DiffController:
     def capture_before_ai(self, home: str, paths: list[str] | tuple[str, ...], *, prompt: str = "") -> None:
         if not paths:
             return
+        if self.is_git_init_busy(home):
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
         mgr = self.manager_for(home)
         if mgr is None:
             if self._git_missing_error and not self._notified_missing_git:
@@ -1065,7 +1121,7 @@ class DiffController:
             pass
 
     def finish_ai_write(self, home: str, paths: list[str] | tuple[str, ...]) -> None:
-        if not paths:
+        if not paths or self.is_git_init_busy(home):
             return
         mgr = self.manager_for(home)
         if mgr is None:
@@ -1080,7 +1136,9 @@ class DiffController:
             return
         try:
             mgr.finish_ai_turn(paths)
-        except ShadowGitError:
+        except ShadowGitError as exc:
+            self.ide._set_status(str(exc))
+            self.sync_editor()
             return
         self._git_diff_dismissed.discard(str(mgr.workspace))
         self.sync_editor()
@@ -1108,10 +1166,11 @@ class DiffController:
             return
         if not mgr.is_real_git and key not in self._notified_non_git:
             self._notified_non_git.add(key)
+            token = self._register_init_git_token(key)
             self.ide.notify(
                 "No .git repository detected — tracking local edits and Lineage impact "
                 "using an invisible shadow baseline (no .git created). "
-                "[@click=app.init_git_now]Initialize Git[/] to run git init with .gitignore & initial commit.",
+                f"[@click=app.init_git_now('{token}')]Initialize Git[/] to run git init with .gitignore & initial commit.",
                 title="No Git Repository",
                 severity="information",
                 timeout=12,
@@ -1553,6 +1612,29 @@ class DiffController:
         self.ide._set_status(summary)
         self.ide.notify(summary, title="Git Initialized", severity="information", timeout=7)
 
+    def initialize_git_from_toast(self, token: str) -> None:
+        """Validate that a toast's Initialize Git link still matches the active workspace."""
+        if not token:
+            self.ide._set_status("That Git initialization link is no longer active.")
+            return
+        entry = self._init_git_tokens.pop(token, None)
+        if entry is None:
+            self.ide._set_status("That Git initialization link is no longer active.")
+            return
+        expected_workspace, expected_home = entry
+        active_project = str(self.ide.session.dbt_project_dir or "").strip()
+        active_home = str(self.ide._dbt_home or active_project).strip()
+        if (
+            not self.ide.session.dbt_enabled
+            or self.ide._workspace_key != expected_workspace
+            or not active_project
+            or str(Path(active_project).expanduser().resolve()) != expected_home
+            or str(Path(active_home).expanduser().resolve()) != expected_home
+        ):
+            self.ide._set_status("The dbt workspace changed; open the target project to initialize Git.")
+            return
+        self.initialize_git_now(expected_home)
+
     def initialize_git_now(self, home: str | Path | None = None) -> None:
         """Run ``git init`` with the static robust ``.gitignore`` and initial commit on explicit link click."""
         target = str(home or self.ide._dbt_home or self.ide.session.dbt_project_dir or "").strip()
@@ -1565,7 +1647,7 @@ class DiffController:
         if key in self._init_git_busy:
             return
         existing = self._managers.get(key)
-        if existing is not None and existing.mode == DiffMode.AI_REVIEW:
+        if self._has_pending_ai_review(existing):
             self.ide._set_status("Accept or Revert pending AI Review changes before initializing Git.")
             return
         if existing is not None and existing.is_real_git:
@@ -1573,7 +1655,7 @@ class DiffController:
             self.ide._set_status("This project is already a Git repository.")
             return
 
-        self._init_git_busy.add(key)
+        self._set_git_init_busy(key, True)
         self.ide._set_status("Initializing Git repository with .gitignore and initial commit…")
 
         async def run_init() -> None:
@@ -1585,6 +1667,8 @@ class DiffController:
                     create_initial_commit=True,
                     create_gitignore=True,
                 )
+                if self.ide.is_mounted and not self.ide._closing:
+                    self._finish_git_init(key, result)
             except (ShadowGitError, DbtError, OSError) as exc:
                 msg = str(exc) or "Could not initialize Git repository."
                 if self.ide.is_mounted and not self.ide._closing:
@@ -1592,9 +1676,7 @@ class DiffController:
                     self.ide.notify(msg, title="Git Initialization Failed", severity="error", timeout=8)
                 return
             finally:
-                self._init_git_busy.discard(key)
-            if self.ide.is_mounted and not self.ide._closing:
-                self._finish_git_init(key, result)
+                self._set_git_init_busy(key, False)
 
         self.ide.run_worker(run_init(), exit_on_error=False)
 
@@ -1605,8 +1687,11 @@ class DiffController:
             self.ide._set_status("Open a dbt project workspace to initialize Git.")
             return
         key = str(Path(target).expanduser().resolve())
+        if key in self._init_git_busy:
+            self.ide._set_status("Git initialization is already in progress for this project.")
+            return
         existing = self._managers.get(key)
-        if existing is not None and existing.mode == DiffMode.AI_REVIEW:
+        if self._has_pending_ai_review(existing):
             self.ide._set_status("Accept or Revert pending AI Review changes before initializing Git.")
             return
         if existing is not None and existing.is_real_git:
@@ -1615,9 +1700,11 @@ class DiffController:
             return
 
         def completed(result: GitInitResult | None) -> None:
-            if result is None:
-                return
-            self._finish_git_init(key, result)
+            try:
+                if result is not None:
+                    self._finish_git_init(key, result)
+            finally:
+                self._set_git_init_busy(key, False)
 
         self.ide.push_screen(InitGitScreen(target, reason=reason), completed)
 
