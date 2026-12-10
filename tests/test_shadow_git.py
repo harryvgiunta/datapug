@@ -202,6 +202,16 @@ def test_non_git_workspace_supports_full_ai_review_without_creating_dot_git(tmp_
     assert tr.transitioned_to_git_diff
     assert state.is_editable("query.sql")
     assert not (folder / ".git").exists()
+    # Non-Git folder transitions into SHADOW DIFF showing accepted change vs refs/ide/work-base!
+    shadow_diff = state.file_diff("query.sql")
+    assert shadow_diff is not None
+    assert any("select 10 as a" in ln.text for h in shadow_diff.hunks for ln in h.lines if ln.kind == "added")
+    assert "no .git" in state.mode_badge().lower()
+    # Resetting shadow baseline checkpoints the current files cleanly without creating .git.
+    state.shadow.ensure_work_base(force=True)
+    state.refresh()
+    assert state.file_diff("query.sql") is None
+    assert not (folder / ".git").exists()
 
 
 def test_external_disk_edit_during_ai_review_warns_and_rediffs(tmp_path):

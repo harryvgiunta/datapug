@@ -148,14 +148,14 @@ class DiffStateManager:
             return f"BRANCH COMPARE · {self.comparison.label} · Read-only"
         if self.shadow.is_real_git:
             return "GIT DIFF · HEAD → working tree"
-        return "LOCAL WORKSPACE · No Git repository"
+        return "SHADOW DIFF (no .git) · baseline → working tree"
 
     def baseline_label(self) -> tuple[str, str]:
         if self.mode == DiffMode.AI_REVIEW:
             return "refs/ide/ai-base", "working tree"
         if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
             return self.comparison.base_ref, self.comparison.target_ref
-        return "HEAD", "working tree"
+        return ("HEAD" if self.shadow.is_real_git else "shadow-base"), "working tree"
 
     def begin_ai_turn(
         self,
@@ -204,8 +204,8 @@ class DiffStateManager:
         return dict(self._diffs)
 
     def update_live_draft(self, path: str, live_text: str, head_text: str | None) -> FileDiff | None:
-        """Fast in-memory update of one file's GIT_DIFF against cached HEAD text."""
-        if self.mode != DiffMode.GIT_DIFF or not self.shadow.is_real_git:
+        """Fast in-memory update of one file's GIT_DIFF against cached HEAD / shadow baseline text."""
+        if self.mode != DiffMode.GIT_DIFF:
             return self.file_diff(path)
         norm = _normalize_rel_path(path)
         repo_rel = self.shadow._to_repo_path(norm)

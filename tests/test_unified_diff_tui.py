@@ -236,8 +236,9 @@ def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path)
             app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
             await pilot.pause(0.3)
             app.lineage.open_graph()
+            await pilot.pause(0.35)
             await app.workers.wait_for_complete()
-            await pilot.pause(0.3)
+            await pilot.pause(0.2)
 
             # Open Branch Compare from Lineage toolbar.
             await pilot.click("#lineage-compare")
@@ -323,8 +324,9 @@ def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in
 
             # Open Lineage view and spawn the in-graph Edit window on stg_orders.
             app.lineage.open_graph()
+            await pilot.pause(0.35)
             await app.workers.wait_for_complete()
-            await pilot.pause(0.3)
+            await pilot.pause(0.2)
             stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
             app.lineage.edit_node(stg_key)
             await pilot.pause(0.2)
@@ -386,4 +388,102 @@ def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in
             assert not bar.display
 
     asyncio.run(scenario())
+
+
+def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_without_dot_git(tmp_path):
+    """Non-Git dbt projects must still show live diffs in-file and modified/impacted badges in
+    Lineage via the invisible shadow repo without creating a .git directory, and inform the user."""
+    home = tmp_path / "analytics_no_git"
+    (home / "models" / "staging").mkdir(parents=True)
+    (home / "models" / "marts").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text(
+        "name: analytics\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "staging" / "stg_orders.sql").write_text(
+        "select\n  order_id,\n  amount\nfrom raw_orders\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "marts" / "fct_orders.sql").write_text(
+        "select order_id, amount from {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(home), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            assert not (home / ".git").exists()
+
+            app.lineage.open_graph()
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
+            fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_orders")
+
+            # Clicking Compare in a non-Git project informs the user clearly.
+            await pilot.click("#lineage-compare")
+            await pilot.pause()
+            assert "No Git repository" in str(app.query_one("#status", Static).content)
+
+            # Edit model inside Lineage -> shadow diffs show immediately in-file AND in Lineage!
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+            app.editor.load_text("select\n  order_id,\n  amount * 2 as doubled_amount\nfrom raw_orders\n")
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            bar = app.query_one(UnifiedDiffBar)
+            assert bar.display
+            assert "no .git" in str(bar.query_one("#diff-mode-badge", Static).content)
+            rendered = "\n".join(_rendered_lines(app.editor))
+            assert "amount" in rendered and "doubled_amount" in rendered
+            assert "−" in rendered and "+" in rendered
+
+            app.lineage.close_graph_editor()
+            await pilot.pause(0.3)
+            badge = app.query_one("#lineage-diff-badge", Static)
+            assert badge.display and "no .git" in str(badge.content)
+            report = app.lineage.impact_report
+            assert report is not None
+            assert report.impact_for(stg_key).status.value == "modified"
+            assert report.impact_for(fct_key).status.value == "downstream_impacted"
+            assert not (home / ".git").exists()
+
+            # Reset Baseline checkpoints current edits in the invisible shadow repo and clears diffs.
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+            await pilot.click("#diff-reset-baseline")
+            await pilot.pause(0.3)
+            assert not bar.display
+            assert not (home / ".git").exists()
+
+    asyncio.run(scenario())
+
+
+def test_missing_git_executable_notifies_user_clearly(tmp_path, monkeypatch):
+    import datapug.shadow_git as shadow_git_mod
+
+    monkeypatch.setattr(shadow_git_mod.shutil, "which", lambda cmd: None)
+    home = tmp_path / "analytics"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: analytics\nversion: 1.0\nconfig-version: 2\n", encoding="utf-8")
+    (home / "models" / "stg.sql").write_text("select 1\n", encoding="utf-8")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.3)
+            status = str(app.query_one("#status", Static).content)
+            assert "Git is not installed" in status
+
+    asyncio.run(scenario())
+
 

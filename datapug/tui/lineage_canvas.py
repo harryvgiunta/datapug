@@ -1068,6 +1068,8 @@ class LineageCanvas(Vertical):
             if report.mode.value == 'BRANCH_COMPARE'
             else f'AI REVIEW · {report.label} (Locked)'
             if report.mode.value == 'AI_REVIEW'
+            else f'SHADOW DIFF (no .git) · {report.label}'
+            if report.base_ref == 'shadow-base'
             else f'GIT DIFF · {report.label}'
         )
         badge.update(f'{prefix} · {report.summary_text()}')

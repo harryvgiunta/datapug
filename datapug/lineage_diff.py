@@ -868,8 +868,8 @@ def analyze_lineage_diff(
             fp = state.workspace / path
             return fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
     else:
-        head = shadow.head_commit()
-        label = "HEAD → working tree"
+        head = shadow.base_commit()
+        label = "HEAD → working tree" if shadow.is_real_git else "shadow-base → working tree"
 
         def read_base(path: str) -> str | None:
             return shadow.show_ref_file(head, path) if head else None

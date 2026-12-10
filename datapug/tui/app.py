@@ -3558,7 +3558,7 @@ class DataPugApp(App):
     def action_inline_git_diff(self) -> None:
         if self._inline_git_target() is not None and not self._modal_open():
             mgr = self.diff_controller.active_manager()
-            if mgr is not None and mgr.is_real_git:
+            if mgr is not None:
                 enabled = self.diff_controller.toggle_git_diff()
                 if self.inline_git:
                     self.inline_git.enabled = False

@@ -243,7 +243,9 @@ class UnifiedDiffBar(Vertical):
             yield Button("Revert All", id="diff-revert-all", compact=True,
                          tooltip="Revert all AI edits back to pre-AI baseline")
             yield Button("Revert Git Hunk", id="diff-revert-git-hunk", variant="warning", compact=True,
-                         tooltip="Revert current Git hunk back to HEAD")
+                         tooltip="Revert current hunk back to baseline")
+            yield Button("Reset Baseline", id="diff-reset-baseline", compact=True,
+                         tooltip="Checkpoint current working tree as the new shadow baseline (no .git created)")
             yield Button("Switch Refs", id="diff-switch-refs", compact=True,
                          tooltip="Compare different Git refs")
             yield Button("dbt Build", id="diff-open-selector", variant="primary", compact=True,
@@ -265,6 +267,7 @@ class UnifiedDiffBar(Vertical):
         file_diff: FileDiff | None,
         active_hunk: int,
         external_warning: str = "",
+        is_real_git: bool = True,
     ) -> None:
         self.display = visible
         self.set_class(mode == DiffMode.AI_REVIEW, "mode-ai")
@@ -299,6 +302,7 @@ class UnifiedDiffBar(Vertical):
         self.query_one("#diff-revert-all").display = is_ai
 
         self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
+        self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
 
         self.query_one("#diff-switch-refs").display = is_branch
         self.query_one("#diff-open-selector").display = is_branch or (is_git and file_diff is not None)
@@ -789,6 +793,9 @@ class DiffController:
         self._impact_pending = False
         self._impact_busy = False
         self._refresh_epoch = 0
+        self._git_missing_error = ""
+        self._notified_missing_git = False
+        self._notified_non_git: set[str] = set()
         self.impact_report: LineageImpactReport | None = None
 
     def _cache_dir(self) -> Path:
@@ -802,7 +809,9 @@ class DiffController:
         if mgr is None:
             try:
                 mgr = DiffStateManager(key, cache_dir=self._cache_dir())
-            except ShadowGitError:
+                self._git_missing_error = ""
+            except ShadowGitError as exc:
+                self._git_missing_error = str(exc)
                 return None
             self._managers[key] = mgr
         return mgr
@@ -816,7 +825,7 @@ class DiffController:
         return link["path"] if link else ""
 
     def _git_diff_active(self, mgr: DiffStateManager) -> bool:
-        return mgr.is_real_git and str(mgr.workspace) not in self._git_diff_dismissed
+        return str(mgr.workspace) not in self._git_diff_dismissed
 
     @property
     def git_diff_enabled(self) -> bool:
@@ -825,15 +834,24 @@ class DiffController:
 
     def toggle_git_diff(self) -> bool:
         mgr = self.active_manager()
-        if mgr is None or not mgr.is_real_git:
-            self.ide._set_status("Inline Git diff requires a project in a Git repository.")
+        if mgr is None:
+            if self._git_missing_error:
+                msg = (
+                    "Git is not installed or not on PATH — install Git to enable "
+                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                )
+                self.ide._set_status(msg)
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
+            else:
+                self.ide._set_status("Inline Git diff requires an open dbt project.")
             return False
         ws = str(mgr.workspace)
         if ws in self._git_diff_dismissed:
             self._git_diff_dismissed.discard(ws)
             self.schedule_draft_refresh(immediate=True)
             self.request_lineage_impact(immediate=True)
-            self.ide._set_status("Inline Git diff on (HEAD → working tree).")
+            label = "HEAD → working tree" if mgr.is_real_git else "shadow-base → working tree"
+            self.ide._set_status(f"Inline Git diff on ({label}).")
             return True
         self._git_diff_dismissed.add(ws)
         if mgr.mode == DiffMode.GIT_DIFF:
@@ -861,6 +879,14 @@ class DiffController:
             return
         mgr = self.manager_for(home)
         if mgr is None:
+            if self._git_missing_error and not self._notified_missing_git:
+                self._notified_missing_git = True
+                msg = (
+                    "Git is not installed or not on PATH — install Git to enable "
+                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                )
+                self.ide._set_status(msg)
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
         try:
             mgr.begin_ai_turn(paths, prompt=prompt)
@@ -872,6 +898,14 @@ class DiffController:
             return
         mgr = self.manager_for(home)
         if mgr is None:
+            if self._git_missing_error and not self._notified_missing_git:
+                self._notified_missing_git = True
+                msg = (
+                    "Git is not installed or not on PATH — install Git to enable "
+                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                )
+                self.ide._set_status(msg)
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
         try:
             mgr.finish_ai_turn(paths)
@@ -890,7 +924,24 @@ class DiffController:
         self._checked_orphans.add(key)
         mgr = self.manager_for(home)
         if mgr is None:
+            if self._git_missing_error and not self._notified_missing_git:
+                self._notified_missing_git = True
+                msg = (
+                    "Git is not installed or not on PATH — install Git to enable "
+                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                )
+                self.ide._set_status(msg)
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
+        if not mgr.is_real_git and key not in self._notified_non_git:
+            self._notified_non_git.add(key)
+            self.ide.notify(
+                "No .git repository detected — tracking local edits and Lineage impact "
+                "using an invisible shadow baseline (no .git created). Run `git init` to enable Branch Compare.",
+                title="No Git Repository",
+                severity="information",
+                timeout=6,
+            )
         try:
             orphan = mgr.detect_orphaned_review()
         except ShadowGitError:
@@ -957,6 +1008,7 @@ class DiffController:
                 file_diff=fdiff,
                 active_hunk=active_idx,
                 external_warning=mgr.external_warnings.get(path, ""),
+                is_real_git=mgr.is_real_git,
             )
         else:
             if not (ide.inline_git and ide.inline_git.enabled):
@@ -1050,7 +1102,7 @@ class DiffController:
                 cached = self._head_cache.get(cache_key)
                 if cached is None:
                     try:
-                        head_oid = await asyncio.to_thread(mgr.shadow.head_commit)
+                        head_oid = await asyncio.to_thread(mgr.shadow.base_commit)
                         head_text = (
                             await asyncio.to_thread(mgr.shadow.show_ref_file, head_oid, path)
                             if head_oid
@@ -1226,6 +1278,11 @@ class DiffController:
                 tr = mgr.revert_git_hunk(path, idx)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
+            elif action == "reset-baseline" and not mgr.is_real_git:
+                self.ide._flush_workspace()
+                mgr.shadow.ensure_work_base(force=True)
+                self.invalidate_head_cache(home)
+                self.ide._set_status("Shadow baseline updated to current working tree (no .git created).")
             elif action == "follow-up" and path:
                 fu = mgr.follow_up_context(path, idx)
                 self.ide.ai_panel.start_follow_up(fu.formatted_prompt)
@@ -1289,10 +1346,22 @@ class DiffController:
     def open_branch_compare(self) -> None:
         mgr = self.active_manager()
         if mgr is None:
-            self.ide._set_status("Open a dbt project workspace to compare branches or diffs.")
+            msg = (
+                "Git is not installed or not on PATH — install Git to enable diffs and Branch Compare."
+                if self._git_missing_error
+                else "Open a dbt project workspace to compare branches or diffs."
+            )
+            self.ide._set_status(msg)
+            if self._git_missing_error:
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
         if not mgr.is_real_git:
-            self.ide._set_status("Branch Compare requires a Git repository; local AI Review still works without Git.")
+            msg = (
+                "No Git repository found in this project — local edits and Lineage impact use an "
+                "invisible shadow baseline (no .git created). Run `git init` to enable Branch Compare."
+            )
+            self.ide._set_status(msg)
+            self.ide.notify(msg, title="No Git Repository", severity="information", timeout=8)
             return
         refs = mgr.shadow.list_refs()
         default_base = mgr.comparison.base_ref if mgr.comparison else mgr.shadow.default_branch()
