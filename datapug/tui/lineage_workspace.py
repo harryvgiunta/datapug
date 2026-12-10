@@ -161,7 +161,7 @@ class LineageActions(ModalScreen[str | None]):
     DEFAULT_CSS = """
     LineageActions { align: center middle; background: transparent; }
     LineageActions.anchored { align: left top; }
-    LineageActions OptionList { width: 52; max-width: 90%; height: auto; max-height: 90%;
+    LineageActions OptionList { width: 42; max-width: 90%; height: auto; max-height: 90%;
                                border: round $primary; background: $surface; }
     LineageActions.anchored OptionList { position: absolute; }
     """
@@ -216,7 +216,7 @@ class LineageActions(ModalScreen[str | None]):
         menu = self.query_one(OptionList)
         ax, ay = self._anchor
         app_w, app_h = self.app.size.width, self.app.size.height
-        width = min(52, max(24, app_w - 2))
+        width = min(42, max(24, app_w - 2))
         wanted_h = menu.option_count + 6  # options + separators + border
         height = min(wanted_h, max(6, app_h - 2))
         x = max(0, min(ax, app_w - width))

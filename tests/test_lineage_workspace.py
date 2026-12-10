@@ -97,6 +97,11 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         app.lineage.menu(key)
         await pilot.pause()
         assert isinstance(app.screen, LineageActions)
+        # Menu backdrop must stay transparent so the Lineage graph remains visible behind it.
+        assert app.screen.styles.background.a == 0
+        # Verify the rendered frame outside the menu still shows the Lineage graph & toolbar.
+        rendered_screen = app.export_screenshot().replace('&#160;', ' ')
+        assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index('copy')
         await pilot.press('enter')
@@ -360,6 +365,11 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         await pilot.click('#lineage-dag', offset=menu_pos)
         await pilot.pause()
         assert isinstance(app.screen, LineageActions)
+        # Menu backdrop must stay transparent so the Lineage graph remains visible behind it.
+        assert app.screen.styles.background.a == 0
+        # Verify the rendered frame outside the menu still shows the Lineage graph & toolbar.
+        rendered_screen = app.export_screenshot().replace('&#160;', ' ')
+        assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
         option_ids = [menu.get_option_at_index(i).id for i in range(menu.option_count)]
         assert option_ids[:3] == ['edit', 'show', 'ai-prompt']

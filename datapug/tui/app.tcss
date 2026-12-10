@@ -5,8 +5,9 @@ Screen {
     layers: base overlay opening;
 }
 
-/* Keep the workspace visible outside the Actions list. */
-QueryActions { background: transparent; }
+/* Keep the workspace visible outside popup menus and translucent dialogs. */
+QueryActions, LineageActions { background: transparent; }
+LineageAIPromptScreen { background: $background 55%; }
 
 Tooltip {
     background: $panel;
