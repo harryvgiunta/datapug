@@ -243,6 +243,64 @@ class IdeScreen(Screen):
 class EditorSlot(Vertical):
     BINDINGS = [Binding("alt+w", "app.close_dbt_file", "Close file", show=False, id="close_dbt_file")]
 
+    def on_resize(self) -> None:
+        ide = cast("DataPugApp", self.app)
+        if getattr(ide, "_workspace_ready", False) and ide.lineage.visible:
+            self.call_after_refresh(ide.lineage.reposition_overlays)
+
+
+class OutputControls(Horizontal):
+    """Splitter header bar that exposes a visible drag grip whenever space permits."""
+
+    def on_mount(self) -> None:
+        self.sync_grip()
+
+    def on_resize(self) -> None:
+        self.sync_grip()
+
+    def sync_grip(self) -> None:
+        if not self.is_mounted:
+            return
+        title = self.query_one(ActivityOutput)
+        grip = self.query_one("#output-splitter-grip")
+        actions = self.query_one("#results-actions")
+        buttons = 3  # #output-close
+        if actions.display:
+            for button in actions.query(Button):
+                if button.display:
+                    buttons += len(button.label.plain) + 1
+        title_width = 23 if title._started is not None else len(str(title.content)) + 2
+        show = self.size.width >= buttons + title_width + 3
+        self.set_class(show, "has-grip")
+        grip.display = show
+        if show:
+            title.refresh(layout=True)
+
+
+class OutputSlot(Vertical):
+    """Resizable results pane; keeps rows visible when tight and supports keyboard resizing."""
+
+    BINDINGS = [
+        Binding("alt+up", "resize_results(-1)", "Taller results window", show=False, id="results_grow_window"),
+        Binding("alt+down", "resize_results(1)", "Shorter results window", show=False, id="results_shrink_window"),
+        Binding("alt+shift+up", "resize_results(-5)", "Taller results window (5 rows)", show=False, id="results_grow_window_fast"),
+        Binding("alt+shift+down", "resize_results(5)", "Shorter results window (5 rows)", show=False, id="results_shrink_window_fast"),
+    ]
+
+    def on_resize(self, event: events.Resize) -> None:
+        if event.size.height:
+            self.set_class(event.size.height <= 6, "tight-output")
+
+    def on_show(self) -> None:
+        if self.size.height:
+            self.set_class(self.size.height <= 6, "tight-output")
+
+    def action_resize_results(self, delta: int) -> None:
+        ide = cast("DataPugApp", self.app)
+        if ide._modal_open():
+            return
+        ide.query_one("#editor-splitter", PaneSplitter).step(delta)
+
 
 class ExplorerSlot(Vertical):
     BINDINGS = [Binding("escape", "app.dismiss_explorer", "Hide explorer", show=False, priority=True, id="explorer_dismiss")]
@@ -676,9 +734,14 @@ class DataPugApp(App):
                     yield Static("", id="dbt-destination", markup=False)
                     yield CursorPosition("", id="cursor-position", markup=False)
                 with PaneSplitter("#editor-slot", "height", "editor", min_size=8,
-                                  min_remaining=5, id="editor-splitter"):
-                    with Horizontal(id="output-controls", classes="pane-controls"):
+                                  min_remaining=5,
+                                  can_reveal_pane=self.workspace_layout.can_split_output,
+                                  reveal_pane=self.workspace_layout.reveal_editor_for_resize,
+                                  hide_pane=self.workspace_layout.restore_maximized_output,
+                                  id="editor-splitter"):
+                    with OutputControls(id="output-controls", classes="pane-controls"):
                         yield ActivityOutput("Output", classes="pane-title")
+                        yield Static("", id="output-splitter-grip", classes="splitter-grip")
                         with Horizontal(id="results-actions"):
                             yield Button("Copy", id="results-copy", compact=True,
                                          tooltip=binding_tooltip(ResultsTable.BINDINGS, "copy_selection", context="Results table focused"))
@@ -691,7 +754,7 @@ class DataPugApp(App):
                         yield Button(Content("[x]"), id="output-close", classes="pane-close",
                                      compact=True, tooltip=binding_tooltip(self.BINDINGS, "close_output", context="Results focused")
                                      + " · reopen with \\results, \\sql or \\history")
-                with Vertical(id="output-slot"):
+                with OutputSlot(id="output-slot"):
                     with TabbedContent(id="result-tabs"):
                         with TabPane("Results 1", id="tab-results", classes="awaiting-result"):
                             yield Static("", id="results-error", markup=False)
@@ -1888,6 +1951,7 @@ class DataPugApp(App):
         query = self._workspace_query
         started = query.started if query else None
         self.query_one(ActivityOutput).set_activity(started)
+        self.query_one("#output-controls", OutputControls).sync_grip()
         task = self._dbt_query_task
         cancelling = task.cancelling() if task else self._query_runner.running and not self._query_runner.can_cancel
         self.query_one("#status", QueryStatus).set_activity(started, cancelling=bool(query and cancelling))
@@ -2168,6 +2232,7 @@ class DataPugApp(App):
         if not self.update_settings(pane_sizes={event.setting_key: event.size}):
             event.splitter.set_preferred_size(self.session.pane_sizes[event.setting_key])
         self.call_after_refresh(self._refresh_pages)
+        self.call_after_refresh(self.lineage.reposition_overlays)
 
     def action_back_or_quit(self) -> None:
         if self.function_mode and not self._modal_open():
@@ -5678,6 +5743,7 @@ class DataPugApp(App):
         pinned = tab is not None and tab["pinned"]
         pin.label = "Unpin" if pinned else "Pin"
         pin.tooltip = "Replace this result on the next run" if pinned else "Keep this result across runs"
+        self.query_one("#output-controls", OutputControls).sync_grip()
         self._sync_result_pager()
 
     def _result_for_tab(self, tab_id: str) -> RunOutcome | None:

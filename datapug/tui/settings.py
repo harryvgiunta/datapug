@@ -137,7 +137,7 @@ class BindingEntry:
 def binding_catalog() -> list[BindingEntry]:
     """Collect widget bindings organized by pane state scope."""
     from .ai import AIDiagnosticsScreen, AIPanel, DeleteOptionList
-    from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot
+    from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot, OutputSlot
     from .diff_view import (
         BranchCompareScreen,
         DbtBuildSelectorScreen,
@@ -176,6 +176,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Sidebar", AssistantSlot.BINDINGS),
         ("menus", "Find / Replace", FindBar.BINDINGS),
         ("menus", "Results", ResultsTable.BINDINGS),
+        ("menus", "Results", OutputSlot.BINDINGS),
         ("menus", "AI", AIPanel.BINDINGS),
         ("menus", "Page / Conversation lists", DeleteOptionList.BINDINGS),
         ("menus", "dbt Files", DbtFilesTree.BINDINGS),
