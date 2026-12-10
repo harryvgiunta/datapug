@@ -4478,6 +4478,10 @@ class DataPugApp(App):
         if not self._modal_open():
             self.query_one(DbtProblems).open_surface()
 
+    def action_init_git_now(self) -> None:
+        if not self._modal_open():
+            self.diff_controller.initialize_git_now()
+
     def action_dbt_lineage(self) -> None:
         self.show_dbt_explorer("dbt-panel-lineage")
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from difflib import unified_diff
 from functools import wraps
 from hashlib import file_digest, sha256
+from importlib import resources
 import json
 import os
 from pathlib import Path
@@ -114,22 +115,13 @@ class GitInitResult:
     used_fallback_author: bool = False
 
 
-_DEFAULT_DBT_GITIGNORE = (
-    "# dbt build artifacts & dependencies\n"
-    "target/\n"
-    "dbt_packages/\n"
-    "dbt_modules/\n"
-    "logs/\n"
-    "\n"
-    "# Local environments & secrets\n"
-    ".venv/\n"
-    "venv/\n"
-    "__pycache__/\n"
-    ".env\n"
-    ".env.*\n"
-    "profiles.yml\n"
-    ".user.yml\n"
-)
+def default_gitignore_text() -> str:
+    """Load the static robust workspace .gitignore template bundled with DataPug."""
+    raw = resources.files("datapug").joinpath("default_gitignore.txt").read_text(encoding="utf-8")
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+_DEFAULT_DBT_GITIGNORE = default_gitignore_text()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1751,9 +1743,9 @@ def initialize_git_repository(
 
     created_gitignore = False
     gitignore_path = root / ".gitignore"
-    if create_gitignore and not gitignore_path.exists():
+    if create_gitignore and not os.path.lexists(gitignore_path):
         try:
-            gitignore_path.write_text(_DEFAULT_DBT_GITIGNORE, encoding="utf-8", newline="\n")
+            gitignore_path.write_text(default_gitignore_text(), encoding="utf-8", newline="\n")
             created_gitignore = True
         except OSError as exc:
             raise ShadowGitError(f"Initialized .git, but could not create .gitignore: {exc}") from exc

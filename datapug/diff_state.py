@@ -103,7 +103,8 @@ class DiffStateManager:
         self._external_warnings: dict[str, str] = {}
         self._ai_locked_paths: frozenset[str] = frozenset()
         self._orphaned: OrphanedReview | None = None
-        self._epoch: int = 0
+        self._mode_epoch: int = 0
+        self._path_epochs: dict[str, int] = {}
         self._refresh_gen: int = 0
 
     @property
@@ -118,7 +119,7 @@ class DiffStateManager:
     def locked_ai_paths(self) -> frozenset[str]:
         with self._lock:
             if self.mode == DiffMode.AI_REVIEW:
-                return frozenset(self._diffs.keys())
+                return self._ai_locked_paths | frozenset(self._diffs.keys())
             return self._ai_locked_paths
 
     def is_locked(self, path: str) -> bool:
@@ -131,7 +132,11 @@ class DiffStateManager:
                 norm = _normalize_rel_path(path)
             except ShadowGitError:
                 return False
-            locked = frozenset(self._diffs.keys()) if self.mode == DiffMode.AI_REVIEW else self._ai_locked_paths
+            locked = (
+                self._ai_locked_paths | frozenset(self._diffs.keys())
+                if self.mode == DiffMode.AI_REVIEW
+                else self._ai_locked_paths
+            )
             return norm in locked
 
     def is_editable(self, path: str) -> bool:
@@ -154,7 +159,7 @@ class DiffStateManager:
     def mode_badge(self) -> str:
         with self._lock:
             if self.mode == DiffMode.AI_REVIEW:
-                count = len(self._diffs)
+                count = len(self._ai_locked_paths | frozenset(self._diffs.keys()))
                 return f"AI REVIEW · refs/ide/ai-base → working tree · {count} file{'s' if count != 1 else ''} locked"
             if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
                 return f"BRANCH COMPARE · {self.comparison.label} · Read-only"
@@ -181,32 +186,119 @@ class DiffStateManager:
             if item.externally_modified
         }
 
-    def _compute_post_ai_state(
+    def _read_tracked_ai_paths_best_effort(
+        self,
+        fallback_paths: list[str] | tuple[str, ...] = (),
+    ) -> frozenset[str]:
+        try:
+            tracked = self.shadow.tracked_ai_paths()
+            if tracked:
+                return frozenset(tracked)
+        except ShadowGitError:
+            pass
+        normalized: list[str] = []
+        for raw in fallback_paths:
+            try:
+                normalized.append(_normalize_rel_path(raw))
+            except ShadowGitError:
+                continue
+        return frozenset(normalized)
+
+    def _discover_shared_ai_locks(self) -> frozenset[str]:
+        """Reconcile shared ``refs/ide/ai-base`` locks outside the UI state lock."""
+        if not self.shadow.has_active_ai_review():
+            return frozenset()
+        tracked = self.shadow.tracked_ai_paths()
+        if tracked:
+            return frozenset(tracked)
+        return frozenset(d.path for d in self.shadow.diff_ai_review())
+
+    def _publish_git_diff_ownership(self, *, clear_orphaned: bool = False) -> None:
+        with self._lock:
+            if clear_orphaned:
+                self._orphaned = None
+            self.comparison = None
+            self.mode = DiffMode.GIT_DIFF
+            self._diffs = {}
+            self._external_warnings.clear()
+            self._ai_locked_paths = frozenset()
+            self._mode_epoch += 1
+            self._path_epochs.clear()
+
+    def _publish_ai_review_ownership(
+        self,
+        locked_paths: frozenset[str],
+        *,
+        clear_orphaned: bool = False,
+    ) -> None:
+        with self._lock:
+            if clear_orphaned:
+                self._orphaned = None
+            self.comparison = None
+            self.mode = DiffMode.AI_REVIEW
+            self._diffs = {}
+            self._external_warnings.clear()
+            self._ai_locked_paths = locked_paths
+            self._mode_epoch += 1
+            self._path_epochs.clear()
+
+    def _publish_ai_partial_unlock(self, norm: str) -> None:
+        with self._lock:
+            self._diffs.pop(norm, None)
+            self._external_warnings.pop(norm, None)
+            self._ai_locked_paths = self._ai_locked_paths - {norm}
+            self._mode_epoch += 1
+            self._path_epochs.clear()
+
+    def _merge_git_diffs_locked(
+        self,
+        new_diffs: dict[str, FileDiff],
+        path_epochs_snapshot: dict[str, int],
+    ) -> dict[str, FileDiff]:
+        """Merge a scanned GIT_DIFF map while keeping fresher live-draft edits (caller holds ``_lock``)."""
+        merged = dict(new_diffs)
+        for path, current_path_epoch in self._path_epochs.items():
+            if current_path_epoch != path_epochs_snapshot.get(path, 0):
+                if path in self._diffs:
+                    merged[path] = self._diffs[path]
+                else:
+                    merged.pop(path, None)
+        return merged
+
+    def _load_and_publish_post_ai_overlay(
         self,
         *,
         transitioned: bool,
-    ) -> tuple[DiffMode, dict[str, FileDiff], dict[str, str], frozenset[str], bool]:
-        """Compute updated diffs after an AI review mutation without holding ``self._lock``."""
+    ) -> tuple[DiffMode, dict[str, FileDiff], bool]:
+        """Load and publish post-mutation diffs after ownership has already been updated."""
         if not transitioned:
             items = self.shadow.diff_ai_review()
             if items or self.shadow.has_active_ai_review():
                 diffs = {item.path: item for item in items}
-                return (
-                    DiffMode.AI_REVIEW,
-                    diffs,
-                    self._build_external_warnings(items),
-                    frozenset(diffs.keys()),
-                    False,
-                )
+                warnings = self._build_external_warnings(items)
+                with self._lock:
+                    self.mode = DiffMode.AI_REVIEW
+                    self._diffs = diffs
+                    self._external_warnings = warnings
+                    self._ai_locked_paths = frozenset(diffs.keys())
+                    self._mode_epoch += 1
+                    self._path_epochs.clear()
+                    return DiffMode.AI_REVIEW, dict(self._diffs), False
             transitioned = True
+            self._publish_git_diff_ownership()
+
+        with self._lock:
+            self._refresh_gen += 1
+            refresh_gen = self._refresh_gen
+            mode_epoch = self._mode_epoch
+            path_epochs_snapshot = dict(self._path_epochs)
         git_items = self.shadow.diff_working_tree_with_drafts()
-        return (
-            DiffMode.GIT_DIFF,
-            {item.path: item for item in git_items},
-            {},
-            frozenset(),
-            transitioned,
-        )
+        git_diffs = {item.path: item for item in git_items}
+        with self._lock:
+            if self._mode_epoch == mode_epoch and self._refresh_gen == refresh_gen and self.mode == DiffMode.GIT_DIFF:
+                self._diffs = self._merge_git_diffs_locked(git_diffs, path_epochs_snapshot)
+                self._external_warnings.clear()
+            return DiffMode.GIT_DIFF, dict(self._diffs), transitioned
 
     def begin_ai_turn(
         self,
@@ -222,20 +314,18 @@ class DiffStateManager:
         """Record post-AI disk fingerprints and enter ``AI_REVIEW``."""
         with self._op_lock:
             self.shadow.record_after_ai(written_paths)
+            # Publish pending AI-review ownership before fallible diff reads so locks
+            # and recovery survive transient diff failures.
+            tracked = self._read_tracked_ai_paths_best_effort(written_paths)
+            self._publish_ai_review_ownership(tracked)
+
             items = self.shadow.diff_ai_review()
             if not items:
                 # AI produced a no-op write: clean up shadow baseline and drop to GIT_DIFF.
                 self.shadow.accept_all()
-                git_items = self.shadow.diff_working_tree_with_drafts()
-                git_diffs = {item.path: item for item in git_items}
-                with self._lock:
-                    self.comparison = None
-                    self.mode = DiffMode.GIT_DIFF
-                    self._diffs = git_diffs
-                    self._external_warnings.clear()
-                    self._ai_locked_paths = frozenset()
-                    self._epoch += 1
-                    return dict(self._diffs)
+                self._publish_git_diff_ownership()
+                _, git_diffs, _ = self._load_and_publish_post_ai_overlay(transitioned=True)
+                return git_diffs
             new_diffs = {item.path: item for item in items}
             new_warnings = self._build_external_warnings(items)
             with self._lock:
@@ -244,14 +334,16 @@ class DiffStateManager:
                 self._diffs = new_diffs
                 self._external_warnings = new_warnings
                 self._ai_locked_paths = frozenset(new_diffs.keys())
-                self._epoch += 1
+                self._mode_epoch += 1
+                self._path_epochs.clear()
                 return dict(self._diffs)
 
     def refresh(self, *, drafts: dict[str, str] | None = None) -> dict[str, FileDiff]:
         """Recompute diffs for the active mode outside the UI state lock."""
         while True:
             with self._lock:
-                epoch = self._epoch
+                mode_epoch = self._mode_epoch
+                path_epochs_snapshot = dict(self._path_epochs)
                 self._refresh_gen += 1
                 refresh_gen = self._refresh_gen
                 mode = self.mode
@@ -268,7 +360,7 @@ class DiffStateManager:
                 new_warnings = self._build_external_warnings(items)
                 with self._lock:
                     if (
-                        self._epoch != epoch
+                        self._mode_epoch != mode_epoch
                         or self._refresh_gen != refresh_gen
                         or self.mode != mode
                         or self.comparison is not comparison
@@ -279,23 +371,28 @@ class DiffStateManager:
                     if not new_diffs and not has_active:
                         self._ai_locked_paths = frozenset()
                         self.mode = DiffMode.GIT_DIFF
-                        self._epoch += 1
+                        self._mode_epoch += 1
+                        self._path_epochs.clear()
                         continue
                     self._ai_locked_paths = frozenset(new_diffs.keys())
                     return dict(self._diffs)
 
             items = self.shadow.diff_working_tree_with_drafts(drafts=drafts)
+            ai_locked = self._discover_shared_ai_locks()
             new_diffs = {item.path: item for item in items}
             with self._lock:
                 if (
-                    self._epoch != epoch
+                    self._mode_epoch != mode_epoch
                     or self._refresh_gen != refresh_gen
                     or self.mode != mode
                     or self.comparison is not comparison
                 ):
                     return dict(self._diffs)
+                # Keep fresher live-draft edits on paths updated mid-scan without
+                # discarding newly discovered changes on unrelated paths.
                 self._external_warnings.clear()
-                self._diffs = new_diffs
+                self._ai_locked_paths = ai_locked
+                self._diffs = self._merge_git_diffs_locked(new_diffs, path_epochs_snapshot)
                 return dict(self._diffs)
 
     def update_live_draft(self, path: str, live_text: str, head_text: str | None) -> FileDiff | None:
@@ -313,7 +410,7 @@ class DiffStateManager:
                 self._diffs.pop(norm, None)
             else:
                 self._diffs[norm] = fdiff
-            self._epoch += 1
+            self._path_epochs[norm] = self._path_epochs.get(norm, 0) + 1
         return fdiff
 
     def check_external_edits(self) -> dict[str, FileDiff]:
@@ -345,17 +442,13 @@ class DiffStateManager:
                     raise ShadowGitError("Accept Hunk is only available during AI Review.")
             norm = _normalize_rel_path(path)
             file_unlocked = self.shadow.accept_hunk(norm, hunk_index)
+            if file_unlocked:
+                self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
-            new_mode, new_diffs, new_warnings, new_locked, transitioned = self._compute_post_ai_state(
-                transitioned=transitioned
-            )
-            with self._lock:
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
-                current_diff = self._diffs.get(norm)
+            if transitioned:
+                self._publish_git_diff_ownership()
+            new_mode, diffs, transitioned = self._load_and_publish_post_ai_overlay(transitioned=transitioned)
+            current_diff = diffs.get(norm)
             if not file_unlocked and current_diff is None:
                 file_unlocked = True
             msg = (
@@ -381,17 +474,12 @@ class DiffStateManager:
                     raise ShadowGitError("Accept File is only available during AI Review.")
             norm = _normalize_rel_path(path)
             self.shadow.accept_file(norm)
+            self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
-            new_mode, new_diffs, new_warnings, new_locked, transitioned = self._compute_post_ai_state(
-                transitioned=transitioned
-            )
-            with self._lock:
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
-                current_diff = self._diffs.get(norm)
+            if transitioned:
+                self._publish_git_diff_ownership()
+            new_mode, diffs, transitioned = self._load_and_publish_post_ai_overlay(transitioned=transitioned)
+            current_diff = diffs.get(norm)
             msg = (
                 f"Accepted {norm} — AI Review complete, now showing Git Diff."
                 if transitioned
@@ -409,15 +497,8 @@ class DiffStateManager:
     def accept_all(self) -> DiffTransition:
         with self._op_lock:
             self.shadow.accept_all()
-            git_items = self.shadow.diff_working_tree_with_drafts()
-            git_diffs = {item.path: item for item in git_items}
-            with self._lock:
-                self.comparison = None
-                self.mode = DiffMode.GIT_DIFF
-                self._diffs = git_diffs
-                self._external_warnings.clear()
-                self._ai_locked_paths = frozenset()
-                self._epoch += 1
+            self._publish_git_diff_ownership()
+            self._load_and_publish_post_ai_overlay(transitioned=True)
             return DiffTransition(
                 mode=DiffMode.GIT_DIFF,
                 path="",
@@ -434,17 +515,13 @@ class DiffStateManager:
                     raise ShadowGitError("Revert Hunk is only available during AI Review.")
             norm = _normalize_rel_path(path)
             file_unlocked = self.shadow.revert_hunk(norm, hunk_index)
+            if file_unlocked:
+                self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
-            new_mode, new_diffs, new_warnings, new_locked, transitioned = self._compute_post_ai_state(
-                transitioned=transitioned
-            )
-            with self._lock:
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
-                current_diff = self._diffs.get(norm)
+            if transitioned:
+                self._publish_git_diff_ownership()
+            new_mode, diffs, transitioned = self._load_and_publish_post_ai_overlay(transitioned=transitioned)
+            current_diff = diffs.get(norm)
             msg = (
                 f"Reverted AI hunk in {norm} — AI Review complete."
                 if transitioned
@@ -469,17 +546,12 @@ class DiffStateManager:
                     raise ShadowGitError("Revert File is only available during AI Review.")
             norm = _normalize_rel_path(path)
             self.shadow.revert_file(norm)
+            self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
-            new_mode, new_diffs, new_warnings, new_locked, transitioned = self._compute_post_ai_state(
-                transitioned=transitioned
-            )
-            with self._lock:
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
-                current_diff = self._diffs.get(norm)
+            if transitioned:
+                self._publish_git_diff_ownership()
+            new_mode, diffs, transitioned = self._load_and_publish_post_ai_overlay(transitioned=transitioned)
+            current_diff = diffs.get(norm)
             return DiffTransition(
                 mode=new_mode,
                 path=norm,
@@ -493,15 +565,8 @@ class DiffStateManager:
     def revert_all(self) -> DiffTransition:
         with self._op_lock:
             reverted = self.shadow.revert_all()
-            git_items = self.shadow.diff_working_tree_with_drafts()
-            git_diffs = {item.path: item for item in git_items}
-            with self._lock:
-                self.comparison = None
-                self.mode = DiffMode.GIT_DIFF
-                self._diffs = git_diffs
-                self._external_warnings.clear()
-                self._ai_locked_paths = frozenset()
-                self._epoch += 1
+            self._publish_git_diff_ownership()
+            self._load_and_publish_post_ai_overlay(transitioned=True)
             return DiffTransition(
                 mode=DiffMode.GIT_DIFF,
                 path="",
@@ -519,12 +584,20 @@ class DiffStateManager:
                     raise ShadowGitError("Revert Git Hunk is only available in Git Diff mode.")
             norm = _normalize_rel_path(path)
             self.shadow.revert_git_hunk(norm, hunk_index)
+            with self._lock:
+                self._diffs.pop(norm, None)
+                self._mode_epoch += 1
+                self._path_epochs.clear()
+                self._refresh_gen += 1
+                refresh_gen = self._refresh_gen
+                mode_epoch = self._mode_epoch
+                path_epochs_snapshot = dict(self._path_epochs)
             git_items = self.shadow.diff_working_tree_with_drafts()
             git_diffs = {item.path: item for item in git_items}
             with self._lock:
-                self._diffs = git_diffs
-                self._external_warnings.clear()
-                self._epoch += 1
+                if self._mode_epoch == mode_epoch and self._refresh_gen == refresh_gen and self.mode == DiffMode.GIT_DIFF:
+                    self._diffs = self._merge_git_diffs_locked(git_diffs, path_epochs_snapshot)
+                    self._external_warnings.clear()
                 current_diff = self._diffs.get(norm)
             return DiffTransition(
                 mode=DiffMode.GIT_DIFF,
@@ -589,22 +662,19 @@ class DiffStateManager:
                 self.mode = DiffMode.BRANCH_COMPARE
                 self._diffs = {item.path: item for item in comp.files}
                 self._external_warnings.clear()
-                self._epoch += 1
+                self._mode_epoch += 1
+                self._path_epochs.clear()
             return comp
 
     def exit_branch_compare(self) -> DiffMode:
         with self._op_lock:
             has_ai = self.shadow.has_active_ai_review()
-            new_mode, new_diffs, new_warnings, new_locked, _ = self._compute_post_ai_state(
-                transitioned=not has_ai
-            )
-            with self._lock:
-                self.comparison = None
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
+            if has_ai:
+                tracked = self._read_tracked_ai_paths_best_effort()
+                self._publish_ai_review_ownership(tracked)
+            else:
+                self._publish_git_diff_ownership()
+            new_mode, _, _ = self._load_and_publish_post_ai_overlay(transitioned=not has_ai)
             return new_mode
 
     def detect_orphaned_review(self) -> OrphanedReview | None:
@@ -617,32 +687,16 @@ class DiffStateManager:
 
     def resume_orphaned_review(self) -> dict[str, FileDiff]:
         with self._op_lock:
-            new_mode, new_diffs, new_warnings, new_locked, _ = self._compute_post_ai_state(
-                transitioned=False
-            )
-            with self._lock:
-                self._orphaned = None
-                self.comparison = None
-                self.mode = new_mode
-                self._diffs = new_diffs
-                self._external_warnings = new_warnings
-                self._ai_locked_paths = new_locked
-                self._epoch += 1
-                return dict(self._diffs)
+            tracked = self._read_tracked_ai_paths_best_effort()
+            self._publish_ai_review_ownership(tracked, clear_orphaned=True)
+            _, diffs, _ = self._load_and_publish_post_ai_overlay(transitioned=False)
+            return diffs
 
     def discard_orphaned_review(self) -> None:
         with self._op_lock:
             self.shadow.accept_all()
-            git_items = self.shadow.diff_working_tree_with_drafts()
-            git_diffs = {item.path: item for item in git_items}
-            with self._lock:
-                self._orphaned = None
-                self.comparison = None
-                self.mode = DiffMode.GIT_DIFF
-                self._diffs = git_diffs
-                self._external_warnings.clear()
-                self._ai_locked_paths = frozenset()
-                self._epoch += 1
+            self._publish_git_diff_ownership(clear_orphaned=True)
+            self._load_and_publish_post_ai_overlay(transitioned=True)
 
     def cleanup(self) -> None:
         self.shadow.cleanup_temp_files()

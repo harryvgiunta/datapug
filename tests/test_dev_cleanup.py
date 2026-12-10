@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -21,14 +22,21 @@ from datapug.dbt_impact import _MANIFEST, _RESULTS
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run import _preview
 from datapug.dbt_selector import SelectorScope, _downstream_closure_by_name, generate_dbt_build_plan
-from datapug.diff_state import DiffStateManager
+from datapug.diff_state import DiffMode, DiffStateManager
 from datapug.engine.d1api import CloudflareD1
 from datapug.engine.datasources import DataSource, EngineError
 from datapug.engine.execute import _page_read_by_default, _pg_previewable
 from datapug.engine.pg_definition import _format_definition
 from datapug.lineage_diff import _load_manifest_json, analyze_lineage_diff
 from datapug.project_tools import CheckedFile, _sqlfmt_scope
-from datapug.shadow_git import FileDiff, ShadowGitError, _is_binary_bytes, _safe_read_disk_bytes
+from datapug.shadow_git import (
+    FileDiff,
+    ShadowGitError,
+    _is_binary_bytes,
+    _safe_read_disk_bytes,
+    default_gitignore_text,
+    initialize_git_repository,
+)
 from datapug.sql import lex_sql
 from datapug import storage as storage_mod
 from datapug.storage import _JSONStore
@@ -430,9 +438,14 @@ def test_shadow_git_non_utf8_committed_blob_returns_none(tmp_path):
     assert "models/legacy.sql" in report.file_diffs
 
 
-def test_diff_state_refresh_does_not_block_live_draft_or_clobber_newer_edit(tmp_path, monkeypatch):
+def _exercise_nonblocking_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    wait_timeout: float = 5.0,
+) -> None:
     repo = tmp_path / "ws"
-    repo.mkdir()
+    repo.mkdir(exist_ok=True)
     (repo / "a.sql").write_text("select 1\n", encoding="utf-8")
     state = DiffStateManager(repo, cache_dir=tmp_path / "cache")
 
@@ -442,27 +455,244 @@ def test_diff_state_refresh_does_not_block_live_draft_or_clobber_newer_edit(tmp_
 
     def slow_diff(*, drafts=None):
         entered.set()
-        assert release.wait(5.0)
+        assert release.wait(wait_timeout), "background refresh timed out waiting for UI thread"
         return [stale_diff]
 
     monkeypatch.setattr(state.shadow, "diff_working_tree_with_drafts", slow_diff)
 
-    bg = threading.Thread(target=state.refresh)
-    bg.start()
-    assert entered.wait(5.0)
-
-    # UI-side draft update and getters must not block while background Git refresh runs.
-    live = state.update_live_draft("a.sql", "select 3\n", "select 1\n")
-    assert live is not None and live.hunks
-    assert state.file_diff("a.sql") == live
-    assert state.is_editable("a.sql") is True
-    assert state.mode_badge()
-
-    release.set()
-    bg.join(5.0)
-    assert not bg.is_alive()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(state.refresh)
+        assert entered.wait(5.0)
+        try:
+            # UI-side draft update and getters must not block while background Git refresh runs.
+            live = state.update_live_draft("a.sql", "select 3\n", "select 1\n")
+            assert live is not None and live.hunks
+            assert state.file_diff("a.sql") == live
+            assert state.is_editable("a.sql") is True
+            assert state.mode_badge()
+            assert not future.done(), "background refresh exited before UI thread released it"
+        finally:
+            release.set()
+        future.result(timeout=5.0)
     # Stale refresh must not overwrite the newer live draft diff.
     assert state.file_diff("a.sql") == live
+
+
+def test_diff_state_refresh_does_not_block_live_draft_or_clobber_newer_edit(tmp_path, monkeypatch):
+    _exercise_nonblocking_refresh(tmp_path, monkeypatch, wait_timeout=5.0)
+
+
+def test_finish_ai_turn_preserves_review_ownership_if_first_diff_fails(tmp_path, monkeypatch):
+    repo = tmp_path / "ws"
+    repo.mkdir()
+    (repo / "a.sql").write_text("select 1\n", encoding="utf-8")
+    state = DiffStateManager(repo, cache_dir=tmp_path / "cache")
+    state.refresh()
+
+    state.begin_ai_turn(["a.sql"], prompt="edit a")
+    (repo / "a.sql").write_text("select 2\n", encoding="utf-8")
+
+    real_diff_ai = state.shadow.diff_ai_review
+    calls = 0
+
+    def flaky_diff_ai():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ShadowGitError("transient ai diff failure")
+        return real_diff_ai()
+
+    monkeypatch.setattr(state.shadow, "diff_ai_review", flaky_diff_ai)
+
+    with pytest.raises(ShadowGitError, match="transient ai diff failure"):
+        state.finish_ai_turn(["a.sql"])
+
+    # Ownership and locks must survive the failed first diff read.
+    assert state.mode == DiffMode.AI_REVIEW
+    assert state.is_locked("a.sql") is True
+    assert "a.sql" in state.locked_ai_paths()
+
+    # Subsequent refresh recovers the pending AI review diffs cleanly.
+    recovered = state.refresh()
+    assert state.mode == DiffMode.AI_REVIEW
+    assert "a.sql" in recovered
+    assert state.is_locked("a.sql") is True
+
+
+def test_git_diff_refresh_reconciles_cross_session_ai_review_locks(tmp_path):
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run([git, "init", "-q"], cwd=repo, env=env, check=True)
+    (repo / "a.sql").write_text("select 1\n", encoding="utf-8")
+    subprocess.run([git, "add", "."], cwd=repo, env=env, check=True)
+    subprocess.run([git, "commit", "-qm", "init"], cwd=repo, env=env, check=True)
+
+    cache = tmp_path / "cache"
+    session_a = DiffStateManager(repo, cache_dir=cache)
+    session_b = DiffStateManager(repo, cache_dir=cache)
+    session_a.refresh()
+    session_b.refresh()
+    assert session_b.is_locked("a.sql") is False
+
+    # Session A starts and finishes an AI edit, creating shared refs/ide/ai-base.
+    session_a.begin_ai_turn(["a.sql"], prompt="session a edit")
+    (repo / "a.sql").write_text("select 2\n", encoding="utf-8")
+    session_a.finish_ai_turn(["a.sql"])
+
+    # Session B's background refresh reconciles shared AI review locks while staying in GIT_DIFF.
+    session_b.refresh()
+    assert session_b.is_locked("a.sql") is True
+    assert "a.sql" in session_b.locked_ai_paths()
+
+    # Once Session A accepts all, Session B's next refresh clears the shared lock.
+    session_a.accept_all()
+    session_b.refresh()
+    assert session_b.is_locked("a.sql") is False
+    assert session_b.locked_ai_paths() == frozenset()
+
+
+def test_live_draft_edit_preserves_unrelated_paths_from_concurrent_refresh(tmp_path, monkeypatch):
+    repo = tmp_path / "ws"
+    repo.mkdir()
+    (repo / "a.sql").write_text("select 1\n", encoding="utf-8")
+    (repo / "b.sql").write_text("select 10\n", encoding="utf-8")
+    state = DiffStateManager(repo, cache_dir=tmp_path / "cache")
+    state.refresh()
+
+    # Unrelated file b.sql changes on disk while a.sql will receive live draft edits.
+    (repo / "b.sql").write_text("select 20\n", encoding="utf-8")
+    real_diff = state.shadow.diff_working_tree_with_drafts
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(*, drafts=None):
+        entered.set()
+        assert release.wait(5.0)
+        return real_diff(drafts=drafts)
+
+    monkeypatch.setattr(state.shadow, "diff_working_tree_with_drafts", slow_scan)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(state.refresh, drafts={"a.sql": "select 2\n"})
+        assert entered.wait(5.0)
+        live_a = state.update_live_draft("a.sql", "select 3\n", "select 1\n")
+        assert live_a is not None
+        release.set()
+        merged = future.result(timeout=5.0)
+
+    # Fresher live draft for a.sql is preserved AND newly discovered b.sql is published.
+    assert state.file_diff("a.sql") == live_a
+    assert state.file_diff("b.sql") is not None
+    assert "b.sql" in merged
+
+    # Reverting a.sql back to clean during a concurrent scan also preserves b.sql without resurrecting a.sql.
+    entered.clear()
+    release.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(state.refresh, drafts={"a.sql": "select 2\n"})
+        assert entered.wait(5.0)
+        assert state.update_live_draft("a.sql", "select 1\n", "select 1\n") is None
+        release.set()
+        merged_clean = future.result(timeout=5.0)
+
+    assert state.file_diff("a.sql") is None
+    assert "a.sql" not in merged_clean
+    assert state.file_diff("b.sql") is not None
+    assert "b.sql" in merged_clean
+
+
+def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, monkeypatch):
+    def _make_ai_state(sub: str, files: dict[str, tuple[str, str]]) -> DiffStateManager:
+        ws = tmp_path / sub
+        ws.mkdir()
+        for name, (before, _) in files.items():
+            (ws / name).write_text(before, encoding="utf-8")
+        mgr = DiffStateManager(ws, cache_dir=tmp_path / f"cache_{sub}")
+        mgr.refresh()
+        mgr.begin_ai_turn(list(files.keys()), prompt="ai edit")
+        for name, (_, after) in files.items():
+            (ws / name).write_text(after, encoding="utf-8")
+        mgr.finish_ai_turn(list(files.keys()))
+        assert mgr.mode == DiffMode.AI_REVIEW
+        return mgr
+
+    # 1. accept_all releases ownership even if loading the post-accept GIT_DIFF fails.
+    mgr_accept = _make_ai_state("accept_all", {"a.sql": ("select 1\n", "select 2\n")})
+    monkeypatch.setattr(
+        mgr_accept.shadow,
+        "diff_working_tree_with_drafts",
+        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+    )
+    with pytest.raises(ShadowGitError, match="diff output limit"):
+        mgr_accept.accept_all()
+    assert mgr_accept.mode == DiffMode.GIT_DIFF
+    assert mgr_accept.locked_ai_paths() == frozenset()
+    assert mgr_accept.is_locked("a.sql") is False
+
+    # 2. revert_all releases ownership even if loading the post-revert GIT_DIFF fails.
+    mgr_revert = _make_ai_state("revert_all", {"a.sql": ("select 1\n", "select 2\n")})
+    monkeypatch.setattr(
+        mgr_revert.shadow,
+        "diff_working_tree_with_drafts",
+        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+    )
+    with pytest.raises(ShadowGitError, match="diff output limit"):
+        mgr_revert.revert_all()
+    assert mgr_revert.mode == DiffMode.GIT_DIFF
+    assert mgr_revert.locked_ai_paths() == frozenset()
+    assert mgr_revert.is_locked("a.sql") is False
+
+    # 3. Final single-file accept_file releases ownership even if GIT_DIFF loading fails.
+    mgr_final = _make_ai_state("accept_final", {"a.sql": ("select 1\n", "select 2\n")})
+    monkeypatch.setattr(
+        mgr_final.shadow,
+        "diff_working_tree_with_drafts",
+        lambda *, drafts=None: (_ for _ in ()).throw(ShadowGitError("diff output limit")),
+    )
+    with pytest.raises(ShadowGitError, match="diff output limit"):
+        mgr_final.accept_file("a.sql")
+    assert mgr_final.mode == DiffMode.GIT_DIFF
+    assert mgr_final.locked_ai_paths() == frozenset()
+    assert mgr_final.is_locked("a.sql") is False
+
+    # 4. Partial accept_file unlocks the accepted file while keeping the remaining file locked.
+    mgr_partial = _make_ai_state(
+        "accept_partial",
+        {"a.sql": ("select 1\n", "select 2\n"), "b.sql": ("select 10\n", "select 20\n")},
+    )
+    monkeypatch.setattr(
+        mgr_partial.shadow,
+        "diff_ai_review",
+        lambda: (_ for _ in ()).throw(ShadowGitError("transient ai diff failure")),
+    )
+    with pytest.raises(ShadowGitError, match="transient ai diff failure"):
+        mgr_partial.accept_file("a.sql")
+    assert mgr_partial.mode == DiffMode.AI_REVIEW
+    assert mgr_partial.is_locked("a.sql") is False
+    assert mgr_partial.is_locked("b.sql") is True
+
+
+def test_nonblocking_refresh_test_fails_when_lock_is_held(tmp_path, monkeypatch):
+    """Meta-regression for Finding #5: restoring the coarse refresh lock must fail the nonblocking check."""
+    real_refresh = DiffStateManager.refresh
+
+    def blocking_refresh(self, *, drafts=None):
+        with self._lock:
+            return real_refresh(self, drafts=drafts)
+
+    monkeypatch.setattr(DiffStateManager, "refresh", blocking_refresh)
+    with pytest.raises(AssertionError):
+        _exercise_nonblocking_refresh(tmp_path, monkeypatch, wait_timeout=0.15)
 
 
 def test_dbt_docs_ownership_during_discovery_and_staging_cancellation(tmp_path, monkeypatch):
@@ -633,3 +863,195 @@ def test_update_check_deadline_accounts_for_startup_and_reaps_process_tree(tmp_p
     while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_alive(grandchild_pid)
+
+
+def test_static_gitignore_is_robust_and_excludes_secrets_and_local_data(tmp_path):
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    template = default_gitignore_text()
+    for expected_pattern in (
+        "target/",
+        "dbt_packages/",
+        "logs/",
+        ".env",
+        "!.env.example",
+        "profiles.yml",
+        "profiles.yaml",
+        "*.duckdb",
+        "*.sqlite3",
+        "*.parquet",
+        ".venv/",
+        "__pycache__/",
+        ".DS_Store",
+    ):
+        assert expected_pattern in template
+
+    ws = tmp_path / "analytics"
+    (ws / "models").mkdir(parents=True)
+    (ws / "target").mkdir()
+    (ws / "dbt_packages" / "pkg").mkdir(parents=True)
+    (ws / "logs").mkdir()
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    (ws / "__pycache__").mkdir()
+
+    (ws / "dbt_project.yml").write_text("name: demo\nmodel-paths: [models]\n", encoding="utf-8")
+    (ws / "models" / "stg_orders.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (ws / ".env.example").write_text("DB_HOST=localhost\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (ws / "profiles.yml").write_text("demo: {}\n", encoding="utf-8")
+    (ws / "profiles.yaml").write_text("demo: {}\n", encoding="utf-8")
+    (ws / "target" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    (ws / "dbt_packages" / "pkg" / "a.sql").write_text("select 1\n", encoding="utf-8")
+    (ws / "logs" / "dbt.log").write_text("log\n", encoding="utf-8")
+    (ws / "warehouse.duckdb").write_bytes(b"duck")
+    (ws / "local.sqlite3").write_bytes(b"sqlite")
+    (ws / "sample.parquet").write_bytes(b"PAR1")
+    (ws / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    (ws / "__pycache__" / "mod.pyc").write_bytes(b"\x00")
+    (ws / ".DS_Store").write_bytes(b"\x00")
+
+    result = initialize_git_repository(ws, initial_branch="main", create_initial_commit=True, create_gitignore=True)
+    assert result.created_gitignore is True
+    assert result.initial_commit is not None
+    assert (ws / ".gitignore").read_text(encoding="utf-8") == template
+
+    tracked = set(
+        subprocess.run([git, "ls-files"], cwd=ws, capture_output=True, text=True, check=True).stdout.splitlines()
+    )
+    assert {"dbt_project.yml", "models/stg_orders.sql", ".gitignore", ".env.example"} == tracked
+
+
+def test_problems_missing_git_link_runs_git_init_gitignore_and_initial_commit(tmp_path):
+    from textual.widgets import OptionList
+
+    from datapug.tui.app import DataPugApp
+    from datapug.tui.diff_view import InitGitScreen
+    from datapug.tui.problems import ProblemsPanel
+    from tests.test_dbt_analysis import feedback_ready
+    from tests.test_problem_row_controls import click_cell, visible_lines
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    home = tmp_path / "fresh_project"
+    (home / "models").mkdir(parents=True)
+    (home / "target").mkdir()
+    (home / "dbt_project.yml").write_text("name: fresh\nmodel-paths: [models]\n", encoding="utf-8")
+    (home / "models" / "stg_orders.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (home / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (home / "target" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    (home / "local.parquet").write_bytes(b"PAR1")
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
+        async with app.run_test(size=(145, 52)) as pilot:
+            app.open_dbt_file(str(home), "models/stg_orders.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            app.action_dbt_problems()
+            await pilot.pause(0.1)
+            listing = app.query_one("#dbt-problems-list", OptionList)
+            prompts = [str(listing.get_option_at_index(i).prompt) for i in range(listing.option_count)]
+            git_idx = next(i for i, p in enumerate(prompts) if "[Initialize Git]" in p)
+            assert "No Git repository" in prompts[git_idx]
+
+            # Clicking the row body (outside the link) opens the InitGitScreen dialog.
+            lines = visible_lines(listing, git_idx)
+            line, text = lines[0]
+            await click_cell(pilot, listing, line, 2)
+            await pilot.pause(0.1)
+            assert isinstance(app.screen, InitGitScreen)
+            await pilot.press("escape")
+            await pilot.pause(0.1)
+            assert not isinstance(app.screen, InitGitScreen)
+            assert not (home / ".git").exists()
+
+            # Clicking the [Initialize Git] link directly runs git init, writes static .gitignore, and commits.
+            app.action_dbt_problems()
+            await pilot.pause(0.1)
+            link_line, link_text = next(
+                (y, t) for y, t in visible_lines(listing, git_idx) if "[Initialize Git]" in t
+            )
+            await click_cell(pilot, listing, link_line, link_text.index("[Initialize Git]") + 2)
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+
+            assert (home / ".git").exists()
+            assert (home / ".gitignore").read_text(encoding="utf-8") == default_gitignore_text()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_real_git
+            assert mgr.shadow.head_commit() is not None
+
+            tracked = set(
+                subprocess.run([git, "ls-files"], cwd=home, capture_output=True, text=True, check=True)
+                .stdout.splitlines()
+            )
+            assert {"dbt_project.yml", "models/stg_orders.sql", ".gitignore"} == tracked
+
+            # Missing Git problem disappears from the Problems list after initialization.
+            panel = app.query_one(ProblemsPanel)
+            assert all("[Initialize Git]" not in str(listing.get_option_at_index(i).prompt)
+                       for i in range(listing.option_count))
+            assert not any(getattr(row, "kind", "") == "init-git" for row in panel.rows)
+
+    asyncio.run(scenario())
+
+
+def test_no_git_toast_link_runs_git_init_gitignore_and_initial_commit(tmp_path):
+    from textual.widgets._toast import Toast
+
+    from datapug.tui.app import DataPugApp
+    from tests.test_dbt_analysis import feedback_ready
+
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git required")
+
+    home = tmp_path / "toast_project"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: toast_demo\nmodel-paths: [models]\n", encoding="utf-8")
+    (home / "models" / "orders.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (home / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
+        async with app.run_test(size=(145, 52), notifications=True) as pilot:
+            app.open_dbt_file(str(home), "models/orders.sql")
+            await feedback_ready(app, pilot)
+            await pilot.pause(0.2)
+
+            toast = next(
+                w for w in app.screen.query(Toast) if "Initialize Git" in w.render().plain
+            )
+            area = toast.content_region
+            clicked = False
+            for y in range(area.height):
+                text = toast.render_line(y).text
+                if "Initialize Git" in text:
+                    col = text.index("Initialize Git") + 2
+                    await pilot.click(toast, offset=(area.x - toast.region.x + col, area.y - toast.region.y + y))
+                    clicked = True
+                    break
+            assert clicked
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+
+            assert (home / ".git").exists()
+            assert (home / ".gitignore").read_text(encoding="utf-8") == default_gitignore_text()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_real_git
+            assert mgr.shadow.head_commit() is not None
+            tracked = set(
+                subprocess.run([git, "ls-files"], cwd=home, capture_output=True, text=True, check=True)
+                .stdout.splitlines()
+            )
+            assert {"dbt_project.yml", "models/orders.sql", ".gitignore"} == tracked
+
+    asyncio.run(scenario())

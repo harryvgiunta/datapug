@@ -1,0 +1,64 @@
+# dbt build artifacts, packages & logs
+target/
+dbt_packages/
+dbt_modules/
+logs/
+partial_parse.msgpack
+.dbt/
+
+# Credentials, profiles & environment secrets
+.env
+.env.*
+!.env.example
+profiles.yml
+profiles.yaml
+.user.yml
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+service-account*.json
+
+# Local databases & analytical data files
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.parquet
+*.feather
+*.arrow
+
+# Python, virtual environments & tooling caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.sqlfluff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+*.egg-info/
+dist/
+build/
+
+# OS & editor metadata
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
