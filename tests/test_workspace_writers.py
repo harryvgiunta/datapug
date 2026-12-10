@@ -306,3 +306,14 @@ def test_changes_staged_during_move_recovery_never_republish_stale_path(tmp_path
         draft = pages[saved["document_id"]]
         assert len(pages) == 3 and "dbt_file" not in draft
         assert draft["document"] == "the latest keystroke"
+
+
+def test_folder_guard_rejects_new_linked_page_inside_deleted_folder(tmp_path):
+    first, other = _two_pages(tmp_path)
+    other.save_workspace(dbt_file={"project_dir": str(tmp_path), "path": "models/oops/new_model.sql", "revision": ""})
+    with pytest.raises(ValueError, match="changed in another workspace session"):
+        with first.guard_dbt_files(str(tmp_path), folders=("models/oops",)):
+            pytest.fail("a newly linked page inside the folder must block folder deletion")
+    # A linked page in a sibling folder with a shared prefix must not trigger the guard.
+    with first.guard_dbt_files(str(tmp_path), folders=("models/oop",)):
+        pass

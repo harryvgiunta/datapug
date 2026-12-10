@@ -33,7 +33,7 @@ from datapug.storage import MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
-from .dbt import DBTScreen
+from .dbt import DBTScreen, DbtFilesTree
 from .editing import DraftTextArea
 from .formatting_settings import FormattingSettings
 from .palette import CompletionTextArea, EditorPane, prompt
@@ -133,10 +133,17 @@ def binding_catalog() -> list[BindingEntry]:
     """Collect widget bindings organized by pane state scope."""
     from .ai import AIDiagnosticsScreen, AIPanel, DeleteOptionList
     from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot
+    from .diff_view import (
+        BranchCompareScreen,
+        DbtBuildSelectorScreen,
+        InitGitScreen,
+        LineageDiffPopup,
+        OrphanedReviewScreen,
+    )
     from .editor_tools import FindBar
     from .lineage_canvas import DagView, LineageCanvas
     from .lineage_inspector import DbtLineage
-    from .lineage_workspace import LineageActions
+    from .lineage_workspace import LineageAIPromptScreen, LineageActions, LineageCodePopup
     from .page_details import CopyPageScreen, PageDetails
     from .query_editor import QueryTextArea
     from .query_toolbar import QueryActions
@@ -166,6 +173,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Results", ResultsTable.BINDINGS),
         ("menus", "AI", AIPanel.BINDINGS),
         ("menus", "Page / Conversation lists", DeleteOptionList.BINDINGS),
+        ("menus", "dbt Files", DbtFilesTree.BINDINGS),
         ("menus", "Settings", SettingsScreen.BINDINGS),
         ("menus", "Actions menu", QueryActions.BINDINGS),
         ("menus", "Add source", AddSourceModal.BINDINGS),
@@ -178,6 +186,13 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "AI logs", AIDiagnosticsScreen.BINDINGS),
         ("menus", "Copy page", CopyPageScreen.BINDINGS),
         ("menus", "Lineage actions", LineageActions.BINDINGS),
+        ("menus", "Lineage AI prompt", LineageAIPromptScreen.BINDINGS),
+        ("menus", "Branch compare", BranchCompareScreen.BINDINGS),
+        ("menus", "dbt build selector", DbtBuildSelectorScreen.BINDINGS),
+        ("menus", "AI review recovery", OrphanedReviewScreen.BINDINGS),
+        ("menus", "Initialize Git", InitGitScreen.BINDINGS),
+        ("lineage", "Lineage code preview", LineageCodePopup.BINDINGS),
+        ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
         # 5. Global
         ("global", "Global", global_app_bindings),
         # Only what the framework still answers to: `IdeScreen` drops Textual's
@@ -764,7 +779,7 @@ class CompletionKeyScreen(ModalScreen[None]):
         catalog = binding_catalog()
         pane_gated_global = {"app_close_output", "app_close_result_tab"}
         non_modal_menu_groups = {"Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
-                                 "Page / Conversation lists"}
+                                 "Page / Conversation lists", "dbt Files"}
 
         def overlaps(other: BindingEntry) -> bool:
             if other.binding.id == self.binding_id:

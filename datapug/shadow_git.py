@@ -1,0 +1,1700 @@
+"""Invisible always-Git shadow ledger backed purely by Git plumbing.
+
+All snapshot, hunk accept/revert, and branch comparison operations run with an
+isolated ``GIT_INDEX_FILE`` (and an isolated bare ``GIT_DIR`` for non-Git
+workspaces). The user's real ``HEAD``, ``.git/index``, stash, working-tree
+branch, commit history, and Git hooks are never modified or invoked.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from difflib import unified_diff
+from functools import wraps
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+from threading import RLock, Timer
+import time
+from typing import Literal
+
+from datapug.storage import data_directory
+
+AI_BASE_REF = "refs/ide/ai-base"
+WORK_BASE_REF = "refs/ide/work-base"
+_GIT_TIMEOUT = 15.0
+_MAX_DIFF_BYTES = 8 * 1024 * 1024
+_MAX_BLOB_BYTES = 2 * 1024 * 1024
+_SHADOW_MAX_FILES = 2_000
+_SHADOW_SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "target", "logs", "dbt_packages",
+    "dbt_modules", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
+})
+_SHADOW_TRACK_EXTS = frozenset({
+    ".sql", ".yml", ".yaml", ".csv", ".md", ".py", ".json", ".toml", ".txt",
+})
+_HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+
+
+class ShadowGitError(RuntimeError):
+    """Safe, user-displayable error from the shadow Git engine."""
+
+
+DiffFileStatus = Literal["added", "modified", "deleted", "renamed"]
+DiffLineKind = Literal["context", "removed", "added"]
+
+
+@dataclass(frozen=True, slots=True)
+class DiffLine:
+    kind: DiffLineKind
+    text: str
+    old_lineno: int | None
+    new_lineno: int | None
+    no_newline: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DiffHunk:
+    index: int
+    header: str
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: tuple[DiffLine, ...]
+    raw_patch: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class FileDiff:
+    path: str
+    old_path: str
+    status: DiffFileStatus
+    hunks: tuple[DiffHunk, ...] = ()
+    binary: bool = False
+    externally_modified: bool = False
+
+    @property
+    def additions(self) -> int:
+        return sum(1 for hunk in self.hunks for line in hunk.lines if line.kind == "added")
+
+    @property
+    def deletions(self) -> int:
+        return sum(1 for hunk in self.hunks for line in hunk.lines if line.kind == "removed")
+
+
+@dataclass(frozen=True, slots=True)
+class TurnMetadata:
+    prompt: str = ""
+    turn_id: str = ""
+    timestamp: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanedReview:
+    commit: str
+    paths: tuple[str, ...]
+    prompt: str = ""
+    timestamp: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class GitInitResult:
+    root: Path
+    branch: str
+    initial_commit: str | None = None
+    created_gitignore: bool = False
+    used_fallback_author: bool = False
+
+
+_DEFAULT_DBT_GITIGNORE = (
+    "# dbt build artifacts & dependencies\n"
+    "target/\n"
+    "dbt_packages/\n"
+    "dbt_modules/\n"
+    "logs/\n"
+    "\n"
+    "# Local environments & secrets\n"
+    ".venv/\n"
+    "venv/\n"
+    "__pycache__/\n"
+    ".env\n"
+    ".env.*\n"
+    "profiles.yml\n"
+    ".user.yml\n"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RefComparison:
+    base_ref: str
+    target_ref: str
+    three_dot: bool
+    base_commit: str
+    target_commit: str
+    files: tuple[FileDiff, ...]
+    used_two_dot_fallback: bool = False
+
+    @property
+    def label(self) -> str:
+        dots = "..." if (self.three_dot and not self.used_two_dot_fallback) else ".."
+        return f"{self.base_ref}{dots}{self.target_ref}"
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    if not data:
+        return False
+    sample = data[:8192]
+    if b"\x00" in sample:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def _unquote_git_path(raw: bytes) -> str:
+    if len(raw) >= 2 and raw[:1] == b'"' and raw[-1:] == b'"':
+        inner = raw[1:-1]
+        out = bytearray()
+        i = 0
+        escapes = {
+            ord("a"): 7, ord("b"): 8, ord("f"): 12, ord("n"): 10,
+            ord("r"): 13, ord("t"): 9, ord("v"): 11, ord("\\"): ord("\\"), ord('"'): ord('"'),
+        }
+        while i < len(inner):
+            ch = inner[i]
+            if ch == ord("\\") and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+                if i + 3 < len(inner) and all(ord("0") <= inner[j] <= ord("7") for j in range(i + 1, i + 4)):
+                    out.append(int(inner[i + 1:i + 4], 8))
+                    i += 4
+                    continue
+            out.append(ch)
+            i += 1
+        return out.decode("utf-8", errors="surrogateescape")
+    return raw.decode("utf-8", errors="surrogateescape")
+
+
+def _strip_prefix(path_bytes: bytes, prefix: bytes) -> bytes:
+    if path_bytes.startswith(prefix):
+        return path_bytes[len(prefix):]
+    if path_bytes.startswith(b'"' + prefix) and path_bytes.endswith(b'"'):
+        return b'"' + path_bytes[1 + len(prefix):]
+    return path_bytes
+
+
+def _normalize_rel_path(path: str | Path) -> str:
+    raw = str(path).replace("\\", "/").strip()
+    if not raw or "\x00" in raw:
+        raise ShadowGitError("Invalid relative file path.")
+    parts = [part for part in raw.split("/") if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts):
+        raise ShadowGitError(f"Path escapes workspace boundary: {path!r}")
+    if Path(raw).is_absolute():
+        raise ShadowGitError(f"Expected workspace-relative path, got absolute path: {path!r}")
+    return "/".join(parts)
+
+
+def _shadow_cache_root(cache_dir: Path | None = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser().resolve() / "shadow-git"
+    if os.environ.get("DATAPUG_DATA_DIR"):
+        return data_directory().resolve() / "cache" / "shadow-git"
+    return Path.home() / ".cache" / "datapug" / "shadow-git"
+
+
+def _file_fingerprint(path: Path) -> dict[str, object] | None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    data = path.read_bytes()
+    return {
+        "exists": True,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "sha256": sha256(data).hexdigest(),
+    }
+
+
+def _build_single_hunk_patch(header_lines: list[bytes], hunk_lines: list[bytes]) -> bytes:
+    return b"".join(header_lines) + b"".join(hunk_lines)
+
+
+def parse_unified_diff(raw: bytes) -> list[FileDiff]:
+    """Parse ``git diff`` raw bytes into structured FileDiff and DiffHunk objects."""
+    if not raw:
+        return []
+    lines = raw.splitlines(keepends=True)
+    sections: list[list[bytes]] = []
+    current: list[bytes] = []
+    for line in lines:
+        if line.startswith(b"diff --git "):
+            if current:
+                sections.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        sections.append(current)
+
+    results: list[FileDiff] = []
+    for sec in sections:
+        diff_line = sec[0].rstrip(b"\r\n")
+        old_path = ""
+        new_path = ""
+        status: DiffFileStatus = "modified"
+        binary = False
+        file_header_for_patch: list[bytes] = [sec[0]]
+        minus_line: bytes | None = None
+        plus_line: bytes | None = None
+
+        hunk_starts: list[int] = []
+        for idx, line in enumerate(sec[1:], start=1):
+            stripped = line.rstrip(b"\r\n")
+            if stripped.startswith(b"@@ "):
+                hunk_starts.append(idx)
+            elif not hunk_starts:
+                if stripped.startswith(b"new file mode "):
+                    status = "added"
+                    file_header_for_patch.append(line)
+                elif stripped.startswith(b"deleted file mode "):
+                    status = "deleted"
+                    file_header_for_patch.append(line)
+                elif stripped.startswith(b"rename from "):
+                    status = "renamed"
+                    old_path = _unquote_git_path(stripped[len(b"rename from "):])
+                    file_header_for_patch.append(line)
+                elif stripped.startswith(b"rename to "):
+                    status = "renamed"
+                    new_path = _unquote_git_path(stripped[len(b"rename to "):])
+                    file_header_for_patch.append(line)
+                elif stripped.startswith(b"Binary files ") or stripped == b"GIT binary patch":
+                    binary = True
+                elif stripped.startswith(b"--- "):
+                    minus_line = line
+                    raw_old = stripped[4:]
+                    if raw_old != b"/dev/null" and not old_path:
+                        old_path = _unquote_git_path(_strip_prefix(raw_old, b"a/"))
+                elif stripped.startswith(b"+++ "):
+                    plus_line = line
+                    raw_new = stripped[4:]
+                    if raw_new != b"/dev/null" and not new_path:
+                        new_path = _unquote_git_path(_strip_prefix(raw_new, b"b/"))
+
+        if not old_path or not new_path:
+            # Parse fallback from ``diff --git a/... b/...`` header for binaries/empty files.
+            tail = diff_line[len(b"diff --git "):]
+            a_part, b_part = _split_diff_git_paths(tail)
+            if not old_path:
+                old_path = a_part
+            if not new_path:
+                new_path = b_part
+
+        if status == "added" and not old_path:
+            old_path = new_path
+        elif status == "deleted" and not new_path:
+            new_path = old_path
+
+        patch_prefix: list[bytes] = []
+        if minus_line is not None and plus_line is not None:
+            patch_prefix = [minus_line, plus_line]
+        else:
+            src_hdr = b"/dev/null" if status == "added" else f"a/{old_path}".encode("utf-8")
+            dst_hdr = b"/dev/null" if status == "deleted" else f"b/{new_path}".encode("utf-8")
+            patch_prefix = [b"--- " + src_hdr + b"\n", b"+++ " + dst_hdr + b"\n"]
+
+        hunks: list[DiffHunk] = []
+        if not binary and hunk_starts:
+            for hunk_idx, start_pos in enumerate(hunk_starts):
+                end_pos = hunk_starts[hunk_idx + 1] if hunk_idx + 1 < len(hunk_starts) else len(sec)
+                raw_hunk_lines = sec[start_pos:end_pos]
+                hdr_bytes = raw_hunk_lines[0].rstrip(b"\r\n")
+                match = _HUNK_HEADER.match(hdr_bytes)
+                if match is None:
+                    continue
+                old_start = int(match.group(1))
+                old_count = int(match.group(2)) if match.group(2) is not None else 1
+                new_start = int(match.group(3))
+                new_count = int(match.group(4)) if match.group(4) is not None else 1
+                header_text = hdr_bytes.decode("utf-8", errors="replace")
+
+                parsed_lines: list[DiffLine] = []
+                old_no = old_start
+                new_no = new_start
+                for body_line in raw_hunk_lines[1:]:
+                    if body_line.startswith(b"\\ No newline at end of file"):
+                        if parsed_lines:
+                            prev = parsed_lines[-1]
+                            parsed_lines[-1] = DiffLine(
+                                prev.kind, prev.text, prev.old_lineno, prev.new_lineno, no_newline=True
+                            )
+                        continue
+                    prefix = body_line[:1]
+                    content = body_line[1:].rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    if prefix == b" ":
+                        parsed_lines.append(DiffLine("context", content, old_no, new_no))
+                        old_no += 1
+                        new_no += 1
+                    elif prefix == b"-":
+                        parsed_lines.append(DiffLine("removed", content, old_no, None))
+                        old_no += 1
+                    elif prefix == b"+":
+                        parsed_lines.append(DiffLine("added", content, None, new_no))
+                        new_no += 1
+
+                raw_patch = _build_single_hunk_patch(patch_prefix, raw_hunk_lines)
+                hunks.append(
+                    DiffHunk(
+                        index=len(hunks),
+                        header=header_text,
+                        old_start=old_start,
+                        old_count=old_count,
+                        new_start=new_start,
+                        new_count=new_count,
+                        lines=tuple(parsed_lines),
+                        raw_patch=raw_patch,
+                    )
+                )
+
+        path = new_path or old_path
+        if path:
+            results.append(
+                FileDiff(
+                    path=path,
+                    old_path=old_path or path,
+                    status=status,
+                    hunks=tuple(hunks),
+                    binary=binary,
+                )
+            )
+    return results
+
+
+def _split_diff_git_paths(tail: bytes) -> tuple[str, str]:
+    # Handle quoted and unquoted ``a/<p> b/<p>`` pairs.
+    if tail.startswith(b'"'):
+        end = 1
+        while end < len(tail):
+            if tail[end] == ord("\\"):
+                end += 2
+                continue
+            if tail[end] == ord('"'):
+                end += 1
+                break
+            end += 1
+        first = _unquote_git_path(_strip_prefix(tail[:end], b"a/"))
+        second = _unquote_git_path(_strip_prefix(tail[end:].lstrip(b" "), b"b/"))
+        return first, second
+    marker = b" b/"
+    idx = tail.find(marker)
+    if idx >= 0:
+        first = _unquote_git_path(_strip_prefix(tail[:idx], b"a/"))
+        second = _unquote_git_path(tail[idx + len(marker):])
+        return first, second
+    parts = tail.split(b" ", 1)
+    if len(parts) == 2:
+        return _unquote_git_path(_strip_prefix(parts[0], b"a/")), _unquote_git_path(_strip_prefix(parts[1], b"b/"))
+    text = _unquote_git_path(_strip_prefix(tail, b"a/"))
+    return text, text
+
+
+def _added_file_diff(path: str, data: bytes, *, externally_modified: bool = False) -> FileDiff:
+    if _is_binary_bytes(data):
+        return FileDiff(path=path, old_path=path, status="added", hunks=(), binary=True,
+                        externally_modified=externally_modified)
+    if not data:
+        return FileDiff(path=path, old_path=path, status="added", hunks=(), binary=False,
+                        externally_modified=externally_modified)
+    raw_lines = data.splitlines(keepends=True)
+    count = len(raw_lines)
+    header = f"@@ -0,0 +1,{count} @@"
+    diff_lines: list[DiffLine] = []
+    patch_body: list[bytes] = [header.encode("utf-8") + b"\n"]
+    for i, raw_line in enumerate(raw_lines, start=1):
+        has_nl = raw_line.endswith((b"\n", b"\r"))
+        diff_lines.append(
+            DiffLine("added", raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"), None, i, no_newline=not has_nl)
+        )
+        patch_body.append(b"+" + raw_line + (b"" if has_nl else b"\n\\ No newline at end of file\n"))
+    raw_patch = b"".join([b"--- /dev/null\n", f"+++ b/{path}\n".encode("utf-8"), *patch_body])
+    hunk = DiffHunk(
+        index=0,
+        header=header,
+        old_start=0,
+        old_count=0,
+        new_start=1,
+        new_count=count,
+        lines=tuple(diff_lines),
+        raw_patch=raw_patch,
+    )
+    return FileDiff(path=path, old_path=path, status="added", hunks=(hunk,), binary=False,
+                    externally_modified=externally_modified)
+
+
+def _deleted_file_diff(path: str, data: bytes, *, externally_modified: bool = False) -> FileDiff:
+    if _is_binary_bytes(data):
+        return FileDiff(path=path, old_path=path, status="deleted", hunks=(), binary=True,
+                        externally_modified=externally_modified)
+    if not data:
+        return FileDiff(path=path, old_path=path, status="deleted", hunks=(), binary=False,
+                        externally_modified=externally_modified)
+    raw_lines = data.splitlines(keepends=True)
+    count = len(raw_lines)
+    header = f"@@ -1,{count} +0,0 @@"
+    diff_lines: list[DiffLine] = []
+    patch_body: list[bytes] = [header.encode("utf-8") + b"\n"]
+    for i, raw_line in enumerate(raw_lines, start=1):
+        has_nl = raw_line.endswith((b"\n", b"\r"))
+        diff_lines.append(
+            DiffLine("removed", raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"), i, None, no_newline=not has_nl)
+        )
+        patch_body.append(b"-" + raw_line + (b"" if has_nl else b"\n\\ No newline at end of file\n"))
+    raw_patch = b"".join([f"--- a/{path}\n".encode("utf-8"), b"+++ /dev/null\n", *patch_body])
+    hunk = DiffHunk(
+        index=0,
+        header=header,
+        old_start=1,
+        old_count=count,
+        new_start=0,
+        new_count=0,
+        lines=tuple(diff_lines),
+        raw_patch=raw_patch,
+    )
+    return FileDiff(path=path, old_path=path, status="deleted", hunks=(hunk,), binary=False,
+                    externally_modified=externally_modified)
+
+
+def build_text_file_diff(
+    path: str,
+    old_text: str | None,
+    new_text: str | None,
+    *,
+    repo_path: str = "",
+    externally_modified: bool = False,
+) -> FileDiff | None:
+    """Build a Git-compatible FileDiff in memory between two UTF-8 strings."""
+    old_norm = old_text.replace("\r\n", "\n").replace("\r", "\n") if old_text is not None else None
+    new_norm = new_text.replace("\r\n", "\n").replace("\r", "\n") if new_text is not None else None
+    if old_norm == new_norm:
+        return None
+    if old_norm is None and new_norm is not None:
+        return _added_file_diff(path, new_norm.encode("utf-8"), externally_modified=externally_modified)
+    if old_norm is not None and new_norm is None:
+        return _deleted_file_diff(path, old_norm.encode("utf-8"), externally_modified=externally_modified)
+    assert old_norm is not None and new_norm is not None
+    target_path = repo_path or path
+    old_lines = old_norm.splitlines(keepends=True)
+    new_lines = new_norm.splitlines(keepends=True)
+    diff_lines = list(
+        unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{target_path}",
+            tofile=f"b/{target_path}",
+            n=3,
+        )
+    )
+    if not diff_lines:
+        return None
+    normalized: list[str] = [f"diff --git a/{target_path} b/{target_path}\n"]
+    for ln in diff_lines:
+        if ln.startswith(("--- ", "+++ ", "@@ ")):
+            normalized.append(ln if ln.endswith("\n") else ln + "\n")
+        elif ln.endswith(("\n", "\r")):
+            normalized.append(ln)
+        else:
+            normalized.append(ln + "\n\\ No newline at end of file\n")
+    parsed = parse_unified_diff("".join(normalized).encode("utf-8"))
+    if not parsed:
+        return None
+    item = parsed[0]
+    return FileDiff(
+        path=path,
+        old_path=path,
+        status="modified",
+        hunks=item.hunks,
+        binary=item.binary,
+        externally_modified=externally_modified,
+    )
+
+
+def _synchronized(fn):
+    """Serialize ShadowGit operations sharing temp index/ref files across worker threads."""
+    @wraps(fn)
+    def wrapper(self: ShadowGit, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+class ShadowGit:
+    """Git-plumbing shadow ledger for one workspace (real Git or non-Git folder)."""
+
+    def __init__(self, workspace: str | Path, *, cache_dir: str | Path | None = None) -> None:
+        self._lock = RLock()
+        self.workspace = Path(workspace).expanduser().resolve()
+        if not self.workspace.is_dir():
+            raise ShadowGitError(f"Workspace directory does not exist: {self.workspace}")
+        executable = shutil.which("git")
+        if executable is None:
+            raise ShadowGitError("Git executable is not installed or not on PATH.")
+        self._git = executable
+        self._base_args = [
+            executable,
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "-c", "submodule.recurse=false",
+            "-c", "core.untrackedCache=false",
+            "-c", "gc.auto=0",
+            "-c", "maintenance.auto=false",
+            "-c", "core.autocrlf=false",
+            "-c", "core.safecrlf=false",
+            "-c", "core.quotepath=false",
+        ]
+        ws_hash = sha256(str(self.workspace).lower().encode("utf-8")).hexdigest()[:24]
+        self.state_dir = _shadow_cache_root(Path(cache_dir) if cache_dir is not None else None) / ws_hash
+        self.temp_index = self.state_dir / "ai-base.index"
+        self.read_index = self.state_dir / "read.index"
+        self.meta_path = self.state_dir / "meta.json"
+
+        detected = self._detect_real_repo()
+        if detected is not None:
+            self.is_real_git = True
+            self.work_tree, self.git_dir = detected
+            rel = self.workspace.relative_to(self.work_tree).as_posix()
+            self.project_prefix = "" if rel in {"", "."} else rel + "/"
+        else:
+            self.is_real_git = False
+            self.work_tree = self.workspace
+            self.git_dir = self.state_dir / "repo.git"
+            self.project_prefix = ""
+
+    def _clean_env(self, *, index_file: Path | None = None, include_repo_vars: bool = True) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_ALLOW_PROTOCOL="",
+            GIT_AUTHOR_NAME="DataPug Shadow",
+            GIT_AUTHOR_EMAIL="shadow@datapug.local",
+            GIT_COMMITTER_NAME="DataPug Shadow",
+            GIT_COMMITTER_EMAIL="shadow@datapug.local",
+        )
+        if include_repo_vars:
+            env["GIT_DIR"] = str(self.git_dir)
+            env["GIT_WORK_TREE"] = str(self.work_tree)
+            env["GIT_INDEX_FILE"] = str(index_file or self.temp_index)
+        return env
+
+    def _exec(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        stdin_bytes: bytes | None = None,
+        index_file: Path | None = None,
+        include_repo_vars: bool = True,
+        limit: int = _MAX_DIFF_BYTES,
+    ) -> tuple[int, bytes, bytes]:
+        env = self._clean_env(index_file=index_file, include_repo_vars=include_repo_vars)
+        try:
+            with subprocess.Popen(
+                [*self._base_args, *args],
+                cwd=cwd or self.work_tree,
+                env=env,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as proc:
+                timed_out = False
+
+                def _kill() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    proc.kill()
+
+                timer = Timer(_GIT_TIMEOUT, _kill)
+                timer.start()
+                try:
+                    out, err = proc.communicate(input=stdin_bytes)
+                finally:
+                    timer.cancel()
+                if timed_out:
+                    raise ShadowGitError("Shadow Git operation timed out.")
+                if len(out) > limit:
+                    raise ShadowGitError("Git output exceeded the safe memory limit.")
+                return proc.returncode, out, err
+        except ShadowGitError:
+            raise
+        except OSError as exc:
+            raise ShadowGitError(f"Could not execute Git plumbing command: {exc}") from exc
+
+    def _detect_real_repo(self) -> tuple[Path, Path] | None:
+        code, out, _ = self._exec(
+            "rev-parse", "--show-toplevel", "--absolute-git-dir",
+            cwd=self.workspace,
+            include_repo_vars=False,
+        )
+        if code != 0:
+            return None
+        lines = [line.decode("utf-8", errors="surrogateescape").strip() for line in out.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return None
+        work_tree = Path(lines[0]).resolve()
+        git_dir = Path(lines[1]).resolve()
+        if not self.workspace.is_relative_to(work_tree):
+            return None
+        return work_tree, git_dir
+
+    @_synchronized
+    def _ensure_shadow_repo(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if not self.is_real_git and not (self.git_dir / "HEAD").exists():
+            code, _, err = self._exec(
+                "init", "--bare", "--quiet", str(self.git_dir),
+                cwd=self.state_dir,
+                include_repo_vars=False,
+            )
+            if code != 0:
+                msg = err.decode("utf-8", errors="replace").strip()
+                raise ShadowGitError(f"Could not initialize bare shadow repository: {msg}")
+
+    def _to_repo_path(self, rel_path: str | Path) -> str:
+        norm = _normalize_rel_path(rel_path)
+        return self.project_prefix + norm
+
+    def _from_repo_path(self, repo_path: str) -> str | None:
+        if not self.project_prefix:
+            return repo_path
+        if repo_path.startswith(self.project_prefix):
+            return repo_path[len(self.project_prefix):]
+        return None
+
+    def _repo_file(self, repo_path: str) -> Path:
+        candidate = (self.work_tree / repo_path).resolve()
+        if not candidate.is_relative_to(self.work_tree):
+            raise ShadowGitError(f"Path escapes repository work tree: {repo_path!r}")
+        return candidate
+
+    def _resolve_ref(self, ref: str) -> str | None:
+        if not self.is_real_git and not (self.git_dir / "HEAD").exists():
+            return None
+        code, out, _ = self._exec("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", index_file=self.read_index)
+        if code != 0:
+            return None
+        return out.decode("ascii", errors="ignore").strip() or None
+
+    def ai_base_commit(self) -> str | None:
+        return self._resolve_ref(AI_BASE_REF)
+
+    def head_commit(self) -> str | None:
+        if not self.is_real_git:
+            return None
+        return self._resolve_ref("HEAD")
+
+    def work_base_commit(self) -> str | None:
+        if self.is_real_git:
+            return None
+        return self._resolve_ref(WORK_BASE_REF)
+
+    def _iter_shadow_project_files(self) -> list[str]:
+        """Collect bounded editable project files in a non-Git workspace."""
+        found: list[str] = []
+        root = self.work_tree
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SHADOW_SKIP_DIRS and not d.startswith(".")
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fp = Path(dirpath) / fname
+                if fp.suffix.lower() not in _SHADOW_TRACK_EXTS:
+                    continue
+                try:
+                    st = fp.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BLOB_BYTES:
+                    continue
+                rel = fp.relative_to(root).as_posix()
+                found.append(rel)
+                if len(found) >= _SHADOW_MAX_FILES:
+                    return found
+        return found
+
+    @_synchronized
+    def ensure_work_base(self, *, force: bool = False) -> str | None:
+        """Capture an invisible baseline in bare shadow ``repo.git`` for non-Git folders."""
+        if self.is_real_git:
+            return self.head_commit()
+        if not force:
+            existing = self.work_base_commit()
+            if existing is not None:
+                return existing
+        self._ensure_shadow_repo()
+        work_index = self.state_dir / "work-base.index"
+        work_index.unlink(missing_ok=True)
+        files = self._iter_shadow_project_files()
+        if files:
+            stdin_paths = ("\n".join(files) + "\n").encode("utf-8")
+            code, out, err = self._exec(
+                "hash-object", "-w", "--stdin-paths",
+                stdin_bytes=stdin_paths,
+                index_file=work_index,
+            )
+            if code != 0:
+                raise ShadowGitError(
+                    f"Could not snapshot non-Git workspace baseline: {err.decode('utf-8', errors='replace').strip()}"
+                )
+            oids = [line.decode("ascii").strip() for line in out.splitlines() if line.strip()]
+            if len(oids) == len(files):
+                index_entries = "".join(f"100644 blob {oid}\t{rel}\n" for oid, rel in zip(oids, files)).encode("utf-8")
+                code, _, err = self._exec(
+                    "update-index", "--index-info",
+                    stdin_bytes=index_entries,
+                    index_file=work_index,
+                )
+                if code != 0:
+                    raise ShadowGitError(
+                        f"Could not populate shadow baseline index: {err.decode('utf-8', errors='replace').strip()}"
+                    )
+        else:
+            self._exec("read-tree", "--empty", index_file=work_index)
+        code, tree_out, err = self._exec("write-tree", index_file=work_index)
+        work_index.unlink(missing_ok=True)
+        if code != 0:
+            raise ShadowGitError(f"Could not write shadow baseline tree: {err.decode('utf-8', errors='replace').strip()}")
+        tree_oid = tree_out.decode("ascii").strip()
+        code, commit_out, err = self._exec(
+            "commit-tree", tree_oid, "-m", "DataPug shadow workspace baseline",
+            index_file=self.read_index,
+        )
+        if code != 0:
+            raise ShadowGitError(f"Could not commit shadow baseline: {err.decode('utf-8', errors='replace').strip()}")
+        commit_oid = commit_out.decode("ascii").strip()
+        code, _, err = self._exec("update-ref", WORK_BASE_REF, commit_oid, index_file=self.read_index)
+        if code != 0:
+            raise ShadowGitError(f"Could not update {WORK_BASE_REF}: {err.decode('utf-8', errors='replace').strip()}")
+        return commit_oid
+
+    @_synchronized
+    def base_commit(self) -> str | None:
+        """Return ``HEAD`` in real Git repos, or ``refs/ide/work-base`` in non-Git folders."""
+        if self.is_real_git:
+            return self.head_commit()
+        return self.ensure_work_base()
+
+    def _read_meta(self) -> dict[str, object]:
+        if not self.meta_path.is_file():
+            return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
+        try:
+            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("workspace", str(self.workspace))
+                data.setdefault("tracked", {})
+                data.setdefault("turns", [])
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
+
+    def _write_meta(self, data: dict[str, object]) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_dir / "meta.json.tmp"
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.meta_path)
+
+    def _seed_temp_index(self) -> None:
+        self._ensure_shadow_repo()
+        real_index = self.git_dir / "index"
+        if self.is_real_git and real_index.is_file():
+            shutil.copyfile(real_index, self.temp_index)
+            return
+        self.temp_index.unlink(missing_ok=True)
+        head = self.head_commit()
+        if head:
+            self._exec("read-tree", head, index_file=self.temp_index)
+        else:
+            self._exec("read-tree", "--empty", index_file=self.temp_index)
+
+    def _is_tracked_in_index(self, repo_path: str, index_file: Path) -> bool:
+        code, out, _ = self._exec("ls-files", "--stage", "-z", "--", repo_path, index_file=index_file)
+        return code == 0 and bool(out.strip())
+
+    def _is_gitignored(self, repo_path: str) -> bool:
+        code, _, _ = self._exec("check-ignore", "-q", "--no-index", "--", repo_path, index_file=self.read_index)
+        return code == 0
+
+    def _hash_file_into_index(self, repo_path: str, index_file: Path, *, respect_gitignore: bool = True) -> bool:
+        """Hash one target path into temp index without touching .git/index.
+
+        Returns False if the path was skipped because it is ignored by .gitignore.
+        """
+        disk_path = self._repo_file(repo_path)
+        already_tracked = self._is_tracked_in_index(repo_path, index_file)
+        if respect_gitignore and not already_tracked and self._is_gitignored(repo_path):
+            return False
+        if disk_path.exists():
+            st = disk_path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            data = disk_path.read_bytes()
+            code, out, err = self._exec("hash-object", "-w", "--stdin", stdin_bytes=data, index_file=index_file)
+            if code != 0:
+                raise ShadowGitError(f"Could not hash {repo_path}: {err.decode('utf-8', errors='replace').strip()}")
+            oid = out.decode("ascii").strip()
+            mode = "100755" if (os.name != "nt" and bool(st.st_mode & 0o111)) else "100644"
+            code, _, err = self._exec(
+                "update-index", "--add", "--cacheinfo", f"{mode},{oid},{repo_path}",
+                index_file=index_file,
+            )
+            if code != 0:
+                raise ShadowGitError(
+                    f"Could not update shadow index for {repo_path}: {err.decode('utf-8', errors='replace').strip()}"
+                )
+            return True
+        # File does not exist before AI creates it: ensure it is absent in baseline tree.
+        if already_tracked:
+            self._exec("update-index", "--force-remove", "--", repo_path, index_file=index_file)
+        return True
+
+    def _commit_index_as_ai_base(self) -> str:
+        code, tree_out, err = self._exec("write-tree", index_file=self.temp_index)
+        if code != 0:
+            raise ShadowGitError(f"Could not write shadow tree: {err.decode('utf-8', errors='replace').strip()}")
+        tree_oid = tree_out.decode("ascii").strip()
+        head = self.head_commit()
+        cmd = ["commit-tree", tree_oid, "-m", "DataPug AI shadow baseline"]
+        if head:
+            cmd[2:2] = ["-p", head]
+        code, commit_out, err = self._exec(*cmd, index_file=self.temp_index)
+        if code != 0:
+            raise ShadowGitError(f"Could not commit shadow baseline: {err.decode('utf-8', errors='replace').strip()}")
+        commit_oid = commit_out.decode("ascii").strip()
+        code, _, err = self._exec("update-ref", AI_BASE_REF, commit_oid, index_file=self.temp_index)
+        if code != 0:
+            raise ShadowGitError(f"Could not update {AI_BASE_REF}: {err.decode('utf-8', errors='replace').strip()}")
+        return commit_oid
+
+    @_synchronized
+    def snapshot_before_ai(
+        self,
+        paths: list[str] | tuple[str, ...],
+        *,
+        prompt: str = "",
+        turn_id: str = "",
+        respect_gitignore: bool = True,
+    ) -> str:
+        """Capture pre-AI working-tree state for targeted paths into ``refs/ide/ai-base``.
+
+        - First turn: seeds temp index once from ``.git/index`` (or ``HEAD`` / empty),
+          hashes only targeted paths, and updates ``refs/ide/ai-base``.
+        - Follow-up turns while ``AI_REVIEW`` is active: keeps ``refs/ide/ai-base``
+          fixed for already-tracked paths, only adding newly targeted untouched paths,
+          and appends turn/prompt metadata in the sidecar JSON.
+        """
+        self._ensure_shadow_repo()
+        if not self.is_real_git:
+            self.ensure_work_base()
+        existing_base = self.ai_base_commit()
+        meta = self._read_meta()
+        tracked: dict[str, dict[str, object]] = dict(meta.get("tracked", {}))
+        turns: list[dict[str, object]] = list(meta.get("turns", []))
+
+        if existing_base is None:
+            self._seed_temp_index()
+            tracked = {}
+            turns = []
+        else:
+            # Ensure temp_index matches the current refs/ide/ai-base tree.
+            self._exec("read-tree", existing_base, index_file=self.temp_index)
+
+        now = time.time()
+        changed_index = existing_base is None
+        added_paths: list[str] = []
+        for raw_path in paths:
+            ws_rel = _normalize_rel_path(raw_path)
+            repo_rel = self._to_repo_path(ws_rel)
+            if ws_rel in tracked:
+                # Follow-up turn: keep original pre-AI baseline fixed!
+                continue
+            if not self._hash_file_into_index(repo_rel, self.temp_index, respect_gitignore=respect_gitignore):
+                continue
+            disk_path = self._repo_file(repo_rel)
+            tracked[ws_rel] = {
+                "repo_path": repo_rel,
+                "existed_before": disk_path.exists(),
+                "prompt": prompt,
+                "turn_id": turn_id,
+                "timestamp": now,
+                "post_ai": None,
+            }
+            changed_index = True
+            added_paths.append(ws_rel)
+
+        commit_oid = self._commit_index_as_ai_base() if changed_index else existing_base
+        assert commit_oid is not None
+        turns.append({
+            "turn_id": turn_id or f"turn-{len(turns) + 1}",
+            "prompt": prompt,
+            "paths": [_normalize_rel_path(p) for p in paths],
+            "timestamp": now,
+        })
+        meta["tracked"] = tracked
+        meta["turns"] = turns[-50:]
+        meta["commit"] = commit_oid
+        self._write_meta(meta)
+        return commit_oid
+
+    @_synchronized
+    def record_after_ai(self, paths: list[str] | tuple[str, ...]) -> None:
+        """Record on-disk mtime/size/sha256 fingerprints after AI finishes writing."""
+        if not self.ai_base_commit():
+            return
+        meta = self._read_meta()
+        tracked: dict[str, dict[str, object]] = dict(meta.get("tracked", {}))
+        for raw_path in paths:
+            ws_rel = _normalize_rel_path(raw_path)
+            entry = tracked.get(ws_rel)
+            if entry is None:
+                continue
+            repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
+            disk_path = self._repo_file(repo_rel)
+            entry["post_ai"] = _file_fingerprint(disk_path) or {"exists": False}
+            tracked[ws_rel] = entry
+        meta["tracked"] = tracked
+        self._write_meta(meta)
+
+    def has_active_ai_review(self) -> bool:
+        return self.ai_base_commit() is not None
+
+    def tracked_ai_paths(self) -> tuple[str, ...]:
+        if not self.has_active_ai_review():
+            return ()
+        meta = self._read_meta()
+        tracked = meta.get("tracked", {})
+        if isinstance(tracked, dict) and tracked:
+            return tuple(sorted(tracked.keys()))
+        # Crash fallback when refs/ide/ai-base exists without sidecar metadata.
+        return tuple(d.path for d in self._discover_ai_review_without_meta())
+
+    def turn_metadata(self, path: str) -> TurnMetadata:
+        ws_rel = _normalize_rel_path(path)
+        meta = self._read_meta()
+        tracked = meta.get("tracked", {})
+        if isinstance(tracked, dict) and ws_rel in tracked:
+            entry = tracked[ws_rel]
+            return TurnMetadata(
+                prompt=str(entry.get("prompt", "")),
+                turn_id=str(entry.get("turn_id", "")),
+                timestamp=float(entry.get("timestamp", 0.0) or 0.0),
+            )
+        turns = meta.get("turns", [])
+        if isinstance(turns, list) and turns:
+            last = turns[-1]
+            return TurnMetadata(
+                prompt=str(last.get("prompt", "")),
+                turn_id=str(last.get("turn_id", "")),
+                timestamp=float(last.get("timestamp", 0.0) or 0.0),
+            )
+        return TurnMetadata()
+
+    def _read_ref_blob(self, ref: str, repo_path: str) -> tuple[str, bytes] | None:
+        """Return ``(mode, raw_bytes)`` for a blob at ``ref:repo_path``, or None."""
+        code, entry, _ = self._exec("ls-tree", "-z", ref, "--", repo_path, index_file=self.read_index)
+        if code != 0 or not entry:
+            return None
+        info, _, _ = entry.partition(b"\t")
+        parts = info.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            return None
+        mode = parts[0].decode("ascii", errors="ignore")
+        oid = parts[2].decode("ascii", errors="ignore")
+        code, size_out, _ = self._exec("cat-file", "-s", oid, index_file=self.read_index)
+        if code != 0:
+            return None
+        if int(size_out.strip() or b"0") > _MAX_BLOB_BYTES:
+            raise ShadowGitError(f"Blob {repo_path} exceeds the 2 MiB limit.")
+        code, data, _ = self._exec("cat-file", "blob", oid, index_file=self.read_index, limit=_MAX_BLOB_BYTES)
+        if code != 0:
+            return None
+        return mode, data
+
+    @_synchronized
+    def show_ref_file(self, ref: str, path: str) -> str | None:
+        """Read UTF-8 text of ``path`` at ``ref`` purely from Git objects."""
+        repo_path = self._to_repo_path(path)
+        blob = self._read_ref_blob(ref, repo_path)
+        if blob is None:
+            return None
+        _, data = blob
+        if _is_binary_bytes(data):
+            return None
+        return data.decode("utf-8")
+
+    def _is_externally_modified(self, ws_rel: str, entry: dict[str, object]) -> bool:
+        recorded = entry.get("post_ai")
+        if not isinstance(recorded, dict):
+            return False
+        repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
+        disk_path = self._repo_file(repo_rel)
+        current = _file_fingerprint(disk_path) or {"exists": False}
+        if bool(recorded.get("exists")) != bool(current.get("exists")):
+            return True
+        if not current.get("exists"):
+            return False
+        if recorded.get("size") != current.get("size"):
+            return True
+        if recorded.get("sha256") != current.get("sha256"):
+            return True
+        return False
+
+    def _discover_ai_review_without_meta(self) -> list[FileDiff]:
+        base = self.ai_base_commit()
+        if base is None:
+            return []
+        self._exec("read-tree", base, index_file=self.read_index)
+        code, raw, _ = self._exec(
+            "diff", "--unified=3", "-M", "--no-color", "--no-ext-diff",
+            "--src-prefix=a/", "--dst-prefix=b/", base,
+            index_file=self.read_index,
+        )
+        if code != 0:
+            return []
+        diffs = []
+        for item in parse_unified_diff(raw):
+            ws_path = self._from_repo_path(item.path)
+            if ws_path is not None:
+                ws_old = self._from_repo_path(item.old_path) or ws_path
+                diffs.append(FileDiff(ws_path, ws_old, item.status, item.hunks, item.binary))
+        return diffs
+
+    @_synchronized
+    def diff_ai_review(self, path: str | None = None) -> list[FileDiff]:
+        """Return ``refs/ide/ai-base`` -> working tree diffs for tracked AI files."""
+        base = self.ai_base_commit()
+        if base is None:
+            return []
+        meta = self._read_meta()
+        tracked = meta.get("tracked", {})
+        if not isinstance(tracked, dict) or not tracked:
+            discovered = self._discover_ai_review_without_meta()
+            if path is not None:
+                target = _normalize_rel_path(path)
+                return [item for item in discovered if item.path == target]
+            return discovered
+
+        names = [_normalize_rel_path(path)] if path is not None else sorted(tracked.keys())
+        results: list[FileDiff] = []
+        for ws_rel in names:
+            entry = tracked.get(ws_rel)
+            if not isinstance(entry, dict):
+                continue
+            repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
+            ext_mod = self._is_externally_modified(ws_rel, entry)
+            base_blob = self._read_ref_blob(base, repo_rel)
+            base_bytes = base_blob[1] if base_blob is not None else None
+            disk_path = self._repo_file(repo_rel)
+            disk_bytes = disk_path.read_bytes() if (disk_path.exists() and disk_path.is_file()) else None
+
+            if base_bytes == disk_bytes:
+                continue
+            if base_bytes is None and disk_bytes is not None:
+                results.append(_added_file_diff(ws_rel, disk_bytes, externally_modified=ext_mod))
+                continue
+            if base_bytes is not None and disk_bytes is None:
+                results.append(_deleted_file_diff(ws_rel, base_bytes, externally_modified=ext_mod))
+                continue
+            assert base_bytes is not None and disk_bytes is not None
+            if _is_binary_bytes(base_bytes) or _is_binary_bytes(disk_bytes):
+                results.append(FileDiff(ws_rel, ws_rel, "modified", (), binary=True, externally_modified=ext_mod))
+                continue
+            # Use Git's own diff engine against refs/ide/ai-base (isolated temp index).
+            self._exec("read-tree", base, index_file=self.read_index)
+            code, raw, _ = self._exec(
+                "diff", "--unified=3", "--no-color", "--no-ext-diff",
+                "--src-prefix=a/", "--dst-prefix=b/", base, "--", repo_rel,
+                index_file=self.read_index,
+            )
+            if code != 0 or not raw:
+                continue
+            parsed = parse_unified_diff(raw)
+            for item in parsed:
+                results.append(
+                    FileDiff(
+                        path=ws_rel,
+                        old_path=ws_rel,
+                        status=item.status,
+                        hunks=item.hunks,
+                        binary=item.binary,
+                        externally_modified=ext_mod,
+                    )
+                )
+        return results
+
+    def _prune_resolved_ai_path(self, ws_rel: str) -> bool:
+        """Drop a path from tracked AI review if its diff vs ai-base is now empty.
+
+        Returns True if the entire AI review session is now empty and cleaned up.
+        """
+        meta = self._read_meta()
+        tracked = dict(meta.get("tracked", {}))
+        tracked.pop(ws_rel, None)
+        if not tracked:
+            self.accept_all()
+            return True
+        meta["tracked"] = tracked
+        self._write_meta(meta)
+        return False
+
+    @_synchronized
+    def accept_hunk(self, path: str, hunk_index: int) -> bool:
+        """Advance only ``hunk_index`` in ``refs/ide/ai-base``.
+
+        Returns True if the file now has zero unresolved AI hunks (unlocked).
+        """
+        ws_rel = _normalize_rel_path(path)
+        diffs = self.diff_ai_review(ws_rel)
+        if not diffs:
+            self._prune_resolved_ai_path(ws_rel)
+            return True
+        file_diff = diffs[0]
+        if file_diff.binary or file_diff.status in {"added", "deleted"} or len(file_diff.hunks) <= 1:
+            return self.accept_file(ws_rel)
+        if not 0 <= hunk_index < len(file_diff.hunks):
+            raise ShadowGitError(f"Hunk index {hunk_index} out of range for {ws_rel}.")
+
+        base = self.ai_base_commit()
+        assert base is not None
+        self._exec("read-tree", base, index_file=self.temp_index)
+        hunk = file_diff.hunks[hunk_index]
+        code, _, err = self._exec(
+            "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn",
+            stdin_bytes=hunk.raw_patch,
+            index_file=self.temp_index,
+        )
+        if code != 0:
+            msg = err.decode("utf-8", errors="replace").strip()
+            raise ShadowGitError(f"Could not accept hunk {hunk_index + 1} for {ws_rel}: {msg}")
+        self._commit_index_as_ai_base()
+        if not self.diff_ai_review(ws_rel):
+            self._prune_resolved_ai_path(ws_rel)
+            return True
+        return False
+
+    @_synchronized
+    def accept_file(self, path: str) -> bool:
+        """Accept all pending AI edits for ``path`` and advance its shadow baseline."""
+        ws_rel = _normalize_rel_path(path)
+        base = self.ai_base_commit()
+        if base is None:
+            return True
+        repo_rel = self._to_repo_path(ws_rel)
+        self._exec("read-tree", base, index_file=self.temp_index)
+        self._hash_file_into_index(repo_rel, self.temp_index, respect_gitignore=False)
+        self._commit_index_as_ai_base()
+        self._prune_resolved_ai_path(ws_rel)
+        return True
+
+    @_synchronized
+    def accept_all(self) -> None:
+        """Accept every pending AI change: delete ``refs/ide/ai-base`` and temp index."""
+        if self.ai_base_commit() is not None:
+            self._exec("update-ref", "-d", AI_BASE_REF, index_file=self.temp_index)
+        self.temp_index.unlink(missing_ok=True)
+        self.meta_path.unlink(missing_ok=True)
+
+    @_synchronized
+    def revert_hunk(self, path: str, hunk_index: int) -> bool:
+        """Reverse-apply one AI hunk via ``git apply -R --unidiff-zero``.
+
+        Returns True if the file now has zero unresolved AI hunks (unlocked).
+        """
+        ws_rel = _normalize_rel_path(path)
+        diffs = self.diff_ai_review(ws_rel)
+        if not diffs:
+            self._prune_resolved_ai_path(ws_rel)
+            return True
+        file_diff = diffs[0]
+        if file_diff.status in {"added", "deleted"} or file_diff.binary:
+            return self.revert_file(ws_rel)
+        if not 0 <= hunk_index < len(file_diff.hunks):
+            raise ShadowGitError(f"Hunk index {hunk_index} out of range for {ws_rel}.")
+
+        hunk = file_diff.hunks[hunk_index]
+        code, _, err = self._exec(
+            "apply", "-R", "--unidiff-zero", "--whitespace=nowarn",
+            stdin_bytes=hunk.raw_patch,
+            index_file=self.temp_index,
+        )
+        if code != 0:
+            msg = err.decode("utf-8", errors="replace").strip()
+            raise ShadowGitError(f"Could not revert hunk {hunk_index + 1} for {ws_rel}: {msg}")
+        self.record_after_ai([ws_rel])
+        if not self.diff_ai_review(ws_rel):
+            self._prune_resolved_ai_path(ws_rel)
+            return True
+        return False
+
+    @_synchronized
+    def revert_file(self, path: str) -> bool:
+        """Revert a single file back to its exact ``refs/ide/ai-base`` state."""
+        ws_rel = _normalize_rel_path(path)
+        base = self.ai_base_commit()
+        if base is None:
+            return True
+        repo_rel = self._to_repo_path(ws_rel)
+        disk_path = self._repo_file(repo_rel)
+        base_blob = self._read_ref_blob(base, repo_rel)
+        if base_blob is None:
+            # AI created a brand-new file that did not exist in ai-base -> delete from disk.
+            disk_path.unlink(missing_ok=True)
+        else:
+            mode, data = base_blob
+            disk_path.parent.mkdir(parents=True, exist_ok=True)
+            disk_path.write_bytes(data)
+            if os.name != "nt" and mode == "100755":
+                os.chmod(disk_path, 0o755)
+        self._prune_resolved_ai_path(ws_rel)
+        return True
+
+    @_synchronized
+    def revert_all(self) -> tuple[str, ...]:
+        """Revert every file tracked in ``AI_REVIEW`` back to ``refs/ide/ai-base``."""
+        paths = self.tracked_ai_paths()
+        for ws_rel in paths:
+            self.revert_file(ws_rel)
+        self.accept_all()
+        return paths
+
+    @_synchronized
+    def diff_working_tree(self, path: str | None = None) -> list[FileDiff]:
+        """Return native Git diff (``HEAD`` -> working tree) or shadow baseline diff for non-Git folders."""
+        base = self.head_commit() if self.is_real_git else self.ensure_work_base()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if base is not None:
+            self._exec("read-tree", base, index_file=self.read_index)
+        else:
+            self._exec("read-tree", "--empty", index_file=self.read_index)
+
+        results: list[FileDiff] = []
+        seen_paths: set[str] = set()
+        if base is not None:
+            args = [
+                "diff", "--unified=3", "-M", "--no-color", "--no-ext-diff",
+                "--src-prefix=a/", "--dst-prefix=b/",
+            ]
+            if path is not None:
+                args.extend(["--", self._to_repo_path(path)])
+            elif self.project_prefix:
+                args.extend(["--", self.project_prefix.rstrip("/")])
+            code, raw, _ = self._exec(*args, index_file=self.read_index)
+            if code == 0 and raw:
+                for item in parse_unified_diff(raw):
+                    ws_path = self._from_repo_path(item.path)
+                    if ws_path is None:
+                        continue
+                    ws_old = self._from_repo_path(item.old_path) or ws_path
+                    seen_paths.add(ws_path)
+                    results.append(FileDiff(ws_path, ws_old, item.status, item.hunks, item.binary))
+
+        # Include untracked non-ignored files as ``added`` so new files appear in GIT_DIFF too.
+        if self.is_real_git:
+            ls_args = ["ls-files", "--others", "--exclude-standard", "-z"]
+            if path is not None:
+                ls_args.extend(["--", self._to_repo_path(path)])
+            elif self.project_prefix:
+                ls_args.extend(["--", self.project_prefix.rstrip("/")])
+            code, untracked_raw, _ = self._exec(*ls_args, index_file=self.read_index)
+            if code == 0 and untracked_raw:
+                for entry in untracked_raw.split(b"\x00"):
+                    if not entry:
+                        continue
+                    repo_rel = entry.decode("utf-8", errors="surrogateescape")
+                    ws_rel = self._from_repo_path(repo_rel)
+                    if ws_rel is None or ws_rel in seen_paths:
+                        continue
+                    disk_path = self._repo_file(repo_rel)
+                    if disk_path.exists() and disk_path.is_file():
+                        if disk_path.stat().st_size > _MAX_BLOB_BYTES:
+                            results.append(FileDiff(ws_rel, ws_rel, "added", (), binary=True))
+                        else:
+                            results.append(_added_file_diff(ws_rel, disk_path.read_bytes()))
+                        seen_paths.add(ws_rel)
+        else:
+            # Non-Git folder: detect newly created editable project files absent from work-base in one ls-tree call.
+            base_paths: set[str] = set()
+            if base is not None:
+                code, tree_raw, _ = self._exec(
+                    "ls-tree", "-r", "--name-only", "-z", base,
+                    index_file=self.read_index,
+                )
+                if code == 0 and tree_raw:
+                    base_paths = {
+                        entry.decode("utf-8", errors="surrogateescape")
+                        for entry in tree_raw.split(b"\x00")
+                        if entry
+                    }
+            target_norm = _normalize_rel_path(path) if path is not None else None
+            for ws_rel in self._iter_shadow_project_files():
+                if ws_rel in seen_paths or ws_rel in base_paths:
+                    continue
+                if target_norm is not None and ws_rel != target_norm:
+                    continue
+                disk_path = self._repo_file(ws_rel)
+                if disk_path.exists() and disk_path.is_file():
+                    results.append(_added_file_diff(ws_rel, disk_path.read_bytes()))
+                    seen_paths.add(ws_rel)
+        return sorted(results, key=lambda d: d.path)
+
+    @_synchronized
+    def diff_working_tree_with_drafts(
+        self,
+        drafts: dict[str, str] | None = None,
+        path: str | None = None,
+    ) -> list[FileDiff]:
+        """Return ``HEAD`` (or shadow ``work-base``) -> working tree diffs overlaid with live drafts."""
+        base_diffs = {item.path: item for item in self.diff_working_tree(path=path)}
+        if not drafts:
+            return sorted(base_diffs.values(), key=lambda d: d.path)
+        base = self.base_commit()
+        for raw_path, live_text in drafts.items():
+            try:
+                ws_rel = _normalize_rel_path(raw_path)
+            except ShadowGitError:
+                continue
+            if path is not None and ws_rel != _normalize_rel_path(path):
+                continue
+            head_text = self.show_ref_file(base, ws_rel) if base else None
+            if head_text == live_text:
+                base_diffs.pop(ws_rel, None)
+                continue
+            repo_rel = self._to_repo_path(ws_rel)
+            draft_diff = build_text_file_diff(ws_rel, head_text, live_text, repo_path=repo_rel)
+            if draft_diff is not None:
+                base_diffs[ws_rel] = draft_diff
+            else:
+                base_diffs.pop(ws_rel, None)
+        return sorted(base_diffs.values(), key=lambda d: d.path)
+
+    @_synchronized
+    def revert_git_hunk(self, path: str, hunk_index: int) -> None:
+        """Reverse-apply one hunk from ``HEAD`` (or shadow baseline) -> working tree."""
+        ws_rel = _normalize_rel_path(path)
+        diffs = self.diff_working_tree(ws_rel)
+        if not diffs:
+            return
+        file_diff = diffs[0]
+        if file_diff.status == "added":
+            self._repo_file(self._to_repo_path(ws_rel)).unlink(missing_ok=True)
+            return
+        if file_diff.status == "deleted":
+            base = self.base_commit()
+            if base:
+                blob = self._read_ref_blob(base, self._to_repo_path(ws_rel))
+                if blob is not None:
+                    disk_path = self._repo_file(self._to_repo_path(ws_rel))
+                    disk_path.parent.mkdir(parents=True, exist_ok=True)
+                    disk_path.write_bytes(blob[1])
+            return
+        if not 0 <= hunk_index < len(file_diff.hunks):
+            raise ShadowGitError(f"Hunk index {hunk_index} out of range for {ws_rel}.")
+        hunk = file_diff.hunks[hunk_index]
+        code, _, err = self._exec(
+            "apply", "-R", "--unidiff-zero", "--whitespace=nowarn",
+            stdin_bytes=hunk.raw_patch,
+            index_file=self.read_index,
+        )
+        if code != 0:
+            raise ShadowGitError(
+                f"Could not revert Git hunk {hunk_index + 1} for {ws_rel}: {err.decode('utf-8', errors='replace').strip()}"
+            )
+
+    def _validate_ref(self, ref: str) -> str:
+        clean = ref.strip()
+        if not clean or clean.startswith("-") or "\x00" in clean or any(ord(c) < 32 for c in clean):
+            raise ShadowGitError(f"Invalid Git ref: {ref!r}")
+        commit = self._resolve_ref(clean)
+        if commit is None:
+            raise ShadowGitError(f"Git ref not found: {clean!r}")
+        return commit
+
+    def merge_base(self, base_ref: str, target_ref: str) -> str | None:
+        base_oid = self._validate_ref(base_ref)
+        target_oid = self._validate_ref(target_ref)
+        code, out, _ = self._exec("merge-base", base_oid, target_oid, index_file=self.read_index)
+        if code != 0:
+            return None
+        return out.decode("ascii", errors="ignore").strip() or None
+
+    @_synchronized
+    def diff_refs(self, base_ref: str, target_ref: str, *, three_dot: bool = True) -> RefComparison:
+        """Non-destructively compare two Git refs in memory (never checkout/stash)."""
+        if not self.is_real_git:
+            raise ShadowGitError("Branch Compare requires a Git repository.")
+        base_oid = self._validate_ref(base_ref)
+        target_oid = self._validate_ref(target_ref)
+        used_fallback = False
+        effective_base = base_oid
+        if three_dot:
+            mb = self.merge_base(base_ref, target_ref)
+            if mb is not None:
+                effective_base = mb
+            else:
+                used_fallback = True
+        range_spec = f"{base_ref}...{target_ref}" if (three_dot and not used_fallback) else f"{base_ref}..{target_ref}"
+        args = [
+            "diff", "--unified=3", "-M", "--no-color", "--no-ext-diff",
+            "--src-prefix=a/", "--dst-prefix=b/", range_spec,
+        ]
+        if self.project_prefix:
+            args.extend(["--", self.project_prefix.rstrip("/")])
+        code, raw, err = self._exec(*args, index_file=self.read_index)
+        if code != 0:
+            raise ShadowGitError(f"Could not compare {range_spec}: {err.decode('utf-8', errors='replace').strip()}")
+        files: list[FileDiff] = []
+        for item in parse_unified_diff(raw):
+            ws_path = self._from_repo_path(item.path)
+            if ws_path is None:
+                continue
+            ws_old = self._from_repo_path(item.old_path) or ws_path
+            files.append(FileDiff(ws_path, ws_old, item.status, item.hunks, item.binary))
+        return RefComparison(
+            base_ref=base_ref.strip(),
+            target_ref=target_ref.strip(),
+            three_dot=three_dot,
+            base_commit=effective_base,
+            target_commit=target_oid,
+            files=tuple(sorted(files, key=lambda d: d.path)),
+            used_two_dot_fallback=used_fallback,
+        )
+
+    @_synchronized
+    def list_refs(self) -> tuple[str, ...]:
+        """List local branches, remote branches, tags, and HEAD (read-only)."""
+        if not self.is_real_git:
+            return ()
+        code, out, _ = self._exec(
+            "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags",
+            index_file=self.read_index,
+        )
+        refs: list[str] = []
+        if self.head_commit() is not None:
+            refs.append("HEAD")
+        if code == 0 and out:
+            for line in out.decode("utf-8", errors="replace").splitlines():
+                name = line.strip()
+                if name and not name.endswith("/HEAD") and name not in refs:
+                    refs.append(name)
+        return tuple(refs)
+
+    @_synchronized
+    def default_branch(self) -> str:
+        """Detect the default comparison branch without touching the worktree."""
+        if not self.is_real_git:
+            return "HEAD"
+        code, out, _ = self._exec("symbolic-ref", "--short", "refs/remotes/origin/HEAD", index_file=self.read_index)
+        if code == 0 and out.strip():
+            ref = out.decode("utf-8", errors="replace").strip()
+            short = ref.split("/", 1)[-1]
+            if self._resolve_ref(short):
+                return short
+            if self._resolve_ref(ref):
+                return ref
+        for candidate in ("main", "master", "dev", "develop"):
+            if self._resolve_ref(candidate):
+                return candidate
+        return "HEAD"
+
+    @_synchronized
+    def detect_orphaned_review(self) -> OrphanedReview | None:
+        """Detect a leftover ``refs/ide/ai-base`` from a prior session/crash."""
+        commit = self.ai_base_commit()
+        if commit is None:
+            return None
+        diffs = self.diff_ai_review()
+        paths = tuple(d.path for d in diffs)
+        if not paths:
+            # Stale empty shadow ref with zero diffs: clean up quietly.
+            self.accept_all()
+            return None
+        meta = self._read_meta()
+        turns = meta.get("turns", [])
+        prompt = str(turns[-1].get("prompt", "")) if isinstance(turns, list) and turns else ""
+        timestamp = float(turns[-1].get("timestamp", 0.0) or 0.0) if isinstance(turns, list) and turns else 0.0
+        return OrphanedReview(commit=commit, paths=paths, prompt=prompt, timestamp=timestamp)
+
+    @_synchronized
+    def cleanup_temp_files(self) -> None:
+        """Remove scratch temp index files on normal exit without discarding active reviews."""
+        self.read_index.unlink(missing_ok=True)
+        if not self.has_active_ai_review():
+            self.temp_index.unlink(missing_ok=True)
+            self.meta_path.unlink(missing_ok=True)
+
+
+def _validate_branch_name(branch: str) -> str:
+    clean = branch.strip()
+    if (
+        not clean
+        or clean.startswith(("-", ".", "/"))
+        or clean.endswith((".", "/", ".lock"))
+        or ".." in clean
+        or "@{" in clean
+        or "//" in clean
+        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in clean)
+    ):
+        raise ShadowGitError(f"Invalid branch name: {branch!r}")
+    return clean
+
+
+def initialize_git_repository(
+    workspace: str | Path,
+    *,
+    initial_branch: str = "main",
+    create_initial_commit: bool = True,
+    create_gitignore: bool = True,
+) -> GitInitResult:
+    """Explicitly initialize a real Git repository in ``workspace``.
+
+    Only invoked when the user explicitly opts in via Initialize Git.
+    Catches missing ``git`` executables, permission errors, and Git command
+    failures and raises ``ShadowGitError`` with a user-facing message.
+    """
+    root = Path(workspace).expanduser().resolve()
+    if not root.is_dir():
+        raise ShadowGitError(f"Project directory does not exist: {root}")
+    branch = _validate_branch_name(initial_branch)
+    executable = shutil.which("git")
+    if executable is None:
+        raise ShadowGitError(
+            "Git is not installed or not on PATH. Install Git and restart DataPug to initialize a repository."
+        )
+
+    base_args = [
+        executable,
+        "--no-pager",
+        "--literal-pathspecs",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "submodule.recurse=false",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+    )
+
+    def _run(*args: str) -> tuple[int, str, str]:
+        try:
+            with subprocess.Popen(
+                [*base_args, *args],
+                cwd=root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as proc:
+                timed_out = False
+
+                def _kill() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    proc.kill()
+
+                timer = Timer(_GIT_TIMEOUT, _kill)
+                timer.start()
+                try:
+                    out, err = proc.communicate()
+                finally:
+                    timer.cancel()
+                if timed_out:
+                    raise ShadowGitError("Git command timed out while initializing repository.")
+                return (
+                    proc.returncode,
+                    out.decode("utf-8", errors="replace").strip(),
+                    err.decode("utf-8", errors="replace").strip(),
+                )
+        except ShadowGitError:
+            raise
+        except OSError as exc:
+            raise ShadowGitError(f"Could not execute Git: {exc}") from exc
+
+    # Refuse to nest or re-initialize an existing repository.
+    code, top, _ = _run("rev-parse", "--show-toplevel")
+    if code == 0 and top:
+        raise ShadowGitError(f"This project is already inside a Git repository ({top}).")
+
+    # Initialize the repository on the requested branch (supporting Git < 2.28 fallback).
+    code, _, err = _run("init", "-b", branch)
+    if code != 0:
+        if "unknown switch" in err.lower() or "usage:" in err.lower():
+            code, _, err = _run("init")
+            if code == 0:
+                code, _, err = _run("symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        if code != 0:
+            raise ShadowGitError(f"Could not initialize Git repository: {err or 'git init failed'}")
+
+    created_gitignore = False
+    gitignore_path = root / ".gitignore"
+    if create_gitignore and not gitignore_path.exists():
+        try:
+            gitignore_path.write_text(_DEFAULT_DBT_GITIGNORE, encoding="utf-8", newline="\n")
+            created_gitignore = True
+        except OSError as exc:
+            raise ShadowGitError(f"Initialized .git, but could not create .gitignore: {exc}") from exc
+
+    initial_commit: str | None = None
+    used_fallback_author = False
+    if create_initial_commit:
+        code, _, err = _run("add", "-A")
+        if code != 0:
+            raise ShadowGitError(f"Initialized .git, but could not stage project files: {err or 'git add failed'}")
+        name_code, name_val, _ = _run("config", "--get", "user.name")
+        email_code, email_val, _ = _run("config", "--get", "user.email")
+        commit_args: list[str] = []
+        if name_code != 0 or not name_val:
+            commit_args.extend(["-c", "user.name=DataPug User"])
+            used_fallback_author = True
+        if email_code != 0 or not email_val:
+            commit_args.extend(["-c", "user.email=user@datapug.local"])
+            used_fallback_author = True
+        commit_args.extend(["commit", "--allow-empty", "-m", "Initial commit"])
+        code, _, err = _run(*commit_args)
+        if code != 0:
+            raise ShadowGitError(f"Initialized .git, but could not create initial commit: {err or 'git commit failed'}")
+        hcode, hout, _ = _run("rev-parse", "HEAD")
+        if hcode == 0 and hout:
+            initial_commit = hout
+
+    return GitInitResult(
+        root=root,
+        branch=branch,
+        initial_commit=initial_commit,
+        created_gitignore=created_gitignore,
+        used_fallback_author=used_fallback_author,
+    )

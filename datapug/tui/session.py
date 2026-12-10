@@ -1128,13 +1128,13 @@ class Session:
             self._workspace_revision += 1
 
     @contextmanager
-    def guard_dbt_files(self, home: str, *paths: str) -> Iterator[None]:
+    def guard_dbt_files(self, home: str, *paths: str, folders: tuple[str, ...] = ()) -> Iterator[None]:
         """Serialize a reviewed file change and its nested save with other workspace writers."""
         with self._workspace_write_lock, ExitStack() as guard:
             with self._workspace_lock:
                 pages = self.workspace["pages"]
             try:
-                guard.enter_context(self._workspace.guard_project_files(home, paths, pages))
+                guard.enter_context(self._workspace.guard_project_files(home, paths, pages, folders=folders))
             except ValueError as exc:
                 raise DbtError(str(exc)) from None
             except OSError:

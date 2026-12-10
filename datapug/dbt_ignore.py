@@ -77,5 +77,17 @@ class DbtIgnore:
             return self._excluded_dir(path)
         return self._excluded_dir(path.parent) or self._git(path, False)
 
+    def match_directory(self, relative: str) -> bool:
+        path = _relative(relative)
+        if len(path.parts) > _MAX_DEPTH:
+            message = 'Ignore directory depth limit exceeded.'
+            if self.warn is None:
+                raise DbtError(message)
+            self.warn(message)
+            return True
+        if self._excluded_dir(path):
+            return True
+        return any(self._dbt.match_file(parent.as_posix() + '/') for parent in (path, *path.parents) if parent.parts)
+
     def match_file(self, relative: str) -> bool:
         return self.git_ignored(relative) or self._dbt.match_file(relative)

@@ -1295,16 +1295,32 @@ class WorkspaceStore(_JSONStore):
             raise ValueError("invalid workspace field type") from exc
 
     @contextmanager
-    def guard_project_files(self, home: str, paths: tuple[str, ...], pages: list[dict]):
+    def guard_project_files(self, home: str, paths: tuple[str, ...], pages: list[dict], *,
+                            folders: tuple[str, ...] = ()):
         """Exclude other publishers from endpoint approval through link publication."""
         if self.error:
             raise ValueError(self.error)
         root = Path(home)
         endpoints = {(root, Path(path)) for path in paths}
+        prefixes = tuple(Path(folder) for folder in folders)
+        folded_prefixes = tuple(Path(folder.casefold()) for folder in folders)
+
+        def matches(page):
+            endpoint = _endpoint(page)
+            if endpoint is None or endpoint[0] != root:
+                return False
+            if endpoint in endpoints:
+                return True
+            if not prefixes:
+                return False
+            rel = endpoint[1]
+            rel_folded = Path(rel.as_posix().casefold())
+            return (any(rel.is_relative_to(prefix) for prefix in prefixes)
+                    or any(rel_folded.is_relative_to(prefix) for prefix in folded_prefixes))
 
         def affected(inventory):
             return {p["id"]: (p["dbt_file"], p["document"], p.get("dbt_views"), p["source"], p["dialect"])
-                    for p in inventory if _endpoint(p) in endpoints}
+                    for p in inventory if matches(p)}
 
         with self._writer_lock():
             current = self._read()

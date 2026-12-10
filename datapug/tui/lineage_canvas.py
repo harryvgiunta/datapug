@@ -7,6 +7,7 @@ from heapq import nsmallest
 from itertools import islice
 from math import floor
 import re
+from types import MappingProxyType
 
 from rich.cells import cell_len
 from rich.segment import Segment
@@ -23,7 +24,8 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
-from datapug.lineage_layout import GraphLayout, NodeBox, layout_graph, route_edge
+from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
+from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 
 
 def _ellipsis(value: str, width: int) -> str:
@@ -251,22 +253,30 @@ class DagView(Widget, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
-                         'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test'}
+                         'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
+                         'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted'}
     DEFAULT_CSS = """
     DagView { height: 1fr; min-height: 3; background: $surface; }
     DagView .dag-card { color: $text; background: $surface; }
     DagView .dag-focus { color: $primary; text-style: bold; }
-    DagView .dag-muted { color: $text-muted; text-style: dim; }
-    DagView .dag-edge { color: $text-muted; }
-    DagView .dag-pred-edge { color: $success; text-style: bold; }
-    DagView .dag-succ-edge { color: $warning; text-style: bold; }
+    DagView .dag-muted { color: $text-muted 32%; text-style: dim; }
+    DagView .dag-edge { color: $text-muted 65%; }
+    DagView .dag-pred-edge { color: #4ade80; text-style: bold; }
+    DagView .dag-succ-edge { color: #fbbf24; text-style: bold; }
     DagView .dag-trace { color: $text; text-style: bold underline; }
-    DagView .dag-trace-edge { color: $primary; text-style: bold; }
+    DagView .dag-trace-edge { color: #38bdf8; text-style: bold; }
+    DagView:light .dag-pred-edge { color: #059669; text-style: bold; }
+    DagView:light .dag-succ-edge { color: #d97706; text-style: bold; }
+    DagView:light .dag-trace-edge { color: #0284c7; text-style: bold; }
     DagView .dag-source { color: $success; }
     DagView .dag-staging { color: $primary; }
     DagView .dag-intermediate { color: $secondary; }
     DagView .dag-mart { color: $warning; }
     DagView .dag-test { color: $warning; }
+    DagView .dag-diff-added { color: #22c55e; text-style: bold; }
+    DagView .dag-diff-modified { color: #f59e0b; text-style: bold; }
+    DagView .dag-diff-deleted { color: #ef4444; text-style: bold; }
+    DagView .dag-diff-impacted { color: #c084fc; text-style: bold; }
     """
     BINDINGS = [
         Binding('left,h', 'navigate(-1,0)', 'Upstream', show=False, id='lineage_nav_left'),
@@ -285,7 +295,7 @@ class DagView(Widget, can_focus=True):
         Binding('slash', 'search', 'Search', id='lineage_search'),
         Binding('enter', 'open(False)', 'Open', id='lineage_open'),
         Binding('shift+enter', 'open(True)', 'Open split', id='lineage_open_split'),
-        Binding('shift+f10', 'menu', 'Actions', id='lineage_menu'),
+        Binding('shift+f10,m', 'menu', 'Actions', id='lineage_menu'),
     ]
 
     def __init__(self, canvas: LineageCanvas) -> None:
@@ -297,6 +307,7 @@ class DagView(Widget, can_focus=True):
         self._frame: list[Strip] = []
         self._frame_key: tuple = ()
         self._drag: tuple[int, int] | None = None
+        self._drag_node = ''
         self._dragged = False
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
@@ -360,12 +371,24 @@ class DagView(Widget, can_focus=True):
     def action_fit(self) -> None:
         layout = self.canvas.graph_layout
         if layout and layout.boxes:
-            self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
-                                              (self.size.height - 2) / max(1, layout.height))))
-            self.camera_x = (layout.width - self.size.width / self.zoom) / 2
-            self.camera_y = (layout.height - self.size.height / self.zoom) / 2
-            if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
-                self.center_node(self.canvas.focused_key)
+            if self.canvas._box_offsets:
+                min_x = min(box.x for box in layout.boxes.values()) - 2.0
+                min_y = min(box.y for box in layout.boxes.values()) - 2.0
+                max_x = max(box.x + box.width for box in layout.boxes.values()) + 2.0
+                max_y = max(box.y + box.height for box in layout.boxes.values()) + 2.0
+                span_w, span_h = max(1.0, max_x - min_x), max(1.0, max_y - min_y)
+                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / span_w, (self.size.height - 2) / span_h)))
+                self.camera_x = min_x + (span_w - self.size.width / self.zoom) / 2
+                self.camera_y = min_y + (span_h - self.size.height / self.zoom) / 2
+                if span_w * self.zoom > self.size.width or span_h * self.zoom > self.size.height:
+                    self.center_node(self.canvas.focused_key)
+            else:
+                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
+                                                  (self.size.height - 2) / max(1, layout.height))))
+                self.camera_x = (layout.width - self.size.width / self.zoom) / 2
+                self.camera_y = (layout.height - self.size.height / self.zoom) / 2
+                if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
+                    self.center_node(self.canvas.focused_key)
             self.invalidate()
             self.canvas.update_status()
 
@@ -379,7 +402,10 @@ class DagView(Widget, can_focus=True):
                        if (source if horizontal > 0 else target) == key]
             if choices:
                 current = layout.boxes[key]
-                canvas.focus_node(min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item)))
+                target_key = min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item))
+                if canvas.trace is not None:
+                    canvas.clear_trace(center=False)
+                canvas.focus_node(target_key)
         elif key in canvas.effective_expanded and canvas.graph.node(key).columns:
             columns = canvas.graph.node(key).columns
             position = next((i for i, column in enumerate(columns) if column.name == canvas.selected_column),
@@ -392,7 +418,10 @@ class DagView(Widget, can_focus=True):
             self.invalidate()
         else:
             siblings = layout.ranks[layout.boxes[key].rank]
-            canvas.focus_node(siblings[(siblings.index(key) + vertical) % len(siblings)])
+            target_key = siblings[(siblings.index(key) + vertical) % len(siblings)]
+            if target_key != key and canvas.trace is not None:
+                canvas.clear_trace(center=False)
+            canvas.focus_node(target_key)
 
     def action_columns(self) -> None:
         self.canvas.toggle_columns()
@@ -417,34 +446,79 @@ class DagView(Widget, can_focus=True):
         if self.canvas.graph and self.canvas.focused_key:
             self.canvas.post_message(LineageCanvas.OpenNode(self.canvas.focused_key, split))
 
-    def action_menu(self) -> None:
+    def action_menu(self, anchor: tuple[int, int] | None = None) -> None:
         if self.canvas.graph and self.canvas.focused_key:
-            self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu'))
+            self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu', anchor))
 
     def action_close(self) -> None:
         self.canvas.action_close()
 
-    def _hit(self, x: float, y: float) -> tuple[str, str]:
+    def menu_screen_offset(self, key: str) -> tuple[int, int] | None:
+        layout = self.canvas.graph_layout
+        if not layout or key not in layout.boxes:
+            return None
+        box = layout.boxes[key]
+        left, top, width, height = self._screen_box(box)
+        if height < 3:
+            return (left + width - 1, top) if width >= 8 else None
+        if width < 10:
+            return None
+        row = top if key in self.canvas.effective_expanded else self._port_row(box, 1.5)
+        return left + width - 3, row
+
+    def _hit_detail(self, x: float, y: float) -> tuple[str, str, bool]:
         layout, graph = self.canvas.graph_layout, self.canvas.graph
         if not layout or not graph:
-            return '', ''
+            return '', '', False
         for key in reversed(self.rendered_nodes):
             box = layout.boxes[key]
             left, top, width, height = self._screen_box(box)
             if left <= x < left + width and top <= y < top + height:
+                if height < 3:
+                    if width >= 8 and y == top and left + width - 2 <= x < left + width:
+                        return key, '', True
+                    return key, '', False
+                expanded = key in self.canvas.effective_expanded
+                menu_row = top if expanded else self._port_row(box, 1.5)
+                if width >= 10 and y == menu_row and left + width - 4 <= x < left + width - 1:
+                    return key, '', True
                 columns = graph.node(key).columns
-                if key in self.canvas.effective_expanded and self.zoom >= 0.8 and top < y < top + height - 1:
+                if expanded and self.zoom >= 0.8 and top < y < top + height - 1:
                     for position in reversed(range(len(columns))):
                         row = self._port_row(box, position + 1.5)
                         if row == y:
-                            return key, columns[position].name
-                return key, ''
-        return '', ''
+                            return key, columns[position].name, False
+                return key, '', False
+        return '', '', False
+
+    def _hit(self, x: float, y: float) -> tuple[str, str]:
+        key, column, _ = self._hit_detail(x, y)
+        return key, column
+
+    def _reset_drag(self) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self._drag_node = ''
+            self.release_mouse()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button == 1:
             self.focus()
+            if event.ctrl:
+                self._drag = None
+                self._drag_node = ''
+                self._dragged = False
+                event.stop()
+                return
+            key, _, menu_hit = self._hit_detail(event.x, event.y)
+            if menu_hit:
+                self._drag = None
+                self._drag_node = ''
+                self._dragged = False
+                event.stop()
+                return
             self._drag = event.screen_x, event.screen_y
+            self._drag_node = key
             self._dragged = False
             self.capture_mouse()
             event.stop()
@@ -453,14 +527,22 @@ class DagView(Widget, can_focus=True):
         if self._drag is not None:
             dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
             if dx or dy:
+                if not self._dragged and self._drag_node:
+                    self.canvas.focus_node(self._drag_node, center=False)
                 self._dragged = True
-                self.action_pan(-dx, -dy)
+                if self._drag_node:
+                    self.canvas.move_node(self._drag_node, dx / self.zoom, dy / self.zoom)
+                else:
+                    self.action_pan(-dx, -dy)
                 self._drag = event.screen_x, event.screen_y
             event.stop()
             return
-        key, column = self._hit(event.x, event.y)
+        key, column, menu_hit = self._hit_detail(event.x, event.y)
         if key and self.canvas.graph:
             node = self.canvas.graph.node(key)
+            if menu_hit:
+                self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
+                return
             detail = node.full_name
             if column:
                 field = next(field for field in node.columns if field.name == column)
@@ -470,26 +552,45 @@ class DagView(Widget, can_focus=True):
                 detail += ''.join(f'\n{edge.transformation or "Unknown transformation"}' +
                                   (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
             detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
+            impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            if impact is not None and impact.status != NodeDiffStatus.UNCHANGED:
+                status_text = impact.status.value.replace('_', ' ').title()
+                if impact.file_diff is not None and not impact.file_diff.binary:
+                    status_text += f' (+{impact.file_diff.additions} -{impact.file_diff.deletions})'
+                if impact.impacted_by:
+                    status_text += ' · via ' + ', '.join(impact.impacted_by)
+                detail += f'\nDiff: {status_text}'
+            detail += '\nDrag to move · Ctrl+click to open · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
             self.tooltip = None
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if self._drag is not None:
-            self._drag = None
-            self.release_mouse()
+            self._reset_drag()
             event.stop()
+
+    def on_mouse_release(self) -> None:
+        self._reset_drag()
+
+    def on_hide(self) -> None:
+        self._reset_drag()
+
+    def on_unmount(self) -> None:
+        self._reset_drag()
 
     def on_click(self, event: events.Click) -> None:
         if self._dragged:
             self._dragged = False
             event.stop()
             return
-        key, column = self._hit(event.x, event.y)
+        key, column, menu_hit = self._hit_detail(event.x, event.y)
         if key:
             self.canvas.focus_node(key, center=False)
-            if event.button == 3:
-                self.action_menu()
+            if event.button == 3 or (event.button == 1 and menu_hit and not event.ctrl):
+                self.action_menu((event.screen_x, event.screen_y))
+            elif event.button == 1 and event.ctrl:
+                self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
             elif event.button == 1 and self.canvas.trace is not None:
@@ -520,7 +621,8 @@ class DagView(Widget, can_focus=True):
     def render_line(self, y: int) -> Strip:
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
         frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
-                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace)
+                     self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
+                     self.canvas._layout_revision, id(self.canvas.impact_report))
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -582,14 +684,39 @@ class DagView(Widget, can_focus=True):
 
         trace = self.canvas.trace
         focused = self.canvas.focused_key
-        has_focus = bool(not trace and focused)
-        edge_style = self.get_component_rich_style('dag-muted' if (trace or has_focus) else 'dag-edge')
+        active_trace = bool(trace and trace.edges)
+        has_focus = bool(not active_trace and focused)
+        ancestors: set[str] = set()
+        descendants: set[str] = set()
+        if has_focus:
+            up: dict[str, list[str]] = {}
+            down: dict[str, list[str]] = {}
+            for src, dst in layout.edges:
+                up.setdefault(dst, []).append(src)
+                down.setdefault(src, []).append(dst)
+            pending = list(up.get(focused, ()))
+            while pending:
+                node_key = pending.pop()
+                if node_key not in ancestors:
+                    ancestors.add(node_key)
+                    pending.extend(up.get(node_key, ()))
+            pending = list(down.get(focused, ()))
+            while pending:
+                node_key = pending.pop()
+                if node_key not in descendants:
+                    descendants.add(node_key)
+                    pending.extend(down.get(node_key, ()))
+        up_nodes = ancestors | {focused} if has_focus else set()
+        down_nodes = descendants | {focused} if has_focus else set()
+
+        edge_style = self.get_component_rich_style('dag-muted' if (active_trace or has_focus) else 'dag-edge')
         trace_style = self.get_component_rich_style('dag-trace')
         trace_edge_style = self.get_component_rich_style('dag-trace-edge')
         pred_edge_style = self.get_component_rich_style('dag-pred-edge')
         succ_edge_style = self.get_component_rich_style('dag-succ-edge')
         right, bottom = self.screen_to_world(width, height)
-        highlighted_routes: list[tuple[tuple, Style]] = []
+        transitive_routes: list[tuple[tuple, Style]] = []
+        direct_routes: list[tuple[tuple, Style]] = []
 
         def draw_route(cubics: tuple, route_style: Style) -> None:
             visible = False
@@ -603,22 +730,27 @@ class DagView(Widget, can_focus=True):
                 self.canvas._routes, self.canvas._route_bounds):
             if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
                 continue
-            highlight_style: Style | None = None
-            if trace:
+            if active_trace:
                 if traced:
-                    highlight_style = trace_edge_style
+                    direct_routes.append((cubics, trace_edge_style))
+                else:
+                    draw_route(cubics, edge_style)
             elif has_focus:
-                if source == focused and target == focused:
-                    highlight_style = trace_edge_style
-                elif target == focused:
-                    highlight_style = pred_edge_style
-                elif source == focused:
-                    highlight_style = succ_edge_style
-            if highlight_style is not None:
-                highlighted_routes.append((cubics, highlight_style))
+                is_pred = source in ancestors and target in up_nodes
+                is_succ = source in down_nodes and target in descendants
+                if is_pred and is_succ:
+                    direct_routes.append((cubics, trace_edge_style))
+                elif is_pred:
+                    (direct_routes if target == focused else transitive_routes).append((cubics, pred_edge_style))
+                elif is_succ:
+                    (direct_routes if source == focused else transitive_routes).append((cubics, succ_edge_style))
+                else:
+                    draw_route(cubics, edge_style)
             else:
                 draw_route(cubics, edge_style)
-        for cubics, route_style in highlighted_routes:
+        for cubics, route_style in transitive_routes:
+            draw_route(cubics, route_style)
+        for cubics, route_style in direct_routes:
             draw_route(cubics, route_style)
         for (x, y), (mask, style) in dots.items():
             chars[y][x], styles[y][x] = chr(0x2800 + mask), style
@@ -626,7 +758,7 @@ class DagView(Widget, can_focus=True):
         rendered = []
         bottom = self.camera_y + height / self.zoom
         end = bisect_right(self.canvas._node_tops, bottom)
-        traced_keys = {key for key, _ in trace.columns} if trace else set()
+        traced_keys = {key for key, _ in trace.columns} if active_trace and trace else set()
         for key in islice(self.canvas._node_order, end):
             box = layout.boxes[key]
             x, y, w, h = self._screen_box(box)
@@ -634,65 +766,121 @@ class DagView(Widget, can_focus=True):
                 continue
             rendered.append(key)
             node = graph.node(key)
-            muted = bool(trace and key not in traced_keys)
+            muted = bool(active_trace and key not in traced_keys)
             style = self.get_component_rich_style('dag-muted') if muted else base
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
+            impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
+            diff_accent = None
+            if impact is not None and not muted:
+                diff_cls = {
+                    NodeDiffStatus.ADDED: 'dag-diff-added',
+                    NodeDiffStatus.MODIFIED: 'dag-diff-modified',
+                    NodeDiffStatus.DELETED: 'dag-diff-deleted',
+                    NodeDiffStatus.DOWNSTREAM_IMPACTED: 'dag-diff-impacted',
+                }.get(impact.status)
+                if diff_cls:
+                    diff_accent = self.get_component_rich_style(diff_cls)
+                    accent = diff_accent
             if muted:
                 accent = style
             if key == self.canvas.focused_key:
                 accent = self.get_component_rich_style('dag-focus')
             for row in range(max(0, y), min(height, y + h)):
                 text(x, row, ' ' * w, style, w)
-            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '')
-            label = node.display_name + marks
+            impact_prefix = f'{impact.badge} ' if (impact is not None and impact.badge) else ''
+            col_warn = ' !COL' if (impact is not None and impact.has_breaking_column_change) else ''
+            marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + col_warn
+            display_head = impact_prefix + node.display_name
+            label = display_head + marks
             if h < 3:
-                text(x, y, _ellipsis(label, w), accent, w)
+                if w >= 8:
+                    text(x, y, _ellipsis(label, w - 2), diff_accent or accent, w - 2)
+                    text(x + w - 1, y, '⋮', accent, 1)
+                else:
+                    text(x, y, _ellipsis(label, w), diff_accent or accent, w)
                 continue
             badge = layer_badge(node.layer)
             expanded = key in self.canvas.effective_expanded
             if expanded:
                 # Columns ON: draw a border around the columns, labeled on the top border as the table.
-                border_avail = max(0, w - 5)
-                name_floor = min(cell_len(node.display_name), max(10, border_avail // 2))
+                has_menu = w >= 10
+                border_avail = max(0, w - (8 if has_menu else 5))
+                name_floor = min(cell_len(display_head), max(10, border_avail // 2))
                 shown_marks = marks if border_avail - cell_len(marks) >= name_floor else ''
-                title = _ellipsis(node.display_name, max(0, border_avail - cell_len(shown_marks))) + shown_marks
+                title = _ellipsis(display_head, max(0, border_avail - cell_len(shown_marks))) + shown_marks
                 if cell_len(label) + cell_len(badge) + 1 <= border_avail:
                     title = label + ' ' + badge
-                if title and w >= 6:
+                if title and w >= 10:
+                    fill = max(0, w - 8 - cell_len(title))
+                    top_bar = '╭─ ' + title + ' ' + '─' * fill + ' ⋮ ╮'
+                elif title and w >= 6:
                     fill = max(0, w - 5 - cell_len(title))
                     top_bar = '╭─ ' + title + ' ' + '─' * fill + '╮'
                 else:
                     top_bar = '╭' + '─' * max(0, w - 2) + '╮'
                 text(x, y, top_bar, accent, w)
             else:
-                text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
+                status_tag = {
+                    NodeDiffStatus.ADDED: 'ADDED',
+                    NodeDiffStatus.MODIFIED: 'MODIFIED',
+                    NodeDiffStatus.DELETED: 'DELETED',
+                    NodeDiffStatus.DOWNSTREAM_IMPACTED: 'IMPACTED',
+                }.get(impact.status, '') if impact is not None else ''
+                if status_tag and w >= cell_len(status_tag) + 6:
+                    fill = max(0, w - 5 - cell_len(status_tag))
+                    text(x, y, '╭─ ', accent, 3)
+                    text(x + 3, y, status_tag, diff_accent or accent, cell_len(status_tag))
+                    text(x + 3 + cell_len(status_tag), y, ' ' + '─' * fill + '╮', accent, fill + 2)
+                else:
+                    text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
             text(x, y + h - 1, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
             for row in range(max(0, y + 1), min(height, y + h - 1)):
                 text(x, row, '│', accent, 1)
                 text(x + w - 1, row, '│', accent, 1)
             available = max(0, w - 4)
             if not expanded:
-                # Columns OFF: render just the compact table card.
-                name_floor = min(cell_len(node.display_name), max(12, available // 2))
-                shown_marks = marks if available - cell_len(marks) >= name_floor else ''
-                title = _ellipsis(node.display_name, max(0, available - cell_len(shown_marks))) + shown_marks
-                if cell_len(label) + cell_len(badge) + 1 <= available:
+                # Columns OFF: render just the compact table card with a clickable menu trigger.
+                has_menu = w >= 10
+                title_avail = max(0, available - 2) if has_menu else available
+                name_floor = min(cell_len(display_head), max(12, title_avail // 2))
+                shown_marks = marks if title_avail - cell_len(marks) >= name_floor else ''
+                title = _ellipsis(display_head, max(0, title_avail - cell_len(shown_marks))) + shown_marks
+                if cell_len(label) + cell_len(badge) + 1 <= title_avail:
                     title = label + ' ' + badge
                 header = self._port_row(box, 1.5)
-                text(x + 2, header, title, accent, available)
+                text(x + 2, header, title, accent, title_avail)
+                if has_menu:
+                    text(x + w - 3, header, '⋮', accent, 1)
             elif self.zoom >= 0.8:
                 if node.columns:
+                    col_diff_map = (
+                        {c.name.casefold(): c for c in impact.column_diffs}
+                        if impact is not None and impact.column_diffs
+                        else {}
+                    )
                     for position, column in enumerate(node.columns):
                         row = self._port_row(box, position + 1.5)
                         if row <= y or row >= y + h - 1:
                             continue
                         selected = key == self.canvas.focused_key and column.name == self.canvas.selected_column
                         active = trace and (key, column.name) in trace.columns
+                        cdiff = col_diff_map.get(column.name.casefold())
+                        prefix = ''
                         column_style = trace_style if active or selected else style
+                        if cdiff is not None and not (active or selected):
+                            if cdiff.status == 'added':
+                                prefix = '+ '
+                                column_style = self.get_component_rich_style('dag-diff-added')
+                            elif cdiff.status in {'removed', 'renamed'}:
+                                prefix = '- ' if cdiff.status == 'removed' else '~ '
+                                column_style = self.get_component_rich_style('dag-diff-deleted')
+                            elif cdiff.status in {'type_changed', 'docs_or_tests_changed'}:
+                                prefix = '~ '
+                                column_style = self.get_component_rich_style('dag-diff-modified')
                         suffix = compact_type(column.type)
                         name_width = max(0, available - cell_len(suffix) - 1)
-                        value = _ellipsis(column.name, name_width)
+                        value = _ellipsis(prefix + column.name, name_width)
                         value += ' ' * max(1, available - cell_len(value) - cell_len(suffix)) + suffix
                         text(x + 2, row, value, column_style, available)
                 elif y + 1 < y + h - 1:
@@ -718,10 +906,30 @@ class LineageCanvas(Vertical):
     DEFAULT_CSS = """
     LineageCanvas { height: 1fr; min-width: 0; }
     #lineage-toolbar { height: 3; overflow-x: auto; }
-    #lineage-selector { width: 30; min-width: 18; }
+    #lineage-selector { width: 24; min-width: 16; }
     #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
     #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
     #lineage-selector-results { height: auto; max-height: 8; }
+    #lineage-diff-bar {
+        display: none;
+        height: 1;
+        width: 100%;
+        background: $accent 20%;
+    }
+    #lineage-diff-bar.mode-git { background: $success 16%; }
+    #lineage-diff-bar.mode-ai { background: $warning 20%; }
+    #lineage-diff-badge {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        color: $accent;
+        text-style: bold;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #lineage-diff-bar.mode-git #lineage-diff-badge { color: $success; }
+    #lineage-diff-bar.mode-ai #lineage-diff-badge { color: $warning; }
+    #lineage-diff-bar Button { width: auto; min-width: 0; height: 1; margin: 0 0 0 1; }
     #lineage-status { height: 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
     #lineage-status.error { color: $error; }
     #lineage-search { height: 3; }
@@ -746,9 +954,9 @@ class LineageCanvas(Vertical):
             self.key, self.column = key, column
 
     class ActionRequested(Message):
-        def __init__(self, key: str, action: str) -> None:
+        def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None) -> None:
             super().__init__()
-            self.key, self.action = key, action
+            self.key, self.action, self.anchor = key, action, anchor
 
     def __init__(self, *, id: str = 'lineage-canvas') -> None:
         super().__init__(id=id)
@@ -766,14 +974,18 @@ class LineageCanvas(Vertical):
         self.expanded: set[str] = set()
         self.effective_expanded: frozenset[str] = frozenset()
         self._revealed: set[str] = set()
+        self._box_offsets: dict[str, tuple[float, float]] = {}
+        self._layout_revision = 0
         self.graph_layout: GraphLayout | None = None
         self._routes: list[tuple[str, str, tuple, bool]] = []
+        self._route_ports: list[tuple[float, float]] = []
         self._route_bounds: list[tuple[float, float, float, float]] = []
         self._node_order: tuple[str, ...] = ()
         self._node_tops: tuple[float, ...] = ()
         self._search_matches: list[_ProjectMatch] = []
         self._selector_matches: list[_ProjectMatch] = []
         self._selector_navigated = False
+        self.impact_report: LineageImpactReport | None = None
         self.view = DagView(self)
         self.hops = _HopBar(self)
 
@@ -782,10 +994,21 @@ class LineageCanvas(Vertical):
             yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
             for name, label in [('tests', 'Tests Off'), ('sources', 'Sources On'),
                                 ('exposures', 'Exposures On'), ('columns', 'Columns Off'),
-                                ('fit', 'Fit View'), ('actions', 'Actions')]:
+                                ('fit', 'Fit View'), ('actions', 'Actions'),
+                                ('compare', 'Compare')]:
                 yield Button(label, id='lineage-' + name, compact=True)
             yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
                          tooltip='Close Lineage (Esc / Ctrl+W)')
+        with Horizontal(id='lineage-diff-bar'):
+            yield Static('', id='lineage-diff-badge', markup=False)
+            yield Button('Inspect Diff', id='lineage-inspect-diff', compact=True,
+                         tooltip='Inspect code, column, and source diffs for the selected node')
+            yield Button('dbt Build', id='lineage-build-selector', variant='primary', compact=True,
+                         tooltip='Generate dbt build --select command for impacted nodes')
+            yield Button('Init Git', id='lineage-init-git', variant='success', compact=True,
+                         tooltip='Initialize a Git repository here for full Git history and Branch Compare')
+            yield Button('Switch Refs', id='lineage-compare-switch', compact=True,
+                         tooltip='Switch compared branches or local diff mode')
         yield OptionList(id='lineage-selector-results')
         yield _SearchInput(placeholder='Search sources, models, tests, columns…', id='lineage-search')
         yield OptionList(id='lineage-search-results')
@@ -815,13 +1038,46 @@ class LineageCanvas(Vertical):
         for name in ('tests', 'sources', 'exposures', 'columns'):
             self.query_one('#lineage-' + name, Button).label = f'{name.title()} {"On" if getattr(self, name) else "Off"}'
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
-            if control.id == 'lineage-close':
+            if control.id in {'lineage-close', 'lineage-compare'}:
                 control.disabled = False
             else:
                 control.disabled = self.graph is None
         self.query_one('#lineage-actions', Button).disabled = not self.graph or not self.focused_key
         self.query_one('#lineage-hop-controls').display = self.trace is not None
+        self._sync_diff_badge()
         self.update_status()
+
+    def set_impact_report(self, report: LineageImpactReport | None) -> None:
+        self.impact_report = report
+        self.view.invalidate()
+        self._sync_controls()
+
+    def _sync_diff_badge(self) -> None:
+        if not self.is_mounted:
+            return
+        bar = self.query_one('#lineage-diff-bar')
+        badge = self.query_one('#lineage-diff-badge', Static)
+        report = self.impact_report
+        if report is None:
+            bar.display = False
+            bar.remove_class('mode-git', 'mode-ai')
+            return
+        bar.display = True
+        bar.set_class(report.mode.value == 'GIT_DIFF', 'mode-git')
+        bar.set_class(report.mode.value == 'AI_REVIEW', 'mode-ai')
+        is_shadow = report.mode.value == 'GIT_DIFF' and report.base_ref == 'shadow-base'
+        self.query_one('#lineage-init-git').display = is_shadow
+        self.query_one('#lineage-compare-switch').display = not is_shadow
+        prefix = (
+            f'BRANCH COMPARE · {report.label} (Read-only)'
+            if report.mode.value == 'BRANCH_COMPARE'
+            else f'AI REVIEW · {report.label} (Locked)'
+            if report.mode.value == 'AI_REVIEW'
+            else f'SHADOW DIFF (no .git) · {report.label}'
+            if is_shadow
+            else f'GIT DIFF · {report.label}'
+        )
+        badge.update(f'{prefix} · {report.summary_text()}')
 
     def update_status(self, error: str = '') -> None:
         if not self.is_mounted:
@@ -836,11 +1092,12 @@ class LineageCanvas(Vertical):
             status.update(f'{len(self.visible_keys)} nodes · {round(self.view.zoom * 100)}% · '
                           + ('Partial column evidence · ' if self.graph.limited else '')
                           + ('Overview limited to readable scale; / search · ' if self.view.zoom <= 0.15 else '')
-                          + 'h/l dependencies · j/k rows · c columns · t trace · / search · Esc/Ctrl+W close')
+                          + 'Ctrl+click open · drag boxes · m/⋮ menu · c columns · t trace · / search · Esc close')
 
     def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
         previous = self.graph
         self.graph = graph
+        self._box_offsets.clear()
         available = graph.nodes.keys() | graph.test_nodes.keys()
         self._revealed.intersection_update(available)
         self.expanded.intersection_update(available)
@@ -872,6 +1129,56 @@ class LineageCanvas(Vertical):
             if previous is None:
                 self.call_after_refresh(self.view.center_node, self.focused_key)
 
+    def _route_pair(self, layout: GraphLayout, source: str, target: str,
+                    source_row: float = 1.5, target_row: float = 1.5) -> tuple[Cubic, ...]:
+        if source not in self._box_offsets and target not in self._box_offsets:
+            return route_edge(layout, source, target, source_row=source_row, target_row=target_row)
+        a, b = layout.boxes[source], layout.boxes[target]
+        sx, sy = a.x + a.width, a.y + source_row
+        tx, ty = b.x, b.y + target_row
+        if tx >= sx + 2.0:
+            middle = (sx + tx) / 2
+            return (Cubic(sx, sy, middle, sy, middle, ty, tx, ty),)
+        spread = max(6.0, min(18.0, (sx - tx) * 0.35 + 6.0))
+        return (Cubic(sx, sy, sx + spread, sy, tx - spread, ty, tx, ty),)
+
+    @staticmethod
+    def _cubics_bounds(cubics: tuple[Cubic, ...]) -> tuple[float, float, float, float]:
+        xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
+        ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _apply_offsets(self, base: GraphLayout) -> GraphLayout:
+        if not self._box_offsets:
+            return base
+        boxes = {}
+        for key, box in base.boxes.items():
+            dx, dy = self._box_offsets.get(key, (0.0, 0.0))
+            boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank) if (dx or dy) else box
+        return GraphLayout(MappingProxyType(boxes), base.ranks, base.edges, base.width, base.height, base.cyclic)
+
+    def move_node(self, key: str, dx: float, dy: float) -> None:
+        layout = self.graph_layout
+        if layout is None or key not in layout.boxes or (dx == 0.0 and dy == 0.0):
+            return
+        prev_dx, prev_dy = self._box_offsets.get(key, (0.0, 0.0))
+        self._box_offsets[key] = (prev_dx + dx, prev_dy + dy)
+        boxes = dict(layout.boxes)
+        box = boxes[key]
+        boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank)
+        self.graph_layout = GraphLayout(MappingProxyType(boxes), layout.ranks, layout.edges,
+                                        layout.width, layout.height, layout.cyclic)
+        self._node_order = tuple(sorted(boxes, key=lambda item: (boxes[item].y, item)))
+        self._node_tops = tuple(boxes[item].y for item in self._node_order)
+        for index, (source, target, _, traced) in enumerate(self._routes):
+            if source == key or target == key:
+                source_row, target_row = self._route_ports[index]
+                cubics = self._route_pair(self.graph_layout, source, target, source_row, target_row)
+                self._routes[index] = (source, target, cubics, traced)
+                self._route_bounds[index] = self._cubics_bounds(cubics)
+        self._layout_revision += 1
+        self.view.invalidate()
+
     def _rebuild(self, selected: frozenset[str] | None = None) -> None:
         if not self.graph:
             return
@@ -881,24 +1188,24 @@ class LineageCanvas(Vertical):
         self.visible_keys = frozenset(selected | self._revealed | traced)
         expanded = (self.visible_keys if self.columns else self.expanded) | traced
         self.effective_expanded = frozenset(expanded)
-        self.graph_layout = layout_graph(self.graph, self.visible_keys, self.effective_expanded)
+        self.graph_layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
         self._node_order = tuple(sorted(self.graph_layout.boxes, key=lambda key: (self.graph_layout.boxes[key].y, key)))
         self._node_tops = tuple(self.graph_layout.boxes[key].y for key in self._node_order)
-        self._routes = [(source, target, route_edge(self.graph_layout, source, target), False)
+        self._routes = [(source, target, self._route_pair(self.graph_layout, source, target), False)
                         for source, target in self.graph_layout.edges]
+        self._route_ports = [(1.5, 1.5)] * len(self._routes)
         if self.trace:
             ports = {(key, column.name): position + 1.5 for key in traced
                      for position, column in enumerate(self.graph.node(key).columns)}
-            self._routes.extend((edge.source_model, edge.target_model,
-                                 route_edge(self.graph_layout, edge.source_model, edge.target_model,
-                                            source_row=ports[edge.source_model, edge.source_col],
-                                            target_row=ports[edge.target_model, edge.target_col]), True)
-                                for edge in self.trace.edges)
-        self._route_bounds = []
-        for _, _, cubics, _ in self._routes:
-            xs = tuple(value for cubic in cubics for value in (cubic.x0, cubic.x1, cubic.x2, cubic.x3))
-            ys = tuple(value for cubic in cubics for value in (cubic.y0, cubic.y1, cubic.y2, cubic.y3))
-            self._route_bounds.append((min(xs), min(ys), max(xs), max(ys)))
+            for edge in self.trace.edges:
+                s_row = ports[edge.source_model, edge.source_col]
+                t_row = ports[edge.target_model, edge.target_col]
+                cubics = self._route_pair(self.graph_layout, edge.source_model, edge.target_model,
+                                          source_row=s_row, target_row=t_row)
+                self._routes.append((edge.source_model, edge.target_model, cubics, True))
+                self._route_ports.append((s_row, t_row))
+        self._route_bounds = [self._cubics_bounds(cubics) for _, _, cubics, _ in self._routes]
+        self._layout_revision += 1
         self.view.invalidate()
         self.hops.refresh()
 
@@ -908,8 +1215,11 @@ class LineageCanvas(Vertical):
         self.visible_keys = self.effective_expanded = frozenset()
         self.expanded.clear()
         self._revealed.clear()
+        self._box_offsets.clear()
         self._routes.clear()
+        self._route_ports.clear()
         self._route_bounds.clear()
+        self._layout_revision += 1
         self._node_order = self._node_tops = ()
         self._search_matches.clear()
         self._selector_matches.clear()
@@ -1012,6 +1322,7 @@ class LineageCanvas(Vertical):
         self.selector = selector.strip()
         had_trace = self.trace is not None or bool(self.selected_column)
         self._revealed.clear()
+        self._box_offsets.clear()
         self.trace, self._trace_origin, self.selected_column = None, None, ''
         self._rebuild(selected)
         if self.focused_key not in self.visible_keys:
@@ -1125,6 +1436,8 @@ class LineageCanvas(Vertical):
             self._revealed.add(match.key)
             self._rebuild()
             self._sync_controls()
+        if not match.column and self.trace is not None:
+            self.clear_trace(center=False)
         self.focus_node(match.key)
         if match.column:
             self.show_trace(match.key, match.column)
@@ -1214,6 +1527,11 @@ class LineageCanvas(Vertical):
             event.stop()
             self.action_close()
             return
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git'}:
+            event.stop()
+            action = 'compare' if name == 'compare-switch' else name
+            self.post_message(self.ActionRequested(self.focused_key, action))
+            return
         if name not in {'tests', 'sources', 'exposures', 'columns', 'fit', 'actions', 'hop-prev', 'hop-next'}:
             return
         event.stop()
@@ -1229,6 +1547,7 @@ class LineageCanvas(Vertical):
                 self.update_status(str(error))
                 return
             self._revealed.clear()
+            self._box_offsets.clear()
             had_trace = self.trace is not None or bool(self.selected_column)
             self.trace, self._trace_origin, self.selected_column = None, None, ''
             self._rebuild(selected)

@@ -146,6 +146,12 @@ def test_byte_boundaries_multiline_events_and_multiple_streamed_tools(transport)
     ("<antml:function_calls>", "stop"), ("<\uff5cDSML\uff5cfunction_calls>", "stop"),
     ("<｜｜DSML｜｜ calls>", "stop"), ('<｜｜DSML｜｜ invoke name="plan_dbt_workflow">', "stop"),
     ("<||DSML|| calls>", "stop"), ("<｜DSML｜ calls>", "stop"),
+    ("<atem:function_calls>", "stop"), ('<atem:invoke name="read_dbt_project">', "stop"),
+    ("<custom:tool_call>", "stop"),
+    ("<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n", "stop"),
+    ("<|call|>", "stop"), ("<|tool_call|>", "stop"),
+    ("<|channel|>commentary to=read_dbt_project<|message|>", "stop"),
+    ("<|python_tag|>", "stop"), ("<\uff5cstart\uff5c>", "stop"),
 ])
 def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, finish):
     prose = "Checking the project.\n"
@@ -156,17 +162,111 @@ def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, fini
     with pytest.raises(ai.AIError, match="structured tool call"):
         asyncio.run(collect(messages, tools=TOOLS, events=events))
     assert "".join(e.text for e in events if e.kind == "text") == prose
-    assert all("private.yml" not in e.text for e in events)
+    assert all("private.yml" not in e.text and "<|start|>" not in e.text and "<atem:" not in e.text for e in events)
     assert not messages and len(requests) == 1
 
 
 def test_literal_tool_examples_and_sql_comparisons_stream_unchanged(transport):
-    answer = ('The `<invoke name="read_dbt_yaml">` and `<｜｜DSML｜｜ calls>` tags are text. <calls> is ordinary markup.\n```sql\n'
+    answer = ('The `<invoke name="read_dbt_yaml">`, `<atem:function_calls>`, `<|start|>`, and `<｜｜DSML｜｜ calls>` '
+              'tags are text. <calls> and <foo:bar> are ordinary markup.\n```sql\n'
               "SELECT '<function_calls>' WHERE 1 < 2\n```\n<tool_callback> is not a call. A trailing <")
     transport(lambda _: stream_response(*(event(delta(c)) for c in answer), completed("")))
     messages = []
     events = asyncio.run(collect(messages, tools=TOOLS))
     assert "".join(e.text for e in events if e.kind == "text") == messages[-1]["content"] == answer
+
+
+def test_mid_turn_printed_atem_harmony_call_quarantines_and_recovers_structurally(transport):
+    leaked = (
+        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
+        '<atem:invoke name="read_dbt_project">\n'
+        '<atem:parameter name="path">models/survey/employee_list.sql</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls><|eom|>'
+    )
+    executed = []
+
+    async def call(name, arguments):
+        executed.append((name, arguments))
+        return '{"ok": true}'
+
+    def handler(request):
+        body = json.loads(request.content)
+        step = len(requests)
+        if step == 1:
+            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
+        if step == 2:
+            return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
+        if step == 3:
+            assert "structured tool_calls" in body["messages"][0]["content"]
+            assert all("<|start|>" not in json.dumps(m) and "<atem:" not in json.dumps(m) for m in body["messages"])
+            return stream_response(event(delta(tools=[tool_call("history", "{}", id="call_b")], finish="tool_calls")), b"data: [DONE]\n\n")
+        return stream_response(completed("Recovered cleanly."))
+
+    requests = transport(handler)
+    messages, events = [], []
+    asyncio.run(collect(messages, tools=TOOLS, callback=call, events=events))
+    assert len(requests) == 4
+    assert executed == [("schema", {}), ("history", {})]
+    assert "".join(e.text for e in events if e.kind == "text") == "Recovered cleanly."
+    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "employee_list.sql" not in e.text for e in events)
+    assert messages[-1] == {"role": "assistant", "content": "Recovered cleanly."}
+
+
+def test_mid_turn_repeated_printed_calls_fail_cleanly_within_retry_bound(transport):
+    leaked = (
+        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
+        '<atem:invoke name="read_dbt_project">\n'
+        '<atem:parameter name="path">models/survey/employee_list.sql</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls>'
+    )
+    executed = []
+
+    async def call(name, arguments):
+        executed.append(name)
+        return '{"ok": true}'
+
+    def handler(request):
+        if len(requests) == 1:
+            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
+        return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
+
+    requests = transport(handler)
+    messages, events = [], []
+    with pytest.raises(ai.AIError, match="structured tool call"):
+        asyncio.run(collect(messages, tools=TOOLS, callback=call, events=events))
+    assert executed == ["schema"]
+    assert len(requests) == 4  # round 1 structured + 1 leaked + 2 bounded recovery retries
+    assert [m["role"] for m in messages] == ["assistant", "tool"]
+    assert not any(e.kind == "text" for e in events)
+    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "employee_list.sql" not in e.text for e in events)
+
+
+def test_final_printed_atem_harmony_call_at_round_limit_quarantines_and_reports_limit(transport):
+    leaked = (
+        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
+        '<atem:invoke name="read_dbt_project">\n'
+        '<atem:parameter name="path">models/survey/days_in_office.sql</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls>'
+    )
+
+    def handler(request):
+        if len(requests) == 1:
+            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
+        return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
+
+    async def call(name, arguments):
+        return '{"ok": true}'
+
+    requests = transport(handler)
+    messages, events = [], []
+    with pytest.raises(ai.AIError, match="tool-round limit"):
+        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=TOOLS, callback=call, events=events))
+    assert len(requests) == 2
+    assert not any(e.kind == "text" for e in events)
+    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "days_in_office.sql" not in e.text for e in events)
 
 
 def test_full_completion_url_and_keyless_local_provider(transport):

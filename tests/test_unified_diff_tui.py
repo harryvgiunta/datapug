@@ -1,0 +1,588 @@
+"""End-to-end Textual TUI tests for Unified Shadow-Git Diff Engine, Lineage Impact & dbt Build Selector."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import httpx
+from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
+
+from datapug.ai import client
+from datapug.diff_state import DiffMode
+from datapug.shadow_git import ShadowGit
+from datapug.tui.app import DataPugApp
+from datapug.tui.diff_view import (
+    BranchCompareScreen,
+    DbtBuildSelectorScreen,
+    InitGitScreen,
+    LineageDiffPopup,
+    OrphanedReviewScreen,
+    UnifiedDiffBar,
+    UnifiedDiffRenderer,
+)
+from datapug.tui.session import Session
+from tests.test_ai_client import completed, delta, event, stream_response, tool_call
+from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
+from tests.toolbar_support import action_available, choose_action
+
+
+def _provider(monkeypatch, respond):
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        return respond(body["messages"], {tool["function"]["name"] for tool in body.get("tools", ())})
+
+    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+def _app_for_project(tmp_path: Path, home: Path, *, auto_accept: bool = True) -> DataPugApp:
+    session = Session(data_dir=tmp_path / "workspace", dbt_root=home)
+    session.update_settings(
+        ai=client.AIConfig(base_url="http://localhost:9999/v1", model="test"),
+        remember_ai_key=False,
+        ai_auto_accept=auto_accept,
+    )
+    return DataPugApp(session)
+
+
+def _rendered_lines(editor) -> list[str]:
+    return [editor.render_line(y).text for y in range(editor.wrapped_document.height)]
+
+
+def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path, monkeypatch):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    stg_path = repo / "models" / "staging" / "stg_orders.sql"
+    # Make a prior uncommitted human edit before AI runs.
+    human_sql = (
+        "select\n"
+        "  order_id,\n"
+        "  amount,\n"
+        "  legacy_flag,\n"
+        "  'human_tag' as human_note\n"
+        "from {{ source('raw', 'orders') }}\n"
+    )
+    stg_path.write_text(human_sql, encoding="utf-8", newline="\n")
+    ai_sql = human_sql.replace("  amount,\n", "  amount * 100 as amount_cents,\n")
+
+    def respond(messages, tools):
+        return stream_response(completed(f"```sql\n{ai_sql}```"))
+
+    _provider(monkeypatch, respond)
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=True)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause()
+            await choose_action(app, pilot, "open-ai")
+            composer = app.query_one("#ai-input", TextArea)
+            composer.load_text("Convert amount to cents")
+            await pilot.click("#ai-send")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # 1) AI edit entered AI_REVIEW, locked the editor, and rendered previous vs new lines!
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
+            assert app.editor.text == ai_sql
+            assert app.editor.diff_lock_reason
+            assert "AI Review" in app.editor.diff_lock_reason
+            bar = app.query_one(UnifiedDiffBar)
+            assert bar.display
+            assert "AI REVIEW" in str(bar.query_one("#diff-mode-badge", Static).content)
+            rendered = "\n".join(_rendered_lines(app.editor))
+            assert "amount," in rendered and "amount_cents" in rendered
+
+            # 2) Typing in a locked AI_REVIEW file is strictly blocked with an unobtrusive prompt!
+            app.editor.focus()
+            app.editor.move_cursor((0, 0))
+            await pilot.press("X", "Y", "Z", "backspace")
+            await pilot.pause()
+            assert app.editor.text == ai_sql
+            status_text = str(app.query_one("#status", Static).content)
+            assert "Accept or Revert" in status_text
+
+            # 3) Follow Up populates AI composer with hunk + prompt context while keeping ai-base fixed!
+            base_before = mgr.shadow.ai_base_commit()
+            await pilot.click("#diff-follow-up")
+            await pilot.pause()
+            assert "stg_orders.sql" in composer.text
+            assert "amount_cents" in composer.text
+            assert mgr.shadow.ai_base_commit() == base_before
+
+            # 4) Accepting transitions immediately to GIT_DIFF, clears lock, enables typing,
+            #    and shows HEAD..working_tree (including prior human_note + accepted amount_cents)!
+            await pilot.click("#diff-accept-hunk")
+            await pilot.pause()
+            assert mgr.mode == DiffMode.GIT_DIFF
+            assert not app.editor.diff_lock_reason
+            assert bar.display
+            assert "GIT DIFF" in str(bar.query_one("#diff-mode-badge", Static).content)
+            git_rendered = "\n".join(_rendered_lines(app.editor))
+            assert "human_note" in git_rendered and "amount_cents" in git_rendered
+
+            # Typing works again immediately!
+            app.editor.focus()
+            app.editor.move_cursor((0, 0))
+            await pilot.press("-")
+            await pilot.pause()
+            assert app.editor.text.startswith("-select")
+
+    asyncio.run(scenario())
+
+
+def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
+    # Plain non-Git dbt project directory (NO .git folder!)
+    home = tmp_path / "plain_dbt"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: plain\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n", encoding="utf-8")
+    model = home / "models" / "orders.sql"
+    orig_sql = "select 1 as id\n"
+    model.write_text(orig_sql, encoding="utf-8")
+    deleted_file = home / "models" / "old.sql"
+    deleted_file.write_text("select 'restore_me'\n", encoding="utf-8")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=True)
+        async with app.run_test(size=(150, 50)) as pilot:
+            app.open_dbt_file(str(home), "models/orders.sql")
+            await pilot.pause()
+            assert not (home / ".git").exists()
+
+            # Simulate AI modifying orders.sql, creating fresh.sql, and deleting old.sql.
+            targets = ["models/orders.sql", "models/fresh.sql", "models/old.sql"]
+            app.diff_controller.capture_before_ai(str(home), targets, prompt="AI refactor")
+            model.write_text("select 2 as id\n", encoding="utf-8")
+            (home / "models" / "fresh.sql").write_text("select 99\n", encoding="utf-8")
+            deleted_file.unlink()
+            app.editor.load_text("select 2 as id\n")
+            app.diff_controller.finish_ai_write(str(home), targets)
+            await pilot.pause()
+
+            assert not (home / ".git").exists()
+            assert app.editor.diff_lock_reason
+            # Blocked typing in non-Git workspace too!
+            app.editor.focus()
+            await pilot.press("z")
+            await pilot.pause()
+            assert app.editor.text == "select 2 as id\n"
+
+            # Revert All restores orders.sql, deletes AI-created fresh.sql, restores AI-deleted old.sql!
+            await pilot.click("#diff-revert-all")
+            await pilot.pause()
+            assert model.read_text(encoding="utf-8") == orig_sql
+            assert app.editor.text == orig_sql
+            assert not (home / "models" / "fresh.sql").exists()
+            assert deleted_file.read_text(encoding="utf-8") == "select 'restore_me'\n"
+            assert not app.editor.diff_lock_reason
+            assert not (home / ".git").exists()
+
+    asyncio.run(scenario())
+
+
+def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    data_dir = tmp_path / "workspace"
+    # Pre-create an orphaned refs/ide/ai-base from a simulated crash.
+    sg = ShadowGit(repo, cache_dir=data_dir / "cache")
+    sg.snapshot_before_ai(["models/staging/stg_orders.sql"], prompt="Interrupted AI edit")
+    (repo / "models" / "staging" / "stg_orders.sql").write_text("select 999 as crashed\n", encoding="utf-8", newline="\n")
+    sg.record_after_ai(["models/staging/stg_orders.sql"])
+
+    async def scenario():
+        session = Session(data_dir=data_dir, dbt_root=repo)
+        app = DataPugApp(session)
+        async with app.run_test(size=(150, 50)) as pilot:
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, OrphanedReviewScreen)
+            await pilot.pause(0.1)
+            await pilot.click("#orphan-resume")
+            await pilot.pause()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
+            assert app.editor.diff_lock_reason
+            assert app._dbt_file["path"] == "models/staging/stg_orders.sql"
+
+    asyncio.run(scenario())
+
+
+def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    _git(repo, "checkout", "-b", "pr-audit")
+    (repo / "models" / "staging" / "stg_orders.sql").write_text(
+        "select\n  order_id,\n  amount\nfrom {{ source('raw', 'orders') }}\n",
+        encoding="utf-8",
+    )
+    (repo / "models" / "staging" / "sources.yml").write_text(
+        (repo / "models" / "staging" / "sources.yml")
+        .read_text(encoding="utf-8")
+        .replace("identifier: raw_payments", "identifier: raw_payments_v2"),
+        encoding="utf-8",
+    )
+    (repo / "models" / "staging" / "stg_legacy.sql").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "pr audit changes")
+    _git(repo, "checkout", "main")
+    # Dirty working tree edit that must remain untouched during BRANCH_COMPARE!
+    dirty_marker = "select 'local_uncommitted_change'\n"
+    (repo / "models" / "marts" / "dim_rollup.sql").write_text(dirty_marker, encoding="utf-8")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            app.lineage.open_graph()
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            # Open Branch Compare from Lineage toolbar.
+            await pilot.click("#lineage-compare")
+            await pilot.pause()
+            assert isinstance(app.screen, BranchCompareScreen)
+            app.screen.query_one("#compare-base", Input).value = "main"
+            app.screen.query_one("#compare-target", Input).value = "pr-audit"
+            await pilot.click("#compare-submit")
+            await pilot.pause()
+
+            # Badge clearly shows compared refs & impact counts, and working tree is untouched!
+            badge = app.query_one("#lineage-diff-badge", Static)
+            assert badge.display
+            assert "BRANCH COMPARE" in str(badge.content)
+            assert "main...pr-audit" in str(badge.content)
+            assert (repo / "models" / "marts" / "dim_rollup.sql").read_text(encoding="utf-8") == dirty_marker
+
+            # Inspect modified node stg_orders -> unified inline diff + column diffs + source diffs!
+            stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
+            app.lineage.inspect_node_diff(stg_key)
+            await pilot.pause()
+            popup = app.query_one(LineageDiffPopup)
+            assert popup.display
+            diff_text = str(popup.query_one("#unified-diff-content", Static).content)
+            assert "legacy_flag" in diff_text and "stg_orders.sql" in diff_text
+
+            # Column table flags removed legacy_flag as BREAKING!
+            col_table = popup.query_one("#lineage-diff-columns-table", DataTable)
+            assert col_table.row_count >= 1
+            col_rows = [tuple(str(cell) for cell in col_table.get_row_at(r)) for r in range(col_table.row_count)]
+            assert any("legacy_flag" in row[0] and "BREAKING" in row[4] for row in col_rows)
+
+            # Sources & Impact tab lists modified source raw.payments and deleted stg_legacy!
+            impact_body = str(popup.query_one("#lineage-diff-impact-body", Static).content)
+            assert "raw.payments" in impact_body and "stg_legacy" in impact_body
+            await pilot.click("#lineage-diff-close")
+            await pilot.pause()
+            assert not popup.display
+
+            # One-click dbt Build Selector modal!
+            await pilot.click("#lineage-build-selector")
+            await pilot.pause()
+            assert isinstance(app.screen, DbtBuildSelectorScreen)
+            cmd = str(app.screen.query_one("#selector-command", Static).content)
+            assert "dbt build --select" in cmd
+            assert "stg_orders+" in cmd
+            assert "source:raw.payments+" in cmd
+            assert "fct_legacy_report+" in cmd
+            assert "stg_legacy" not in cmd
+
+            # Toggle scope to Changed only and enable --defer --state!
+            await pilot.click("#scope-changed")
+            app.screen.query_one("#selector-state-path", Input).value = "baseline_state"
+            app.screen.query_one("#selector-defer", Checkbox).value = True
+            await pilot.pause()
+            cmd_changed = str(app.screen.query_one("#selector-command", Static).content)
+            assert "--defer --state baseline_state" in cmd_changed
+            assert "stg_orders" in cmd_changed and "stg_orders+" not in cmd_changed
+
+            # Copy command puts it in clipboard!
+            await pilot.click("#selector-copy")
+            await pilot.pause()
+            assert app.clipboard == cmd_changed
+            await pilot.click("#selector-close")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in_file(tmp_path):
+    """Editing a file in a Git repo must automatically indicate the changed model in Lineage
+    and display Git diffs (HEAD -> working tree) right inside the file without manual toggles."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            # Clean repo initially: no diff bar.
+            bar = app.query_one(UnifiedDiffBar)
+            assert not bar.display
+
+            # Open Lineage view and spawn the in-graph Edit window on stg_orders.
+            app.lineage.open_graph()
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+
+            # Manually edit the model (drop legacy_flag -> add net_amount).
+            edited = (
+                "select\n"
+                "  order_id,\n"
+                "  amount,\n"
+                "  amount * 0.9 as net_amount\n"
+                "from {{ source('raw', 'orders') }}\n"
+            )
+            app.editor.load_text(edited)
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            # 1) Git diffs MUST automatically appear inside the file (red previous line + green new line)!
+            assert bar.display
+            assert "GIT DIFF" in str(bar.query_one("#diff-mode-badge", Static).content)
+            rendered_editor = "\n".join(_rendered_lines(app.editor))
+            assert "legacy_flag" in rendered_editor and "net_amount" in rendered_editor
+            assert "−" in rendered_editor and "+" in rendered_editor
+
+            # 2) Close the floating in-graph editor and verify Lineage View indicates the changed model
+            #    AND downstream impacted models automatically!
+            app.lineage.close_graph_editor()
+            await pilot.pause(0.3)
+            badge = app.query_one("#lineage-diff-badge", Static)
+            assert badge.display
+            assert "GIT DIFF" in str(badge.content)
+            assert "modified" in str(badge.content)
+            report = app.lineage.impact_report
+            assert report is not None
+            assert report.impact_for(stg_key).status.value == "modified"
+            fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_revenue")
+            assert report.impact_for(fct_key).status.value == "downstream_impacted"
+            # Verify the rendered Lineage Canvas frame visually shows MODIFIED / [~] and IMPACTED / [!]!
+            frame = app.export_screenshot().replace("&#160;", " ")
+            assert "MODIFIED" in frame or "[~]" in frame
+            assert "IMPACTED" in frame or "[!]" in frame
+
+            # 3) "Show" read-only viewer in Lineage ALSO displays the Git diff lines!
+            app.lineage.show_node(stg_key)
+            await pilot.pause(0.2)
+            show_viewer = app.query_one("#lineage-show-code")
+            show_rendered = "\n".join(_rendered_lines(show_viewer))
+            assert "legacy_flag" in show_rendered and "net_amount" in show_rendered
+            app.lineage.close_show()
+
+            # 4) Revert Git Hunk restores HEAD and clears the diff + Lineage modified badge!
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.3)
+            await pilot.click("#diff-revert-git-hunk")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            assert "legacy_flag" in app.editor.text and "net_amount" not in app.editor.text
+            assert not bar.display
+
+    asyncio.run(scenario())
+
+
+def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_without_dot_git(tmp_path):
+    """Non-Git dbt projects must still show live diffs in-file and modified/impacted badges in
+    Lineage via the invisible shadow repo without creating a .git directory, and inform the user."""
+    home = tmp_path / "analytics_no_git"
+    (home / "models" / "staging").mkdir(parents=True)
+    (home / "models" / "marts").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text(
+        "name: analytics\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "staging" / "stg_orders.sql").write_text(
+        "select\n  order_id,\n  amount\nfrom raw_orders\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "marts" / "fct_orders.sql").write_text(
+        "select order_id, amount from {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(home), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            assert not (home / ".git").exists()
+
+            app.lineage.open_graph()
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
+            fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_orders")
+
+            # Clicking Compare in a non-Git project informs the user and offers opt-in Initialize Git!
+            await pilot.click("#lineage-compare")
+            await pilot.pause()
+            assert "No Git repository" in str(app.query_one("#status", Static).content)
+            assert isinstance(app.screen, InitGitScreen)
+            # Declining keeps the folder Git-free and preserves Shadow Diff mode.
+            await pilot.click("#init-git-cancel")
+            await pilot.pause()
+            assert not (home / ".git").exists()
+
+            # Edit model inside Lineage -> shadow diffs show immediately in-file AND in Lineage!
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+            app.editor.load_text("select\n  order_id,\n  amount * 2 as doubled_amount\nfrom raw_orders\n")
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+
+            bar = app.query_one(UnifiedDiffBar)
+            assert bar.display
+            assert "no .git" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert bar.query_one("#diff-init-git").display
+            rendered = "\n".join(_rendered_lines(app.editor))
+            assert "amount" in rendered and "doubled_amount" in rendered
+            assert "−" in rendered and "+" in rendered
+
+            app.lineage.close_graph_editor()
+            await pilot.pause(0.3)
+            badge = app.query_one("#lineage-diff-badge", Static)
+            assert badge.display and "no .git" in str(badge.content)
+            assert app.query_one("#lineage-init-git").display
+            report = app.lineage.impact_report
+            assert report is not None
+            assert report.impact_for(stg_key).status.value == "modified"
+            assert report.impact_for(fct_key).status.value == "downstream_impacted"
+            assert not (home / ".git").exists()
+
+            # Reset Baseline checkpoints current edits in the invisible shadow repo and clears diffs.
+            app.lineage.edit_node(stg_key)
+            await pilot.pause(0.2)
+            await pilot.click("#diff-reset-baseline")
+            await pilot.pause(0.3)
+            assert not bar.display
+            assert not (home / ".git").exists()
+
+    asyncio.run(scenario())
+
+
+def test_initialize_git_opt_in_upgrades_non_git_project_to_first_class_git(tmp_path):
+    """Opting into Initialize Git initializes .git + .gitignore + initial commit, enables the
+    footer Git status badge, switches to native GIT DIFF, and unlocks Branch Compare."""
+    home = tmp_path / "analytics_plain"
+    (home / "models" / "staging").mkdir(parents=True)
+    (home / "models" / "marts").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text(
+        "name: analytics\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "staging" / "stg_orders.sql").write_text(
+        "select\n  order_id,\n  amount\nfrom raw_orders\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "marts" / "fct_orders.sql").write_text(
+        "select order_id, amount from {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(home), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            assert not (home / ".git").exists()
+            assert not app.query_one("#git-status", Button).display
+            assert await action_available(app, pilot, "dbt-init-git")
+
+            # Choose Initialize Git from the Actions menu -> confirm in InitGitScreen.
+            await choose_action(app, pilot, "dbt-init-git")
+            await pilot.pause()
+            assert isinstance(app.screen, InitGitScreen)
+            await pilot.click("#init-git-confirm")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+
+            # Real Git repo initialized cleanly with .gitignore and initial commit!
+            assert not isinstance(app.screen, InitGitScreen)
+            assert (home / ".git").exists()
+            assert (home / ".gitignore").is_file()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_real_git
+            assert mgr.shadow.head_commit() is not None
+            assert not await action_available(app, pilot, "dbt-init-git")
+
+            # Footer Git badge lights up showing the initialized branch.
+            await app.git_badge.wait_for_refresh()
+            git_badge = app.query_one("#git-status", Button)
+            assert git_badge.display
+            assert "main" in str(git_badge.label)
+
+            # Subsequent edits use native GIT DIFF (HEAD -> working tree) without "no .git" badge!
+            app.editor.load_text("select\n  order_id,\n  amount * 3 as tripled\nfrom raw_orders\n")
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            bar = app.query_one(UnifiedDiffBar)
+            assert bar.display
+            badge_text = str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "GIT DIFF" in badge_text and "no .git" not in badge_text
+            assert not bar.query_one("#diff-init-git").display
+
+            # Branch Compare is now unlocked!
+            app.diff_controller.open_branch_compare()
+            await pilot.pause()
+            assert isinstance(app.screen, BranchCompareScreen)
+            await pilot.press("escape")
+
+    asyncio.run(scenario())
+
+
+def test_missing_git_executable_notifies_user_clearly(tmp_path, monkeypatch):
+    import datapug.shadow_git as shadow_git_mod
+
+    monkeypatch.setattr(shadow_git_mod.shutil, "which", lambda cmd: None)
+    home = tmp_path / "analytics"
+    (home / "models").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text("name: analytics\nversion: 1.0\nconfig-version: 2\n", encoding="utf-8")
+    (home / "models" / "stg.sql").write_text("select 1\n", encoding="utf-8")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.3)
+            status = str(app.query_one("#status", Static).content)
+            assert "Git is not installed" in status
+
+            # Attempting Initialize Git catches the missing-Git error and surfaces it right back to the user.
+            app.diff_controller.open_init_git()
+            await pilot.pause()
+            assert isinstance(app.screen, InitGitScreen)
+            await pilot.click("#init-git-confirm")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, InitGitScreen)
+            err = app.screen.query_one("#init-git-error", Static)
+            assert err.display
+            assert "Git is not installed" in str(err.content)
+            assert not (home / ".git").exists()
+            await pilot.click("#init-git-cancel")
+
+    asyncio.run(scenario())
+
+

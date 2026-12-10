@@ -495,16 +495,48 @@ class _ToolCall:
             self.arguments.append(arguments)
 
 
-# Model templates sometimes leak these opening tags into delta.content. They
-# are never a source of tool names or arguments; only delta.tool_calls is.
-_TOOL_TAGS = frozenset(
-    f"<{prefix}{name}"
-    for prefix in ("", "antml:", "minimax:", "|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
-    for name in ("tool_call", "tool_calls", "function_call", "function_calls", "invoke")
-) | frozenset(f"<{prefix}{name}" for prefix in ("|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
-              for name in ("", "calls"))
+# Model templates sometimes leak these opening tags or control tokens into
+# delta.content. They are never a source of tool names or arguments; only
+# delta.tool_calls is.
+_TOOL_NAMES = ("tool_call", "tool_calls", "function_call", "function_calls", "invoke")
+_TOOL_NAME_PREFIXES = frozenset(name[:n] for name in _TOOL_NAMES for n in range(len(name) + 1))
+_DSML_PREFIXES = ("|dsml|", "\uff5cdsml\uff5c", "||dsml||", "\uff5c\uff5cdsml\uff5c\uff5c")
+_CONTROL_TOKENS = frozenset(
+    f"<{bar}{name}{bar}"
+    for bar in ("|", "\uff5c")
+    for name in (
+        "start", "call", "tool_call", "tool_calls", "tool_calls_section_begin",
+        "tool_call_begin", "function_call", "function_calls", "channel",
+        "message", "eom", "im_start", "python_tag", "plugin",
+    )
+)
+_TOOL_TAGS = (
+    frozenset(f"<{name}" for name in _TOOL_NAMES)
+    | frozenset(f"<{prefix}{name}" for prefix in _DSML_PREFIXES for name in ("", "calls", *_TOOL_NAMES))
+    | _CONTROL_TOKENS
+)
 _TAG_PREFIXES = frozenset(tag[:n] for tag in _TOOL_TAGS for n in range(1, len(tag) + 1))
+_NS_TAG = re.compile(r"<[a-z][a-z0-9_.-]{0,31}:([a-z_]+)\Z")
+_NS_PREFIX = re.compile(r"<[a-z][a-z0-9_.-]{0,31}(?::([a-z_]*))?\Z")
 _CHAT_TOKENS = re.compile(r"`+|<[\w:.|\uff5c-]*")
+MAX_PRINTED_CALL_RECOVERIES = 2
+
+
+def _is_tool_tag(tag: str) -> bool:
+    if tag in _TOOL_TAGS:
+        return True
+    match = _NS_TAG.match(tag)
+    return match is not None and match.group(1) in _TOOL_NAMES
+
+
+def _is_tag_prefix(tag: str) -> bool:
+    if tag in _TAG_PREFIXES:
+        return True
+    match = _NS_PREFIX.match(tag)
+    if match is None:
+        return False
+    local = match.group(1)
+    return local is None or local in _TOOL_NAME_PREFIXES
 
 
 @dataclass
@@ -539,10 +571,10 @@ class _ChatText:
                 self.trailing_ticks += end - start
             elif not self.code_ticks:
                 tag = token[0].lower()
-                if end == len(text) and not final and tag in _TAG_PREFIXES:
+                if end == len(text) and not final and _is_tag_prefix(tag):
                     self.pending = text[start:]
                     return text[:start]
-                if tag in _TOOL_TAGS and (end == len(text) or text[end] in " \t\r\n/>"):
+                if _is_tool_tag(tag) and (end == len(text) or text[end] in " \t\r\n/>"):
                     self.printed_call = True
                     return text[:start]
         if self.trailing_ticks and end < len(text):
@@ -556,6 +588,7 @@ class _Response:
     chat_text: _ChatText | None = None
     credentials: _CredentialStream | None = None
     tools_disabled: str | None = None
+    allow_printed_retry: bool = False
     started: bool = False
     content: list[str] = field(default_factory=list)
     content_size: int = 0
@@ -620,8 +653,11 @@ class _Response:
                 if self.tools_disabled:
                     raise AIError("The AI printed a tool call instead of a final answer. Nothing was run from that text. "
                                   + self.tools_disabled)
-                raise AIError("The AI provider printed a tool call instead of sending a structured tool call. "
-                              "Nothing was run from that text. Use a model and endpoint with tool calling enabled.")
+                error = ("The AI provider printed a tool call instead of sending a structured tool call. "
+                         "Nothing was run from that text. Use a model and endpoint with tool calling enabled.")
+                if self.allow_printed_retry:
+                    raise _PrintedToolCall(error)
+                raise AIError(error)
             if finish in ("stop", "tool_calls") and (finish == "tool_calls") != bool(self.calls):
                 raise AIError("The AI provider returned an incomplete tool response.")
             # Keep consuming the terminal usage envelope even when the answer
@@ -696,6 +732,11 @@ class _Retryable(Exception):
     def __init__(self, message: str, delay: float = 0.0):
         self.message = message
         self.delay = delay
+
+
+class _PrintedToolCall(Exception):
+    def __init__(self, message: str):
+        self.message = message
 
 
 def _request_body(payload: dict) -> bytes:
@@ -773,6 +814,8 @@ async def run_turn(
     else:
         token_cap, source = max_output_tokens, "fixed request limit"
     retries = rounds = 0
+    printed_recoveries = 0
+    printed_reminder = False
     request_number = 0
     loop = asyncio.get_running_loop()
     async with create_client(config) as client:
@@ -783,8 +826,14 @@ async def run_turn(
                 tools_disabled = ("This turn reached its tool-round limit. Check the earlier Tool result entries "
                                   "in Logs for any rejection.")
             # Tool-free auxiliary requests return data, not user-visible chat text.
-            state = _Response(config.max_tool_calls, _ChatText() if tools or max_output_tokens is not None else None,
-                              _CredentialStream(secrets) if secrets else None, tools_disabled=tools_disabled)
+            state = _Response(
+                config.max_tool_calls,
+                _ChatText() if tools or max_output_tokens is not None else None,
+                _CredentialStream(secrets) if secrets else None,
+                tools_disabled=tools_disabled,
+                allow_printed_retry=bool(tools and remaining and rounds > 0
+                                         and printed_recoveries < MAX_PRINTED_CALL_RECOVERIES),
+            )
             payload = {"model": config.model.strip(), "messages": messages, "stream": True}
             for option in ("thinking_level", "reasoning_effort"):
                 if value := getattr(config, option):
@@ -807,6 +856,14 @@ async def run_turn(
                         "For query edits, return a complete proposal for the IDE's Apply or auto-accept "
                         "flow; do not ask permission to update the page or claim it is already applied."
                     )
+                    if printed_reminder:
+                        guidance = (
+                            "IMPORTANT: Your previous attempt printed raw tool-call markup in plain text instead "
+                            "of using the API's structured tool_calls field, so DataPug discarded it and executed "
+                            "nothing. Send tool calls ONLY through the API's structured tool_calls field (never "
+                            "raw XML, function-call tags, or template control tokens), or return a plain final answer "
+                            "without tool tags.\n" + guidance
+                        )
                 else:
                     guidance = (
                         "You have 0 tool rounds remaining. Tools are disabled; do not "
@@ -842,7 +899,7 @@ async def run_turn(
             usage = AIUsage()
             if on_usage is not None:
                 on_usage("request", None)
-            outcome: tuple[dict, list[tuple[str, dict]]] | _Retryable
+            outcome: tuple[dict, list[tuple[str, dict]]] | _Retryable | _PrintedToolCall
             try:
                 async with asyncio.timeout(config.timeout) as deadline:
                     async with client.stream("POST", url, headers=headers, content=body) as response:
@@ -885,7 +942,7 @@ async def run_turn(
                         message, requests = outcome
                         reject_credentials(message, secrets)
                         reject_credentials(requests, secrets)
-            except _Retryable as exc:
+            except (_Retryable, _PrintedToolCall) as exc:
                 outcome = exc
             except CredentialEcho:
                 raise  # Never emit a raw-response diagnostic for a credential rejection.
@@ -905,6 +962,16 @@ async def run_turn(
             finally:
                 if on_usage is not None:
                     on_usage("usage", usage)
+            if isinstance(outcome, _PrintedToolCall):
+                printed_recoveries += 1
+                printed_reminder = True
+                yield AIEvent(
+                    "diagnostic",
+                    f"Request {request_number}: provider printed raw tool-call markup instead of structured "
+                    f"tool_calls; discarded without running anything. Retrying ({printed_recoveries}/{MAX_PRINTED_CALL_RECOVERIES}).",
+                )
+                yield AIEvent("status", f"Retrying after malformed tool output ({printed_recoveries}/{MAX_PRINTED_CALL_RECOVERIES})…")
+                continue
             if isinstance(outcome, _Retryable):
                 if retries >= config.max_attempts - 1:
                     raise AIError(outcome.message + " Automatic attempts exhausted.") from None
@@ -913,6 +980,7 @@ async def run_turn(
                 yield AIEvent("status", f"Retrying AI request in {delay:g}s ({retries + 1}/{config.max_attempts}).")
                 await asyncio.sleep(delay)
                 continue
+            printed_reminder = False
             message, requests = outcome
             yield AIEvent("diagnostic", "Completed assistant response:\n" + (message.get("content") or "[Tool calls only]"))
             for tool_call, (name, arguments) in zip(message.get("tool_calls", []), requests):

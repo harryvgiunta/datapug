@@ -2,11 +2,13 @@
 
 Screen {
     background: $background;
-    layers: base opening;
+    layers: base overlay opening;
 }
 
-/* Keep the workspace visible outside the Actions list. */
-QueryActions { background: transparent; }
+/* Keep the workspace visible outside popup menus and translucent dialogs. */
+QueryActions, LineageActions { background: transparent; }
+LineageAIPromptScreen { background: $background 55%; }
+BranchCompareScreen, DbtBuildSelectorScreen, OrphanedReviewScreen, InitGitScreen { background: $background 60%; }
 
 Tooltip {
     background: $panel;
@@ -324,7 +326,8 @@ Tabs Tab:disabled {
 
 #body.medium-explorer #explorer-slot { max-width: 30%; }
 #body.wide-compare #explorer-slot { max-width: 24; }
-#body.compact-workspace #dbt-compile-split { layout: vertical; }
+#body.compact-workspace #dbt-compile-split,
+#body.compact-workspace #editor-body { layout: vertical; }
 #body.compact-workspace #dbt-compiled-pane { border-left: none; border-top: solid $primary; }
 #body.compact-workspace #explorer-slot, #body.compact-workspace #assistant-slot {
     width: 1fr !important;
@@ -487,10 +490,76 @@ DbtExplorer { height: 1fr; }
 
 /* -- editor + palette --------------------------------------------------- */
 
-#dbt-compile-split { height: 1fr; }
-#dbt-compile-split.lineage-full > #editor-pane,
-#dbt-compile-split.lineage-full > #yaml-form,
-#dbt-compile-split.lineage-full > #dbt-compiled-pane { display: none !important; }
+#dbt-compile-split { height: 1fr; layers: default overlay; }
+#lineage-canvas { layer: default; }
+#editor-window { width: 1fr; height: 1fr; min-width: 0; }
+#editor-body { width: 1fr; height: 1fr; min-width: 0; }
+#dbt-compile-split.lineage-full > #editor-window { display: none !important; }
+#editor-window.in-graph {
+    layer: overlay;
+    position: absolute;
+    border: round $primary;
+    background: $surface;
+}
+#lineage-editor-header { display: none; }
+.lineage-floating-header {
+    height: 1;
+    background: $panel;
+    padding: 0 1;
+}
+.lineage-floating-title {
+    width: 1fr;
+    height: 1;
+    text-style: bold;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+.lineage-floating-badge {
+    width: auto;
+    height: 1;
+    margin-right: 1;
+    color: $text-muted;
+}
+.lineage-floating-header Button {
+    min-width: 0;
+    height: 1;
+    margin-left: 1;
+    padding: 0 1;
+}
+.lineage-floating-header Button.pane-close {
+    width: 3;
+    min-width: 3;
+    padding: 0;
+}
+LineageCodePopup, LineageDiffPopup {
+    layer: overlay;
+    position: absolute;
+    display: none;
+    border: round $accent;
+    background: $surface;
+}
+#lineage-diff-tabs {
+    height: 1fr;
+}
+#lineage-diff-columns-table {
+    height: 1fr;
+}
+#lineage-diff-columns-empty {
+    padding: 1;
+    color: $text-muted;
+}
+#lineage-diff-impact-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+#editor.diff-locked {
+    border-left: outer $warning;
+}
+#lineage-show-code {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
 #lineage-tab { display: none; width: auto; height: 2; min-width: 0; }
 #lineage-tab Button { height: 1; min-width: 0; padding: 0 1; }
 #lineage-tab.active-lineage-tab { border-bottom: solid $primary; }

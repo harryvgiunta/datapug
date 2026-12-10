@@ -61,6 +61,12 @@ Open a SQL or Python model and choose **Actions → Delete Model**. To choose a 
 
 Only the local model file is deleted. Its linked Pages remain as unlinked drafts; editing them won't recreate the file. Unsaved or stale edits to the model block deletion. Review any `ref()` calls, tests, or properties YAML that still name it. DataPug doesn't run dbt or drop a table or view.
 
+## Delete a folder
+
+Highlight a subfolder in **dbt → Files** and press **Delete**, or choose **Delete Folder** from **dbt → Files → Actions** or **Actions → Project Actions**. Review the folder path and any listed files or subfolders inside it, then choose **Delete Folder** to confirm.
+
+Configured dbt roots (such as `models`, `tests`, and `macros`), excluded directories, nested projects, ignored paths, and folders containing hidden or non-editable files cannot be deleted from DataPug. Linked Pages for deleted files remain as unlinked drafts; editing them won't recreate the files or folder. Unsaved, stale, or uncreated drafts inside the folder block deletion. DataPug doesn't update references elsewhere, run dbt, or drop database objects.
+
 ## Create a data test or unit test
 
 **To find failing rows:**

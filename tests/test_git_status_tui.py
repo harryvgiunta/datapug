@@ -92,7 +92,8 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
         app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=root))
         async with app.run_test(size=(160, 55)) as pilot:
             app.open_dbt_file(str(root), "models/current.sql")
-            await pilot.pause()
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
             async def inline_label():
                 assert await pilot.click("#query-actions")
                 menu = app.screen.query_one("#query-action-list", OptionList)
@@ -101,12 +102,23 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
                 await pilot.press("escape")
                 return label
 
-            off_label = await inline_label()
+            # Inline Git diff is active automatically on modified linked Git files.
+            on_label = await inline_label()
+            assert "on" in on_label.lower()
+            assert "select 1" in app.editor.render_line(0).text
+            assert "select 2" in app.editor.render_line(1).text and app.editor.text == "select 2\n"
+
+            # Toggling via Actions menu hides inline diff, and toggling again restores it.
             await choose_action(app, pilot, "dbt-inline-toggle")
             await app.workers.wait_for_complete()
+            off_label = await inline_label()
+            assert off_label != on_label
+            assert "select 1" not in app.editor.render_line(0).text
+            await choose_action(app, pilot, "dbt-inline-toggle")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             assert "select 1" in app.editor.render_line(0).text
-            assert await inline_label() != off_label
-            assert "select 2" in app.editor.render_line(1).text and app.editor.text == "select 2\n"
+
             page = app._document_identity
             app.action_new_query()
             assert not await action_available(app, pilot, "dbt-inline-toggle")
