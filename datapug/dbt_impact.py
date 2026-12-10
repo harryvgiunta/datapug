@@ -8,6 +8,7 @@ import ntpath
 import re
 from threading import Event
 from time import monotonic
+from typing import Any, TypeGuard
 
 from psycopg import sql as pg
 
@@ -19,8 +20,8 @@ from datapug.dbt_run import _read_current, _stat_key, _unchanged, invocation_rou
 from datapug.engine import DataSource, execute_sql
 from datapug.sql import SchemaContext, quote_identifier, relation_name, relation_parts
 
-_MANIFEST = re.compile(r'https://schemas\.getdbt\.com/dbt/manifest/v(9|10|11|12)\.json')
-_RESULTS = re.compile(r'https://schemas\.getdbt\.com/dbt/run-results/v[56]\.json')
+_MANIFEST = re.compile(r'https://schemas\.getdbt\.com/dbt/manifest/v([4-9]|1\d)\.json\Z')
+_RESULTS = re.compile(r'https://schemas\.getdbt\.com/dbt/run-results/v(?:[1-9]|1\d)\.json\Z')
 _UID = re.compile(r'[\w-]+(?:\.[\w-]+){2,}')
 _GROUPS = {'nodes', 'exposures', 'metrics', 'semantic_models', 'saved_queries', 'unit_tests'}
 _SINGULAR = {'exposures': 'exposure', 'metrics': 'metric', 'semantic_models': 'semantic_model',
@@ -31,7 +32,7 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _label(value, limit=256) -> bool:
+def _label(value: object, limit: int = 256) -> TypeGuard[str]:
     return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
 
 
@@ -174,9 +175,10 @@ def _contract(index: DbtIndex, item: DbtResource, node: dict) -> tuple[str, ...]
     label = lambda v: ('enforced' if v else 'not enforced') if type(v) is bool else 'unknown'
     lines = [f'Enforcement: baseline {label(old)}; draft properties {label(new)} (effective configuration not rendered).']
     entries = node.get('columns')
+    entries_map = _object(entries)
     baseline = {}
     valid = isinstance(entries, dict)
-    for name, col in _object(entries).items():
+    for name, col in entries_map.items():
         if not (_label(name) and isinstance(col, dict) and col.get('name') == name):
             valid = False
             continue
@@ -196,7 +198,7 @@ def _contract(index: DbtIndex, item: DbtResource, node: dict) -> tuple[str, ...]
     if not version and isinstance(cols, list):
         for c in cols:
             if isinstance(c, dict) and _label(c.get('name')) and c['name'] in baseline:
-                if constraints(entries[c['name']].get('constraints', [])) != constraints(c.get('constraints', [])):
+                if constraints(entries_map[c['name']].get('constraints', [])) != constraints(c.get('constraints', [])):
                     lines.append(f'{c["name"]}: constraint declarations differ.')
     return tuple(lines)
 
@@ -260,12 +262,14 @@ def _materialization(profile, target, file: Artifact, data: dict, item: DbtResou
     route = invocation_route(recorded, invocation, file.stamp[-1], results_file.stamp[-1])
     if route is None:
         raise DbtError('No verified routing receipt for this artifact pair in this session. Archived metadata is not authorization to read.')
-    relation = tuple(node.get(k) for k in ('database', 'schema', 'alias'))
+    db, schema_name, alias = node.get('database'), node.get('schema'), node.get('alias')
     name = node.get('relation_name')
-    if (not all(_label(p, 63) and len(p.encode('utf-8')) <= 63 for p in relation)
-            or not _label(name, 512) or relation_parts(name) != relation or relation[0] != route.database
+    if (not (_label(db, 63) and _label(schema_name, 63) and _label(alias, 63))
+            or not all(len(p.encode('utf-8')) <= 63 for p in (db, schema_name, alias))
+            or not _label(name, 512) or relation_parts(name) != (db, schema_name, alias) or db != route.database
             or _object(node.get('config')).get('materialized') not in {'table', 'view', 'incremental', 'materialized_view'}):
         raise DbtError('Manifest does not identify a fully qualified PostgreSQL materialization in its target database.')
+    relation = (db, schema_name, alias)
     rows = results.get('results')
     selected = [r for r in rows if isinstance(r, dict) and r.get('unique_id') == _uid(item)] if isinstance(rows, list) else []
     if not (args.get('which') in {'run', 'build'} and len(selected) == 1 and selected[0].get('status') == 'success'
@@ -332,7 +336,9 @@ def model_impact(index: DbtIndex, path: str, baseline: str, schema: SchemaContex
             current_file, current = _artifact(dev_path)
             _manifest(current, index.package)
             dev = _materialization(profile, target, current_file, current, item)
-            if _node(current, item).get('raw_code') != index.read(path):
+            current_node = _node(current, item)
+            assert current_node is not None
+            if current_node.get('raw_code') != index.read(path):
                 warnings.append('Draft differs from the recorded development SQL. Data reads compare existing relations, not the draft.')
         except DbtError as exc:
             unavailable.append(f'Development: {exc}')
@@ -381,15 +387,17 @@ def compare_materializations(impact: Impact, source: DataSource, connection: obj
 
     with source._lock:
         verify_comparison(impact, source, connection)
+        assert impact.dev is not None and impact.previous is not None
+        conn: Any = connection
         dev, base = impact.dev.relation, impact.previous.relation
         identity = read('SELECT pg_catalog.current_database(), current_user, pg_catalog.current_schema(), '
                         'pg_catalog.current_schemas(true)', 1)
-        if (len(identity) != 1 or identity[0][:3] != [dev[0], connection.info.user, source.default_schema]
+        if (len(identity) != 1 or identity[0][:3] != [dev[0], conn.info.user, source.default_schema]
                 or [s for s in identity[0][3] if not re.fullmatch(r'pg_temp_[0-9]+', s)] != ['pg_catalog', source.default_schema]):
             raise DbtError('The live PostgreSQL database, role or search path changed.')
         # Use exact names and key types, not a cast to text that could merge distinct keys.
         def literal(value):
-            return pg.Literal(value).as_string(connection)
+            return pg.Literal(value).as_string(conn)
         catalog = read('SELECT n.nspname, c.relname, a.atttypid, a.atttypmod, a.attcollation '
                        'FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid=c.relnamespace '
                        'JOIN pg_catalog.pg_attribute AS a ON a.attrelid=c.oid '

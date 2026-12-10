@@ -250,8 +250,10 @@ class ProjectMaintenanceScreen(DbtDialog):
             record(event, usage)
 
         self._request_task = asyncio.current_task()
+        documentation = self.site.documentation
+        assert documentation is not None
         try:
-            result = await describe_table(self.site.documentation.provider, request, on_usage=guarded_usage)
+            result = await describe_table(documentation.provider, request, on_usage=guarded_usage)
         except asyncio.CancelledError:
             if self._cancelled.is_set():
                 raise _ReviewCancelled from None
@@ -312,7 +314,8 @@ class ProjectMaintenanceScreen(DbtDialog):
             old = node.data
             if old == table:
                 return
-            self._reviewed -= int(old.status != 'pending')
+            if old is not None:
+                self._reviewed -= int(old.status != 'pending')
             node.data = table
             node.set_label(_manifest_label(table, table.label))
             node.allow_expand = bool(table.columns)
@@ -324,7 +327,7 @@ class ProjectMaintenanceScreen(DbtDialog):
     def _render_columns(node: TreeNode, table: DocTable) -> None:
         children = node.children
         if len(children) == len(table.columns) and all(
-                child.data.name == col.name for child, col in zip(children, table.columns)):
+                child.data is not None and child.data.name == col.name for child, col in zip(children, table.columns)):
             for child, col in zip(children, table.columns):
                 if child.data != col:
                     child.data = col

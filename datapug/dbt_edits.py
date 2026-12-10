@@ -126,7 +126,7 @@ def save_dbt_drafts(project: DbtFiles, drafts: tuple[DbtDraft, ...], *,
 def _append_yaml(text: str, node: yaml.Node, fragment: list | dict, newline: str) -> str:
     """Insert into one block/flow collection without emitting its existing members."""
     start, end = node.start_mark.index, node.end_mark.index
-    if node.flow_style:
+    if isinstance(node, yaml.CollectionNode) and node.flow_style:
         previous = None
         for token in yaml.scan(text, Loader=yaml.SafeLoader):
             if token.start_mark.index < start:
@@ -172,7 +172,9 @@ def _replace_description(text: str, node: yaml.Node, description: str) -> str:
     elif token.style in ('|', '>'):
         raw = text[start:end]
         # Keep header comments and the separator after a block scalar, including CR-only files.
-        spelling += re.match(r'[|>][0-9+-]*([^\r\n]*)', raw)[1] + raw[len(raw.rstrip('\r\n')):]
+        header = re.match(r'[|>][0-9+-]*([^\r\n]*)', raw)
+        assert header is not None
+        spelling += header[1] + raw[len(raw.rstrip('\r\n')):]
     return text[:start] + spelling + text[end:]
 
 
@@ -201,6 +203,8 @@ def add_description(model: DbtModel, before: DbtFile, description: str) -> str:
     else:
         index, = indices
         entry = updated[index] = items[index].copy()
+        if not isinstance(models, yaml.SequenceNode):
+            raise DbtError('The YAML description shares an alias or would change unrelated data. Edit the YAML manually.')
         owner = models.value[index]
         if model.version:
             versions = entry.get('versions', [])
@@ -214,7 +218,10 @@ def add_description(model: DbtModel, before: DbtFile, description: str) -> str:
             entry['versions'] = versions.copy()
             entry['versions'][index] = version
             entry = version
-            owner = _child(owner, 'versions').value[index]
+            versions_node = _child(owner, 'versions')
+            if not isinstance(versions_node, yaml.SequenceNode):
+                raise DbtError('The YAML description shares an alias or would change unrelated data. Edit the YAML manually.')
+            owner = versions_node.value[index]
         if entry.get('description') == description:
             return before.text
         entry['description'] = description

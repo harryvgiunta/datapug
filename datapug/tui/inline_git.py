@@ -77,6 +77,7 @@ class InlineGit:
             while self._pending and self._active is not None:
                 self._pending = False
                 epoch, target = self._epoch, self._active
+                revision: int | None = None
                 try:
                     if not self._loaded:
                         before = await asyncio.to_thread(inline_git_baseline, target[2], target[3])

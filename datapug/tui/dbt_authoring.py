@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from rich.text import Text
 from textual.containers import Vertical
 from textual.widgets import TabbedContent, TextArea
+from textual.widgets.text_area import Document
 
 from datapug.dbt import DbtError
 from datapug.dbt_analysis import DbtAnalysis, Diagnostic, Insight, analyze_file, analyze_native_sql
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
 _DELAY = 0.32
 _TRACE_FILES = 32
 _TRACE_SITES = 1024  # Bound non-SQL dependencies and high fan-out, too.
+
+
+def _doc(editor: TextArea) -> Document:
+    assert isinstance(editor.document, Document)
+    return editor.document
 
 
 @dataclass(frozen=True)
@@ -346,7 +352,7 @@ class DbtAuthoring:
             return True
         index = self._index
         if index is not None and not site.native and (offset is not None or editor.selection.is_empty):
-            pos = offset if offset is not None else editor.document.get_index_from_location(editor.cursor_location)
+            pos = offset if offset is not None else _doc(editor).get_index_from_location(editor.cursor_location)
             try:
                 local = local_symbol_at(index, site.path, site.text, pos)
             except DbtError as exc:
@@ -450,7 +456,7 @@ class DbtAuthoring:
             return
         read_file, paths = ide._dbt_draft_reader(site.home)
         drafts = ide._dbt_project_drafts(site.home)
-        model_revision = ide._dbt_file['revision'] if site.linked else None
+        model_revision = ide._dbt_file['revision'] if site.linked and ide._dbt_file is not None else None
         schema = self._schema(site.source_id)
 
         def plan():
@@ -530,20 +536,20 @@ class DbtAuthoring:
         if file_revision(source) != snapshot.revision or sql != snapshot.result.compiled_sql:
             ide._set_status('Open the saved authored SQL and its current compile result.')
             return
-        offset = origin.document.get_index_from_location(origin.cursor_location)
+        offset = _doc(origin).get_index_from_location(origin.cursor_location)
         page, workspace = ide._document_identity, ide._workspace_key
 
         async def jump():
             if (not await ide._check_dbt_compile_view() or ide._compiled_dbt is not snapshot
                     or page != ide._document_identity or workspace != ide._workspace_key or not ide.session.dbt_enabled
                     or editor.text != source or compiled.text != sql
-                    or origin.document.get_index_from_location(origin.cursor_location) != offset):
+                    or _doc(origin).get_index_from_location(origin.cursor_location) != offset):
                 return
             mapped = counterpart(source, sql, offset, from_compiled=reverse)
             if mapped is None:
                 ide._set_status('No proven source/compiled correspondence at this location.')
                 return
-            destination.move_cursor(destination.document.get_location_from_index(mapped))
+            destination.move_cursor(_doc(destination).get_location_from_index(mapped))
             destination.focus()
 
         ide.run_worker(jump(), group='dbt-counterpart', exclusive=True, exit_on_error=False)
@@ -561,12 +567,12 @@ class DbtAuthoring:
             ide._set_status('Switch back to the dbt draft before finding references')
             return
         editor = ide.editor
-        offset = editor.document.get_index_from_location(editor.cursor_location)
+        offset = _doc(editor).get_index_from_location(editor.cursor_location)
         schema, analysis = ide.session.schema, self._feedback.analysis
 
         def current() -> bool:
             return (not ide._modal_open() and self._site() == site and index is self._index
-                    and editor.document.get_index_from_location(editor.cursor_location) == offset)
+                    and _doc(editor).get_index_from_location(editor.cursor_location) == offset)
 
         def jump(location: DbtReference | None) -> None:
             if location is None or ide._workspace_key != site.workspace or ide._dbt_home != site.home:
@@ -609,7 +615,7 @@ class DbtAuthoring:
         if not editor.selection.is_empty:
             ide._set_status('No field or relation at the selection')
             return
-        offset = editor.document.get_index_from_location(editor.cursor_location)
+        offset = _doc(editor).get_index_from_location(editor.cursor_location)
         detail = editor.dbt_detail(offset, at_caret=True)
         if detail:
             ide.notify(detail, title="Schema & diagnostics", timeout=12)
@@ -621,7 +627,7 @@ class DbtAuthoring:
                 or not self.current):
             return
         editor = self.ide.editor
-        offset = editor.document.get_index_from_location(editor.cursor_location)
+        offset = _doc(editor).get_index_from_location(editor.cursor_location)
         stars = self._feedback.analysis.stars
         star = next((span for span in stars if span.start <= offset <= span.end), None)
         if star is None or not star.replacement:
@@ -632,8 +638,9 @@ class DbtAuthoring:
             self.ide._set_status("Switch back to dbt before expanding the projection")
             return
         editor.history.checkpoint()
-        editor.replace(star.replacement, editor.document.get_location_from_index(star.start),
-                       editor.document.get_location_from_index(star.end),
+        doc = _doc(editor)
+        editor.replace(star.replacement, doc.get_location_from_index(star.start),
+                       doc.get_location_from_index(star.end),
                        maintain_selection_offset=False)
         editor.history.checkpoint()
         editor.focus()

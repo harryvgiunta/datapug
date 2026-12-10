@@ -719,21 +719,50 @@ def _classify_path(path: str, path_roots: Mapping[str, tuple[str, ...]]) -> str:
     return "other"
 
 
-def _load_manifest_json(workspace: Path, project_text: str | None = None) -> dict[str, Any] | None:
+def _load_manifest_json(
+    workspace: Path,
+    project_text: str | None = None,
+    *,
+    target_name: str = "",
+) -> dict[str, Any] | None:
     cfg = _safe_yaml_dict(project_text)
     target_dir = cfg.get("target-path", "target")
     if not isinstance(target_dir, str) or not target_dir.strip():
         target_dir = "target"
-    manifest_path = workspace / target_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        if manifest_path.stat().st_size > 32 * 1024 * 1024:
-            return None
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+    target_root = workspace / target_dir
+    candidates: list[Path] = []
+    if target_name:
+        scoped = target_root / target_name / "manifest.json"
+        if scoped.is_file() and not scoped.is_symlink():
+            candidates.append(scoped)
+    root_manifest = target_root / "manifest.json"
+    if root_manifest.is_file() and not root_manifest.is_symlink():
+        candidates.append(root_manifest)
+    if not candidates and target_root.is_dir() and not target_root.is_symlink():
+        scoped_hits: list[tuple[int, Path]] = []
+        try:
+            for entry in target_root.iterdir():
+                if entry.name.startswith(".") or entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+                    continue
+                if entry.is_dir():
+                    cand = entry / "manifest.json"
+                    if cand.is_file() and not cand.is_symlink():
+                        scoped_hits.append((cand.stat().st_mtime_ns, cand))
+        except OSError:
+            pass
+        if scoped_hits:
+            scoped_hits.sort(reverse=True)
+            candidates.append(scoped_hits[0][1])
+    for manifest_path in candidates:
+        try:
+            if manifest_path.stat().st_size > 128 * 1024 * 1024:
+                continue
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
 
 
 def _find_macro_callers(

@@ -84,7 +84,7 @@ class ProblemDbtContext(DbtAIContext):
 
     def _can_edit_model(self) -> bool:
         # The factory attached the complete file, including SQL tests/macros outside model paths.
-        return self.path.lower().endswith(".sql")
+        return self.path is not None and self.path.lower().endswith(".sql")
 
     async def _editor_tool(self, name: str, args: dict) -> dict:
         if name in {'read_dbt_yaml', 'edit_dbt_yaml'} and args['path'] != self.path:
@@ -92,7 +92,9 @@ class ProblemDbtContext(DbtAIContext):
         return await super()._editor_tool(name, args)
 
     def read_proposal(self, answer: str) -> AIProposal | None:
-        if self.path.lower().endswith((".yaml", ".yml")):
+        path = self.path
+        assert path is not None
+        if path.lower().endswith((".yaml", ".yml")):
             if not self.yaml.used_edit and "```" in answer:
                 raise DbtError("No YAML change was staged. Request an exact edit to the selected YAML file.")
             # With no model, the only possible drafts are the exact-path YAML tool's edits.
@@ -107,7 +109,7 @@ class ProblemDbtContext(DbtAIContext):
         if proposal.kind != "document" or len(proposal.body) > 64_000:
             raise DbtError("Return one complete SQL block for the selected file, at most 64,000 characters.")
         validate_dbt_sql(proposal.body, self.source.dialect)
-        return self._proposal({self.path: DbtDraft(self.path, self.current, proposal.body)}, None)
+        return self._proposal({path: DbtDraft(path, self.current, proposal.body)}, None)
 
 
 def _seed_header(text: str) -> str:
@@ -123,17 +125,19 @@ class RawProblemContext(ProblemDbtContext):
     excerpt: _Excerpt
 
     def read_proposal(self, answer: str) -> AIProposal | None:
-        text = self.excerpt.apply(answer, self.document, seed=self.path.lower().endswith('.csv'))
+        path = self.path
+        assert path is not None
+        text = self.excerpt.apply(answer, self.document, seed=path.lower().endswith('.csv'))
         if text is None:
             return None
-        if self.path.lower().endswith(('.yml', '.yaml')):
+        if path.lower().endswith(('.yml', '.yaml')):
             _validated_yaml(text)
-        if self.path.lower().endswith(".py"):
+        if path.lower().endswith(".py"):
             try:
                 ast.parse(text)
             except (SyntaxError, ValueError, RecursionError):
                 raise DbtError("The replacement is not valid Python. Request a corrected draft.") from None
-        return self._proposal({self.path: DbtDraft(self.path, self.current, text)}, None)
+        return self._proposal({path: DbtDraft(path, self.current, text)}, None)
 
 
 def problem_context(session, target, *, advice_only: bool, save_guard, offset: int):
@@ -143,23 +147,24 @@ def problem_context(session, target, *, advice_only: bool, save_guard, offset: i
               "If this requires configuration, installation, or a change outside the selected target, give "
               "concrete steps and how to verify them in plain text, without a replacement. Do not claim "
               "that anything was run, saved, or fixed. ")
-    path = target.dbt_file[1] if target.dbt_file else None
+    path: str | None = target.dbt_file[1] if target.dbt_file else None
     suffix = Path(path).suffix.lower() if path else ""
     raw = suffix in {".csv", ".md", ".py"}
     project = DbtFiles(target.dbt_file[0]) if path and not advice_only else None
-    if project is not None and DbtIgnore(project).match_file(path):
+    if project is not None and path is not None and DbtIgnore(project).match_file(path):
         advice_only = True  # An old finding cannot authorize sharing a now-ignored file.
     if advice_only or path and not raw and suffix not in {".sql", ".yaml", ".yml"}:
-        context = AdviceContext(session, target.source_id, "")
-        context.tools = []
-        return context, prefix + "Give actionable guidance only. No document or tools are attached."
+        advice = AdviceContext(session, target.source_id, "")
+        advice.tools = []
+        return advice, prefix + "Give actionable guidance only. No document or tools are attached."
     document = _seed_header(target.document) if suffix == '.csv' else target.document
     large = len(document) + len(target.details) > 32_000
     start = max(0, min(offset - _WINDOW // 2, len(document) - _WINDOW)) if large else 0
     excerpt = _Excerpt(start, document[start:start + _WINDOW] if large else document)
     data = {'target': target.page_label, 'dialect': session.sources[target.source_id].dialect,
             'excerpt' if large else 'document': excerpt.text}
-    if project is not None:
+    context: AIContext
+    if project is not None and path is not None:
         revision = target.dbt_file[2]
         disk = project.read(path)
         if disk.revision != revision:
@@ -167,23 +172,25 @@ def problem_context(session, target, *, advice_only: bool, save_guard, offset: i
         current = DbtFile(target.document, revision, disk.bom)
 
         def read_file(project, requested):
-            if requested != path or project.read(path).revision != context.current.revision:
+            if requested != path or project.read(path).revision != dbt_context.current.revision:
                 raise DbtError("The selected file changed. Reload it and recheck the problem.")
-            return context.current
+            return dbt_context.current
 
         kind = RawProblemContext if raw or large else ProblemDbtContext
-        context = kind(session, target.source_id, path, project, current, None, None,
-                       ask_user=None, save_guard=save_guard, move_request=None, read_file=read_file)
-        if isinstance(context, RawProblemContext):
-            context.excerpt = excerpt
+        dbt_context = kind(session, target.source_id, path, project, current, None, None,
+                           ask_user=None, save_guard=save_guard, move_request=None, read_file=read_file)
+        if isinstance(dbt_context, RawProblemContext):
+            dbt_context.excerpt = excerpt
+        context = dbt_context
     else:
-        context = ProblemContext(session, target.source_id, target.document, target.parameters, target.function_name)
+        problem = ProblemContext(session, target.source_id, target.document, target.parameters, target.function_name)
         if large:
-            context.excerpt = excerpt
+            problem.excerpt = excerpt
             # All but the bounded replacement is locally reconstructed from the pinned draft.
-            context._query_text_limit = max(context._query_text_limit, len(document) + 32_000)
+            problem._query_text_limit = max(problem._query_text_limit, len(document) + 32_000)
             if target.parameters is not None:
-                context.function_fields = json.loads(target.details)
+                problem.function_fields = json.loads(target.details)
+        context = problem
     tools = {"schema", "validate_sql"}  # Still subject to the source's ordinary permission checks.
     if raw or large:
         tools = set()

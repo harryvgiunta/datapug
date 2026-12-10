@@ -9,20 +9,22 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from time import monotonic
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.color import Color
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
-from textual.content import Content, Span, Text
+from textual.content import Content, Span
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.style import Style
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Document
 from textual.worker import Worker
 from textual.timer import Timer
 
@@ -43,6 +45,9 @@ from .chat_dbt_action import ChatDbtAction
 from .dbt_workflow import DbtWorkflowRun
 from .editing import DraftTextArea
 from .pending_edits import PendingEdits
+
+if TYPE_CHECKING:
+    from .app import DataPugApp
 
 
 MAX_QUERY_REPAIRS = 2  # Additional SQL drafts, independent of transport retries.
@@ -101,6 +106,8 @@ class ChatStatus(Static):
             return super().render()
         accent = Color.parse(self.app.theme_variables["accent"])
         base = self.visual_style.foreground
+        if base is None:
+            return super().render()
         radius = 5
         peak = int(monotonic() * 12) % (self._wave_length + 2 * radius) - radius
         spans = [
@@ -123,6 +130,7 @@ class ComposerArea(DraftTextArea):
         if self.selection.start != self.selection.end:
             return None
         text = self.text
+        assert isinstance(self.document, Document)
         end = self.document.get_index_from_location(self.cursor_location)
         start = end - 3
         if (start < 0 or text[start:end].casefold() != "\\fn"
@@ -172,7 +180,7 @@ class AIDiagnosticsScreen(ModalScreen):
             with Horizontal(id="ai-log-buttons"):
                 yield Button("Copy logs", id="ai-log-copy")
                 yield Button("Refresh", id="ai-log-refresh")
-                yield Button("Close", id="ai-log-close", tooltip=binding_tooltip(self.BINDINGS, "close"))
+                yield Button("Close", id="ai-log-close", tooltip=binding_tooltip([b for b in self.BINDINGS if isinstance(b, Binding)], "close"))
 
     def on_mount(self) -> None:
         self._refresh_log()
@@ -583,6 +591,8 @@ class AIChats:
         try:
             ask_user = lambda question: self._ask_user(chat, generation, question)
             save_guard = lambda: self._mutation_guard(chat, generation)
+            context: AIContext | None
+            system: str
             if problem:
                 context, system = problem_context(
                     self.session, target, advice_only=problem == 'advice', offset=problem_offset,
@@ -591,17 +601,20 @@ class AIChats:
             elif attachment:
                 attachment.check()
                 context = None  # This turn must not even construct ordinary editor context.
+                system = EVIDENCE_SYSTEM
             elif target.dbt_home:
-                context = self.app.dbt_ai_context(target, ask_user=ask_user, user_request=prompt,
-                                                  save_guard=lambda: self._mutation_guard(chat, generation, background=True))
-                context.offer_execution(ChatDbtAction(self, chat, target, context, generation).review)
+                dbt_context: DbtAIContext = self.app.dbt_ai_context(
+                    target, ask_user=ask_user, user_request=prompt,
+                    save_guard=lambda: self._mutation_guard(chat, generation, background=True))
+                dbt_context.offer_execution(ChatDbtAction(self, chat, target, dbt_context, generation).review)
+                context = dbt_context
+                system = dbt_context.system_prompt()
             else:
                 context = AIContext(
                     self.session, target.source_id, target.document, target.parameters, target.function_name,
                     save_guard=save_guard, ask_user=ask_user, user_request=prompt,
                 )
-            if not problem:
-                system = EVIDENCE_SYSTEM if attachment else context.system_prompt()
+                system = context.system_prompt()
             if (not problem and not attachment and target.parameters is None and target.model_folder is None
                     and not (isinstance(context, DbtAIContext) and context.model_target_kind == "new")):
                 if target.identity[-1]:
@@ -656,7 +669,7 @@ class AIChats:
         chat.provider_snapshot = (self.session.ai_provider_revision, default_config)
         chat.turns += 1
         if chat.title == "New chat":
-            chat.title = {"advice": "Problem guidance", "repair": "Fix problem"}.get(problem) or " ".join(prompt.split())[:80]
+            chat.title = ({"advice": "Problem guidance", "repair": "Fix problem"}.get(problem) if problem is not None else None) or " ".join(prompt.split())[:80]
         # Retrying a failed diagnostic through ordinary Send would lose its restricted authority.
         chat.pending_prompt = "" if problem else prompt
         chat.transcript += f"You: {prompt}\n\n"
@@ -700,7 +713,8 @@ class AIChats:
         chat.transcript += "DataPug: Response interrupted by a follow-up. Completed exchanges and saves retained.\n\n"
         chat.diagnostics.record("Turn steered", "Restarting with the original request, completed exchanges and new instruction.")
         self._clear_question(chat)
-        chat.worker.cancel()
+        if chat.worker is not None:
+            chat.worker.cancel()
         chat.generation += 1
         chat.worker = None
         chat.proposal = None
@@ -1068,8 +1082,8 @@ class AIChats:
         chat.proposal = proposal
         chat.validation_error = error
         chat.query_warning = warning
-        if error or warning:
-            chat.status_text = "Needs a fix: " + (error or warning)
+        if issue := error or warning:
+            chat.status_text = "Needs a fix: " + issue
         else:
             chat.status_text = ("Review the draft, then Save function. Saving does not execute the query."
                                 if chat.saves_function else
@@ -1093,7 +1107,7 @@ class AIChats:
                 return "Repair must leave pages that passed their checks unchanged."
         return context.validate_replacement(candidate, draft_only=True)
 
-    async def _respond(self, chat: AIChat, config, context: AIContext,
+    async def _respond(self, chat: AIChat, config, context: AIContext | None,
                        messages: list[dict], generation: int, on_usage: client.UsageCallback) -> None:
         try:
             await self._await_context_lane(chat, generation)
@@ -1145,8 +1159,10 @@ class AIChats:
                 try:
                     proposal = None if context.saved_functions else context.read_proposal(answer)
                     client.reject_credentials(proposal, client.credential_values(config))
-                    if attempt and (problem := self._repair_draft_error(chat.proposal, proposal, context)):
-                        raise ValueError(problem)
+                    if attempt:
+                        assert chat.proposal is not None
+                        if problem := self._repair_draft_error(chat.proposal, proposal, context):
+                            raise ValueError(problem)
                 except ValueError as exc:
                     chat.status_text = str(exc)
                     chat.diagnostics.record("Proposal decoding failure", str(exc))
@@ -1164,7 +1180,7 @@ class AIChats:
                     break
                 if not self.session.ai_test_queries:
                     break
-                feedback = chat.query_warning
+                feedback = chat.query_warning or ""
             else:
                 chat.status_text = f"No passing draft after {MAX_QUERY_REPAIRS} repair attempts. " + chat.status_text
             chat.status = "error" if chat.validation_error or chat.query_warning else "idle"
@@ -1299,34 +1315,40 @@ class AIChats:
         saves_function = chat.saves_function
         source_key = chat.source_key or self.session.source_key(chat.target.source_id)
         dbt = proposal.kind == "dbt"
-        remaining = patch.accept(hunk) if hunk is not None else None
+        dbt_context = context if isinstance(context, DbtAIContext) else None
+        remaining = patch.accept(hunk) if patch is not None and hunk is not None else None
         text = remaining.before if remaining is not None else patch.after if patch is not None else None
         publication = proposal
         if dbt and patch is not None:
             if path is None:
                 publication = AIProposal("Current query", dbt_document=text)
             else:
+                assert dbt_context is not None
                 draft = next(d for d in proposal.dbt_drafts if d.path == path)
-                publication = AIProposal(path, dbt_drafts=(replace(context.publication_draft(draft), text=text),))
+                publication = AIProposal(path, dbt_drafts=(replace(dbt_context.publication_draft(draft), text=text),))
         elif dbt and proposal.dbt_move is None and chat._patch_proposal is proposal:
+            assert dbt_context is not None
             # Bundle Apply after a partial selection must not republish finished files.
             pending = chat.file_patches()
             publication = replace(proposal, dbt_document=proposal.dbt_document if None in pending else None,
-                                  dbt_drafts=tuple(context.publication_draft(d) for d in proposal.dbt_drafts
+                                  dbt_drafts=tuple(dbt_context.publication_draft(d) for d in proposal.dbt_drafts
                                                    if d.path in pending))
         elif patch is not None:
             publication = replace(proposal, body=text)
+        written = None
         try:
             if patch is not None:
                 if dbt:
-                    error = context.validate_selection(proposal, publication)
+                    assert dbt_context is not None
+                    error = dbt_context.validate_selection(proposal, publication)
                 elif text != patch.after:
                     error = context.validate_replacement(publication, draft_only=bool(chat.query_warning))
                 if error:
                     raise DbtError(error)
             if path is not None:
+                assert dbt_context is not None
                 result, written = panel.apply_file(publication, target)
-                context.record_publication(path, written)
+                dbt_context.record_publication(path, written)
                 if target.dbt_file and target.dbt_file[1] == path:
                     chat.target = replace(target, document=written.text,
                                           dbt_file=(*target.dbt_file[:2], written.revision))
@@ -1356,7 +1378,7 @@ class AIChats:
         pending = patch is not None and bool(chat._patches)
         # TextArea can normalize mixed line endings. The pending anchors describe only
         # our exact splice; don't rematch them to subsequently observed text.
-        lost_baseline = pending and (panel._target_for(chat) != chat.target if path is None else written.text != text)
+        lost_baseline = pending and (panel._target_for(chat) != chat.target if path is None else written is None or written.text != text)
         if lost_baseline:
             pending = False
         if not pending:
@@ -1471,6 +1493,10 @@ class ConversationTab(Horizontal):
 
 class ConversationTabs(Horizontal, can_focus=True):
     """Source-isolated recent chats, independent of request lifetime."""
+
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
 
     BINDINGS = [
         # A focused tab is inside HorizontalScroll, which otherwise consumes these keys.
@@ -1705,8 +1731,11 @@ class ChatReasoningScreen(ModalScreen[tuple[str | None, str | None] | None]):
 
     @on(Button.Pressed, "#chat-reasoning-save")
     def _save(self) -> None:
-        values = [self.query_one("#chat-" + field, Select).value for field in ("thinking-level", "reasoning-effort")]
-        self.dismiss(tuple(None if value == "inherit" else value for value in values))
+        def read(field: str) -> str | None:
+            value = self.query_one("#chat-" + field, Select).value
+            return None if value == "inherit" or not isinstance(value, str) else value
+
+        self.dismiss((read("thinking-level"), read("reasoning-effort")))
 
     @on(Button.Pressed, "#chat-reasoning-cancel")
     def action_cancel(self) -> None:
@@ -1751,6 +1780,10 @@ class AIUsageScreen(ModalScreen[None]):
 
 class AIPanel(Vertical):
     """A view of one selectable chat. Hiding/unmounting never owns cancellation."""
+
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
 
     class VisibilityChanged(Message):
         """The shared workspace should refresh its splitters after layout settles."""
@@ -1842,7 +1875,7 @@ class AIPanel(Vertical):
         yield composer
         with Horizontal(classes="ai-buttons"):
             yield Button("Send", id="ai-send", variant="primary", compact=True,
-                         tooltip=binding_tooltip(self.BINDINGS, "send", context="AI pane focused"))
+                         tooltip=binding_tooltip([b for b in self.BINDINGS if isinstance(b, Binding)], "send", context="AI pane focused"))
             yield Button("Cancel", id="ai-cancel", disabled=True, compact=True)
             yield Button("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         with Horizontal(classes="ai-buttons"):
@@ -2008,6 +2041,7 @@ class AIPanel(Vertical):
             self.app._flush_workspace()
             target = self._editor_target()
         editor = self.app.active_sql_editor()
+        assert isinstance(editor.document, Document)
         offset = editor.document.get_index_from_location(editor.cursor_location)
         provider = self.session.ai_provider_revision
         chat = self.manager.create(target, visible=True)
@@ -2167,9 +2201,9 @@ class AIPanel(Vertical):
             editor.load_text(body)
         editor.styles.height = min(12, max(5, len(body.splitlines()) + 2))
         details = self.query_one("#ai-function-details", Static)
-        details.display = chat.proposal is not None and chat.proposal.function is not None
-        if details.display:
-            fn = chat.proposal.function
+        fn = chat.proposal.function if chat.proposal is not None else None
+        details.display = fn is not None
+        if fn is not None and chat.proposal is not None:
             from datapug.sql import format_parameters
 
             details.update(f"{fn.name}({format_parameters(fn)})\n{fn.doc}\nExample call: {chat.proposal.arguments}")
@@ -2177,10 +2211,11 @@ class AIPanel(Vertical):
 
     def _draw_target(self, chat: AIChat | None, current: AITarget) -> None:
         matching = chat is None or chat.matches_target(current)
-        target = current if matching else chat.target
+        target = current if chat is None or matching else chat.target
         config = chat.provider_snapshot[1] if chat and chat.worker and chat.provider_snapshot else self.session.ai_config
         lines = [f"AI model: {config.model or 'not configured'}"]
         if target is None:
+            assert chat is not None
             lines.append(f"Saved target: {chat.target_label}")
         elif target.model_folder is not None:
             lines.extend((f"Target: {target.page_label}", "No page attached"))
@@ -2315,7 +2350,7 @@ class AIPanel(Vertical):
             return
         actions["ai-question-submit"] = self.action_answer_question
         actions.update({"ai-reasoning": self.action_reasoning, "ai-usage": self.action_usage})
-        action = actions.get(event.button.id)
+        action = actions.get(event.button.id) if event.button.id is not None else None
         if action is not None:
             event.stop()
             action()
@@ -2368,6 +2403,7 @@ class AIPanel(Vertical):
                 self._status("Chat, draft or source changed; reopen the function picker.")
             return
         composer = self._composer
+        assert composer is not None and isinstance(composer.document, Document)
         start, end = span
         composer.history.checkpoint()
         composer.replace(fn.name + "()", composer.document.get_location_from_index(start),

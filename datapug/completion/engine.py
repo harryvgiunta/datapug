@@ -400,7 +400,8 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
     index = table_index(schema, dialect)
     tables = index.by_namespace.get(qualifier, ()) if qualifier else index.entries
     for table, parts in (() if following_dot else tables):
-        match_name = parts[-1]
+        leaf = parts[-1]
+        match_name = leaf
         if fresh and not qualifier and len(parts) > 1:
             qualified_name = ".".join(parts)
             qualified_match = _match(context.token, qualified_name)
@@ -409,10 +410,10 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
                 match_name = qualified_name
         if _match(context.token, match_name) is None:
             continue
-        insert = (_identifier(parts[-1], dialect, context.quote) if qualifier or len(parts) == 1
+        insert = (_identifier(leaf, dialect, context.quote) if qualifier or len(parts) == 1
                   else _qualified(table.name, dialect))
-        label = parts[-1] if qualifier else table.name
-        alias = _identifier(_alias(parts[-1], context), dialect) if alias_allowed else ""
+        label = leaf if qualifier else table.name
+        alias = _identifier(_alias(leaf, context), dialect) if alias_allowed else ""
         if fresh:
             insert = ".".join(_identifier(part, dialect, '"') for part in parts)
         if alias:
@@ -437,7 +438,7 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
                         join_insert = insert + (document[context.end:join_end] if following_alias else "")
                         offers.add(Suggestion(label + " ON " + condition, join_insert + " ON " + condition,
                                               "table and foreign-key join", "join", end=join_end, table=table.name),
-                                   name=parts[-1], relevance=0)
+                                   name=leaf, relevance=0)
     if not qualifier:
         # A literal namespace prefix is more useful than another relation's bare
         # name prefix. Keep exact matches, empty slots, and SQL entry unchanged.
@@ -495,8 +496,10 @@ def _conflict_targets(document: str, context: Context, schema: SchemaContext, of
                          for i, key in enumerate(index.keys) if key is not None)
         label = f"({keys})"
         insert = keys + ("" if suffix.startswith(")") else ")") if after_open else label
+        first_key = index.keys[0]
+        assert first_key is not None
         offers.add(Suggestion(label, insert, f"conflict target · {index.name}", "index", index.detail),
-                   name=index.keys[0], relevance=0)
+                   name=first_key, relevance=0)
 
 
 _EXTRA_COMMON_POSTGRES_FUNCTIONS = frozenset({
@@ -564,9 +567,10 @@ def _functions(document: str, context: Context, schema: SchemaContext,
     for routine, parts in index.by_kind.get((qualifier or None, kind), ()):
         if not explicit and relation_only and schema.routines and schema.fn_by_name(routine.name) is None:
             continue  # Native table routines stay discoverable by explicit name or namespace.
-        if _match(context.token, parts[-1]) is None:
+        leaf = parts[-1]
+        if _match(context.token, leaf) is None:
             continue
-        folded = parts[-1].casefold()
+        folded = leaf.casefold()
         is_used = folded in offers.function_usage
         is_pg_obscure = (not qualifier and len(parts) > 1 and parts[0] == "pg_catalog"
                          and schema.fn_by_name(routine.name) is None
@@ -577,12 +581,12 @@ def _functions(document: str, context: Context, schema: SchemaContext,
             # or explicitly qualified with `pg_catalog.`.
             continue
         implicit = (len(parts) > 1 and parts[0] in {"pg_catalog", schema.default_schema}
-                    and parts[-1] not in index.ambiguous)
+                    and leaf not in index.ambiguous)
         if qualifier or len(parts) == 1 or implicit:
-            insert = _identifier(parts[-1], dialect, context.quote)
+            insert = _identifier(leaf, dialect, context.quote)
         else:
             insert = _qualified(routine.name, dialect)
-        label = parts[-1] if qualifier or implicit else routine.name
+        label = leaf if qualifier or implicit else routine.name
         detail = routine.kind + " (" + ", ".join(routine.parameters) + ")"
         if routine.return_type:
             detail += " → " + routine.return_type
@@ -591,7 +595,7 @@ def _functions(document: str, context: Context, schema: SchemaContext,
         relevance = 6 if (relation_only or is_pg_obscure) else 3
         offers.add(Suggestion(label, insert + call_suffix, detail,
                               "function", routine.doc, 0 if has_paren or not routine.parameters else 1, end=call_end),
-                   name=parts[-1], relevance=relevance, category="function", usage_name=parts[-1])
+                   name=leaf, relevance=relevance, category="function", usage_name=leaf)
 
 
 def function_insertion(document: str, offset: int, fn: FnDef, schema: SchemaContext,
@@ -868,7 +872,7 @@ def distinct_field(context: Context, dialect: str) -> Field | None:
 def _value_literals(available: Iterable[object], array_elements: bool, dialect: str):
     if array_elements:
         available = islice((element for value in available for element in (
-            value if type(value) in (tuple, list) else (value,))), 10_000)
+            value if type(value) is tuple or type(value) is list else (value,))), 10_000)
     for value in available:
         # Never truncate a literal into a different value or render huge cells.
         if isinstance(value, (str, bytes)) and len(value) > 4096:

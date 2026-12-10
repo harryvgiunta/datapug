@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
 from textual import events, on
@@ -33,6 +33,7 @@ from datapug.lineage_diff import (
     LineageImpactReport,
     NodeDiffStatus,
     NodeImpact,
+    _load_manifest_json,
     analyze_lineage_diff,
 )
 from datapug.shadow_git import (
@@ -476,8 +477,12 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         self._defer = False
         self._state_path = default_state_path
         self._can_run = can_run
+        proj_file = state.workspace / "dbt_project.yml"
+        proj_text = proj_file.read_text(encoding="utf-8", errors="replace") if proj_file.is_file() else None
+        self._manifest = _load_manifest_json(state.workspace, proj_text)
         self.plan: DbtBuildPlan = generate_dbt_build_plan(
-            state, report=report, index=index, scope=self._scope, defer=self._defer, state_path=self._state_path
+            state, report=report, index=index, scope=self._scope, defer=self._defer, state_path=self._state_path,
+            manifest=self._manifest,
         )
 
     def compose(self) -> ComposeResult:
@@ -511,6 +516,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
             scope=self._scope,
             defer=self._defer,
             state_path=self._state_path,
+            manifest=self._manifest,
         )
         for btn_id, sc in (
             ("#scope-changed", SelectorScope.CHANGED_ONLY),
@@ -722,7 +728,7 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
                 if self.is_mounted:
                     self._set_busy(False)
                     self._show_error(msg)
-                self.app._set_status(msg)
+                cast("DataPugApp", self.app)._set_status(msg)
                 self.app.notify(msg, title="Git Initialization Failed", severity="error", timeout=8)
                 return
             if self.is_mounted:
@@ -892,7 +898,7 @@ class LineageDiffPopup(Vertical):
         self.node_key = ""
 
     def action_close(self) -> None:
-        self.app.lineage.close_diff_popup()
+        cast("DataPugApp", self.app).lineage.close_diff_popup()
 
 
 class DiffController:
@@ -1307,17 +1313,17 @@ class DiffController:
                 index = graph.index if graph is not None else ide.dbt_authoring._index
                 dialect = ide.session.dialect
 
-                def compute() -> LineageImpactReport | None:
-                    mgr.refresh(drafts=drafts)
+                def compute(manager: DiffStateManager) -> LineageImpactReport | None:
+                    manager.refresh(drafts=drafts)
                     report = analyze_lineage_diff(
-                        mgr,
+                        manager,
                         index=index,
                         graph=graph,
                         drafts=drafts,
                         dialect=dialect,
                     )
                     if (
-                        mgr.mode == DiffMode.GIT_DIFF
+                        manager.mode == DiffMode.GIT_DIFF
                         and not report.file_diffs
                         and not report.node_impacts
                         and not report.deleted_nodes
@@ -1326,7 +1332,7 @@ class DiffController:
                     return report
 
                 try:
-                    report = await asyncio.to_thread(compute)
+                    report = await asyncio.to_thread(compute, mgr)
                 except (ShadowGitError, DbtError):
                     continue
                 if not ide.is_mounted or ide._closing or ide._dbt_home != home:
@@ -1564,6 +1570,8 @@ class DiffController:
                 self.sync_editor()
                 summary = report.summary_text() if report else "No changes"
                 self.ide._set_status(f"Local Git Diff active · {summary}")
+                return
+            if not isinstance(result, tuple):
                 return
             base_ref, target_ref, use_three_dot = result
             try:

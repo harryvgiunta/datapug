@@ -15,6 +15,7 @@ from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widgets import Button, OptionList, Static, TabbedContent
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Document
 
 from datapug.dbt_analysis import DbtAnalysis, Diagnostic
 from datapug.dbt_files import file_revision
@@ -521,6 +522,7 @@ class ProblemsPanel(ProblemsDock):
             if editor.read_only or row.replacement is None:
                 return
             doc = editor.document
+            assert isinstance(doc, Document)
             editor.history.checkpoint()
             editor.replace(row.replacement, doc.get_location_from_index(start), doc.get_location_from_index(end))
             editor.history.checkpoint()
@@ -609,4 +611,6 @@ class ProblemsPanel(ProblemsDock):
             editor.reveal_relation_definition((start, end))
         else:
             editor.focus()
-            editor.move_cursor(editor.document.get_location_from_index(start), center=True)
+            doc = editor.document
+            assert isinstance(doc, Document)
+            editor.move_cursor(doc.get_location_from_index(start), center=True)

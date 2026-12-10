@@ -1,12 +1,17 @@
 """Explicit PostgreSQL definition reads. Never part of schema refresh or AI context."""
 from __future__ import annotations
 
+from time import perf_counter
+
 from datapug.sql import quote_identifier, relation_parts
 
 from .datasources import (
     DataSource, EngineError, _PG_COLLATION_ACCESS, _PG_COLLATION_PROVIDERS, _PG_RELATION_ACCESS,
-    _PG_RELATION_KINDS, _PG_ROUTINE_ACCESS, _PG_SCHEMA_USAGE, _PG_SEQUENCE_ACCESS, _PG_TYPE_ACCESS, _safe_error,
+    _PG_RELATION_KINDS, _PG_ROUTINE_ACCESS, _PG_SCHEMA_USAGE, _PG_SEQUENCE_ACCESS, _PG_TYPE_ACCESS,
+    _discard_connection, _postgres_disconnected, _safe_error,
 )
+
+_DEFINITION_TIMEOUT = 10.0
 
 _ROUTINE = f"""
 SELECT pg_catalog.pg_get_functiondef(p.oid)
@@ -101,13 +106,24 @@ def postgres_definition(source: DataSource, kind: str, name: str, *, oid: int | 
     with source._lock:
         if source.kind != "postgres-live" or source.con is None or source.con.closed:
             raise EngineError("Reconnect to PostgreSQL before opening a definition")
+        if _postgres_disconnected(source.con):
+            _discard_connection(source)
+            raise EngineError("Reconnect to PostgreSQL before opening a definition")
+        con = source.con
+        con.wait_deadline = perf_counter() + _DEFINITION_TIMEOUT
         try:
             # Savepoints keep a failed lookup from aborting a user's transaction.
-            with source.con.transaction(), source.con.cursor() as cursor:
+            with con.transaction(), con.cursor() as cursor:
                 cursor.execute(query, params)
                 row = cursor.fetchone()
         except Exception as exc:
+            if _postgres_disconnected(con, exc) or getattr(con, "wait_expired", False):
+                _discard_connection(source)
             raise _safe_error(exc, "PostgreSQL definition lookup") from None
+        finally:
+            con.wait_deadline = None
+            if getattr(con, "wait_expired", False):
+                _discard_connection(source)
     if row is None:
         raise EngineError("PostgreSQL object is no longer visible; refresh schema")
     return _format_definition(kind, row)
@@ -115,10 +131,14 @@ def postgres_definition(source: DataSource, kind: str, name: str, *, oid: int | 
 
 def _format_definition(kind: str, row: tuple) -> str:
     if kind in {"routine", "index", "view", "materialized view"}:
+        if not isinstance(row[0], str):
+            raise EngineError("PostgreSQL object definition is unavailable; refresh schema")
         return row[0].rstrip()
     if kind in _RELKINDS:
         key, bound, columns, constraints = row
-        lines = ["-- Column and constraint definitions (not a complete CREATE statement)", *columns, *constraints]
+        cols = [c for c in (columns or ()) if isinstance(c, str)]
+        cons = [c for c in (constraints or ()) if isinstance(c, str)]
+        lines = ["-- Column and constraint definitions (not a complete CREATE statement)", *cols, *cons]
         if key:
             lines.append("PARTITION BY " + key)
         if bound:
@@ -141,13 +161,15 @@ def _format_definition(kind: str, row: tuple) -> str:
         ) if value is not None)
     else:
         base, not_null, default, constraints, columns = row
+        cols = [c for c in (columns or ()) if isinstance(c, str)]
+        cons = [c for c in (constraints or ()) if isinstance(c, str)]
         if kind == "composite":
-            lines = ["-- Composite attributes", *columns]
+            lines = ["-- Composite attributes", *cols]
         else:
             lines = ["AS " + base]
             if default is not None:
                 lines.append("DEFAULT " + default)
             if not_null:
                 lines.append("NOT NULL")
-            lines.extend(constraints)
+            lines.extend(cons)
     return "\n".join(lines)

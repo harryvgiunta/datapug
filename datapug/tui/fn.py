@@ -15,15 +15,15 @@ import json
 from time import monotonic
 
 from uuid import uuid4
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from rich.text import Text
 from textual import on
 from textual.actions import SkipAction
 from textual.binding import Binding
 from textual.message import Message
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.content import Text
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
@@ -268,7 +268,7 @@ class FnEditor(Vertical):
         self._draft_ready = False
         self._draft_timer = None
         self._draft_changed_at = 0.0
-        self._draft_body: TextArea | None = None
+        self._draft_body: QueryTextArea | None = None
         self._draft_inputs: dict[str, Input] = {}
         self._draft_snapshot: dict = {}
         self._leaving = False
@@ -326,7 +326,7 @@ class FnEditor(Vertical):
     def on_mount(self) -> None:
         self.preview_grid.cursor_type = "cell"
         self.query_one("#fn-reconnect").display = not self.session.source_connected(self.source_id)
-        self._draft_body = self.query_one("#fn-body", TextArea)
+        self._draft_body = self.query_one("#fn-body", QueryTextArea)
         self._draft_body.border_title = "SQL body · @param binds its declared kind"
         self._draft_inputs = {
             key: self.query_one(selector, Input) for key, selector in (
@@ -366,7 +366,8 @@ class FnEditor(Vertical):
             self._draft_timer.stop()
             self._draft_timer = None
         self.source_id = self.session.active_id
-        self.query_one("#fn-body", QueryTextArea).dialect = self.session.sources[self.source_id].dialect
+        body = self._draft_body or self.query_one("#fn-body", QueryTextArea)
+        body.dialect = self.session.sources[self.source_id].dialect
         self.selected = draft["selected"] if draft else ""
         self._draft_identity = draft["identity"] if draft else str(uuid4())
         self._draft_snapshot = {}
@@ -376,8 +377,8 @@ class FnEditor(Vertical):
             select.value = self.source_id
             for key, widget in self._draft_inputs.items():
                 widget.value = draft[key] if draft else ""
-            self._draft_body.load_text(draft["body"] if draft else "")
-            self._draft_body.move_cursor(tuple(draft["cursor"]) if draft else (0, 0))
+            body.load_text(draft["body"] if draft else "")
+            body.move_cursor(tuple(draft["cursor"]) if draft else (0, 0))
         palette = self.query_one(CommandPalette)
         palette.source_id = self.source_id
         palette.close()
@@ -447,7 +448,7 @@ class FnEditor(Vertical):
             return
         if not self.ide.select_source(event.value, open_function=True):
             with self.prevent(Select.Changed):
-                event.select.value = self.source_id
+                cast(Select[str], event.select).value = self.source_id
 
     def _select_target(self, source_id: str) -> None:
         self.ide._cancel_connection()

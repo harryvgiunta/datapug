@@ -28,6 +28,12 @@ _MASK = re.compile(r"[^\r\n]")
 _COMMON = ("config", "doc", "env_var", "is_incremental", "log", "ref", "return", "run_query", "source", "var")
 
 
+def _match_end(pattern: re.Pattern[str], text: str, start: int, end: int | None = None) -> int:
+    match = pattern.match(text, start) if end is None else pattern.match(text, start, end)
+    assert match is not None
+    return match.end()
+
+
 def _active(document: str, offset: int, dialect: str) -> _Tag | None:
     chunks, previous = [], 0
     captures = []
@@ -200,10 +206,10 @@ def _draft_arguments(tag: _Tag, document: str, offset: int, args: _Arguments) ->
     if slot.quote and _value(document, before) is not None:
         end, closed_quote = slot.end, True
     else:
-        end = _NAME_TAIL.match(document, offset, tag.body_end).end()
+        end = _match_end(_NAME_TAIL, document, offset, tag.body_end)
         closed_quote = bool(slot.quote and document.startswith(slot.quote, end))
         end += int(closed_quote)
-    next_pos = _SPACE.match(document, end).end()
+    next_pos = _match_end(_SPACE, document, end)
     following = document[next_pos:next_pos + 1]
     host_tail = (following in {"}", ";"} or document.startswith(("--", "/*"), next_pos)
                  or next_pos > end and following.isalpha() and not re.match(r"(?:and|or|if|in|is|not)\b", document[next_pos:]))
@@ -273,11 +279,11 @@ def _complete_source(index: DbtIndex, document: str, offset: int, args: _Argumen
                    for name in _matching(slot.prefix, groups))
         if len(args.spans) == 2:
             # Reuse the authored comma, whitespace and opening quote. The next key edits the table slot.
-            end = _SPACE.match(document, args.spans[1][0]).end()
+            end = _match_end(_SPACE, document, args.spans[1][0])
             end += int(document[end:end + 1] in {"'", '"'})
             choices = (replace(item, insert=item.insert + document[slot.end:end], end=end) for item in choices)
         return _result(slot, choices, args)
-    if args.index == 1 and (first := _value(document, args.spans[0])):
+    if args.index == 1 and args.spans and (first := _value(document, args.spans[0])):
         group = first[0]
         names = {item.name for item in sources if item.source == group and index.resolve("source", (group, item.name), {})}
         return _result(slot, (_literalize_before(_item(slot, name, group, "source", args), document, slot, (first,))
@@ -306,8 +312,9 @@ def _complete_ref(index: DbtIndex, document: str, offset: int, args: _Arguments)
     keyword = _VERSION_KEY.match(document, lo, hi)
     if keyword and offset >= keyword.end() and args.index in {1, 2} and len(args.spans) == args.index + 1:
         slot = _slot(document, offset, (keyword.end(), hi))
-        before = tuple(_value(document, span) for span in args.spans[:args.index])
-        if slot is not None and all(before):
+        raw_before = tuple(_value(document, span) for span in args.spans[:args.index])
+        before = tuple(value for value in raw_before if value is not None)
+        if slot is not None and len(before) == len(raw_before):
             versions = _versions(index, refs, tuple(value[0] for value in before))
             return _result(slot, (_literalize_before(_item(slot, version, "model version", "version", args, version=True),
                                                     document, slot, before)
@@ -320,29 +327,32 @@ def _complete_ref(index: DbtIndex, document: str, offset: int, args: _Arguments)
         version_keyword, kwargs = _version_suffix(document, args.spans[1:])
         if not version_keyword:
             model = _value(document, args.spans[1]) if len(args.spans) > 1 else None
-            known_model = model and any(item.name == model[0] for item in refs)
+            known_model = model[0] if model is not None and any(item.name == model[0] for item in refs) else None
             _, package_kwargs = _version_suffix(document, args.spans[2:])
             packages = {item.package for item in refs if item.package and
-                        (not known_model or index.resolve("ref", (item.package, model[0]), package_kwargs) is not None)}
+                        (known_model is None or index.resolve("ref", (item.package, known_model), package_kwargs) is not None)}
             options.extend(_item(slot, package, "dbt package", "package", args, next_slot=True)
                            for package in _matching(slot.prefix, packages))
         if len(args.spans) == 1 or version_keyword and len(args.spans) == 2:
-            targets = {name: index.resolve("ref", (name,), kwargs) for name in {item.name for item in refs}}
-            for name in _matching(slot.prefix, (name for name, target in targets.items() if target is not None)):
+            targets = {name: target for name in {item.name for item in refs}
+                       if (target := index.resolve("ref", (name,), kwargs)) is not None}
+            for name in _matching(slot.prefix, targets):
                 item = targets[name]
                 options.append(_item(slot, name, item.label, item.kind, args))
-    elif args.index == 1 and (first := _value(document, args.spans[0])) is not None:
+    elif args.index == 1 and args.spans and (first := _value(document, args.spans[0])) is not None:
         package = first[0]
         has_version, kwargs = _version_suffix(document, args.spans[2:])
         if len(args.spans) == 2 or has_version:
             names = {item.name for item in refs if item.package == package}
-            targets = {name: index.resolve("ref", (package, name), kwargs) for name in names}
-            for name in _matching(slot.prefix, (name for name, target in targets.items() if target is not None)):
+            targets = {name: target for name in names
+                       if (target := index.resolve("ref", (package, name), kwargs)) is not None}
+            for name in _matching(slot.prefix, targets):
                 item = targets[name]
                 options.append(_literalize_before(_item(slot, name, item.label, item.kind, args), document, slot, (first,)))
     if args.index in {1, 2} and len(args.spans) == args.index + 1 and not slot.quote and "version".startswith(slot.prefix):
-        before = tuple(_value(document, span) for span in args.spans[:args.index])
-        if all(before):
+        raw_before = tuple(_value(document, span) for span in args.spans[:args.index])
+        before = tuple(value for value in raw_before if value is not None)
+        if len(before) == len(raw_before):
             versions = _versions(index, refs, tuple(value[0] for value in before))
             options.extend(_literalize_before(_item(slot, version, "model version", "version", args, version=True,
                                                     key="version="), document, slot, before)
@@ -431,7 +441,7 @@ def _expression_tail(document: str, tag: _Tag, call_end: int) -> tuple[int, str]
         if not delimiter.endswith("}}"):
             delimiter = (" " if delimiter == "}" else "") + delimiter + "}"
     else:
-        suffix = document[_SPACE.match(document, call_end).end():]
+        suffix = document[_match_end(_SPACE, document, call_end):]
         compound = (suffix.startswith(("(", ".", "[", "|", "~", "+", "-", "*", "/", "%", "=", "!=", "<", ">"))
                     and not suffix.startswith(("/*", "--")) or re.match(r"(?:if|else|and|or|in|is|not)\b", suffix))
         if tag.closed and not tag.broken or compound:
@@ -465,7 +475,7 @@ def _finish_relation(result: Completion, document: str, tag: _Tag, args: _Argume
     value_end = _trim(document, *args.spans[-1])[1] if args.index < last else result.context.end
     call_end = value_end
     if args.closing:
-        close = _SPACE.match(document, call_end).end()
+        close = _match_end(_SPACE, document, call_end)
         if not document.startswith(")", close):
             return result
         call_end = close + 1
@@ -482,7 +492,9 @@ def _finish_relation(result: Completion, document: str, tag: _Tag, args: _Argume
                 continue
             name = model[0]
         elif item.kind == "version":
-            name = _value(document, args.spans[args.index - 1])[0]
+            previous = _value(document, args.spans[args.index - 1])
+            assert previous is not None
+            name = previous[0]
         insert = item.insert + document[result.context.end:value_end]
         if args.closing:
             insert += document[value_end:call_end]
@@ -519,7 +531,7 @@ def _complete_var(index: DbtIndex, document: str, offset: int, tag: _Tag, args: 
         if tag.kind == "{" and tag.tokens[0].start == args.start:
             call_end = end
             if args.closing:
-                call_end = _SPACE.match(document, end).end() + 1
+                call_end = _match_end(_SPACE, document, end) + 1
             if tail := _expression_tail(document, tag, call_end):
                 end, delimiter = tail
                 after += document[slot.end:call_end] + delimiter
@@ -584,7 +596,7 @@ def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Ta
         return _result(slot, ())
     suffix = document[right:tag.body_end].lstrip()
     tail, back = ("", 0) if suffix.startswith("(") else ("(", 0) if suffix.startswith(")") else ("()", 1)
-    names = dict.fromkeys(_COMMON, "dbt function")
+    names: dict[str, str] = dict.fromkeys(_COMMON, "dbt function")
     names.update({"builtins.ref": "dbt builtin", "builtins.source": "dbt builtin"})
     if index is not None:
         for macro in index.macros:
@@ -597,7 +609,7 @@ def _complete_macro(index: DbtIndex | None, document: str, offset: int, tag: _Ta
     if (index is not None and tag.kind == "{" and not before and slot.prefix == "var"
             and right == offset and index.variables):
         # Keep the regular var() function first. Variable rows can instead finish the call in one edit.
-        pos = _SPACE.match(document, right).end()
+        pos = _match_end(_SPACE, document, right)
         if document.startswith("(", pos):
             argument_offset = pos + 1
             args = _arguments(tag, document, argument_offset)

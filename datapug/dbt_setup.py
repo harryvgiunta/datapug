@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import yaml
 
@@ -315,7 +316,7 @@ def _plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput,
         raise DbtError("Choose a supported relation and key column from the source.")
     if target == "d1" and upstream.schema != "main":
         raise DbtError("A Cloudflare D1 input must belong to the linked database's main namespace.")
-    table = {"name": "records", "identifier": upstream.identifier}
+    table: dict[str, Any] = {"name": "records", "identifier": upstream.identifier}
     if target == "duckdb":
         path = upstream.parquet
         if ((upstream.schema, upstream.identifier) != ("main", "data")

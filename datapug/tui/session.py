@@ -25,7 +25,7 @@ from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
 from types import EllipsisType
-from typing import TextIO
+from typing import TextIO, TypeGuard
 from uuid import uuid4
 
 from datapug.ai.client import AIConfig, AIUsage, UsageCallback
@@ -80,10 +80,15 @@ class _ValueSample:
 
 
 def _sample_scalar(value: object) -> bool:
-    kind = type(value)
-    return (kind in _SAMPLE_TYPES and not (
-        (kind is float and not isfinite(value)) or (kind is Decimal and not value.is_finite())
-        or (kind is str and "\x00" in value)))
+    if type(value) not in _SAMPLE_TYPES:
+        return False
+    if isinstance(value, float):
+        return isfinite(value)
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, str):
+        return "\x00" not in value
+    return True
 
 
 def _sample_values(values: Iterable[object], limit: int, budget: int, capped: bool) -> _ValueSample:
@@ -98,7 +103,7 @@ def _sample_values(values: Iterable[object], limit: int, budget: int, capped: bo
         if cost > _SAMPLE_CELL_BYTES:
             capped = True
             continue
-        if kind in (list, tuple):
+        if kind in (list, tuple) and isinstance(value, (list, tuple)):
             # Bound the entire native array before inspecting strings or hashing.
             if not all(type(element) in _SAMPLE_TYPES for element in value):
                 continue
@@ -281,9 +286,10 @@ class _Submission:
 
     def locate(self, sql: str, authored: str, dialect: str, position: int | None) -> tuple[RunDiagnostic, str]:
         changed = self.rendered or sql != authored
-        valid = type(position) is int and 1 <= position <= len(sql) + 1
-        if valid:
-            point = position - 1
+        valid_position = (position if type(position) is int and isinstance(position, int)
+                          and 1 <= position <= len(sql) + 1 else None)
+        if valid_position is not None:
+            point = valid_position - 1
             # A position at a token's start identifies it. Within a literal,
             # comment, whitespace or at EOF the reported point alone is certain.
             end = point
@@ -304,14 +310,14 @@ class _Submission:
                 diagnostic = RunDiagnostic(self.number, *mapped, True)
                 return diagnostic, diagnostic._describe(self.document)
 
-        line, column = line_column(sql, position - 1) if valid else (None, None)
+        line, column = line_column(sql, valid_position - 1) if valid_position is not None else (None, None)
         diagnostic = RunDiagnostic(self.number, self.start, self.end, False, line, column)
         reasons = []
         if changed:
             transformation = ("dbt rendered and saved functions expanded" if self.rendered and self.local_edits else
                               "dbt rendered" if self.rendered else "saved functions expanded")
             reasons.append(f"{transformation} this statement; the exact submitted SQL location is unknown")
-        if not valid:
+        if valid_position is None:
             reasons.append("no usable SQL position was reported")
         return diagnostic, diagnostic._describe(self.document, "; ".join(reasons))
 
@@ -1665,6 +1671,7 @@ class Session:
         connected = source.con is not None and not getattr(source.con, "closed", False)
         placeholders = [name for name in self.sources if not self.source_connected(name) and self.source_key(name) == key]
         was_active = self.active_id in placeholders
+        closed_previous: DataSource | None = None
         with self._value_cache_lock:
             for name in placeholders:
                 if connected:
@@ -1674,8 +1681,10 @@ class Session:
             if previous is not None and previous is not source:
                 if connected or self._source_identity(previous) != key:
                     self.clear_value_cache(source.id)
-                close_source(previous)
+                closed_previous = previous
             self.sources[source.id] = source
+        if closed_previous is not None:
+            close_source(closed_previous)
         self.cache_source_schema(source)
         if activate:
             self.set_active(source.id)
@@ -2338,7 +2347,7 @@ class Session:
             self.stage_workspace(source_workspaces=states)
         self.flush_workspace()
 
-    def has_result_source(self, page: ResultPage | None) -> bool:
+    def has_result_source(self, page: ResultPage | None) -> TypeGuard[ResultPage]:
         return page is not None and page.source is self.source and self.source_connected()
 
     def export_result_csv(self, page: ResultPage, output: TextIO) -> int:
@@ -2350,7 +2359,7 @@ class Session:
     def result_page(self, previous: RunOutcome, direction: int) -> RunOutcome:
         """Re-read one page on demand, never the editor, script or a replacement source."""
         page = previous.page
-        if not self.has_result_source(page):
+        if page is None or not self.has_result_source(page):
             raise EngineError("This result is not pageable on the current connection")
         if direction not in (-1, 1) or (direction == 1 and not previous.capped) or (direction == -1 and not page.offset):
             raise EngineError("No page in that direction")

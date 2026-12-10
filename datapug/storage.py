@@ -434,7 +434,11 @@ class _JSONStore:
         fd = None
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            lock_path = self.path.with_suffix(".lock")
+            if lock_path.is_symlink() or (hasattr(lock_path, "is_junction") and lock_path.is_junction()):
+                raise ValueError(f"Refusing linked lock file at {lock_path}.")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
             deadline = time.monotonic() + self._lock_timeout
             while True:
                 try:
@@ -505,7 +509,17 @@ class _JSONStore:
                     f"Local {self._name} changed outside this session at {self.path}; nothing was saved. "
                     "Retry after the other writer finishes."
                 )
-            os.replace(temporary, self.path)
+            if os.name == "nt":
+                for attempt in range(5):
+                    try:
+                        os.replace(temporary, self.path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+            else:
+                os.replace(temporary, self.path)
             temporary = None
         finally:
             # Cleanup must not turn a successful replace into a reported failed save.
@@ -746,7 +760,7 @@ class SettingsStore(_CredentialStore):
             for secret in ("api_key", "headers"):
                 payload = profile["config"].pop(secret)
                 field = f"{secret}_ref"
-                reference = previous["config"][field] if same_origin else None
+                reference = previous["config"][field] if previous is not None and same_origin else None
                 unresolved = secret in self.missing_ai_credentials.get(profile["id"], ()) and not payload
                 if unresolved and not same_origin:
                     raise CredentialError("Re-enter missing AI credentials before changing the provider URL.")
@@ -823,12 +837,12 @@ def _chat_messages(messages: object) -> None:
 def _function_draft(draft: object) -> None:
     if draft is None:
         return
-    _record(draft, {"identity", "source", "selected", "name", "description", "parameters",
-                    "body", "arguments", "cursor"}, "function draft")
-    for name, text in draft.items():
+    record = _record(draft, {"identity", "source", "selected", "name", "description", "parameters",
+                             "body", "arguments", "cursor"}, "function draft")
+    for name, text in record.items():
         if name != "cursor":
             _text(text, f"function draft {name}")
-    _cursor(draft["cursor"])
+    _cursor(record["cursor"])
 
 
 AI_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -1223,8 +1237,8 @@ def _merge_workspace(base, local, remote, recovered):
         result[key] = selection[key]
     state = result["source_workspaces"].get(result["source"])
     explicit = state is not None and "open_pages" in state
-    page = merged_pages.get(state["document_id"] if explicit else result["document_id"])
-    if explicit:
+    page = merged_pages.get(state["document_id"] if state is not None and explicit else result["document_id"])
+    if state is not None and explicit:
         if page is None or page["source"] != result["source"]:
             page = next((p for key in reversed(state["open_pages"])
                          if (p := merged_pages.get(key)) and p["source"] == result["source"]), None)
@@ -1240,7 +1254,8 @@ def _merge_workspace(base, local, remote, recovered):
     elif page is None and not local["pages"] and not remote["pages"]:
         # Older workspaces can still carry a query in the top-level record only.
         keys = ("source", "dialect", "document_id", "cursor", "document")
-        result.update(_choose(*({k: doc[k] for k in keys} for doc in (base, local, remote)), "query draft"))
+        result.update(_choose({k: base[k] for k in keys}, {k: local[k] for k in keys},
+                              {k: remote[k] for k in keys}, "query draft"))
     if page is not None:
         result.update({k: page[k] for k in ("document", "cursor", "source", "dialect")})
     state = result["source_workspaces"].get(result["source"])

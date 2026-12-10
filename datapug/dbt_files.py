@@ -135,7 +135,8 @@ class _Publication:
         if self.after is None:
             if not os.path.lexists(path):
                 return
-        elif (_same_entry(path, self.identity) and project.read(self.relative) == self.after
+        elif (self.identity is not None and _same_entry(path, self.identity)
+              and project.read(self.relative) == self.after
               and _same_entry(path, self.identity)):
             return
         raise DbtError(f'{self.relative} changed on disk after publication.')
@@ -150,6 +151,8 @@ class _Publication:
         held = None
         try:
             if self.after is not None:
+                if self.identity is None:
+                    raise DbtError('Missing published file identity.')
                 held = _capture(project, self.relative, self.identity, self.after)
             if self.original is not None:
                 _restore(project, self.relative, self.original)
@@ -495,7 +498,7 @@ class DbtFiles:
                         continue
                     latest = entry.get("latest_version")
                     if latest is None:
-                        numbers = [item.get("v") for item in versions if item.get("v") is not None]
+                        numbers = [v for item in versions if (v := item.get("v")) is not None]
                         try:
                             latest = max(numbers, key=float)
                         except (ValueError, TypeError):

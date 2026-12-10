@@ -10,18 +10,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import unified_diff
 from functools import wraps
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
-from threading import RLock, Timer
+import sys
+from threading import RLock, Thread, Timer
 import time
-from typing import Literal
+from typing import Any, Literal
 
+from datapug.dbt_run import _WindowsJob
 from datapug.storage import data_directory
 
 AI_BASE_REF = "refs/ide/ai-base"
@@ -148,14 +151,7 @@ class RefComparison:
 def _is_binary_bytes(data: bytes) -> bool:
     if not data:
         return False
-    sample = data[:8192]
-    if b"\x00" in sample:
-        return True
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    return False
+    return b"\x00" in data[:8192]
 
 
 def _unquote_git_path(raw: bytes) -> str:
@@ -220,13 +216,30 @@ def _file_fingerprint(path: Path) -> dict[str, object] | None:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    data = path.read_bytes()
+    with path.open("rb") as handle:
+        digest = file_digest(handle, "sha256").hexdigest()
     return {
         "exists": True,
         "mtime_ns": st.st_mtime_ns,
         "size": st.st_size,
-        "sha256": sha256(data).hexdigest(),
+        "sha256": digest,
     }
+
+
+def _safe_read_disk_bytes(path: Path, limit: int = _MAX_BLOB_BYTES) -> bytes | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > limit:
+        raise ShadowGitError(f"File exceeds the safe diff size limit ({limit // (1024 * 1024)} MiB).")
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ShadowGitError(f"File exceeds the safe diff size limit ({limit // (1024 * 1024)} MiB).")
+    return data
 
 
 def _build_single_hunk_patch(header_lines: list[bytes], hunk_lines: list[bytes]) -> bytes:
@@ -613,6 +626,7 @@ class ShadowGit:
         limit: int = _MAX_DIFF_BYTES,
     ) -> tuple[int, bytes, bytes]:
         env = self._clean_env(index_file=index_file, include_repo_vars=include_repo_vars)
+        job = _WindowsJob() if os.name == "nt" else None
         try:
             with subprocess.Popen(
                 [*self._base_args, *args],
@@ -621,30 +635,93 @@ class ShadowGit:
                 stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=job is None,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ) as proc:
+                if job is not None:
+                    try:
+                        job.assign(proc.pid)
+                    except OSError:
+                        job.close()
+                        job = None
                 timed_out = False
+                oversized = False
+
+                def _terminate_tree() -> None:
+                    try:
+                        if job is not None and job.assigned:
+                            job.terminate()
+                        elif sys.platform != "win32" and job is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        elif proc.poll() is None:
+                            proc.kill()
+                    except OSError:
+                        pass
 
                 def _kill() -> None:
                     nonlocal timed_out
                     timed_out = True
-                    proc.kill()
+                    _terminate_tree()
+
+                out_buf = bytearray()
+                err_buf = bytearray()
+
+                def _read_stdout() -> None:
+                    nonlocal oversized
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        if len(out_buf) + len(chunk) > limit:
+                            oversized = True
+                            _terminate_tree()
+                            break
+                        out_buf.extend(chunk)
+
+                def _read_stderr() -> None:
+                    assert proc.stderr is not None
+                    while True:
+                        chunk = proc.stderr.read(65536)
+                        if not chunk:
+                            break
+                        if len(err_buf) < 65536:
+                            err_buf.extend(chunk[: 65536 - len(err_buf)])
 
                 timer = Timer(_GIT_TIMEOUT, _kill)
                 timer.start()
+                t_out = Thread(target=_read_stdout, daemon=True)
+                t_err = Thread(target=_read_stderr, daemon=True)
+                t_out.start()
+                t_err.start()
                 try:
-                    out, err = proc.communicate(input=stdin_bytes)
+                    if stdin_bytes is not None and proc.stdin is not None:
+                        try:
+                            proc.stdin.write(stdin_bytes)
+                        except BrokenPipeError:
+                            pass
+                        finally:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
+                    t_out.join()
+                    t_err.join()
+                    proc.wait()
                 finally:
                     timer.cancel()
                 if timed_out:
                     raise ShadowGitError("Shadow Git operation timed out.")
-                if len(out) > limit:
+                if oversized:
                     raise ShadowGitError("Git output exceeded the safe memory limit.")
-                return proc.returncode, out, err
+                return proc.returncode, bytes(out_buf), bytes(err_buf)
         except ShadowGitError:
             raise
         except OSError as exc:
             raise ShadowGitError(f"Could not execute Git plumbing command: {exc}") from exc
+        finally:
+            if job is not None:
+                job.close()
 
     def _detect_real_repo(self) -> tuple[Path, Path] | None:
         code, out, _ = self._exec(
@@ -719,9 +796,12 @@ class ShadowGit:
         found: list[str] = []
         root = self.work_tree
         for dirpath, dirnames, filenames in os.walk(root):
+            base_dir = Path(dirpath)
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d not in _SHADOW_SKIP_DIRS and not d.startswith(".")
+                and not (base_dir / d).is_symlink()
+                and not (hasattr(base_dir / d, "is_junction") and (base_dir / d).is_junction())
             )
             for fname in sorted(filenames):
                 if fname.startswith("."):
@@ -803,7 +883,7 @@ class ShadowGit:
             return self.head_commit()
         return self.ensure_work_base()
 
-    def _read_meta(self) -> dict[str, object]:
+    def _read_meta(self) -> dict[str, Any]:
         if not self.meta_path.is_file():
             return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
         try:
@@ -817,7 +897,7 @@ class ShadowGit:
             pass
         return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
 
-    def _write_meta(self, data: dict[str, object]) -> None:
+    def _write_meta(self, data: dict[str, Any]) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.state_dir / "meta.json.tmp"
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
@@ -1105,6 +1185,7 @@ class ShadowGit:
 
         names = [_normalize_rel_path(path)] if path is not None else sorted(tracked.keys())
         results: list[FileDiff] = []
+        read_tree_loaded = False
         for ws_rel in names:
             entry = tracked.get(ws_rel)
             if not isinstance(entry, dict):
@@ -1114,7 +1195,7 @@ class ShadowGit:
             base_blob = self._read_ref_blob(base, repo_rel)
             base_bytes = base_blob[1] if base_blob is not None else None
             disk_path = self._repo_file(repo_rel)
-            disk_bytes = disk_path.read_bytes() if (disk_path.exists() and disk_path.is_file()) else None
+            disk_bytes = _safe_read_disk_bytes(disk_path)
 
             if base_bytes == disk_bytes:
                 continue
@@ -1128,8 +1209,10 @@ class ShadowGit:
             if _is_binary_bytes(base_bytes) or _is_binary_bytes(disk_bytes):
                 results.append(FileDiff(ws_rel, ws_rel, "modified", (), binary=True, externally_modified=ext_mod))
                 continue
-            # Use Git's own diff engine against refs/ide/ai-base (isolated temp index).
-            self._exec("read-tree", base, index_file=self.read_index)
+            # Use Git's own diff engine against refs/ide/ai-base (isolated temp index, loaded once).
+            if not read_tree_loaded:
+                self._exec("read-tree", base, index_file=self.read_index)
+                read_tree_loaded = True
             code, raw, _ = self._exec(
                 "diff", "--unified=3", "--no-color", "--no-ext-diff",
                 "--src-prefix=a/", "--dst-prefix=b/", base, "--", repo_rel,

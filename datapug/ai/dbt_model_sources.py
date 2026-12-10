@@ -102,12 +102,13 @@ class ModelInputs:
             if len(evidence) > 1 and len(parts) == 1 and parts[0] not in known_refs:
                 raise DbtError(f'The sample uses {parts[0]!r} in multiple schemas. Specify its exact source before applying.')
             if site.call == 'source':
+                assert len(parts) == 2
                 if len(evidence) > 1 and parts not in evidence and index.missing_source(*parts):
                     raise DbtError(f'The sample uses {parts[-1]!r} in multiple schemas. Specify its exact source before applying.')
                 if index.missing_source(*parts) and (parts in evidence or len(evidence) == 1):
                     resolved[site] = MissingSource(*(parts if parts in evidence else next(iter(evidence))), physical=True)
                 else:
-                    resolved[site] = MissingSource(*parts)
+                    resolved[site] = MissingSource(parts[0], parts[1])
             elif site.call == 'ref':
                 if parts[0] not in known_refs and len(evidence) == 1:
                     resolved[site] = MissingSource(*next(iter(evidence)), physical=True)

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from itertools import count
 from pathlib import PureWindowsPath
 from time import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
 from textual import events, on
@@ -237,9 +237,9 @@ class RunsPanel(Vertical):
         if event.value != event.select.value:
             return
         key = event.select.selection or next(iter(self._records), None)
-        if key is not None and key in self._records:
+        if isinstance(key, str) and key in self._records:
             if event.value == Select.NULL:
-                event.select.value = key
+                cast(Select[str], event.select).value = key
             if self._selected != key:
                 self._selected = key
                 self._draw_record()

@@ -152,7 +152,7 @@ class FoldedDocument(WrappedDocument):
         source = self._offset_to_line_info
         # Splice visual rows only. Keep the original wrapped map available for
         # incremental edits and use cumulative shifts to locate the real caret.
-        edits = [(top, stop, ()) for top, stop in ranges]
+        edits: list[tuple[int, int, tuple[str, ...]]] = [(top, stop, ()) for top, stop in ranges]
         if pending is not None:
             # Real (removed) rows remain editable. Proposed rows and their Apply
             # control follow the old range and share its right-hand anchor.
@@ -191,7 +191,7 @@ class FoldedDocument(WrappedDocument):
                 for part in parts:
                     self._ghosts[len(visible)] = part
                     visible.append(anchor)
-            if pending is not None and top == stop:
+            if self._action_rows is not None and top == stop:
                 self._action_rows.append(len(visible))
                 self._ghosts[len(visible)] = ''
                 visible.append(anchor)
@@ -285,4 +285,6 @@ class ProjectedNavigator(DocumentNavigator):
     def get_location_at_y_offset(self, location: Location, vertical_offset: int) -> Location:
         wrapped = self._wrapped_document
         x, y = wrapped.location_to_offset(location)
-        return wrapped.navigation_location(Offset(x, y + vertical_offset), vertical_offset)
+        if isinstance(wrapped, FoldedDocument):
+            return wrapped.navigation_location(Offset(x, y + vertical_offset), vertical_offset)
+        return wrapped.offset_to_location(Offset(x, y + vertical_offset))

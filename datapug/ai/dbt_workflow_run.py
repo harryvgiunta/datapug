@@ -133,7 +133,7 @@ async def validate_workflow(session: Session, source_id: str, home: str, model_p
                             brownfield: bool, hooks: tuple[str, ...], current: Callable[[], bool],
                             progress: Callable[[str], None], timeout: float = 120) -> WorkflowValidation:
     """Run only the configured hooks, binding each invocation to this request and saved target."""
-    statuses = dict.fromkeys(("parse", *POST_AI_HOOKS), "not-run")
+    statuses: dict[str, str] = dict.fromkeys(("parse", *POST_AI_HOOKS), "not-run")
     if (not isinstance(hooks, tuple) or len(hooks) > len(POST_AI_HOOKS)
             or any(not isinstance(hook, str) or hook not in POST_AI_HOOKS for hook in hooks)
             or len(set(hooks)) != len(hooks)):

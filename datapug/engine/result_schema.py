@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from sqlglot import Dialect, exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, build_scope
-from sqlglot.tokens import TokenType
+from sqlglot.tokenizer_core import TokenType
 
 from datapug.sql import relation_name, relation_parts
 

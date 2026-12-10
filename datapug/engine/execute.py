@@ -28,6 +28,8 @@ _PG_CANCEL_GRACE = 2.0  # Allow a responsive server to acknowledge cancellation 
 _WRITE_WORDS = frozenset("INSERT UPDATE DELETE MERGE INTO CREATE ALTER DROP TRUNCATE COPY CALL DO EXECUTE PREPARE GRANT REVOKE VACUUM ANALYZE REFRESH LOCK RESET".split())
 _QUERY_WORDS = frozenset(("SELECT", "WITH", "VALUES", "TABLE"))
 _DML_WORDS = frozenset(("INSERT", "UPDATE", "DELETE", "MERGE"))
+_PG_QUERY_MUTATING_WORDS = _DML_WORDS | {"INTO"}
+_LOCK_CLAUSES = (["UPDATE"], ["NO", "KEY", "UPDATE"], ["SHARE"], ["KEY", "SHARE"])
 _NATIVE_VALUE_WORDS = _QUERY_WORDS | {"INSERT"}
 _DUCK_EXTERNAL = frozenset(("COPY", "EXPORT", "IMPORT", "ATTACH", "DETACH", "LOAD", "INSTALL", "EXTENSION", "PREPARE", "EXECUTE", "CALL"))
 _UNSAFE_FUNCTIONS = frozenset(("set_config", "nextval", "setval", "pg_notify", "pg_stat_file", "pg_file_rename", "pg_file_unlink", "pg_file_write", "pg_promote", "http", "system", "shell", "exec"))
@@ -59,16 +61,19 @@ def _read_functions(tokens):
     return names
 
 
+def _has_row_lock(words):
+    return any(words[i + 1:i + 1 + len(clause)] == clause
+               for i, word in enumerate(words) if word == "FOR" for clause in _LOCK_CLAUSES)
+
+
 def _page_read_by_default(words):
     # Routing only, not a read-only proof. The chosen read still goes through
     # the engine guard; a rejected read is never retried as native SQL.
     if not words or words[0] not in _QUERY_WORDS:
         return False
-    if "INTO" in words or (words[0] == "WITH" and {"INSERT", "DELETE", "UPDATE", "MERGE"}.intersection(words)):
+    if "INTO" in words or (words[0] == "WITH" and _DML_WORDS.intersection(words)):
         return False  # SELECT INTO or a modifying CTE/terminal DML.
-    locks = (["UPDATE"], ["NO", "KEY", "UPDATE"], ["SHARE"], ["KEY", "SHARE"])
-    return not any(words[i + 1:i + 1 + len(clause)] == clause
-                   for i, word in enumerate(words) if word == "FOR" for clause in locks)
+    return not _has_row_lock(words)
 
 
 def _observable_native_read(words):
@@ -148,7 +153,7 @@ def _pg_catalog_change(first, words, tokens):
 def _pg_previewable(con, words, tokens):
     # DECLARE cannot run DML/SELECT INTO. Run locking queries and explicit
     # volatile calls as the original command rather than through a portal.
-    if not words or words[0] not in _QUERY_WORDS or "FOR" in words or _WRITE_WORDS.intersection(words):
+    if not words or words[0] not in _QUERY_WORDS or _has_row_lock(words) or _PG_QUERY_MUTATING_WORDS.intersection(words):
         return False
     try:
         names = _read_functions(tokens)
@@ -393,7 +398,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
         statement_type = first
         # Retain the identity of the failing command until transaction cleanup and
         # timeout/disconnect handling finish. Control-command errors have no editor position.
-        failed_command = None
+        failed_command: tuple[Exception, str, int, int, bool] | None = None
 
         def submit(method, text, *, prefix="", parsing=False, **kwargs):
             nonlocal failed_command
@@ -428,7 +433,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     # DDL, search-path changes, etc. can inject stored SQL whose
                     # DuckDB binder positions are indistinguishable from ours.
                     source._duck_original_bindings = False
-            elif readonly and (first not in _QUERY_WORDS or any(word in _WRITE_WORDS for word in words)):
+            elif readonly and (first not in _QUERY_WORDS or _PG_QUERY_MUTATING_WORDS.intersection(words)):
                 # PostgreSQL READ ONLY allows writes to temporary tables. This
                 # additional lexical prohibition closes explicit temp DML/INTO;
                 # the server transaction remains the authority for nested writes.
@@ -559,6 +564,10 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
             elif own_transaction:
                 try:
                     if source.kind == "postgres-live":
+                        # Give cleanup ROLLBACK its own short reply window rather than
+                        # inheriting a query deadline already exhausted by cancellation.
+                        if pg is not None:
+                            pg.wait_deadline = perf_counter() + _PG_CANCEL_GRACE
                         source.con.rollback()
                     else:
                         source.con.execute("ROLLBACK")

@@ -41,6 +41,7 @@ def command_span(document: str, offset: int, *, dialect: str = "postgres") -> tu
                 return None
             break
     tail = re.match(r"[A-Za-z-]*", document[offset:])
+    assert tail is not None
     return match.start(), offset + tail.end(), match.group(1)
 
 
@@ -124,6 +125,14 @@ class _Budget:
         return self.fields >= 0
 
 
+@dataclass(slots=True)
+class _ParenFrame:
+    opening: int
+    is_query: bool
+    allow_from: bool
+    seen_from: bool = False
+
+
 _FROM_CALLS = {"EXTRACT", "TRIM", "SUBSTRING", "OVERLAY"}
 _UNCLOSED_CLAUSE_STOPS = {
     "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
@@ -156,8 +165,7 @@ class _Model:
     @staticmethod
     def _recover_unbalanced_pairs(tokens: tuple[Token, ...]) -> dict[int, int]:
         pairs: dict[int, int] = {}
-        # Each frame: [opening_index, is_query, allow_from, seen_from]
-        stack: list[list[object]] = []
+        stack: list[_ParenFrame] = []
         for i, token in enumerate(tokens):
             if token.kind == "symbol" and token.text in {"(", "["}:
                 is_query = (token.text == "(" and i + 1 < len(tokens)
@@ -165,23 +173,23 @@ class _Model:
                             and tokens[i + 1].text.upper() in {"SELECT", "WITH", "VALUES"})
                 allow_from = (token.text == "(" and i > 0 and tokens[i - 1].kind == "word"
                               and tokens[i - 1].text.upper() in _FROM_CALLS)
-                stack.append([i, is_query, allow_from, False])
+                stack.append(_ParenFrame(i, is_query, allow_from))
             elif token.kind == "symbol" and token.text in {")", "]"}:
                 want = "(" if token.text == ")" else "["
                 if want == "(":
-                    while (len(stack) > 1 and tokens[int(stack[-1][0])].text == "("
-                           and not stack[-1][1] and stack[-1][3]
-                           and any(frame[1] for frame in stack[:-1])):
-                        pairs[int(stack.pop()[0])] = len(tokens)
-                if stack and tokens[int(stack[-1][0])].text == want:
-                    pairs[int(stack.pop()[0])] = i
+                    while (len(stack) > 1 and tokens[stack[-1].opening].text == "("
+                           and not stack[-1].is_query and stack[-1].seen_from
+                           and any(frame.is_query for frame in stack[:-1])):
+                        pairs[stack.pop().opening] = len(tokens)
+                if stack and tokens[stack[-1].opening].text == want:
+                    pairs[stack.pop().opening] = i
             elif (token.kind == "word" and token.text.upper() == "FROM"
-                  and stack and tokens[int(stack[-1][0])].text == "("
-                  and not stack[-1][1] and not stack[-1][2]
+                  and stack and tokens[stack[-1].opening].text == "("
+                  and not stack[-1].is_query and not stack[-1].allow_from
                   and not (i > 0 and tokens[i - 1].kind == "word" and tokens[i - 1].text.upper() == "DISTINCT")):
-                stack[-1][3] = True
+                stack[-1].seen_from = True
         for frame in stack:
-            pairs[int(frame[0])] = len(tokens)
+            pairs[frame.opening] = len(tokens)
         return pairs
 
     def _unclosed_stop(self, opening: int, hi: int) -> int:
@@ -285,6 +293,9 @@ class _Model:
         if not name or end != hi:
             return None
         parts = _key(name, self.dialect)
+        if not parts:
+            return None
+        leaf = parts[-1]
         candidates = []
         unknown_locals = []
         for relation in relations:
@@ -295,7 +306,7 @@ class _Model:
             for column in relation.fields:
                 # PostgreSQL folds the reference, never a quoted catalog name.
                 actual = column.name if self.dialect == "postgres" else column.name.lower()
-                expected = parts[-1] if self.dialect == "postgres" else parts[-1].lower()
+                expected = leaf if self.dialect == "postgres" else leaf.lower()
                 if actual == expected:
                     candidates.append((relation, column))
         local = [(r, f) for r, f in candidates if not r.outer]
@@ -573,7 +584,8 @@ class _Model:
                         ordinal = int(digits) if len(digits) <= len(str(len(ordinals))) else 0
                         if not unknown_star and 0 < ordinal <= len(ordinals):
                             key = ordinals[ordinal - 1]
-                    pending.pop(key, None)
+                    if key is not None:
+                        pending.pop(key, None)
             else:
                 prefix, slot = "BY ", True
         has_non_agg = bool(pending) or unknown_star
@@ -786,14 +798,14 @@ class _Model:
                     relation = Relation("", "", child.outputs, projection_slots=child.projection_slots)
                 i = min(close + 1, hi)
             else:
-                name, after = self.identifier(i, hi)
+                name, next_pos = self.identifier(i, hi)
                 if not name:
                     incomplete_source = True
                     expect = False
                     i += 1
                     continue
                 relation = self.relation(name, () if insert_target else ctes)
-                i = after
+                i = next_pos
                 if i < hi and self.tokens[i].text == "(" and not insert_target:
                     close = min(self.pairs.get(i, hi), hi)
                     relation = self.routine(name, i + 1, close, _merge(tuple(local), outer, self.dialect), depth)
@@ -832,7 +844,7 @@ class _Model:
         returning = next((i for i in top if self.upper(i) == "RETURNING"), None)
         projection = returning if returning is not None else select
         insert_select = self.upper(main) == "INSERT" and select is not None
-        if insert_select:
+        if insert_select and select is not None:
             stop = min(i for i in (returning, scope.conflict, hi) if i is not None)
             child = self.query(select, stop, ctes, (), depth + 1)
             scope.children.append(child)
@@ -876,7 +888,7 @@ class _Model:
                     scope.children.append(child)
                 else:
                     children(opening + 1, close, level + 1)
-        children(main, select if insert_select else hi, depth)
+        children(main, select if insert_select and select is not None else hi, depth)
         if insert_select and returning is not None:
             children(returning, hi, depth)
         return scope
@@ -1133,7 +1145,7 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
     root.start, root.end = statement_start, statement_end
     scope = _active(root, offset)
     clause, anchor = model.clause(scope, start)
-    if (literal and dialect == "sqlite" and clause in {"from", "join"} and current.end == offset
+    if (literal and current is not None and dialect == "sqlite" and clause in {"from", "join"} and current.end == offset
             and _closed_identifier(current.text) and any(s.alias is not None and tokens[s.alias] == current for s in scope.sources)):
         # SQLite accepts a quoted string in a table-alias slot. This is not a value edit.
         start = end = offset
@@ -1142,7 +1154,7 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
         current = None
     from_keyword = (current is not None and current.kind == "word" and current.text.upper() == "FROM"
                     and model.clause(scope, current.end)[0] in {"from", "table"})
-    from_committed = from_keyword and current.end == offset
+    from_committed = from_keyword and current is not None and current.end == offset
     if from_keyword and not from_committed:
         blocked = True  # The existing complete clause is not a partial keyword.
     if from_committed:

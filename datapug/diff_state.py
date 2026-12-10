@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import wraps
 from pathlib import Path
+from threading import RLock
+from typing import Any, Callable, TypeVar, cast
 
 from datapug.dbt_git import InlineChanges
 from datapug.shadow_git import (
@@ -86,12 +89,24 @@ def file_diff_to_inline_changes(file_diff: FileDiff | None) -> InlineChanges | N
     return InlineChanges(frozenset(added), removed)
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _locked(fn: _F) -> _F:
+    @wraps(fn)
+    def wrapper(self: DiffStateManager, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return cast(_F, wrapper)
+
+
 class DiffStateManager:
     """Single source of truth for active diff mode, locks, hunks, and transitions."""
 
     def __init__(self, workspace: str | Path, *, cache_dir: str | Path | None = None) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.shadow = ShadowGit(self.workspace, cache_dir=cache_dir)
+        self._lock = RLock()
         self.mode: DiffMode = DiffMode.GIT_DIFF
         self.comparison: RefComparison | None = None
         self._diffs: dict[str, FileDiff] = {}
@@ -104,8 +119,10 @@ class DiffStateManager:
 
     @property
     def external_warnings(self) -> dict[str, str]:
-        return dict(self._external_warnings)
+        with self._lock:
+            return dict(self._external_warnings)
 
+    @_locked
     def locked_ai_paths(self) -> frozenset[str]:
         if self.mode != DiffMode.AI_REVIEW and not self.shadow.has_active_ai_review():
             return frozenset()
@@ -113,6 +130,7 @@ class DiffStateManager:
             return frozenset(self._diffs.keys())
         return frozenset(d.path for d in self.shadow.diff_ai_review())
 
+    @_locked
     def is_locked(self, path: str) -> bool:
         if self.mode == DiffMode.BRANCH_COMPARE:
             return True
@@ -127,6 +145,7 @@ class DiffStateManager:
     def is_editable(self, path: str) -> bool:
         return not self.is_locked(path)
 
+    @_locked
     def lock_reason(self, path: str) -> str:
         if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
             return (
@@ -140,6 +159,7 @@ class DiffStateManager:
             )
         return ""
 
+    @_locked
     def mode_badge(self) -> str:
         if self.mode == DiffMode.AI_REVIEW:
             count = len(self._diffs)
@@ -150,6 +170,7 @@ class DiffStateManager:
             return "GIT DIFF · HEAD → working tree"
         return "SHADOW DIFF (no .git) · baseline → working tree"
 
+    @_locked
     def baseline_label(self) -> tuple[str, str]:
         if self.mode == DiffMode.AI_REVIEW:
             return "refs/ide/ai-base", "working tree"
@@ -167,6 +188,7 @@ class DiffStateManager:
         """Snapshot pre-AI state for target paths into ``refs/ide/ai-base``."""
         return self.shadow.snapshot_before_ai(paths, prompt=prompt, turn_id=turn_id)
 
+    @_locked
     def finish_ai_turn(self, written_paths: list[str] | tuple[str, ...]) -> dict[str, FileDiff]:
         """Record post-AI disk fingerprints and enter ``AI_REVIEW``."""
         self.shadow.record_after_ai(written_paths)
@@ -180,6 +202,7 @@ class DiffStateManager:
             return self.refresh()
         return diffs
 
+    @_locked
     def refresh(self, *, drafts: dict[str, str] | None = None) -> dict[str, FileDiff]:
         """Recompute diffs for the active mode (detecting external edits in AI_REVIEW)."""
         self._external_warnings.clear()
@@ -203,6 +226,7 @@ class DiffStateManager:
         self._diffs = {item.path: item for item in items}
         return dict(self._diffs)
 
+    @_locked
     def update_live_draft(self, path: str, live_text: str, head_text: str | None) -> FileDiff | None:
         """Fast in-memory update of one file's GIT_DIFF against cached HEAD / shadow baseline text."""
         if self.mode != DiffMode.GIT_DIFF:
@@ -216,6 +240,7 @@ class DiffStateManager:
             self._diffs[norm] = fdiff
         return fdiff
 
+    @_locked
     def check_external_edits(self) -> dict[str, FileDiff]:
         """Re-check mtime/sha256 on locked AI_REVIEW files and re-diff if altered."""
         if self.mode != DiffMode.AI_REVIEW:
@@ -223,9 +248,11 @@ class DiffStateManager:
         self.refresh()
         return {path: diff for path, diff in self._diffs.items() if diff.externally_modified}
 
+    @_locked
     def all_diffs(self) -> dict[str, FileDiff]:
         return dict(self._diffs)
 
+    @_locked
     def file_diff(self, path: str) -> FileDiff | None:
         if not path:
             return None
@@ -235,6 +262,7 @@ class DiffStateManager:
             return None
         return self._diffs.get(norm)
 
+    @_locked
     def accept_hunk(self, path: str, hunk_index: int) -> DiffTransition:
         if self.mode != DiffMode.AI_REVIEW:
             raise ShadowGitError("Accept Hunk is only available during AI Review.")
@@ -263,6 +291,7 @@ class DiffStateManager:
             message=msg,
         )
 
+    @_locked
     def accept_file(self, path: str) -> DiffTransition:
         if self.mode != DiffMode.AI_REVIEW:
             raise ShadowGitError("Accept File is only available during AI Review.")
@@ -286,6 +315,7 @@ class DiffStateManager:
             message=msg,
         )
 
+    @_locked
     def accept_all(self) -> DiffTransition:
         self.shadow.accept_all()
         self.comparison = None
@@ -300,6 +330,7 @@ class DiffStateManager:
             message="Accepted all AI edits — unlocked and switched to Git Diff.",
         )
 
+    @_locked
     def revert_hunk(self, path: str, hunk_index: int) -> DiffTransition:
         if self.mode != DiffMode.AI_REVIEW:
             raise ShadowGitError("Revert Hunk is only available during AI Review.")
@@ -326,6 +357,7 @@ class DiffStateManager:
             message=msg,
         )
 
+    @_locked
     def revert_file(self, path: str) -> DiffTransition:
         if self.mode != DiffMode.AI_REVIEW:
             raise ShadowGitError("Revert File is only available during AI Review.")
@@ -345,6 +377,7 @@ class DiffStateManager:
             message=f"Reverted {norm} to pre-AI baseline.",
         )
 
+    @_locked
     def revert_all(self) -> DiffTransition:
         reverted = self.shadow.revert_all()
         self.comparison = None
@@ -360,6 +393,7 @@ class DiffStateManager:
             message=f"Reverted all {len(reverted)} AI-modified file{'s' if len(reverted) != 1 else ''}.",
         )
 
+    @_locked
     def revert_git_hunk(self, path: str, hunk_index: int) -> DiffTransition:
         if self.mode != DiffMode.GIT_DIFF:
             raise ShadowGitError("Revert Git Hunk is only available in Git Diff mode.")
@@ -376,6 +410,7 @@ class DiffStateManager:
             message=f"Reverted Git hunk {hunk_index + 1} in {norm}.",
         )
 
+    @_locked
     def follow_up_context(self, path: str, hunk_index: int, *, instruction: str = "") -> HunkFollowUp:
         """Build targeted prompt + hunk context for an AI Follow Up turn."""
         norm = _normalize_rel_path(path)
@@ -414,6 +449,7 @@ class DiffStateManager:
             formatted_prompt="\n\n".join(parts),
         )
 
+    @_locked
     def enter_branch_compare(
         self,
         base_ref: str,
@@ -429,22 +465,26 @@ class DiffStateManager:
         self._external_warnings.clear()
         return comp
 
+    @_locked
     def exit_branch_compare(self) -> DiffMode:
         self.comparison = None
         self.mode = DiffMode.AI_REVIEW if self.shadow.has_active_ai_review() else DiffMode.GIT_DIFF
         self.refresh()
         return self.mode
 
+    @_locked
     def detect_orphaned_review(self) -> OrphanedReview | None:
         self._orphaned = self.shadow.detect_orphaned_review()
         return self._orphaned
 
+    @_locked
     def resume_orphaned_review(self) -> dict[str, FileDiff]:
         self._orphaned = None
         self.comparison = None
         self.mode = DiffMode.AI_REVIEW
         return self.refresh()
 
+    @_locked
     def discard_orphaned_review(self) -> None:
         self._orphaned = None
         self.shadow.accept_all()

@@ -226,7 +226,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
         except DbtError:
             picker.set_options([])
         else:
-            options = [(Content(name), name) for name in setup_inputs(source)]
+            options: list[tuple[Content, str | int]] = [(Content(name), name) for name in setup_inputs(source)]
             if self.target != "duckdb":
                 options.append((Content("Specify a relation not in the catalog"), -1))
                 self.query_one("#dbt-setup-schema", Input).value = source.default_schema or "public"
@@ -250,7 +250,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
             table = self.query_one("#dbt-setup-table", Input).value
             if schema.strip() and table.strip():
                 return SetupInput(schema, table)
-        elif entry := setup_inputs(source).get(chosen):
+        elif isinstance(chosen, str) and (entry := setup_inputs(source).get(chosen)):
             return entry
         raise DbtError("Choose a relation or enter the exact upstream table name and schema.")
 

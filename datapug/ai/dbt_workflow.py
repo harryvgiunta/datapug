@@ -294,6 +294,7 @@ class DbtWorkflow:
         return table
 
     def _plan_uses_catalog(self, data: dict) -> bool:
+        assert self._index is not None
         if data.get("sources"):
             return True
         for file in data["files"]:
@@ -358,11 +359,13 @@ class DbtWorkflow:
         return {"items": page, "next_offset": end if end < len(records) else None}
 
     def _index_for(self, drafts: dict[str, DbtDraft] | None = None) -> DbtIndex:
+        assert self._project is not None
         overlay = {p: f.text for p, f in self._before.items() if f.revision or f.text}
         overlay.update({p: d.text for p, d in (self.drafts if drafts is None else drafts).items()})
         return DbtIndex(self._project, overlay, dialect=self.context.source.dialect, include_artifact=False)
 
     def _proof_index(self, index: DbtIndex) -> DbtIndex:
+        assert self._project is not None
         overlay = {p: f.text for p, f in self._before.items() if f.revision or f.text}
         overlay.update({p: index.read(p) for p in index.properties_paths})
         overlay.update({p: proof_index_sql(text, self.context.source.dialect) for p, text in index.sql_files()})
@@ -400,7 +403,8 @@ class DbtWorkflow:
             self.active = True  # Failed discovery must not fall back to unplanned mutations.
             if self._index is None:
                 self._capture()
-            records = [{"kind": "file", "path": p} for p in self._inventory]
+            assert self._project is not None and self._index is not None
+            records: list[dict] = [{"kind": "file", "path": p} for p in self._inventory]
             records.extend({"kind": "macro", "name": m.name, "package": m.package, "path": m.path}
                            for m in self._index.macros)
             records.extend({"kind": r.kind, "name": r.name, "source": r.source, "path": r.path,
@@ -550,6 +554,7 @@ class DbtWorkflow:
         return SchemaContext(dialect=self.context.source.dialect)
 
     def _path(self, path: object) -> str:
+        assert self._project is not None
         path = _string(path, "path")
         absolute = self._project.editable_path(path)
         canonical = absolute.relative_to(self._project.root).as_posix()
@@ -561,6 +566,8 @@ class DbtWorkflow:
         if self.drafts or self._repairs:
             raise DbtError("The plan is frozen after staging; repair only its existing scope.")
         self._fresh()
+        assert self._project is not None and self._index is not None
+        project, index = self._project, self._index
         if "dbt_project.yml" not in self._read_paths:
             raise DbtError("Read dbt_project.yml before planning custom layout/configuration changes.")
         raw = data.get("files")
@@ -579,7 +586,7 @@ class DbtWorkflow:
                 raise DbtError("Plan file kind/action is invalid.")
             before = self._before.get(path)
             if before is None:
-                before = self._reader(self._project, path)
+                before = self._reader(project, path)
             exists = bool(before.revision or before.text)
             if exists != (action == "modify"):
                 raise DbtError(f"{path}: action must match the existing file.")
@@ -589,7 +596,7 @@ class DbtWorkflow:
                 if before != self._disk[path]:
                     raise DbtError(f"{path} has unsaved candidate changes; save/reload before planning.")
             else:
-                project_file_destination(self._project, path, model=kind == "model", occupied=self._occupied,
+                project_file_destination(project, path, model=kind == "model", occupied=self._occupied,
                                          model_subfolders=True)
                 new_before[path] = before
             values = {"kind": kind, "path": path, "action": action}
@@ -615,10 +622,10 @@ class DbtWorkflow:
                     values[key] = item.get(key, False)
                 if (values["drops"] or values["renames"] or values["grain_change"] or values["protected_changes"]) and not values["warnings"]:
                     raise DbtError("Breaking/protected changes require explicit warnings in the reviewed plan.")
-                if action == "create" and self._index.resolve("ref", (values["name"],), {}) is not None:
+                if action == "create" and index.resolve("ref", (values["name"],), {}) is not None:
                     raise DbtError("A planned new model collides with an existing ref name.")
                 if action == "modify":
-                    owner = self._index.resolve("ref", (values["name"],), {})
+                    owner = index.resolve("ref", (values["name"],), {})
                     if owner is None or owner.path != path:
                         raise DbtError("Existing model binding is ambiguous or does not match its path.")
             elif Path(path).suffix not in {".yml", ".yaml"}:
@@ -634,11 +641,15 @@ class DbtWorkflow:
         for item in raw_sources:
             if not isinstance(item, dict) or set(item) - {"path", "schema", "table", "catalog"}:
                 raise DbtError("Invalid planned source fields.")
-            source = PlannedSource(*(_string(item.get(k), k) for k in ("path", "schema", "table")),
-                                   _string(item["catalog"], "catalog") if "catalog" in item else "")
+            source = PlannedSource(
+                _string(item.get("path"), "path"),
+                _string(item.get("schema"), "schema"),
+                _string(item.get("table"), "table"),
+                _string(item["catalog"], "catalog") if "catalog" in item else "",
+            )
             if source.path not in by_path or by_path[source.path].kind == "model":
                 raise DbtError("Every source needs a planned YAML path.")
-            self._source_evidence(source, self._index, schema)
+            self._source_evidence(source, index, schema)
             sources.append(source)
         if len({(s.schema, s.table) for s in sources}) != len(sources):
             raise DbtError("Duplicate source plan.")
@@ -646,9 +657,9 @@ class DbtWorkflow:
         bindings = {}
         preview = {}
         def view(path):
-            return preview.get(path, self._before.get(path, new_before.get(path))) or self._reader(self._project, path)
+            return preview.get(path, self._before.get(path, new_before.get(path))) or self._reader(project, path)
         for source in sources:
-            draft, logical, table = plan_source_table(self._project, view, source.schema, source.table,
+            draft, logical, table = plan_source_table(project, view, source.schema, source.table,
                                                       path=source.path, draft_paths=tuple(by_path))
             if draft.path != source.path:
                 raise DbtError("Source declaration resolved outside the planned file.")
@@ -666,14 +677,14 @@ class DbtWorkflow:
                 elif dependency.startswith("source:"):
                     if dependency not in declared_sources:
                         parts = dependency[7:].split(".")
-                        resource = self._index.resolve("source", tuple(parts), {}) if len(parts) == 2 else None
+                        resource = index.resolve("source", tuple(parts), {}) if len(parts) == 2 else None
                         if resource is None:
                             raise DbtError(f"Unresolved planned dependency: {dependency}.")
-                elif self._index.resolve("ref", (dependency,), {}) is None:
+                elif index.resolve("ref", (dependency,), {}) is None:
                     raise DbtError(f"Unresolved planned dependency: {dependency}.")
             if model.action == "modify":
                 old = self._before[model.path].text
-                fields, complete = self._projection(self._proof_index(self._index), model.name, schema)
+                fields, complete = self._projection(self._proof_index(index), model.name, schema)
                 if not complete:
                     raise DbtError(f"{model.name}: existing output is partial/dynamic; cannot prove a safe contract change.")
                 old_names = {f.column.name for f in fields}
@@ -685,16 +696,17 @@ class DbtWorkflow:
                 if "incremental" in old or model.materialization == "incremental":
                     if not model.warnings:
                         raise DbtError("Incremental changes require a backfill/full-refresh and unique-key warning.")
-                owner = self._index.resolve("ref", (model.name,), {})
-                omitted = [dep.name for dep in self._index.dependencies(owner.key, direction="downstream", transitive=True)
+                owner = index.resolve("ref", (model.name,), {})
+                assert owner is not None
+                omitted = [dep.name for dep in index.dependencies(owner.key, direction="downstream", transitive=True)
                            if dep.kind == "model" and dep.name not in models]
                 if omitted:
                     raise DbtError("Include affected downstream models and their properties in the plan: " + ", ".join(omitted))
         # Include existing edges too: a new edge through an unchanged model can still form a cycle.
-        for resource in self._index.resources.values():
+        for resource in index.resources.values():
             if resource.kind == "model" and resource.name not in graph:
-                graph[resource.name] = [self._index.resources[k].name for k in self._index.upstream[resource.key]
-                                        if self._index.resources[k].kind == "model"]
+                graph[resource.name] = [index.resources[k].name for k in index.upstream[resource.key]
+                                        if index.resources[k].kind == "model"]
         ordered, visiting, visited = [], set(), set()
         def visit(name):
             if name in visiting:
@@ -712,7 +724,7 @@ class DbtWorkflow:
             visit(name)
         self.plan = WorkflowPlan(tuple(files), tuple(sources), tuple(ordered))
         self._before.update(new_before)
-        self._disk.update({p: self._project.read(p, missing=True) for p in new_before})
+        self._disk.update({p: project.read(p, missing=True) for p in new_before})
         self._bindings = bindings
         self._failed = ""
         self.plan_text = self._render_plan()
@@ -729,14 +741,16 @@ class DbtWorkflow:
             self._permission("schema")
             table = self._catalog_table(source.catalog)
             parts = relation_parts(table.name, dialect=self.context.source.dialect)
+            if parts is None:
+                raise DbtError("The planned source schema/table differs from its resolved physical catalog identity.")
             if len(parts) == 1 and self.context.source.dialect in {"sqlite", "duckdb"}:
                 parts = ("main", *parts)
             if len(parts) < 2 or tuple(parts[-2:]) != (source.schema, source.table):
                 raise DbtError("The planned source schema/table differs from its resolved physical catalog identity.")
             return table.columns, schema.has_complete_columns(table)
         matches = [r for r in index.resources.values() if r.kind == "source" and r.relation
-                   and tuple(relation_parts(r.relation, dialect=self.context.source.dialect)[-2:]) ==
-                   (source.schema, source.table)]
+                   and (parts := relation_parts(r.relation, dialect=self.context.source.dialect)) is not None
+                   and tuple(parts[-2:]) == (source.schema, source.table)]
         if len(matches) != 1:
             raise DbtError("Physical source is unknown or ambiguous; refresh live metadata or reuse local source evidence.")
         resource = matches[0]
@@ -744,6 +758,7 @@ class DbtWorkflow:
         return (table.columns, schema.has_complete_columns(table)) if table else (resource.columns, resource.columns_complete)
 
     def _render_plan(self) -> str:
+        assert self.plan is not None
         def cell(value):
             return str(value).replace("|", "\\|").replace("\n", " ")
         rows = ["## dbt workflow plan", "", "| File | Action | Layer / grain | Keys / non-null | Materialization | Dependencies |",
@@ -759,6 +774,7 @@ class DbtWorkflow:
         return "\n".join(rows)
 
     def _view(self, path: str, drafts: dict[str, DbtDraft]) -> DbtFile:
+        assert self._project is not None
         before = self._published.get(path, self._before.get(path))
         if before is None:
             before = self._reader(self._project, path)
@@ -766,6 +782,7 @@ class DbtWorkflow:
         return DbtFile(draft.text, before.revision, before.bom) if draft else before
 
     def _put(self, path: str, text: str, drafts: dict[str, DbtDraft]) -> None:
+        assert self.plan is not None
         if len(text) > _MAX_FILE or any(ord(c) < 32 and c not in "\t\r\n" for c in text):
             raise DbtError("Draft exceeds its text budget or contains control characters.")
         before = self._published.get(path, self._before[path])
@@ -779,14 +796,16 @@ class DbtWorkflow:
         if self.plan is None:
             raise DbtError("Accept a complete plan before staging any file.")
         self._fresh()
+        assert self._project is not None and self._index is not None
+        plan, project, index = self.plan, self._project, self._index
         operations = workflow_payload(raw, EDITS_SCHEMA, "edits")
         batch = json.dumps(operations, ensure_ascii=False, separators=(",", ":"))
         if batch == self._last_batch and not self._failed:
             return {"pending_apply": bool(self.drafts), "saved": False, "idempotent": True}
         test_changes = dict(self._test_changes)
         drafts, covered, staged = dict(self.drafts), set(self._covered), set(self._staged)
-        models = {f.name: f for f in self.plan.files if f.kind == "model"}
-        files = {f.path: f for f in self.plan.files}
+        models = {f.name: f for f in plan.files if f.kind == "model"}
+        files = {f.path: f for f in plan.files}
         order = {path: position for position, path in enumerate(self.model_paths)}
 
         def stage_operation(operation: dict) -> None:
@@ -794,12 +813,12 @@ class DbtWorkflow:
             if kind == "source":
                 if set(operation) - {"kind", "schema", "table", "columns"}:
                     raise DbtError("Unknown source operation fields.")
-                source = next((s for s in self.plan.sources if (s.schema, s.table) ==
+                source = next((s for s in plan.sources if (s.schema, s.table) ==
                                (operation.get("schema"), operation.get("table"))), None)
                 if source is None:
                     raise DbtError("Source is outside the reviewed plan.")
                 columns = self._columns(operation.get("columns"))
-                evidence, _ = self._source_evidence(source, self._index, self._schema)
+                evidence, _ = self._source_evidence(source, index, self._schema)
                 known = {c.name: c for c in evidence}
                 for column in columns:
                     field = known.get(column['name'])
@@ -808,7 +827,7 @@ class DbtWorkflow:
                         raise DbtError(f"Source column {column['name']!r} or its type lacks catalog evidence.")
                 if any(c.get("tests") or c.get("data_tests") for c in columns):
                     raise DbtError("Plan model assertions against its grain; source merge only documents evidenced columns.")
-                draft, logical, table = plan_source_table(self._project, lambda p: self._view(p, drafts),
+                draft, logical, table = plan_source_table(project, lambda p: self._view(p, drafts),
                     source.schema, source.table, path=source.path, draft_paths=tuple(files))
                 if (draft.path, logical, table) != self._bindings[source.schema, source.table]:
                     raise DbtError("Source binding changed after planning.")
@@ -818,7 +837,8 @@ class DbtWorkflow:
             elif kind == "model":
                 if set(operation) - {"kind", "path", "sql", "edits"}:
                     raise DbtError("Unknown model operation fields.")
-                model = files.get(operation.get("path"))
+                op_path = operation.get("path")
+                model = files.get(op_path) if isinstance(op_path, str) else None
                 if model is None or model.kind != "model":
                     raise DbtError("Model path is outside the reviewed plan.")
                 for dependency in model.depends_on:
@@ -843,7 +863,8 @@ class DbtWorkflow:
             elif kind == "properties":
                 if set(operation) - {"kind", "model", "columns"}:
                     raise DbtError("Unknown properties operation fields.")
-                model = models.get(operation.get("model"))
+                op_model = operation.get("model")
+                model = models.get(op_model) if isinstance(op_model, str) else None
                 if model is None or model.path not in staged:
                     raise DbtError("Stage the planned model before merging its properties.")
                 columns = self._columns(operation.get("columns"))
@@ -926,6 +947,7 @@ class DbtWorkflow:
             raise DbtError("Grouping/join grain changed without grain_change and warnings in the plan.")
 
     def _materialization(self, model: PlannedFile, index: DbtIndex, ast) -> None:
+        assert self._project is not None
         materialized = "view"
         config = self._project.config.get("models", {})
         absolute = self._project.root / model.path
@@ -1018,10 +1040,13 @@ class DbtWorkflow:
             if any(h.catalog_name and h.catalog_name != "__datapug_current_model" for h in result.hovers) and not self._live_refreshed:
                 raise DbtError("Refresh live schema metadata before authoring physical input dependencies.")
         resource = index.resolve("ref", (model.name,), {})
+        if resource is None:
+            raise DbtError("Model output binding is unresolved.")
         if any(dep.kind == "source" for dep in index.dependencies(resource.key, transitive=True)) and not self._live_refreshed:
             raise DbtError("Refresh live schema metadata before authoring source dependencies.")
 
     def _prior_columns(self, model: PlannedFile) -> dict[str, dict]:
+        assert self._index is not None
         result = {}
         for path in self._index.properties_paths:
             text = self._index.read(path)
@@ -1051,6 +1076,7 @@ class DbtWorkflow:
         return tuple(changes)
 
     def _tests(self, model: PlannedFile, columns: list[dict], index: DbtIndex, output) -> None:
+        assert self.plan is not None
         fields = {f.column.name: f for f in output}
         prior = self._prior_columns(model)
         tests = 0
@@ -1104,6 +1130,7 @@ class DbtWorkflow:
                     resource = index.resolve(call.kind, call.args, call.kwargs)
                     if resource is None:
                         raise DbtError("Relationship target does not resolve.")
+                    table: TableDef | None = None
                     if resource.kind == "model":
                         target_fields, complete = self._projection(index, resource.name, self._schema)
                         known = {f.column.name for f in target_fields} if complete else set()
@@ -1142,6 +1169,7 @@ class DbtWorkflow:
             raise DbtError("Every changed model requires at least one evidence-based generic test.")
 
     def _declared_values(self, model: str, column: str):
+        assert self._index is not None
         for path in self._index.properties_paths:
             data, _ = _yaml_document(self._index.read(path), path)
             for entry in data.get("models", []):
@@ -1159,6 +1187,7 @@ class DbtWorkflow:
             raise DbtError(self._failed)
         if self.plan is None:
             raise DbtError("A complete workflow plan is required.")
+        assert self._project is not None
         for model in self.plan.files:
             if model.kind == "model":
                 if model.path not in self._staged or model.name not in self._covered:
@@ -1184,6 +1213,7 @@ class DbtWorkflow:
         self._review_grants()
         self._complete()
         self._fresh()
+        assert self.plan is not None
         order = [f.path for f in self.plan.files if f.kind != "model"] + list(self.model_paths)
         drafts = tuple(self.drafts[p] for p in order if p in self.drafts)
         return AIProposal("", dbt_drafts=drafts) if drafts else None

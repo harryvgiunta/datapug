@@ -123,7 +123,9 @@ def _require(condition: bool) -> None:
 
 
 def _validate(doc: object) -> dict:
-    _require(isinstance(doc, dict) and doc.keys() == {"version", "key", "scopes"} and type(doc["version"]) is int
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid review inbox data")
+    _require(doc.keys() == {"version", "key", "scopes"} and type(doc["version"]) is int
              and doc["version"] == 1 and isinstance(doc["scopes"], dict))
     _require(_digest(doc["key"]) if doc["scopes"] else doc["key"] == "")
     for key, state in doc["scopes"].items():
@@ -264,6 +266,9 @@ class DreamStore:
 
     def native(self, ticket: Ticket | None, statements: Iterable[tuple[str, str, float]]) -> None:
         """Only successful, actually executed native statements, never entire RunOutcome objects."""
+        if ticket is None:
+            return
+
         def collect(key):
             invocation = _mac(key, "native run", ticket.run_id)
             for index, (sql, dialect, ms) in enumerate(statements):
@@ -280,7 +285,7 @@ class DreamStore:
 
     def tests(self, ticket: Ticket | None, invocation_id: str, rows: Iterable[tuple[str, str, str]]) -> None:
         """The invocation and test revisions must come from the verified run-result boundary."""
-        if not invocation_id:
+        if ticket is None or not invocation_id:
             return
 
         def collect(key):

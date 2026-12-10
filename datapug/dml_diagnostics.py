@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from sqlglot import exp
+from sqlglot.expressions.dml import DML
 
 from datapug.sql import SchemaContext, relation_parts
 
@@ -204,7 +205,7 @@ class _Bindings:
             return
         # SQLGlot also represents some non-value constructs as Columns (e.g. a
         # qualified collation name). Only descend into the operand of COLLATE.
-        boundaries = (exp.Query, exp.With, exp.DataType, exp.Lambda, exp.Collate, exp.Table, exp.DML)
+        boundaries = (exp.Query, exp.With, exp.DataType, exp.Lambda, exp.Collate, exp.Table, DML)
         for part in node.walk(prune=lambda e: isinstance(e, boundaries)):
             if isinstance(part, exp.Column):
                 self.column(part, scope, bare)
@@ -243,11 +244,12 @@ class _Bindings:
         if not isinstance(dest, exp.Table) or not isinstance(dest.this, exp.Identifier):
             return
         with_ = stmt.args.get('with_')
-        for cte in with_.expressions if with_ else ():
-            alias = cte.args.get('alias')
-            if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
-                return
-            self.ctes[self.key(alias.this)] = None if with_.recursive else self.query_fields(cte.this, alias)
+        if with_:
+            for cte in with_.expressions:
+                alias = cte.args.get('alias')
+                if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
+                    return
+                self.ctes[self.key(alias.this)] = None if with_.recursive else self.query_fields(cte.this, alias)
         target: _Scope = {}
         joins: list[exp.Expr] = []
         if not self.source(dest, target, joins, target=True) or len(target) != 1:

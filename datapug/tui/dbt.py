@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from difflib import unified_diff
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual import on
@@ -27,7 +27,7 @@ from datapug.ai.dbt_artifact import artifact_attachment, check_artifact_referenc
 from datapug.dbt import DbtError
 from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_create import (
-    ARTIFACT_ROOTS, ArtifactFolder, project_file_destination, singular_test_destination,
+    ARTIFACT_ROOTS, ArtifactFolder, ArtifactKind, project_file_destination, singular_test_destination,
 )
 from datapug.dbt_delete import (
     DbtFolderDelete, DbtModelDelete, apply_folder_delete, apply_model_delete, deletable_folders, deletable_models,
@@ -125,6 +125,10 @@ class DbtRunSelection:
 
 class DbtRunChoice(Vertical):
     """An explicit model choice in Runs; moving the highlight never runs dbt."""
+
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
 
     BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
     DEFAULT_CSS = """
@@ -665,12 +669,12 @@ class DbtCreateScreen(DbtDialog):
         self.home = home
         self.model = model
         self.folder = folder
-        self.ai_kind = folder.ai_kind if folder is not None else None
+        self.ai_kind: ArtifactKind | None = folder.ai_kind if folder is not None else None
         self.mode = "manual"
         self._manual_body = ""
         self._generation = 0
         self._worker = None
-        self._review = None
+        self._review: tuple[tuple[Any, ...], str, str, Any, DbtIndex] | None = None
         self._choices: DbtIndex | None = None
         self._source = ide.session.source
         self._workspace = ide.session.source_key()
@@ -860,9 +864,10 @@ class DbtCreateScreen(DbtDialog):
                     return
                 if not current():
                     return
-                if key and self._choices is None:
+                choices = self._choices
+                if key and choices is None:
                     raise DbtError("The selected resource is not available. Reopen the dialog.")
-                attachment = artifact_attachment(self._choices, key, share_columns=share_columns) if key else None
+                attachment = artifact_attachment(choices, key, share_columns=share_columns) if key and choices is not None else None
 
                 async def current_index():
                     index = await asyncio.to_thread(self._index_reader())
@@ -924,6 +929,7 @@ class DbtCreateScreen(DbtDialog):
         try:
             if self.mode == "review":
                 review = self._review
+                assert review is not None
                 _, _, key, attachment, _ = review
                 index = await asyncio.to_thread(self._index_reader())
                 if (not self.is_mounted or self.app.screen is not self or not self._workspace_current()
@@ -1113,6 +1119,10 @@ class DbtRunOptions:
 class DbtRunOptionsForm(Vertical):
     """Review a real dbt list result before running its selection."""
 
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
+
     BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
     DEFAULT_CSS = """
     DbtRunOptionsForm { height: 1fr; padding: 0 1; }
@@ -1229,9 +1239,10 @@ class DbtRunOptionsForm(Vertical):
         if not (named or select.strip() or exclude.strip()):
             self._message("Enter a named selector, selection expression or exclusion.")
             return
-        if command not in self._COMMANDS:
+        selected_command: DbtModelCommand | None = next((c for c in self._COMMANDS if c == command), None)
+        if selected_command is None:
             return
-        options = DbtRunOptions(command, named, self.query_one("#dbt-run-options-state", Input).value.strip(),
+        options = DbtRunOptions(selected_command, named, self.query_one("#dbt-run-options-state", Input).value.strip(),
                                 self.query_one("#dbt-run-options-defer", Switch).value,
                                 self.query_one("#dbt-run-options-vars", DraftTextArea).text, select, exclude)
         self.query_one("#dbt-run-options-preview", Button).disabled = True
@@ -2105,7 +2116,9 @@ class DbtExplorer(Vertical):
     def refresh_status_hint(self) -> None:
         if not self.home:
             return
-        delete_key = key_label(self.ide.session.keybindings.get("dbt_tree_delete_folder", DbtFilesTree.BINDINGS[0].key))
+        first_binding = DbtFilesTree.BINDINGS[0]
+        default_delete_key = first_binding.key if isinstance(first_binding, Binding) else first_binding[0]
+        delete_key = key_label(self.ide.session.keybindings.get("dbt_tree_delete_folder", default_delete_key))
         self.query_one("#dbt-explorer-status", Static).update(
             self._status_warning or f"Enter open · {delete_key} delete folder · Ctrl+click / F12 follow dbt references"
         )
@@ -2145,7 +2158,7 @@ class DbtExplorer(Vertical):
 
     @on(Tree.NodeSelected, "#dbt-tree")
     def _select(self, event: Tree.NodeSelected) -> None:
-        if (not self.ide.session.dbt_enabled or self.home != self.ide.session.dbt_project_dir
+        if (not self.ide.session.dbt_enabled or self.home is None or self.home != self.ide.session.dbt_project_dir
                 or self.workspace != self.ide.session.source_key()):
             return
         if isinstance(event.node.data, ArtifactFolder):

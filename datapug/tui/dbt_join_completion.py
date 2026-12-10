@@ -183,6 +183,7 @@ def relation_menu(index: DbtIndex | None, document: str, schema: SchemaContext, 
             add(table.name, insert, components[-1], table.doc or table.kind, 'table', 2)
     items = []
     for item in offers.result():
+        assert item.table is not None
         alias = '' if slot.has_alias else (' ' if slot.has_as else ' AS ') + _identifier(_alias(item.table, context), dialect)
         items.append(replace(item, insert=lead + item.insert + tail + alias + separator, table=None,
                              end=slot.alias_end, cursor_back=len(separator)))

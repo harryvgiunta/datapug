@@ -190,10 +190,10 @@ async def available_update() -> str | None:
     try:
         script = Path(__file__).resolve()
         # Leave the worker time to reap a timed-out Git child before terminating it.
-        deadline = monotonic() + _SECONDS - 0.25
+        budget = _SECONDS - 0.25
         async with asyncio.timeout(_SECONDS):
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, '-I', '-B', str(script), str(deadline), cwd=script.parent,
+                sys.executable, '-I', '-B', str(script), str(budget), cwd=script.parent,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env={k: v for k, v in os.environ.items() if k.upper() != 'SSLKEYLOGFILE'},
             )
@@ -212,5 +212,5 @@ async def available_update() -> str | None:
 
 if (__name__ == '__main__' and len(sys.argv) == 2
         and Path(upgrade.__file__).resolve().parent == Path(__file__).resolve().parent):
-    if token := _probe(float(sys.argv[1])):
+    if token := _probe(monotonic() + float(sys.argv[1])):
         sys.stdout.write(token)

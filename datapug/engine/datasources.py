@@ -6,8 +6,10 @@ import json
 import re
 import threading
 from time import perf_counter
+from typing import Any
 
 import psycopg
+from psycopg import sql as pg_sql
 
 from datapug.sql import CatalogObject, ColumnDef, ForeignKey, IndexDef, PgVisibility, RoutineDef, SqlError, lex_sql, quote_identifier, relation_name
 
@@ -56,7 +58,7 @@ class DataSource:
     doc: str
     kind: str
     dialect: str
-    con: object = field(default=None, repr=False)
+    con: Any = field(default=None, repr=False)
     datasets: dict[str, dict] = field(default_factory=dict)
     postgres: dict = field(default_factory=dict, repr=False)
     d1: dict = field(default_factory=dict, repr=False)
@@ -214,6 +216,7 @@ def _duck_projection_position(sql: str, message: str, datasets: dict) -> int | N
         fields = tokens[1:]
         name = missing_from[1]
     else:
+        assert match is not None
         if (len(tokens) < 4 or tokens[-2].text.upper() != 'FROM' or tokens[-1].text.lower() != 'data'
                 or not (entry := datasets.get('data'))):
             return None
@@ -364,7 +367,7 @@ def _safe_error(exc: Exception, operation: str = "SQL execution", *, sql: str | 
             }:
                 reason = '21000'
         message = _sql_error_message(reason, suffix) if valid_state and reason in _SQL_ERRORS else f"{operation} failed" + suffix
-        return EngineError(message, sqlstate=state if valid_state else "", position=position)
+        return EngineError(message, sqlstate=state if valid_state and state is not None else "", position=position)
     if isinstance(exc, duckdb.Error):
         state = None
         message = ''
@@ -428,11 +431,14 @@ def add_postgres_source(source_id, *, host, port=5432, database, user, password,
                                           connect_timeout=10, autocommit=True)
         with con.cursor() as cursor:
             cursor.execute("SELECT pg_catalog.has_schema_privilege(%s, 'USAGE')", (metadata["schema"],))
-            if not cursor.fetchone()[0]:
+            privilege_row = cursor.fetchone()
+            if privilege_row is None or not privilege_row[0]:
                 raise EngineError("Selected PostgreSQL schema is unavailable")
-            cursor.execute(psycopg.sql.SQL("SET search_path TO {}").format(psycopg.sql.Identifier(metadata["schema"])))
+            cursor.execute(pg_sql.SQL("SET search_path TO {}").format(pg_sql.Identifier(metadata["schema"])))
             cursor.execute("SHOW server_version")
-            version = str(cursor.fetchone()[0])
+            version_row = cursor.fetchone()
+            assert version_row is not None
+            version = str(version_row[0])
         def public(value):
             return value.replace(password, "[redacted]") if password else value
         source = DataSource(str(source_id), public(display or f"PostgreSQL · {metadata['database']}"),
@@ -629,7 +635,7 @@ def _postgres_objects(cursor, params) -> tuple[CatalogObject, ...]:
     objects.extend(CatalogObject(relation_name(name), "extension", f"{version} · schema {quote_identifier(schema)}", doc or "")
                    for name, version, schema, doc in cursor)
     cursor.execute(_PG_COLLATIONS, params)
-    objects.extend(CatalogObject(relation_name(schema, name), "collation", _PG_COLLATION_PROVIDERS.get(provider, provider), doc or "")
+    objects.extend(CatalogObject(relation_name(schema, name), "collation", _PG_COLLATION_PROVIDERS.get(provider, str(provider)), doc or "")
                    for schema, name, provider, doc in cursor)
     cursor.execute(_PG_TYPES, params)
     types = {}
@@ -695,7 +701,7 @@ def _duckdb_routines(con) -> tuple[RoutineDef, ...]:
         if varargs:
             parameters.append(f"VARIADIC {varargs}")
             parameter_types.append(varargs)
-        kind = {"macro": "scalar", "table_macro": "table"}.get(native_kind, native_kind)
+        kind = {"macro": "scalar", "table_macro": "table"}.get(native_kind, str(native_kind))
         parts = (database, namespace, name) if database else (namespace, name)
         # duckdb_functions exposes arguments, not table output schemas. Never
         # bind or execute user routines to guess their result columns.
@@ -721,6 +727,9 @@ def refresh_source_schema(source: DataSource, *, namespace: str | None = None) -
             datasets = {}
             routines, objects = (), ()
             origin_index = None
+            visibility = PgVisibility()
+            in_transaction = False
+            role = login = None
             if source.kind == "d1-live":
                 with source.con.operation() as operation:
                     datasets = source.con.schema(operation)
@@ -810,13 +819,13 @@ def refresh_source_schema(source: DataSource, *, namespace: str | None = None) -
                 """).fetchall()
                 temporary = {(schema.casefold(), name.casefold()) for catalog, schema, name, _, _ in rows
                              if catalog == "temp"}
-                for catalog, namespace, name, column, dtype in rows:
+                for catalog, schema, name, column, dtype in rows:
                     # When shadowed, a two-part name can resolve to the wrong
                     # catalog. Both explorer entries must be directly usable SQL.
-                    if (namespace.casefold(), name.casefold()) in temporary:
-                        key = relation_name(catalog, namespace, name)
+                    if (schema.casefold(), name.casefold()) in temporary:
+                        key = relation_name(catalog, schema, name)
                     else:
-                        key = "data" if namespace == "main" and name == "data" else relation_name(namespace, name)
+                        key = "data" if schema == "main" and name == "data" else relation_name(schema, name)
                     item = datasets.setdefault(key, {"columns": [], "doc": "", "rows": None,
                                                      "foreign_keys": [], "temp": catalog == "temp"})
                     item["columns"].append(ColumnDef(column, dtype))

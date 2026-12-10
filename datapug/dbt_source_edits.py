@@ -69,6 +69,8 @@ def _updated(before: DbtFile, path: str, index: int | None, source: str, table: 
         updated = sources.copy()
         updated[index] = {**group, 'tables': [*group.get('tables', []), addition]}
         expected = {**data, 'sources': updated}
+        if not isinstance(group_node, yaml.SequenceNode):
+            raise DbtError(f'{path}: the declaration shares a YAML alias or would change unrelated data.')
         owner = group_node.value[index]
         tables = _child(owner, 'tables')
         target, fragment = (tables, [addition]) if tables else (owner, {'tables': [addition]})

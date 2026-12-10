@@ -5,7 +5,7 @@ import asyncio
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -16,6 +16,7 @@ from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
+from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -29,6 +30,9 @@ from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_identity, key_label
 from datapug.sql import SchemaContext
 from .query_editor import QueryTextArea
 from .session import Session
+
+if TYPE_CHECKING:
+    from .app import DataPugApp
 
 ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("Run", "ctrl+enter · execute selected SQL/Jinja or the document, never build a model", "run"),
@@ -207,14 +211,16 @@ class CompletionDetails(VerticalScroll):
     can_focus = False
 
     def __init__(self, **kwargs) -> None:
-        self._body = Static(Content(""), markup=False)
+        self._content = Content("")
+        self._body = Static(self._content, markup=False)
         super().__init__(self._body, **kwargs)
 
     @property
     def content(self) -> Content:
-        return self._body.content
+        return self._content
 
     def update(self, content: Content) -> None:
+        self._content = content
         self._body.update(content)
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
@@ -352,6 +358,7 @@ class CommandPalette(OptionList):
 
     def _snapshot(self) -> _CompletionSnapshot:
         editor = self.editor
+        assert editor is not None
         with self.session.target_source(self.source_id):
             source = self.session.source
             schema = self.session.schema
@@ -478,17 +485,17 @@ class CommandPalette(OptionList):
                 return
             self._restored_edit = None
         row, column = editor.cursor_location
-        result = None
+        result: Completion | None = None
         sql = getattr(editor, "file_format", "sql") == "sql"
         muted = sql and self._sql_muted
-        if self.local_completion is None and self.template_completion is not None and not muted:
-            result = self.template_completion(editor.text, _offset(editor.text, (row, column)), manual)
-        if self.local_completion is not None or result is not None:
+        if self.local_completion is not None:
             if muted:
                 self._hide()
                 return
-            if self.local_completion is not None:
-                result = self.local_completion(editor.text, _offset(editor.text, (row, column)), manual)
+            result = self.local_completion(editor.text, _offset(editor.text, (row, column)), manual)
+        elif self.template_completion is not None and not muted:
+            result = self.template_completion(editor.text, _offset(editor.text, (row, column)), manual)
+        if result is not None:
             context = result.context
             if result.items or result.signature or result.hint:
                 self._show(View(context.start, context.token, _completion_entries(result),
@@ -536,8 +543,10 @@ class CommandPalette(OptionList):
         with self.session.target_source(self.source_id):
             view = view_for(self.session, editor.text, editor.document[row], column,
                             parameters=self._parameters(), row=row, query_history=False)
-        choices = [] if view is None else [index for index, entry in enumerate(view.entries)
-                                          if entry.table == table and entry.kind == "table"]
+        if view is None:
+            return False
+        choices = [index for index, entry in enumerate(view.entries)
+                   if entry.table == table and entry.kind == "table"]
         if not choices:
             return False
         self.cancel_ai()
@@ -603,13 +612,14 @@ class CommandPalette(OptionList):
 
     def request_ai(self, *, automatic: bool = False) -> None:
         self.cancel_ai()
-        if not self._eligible(ai=True) or (automatic and not self.session.ai_completion):
+        editor = self.editor
+        if editor is None or not self._eligible(ai=True) or (automatic and not self.session.ai_completion):
             return
-        document = self.editor.text
+        document = editor.text
         if len(document.strip()) < 3:
             return
-        row, column = self.editor.cursor_location
-        if command_span(document, _offset(document, (row, column)), dialect=self.editor.dialect) is not None:
+        row, column = editor.cursor_location
+        if command_span(document, _offset(document, (row, column)), dialect=editor.dialect) is not None:
             return
         if automatic and not any(character.isspace() for character in document.strip()):
             return
@@ -623,13 +633,16 @@ class CommandPalette(OptionList):
         try:
             if automatic:
                 await asyncio.sleep(0.75)
-            if not self._ai_current(generation, snapshot):
+            if snapshot is None or not self._ai_current(generation, snapshot):
+                return
+            editor = self.editor
+            if editor is None:
                 return
             with self.session.target_source(self.source_id):
                 source = self.session.source
                 source_key = self.session.source_key()
-                document = self.editor.text
-                cursor = _offset(document, self.editor.cursor_location)
+                document = editor.text
+                cursor = _offset(document, editor.cursor_location)
                 context = analyze(document, cursor, self.session.schema, dialect=source.dialect,
                                   parameters=self._parameters())
                 if context.blocked:
@@ -749,7 +762,7 @@ class CommandPalette(OptionList):
 
     def _place(self, detail: Content) -> bool:
         pane, editor = self.parent, self.editor
-        if editor is None or pane is None:
+        if editor is None or not isinstance(pane, Widget):
             return False
         visible = editor.content_region.intersection(pane.content_region).intersection(self.screen.region)
         caret = editor.cursor_screen_offset
@@ -866,7 +879,7 @@ class CommandPalette(OptionList):
 
     def _accept(self, index: int) -> bool:
         view, editor = self._view, self.editor
-        if (view is None or not self._eligible(allow_commands=view.phase == "command")
+        if (view is None or editor is None or not self._eligible(allow_commands=view.phase == "command")
                 or not 0 <= index < len(view.entries)):
             return False
         if view.phase == "ai" and (self.styles.visibility != "visible" or self.details is None or not self.details.display):
@@ -1054,7 +1067,7 @@ class EditorPane(Vertical):
         self.palette.request_ai()
 
     def action_indent_or_advance(self) -> None:
-        self.app.action_indent_sql()
+        cast("DataPugApp", self.app).action_indent_sql()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # The raw YAML editor accepts only local description completion actions.
@@ -1132,7 +1145,7 @@ class CompletionTextArea(QueryTextArea):
             pane.action_indent_or_advance()
 
     def action_dedent_sql(self) -> None:
-        self.app.action_indent_sql(True)
+        cast("DataPugApp", self.app).action_indent_sql(True)
 
     def action_complete_local(self) -> None:
         if pane := self._pane():

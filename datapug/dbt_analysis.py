@@ -14,10 +14,11 @@ from jinja2 import Environment, TemplateSyntaxError, nodes
 from jinja2.ext import Extension
 from jinja2.parser import Parser
 from sqlglot import Dialect, exp
+from sqlglot.expressions.dml import DML as _DML
 from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.parser import Parser as SqlParser
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
-from sqlglot.tokens import Token, TokenType
+from sqlglot.tokenizer_core import Token, TokenType
 import yaml
 
 from datapug.dbt import DbtError, _UniqueLoader, yaml_error_hint
@@ -409,7 +410,7 @@ def _jinja_problem(text: str, exc: TemplateSyntaxError) -> Diagnostic | None:
         return None
     if exact:
         message = "Unexpected character in Jinja expression."
-    elif exc.message.startswith('Unexpected end of template'):
+    elif (exc.message or '').startswith('Unexpected end of template'):
         message = "Unclosed Jinja block. Check its closing tag."
     else:
         message = "Invalid Jinja syntax. Check delimiters, arguments and block tags."
@@ -836,6 +837,7 @@ class _Analysis:
             ):
                 invalid_sql = True
                 continue  # PostgreSQL 18 transition aliases are not in this parser's grammar.
+            chunk: list[Token] = []
             try:
                 chunk = self.parser.tokenize(sql[begin:end])
                 if not chunk:
@@ -891,7 +893,7 @@ class _Analysis:
                 if not isinstance(body, exp.Query):
                     continue
                 statement = body
-            dml = isinstance(statement, exp.DML)
+            dml = isinstance(statement, _DML)
             if dml and original and present:
                 for start, end, message in dml_binding_problems(statement, self.dialect, self.schema):
                     problems.append(_problem(text, *shadow.span(start, end), message, 'SQL'))
@@ -1020,7 +1022,7 @@ def _command_chunks(tokens: tuple[NativeToken, ...], dialect: str) -> Iterator[t
                 if start == span.head:
                     yield start, span.stop, span.terminator is not None, 'opaque'
                     break  # Native routine/rule/trigger bodies are indivisible.
-                tail = next(statement_spans(tokens[start:span.stop], dialect=dialect), None)
+                tail = next(iter(statement_spans(tokens[start:span.stop], dialect=dialect)), None)
                 if tail is None or tail.terminator is None:
                     yield start, span.stop, span.terminator is not None, 'opaque'
                     break
@@ -1167,7 +1169,8 @@ def _sql_problems(text: str, shadow: _Shadow, tokens: list[Token],
     problems: list[Diagnostic] = []
     for entry in error.errors:
         description = entry.get("description") or "Invalid SQL syntax."
-        at = positions.get((entry.get("line"), entry.get("col")))
+        line, col = entry.get("line"), entry.get("col")
+        at = positions.get((line, col)) if isinstance(line, int) and isinstance(col, int) else None
         if at is None:
             if tokens and not native:
                 span = shadow.span(tokens[0].start, tokens[-1].end + 1)
@@ -1447,7 +1450,11 @@ class _Projection:
                             break
                     parent = parent.parent
             if isinstance(cte, Scope) or forward is not None:
-                target = ctes.get(id(cte.expression if isinstance(cte, Scope) else forward.this))
+                if isinstance(cte, Scope):
+                    target = ctes.get(id(cte.expression))
+                else:
+                    assert forward is not None
+                    target = ctes.get(id(forward.this))
                 label = f'CTE {authored}' if target is not None else f'Unresolved CTE {authored}'
                 if target is not None:
                     fields, definition, note = target.fields, target.definition, target.note
@@ -1693,8 +1700,9 @@ class _Projection:
             table = None
             label = "Derived query"
             qualifier = ""
-            if (isinstance(relation, exp.Table) and (identifiers := relation.parts)
-                    and all(isinstance(p, exp.Identifier) for p in identifiers)):
+            if (isinstance(relation, exp.Table) and (raw_parts := relation.parts)
+                    and all(isinstance(p, exp.Identifier) for p in raw_parts)):
+                identifiers = [p for p in raw_parts if isinstance(p, exp.Identifier)]
                 parts = tuple(p.name for p in identifiers)
                 qualifier = ".".join(quote_identifier(self.name(p)) for p in identifiers)
                 first, last = _span(identifiers[0]), _span(identifiers[-1])
@@ -1813,7 +1821,7 @@ class _Projection:
                 return field.column.type if field else ''
 
             for warning in select_warnings(select, dialect=self.analysis.dialect, column_type=column_type,
-                                           correlated=scope.can_be_correlated):
+                                           correlated=bool(scope.can_be_correlated)):
                 self.warn((warning.start, warning.end), warning.message)
 
         shape = self.projections(select, relations, merged, resolved, outer_names)
@@ -2252,8 +2260,8 @@ class _FieldProjection(_Projection):
         if self.insights is not None:
             for scope in scopes:
                 parent = scope.expression.parent
-                alias = parent.args.get('alias') if isinstance(parent, (exp.Subquery, exp.CTE)) else None
-                if isinstance(alias, exp.TableAlias) and alias.columns:
+                if (isinstance(parent, (exp.Subquery, exp.CTE))
+                        and isinstance(alias := parent.args.get('alias'), exp.TableAlias) and alias.columns):
                     shape = self.outputs[id(scope.expression)]
                     if shape.complete:
                         for token, field in zip(alias.columns, shape.fields):
@@ -2343,7 +2351,9 @@ class _FieldProjection(_Projection):
         start = 0
         merged = group_merged = False
         # FROM expressions and LIMIT/OFFSET do not share the SELECT-list namespace.
-        views = {id(select.args[k]): None for k in ('from_', 'limit', 'offset') if select.args.get(k) is not None}
+        views: dict[int, tuple[tuple[_Relation, ...], bool] | None] = {
+            id(select.args[k]): None for k in ('from_', 'limit', 'offset') if select.args.get(k) is not None
+        }
         for i, join in enumerate(select.args.get('joins') or (), 1):
             views[id(join)] = None
             if set(join.args) == {'this'} and self.analysis.dialect != 'sqlite':
@@ -2359,10 +2369,11 @@ class _FieldProjection(_Projection):
     @staticmethod
     def visible(node: exp.Expr, views: dict[int, tuple[tuple[_Relation, ...], bool] | None]
                 ) -> tuple[tuple[_Relation, ...], bool] | None:
-        while node is not None:
-            if id(node) in views:
-                return views[id(node)]
-            node = node.parent
+        current: exp.Expr | None = node
+        while current is not None:
+            if id(current) in views:
+                return views[id(current)]
+            current = current.parent
         return None
 
     def bind(self, node: exp.Column, relations: tuple[_Relation, ...], merged: bool,
@@ -2458,8 +2469,9 @@ class _FieldProjection(_Projection):
         if self.insights is not None:
             definitions = {(f.definition.start, f.definition.end): f for f in shape.fields if f.definition is not None}
             for p in select.expressions:
-                if isinstance(p, exp.Alias) and isinstance(alias := p.args.get('alias'), exp.Identifier):
-                    field = definitions.get(self.token(alias))
+                if (isinstance(p, exp.Alias) and isinstance(alias := p.args.get('alias'), exp.Identifier)
+                        and (span := self.token(alias)) is not None):
+                    field = definitions.get(span)
                     if field is not None:
                         inputs = dict.fromkeys(immediate[id(n)] for n in walk_in_scope(p.this) if id(n) in immediate)
                         self.publish(alias, field, '\n'.join(('Output alias', *islice(inputs, 8))))
@@ -2529,16 +2541,17 @@ class _SelectBindings:
             self.problems.append(Diagnostic(*span, message, 'SQL'))
 
     def visible(self, node: exp.Expr) -> _BindingLevels:
-        while node is not None:
-            if (levels := self.contexts.get(id(node))) is not None:
+        current: exp.Expr | None = node
+        while current is not None:
+            if (levels := self.contexts.get(id(current))) is not None:
                 return levels
-            if isinstance(node, exp.With) and isinstance(node.parent, exp.DML):
+            if isinstance(current, exp.With) and isinstance(current.parent, _DML):
                 return ()  # A statement's WITH definitions do not see its write target.
-            if isinstance(node, (exp.Update, exp.Delete, exp.Merge)) or (
-                isinstance(node, exp.Create) and node.kind not in {'VIEW', 'TABLE'}
+            if isinstance(current, (exp.Update, exp.Delete, exp.Merge)) or (
+                isinstance(current, exp.Create) and current.kind not in {'VIEW', 'TABLE'}
             ):
                 return (None,)  # Write targets and routine parameters are not SELECT inputs.
-            node = node.parent
+            current = current.parent
         return ()
 
     def check(self, scopes: list[Scope], inputs: dict[int, tuple[_Relation, ...]]) -> None:
@@ -2583,7 +2596,7 @@ class _SelectBindings:
                 lateral = (isinstance(source, (exp.Lateral, exp.Unnest)) or
                            isinstance(source, exp.Table) and isinstance(source.this, exp.Func) or
                            self.dialect == 'duckdb')
-                self.contexts[id(source)] = (((relations[:i], merged_left), *outer) if lateral and i and
+                self.contexts[id(source)] = (((relations[:i], merged_left), *outer) if lateral and join is not None and
                                              join.side not in {'RIGHT', 'FULL'} else outer)
                 if (self.fields.analysis.schema.fns and isinstance(source, (exp.Table, exp.Lateral)) and
                         isinstance(source.this, exp.Func) and (call := self.fields.token(source.this)) is not None and
@@ -2593,7 +2606,8 @@ class _SelectBindings:
                     name = relation.parts[-1]
                     other = prior.get(name)
                     if (other is not None and self.dialect == 'postgres' and
-                            (source.alias or other.alias or source.parts == other.parts)):
+                            (source.alias or other.alias or
+                             isinstance(source, exp.Table) and isinstance(other, exp.Table) and source.parts == other.parts)):
                         alias = source.args.get('alias')
                         self.report(alias.this if isinstance(alias, exp.TableAlias) else source.this,
                                     f'Duplicate relation name {name!r} in this SELECT.')

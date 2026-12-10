@@ -205,7 +205,7 @@ class LineageGraph:
                 return key if key in resources else None
             if relation not in physical_keys:
                 parts = relation_parts(relation, dialect=index.dialect)
-                if not parts or len(parts) > 3:
+                if parts is None or not 1 <= len(parts) <= 3:
                     physical_keys[relation] = None
                 else:
                     # Hex-encoded identifier parts preserve quoted case/dots without

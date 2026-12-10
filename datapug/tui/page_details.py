@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from textual import events, on
 from textual.app import ComposeResult
@@ -36,7 +36,7 @@ def page_title(page: dict) -> str:
 class CurrentPageTab(Horizontal):
     def on_click(self, event: events.Click) -> None:
         if event.button == 1:
-            self.app._focus_editor()
+            cast("DataPugApp", self.app)._focus_editor()
 
 
 class _CompactPageTab(Horizontal):
@@ -314,7 +314,7 @@ class PageDetails(Vertical):
             return
         toolbar_btn.disabled = busy
         label = "AI…" if busy else "AI Doc"
-        if toolbar_btn.label.plain != label:
+        if str(toolbar_btn.label) != label:
             toolbar_btn.label = label
 
     def _fill(self, title: str, description: str) -> None:

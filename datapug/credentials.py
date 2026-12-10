@@ -40,7 +40,7 @@ def _secure_backend() -> KeyringBackend:
         if type(backend).__module__ == "keyring.backends.chainer":
             # Never call the chain: get_password could fall through to a plaintext
             # plugin. Retain the library's priority order among native stores only.
-            backend = next((candidate for candidate in backend.backends
+            backend = next((candidate for candidate in getattr(backend, "backends")
                             if type(candidate).__module__ in _NATIVE_MODULES), None)
         if backend is None or type(backend).__module__ not in _NATIVE_MODULES:
             raise CredentialError(_UNAVAILABLE)

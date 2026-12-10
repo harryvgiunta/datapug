@@ -161,6 +161,8 @@ def _python(text: str, package: str, old: str, new: str) -> list[_Patch]:
         if not _local_ref(args, {kw.arg: None for kw in node.keywords}, package, old, new):
             continue
         arg = node.args[-1]
+        if arg.end_lineno is None or arg.end_col_offset is None:
+            raise DbtError("Cannot locate the Python dbt.ref argument safely.")
         start = offset(arg.lineno, arg.col_offset)
         stop = offset(arg.end_lineno, arg.end_col_offset)
         literal = text[start:stop]
@@ -432,6 +434,7 @@ def _project_config(root: Node | None, move: _ModelMove, paths: tuple[str, ...],
             return
         if not isinstance(node, MappingNode):
             raise DbtError(f"Invalid project model configuration at {part!r}.")
+    assert isinstance(node, MappingNode)
     fields = _mapping(node)
     if move.new in fields:
         raise DbtError(f"Project model configuration already contains {move.new!r}.")
@@ -526,6 +529,7 @@ def _yaml_edits(text: str, path: str, move: _ModelMove, models: tuple[str, ...])
         ends = {move.old.casefold(), move.new.casefold()}
         for fields in _yaml_entries(root, "models"):
             name = fields["name"]
+            assert isinstance(name, ScalarNode)
             logical = name.value
             if _version_binding(fields, logical, ends):
                 raise DbtError(f"Cannot rename a versioned model binding ({logical!r}); review its versions manually.")
@@ -553,7 +557,7 @@ def _yaml_edits(text: str, path: str, move: _ModelMove, models: tuple[str, ...])
                 elif group == "unit_tests":
                     model = fields.get("model")
                     value = _string(model)
-                    if value == move.old:
+                    if isinstance(model, ScalarNode) and value == move.old:
                         replace(model, move.new)
                     elif value is None:
                         raise DbtError("Expected a literal model name for a unit test.")
