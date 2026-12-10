@@ -222,13 +222,13 @@ def test_background_results_follow_current_target_and_toggle(monkeypatch):
             assert calls == ['model.sql', 'second.sql'] and 'old second' in editor.render_line(0).text
             editor.load_text('old second\n')
             control.changed()
-            await pilot.pause(0.25)
+            await pilot.pause(0.4)
             await app.workers.wait_for_complete()
             assert len(calls) == 2 and editor.virtual_size.height == 2  # Reuse the baseline.
             editor.load_text('draft again')
             control.changed()
             control.toggle()
-            await pilot.pause(0.25)
+            await pilot.pause(0.4)
             assert not control.enabled and editor.virtual_size.height == 1 and len(calls) == 2
             target = None
             control.toggle()
@@ -287,7 +287,7 @@ def test_in_flight_diff_cannot_replace_a_newer_draft(monkeypatch):
             finally:
                 release.set()
             await app.workers.wait_for_complete()
-            await pilot.pause(0.25)
+            await pilot.pause(0.4)
             await app.workers.wait_for_complete()
             assert editor.virtual_size.height == 2 and '−' not in editor.render_line(0).text
             assert len(notices) == 1 and '(+0, -0)' in notices[0]

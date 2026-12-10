@@ -67,6 +67,7 @@ from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_ident
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
+from datapug.diff_state import DiffMode
 from datapug.run_history import RunNode, RunRecord
 from datapug.sql import ColumnDef, SqlError, format_parameters, line_column, relation_parts, statement_at
 from datapug.themes import CUSTOM_THEMES
@@ -103,7 +104,7 @@ from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryRes
 from .workspace_runs import WorkspaceRuns
 from .query_editor import QueryTextArea
 from .query_toolbar import DbtModelRun, QueryActions, QueryToolbar, RunMode, WorkspaceSelectOverlay, execution_destinations
-from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, PageDetails, PinnedPageTabs, page_title
+from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .runs import RunsPanel
 from .session import ConnectionEditError, ExplainQueryError, RunOutcome, Session, project_bookmark
@@ -624,6 +625,12 @@ class DataPugApp(App):
                                         yield Button("AI Doc", id="page-doc-ai", name="Document with AI", compact=True,
                                                      tooltip="Document this page with AI in the background; never runs SQL")
                                         yield DocumentView()
+                                        yield GitDiffToggle(
+                                            on_tooltip=binding_tooltip(self.BINDINGS, "inline_git_diff",
+                                                                       description="Show inline Git diff"),
+                                            off_tooltip=binding_tooltip(self.BINDINGS, "inline_git_diff",
+                                                                        description="Hide inline Git diff"),
+                                        )
                                     with Horizontal(id="editor-actions"):
                                         yield Button("⌕", id="open-find", name="Find / Replace", compact=True,
                                                      tooltip=binding_tooltip(self.BINDINGS, "find_sql"))
@@ -1651,7 +1658,7 @@ class DataPugApp(App):
     @on(TextArea.Changed, "#editor")
     def _ai_document_changed(self) -> None:
         if self._workspace_ready and self.is_running and not self._closing:
-            self._sync_dbt_controls()
+            self._sync_dbt_controls(defer_diff=True)
             if self.inline_git:
                 self.inline_git.changed()
             self.diff_controller.schedule_draft_refresh()
@@ -3322,6 +3329,7 @@ class DataPugApp(App):
         self.query_one("#page-details", PageDetails).sync_doc_button()
         self.query_one(DocumentView).display = (not self.function_mode and self.session.dbt_enabled
                                                 and (self.editor.file_format == "sql" or self._can_edit_yaml()))
+        self._sync_git_diff_toggle()
         self.query_one("#open-find", Button).disabled = not self.function_mode and self._yaml_form_page is not None
         self.query_one("#format-query", Button).disabled = (not self.function_mode and
                                                             (self.editor.file_format != "sql" or self.editor.read_only))
@@ -3375,9 +3383,11 @@ class DataPugApp(App):
             yield "dbt-branch-compare", "Branch / PR Compare…", True, self.diff_controller.open_branch_compare
             yield "dbt-build-selector", "dbt Build Selector…", True, self.diff_controller.open_dbt_build_selector
             if self.inline_git and self._inline_git_target() is not None:
-                active = self.diff_controller.git_diff_enabled or self.inline_git.enabled
-                state = "on" if active else "off"
-                yield "dbt-inline-toggle", f"Inline Git diff: {state}", True, self.action_inline_git_diff
+                mgr = self.diff_controller.cached_manager()
+                if mgr is None or mgr.mode == DiffMode.GIT_DIFF:
+                    active = self._git_diff_toggle_active()
+                    state = "on" if active else "off"
+                    yield "dbt-inline-toggle", f"Inline Git diff: {state}", True, self.action_inline_git_diff
             if self.is_dbt_model(link["path"]):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
                 yield "dbt-delete-model", "Delete Model…", not busy and not self.runs.busy, (
@@ -3506,7 +3516,7 @@ class DataPugApp(App):
 
         self.push_screen(QueryActions(options, anchor), choose)
 
-    def _sync_dbt_controls(self) -> None:
+    def _sync_dbt_controls(self, *, defer_diff: bool = False) -> None:
         enabled = self.session.dbt_enabled
         project_file = self._dbt_file
         link = project_file if enabled else None
@@ -3518,7 +3528,7 @@ class DataPugApp(App):
         editor.read_only = (not self._document_identity or bool(project_file and not enabled
                                                                or preview and views.get("render_only")))
         editor.file_format = "sql" if sql else "yaml" if suffix in {".yaml", ".yml"} else "text"
-        self._sync_yaml_view()
+        self._sync_yaml_view(defer_diff=defer_diff)
         home = self._dbt_home
         self.git_badge.set_project(home, self._workspace_key)
         dbt_template = enabled and sql and not preview and has_query_jinja(
@@ -3565,7 +3575,7 @@ class DataPugApp(App):
         return (not self.function_mode and self.session.dbt_enabled and self._dbt_file is not None
                 and self.editor.file_format == "yaml" and not self.editor.read_only)
 
-    def _sync_yaml_view(self) -> None:
+    def _sync_yaml_view(self, *, defer_diff: bool = False) -> None:
         form = self.query_one(YamlForm)
         available = self._can_edit_yaml()
         if not available or self._yaml_form_page != self._document_identity or form.text != self.editor.text:
@@ -3582,7 +3592,7 @@ class DataPugApp(App):
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
         self.pending_edits.sync()
-        self.diff_controller.sync_editor()
+        self.diff_controller.sync_editor(defer_git_diff=defer_diff)
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:
         link = self._dbt_file
@@ -3592,6 +3602,29 @@ class DataPugApp(App):
             return self._workspace_key, self._document_identity, link["project_dir"], link["path"]
         return None
 
+    def _git_diff_toggle_active(self) -> bool:
+        mgr = self.diff_controller.cached_manager()
+        if mgr is not None:
+            return self.diff_controller._git_diff_active(mgr)
+        if self.diff_controller._git_missing_error:
+            return bool(self.inline_git and self.inline_git.enabled)
+        if self._dbt_home:
+            return self.diff_controller.is_git_diff_wanted(self._dbt_home)
+        return bool(self.inline_git and self.inline_git.enabled)
+
+    def _sync_git_diff_toggle(self) -> None:
+        if not self.is_mounted:
+            return
+        try:
+            toggle = self.query_one(GitDiffToggle)
+        except NoMatches:
+            return
+        target = self._inline_git_target()
+        mgr = self.diff_controller.cached_manager() if target is not None else None
+        toggle.display = target is not None and (mgr is None or mgr.mode == DiffMode.GIT_DIFF)
+        if toggle.display:
+            toggle.sync(self._git_diff_toggle_active())
+
     def _sync_inline_git(self) -> None:
         if self.inline_git:
             self.inline_git.sync()
@@ -3600,18 +3633,32 @@ class DataPugApp(App):
         if self._inline_git_target() is not None and not self._modal_open():
             mgr = self.diff_controller.active_manager()
             if mgr is not None:
+                if mgr.mode != DiffMode.GIT_DIFF:
+                    self._sync_git_diff_toggle()
+                    return
+                self.editor.focus()
                 enabled = self.diff_controller.toggle_git_diff()
                 if self.inline_git:
                     self.inline_git.enabled = False
                     self.inline_git.sync(force=True)
                 if enabled:
                     self.diff_controller.sync_editor()
-                self.editor.focus()
+                self._sync_git_diff_toggle()
                 return
             if self.inline_git:
+                self.editor.focus()
                 self.inline_git.toggle()
                 self._sync_inline_git()
-                self.editor.focus()
+                self._sync_git_diff_toggle()
+
+    @on(GitDiffToggle.Requested)
+    def _git_diff_requested(self, event: GitDiffToggle.Requested) -> None:
+        if self._inline_git_target() is None or self._modal_open():
+            return
+        if event.enabled != self._git_diff_toggle_active():
+            self.action_inline_git_diff()
+        else:
+            self.editor.focus()
 
     @on(GitStatusButton.HeadChanged)
     def _git_baseline_changed(self) -> None:

@@ -611,8 +611,10 @@ LineageCodePopup, LineageDiffPopup {
 }
 #dbt-file-state.saved { color: $text-success; }
 #dbt-close-file:hover { color: $text-error; }
-#query-toolbar #dbt-view-controls Button.selected { background: $primary 20%; color: $text-accent; text-style: bold; }
-#dbt-view-controls Button:focus { text-style: bold underline; }
+#query-toolbar #dbt-view-controls Button.selected,
+#query-toolbar #git-diff-controls Button.selected { background: $primary 20%; color: $text-accent; text-style: bold; }
+#dbt-view-controls Button:focus,
+#git-diff-controls Button:focus { text-style: bold underline; }
 
 #refresh-schema {
     width: 1fr;

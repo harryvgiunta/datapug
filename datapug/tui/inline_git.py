@@ -12,13 +12,15 @@ from .query_editor import QueryTextArea
 
 
 Target = tuple[str, str, str, str]  # source, page, project, relative path
+_DELAY = 0.32  # Match Problems (dbt_authoring._DELAY) debounce while typing.
 
 
 class InlineGit:
     def __init__(self, editor: QueryTextArea, *, target: Callable[[], Target | None],
-                 draft: Callable[[], str], status: Callable[[str], None]) -> None:
+                 draft: Callable[[], str], status: Callable[[str], None], delay: float = _DELAY) -> None:
         self.editor = editor
         self._target, self._draft, self._status = target, draft, status
+        self._delay = delay
         self.enabled = False
         self._active: Target | None = None
         self._epoch = 0
@@ -26,6 +28,7 @@ class InlineGit:
         self._announce = False
         self._before: str | None = None
         self._timer: Timer | None = None
+        self._timer_seq = 0
 
     def toggle(self) -> None:
         if not self.enabled and self._target() is None:
@@ -51,6 +54,7 @@ class InlineGit:
             self._request()
 
     def _stop_timer(self) -> None:
+        self._timer_seq += 1
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -60,9 +64,12 @@ class InlineGit:
         if self._active is None or self._failed:
             return
         self._stop_timer()
-        self._timer = self.editor.set_timer(0.2, self._request)
+        seq = self._timer_seq
+        self._timer = self.editor.set_timer(self._delay, lambda: self._request(seq))
 
-    def _request(self) -> None:
+    def _request(self, seq: int | None = None) -> None:
+        if seq is not None and seq != self._timer_seq:
+            return
         self._timer = None
         self._pending = True
         if not self._busy:

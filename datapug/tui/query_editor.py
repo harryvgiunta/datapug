@@ -6,7 +6,7 @@ from bisect import bisect_right
 from collections import Counter
 from operator import attrgetter
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from rich.segment import Segment
@@ -24,7 +24,7 @@ from textual.strip import Strip
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Static
-from textual.widgets.text_area import EditResult, Location, Selection
+from textual.widgets.text_area import Edit, EditResult, Location, Selection
 
 from datapug.formatting import FormattingProfile
 from datapug.sql import SqlError, Token, _relation_end, _relation_sites, cte_declarations, lex_sql
@@ -322,6 +322,7 @@ class QueryTextArea(DraftTextArea):
         self.document_load_serial = 0
         self.selection_revision = 0
         self._syntax_revision = 0
+        self._defer_cursor_scroll = False
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
         self._pending_patch: LinePatch | None = None
@@ -603,16 +604,124 @@ class QueryTextArea(DraftTextArea):
         if self.is_mounted:
             self.set_class(bool(reason), "diff-locked")
 
-    def _refresh_overlay(self, *, rewrap: bool = False) -> None:
-        wrapped = self.wrapped_document
+    def _visible_height(self) -> int:
+        return self.scrollable_content_region.height or self.content_size.height
+
+    def cursor_is_visible(self) -> bool:
+        if not self.is_mounted:
+            return False
+        height = self._visible_height()
+        if height <= 0:
+            return False
         scroll = self.scroll_offset.y
-        top = wrapped.offset_to_location(Offset(0, scroll)) if scroll else None
-        cursor_y = wrapped.location_to_offset(self.cursor_location).y
-        cursor_was_visible = scroll <= cursor_y < scroll + self.content_size.height
+        cursor_y = self.wrapped_document.location_to_offset(self.cursor_location).y
+        return scroll <= cursor_y < scroll + height
+
+    def _scroll_anchor(self) -> tuple[Location, int] | None:
+        scroll = self.scroll_offset.y
+        if not scroll:
+            return None
+        wrapped = self.wrapped_document
+        anchor = wrapped.offset_to_location(Offset(0, scroll))
+        return anchor, wrapped.location_to_offset(anchor).y - scroll
+
+    def _restore_scroll_anchor(self, saved: tuple[Location, int] | None) -> None:
+        if saved is None:
+            target_y = 0
+        else:
+            anchor, screen_row = saved
+            row = max(0, min(anchor[0], self.document.line_count - 1))
+            col = max(0, min(anchor[1], len(self.document[row])))
+            new_y = self.wrapped_document.location_to_offset((row, col)).y
+            target_y = max(0, min(new_y - screen_row, self.max_scroll_y))
+        self.scroll_to(y=target_y, animate=False, immediate=True, force=True)
+
+    def scroll_cursor_visible(self, center: bool = False, animate: bool = False) -> Offset:
+        if self._defer_cursor_scroll or not self._has_cursor:
+            return Offset(0, 0)
+        self._recompute_cursor_offset()
+        x, y = self._cursor_offset
+        return self.scroll_to_region(
+            Region(x, y, width=3, height=1),
+            spacing=Spacing(right=self.gutter_width),
+            animate=animate,
+            force=True,
+            center=center,
+            immediate=not animate and self.is_mounted and self.scrollable_content_region.height > 0,
+        )
+
+    def keep_cursor_visible(self, selection_revision: int) -> None:
+        if (self.is_mounted and self._pending_patch is None
+                and self.selection_revision == selection_revision):
+            self.scroll_cursor_visible()
+
+    def edit(self, edit: Edit) -> EditResult:
+        if not self.is_mounted:
+            return super().edit(edit)
+        saved = self._scroll_anchor() if self._folded.folded else None
+        cursor_was_visible = self.cursor_is_visible()
+        top_row, bottom_row = edit.top[0], edit.bottom[0]
+        previous = self._defer_cursor_scroll
+        self._defer_cursor_scroll = True
+        try:
+            result = super().edit(edit)
+        finally:
+            self._defer_cursor_scroll = previous
+        if saved is not None:
+            anchor, screen_row = saved
+            row_delta = result.end_location[0] - bottom_row
+            if anchor[0] > bottom_row:
+                anchor = (anchor[0] + row_delta, anchor[1])
+            elif anchor[0] >= top_row:
+                anchor = (min(anchor[0], self.document.line_count - 1), 0)
+            self._restore_scroll_anchor((anchor, screen_row))
+        if not edit.maintain_selection_offset or cursor_was_visible:
+            self.scroll_cursor_visible()
+        if self.has_focus:
+            self.app.cursor_position = self.cursor_screen_offset
+        return result
+
+    def _undo_batch(self, edits: Sequence[Edit]) -> None:
+        if not self.is_mounted or not edits:
+            super()._undo_batch(edits)
+            return
+        saved = self._scroll_anchor() if self._folded.folded else None
+        previous = self._defer_cursor_scroll
+        self._defer_cursor_scroll = True
+        try:
+            super()._undo_batch(edits)
+        finally:
+            self._defer_cursor_scroll = previous
+        if saved is not None:
+            self._restore_scroll_anchor(saved)
+        self.scroll_cursor_visible()
+        if self.has_focus:
+            self.app.cursor_position = self.cursor_screen_offset
+
+    def _redo_batch(self, edits: Sequence[Edit]) -> None:
+        if not self.is_mounted or not edits:
+            super()._redo_batch(edits)
+            return
+        saved = self._scroll_anchor() if self._folded.folded else None
+        previous = self._defer_cursor_scroll
+        self._defer_cursor_scroll = True
+        try:
+            super()._redo_batch(edits)
+        finally:
+            self._defer_cursor_scroll = previous
+        if saved is not None:
+            self._restore_scroll_anchor(saved)
+        self.scroll_cursor_visible()
+        if self.has_focus:
+            self.app.cursor_position = self.cursor_screen_offset
+
+    def _refresh_overlay(self, *, rewrap: bool = False) -> None:
+        saved = self._scroll_anchor()
+        cursor_was_visible = self.cursor_is_visible()
         self.dismiss_feedback_hover()
         self._project_folds(rewrap=rewrap)
-        self.scroll_to(y=wrapped.location_to_offset(top).y if top else 0, animate=False, immediate=True, force=True)
-        if cursor_was_visible and self.has_focus and self._pending_patch is None:
+        self._restore_scroll_anchor(saved)
+        if cursor_was_visible and self._pending_patch is None:
             self.scroll_cursor_visible()
         self.post_message(self.FoldsChanged())
 

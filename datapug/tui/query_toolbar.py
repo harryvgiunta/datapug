@@ -187,15 +187,17 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar.tiny #dbt-model-run { column-span: 3; }
     QueryToolbar.tiny #run-query, QueryToolbar.tiny Select { max-width: 100%; margin: 0; }
     QueryToolbar.split-tools #query-tools { layout: vertical; height: auto; }
+    QueryToolbar.stack-document-tools #document-tools { layout: vertical; height: auto; }
     """
 
     def on_resize(self, event: events.Resize) -> None:
         width = event.size.width
         # Size to the actual editor column, including when either side pane moves.
-        self.set_class(width < 73, "stacked")
+        self.set_class(width < 84, "stacked")
         self.set_class(width < 42, "tiny")
-        self.set_class(width < 80, "narrow")
-        self.set_class(width < 31, "split-tools")  # Pin/Unpin, View segments and three action buttons.
+        self.set_class(width < 88, "narrow")
+        self.set_class(width < 41, "split-tools")  # View/Diff toggles and three action buttons.
+        self.set_class(width < 31, "stack-document-tools")  # Stack View above Diff on ultra-narrow columns.
 
 
 class QueryActions(ModalScreen[str | None]):

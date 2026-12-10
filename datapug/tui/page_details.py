@@ -166,7 +166,7 @@ class DocumentView(Horizontal):
     """Request a representation; only the editor can confirm a conversion."""
 
     DEFAULT_CSS = """
-    DocumentView { width: auto; height: 1; }
+    DocumentView { width: auto; height: 1; margin-right: 1; }
     DocumentView > Static { width: auto; height: 1; margin-right: 1; color: $text-muted; }
     DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; }
     """
@@ -204,6 +204,52 @@ class DocumentView(Horizontal):
         event.stop()
         if event.button.display and event.button.name is not None and event.button.name != self._active:
             self.post_message(self.Requested(event.button.name))
+
+
+class GitDiffToggle(Horizontal):
+    """Toggle inline Git diff on or off for the active project file."""
+
+    DEFAULT_CSS = """
+    GitDiffToggle { width: auto; height: 1; }
+    GitDiffToggle > Static { width: auto; height: 1; margin-right: 1; color: $text-muted; }
+    GitDiffToggle > Button { width: 4; min-width: 0; height: 1; padding: 0; }
+    GitDiffToggle > #git-diff-off { width: 5; }
+    """
+    BINDINGS = [
+        Binding("left", "focus_segment(0)", "Focus Git diff on", show=False),
+        Binding("right", "focus_segment(1)", "Focus Git diff off", show=False),
+    ]
+
+    class Requested(Message):
+        def __init__(self, enabled: bool) -> None:
+            super().__init__()
+            self.enabled = enabled
+
+    def __init__(self, *, on_tooltip: str = "Show inline Git diff", off_tooltip: str = "Hide inline Git diff") -> None:
+        self._buttons = (
+            Button("On", name="on", id="git-diff-on", compact=True, tooltip=on_tooltip),
+            Button("Off", name="off", id="git-diff-off", compact=True, tooltip=off_tooltip),
+        )
+        super().__init__(Static("Diff"), *self._buttons, id="git-diff-controls")
+        self._enabled: bool | None = None
+        self.sync(True)
+
+    def sync(self, enabled: bool) -> None:
+        if enabled != self._enabled:
+            self._enabled = enabled
+            self._buttons[0].set_class(enabled, "selected")
+            self._buttons[1].set_class(not enabled, "selected")
+
+    def action_focus_segment(self, index: int) -> None:
+        self._buttons[index].focus()
+
+    @on(Button.Pressed)
+    def _request_diff(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.display and event.button.name in {"on", "off"}:
+            want = event.button.name == "on"
+            if want != self._enabled:
+                self.post_message(self.Requested(want))
 
 
 class CopyPageScreen(ModalScreen[str | None]):
