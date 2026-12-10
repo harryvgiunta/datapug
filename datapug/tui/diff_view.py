@@ -35,7 +35,13 @@ from datapug.lineage_diff import (
     NodeImpact,
     analyze_lineage_diff,
 )
-from datapug.shadow_git import FileDiff, OrphanedReview, ShadowGitError
+from datapug.shadow_git import (
+    FileDiff,
+    GitInitResult,
+    OrphanedReview,
+    ShadowGitError,
+    initialize_git_repository,
+)
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -246,6 +252,8 @@ class UnifiedDiffBar(Vertical):
                          tooltip="Revert current hunk back to baseline")
             yield Button("Reset Baseline", id="diff-reset-baseline", compact=True,
                          tooltip="Checkpoint current working tree as the new shadow baseline (no .git created)")
+            yield Button("Init Git", id="diff-init-git", variant="success", compact=True,
+                         tooltip="Initialize a Git repository here for full Git history and Branch Compare")
             yield Button("Switch Refs", id="diff-switch-refs", compact=True,
                          tooltip="Compare different Git refs")
             yield Button("dbt Build", id="diff-open-selector", variant="primary", compact=True,
@@ -303,6 +311,7 @@ class UnifiedDiffBar(Vertical):
 
         self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
         self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
+        self.query_one("#diff-init-git").display = is_git and not is_real_git and file_diff is not None
 
         self.query_one("#diff-switch-refs").display = is_branch
         self.query_one("#diff-open-selector").display = is_branch or (is_git and file_diff is not None)
@@ -612,6 +621,116 @@ class OrphanedReviewScreen(ModalScreen[str]):
         self.dismiss("discard")
 
 
+class InitGitScreen(ModalScreen[GitInitResult | None]):
+    """Explicit opt-in dialog to initialize a real Git repository for the active project."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    InitGitScreen { align: center middle; background: $background 60%; }
+    #init-git-card {
+        width: 74; max-width: 94%; height: auto; padding: 1 2;
+        border: round $primary; background: $surface;
+    }
+    #init-git-title { text-style: bold; color: $primary; height: 1; margin-bottom: 1; }
+    #init-git-body { height: auto; margin-bottom: 1; }
+    #init-git-path { color: $text-muted; height: auto; margin-bottom: 1; }
+    #init-git-card .init-git-label { height: 1; color: $text-muted; }
+    #init-git-branch { height: 3; margin-bottom: 1; }
+    #init-git-error { display: none; height: auto; color: $text-error; margin-top: 1; }
+    #init-git-buttons { height: auto; align-horizontal: right; margin-top: 1; }
+    #init-git-buttons Button { margin-left: 1; }
+    """
+
+    def __init__(self, home: str | Path, *, reason: str = "") -> None:
+        super().__init__()
+        self._home = Path(home).expanduser().resolve()
+        self._reason = reason
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        lead = f"{self._reason}\n\n" if self._reason else ""
+        body = (
+            f"{lead}"
+            "Git is optional — local inline diffs, AI Review, and Lineage impact already work via "
+            "the invisible shadow baseline without adding a .git folder.\n"
+            "Initialize Git to unlock first-class Branch / PR Compare, Git status, and branch creation."
+        )
+        with Vertical(id="init-git-card"):
+            yield Static("Initialize Git Repository", id="init-git-title", markup=False)
+            yield Static(body, id="init-git-body", markup=False)
+            yield Static(f"Directory: {self._home}", id="init-git-path", markup=False)
+            yield Static("Initial branch name", classes="init-git-label", markup=False)
+            yield Input(value="main", placeholder="main", id="init-git-branch")
+            yield Checkbox(
+                "Create dbt .gitignore if missing (target/, dbt_packages/, logs/, .env, profiles.yml)",
+                value=True,
+                id="init-git-gitignore",
+            )
+            yield Checkbox(
+                "Create initial commit (establishes HEAD for Git Diff & Branch Compare)",
+                value=True,
+                id="init-git-commit",
+            )
+            yield Static("", id="init-git-error", markup=False)
+            with Horizontal(id="init-git-buttons"):
+                yield Button("Keep Shadow Diff", id="init-git-cancel")
+                yield Button("Initialize Git", id="init-git-confirm", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#init-git-confirm", Button).focus()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for wid in ("#init-git-branch", "#init-git-gitignore", "#init-git-commit", "#init-git-confirm", "#init-git-cancel"):
+            self.query_one(wid).disabled = busy
+
+    def _show_error(self, message: str) -> None:
+        err = self.query_one("#init-git-error", Static)
+        err.display = bool(message)
+        err.update(message)
+
+    @on(Button.Pressed, "#init-git-cancel")
+    def action_cancel(self) -> None:
+        if not self._busy:
+            self.dismiss(None)
+
+    @on(Input.Submitted, "#init-git-branch")
+    def _branch_submitted(self) -> None:
+        self._confirm()
+
+    @on(Button.Pressed, "#init-git-confirm")
+    def _confirm(self) -> None:
+        if self._busy:
+            return
+        branch = self.query_one("#init-git-branch", Input).value.strip() or "main"
+        create_gitignore = self.query_one("#init-git-gitignore", Checkbox).value
+        create_commit = self.query_one("#init-git-commit", Checkbox).value
+        self._set_busy(True)
+        self._show_error("")
+
+        async def run_init() -> None:
+            try:
+                result = await asyncio.to_thread(
+                    initialize_git_repository,
+                    self._home,
+                    initial_branch=branch,
+                    create_initial_commit=create_commit,
+                    create_gitignore=create_gitignore,
+                )
+            except (ShadowGitError, DbtError, OSError) as exc:
+                msg = str(exc) or "Could not initialize Git repository."
+                if self.is_mounted:
+                    self._set_busy(False)
+                    self._show_error(msg)
+                self.app._set_status(msg)
+                self.app.notify(msg, title="Git Initialization Failed", severity="error", timeout=8)
+                return
+            if self.is_mounted:
+                self.dismiss(result)
+
+        self.run_worker(run_init(), exit_on_error=False)
+
+
 class LineageDiffPopup(Vertical):
     """Floating Lineage Diff & Impact Inspector powered by UnifiedDiffRenderer."""
 
@@ -819,6 +938,13 @@ class DiffController:
     def active_manager(self) -> DiffStateManager | None:
         home = self.ide._dbt_home
         return self.manager_for(home) if home else None
+
+    def is_real_git_project(self, home: str | Path | None = None) -> bool:
+        target = home or self.ide._dbt_home
+        if not target:
+            return False
+        mgr = self.manager_for(target)
+        return bool(mgr is not None and mgr.is_real_git)
 
     def current_path(self) -> str:
         link = self.ide._dbt_file
@@ -1283,6 +1409,9 @@ class DiffController:
                 mgr.shadow.ensure_work_base(force=True)
                 self.invalidate_head_cache(home)
                 self.ide._set_status("Shadow baseline updated to current working tree (no .git created).")
+            elif action == "init-git":
+                self.open_init_git(home)
+                return
             elif action == "follow-up" and path:
                 fu = mgr.follow_up_context(path, idx)
                 self.ide.ai_panel.start_follow_up(fu.formatted_prompt)
@@ -1343,6 +1472,51 @@ class DiffController:
         self.ide.lineage.set_impact_report(report)
         return report
 
+    def open_init_git(self, home: str | Path | None = None, *, reason: str = "") -> None:
+        """Open the opt-in Initialize Git dialog for the active dbt project."""
+        target = str(home or self.ide._dbt_home or self.ide.session.dbt_project_dir or "").strip()
+        if not target:
+            self.ide._set_status("Open a dbt project workspace to initialize Git.")
+            return
+        key = str(Path(target).expanduser().resolve())
+        existing = self._managers.get(key)
+        if existing is not None and existing.mode == DiffMode.AI_REVIEW:
+            self.ide._set_status("Accept or Revert pending AI Review changes before initializing Git.")
+            return
+        if existing is not None and existing.is_real_git:
+            self.ide._set_status("This project is already a Git repository.")
+            return
+
+        def completed(result: GitInitResult | None) -> None:
+            if result is None:
+                return
+            old_mgr = self._managers.pop(key, None)
+            if old_mgr is not None:
+                try:
+                    old_mgr.cleanup()
+                except Exception:
+                    pass
+            self._git_missing_error = ""
+            self._notified_non_git.discard(key)
+            self._git_diff_dismissed.discard(key)
+            self.invalidate_head_cache(key)
+            self.manager_for(key)
+            self.ide.git_badge.request_status()
+            self.sync_editor()
+            self.refresh_lineage_impact()
+            parts = [f"Initialized Git on '{result.branch}'"]
+            if result.initial_commit:
+                parts.append("with initial commit")
+            if result.created_gitignore:
+                parts.append("and dbt .gitignore")
+            summary = " ".join(parts) + " — full Git Diff, Git status & Branch Compare ready."
+            if result.used_fallback_author:
+                summary += " (Configure git user.name/email for future commits.)"
+            self.ide._set_status(summary)
+            self.ide.notify(summary, title="Git Initialized", severity="information", timeout=7)
+
+        self.ide.push_screen(InitGitScreen(target, reason=reason), completed)
+
     def open_branch_compare(self) -> None:
         mgr = self.active_manager()
         if mgr is None:
@@ -1357,11 +1531,14 @@ class DiffController:
             return
         if not mgr.is_real_git:
             msg = (
-                "No Git repository found in this project — local edits and Lineage impact use an "
-                "invisible shadow baseline (no .git created). Run `git init` to enable Branch Compare."
+                "No Git repository found — initialize Git to enable Branch Compare, "
+                "or keep using Shadow Diff."
             )
             self.ide._set_status(msg)
-            self.ide.notify(msg, title="No Git Repository", severity="information", timeout=8)
+            self.open_init_git(
+                mgr.workspace,
+                reason="No Git repository found — Branch / PR Compare requires Git.",
+            )
             return
         refs = mgr.shadow.list_refs()
         default_base = mgr.comparison.base_ref if mgr.comparison else mgr.shadow.default_branch()

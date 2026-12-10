@@ -103,6 +103,33 @@ class OrphanedReview:
 
 
 @dataclass(frozen=True, slots=True)
+class GitInitResult:
+    root: Path
+    branch: str
+    initial_commit: str | None = None
+    created_gitignore: bool = False
+    used_fallback_author: bool = False
+
+
+_DEFAULT_DBT_GITIGNORE = (
+    "# dbt build artifacts & dependencies\n"
+    "target/\n"
+    "dbt_packages/\n"
+    "dbt_modules/\n"
+    "logs/\n"
+    "\n"
+    "# Local environments & secrets\n"
+    ".venv/\n"
+    "venv/\n"
+    "__pycache__/\n"
+    ".env\n"
+    ".env.*\n"
+    "profiles.yml\n"
+    ".user.yml\n"
+)
+
+
+@dataclass(frozen=True, slots=True)
 class RefComparison:
     base_ref: str
     target_ref: str
@@ -1523,3 +1550,151 @@ class ShadowGit:
         if not self.has_active_ai_review():
             self.temp_index.unlink(missing_ok=True)
             self.meta_path.unlink(missing_ok=True)
+
+
+def _validate_branch_name(branch: str) -> str:
+    clean = branch.strip()
+    if (
+        not clean
+        or clean.startswith(("-", ".", "/"))
+        or clean.endswith((".", "/", ".lock"))
+        or ".." in clean
+        or "@{" in clean
+        or "//" in clean
+        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in clean)
+    ):
+        raise ShadowGitError(f"Invalid branch name: {branch!r}")
+    return clean
+
+
+def initialize_git_repository(
+    workspace: str | Path,
+    *,
+    initial_branch: str = "main",
+    create_initial_commit: bool = True,
+    create_gitignore: bool = True,
+) -> GitInitResult:
+    """Explicitly initialize a real Git repository in ``workspace``.
+
+    Only invoked when the user explicitly opts in via Initialize Git.
+    Catches missing ``git`` executables, permission errors, and Git command
+    failures and raises ``ShadowGitError`` with a user-facing message.
+    """
+    root = Path(workspace).expanduser().resolve()
+    if not root.is_dir():
+        raise ShadowGitError(f"Project directory does not exist: {root}")
+    branch = _validate_branch_name(initial_branch)
+    executable = shutil.which("git")
+    if executable is None:
+        raise ShadowGitError(
+            "Git is not installed or not on PATH. Install Git and restart DataPug to initialize a repository."
+        )
+
+    base_args = [
+        executable,
+        "--no-pager",
+        "--literal-pathspecs",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "submodule.recurse=false",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+    )
+
+    def _run(*args: str) -> tuple[int, str, str]:
+        try:
+            with subprocess.Popen(
+                [*base_args, *args],
+                cwd=root,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as proc:
+                timed_out = False
+
+                def _kill() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    proc.kill()
+
+                timer = Timer(_GIT_TIMEOUT, _kill)
+                timer.start()
+                try:
+                    out, err = proc.communicate()
+                finally:
+                    timer.cancel()
+                if timed_out:
+                    raise ShadowGitError("Git command timed out while initializing repository.")
+                return (
+                    proc.returncode,
+                    out.decode("utf-8", errors="replace").strip(),
+                    err.decode("utf-8", errors="replace").strip(),
+                )
+        except ShadowGitError:
+            raise
+        except OSError as exc:
+            raise ShadowGitError(f"Could not execute Git: {exc}") from exc
+
+    # Refuse to nest or re-initialize an existing repository.
+    code, top, _ = _run("rev-parse", "--show-toplevel")
+    if code == 0 and top:
+        raise ShadowGitError(f"This project is already inside a Git repository ({top}).")
+
+    # Initialize the repository on the requested branch (supporting Git < 2.28 fallback).
+    code, _, err = _run("init", "-b", branch)
+    if code != 0:
+        if "unknown switch" in err.lower() or "usage:" in err.lower():
+            code, _, err = _run("init")
+            if code == 0:
+                code, _, err = _run("symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        if code != 0:
+            raise ShadowGitError(f"Could not initialize Git repository: {err or 'git init failed'}")
+
+    created_gitignore = False
+    gitignore_path = root / ".gitignore"
+    if create_gitignore and not gitignore_path.exists():
+        try:
+            gitignore_path.write_text(_DEFAULT_DBT_GITIGNORE, encoding="utf-8", newline="\n")
+            created_gitignore = True
+        except OSError as exc:
+            raise ShadowGitError(f"Initialized .git, but could not create .gitignore: {exc}") from exc
+
+    initial_commit: str | None = None
+    used_fallback_author = False
+    if create_initial_commit:
+        code, _, err = _run("add", "-A")
+        if code != 0:
+            raise ShadowGitError(f"Initialized .git, but could not stage project files: {err or 'git add failed'}")
+        name_code, name_val, _ = _run("config", "--get", "user.name")
+        email_code, email_val, _ = _run("config", "--get", "user.email")
+        commit_args: list[str] = []
+        if name_code != 0 or not name_val:
+            commit_args.extend(["-c", "user.name=DataPug User"])
+            used_fallback_author = True
+        if email_code != 0 or not email_val:
+            commit_args.extend(["-c", "user.email=user@datapug.local"])
+            used_fallback_author = True
+        commit_args.extend(["commit", "--allow-empty", "-m", "Initial commit"])
+        code, _, err = _run(*commit_args)
+        if code != 0:
+            raise ShadowGitError(f"Initialized .git, but could not create initial commit: {err or 'git commit failed'}")
+        hcode, hout, _ = _run("rev-parse", "HEAD")
+        if hcode == 0 and hout:
+            initial_commit = hout
+
+    return GitInitResult(
+        root=root,
+        branch=branch,
+        initial_commit=initial_commit,
+        created_gitignore=created_gitignore,
+        used_fallback_author=used_fallback_author,
+    )

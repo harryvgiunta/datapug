@@ -133,7 +133,13 @@ def binding_catalog() -> list[BindingEntry]:
     """Collect widget bindings organized by pane state scope."""
     from .ai import AIDiagnosticsScreen, AIPanel, DeleteOptionList
     from .app import AssistantSlot, DataPugApp, EditorSlot, ExplorerSlot
-    from .diff_view import BranchCompareScreen, DbtBuildSelectorScreen, LineageDiffPopup, OrphanedReviewScreen
+    from .diff_view import (
+        BranchCompareScreen,
+        DbtBuildSelectorScreen,
+        InitGitScreen,
+        LineageDiffPopup,
+        OrphanedReviewScreen,
+    )
     from .editor_tools import FindBar
     from .lineage_canvas import DagView, LineageCanvas
     from .lineage_inspector import DbtLineage
@@ -184,6 +190,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Branch compare", BranchCompareScreen.BINDINGS),
         ("menus", "dbt build selector", DbtBuildSelectorScreen.BINDINGS),
         ("menus", "AI review recovery", OrphanedReviewScreen.BINDINGS),
+        ("menus", "Initialize Git", InitGitScreen.BINDINGS),
         ("lineage", "Lineage code preview", LineageCodePopup.BINDINGS),
         ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
         # 5. Global

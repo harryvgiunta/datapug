@@ -8,7 +8,7 @@ Screen {
 /* Keep the workspace visible outside popup menus and translucent dialogs. */
 QueryActions, LineageActions { background: transparent; }
 LineageAIPromptScreen { background: $background 55%; }
-BranchCompareScreen, DbtBuildSelectorScreen, OrphanedReviewScreen { background: $background 60%; }
+BranchCompareScreen, DbtBuildSelectorScreen, OrphanedReviewScreen, InitGitScreen { background: $background 60%; }
 
 Tooltip {
     background: $panel;

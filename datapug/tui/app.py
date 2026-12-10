@@ -3317,6 +3317,8 @@ class DataPugApp(App):
             explorer = self.query_one(DbtExplorer)
             if self.session.dbt_project_dir:
                 yield "dbt-project-actions", "Project Actions…", True, lambda: self._show_query_actions(explorer.project_action_items)
+                if not self.diff_controller.is_real_git_project():
+                    yield "dbt-init-git", "Initialize Git Repository…", not busy, self.diff_controller.open_init_git
             else:
                 yield "dbt-home", "Project Home…", not busy, explorer._home
         if link and self._opened_singular_test():

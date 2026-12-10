@@ -1005,6 +1005,8 @@ class LineageCanvas(Vertical):
                          tooltip='Inspect code, column, and source diffs for the selected node')
             yield Button('dbt Build', id='lineage-build-selector', variant='primary', compact=True,
                          tooltip='Generate dbt build --select command for impacted nodes')
+            yield Button('Init Git', id='lineage-init-git', variant='success', compact=True,
+                         tooltip='Initialize a Git repository here for full Git history and Branch Compare')
             yield Button('Switch Refs', id='lineage-compare-switch', compact=True,
                          tooltip='Switch compared branches or local diff mode')
         yield OptionList(id='lineage-selector-results')
@@ -1063,13 +1065,16 @@ class LineageCanvas(Vertical):
         bar.display = True
         bar.set_class(report.mode.value == 'GIT_DIFF', 'mode-git')
         bar.set_class(report.mode.value == 'AI_REVIEW', 'mode-ai')
+        is_shadow = report.mode.value == 'GIT_DIFF' and report.base_ref == 'shadow-base'
+        self.query_one('#lineage-init-git').display = is_shadow
+        self.query_one('#lineage-compare-switch').display = not is_shadow
         prefix = (
             f'BRANCH COMPARE · {report.label} (Read-only)'
             if report.mode.value == 'BRANCH_COMPARE'
             else f'AI REVIEW · {report.label} (Locked)'
             if report.mode.value == 'AI_REVIEW'
             else f'SHADOW DIFF (no .git) · {report.label}'
-            if report.base_ref == 'shadow-base'
+            if is_shadow
             else f'GIT DIFF · {report.label}'
         )
         badge.update(f'{prefix} · {report.summary_text()}')
@@ -1522,7 +1527,7 @@ class LineageCanvas(Vertical):
             event.stop()
             self.action_close()
             return
-        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector'}:
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git'}:
             event.stop()
             action = 'compare' if name == 'compare-switch' else name
             self.post_message(self.ActionRequested(self.focused_key, action))

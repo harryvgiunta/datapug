@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from datapug.diff_state import DiffMode, DiffStateManager, file_diff_to_inline_changes
-from datapug.shadow_git import AI_BASE_REF, ShadowGit, ShadowGitError
+from datapug.shadow_git import AI_BASE_REF, ShadowGit, ShadowGitError, initialize_git_repository
 
 
 def _run_git(cwd: Path, *args: str) -> str:
@@ -369,4 +369,64 @@ def test_revert_git_hunk_and_subdirectory_dbt_project_prefix(tmp_path):
     after = m.read_text(encoding="utf-8")
     assert "  c2," in after and "c2 as two" not in after
     assert "c18 as eighteen" in after
+
+
+def test_initialize_git_repository_creates_repo_gitignore_and_initial_commit(tmp_path):
+    project = tmp_path / "analytics"
+    (project / "models").mkdir(parents=True)
+    (project / "target").mkdir()
+    (project / "models" / "stg_orders.sql").write_text("select 1 as id\n", encoding="utf-8", newline="\n")
+    (project / "target" / "compiled.sql").write_text("select 1\n", encoding="utf-8")
+    (project / ".env").write_text("SECRET=do_not_commit\n", encoding="utf-8")
+
+    result = initialize_git_repository(project, initial_branch="main", create_initial_commit=True, create_gitignore=True)
+    assert result.root == project.resolve()
+    assert result.branch == "main"
+    assert result.initial_commit is not None
+    assert result.created_gitignore
+    assert (project / ".git").exists()
+    assert (project / ".gitignore").is_file()
+
+    # Tracked files include models/stg_orders.sql & .gitignore, NEVER target/ or .env!
+    tracked = set(_run_git(project, "ls-files").splitlines())
+    assert "models/stg_orders.sql" in tracked
+    assert ".gitignore" in tracked
+    assert "target/compiled.sql" not in tracked
+    assert ".env" not in tracked
+
+    # Re-initializing an existing Git repository refuses safely.
+    with pytest.raises(ShadowGitError, match="already inside a Git repository"):
+        initialize_git_repository(project)
+
+    # Invalid branch names fail cleanly before touching disk.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    with pytest.raises(ShadowGitError, match="Invalid branch name"):
+        initialize_git_repository(fresh, initial_branch="bad branch")
+    assert not (fresh / ".git").exists()
+
+
+def test_initialize_git_repository_preserves_existing_gitignore_and_reports_missing_git(tmp_path, monkeypatch):
+    import datapug.shadow_git as shadow_git_mod
+
+    # Missing git executable raises a clear user-facing error and touches nothing.
+    plain = tmp_path / "no_git_installed"
+    plain.mkdir()
+    monkeypatch.setattr(shadow_git_mod.shutil, "which", lambda cmd: None)
+    with pytest.raises(ShadowGitError, match="Git is not installed"):
+        initialize_git_repository(plain)
+    assert not (plain / ".git").exists()
+    assert not (plain / ".gitignore").exists()
+    monkeypatch.undo()
+
+    # Existing .gitignore is never overwritten.
+    custom = tmp_path / "custom_ignore"
+    custom.mkdir()
+    (custom / ".gitignore").write_text("custom_secret.txt\n", encoding="utf-8", newline="\n")
+    (custom / "model.sql").write_text("select 1\n", encoding="utf-8", newline="\n")
+    result = initialize_git_repository(custom, initial_branch="dev", create_initial_commit=True, create_gitignore=True)
+    assert not result.created_gitignore
+    assert result.branch == "dev"
+    assert (custom / ".gitignore").read_text(encoding="utf-8") == "custom_secret.txt\n"
+
 

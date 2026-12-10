@@ -886,6 +886,9 @@ class LineageWorkspace:
         if action == 'compare':
             self.ide.diff_controller.open_branch_compare()
             return
+        if action == 'init-git':
+            self.ide.diff_controller.open_init_git()
+            return
         if action == 'build-selector':
             self.ide.diff_controller.open_dbt_build_selector()
             return

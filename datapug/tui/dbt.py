@@ -1914,6 +1914,8 @@ class DbtExplorer(Vertical):
             if key in {"dbt-delete-model", "dbt-delete-folder"}:
                 enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
+        if not ide.diff_controller.is_real_git_project(self.home):
+            yield "init-git", "Initialize Git Repository…", not ide.session.busy, partial(ide.diff_controller.open_init_git, self.home)
 
     @classmethod
     def _reset_tree(cls, tree: Tree, home: str, *, actions_open: bool = False) -> TreeNode | None:

@@ -17,6 +17,7 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.diff_view import (
     BranchCompareScreen,
     DbtBuildSelectorScreen,
+    InitGitScreen,
     LineageDiffPopup,
     OrphanedReviewScreen,
     UnifiedDiffBar,
@@ -25,7 +26,7 @@ from datapug.tui.diff_view import (
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
-from tests.toolbar_support import choose_action
+from tests.toolbar_support import action_available, choose_action
 
 
 def _provider(monkeypatch, respond):
@@ -427,10 +428,15 @@ def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_w
             stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
             fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_orders")
 
-            # Clicking Compare in a non-Git project informs the user clearly.
+            # Clicking Compare in a non-Git project informs the user and offers opt-in Initialize Git!
             await pilot.click("#lineage-compare")
             await pilot.pause()
             assert "No Git repository" in str(app.query_one("#status", Static).content)
+            assert isinstance(app.screen, InitGitScreen)
+            # Declining keeps the folder Git-free and preserves Shadow Diff mode.
+            await pilot.click("#init-git-cancel")
+            await pilot.pause()
+            assert not (home / ".git").exists()
 
             # Edit model inside Lineage -> shadow diffs show immediately in-file AND in Lineage!
             app.lineage.edit_node(stg_key)
@@ -443,6 +449,7 @@ def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_w
             bar = app.query_one(UnifiedDiffBar)
             assert bar.display
             assert "no .git" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert bar.query_one("#diff-init-git").display
             rendered = "\n".join(_rendered_lines(app.editor))
             assert "amount" in rendered and "doubled_amount" in rendered
             assert "−" in rendered and "+" in rendered
@@ -451,6 +458,7 @@ def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_w
             await pilot.pause(0.3)
             badge = app.query_one("#lineage-diff-badge", Static)
             assert badge.display and "no .git" in str(badge.content)
+            assert app.query_one("#lineage-init-git").display
             report = app.lineage.impact_report
             assert report is not None
             assert report.impact_for(stg_key).status.value == "modified"
@@ -464,6 +472,82 @@ def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_w
             await pilot.pause(0.3)
             assert not bar.display
             assert not (home / ".git").exists()
+
+    asyncio.run(scenario())
+
+
+def test_initialize_git_opt_in_upgrades_non_git_project_to_first_class_git(tmp_path):
+    """Opting into Initialize Git initializes .git + .gitignore + initial commit, enables the
+    footer Git status badge, switches to native GIT DIFF, and unlocks Branch Compare."""
+    home = tmp_path / "analytics_plain"
+    (home / "models" / "staging").mkdir(parents=True)
+    (home / "models" / "marts").mkdir(parents=True)
+    (home / "dbt_project.yml").write_text(
+        "name: analytics\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "staging" / "stg_orders.sql").write_text(
+        "select\n  order_id,\n  amount\nfrom raw_orders\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (home / "models" / "marts" / "fct_orders.sql").write_text(
+        "select order_id, amount from {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    async def scenario():
+        app = _app_for_project(tmp_path, home, auto_accept=False)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(home), "models/staging/stg_orders.sql")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            assert not (home / ".git").exists()
+            assert not app.query_one("#git-status", Button).display
+            assert await action_available(app, pilot, "dbt-init-git")
+
+            # Choose Initialize Git from the Actions menu -> confirm in InitGitScreen.
+            await choose_action(app, pilot, "dbt-init-git")
+            await pilot.pause()
+            assert isinstance(app.screen, InitGitScreen)
+            await pilot.click("#init-git-confirm")
+            await pilot.pause(0.3)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.3)
+
+            # Real Git repo initialized cleanly with .gitignore and initial commit!
+            assert not isinstance(app.screen, InitGitScreen)
+            assert (home / ".git").exists()
+            assert (home / ".gitignore").is_file()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_real_git
+            assert mgr.shadow.head_commit() is not None
+            assert not await action_available(app, pilot, "dbt-init-git")
+
+            # Footer Git badge lights up showing the initialized branch.
+            await app.git_badge.wait_for_refresh()
+            git_badge = app.query_one("#git-status", Button)
+            assert git_badge.display
+            assert "main" in str(git_badge.label)
+
+            # Subsequent edits use native GIT DIFF (HEAD -> working tree) without "no .git" badge!
+            app.editor.load_text("select\n  order_id,\n  amount * 3 as tripled\nfrom raw_orders\n")
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            bar = app.query_one(UnifiedDiffBar)
+            assert bar.display
+            badge_text = str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "GIT DIFF" in badge_text and "no .git" not in badge_text
+            assert not bar.query_one("#diff-init-git").display
+
+            # Branch Compare is now unlocked!
+            app.diff_controller.open_branch_compare()
+            await pilot.pause()
+            assert isinstance(app.screen, BranchCompareScreen)
+            await pilot.press("escape")
 
     asyncio.run(scenario())
 
@@ -483,6 +567,21 @@ def test_missing_git_executable_notifies_user_clearly(tmp_path, monkeypatch):
             await pilot.pause(0.3)
             status = str(app.query_one("#status", Static).content)
             assert "Git is not installed" in status
+
+            # Attempting Initialize Git catches the missing-Git error and surfaces it right back to the user.
+            app.diff_controller.open_init_git()
+            await pilot.pause()
+            assert isinstance(app.screen, InitGitScreen)
+            await pilot.click("#init-git-confirm")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, InitGitScreen)
+            err = app.screen.query_one("#init-git-error", Static)
+            assert err.display
+            assert "Git is not installed" in str(err.content)
+            assert not (home / ".git").exists()
+            await pilot.click("#init-git-cancel")
 
     asyncio.run(scenario())
 
