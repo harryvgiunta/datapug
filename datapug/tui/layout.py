@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from textual import events
@@ -129,6 +130,21 @@ class WorkspaceLayout:
             if target is not None:
                 target.focus(scroll_visible=False)
 
+    def can_split_output(self) -> bool:
+        return bool(self.compact and self._output and not self.app.function_mode and self.app.size.height >= 20)
+
+    def reveal_editor_for_resize(self) -> bool:
+        if not self.can_split_output():
+            return False
+        self._output = False
+        self.apply()
+        return True
+
+    def restore_maximized_output(self) -> None:
+        if self.compact and not self._output and self.app.query_one("#output-slot").display:
+            self._output = True
+            self.apply()
+
     def show_output(self) -> None:
         if self.compact:
             self._drawer = False
@@ -206,7 +222,10 @@ class PaneSplitter(Widget, can_focus=True):
     def __init__(
         self, pane_selector: str, dimension: Literal["width", "height"],
         setting_key: str, *, reverse: bool = False, min_size: int = 8,
-        max_size: int = 1000, min_remaining: int | None = None, **kwargs,
+        max_size: int = 1000, min_remaining: int | None = None,
+        can_reveal_pane: Callable[[], bool] | None = None,
+        reveal_pane: Callable[[], bool] | None = None,
+        hide_pane: Callable[[], None] | None = None, **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         if dimension not in ("width", "height"):
@@ -222,8 +241,11 @@ class PaneSplitter(Widget, can_focus=True):
         self.min_size = min_size
         self.max_size = max_size
         self.min_remaining = min_remaining if min_remaining is not None else (24 if dimension == "width" else 5)
+        self._can_reveal_pane = can_reveal_pane
+        self._reveal_pane = reveal_pane
+        self._hide_pane = hide_pane
         self.preferred_size: int | None = None
-        self._drag: tuple[int, int, int | None] | None = None
+        self._drag: tuple[int, int, int | None, bool] | None = None
         self.set_class(dimension == "height", "horizontal")
         axis = "horizontally" if self.dimension == "width" else "vertically"
         arrows = "Left/Right" if self.dimension == "width" else "Up/Down"
@@ -303,31 +325,73 @@ class PaneSplitter(Widget, can_focus=True):
         self.preferred_size = max(self.min_size, min(self.max_size, maximum, size))
         self.refresh_size()
 
+    def _can_reveal(self) -> bool:
+        return bool(self._can_reveal_pane is not None and self._reveal_pane is not None and self._can_reveal_pane())
+
+    def step(self, delta: int) -> bool:
+        """Adjust this splitter by ``delta`` cells along its axis, revealing a collapsed pane if allowed."""
+        if not self.is_mounted or not self.display or delta == 0:
+            return False
+        signed = -delta if self.reverse else delta
+        before = self.preferred_size
+        if not self.pane.display:
+            if signed <= 0 or not self._can_reveal():
+                return False
+            assert self._reveal_pane is not None
+            if not self._reveal_pane() or not self.pane.display:
+                return False
+            self._adjust(self.min_size + max(0, signed - 1))
+            if self.preferred_size is not None and self.preferred_size != before:
+                self.post_message(self.Changed(self, self.preferred_size))
+            return True
+        current = getattr(self.pane.outer_size, self.dimension)
+        self._adjust(current + signed)
+        if self.preferred_size is not None and self.preferred_size != before:
+            self.post_message(self.Changed(self, self.preferred_size))
+            return True
+        return getattr(self.pane.outer_size, self.dimension) != current
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         # A toolbar button embedded in the handle owns its click, not a resize.
-        if (event.button != 1 or not self.pane.display
+        was_hidden = not self.pane.display
+        if (event.button != 1 or (was_hidden and not self._can_reveal())
                 or self.screen.get_focusable_widget_at(*event.screen_offset) is not self):
             return
         event.stop()
         self.focus()
-        self._drag = (self._coordinate(event), getattr(self.pane.outer_size, self.dimension), self.preferred_size)
+        start_size = 0 if was_hidden else getattr(self.pane.outer_size, self.dimension)
+        self._drag = (self._coordinate(event), start_size, self.preferred_size, was_hidden)
         self.capture_mouse()
         self.add_class("dragging")
 
     def _drag_to(self, event: events.MouseEvent) -> None:
         if self._drag is None:
             return
+        origin, size, previous, was_hidden = self._drag
+        delta = self._coordinate(event) - origin
+        signed = -delta if self.reverse else delta
+        if was_hidden:
+            event.stop()
+            if signed > 0:
+                if not self.pane.display:
+                    if not self._can_reveal() or self._reveal_pane is None or not self._reveal_pane() or not self.pane.display:
+                        self._cancel_drag()
+                        return
+                self._adjust(size + signed)
+            else:
+                if self.pane.display and self._hide_pane is not None:
+                    self._hide_pane()
+                self.preferred_size = previous
+            return
         if not self.pane.display:
             self._cancel_drag()
             return
         event.stop()
-        origin, size, previous = self._drag
-        delta = self._coordinate(event) - origin
         if delta == 0:
             self.preferred_size = previous
             self.refresh_size()
         else:
-            self._adjust(size + (-delta if self.reverse else delta))
+            self._adjust(size + signed)
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         self._drag_to(event)
@@ -336,24 +400,29 @@ class PaneSplitter(Widget, can_focus=True):
         if self._drag is None or event.button != 1:
             return
         event.stop()
-        if not self.pane.display:
+        _, _, previous, was_hidden = self._drag
+        if not was_hidden and not self.pane.display:
             self._cancel_drag()
             return
         self._drag_to(event)
-        _, _, previous = self._drag
+        if self._drag is None:
+            return
         self._drag = None
         self.release_mouse()
         self.remove_class("dragging")
-        if self.preferred_size is not None and self.preferred_size != previous:
+        if self.pane.display and self.preferred_size is not None and self.preferred_size != previous:
             self.post_message(self.Changed(self, self.preferred_size))
 
     def _cancel_drag(self) -> None:
         if self._drag is not None:
-            _, _, self.preferred_size = self._drag
+            _, _, self.preferred_size, was_hidden = self._drag
             self._drag = None
             self.release_mouse()
             self.remove_class("dragging")
-            self.refresh_size()
+            if was_hidden and self.pane.display and self._hide_pane is not None:
+                self._hide_pane()
+            elif self.pane.display:
+                self.refresh_size()
 
     def on_mouse_release(self) -> None:
         self._cancel_drag()
@@ -365,7 +434,7 @@ class PaneSplitter(Widget, can_focus=True):
         self._cancel_drag()
 
     def on_key(self, event: events.Key) -> None:
-        if not self.has_focus or not self.pane.display:
+        if not self.has_focus or (not self.pane.display and not self._can_reveal()):
             return
         if event.key == "escape" and self._drag is not None:
             self._cancel_drag()
@@ -375,9 +444,6 @@ class PaneSplitter(Widget, can_focus=True):
             if key not in keys:
                 return
             delta = (-1 if key == keys[0] else 1) * (5 if event.key.startswith("shift+") else 1)
-            before = self.preferred_size
-            self._adjust(getattr(self.pane.outer_size, self.dimension) + (-delta if self.reverse else delta))
-            if self.preferred_size is not None and self.preferred_size != before:
-                self.post_message(self.Changed(self, self.preferred_size))
+            self.step(delta)
         event.stop()
         event.prevent_default()

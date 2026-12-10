@@ -18,7 +18,7 @@ def assert_toolbar_above_editor(app):
     assert toolbar.bottom <= editor.y
     controls = [app.query_one("#" + key) for key in
                 ("toolbar-new-query", "run-query", "run-mode", "dbt-model-run", "page-doc-ai", "dbt-view-controls",
-                 "open-find", "format-query", "query-actions")]
+                 "git-diff-controls", "open-find", "format-query", "query-actions")]
     visible = [control for control in controls if control.display]
     positions = [(control.region.y, control.region.x) for control in visible]
     assert positions == sorted(positions)

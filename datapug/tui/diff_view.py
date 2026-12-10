@@ -257,7 +257,7 @@ class UnifiedDiffBar(Vertical):
             yield Button("Init Git", id="diff-init-git", variant="success", compact=True,
                          tooltip="Initialize a Git repository here for full Git history and Branch Compare")
             yield Button("Switch Refs", id="diff-switch-refs", compact=True,
-                         tooltip="Compare different Git refs")
+                         tooltip="Set diff baseline (e.g. main) or compare Git refs")
             yield Button("dbt Build", id="diff-open-selector", variant="primary", compact=True,
                          tooltip="Generate dbt build --select command")
             yield Button("Exit Compare", id="diff-exit-compare", compact=True,
@@ -315,7 +315,9 @@ class UnifiedDiffBar(Vertical):
         self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
         self.query_one("#diff-init-git").display = is_git and not is_real_git and file_diff is not None
 
-        self.query_one("#diff-switch-refs").display = is_branch
+        switch_btn = self.query_one("#diff-switch-refs", Button)
+        switch_btn.display = is_branch or (is_git and is_real_git)
+        switch_btn.label = "Switch Refs" if is_branch else "Baseline / Refs"
         self.query_one("#diff-open-selector").display = is_branch or (is_git and file_diff is not None)
         self.query_one("#diff-exit-compare").display = is_branch
 
@@ -331,21 +333,22 @@ class UnifiedDiffBar(Vertical):
             self.post_message(self.ActionRequested(event.button.id.removeprefix("diff-")))
 
 
-class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | str | None]):
-    """Select two Git refs for non-destructive Branch / PR Compare, or Local Git Diff."""
+class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, str, bool] | str | None]):
+    """Set a custom Git working-tree baseline (e.g. main) or compare two refs read-only."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     BranchCompareScreen { align: center middle; background: $background 60%; }
     #compare-card {
-        width: 74; max-width: 94%; height: auto; padding: 1 2;
+        width: 82; max-width: 96%; height: auto; padding: 1 2;
         border: round $accent; background: $surface;
     }
     #compare-title { text-style: bold; height: 1; margin-bottom: 1; }
     #compare-notice { color: $text-muted; height: auto; margin-bottom: 1; }
     #compare-card .compare-label { height: 1; margin-top: 1; color: $text-muted; }
-    #compare-card Input { height: 3; }
-    #compare-card Select { height: 3; }
+    #compare-card .compare-row { height: 3; }
+    #compare-card .compare-row Input { width: 1fr; height: 3; }
+    #compare-card .compare-row Select { width: 26; height: 3; margin-left: 1; }
     #compare-mode-row { height: auto; margin-top: 1; }
     #compare-error { height: auto; color: $text-error; margin-top: 1; }
     #compare-buttons { height: auto; align-horizontal: right; margin-top: 1; }
@@ -360,6 +363,7 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | str | None]):
         default_target: str = "HEAD",
         three_dot: bool = True,
         dirty_count: int = 0,
+        active_baseline: str = "HEAD",
     ) -> None:
         super().__init__()
         self._refs = refs
@@ -367,21 +371,39 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | str | None]):
         self._target = default_target
         self._three_dot = three_dot
         self._dirty_count = dirty_count
+        self._active_baseline = active_baseline
 
     def compose(self) -> ComposeResult:
         with Vertical(id="compare-card"):
-            yield Static("Branch / PR Compare (Non-Destructive)", id="compare-title", markup=False)
-            notice = "Reads Git refs purely in memory — never runs git checkout or git stash."
+            yield Static("Diff Baseline & Branch / PR Compare", id="compare-title", markup=False)
+            notice = (
+                f"Active working-tree baseline: {self._active_baseline}. "
+                "Use 'Set Baseline' for live editable diffs (e.g. main vs your feature branch), "
+                "or 'Compare' for a read-only branch/tree review (never runs git checkout/stash)."
+            )
             if self._dirty_count:
-                notice += f" Your {self._dirty_count} uncommitted local edit(s) stay isolated and untouched."
+                notice += f" Your {self._dirty_count} uncommitted local edit(s) stay untouched."
             yield Static(notice, id="compare-notice", markup=False)
-            yield Static("Base ref (e.g. main)", classes="compare-label", markup=False)
-            yield Input(value=self._base, placeholder="main", id="compare-base")
-            yield Static("Target ref (e.g. HEAD or feature branch)", classes="compare-label", markup=False)
-            yield Input(value=self._target, placeholder="HEAD", id="compare-target")
-            if self._refs:
-                yield Static("Quick pick target ref", classes="compare-label", markup=False)
-                yield Select([(r, r) for r in self._refs], allow_blank=True, prompt="Pick known ref…", id="compare-pick")
+            yield Static("Base ref (e.g. main, origin/main, HEAD)", classes="compare-label", markup=False)
+            with Horizontal(classes="compare-row"):
+                yield Input(value=self._base, placeholder="main", id="compare-base")
+                if self._refs:
+                    yield Select(
+                        [(r, r) for r in self._refs],
+                        allow_blank=True,
+                        prompt="Pick base…",
+                        id="compare-pick-base",
+                    )
+            yield Static("Target ref for read-only Compare (e.g. HEAD or feature branch)", classes="compare-label", markup=False)
+            with Horizontal(classes="compare-row"):
+                yield Input(value=self._target, placeholder="HEAD", id="compare-target")
+                if self._refs:
+                    yield Select(
+                        [(r, r) for r in self._refs],
+                        allow_blank=True,
+                        prompt="Pick target…",
+                        id="compare-pick",
+                    )
             with Horizontal(id="compare-mode-row"):
                 yield Checkbox(
                     "3-dot merge-base (base...target · GitHub PR style; uncheck for 2-dot direct tree diff)",
@@ -391,12 +413,20 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | str | None]):
             yield Static("", id="compare-error", markup=False)
             with Horizontal(id="compare-buttons"):
                 yield Button("Clear Diff", id="compare-clear")
-                yield Button("Local Git Diff", id="compare-local")
+                yield Button("Local (HEAD)", id="compare-local")
+                yield Button("Set Baseline", id="compare-set-baseline", variant="success",
+                             tooltip="Diff editable working tree against Base ref (e.g. main vs current branch)")
+                yield Button("Compare", id="compare-submit", variant="primary",
+                             tooltip="Read-only branch/tree review between Base and Target refs")
                 yield Button("Cancel", id="compare-cancel")
-                yield Button("Compare", id="compare-submit", variant="primary")
 
     def on_mount(self) -> None:
         self.query_one("#compare-base", Input).focus()
+
+    @on(Select.Changed, "#compare-pick-base")
+    def _picked_base(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str) and event.value:
+            self.query_one("#compare-base", Input).value = event.value
 
     @on(Select.Changed, "#compare-pick")
     def _picked(self, event: Select.Changed) -> None:
@@ -412,10 +442,22 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | str | None]):
             return
         self.dismiss((base, target, three_dot))
 
+    def _set_baseline(self) -> None:
+        base = self.query_one("#compare-base", Input).value.strip()
+        three_dot = bool(self.query_one("#compare-three-dot", Checkbox).value)
+        if not base:
+            self.query_one("#compare-error", Static).update("Enter a base ref (e.g. main or HEAD).")
+            return
+        self.dismiss(("baseline", base, "", three_dot))
+
     @on(Input.Submitted)
     def _input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
         self._submit()
+
+    @on(Button.Pressed, "#compare-set-baseline")
+    def _set_baseline_pressed(self) -> None:
+        self._set_baseline()
 
     @on(Button.Pressed, "#compare-submit")
     def _submit_pressed(self) -> None:
@@ -769,7 +811,7 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
         self.run_worker(run_init(), exit_on_error=False)
 
 
-class LineageDiffPopup(Vertical):
+class LineageDiffPopup(Vertical, can_focus=True):
     """Floating Lineage Diff & Impact Inspector powered by UnifiedDiffRenderer."""
 
     BINDINGS = [Binding("escape", "close", "Close diff view", id="lineage_diff_close")]
@@ -879,9 +921,27 @@ class LineageDiffPopup(Vertical):
                 lines.append(f"  • {sd.full_name} [{sd.status}]" + (f" · {fields}" if fields else ""))
             lines.append("")
         if report.deleted_nodes:
-            lines.append(f"Deleted Nodes ({len(report.deleted_nodes)}):")
+            lines.append(f"Historical Deleted Nodes ({len(report.deleted_nodes)}):")
             for dn in report.deleted_nodes:
-                lines.append(f"  • {dn.name} ({dn.kind}) — {dn.path}")
+                src_note = (
+                    "verified from baseline manifest"
+                    if dn.baseline_source == "manifest"
+                    else "inferred from raw SQL"
+                )
+                lines.append(f"  • [DEL] {dn.name} ({dn.kind}) — {dn.path} [{src_note}]")
+            lines.append("")
+        if report.edge_diffs:
+            lines.append(f"Topology Changes ({len(report.edge_diffs)} edge(s)):")
+            for ed in report.edge_diffs[:60]:
+                tag = {"added": "[+EDGE]", "removed": "[-EDGE]", "rewired": "[~REWIRED]"}.get(ed.status, "[EDGE]")
+                suffix = f" · {ed.detail}" if ed.detail else ""
+                lines.append(f"  • {tag} {ed.source_name} → {ed.target_name}{suffix}")
+            lines.append("")
+        if report.baseline_notes:
+            prefix = "Baseline Notes (Incomplete Baseline):" if report.baseline_incomplete else "Baseline Notes:"
+            lines.append(prefix)
+            for note in report.baseline_notes:
+                lines.append(f"  • {note}")
             lines.append("")
         if report.macro_changes:
             lines.append(f"Modified Macros ({len(report.macro_changes)}):")
@@ -936,19 +996,25 @@ class LineageDiffPopup(Vertical):
 class DiffController:
     """Coordinates shadow-git AI_REVIEW, GIT_DIFF, and BRANCH_COMPARE across DataPugApp."""
 
+    _DRAFT_DIFF_DELAY = 0.32  # Match Problems (dbt_authoring._DELAY) debounce while typing.
+
     def __init__(self, ide: DataPugApp) -> None:
         self.ide = ide
         self._managers: dict[str, DiffStateManager] = {}
         self._active_hunks: dict[tuple[str, str], int] = {}
         self._checked_orphans: set[str] = set()
         self._git_diff_dismissed: set[str] = set()
-        self._head_cache: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+        self._head_cache: dict[tuple[str, str, bool, str], tuple[str | None, str | None]] = {}
         self._draft_timer = None
+        self._draft_timer_seq = 0
+        self._draft_target: tuple[str, str] | None = None
+        self._last_synced_draft: tuple[str, str, int] | None = None
         self._draft_pending = False
         self._draft_busy = False
         self._impact_timer = None
         self._impact_pending = False
         self._impact_busy = False
+        self._impact_epoch = 0
         self._refresh_epoch = 0
         self._git_missing_error = ""
         self._notified_missing_git = False
@@ -979,6 +1045,22 @@ class DiffController:
     def active_manager(self) -> DiffStateManager | None:
         home = self.ide._dbt_home
         return self.manager_for(home) if home else None
+
+    def cached_manager(self, home: str | Path | None = None) -> DiffStateManager | None:
+        """Return an already-initialized manager without spawning Git."""
+        target = str(home or self.ide._dbt_home or "").strip()
+        if not target:
+            return None
+        key = str(Path(target).expanduser().resolve())
+        return self._managers.get(key)
+
+    def is_git_diff_wanted(self, home: str | Path | None = None) -> bool:
+        """Whether inline Git diff is toggled on for the project, without spawning Git."""
+        target = str(home or self.ide._dbt_home or "").strip()
+        if not target:
+            return False
+        key = str(Path(target).expanduser().resolve())
+        return key not in self._git_diff_dismissed
 
     def is_real_git_project(self, home: str | Path | None = None) -> bool:
         target = home or self.ide._dbt_home
@@ -1035,6 +1117,20 @@ class DiffController:
             self._init_git_tokens.pop(oldest, None)
         return token
 
+    def _notify_badges(self) -> None:
+        if not self.ide.is_mounted or self.ide._closing or not self.ide._workspace_ready:
+            return
+        refresh = getattr(self.ide, "refresh_model_badges", None)
+        if callable(refresh):
+            refresh()
+
+    def baseline_button_label(self, home: str | Path | None = None) -> str:
+        """Compact cached label describing the active diff baseline or comparison (zero Git I/O)."""
+        mgr = self.cached_manager(home)
+        if mgr is None:
+            return "Base: HEAD"
+        return mgr.short_baseline_label()
+
     def _refresh_problems(self) -> None:
         if not self.ide.is_mounted or self.ide._closing:
             return
@@ -1057,6 +1153,18 @@ class DiffController:
         mgr = self.active_manager()
         return bool(mgr is not None and self._git_diff_active(mgr))
 
+    def _cancel_draft_timer(self) -> None:
+        self._draft_timer_seq += 1
+        self._draft_target = None
+        if self._draft_timer is not None:
+            self._draft_timer.stop()
+            self._draft_timer = None
+
+    def _cancel_impact_timer(self) -> None:
+        if self._impact_timer is not None:
+            self._impact_timer.stop()
+            self._impact_timer = None
+
     def toggle_git_diff(self) -> bool:
         mgr = self.active_manager()
         if mgr is None:
@@ -1071,22 +1179,33 @@ class DiffController:
                 self.ide._set_status("Inline Git diff requires an open dbt project.")
             return False
         ws = str(mgr.workspace)
+        self._last_synced_draft = None
         if ws in self._git_diff_dismissed:
             self._git_diff_dismissed.discard(ws)
             self.schedule_draft_refresh(immediate=True)
             self.request_lineage_impact(immediate=True)
-            label = "HEAD → working tree" if mgr.is_real_git else "shadow-base → working tree"
+            label = mgr.working_baseline_label()
             self.ide._set_status(f"Inline Git diff on ({label}).")
+            self.ide._sync_git_diff_toggle()
+            self._notify_badges()
             return True
         self._git_diff_dismissed.add(ws)
+        self._cancel_draft_timer()
+        self._draft_pending = False
         if mgr.mode == DiffMode.GIT_DIFF:
+            self._cancel_impact_timer()
+            self._impact_pending = False
+            self._impact_epoch += 1
             self.impact_report = None
             self.ide.lineage.set_impact_report(None)
         self.sync_editor()
         self.ide._set_status("Inline Git diff off.")
+        self.ide._sync_git_diff_toggle()
+        self._notify_badges()
         return False
 
     def invalidate_head_cache(self, home: str | None = None) -> None:
+        self._last_synced_draft = None
         if home is None:
             self._head_cache.clear()
         else:
@@ -1141,8 +1260,11 @@ class DiffController:
             self.sync_editor()
             return
         self._git_diff_dismissed.discard(str(mgr.workspace))
+        self._cancel_draft_timer()
+        self._last_synced_draft = None
         self.sync_editor()
         self.refresh_lineage_impact()
+        self._notify_badges()
 
     def check_orphaned_on_open(self, home: str) -> None:
         if not home or self.ide._closing:
@@ -1231,6 +1353,10 @@ class DiffController:
             or mgr.mode == DiffMode.BRANCH_COMPARE
             or (mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr) and fdiff is not None)
         )
+        was_bar_visible = bar.display
+        was_warning_visible = bar.query_one("#diff-external-warning", Static).display
+        cursor_was_visible = editor.cursor_is_visible()
+        external_warning = mgr.external_warnings.get(path, "")
         if show_overlay:
             active_idx = self._active_hunk_index(mgr, path, fdiff)
             inline = file_diff_to_inline_changes(fdiff)
@@ -1242,15 +1368,19 @@ class DiffController:
                 badge=mgr.mode_badge(),
                 file_diff=fdiff,
                 active_hunk=active_idx,
-                external_warning=mgr.external_warnings.get(path, ""),
+                external_warning=external_warning,
                 is_real_git=mgr.is_real_git,
             )
+            bar_grew = (not was_bar_visible and bar.display) or (not was_warning_visible and bool(external_warning))
+            if bar_grew and cursor_was_visible and editor.pending_patch is None:
+                editor.call_after_refresh(editor.keep_cursor_visible, editor.selection_revision)
         else:
             if not (ide.inline_git and ide.inline_git.enabled):
                 editor.set_inline_diff(None)
             bar.update_state(visible=False, mode=mgr.mode, badge="", file_diff=None, active_hunk=0)
+        ide._sync_git_diff_toggle()
 
-    def sync_editor(self, *, check_external: bool = False) -> None:
+    def sync_editor(self, *, check_external: bool = False, defer_git_diff: bool = False) -> None:
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
             return
@@ -1263,25 +1393,47 @@ class DiffController:
         home = ide._dbt_home
         path = self.current_path()
         if not home or not path or ide.function_mode:
+            self._cancel_draft_timer()
+            self._last_synced_draft = None
             editor.set_diff_lock("")
             if not (ide.inline_git and ide.inline_git.enabled):
                 editor.set_inline_diff(None)
             bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            ide._sync_git_diff_toggle()
             return
         mgr = self.manager_for(home)
         if mgr is None:
+            self._cancel_draft_timer()
+            self._last_synced_draft = None
             editor.set_diff_lock("")
             bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            ide._sync_git_diff_toggle()
             return
 
         if check_external and mgr.mode == DiffMode.AI_REVIEW:
+            self._cancel_draft_timer()
             try:
                 mgr.check_external_edits()
             except ShadowGitError:
                 pass
         elif mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr):
-            cache_key = (str(mgr.workspace), path)
-            if cache_key in self._head_cache:
+            if defer_git_diff or (
+                (self._draft_timer is not None or self._draft_busy or self._draft_pending)
+                and self._draft_target == (home, path)
+            ):
+                editor.set_diff_lock("")
+                ide._sync_git_diff_toggle()
+                return
+            self._cancel_draft_timer()
+            cache_key = (str(mgr.workspace), mgr.base_ref, mgr.base_three_dot, path)
+            already_synced = (
+                self._last_synced_draft == (home, path, editor.draft_revision)
+                and cache_key in self._head_cache
+            )
+            self._last_synced_draft = (home, path, editor.draft_revision)
+            if already_synced:
+                pass
+            elif cache_key in self._head_cache:
                 _, head_text = self._head_cache[cache_key]
                 try:
                     mgr.update_live_draft(path, ide._page_document(editor.text), head_text)
@@ -1289,6 +1441,8 @@ class DiffController:
                     pass
             else:
                 self.schedule_draft_refresh(immediate=True)
+        else:
+            self._cancel_draft_timer()
 
         self._apply_editor_overlay(mgr, path)
 
@@ -1297,15 +1451,32 @@ class DiffController:
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
             return
-        if self._draft_timer is not None:
-            self._draft_timer.stop()
-            self._draft_timer = None
+        home = ide._dbt_home
+        path = self.current_path()
+        if not home or not path or ide.function_mode:
+            self._cancel_draft_timer()
+            return
+        if not immediate:
+            if self._last_synced_draft == (home, path, ide.editor.draft_revision):
+                return
+            mgr = self.cached_manager(home)
+            if mgr is not None and (mgr.mode != DiffMode.GIT_DIFF or not self._git_diff_active(mgr)):
+                self._cancel_draft_timer()
+                return
+            if mgr is None and not self.is_git_diff_wanted(home):
+                self._cancel_draft_timer()
+                return
+        self._cancel_draft_timer()
+        seq = self._draft_timer_seq
+        self._draft_target = (home, path)
         if immediate:
-            ide.call_after_refresh(self._start_draft_refresh)
+            ide.call_after_refresh(self._start_draft_refresh, seq)
         else:
-            self._draft_timer = ide.set_timer(0.18, self._start_draft_refresh)
+            self._draft_timer = ide.set_timer(self._DRAFT_DIFF_DELAY, lambda: self._start_draft_refresh(seq))
 
-    def _start_draft_refresh(self) -> None:
+    def _start_draft_refresh(self, seq: int | None = None) -> None:
+        if seq is not None and seq != self._draft_timer_seq:
+            return
         self._draft_timer = None
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
@@ -1333,11 +1504,13 @@ class DiffController:
                 epoch = self._refresh_epoch
                 rev = ide.editor.draft_revision
                 live_text = ide._page_document(ide.editor.text)
-                cache_key = (str(mgr.workspace), path)
+                base_ref = mgr.base_ref
+                base_three_dot = mgr.base_three_dot
+                cache_key = (str(mgr.workspace), base_ref, base_three_dot, path)
                 cached = self._head_cache.get(cache_key)
                 if cached is None:
                     try:
-                        head_oid = await asyncio.to_thread(mgr.shadow.base_commit)
+                        head_oid = await asyncio.to_thread(mgr.effective_base_commit)
                         head_text = (
                             await asyncio.to_thread(mgr.shadow.show_ref_file, head_oid, path)
                             if head_oid
@@ -1359,10 +1532,23 @@ class DiffController:
                 ):
                     continue
                 try:
-                    mgr.update_live_draft(path, live_text, head_text)
+                    await asyncio.to_thread(mgr.update_live_draft, path, live_text, head_text)
                 except ShadowGitError:
                     continue
+                if (
+                    not ide.is_mounted
+                    or ide._closing
+                    or epoch != self._refresh_epoch
+                    or ide._dbt_home != home
+                    or self.current_path() != path
+                    or ide.editor.draft_revision != rev
+                    or mgr.mode != DiffMode.GIT_DIFF
+                    or not self._git_diff_active(mgr)
+                ):
+                    continue
+                self._last_synced_draft = (home, path, rev)
                 self._apply_editor_overlay(mgr, path)
+                self._notify_badges()
                 self.request_lineage_impact()
         finally:
             self._draft_busy = False
@@ -1411,6 +1597,9 @@ class DiffController:
                     self.impact_report = None
                     ide.lineage.set_impact_report(None)
                     continue
+                self._impact_epoch += 1
+                impact_epoch = self._impact_epoch
+                expected_mode = mgr.mode
                 drafts = self._live_drafts(home)
                 graph = ide.lineage.graph
                 index = graph.index if graph is not None else ide.dbt_authoring._index
@@ -1440,12 +1629,23 @@ class DiffController:
                     report = await asyncio.to_thread(compute, mgr)
                 except (ShadowGitError, DbtError):
                     continue
-                if not ide.is_mounted or ide._closing or ide._dbt_home != home:
+                if (
+                    not ide.is_mounted
+                    or ide._closing
+                    or ide._dbt_home != home
+                    or impact_epoch != self._impact_epoch
+                    or mgr.mode != expected_mode
+                    or (report is not None and report.mode != mgr.mode)
+                ):
                     continue
                 self.impact_report = report
                 ide.lineage.set_impact_report(report)
+                self._notify_badges()
                 if path := self.current_path():
-                    self._apply_editor_overlay(mgr, path)
+                    if mgr.mode != DiffMode.GIT_DIFF or (
+                        self._draft_timer is None and not self._draft_pending and not self._draft_busy
+                    ):
+                        self._apply_editor_overlay(mgr, path)
         finally:
             self._impact_busy = False
 
@@ -1542,10 +1742,16 @@ class DiffController:
         except (ShadowGitError, DbtError) as exc:
             self.ide._set_status(str(exc))
             return
+        self._cancel_draft_timer()
+        self._last_synced_draft = None
         self.refresh_lineage_impact()
         self.sync_editor()
+        self._notify_badges()
 
     def refresh_lineage_impact(self) -> LineageImpactReport | None:
+        self._cancel_impact_timer()
+        self._impact_pending = False
+        self._impact_epoch += 1
         mgr = self.active_manager()
         home = self.ide._dbt_home
         if mgr is None or not home:
@@ -1580,9 +1786,11 @@ class DiffController:
         ):
             self.impact_report = None
             self.ide.lineage.set_impact_report(None)
+            self._notify_badges()
             return None
         self.impact_report = report
         self.ide.lineage.set_impact_report(report)
+        self._notify_badges()
         return report
 
     def _finish_git_init(self, key: str, result: GitInitResult) -> None:
@@ -1595,6 +1803,7 @@ class DiffController:
         self._git_missing_error = ""
         self._notified_non_git.discard(key)
         self._git_diff_dismissed.discard(key)
+        self._cancel_draft_timer()
         self.invalidate_head_cache(key)
         self.manager_for(key)
         self.ide.git_badge.request_status()
@@ -1732,31 +1941,64 @@ class DiffController:
             )
             return
         refs = mgr.shadow.list_refs()
-        default_base = mgr.comparison.base_ref if mgr.comparison else mgr.shadow.default_branch()
+        default_base = (
+            mgr.comparison.base_ref
+            if mgr.comparison
+            else (mgr.base_ref if mgr.base_ref != "HEAD" else mgr.shadow.default_branch())
+        )
         default_target = mgr.comparison.target_ref if mgr.comparison else "HEAD"
-        three_dot = mgr.comparison.three_dot if mgr.comparison else True
+        three_dot = mgr.comparison.three_dot if mgr.comparison else mgr.base_three_dot
         dirty_count = len(mgr.shadow.diff_working_tree_with_drafts(self._live_drafts(self.ide._dbt_home)))
 
-        def chosen(result: tuple[str, str, bool] | str | None) -> None:
+        def chosen(result: tuple[str, str, bool] | tuple[str, str, str, bool] | str | None) -> None:
             if result is None:
                 return
             if result == "clear":
                 mgr.exit_branch_compare()
                 self._git_diff_dismissed.add(str(mgr.workspace))
+                self._cancel_draft_timer()
+                self._last_synced_draft = None
                 self.impact_report = None
                 self.ide.lineage.set_impact_report(None)
                 self.sync_editor()
+                self._notify_badges()
                 self.ide._set_status("Diff overlay cleared.")
                 return
             if result == "local":
+                mgr.reset_working_baseline()
                 mgr.exit_branch_compare()
+                self.invalidate_head_cache(str(mgr.workspace))
                 self._git_diff_dismissed.discard(str(mgr.workspace))
+                self._cancel_draft_timer()
+                self._last_synced_draft = None
                 report = self.refresh_lineage_impact()
                 self.sync_editor()
+                self._notify_badges()
                 summary = report.summary_text() if report else "No changes"
-                self.ide._set_status(f"Local Git Diff active · {summary}")
+                self.ide._set_status(f"Local Git Diff active (HEAD → working tree) · {summary}")
                 return
-            if not isinstance(result, tuple):
+            if isinstance(result, tuple) and len(result) == 4 and result[0] == "baseline":
+                _, base_ref, _, use_three_dot = result
+                try:
+                    label = mgr.set_working_baseline(
+                        base_ref,
+                        three_dot=use_three_dot,
+                        drafts=self._live_drafts(self.ide._dbt_home),
+                    )
+                except ShadowGitError as exc:
+                    self.ide._set_status(str(exc))
+                    return
+                self.invalidate_head_cache(str(mgr.workspace))
+                self._git_diff_dismissed.discard(str(mgr.workspace))
+                self._cancel_draft_timer()
+                self._last_synced_draft = None
+                report = self.refresh_lineage_impact()
+                self.sync_editor()
+                self._notify_badges()
+                summary = report.summary_text() if report else "No changes"
+                self.ide._set_status(f"Diff baseline set to {label} · {summary}")
+                return
+            if not isinstance(result, tuple) or len(result) != 3:
                 return
             base_ref, target_ref, use_three_dot = result
             try:
@@ -1764,8 +2006,11 @@ class DiffController:
             except ShadowGitError as exc:
                 self.ide._set_status(str(exc))
                 return
+            self._cancel_draft_timer()
+            self._last_synced_draft = None
             report = self.refresh_lineage_impact()
             self.sync_editor()
+            self._notify_badges()
             summary = report.summary_text() if report else f"{len(comp.files)} changed files"
             self.ide._set_status(f"Branch Compare {comp.label} (read-only) · {summary}")
 
@@ -1776,6 +2021,7 @@ class DiffController:
                 default_target=default_target,
                 three_dot=three_dot,
                 dirty_count=dirty_count,
+                active_baseline=mgr.base_ref,
             ),
             chosen,
         )
@@ -1846,3 +2092,60 @@ class DiffController:
                 mgr.cleanup()
             except Exception:
                 pass
+
+    def reconcile_external(
+        self,
+        home: str | Path | None = None,
+        *,
+        check_repo_kind: bool = False,
+        repo_root: Path | None = None,
+    ) -> tuple[bool, int]:
+        """Reconcile cached DiffStateManagers after external Git, shell, or cross-file changes.
+
+        Returns ``(repo_kind_changed, externally_modified_ai_count)``.
+        """
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return False, 0
+        target_keys: list[str] = []
+        if home:
+            key = str(Path(home).expanduser().resolve())
+            if key in self._managers:
+                target_keys.append(key)
+        if repo_root is not None:
+            resolved_repo = repo_root.expanduser().resolve()
+            for key in list(self._managers):
+                try:
+                    if Path(key).is_relative_to(resolved_repo) and key not in target_keys:
+                        target_keys.append(key)
+                except OSError:
+                    continue
+        if not target_keys and ide._dbt_home:
+            key = str(Path(ide._dbt_home).expanduser().resolve())
+            if key in self._managers:
+                target_keys.append(key)
+
+        repo_kind_changed = False
+        ai_flagged = 0
+        for key in target_keys:
+            mgr = self._managers.get(key)
+            if mgr is None:
+                continue
+            self.invalidate_head_cache(key)
+            try:
+                delta = mgr.reconcile_external_change(drafts=self._live_drafts(key))
+            except (ShadowGitError, OSError):
+                continue
+            if delta.repo_kind_changed:
+                repo_kind_changed = True
+                self._notified_non_git.discard(key)
+            ai_flagged += len(delta.externally_modified_ai_paths)
+
+        self._cancel_draft_timer()
+        self._last_synced_draft = None
+        self.invalidate_head_cache(str(home) if home is not None else None)
+        self.sync_editor(check_external=True)
+        self.schedule_draft_refresh(immediate=True)
+        self.request_lineage_impact(immediate=True)
+        self._notify_badges()
+        return repo_kind_changed, ai_flagged

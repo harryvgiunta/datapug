@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
+from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
-from datapug.dbt_run import DbtNodeResult, DbtNodeUpdate, DbtRun
+from datapug.dbt_run import DBT_STARTUP_MESSAGES, DbtNodeResult, DbtNodeUpdate, DbtRun
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
 if TYPE_CHECKING:
@@ -18,7 +21,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class _Actions:
-    plan: DbtRun
+    plan: DbtRun | None
     current: Callable[[], bool]
     rerun: Callable[[], None]
     evidence: dict[str, DbtNodeResult]
@@ -74,6 +77,7 @@ class WorkspaceRuns:
         self._records = sorted(recent, key=lambda r: r.started, reverse=True)
         self.ide.runs_panel.close_config()
         self.ide.runs_panel.show_runs(self._records)
+        self.ide.refresh_model_badges()
         if not scope[1]:
             return
 
@@ -91,6 +95,7 @@ class WorkspaceRuns:
             self._records.sort(key=lambda r: r.started, reverse=True)
             del self._records[MAX_RECORDS:]
             self.ide.runs_panel.show_runs(self._records)
+            self.ide.refresh_model_badges()
 
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
@@ -214,6 +219,7 @@ class WorkspaceRuns:
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
+                    app.refresh_model_badges()
                     app._set_status(warning or f"{record.label} · {record.status}")
                     if current() and target is not None and target.adapter == "sqlite":
                         # Even failed/cancelled builds may have committed earlier models.
@@ -224,6 +230,125 @@ class WorkspaceRuns:
         self._task = asyncio.create_task(execute(), name="DataPug dbt run")
         # Textual can stop its observer before Unmount. Keep ownership until dbt is reaped and history saved.
         app.run_worker(asyncio.shield(self._task), name=label, group="dbt-execution", exit_on_error=False)
+        return record.id
+
+    def start_command(
+        self,
+        spec: CommandSpec,
+        *,
+        trusted: bool = False,
+        on_reconcile: Callable[[FingerprintDiff], None] | None = None,
+    ) -> str | None:
+        """Run a non-interactive terminal command in the existing Runs surface with cancellation."""
+        app = self.ide
+        app.show_runs()
+        if self.busy:
+            app._set_status("A run is already in progress.")
+            return None
+        scope = self._context()
+        source = app.session.source
+        label = spec.display_label
+        record = RunRecord(uuid4().hex, *scope, label, str(spec.cwd.name), time(), kind="command")
+        self._records.insert(0, record)
+        self._active = record
+        self._started = self._cancelling = False
+        app.runs_panel.show_runs(self._records, select=record.id)
+
+        def current() -> bool:
+            return not app._closing and scope == self._context() and source is app.session.source
+
+        def on_output(line: str) -> None:
+            record.add_command_line(line)
+            if self._here(record):
+                app.runs_panel.progress(record, message=line or " ")
+
+        def rerun() -> None:
+            self.start_command(spec, trusted=trusted, on_reconcile=on_reconcile)
+
+        self._actions[record.id] = _Actions(None, current, rerun, {})
+        if len(self._actions) > 8:
+            del self._actions[next(iter(self._actions))]
+
+        async def execute() -> None:
+            self._started = True
+            changes: FingerprintDiff | None = None
+            try:
+                if self._cancelling:
+                    raise asyncio.CancelledError
+                project_root = Path(scope[1]) if scope[1] else spec.cwd
+                repo_root = app._enclosing_git_root(scope[1]) if scope[1] else None
+                result = await run_command_streaming(
+                    spec,
+                    on_output=on_output,
+                    project_root=project_root,
+                    repo_root=repo_root,
+                    trusted=trusted,
+                )
+                record.exit_code = result.exit_code
+                record.status = result.status
+                changes = result.changes
+                if not record.messages:
+                    on_output(f"Exited with status {result.exit_code}.")
+            except asyncio.CancelledError:
+                record.status = "cancelled"
+                on_output("Command cancelled.")
+            except (CommandRunnerError, DbtError) as exc:
+                record.status = "failed"
+                on_output(str(exc))
+            except (OSError, ValueError):
+                record.status = "failed"
+                on_output("Could not start or complete the terminal command.")
+            finally:
+                if record.status == "running":
+                    record.status = "failed"
+                record.finished = max(record.started, time())
+                self._started = False
+                self._active = self._task = None
+                if self._here(record):
+                    del self._records[MAX_RECORDS:]
+                    app.runs_panel.show_runs(self._records)
+                    app._set_status(f"{record.label} · {record.status}"
+                                    + (f" (exit {record.exit_code})" if record.exit_code not in (None, 0) else ""))
+                if changes is not None and changes.changed and on_reconcile is not None and current():
+                    on_reconcile(changes)
+
+        self._task = asyncio.create_task(execute(), name="DataPug terminal command")
+        app.run_worker(asyncio.shield(self._task), name=label, group="dbt-execution", exit_on_error=False)
+        return record.id
+
+    def record_command_result(
+        self,
+        spec: CommandSpec,
+        result: CommandResult,
+        *,
+        rerun: Callable[[], None] | None = None,
+    ) -> str:
+        """Record a completed interactive command handoff in the Runs panel (session-only)."""
+        app = self.ide
+        scope = self._context()
+        source = app.session.source
+        record = RunRecord(
+            uuid4().hex,
+            *scope,
+            f"{spec.display_label} [terminal]",
+            str(spec.cwd.name),
+            result.started,
+            status=result.status,
+            finished=result.finished,
+            exit_code=result.exit_code,
+            messages=list(result.lines),
+            kind="command",
+        )
+        self._records.insert(0, record)
+        del self._records[MAX_RECORDS:]
+        if rerun is not None:
+            def current() -> bool:
+                return not app._closing and scope == self._context() and source is app.session.source
+            self._actions[record.id] = _Actions(None, current, rerun, {})
+            if len(self._actions) > 8:
+                del self._actions[next(iter(self._actions))]
+        if self._here(record):
+            app.runs_panel.show_runs(self._records, select=record.id)
         return record.id
 
     def cancel(self) -> None:
@@ -239,7 +364,7 @@ class WorkspaceRuns:
             await asyncio.gather(task, return_exceptions=True)
 
     def invalidate(self, project: str) -> None:
-        self._actions = {k: v for k, v in self._actions.items() if str(v.plan.root) != project}
+        self._actions = {k: v for k, v in self._actions.items() if v.plan is None or str(v.plan.root) != project}
         if self._scope == self._context() and project == self.ide.session.dbt_project_dir:
             self.ide.runs_panel.show_runs(self._records)
 
@@ -255,12 +380,136 @@ class WorkspaceRuns:
         action = self._actions.get(run_id)
         return bool(action and node_id in action.evidence and action.current())
 
+    def run_record(self, run_id: str) -> RunRecord | None:
+        return next((r for r in self.records if r.id == run_id and self._here(r)), None)
+
+    def failed_nodes(self, run_id: str) -> tuple[RunNode, ...]:
+        record = self.run_record(run_id)
+        if record is None:
+            return ()
+        return tuple(node for node in record.nodes.values() if is_failed_node_status(node.status))
+
+    def can_fix(self, run_id: str, node_id: str) -> bool:
+        if self.busy:
+            return False
+        record = self.run_record(run_id)
+        if record is None or record.status == "running" or record.kind != "dbt":
+            return False
+        node = record.nodes.get(node_id)
+        return bool(node is not None and is_failed_node_status(node.status))
+
+    def can_fix_all(self, run_id: str) -> bool:
+        if self.busy:
+            return False
+        record = self.run_record(run_id)
+        if record is None or record.status == "running" or record.kind != "dbt":
+            return False
+        return record.status == "failed" or any(is_failed_node_status(node.status) for node in record.nodes.values())
+
+    def _failure_item(self, run_id: str, node: RunNode) -> RunFailureItem:
+        action = self._actions.get(run_id)
+        result = action.evidence.get(node.unique_id) if action and action.current() else None
+        evidence = result.evidence if result is not None else None
+        return RunFailureItem(
+            unique_id=node.unique_id,
+            status=node.status,
+            reason=node.reason,
+            path=node.path,
+            row=node.row,
+            revision=node.revision,
+            parents=evidence.parents if evidence is not None else (),
+            failure_count=evidence.failures if evidence is not None else None,
+            test_kind=evidence.kind if evidence is not None else "",
+        )
+
+    def fix_request(self, run_id: str, node_id: str | None = None) -> RunFixRequest | None:
+        record = self.run_record(run_id)
+        if record is None:
+            return None
+        messages = tuple(m for m in record.messages if m not in DBT_STARTUP_MESSAGES)
+        if node_id is not None:
+            if not self.can_fix(run_id, node_id):
+                return None
+            node = record.nodes[node_id]
+            return RunFixRequest(
+                run_id=record.id,
+                project=record.project,
+                label=record.label,
+                target=record.target,
+                status=record.status,
+                exit_code=record.exit_code,
+                messages=messages,
+                failures=(self._failure_item(run_id, node),),
+                fix_all=False,
+            )
+        if not self.can_fix_all(run_id):
+            return None
+        failures = tuple(self._failure_item(run_id, node) for node in self.failed_nodes(run_id))
+        return RunFixRequest(
+            run_id=record.id,
+            project=record.project,
+            label=record.label,
+            target=record.target,
+            status=record.status,
+            exit_code=record.exit_code,
+            messages=messages,
+            failures=failures,
+            fix_all=True,
+        )
+
     def investigate(self, run_id: str, node_id: str) -> None:
         if self.can_investigate(run_id, node_id):
             from .dbt_investigation import InvestigationScreen
             app, action = self.ide, self._actions[run_id]
+            if action.plan is None:
+                return
             session = app.session
             app.push_screen(InvestigationScreen(action.plan, action.evidence[node_id], session.source,
                                                 app._query_runner, action.current,
                                                 session.dbt_target_settings(str(action.plan.root)),
                                                 min(10, session.query_timeout(session.source))))
+
+    def find_failed_node(
+        self,
+        node_key: str,
+        *,
+        node_path: str = "",
+        kind: str = "",
+        name: str = "",
+        attached_test_keys: tuple[str, ...] = (),
+    ) -> tuple[str, str, bool] | None:
+        """Find the newest matching failed run node for a graph node (or its attached tests).
+
+        Returns ``(run_id, unique_id, can_investigate_live)`` or ``None``.
+        """
+        from .model_badges import parse_dbt_unique_id
+
+        norm_path = node_path.replace("\\", "/").lstrip("./").strip()
+        name_folded = name.casefold()
+        test_key_set = set(attached_test_keys)
+        test_fallback: tuple[str, str, bool] | None = None
+
+        for record in self.records:
+            if not self._here(record) or record.kind != "dbt" or record.status == "running":
+                continue
+            for rn in record.nodes.values():
+                if not is_failed_node_status(rn.status):
+                    continue
+                rn_path = rn.path.replace("\\", "/").lstrip("./").strip()
+                r_kind, _r_pkg, r_name, _r_ver = parse_dbt_unique_id(rn.unique_id)
+                direct_match = (
+                    rn.unique_id == node_key
+                    or (bool(norm_path) and rn_path == norm_path and (not kind or kind == r_kind or (kind == "test" and r_kind == "test")))
+                    or (bool(kind and name_folded) and r_kind == kind and r_name.casefold() == name_folded)
+                )
+                if direct_match:
+                    return (record.id, rn.unique_id, self.can_investigate(record.id, rn.unique_id))
+                if test_fallback is None and (rn.unique_id in test_key_set or (
+                    kind == "model" and r_kind in {"test", "unit_test"} and name_folded and (
+                        f"_{name_folded}_" in r_name.casefold()
+                        or r_name.casefold().endswith(f"_{name_folded}")
+                        or r_name.casefold().startswith(f"{name_folded}.")
+                    )
+                )):
+                    test_fallback = (record.id, rn.unique_id, self.can_investigate(record.id, rn.unique_id))
+        return test_fallback

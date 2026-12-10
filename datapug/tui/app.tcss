@@ -333,11 +333,14 @@ Tabs Tab:disabled {
     width: 1fr !important;
 }
 #body.compact-workspace #result-tabs ContentTabs,
-#body.compact-workspace #result-tabs Tab {
+#body.compact-workspace #result-tabs Tab,
+#output-slot.tight-output #result-tabs ContentTabs,
+#output-slot.tight-output #result-tabs Tab {
     height: 1;
     border: none;
 }
-#body.compact-workspace ResultsTable { border: none; }
+#body.compact-workspace ResultsTable,
+#output-slot.tight-output ResultsTable { border: none; }
 #result-tabs TabPane { padding: 0; }
 
 
@@ -611,10 +614,18 @@ LineageCodePopup, LineageDiffPopup {
 }
 #dbt-file-state.saved { color: $text-success; }
 #dbt-close-file:hover { color: $text-error; }
-#query-toolbar #dbt-view-controls Button.selected { background: $primary 20%; color: $text-accent; text-style: bold; }
-#dbt-view-controls Button:focus { text-style: bold underline; }
+#query-toolbar #dbt-view-controls Button.selected,
+#query-toolbar #git-diff-controls Button.selected { background: $primary 20%; color: $text-accent; text-style: bold; }
+#dbt-view-controls Button:focus,
+#git-diff-controls Button:focus { text-style: bold underline; }
 
-#refresh-schema {
+#refresh-schema, #schema-diff-baseline {
+    width: 1fr;
+    min-width: 0;
+}
+
+#schema-diff-baseline, #dbt-diff-baseline {
+    display: none;
     width: 1fr;
     min-width: 0;
 }
@@ -731,13 +742,28 @@ CommandPalette.open {
 
 /* -- results ------------------------------------------------------------ */
 
-#result-tabs {
+#result-tabs, #result-tabs ContentSwitcher, #result-tabs TabPane {
     height: 1fr;
 }
 
 /* The title shares the drag surface; the commands remain independent click targets. */
 #output-controls, #output-controls .pane-title {
     background: transparent;
+}
+
+#output-controls.has-grip .pane-title {
+    width: auto;
+    padding: 0 1;
+}
+
+#output-splitter-grip {
+    display: none;
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    margin-right: 1;
+    background: transparent;
+    hatch: horizontal $foreground 65%;
 }
 
 #results-actions {
@@ -1418,14 +1444,22 @@ App.-theme-datapug-dark {
     Tabs:focus Tab.-active { color: $foreground; text-style: bold underline; }
     Tabs Underline { display: block; }
     Tabs Underline > .underline--bar { color: $primary; background: $workbench-edge; }
-    /* Compact results only have space for the label, not a second row for the rule. */
-    #body.compact-workspace #result-tabs Underline { display: none; }
-    #body.compact-workspace #result-tabs Tab.-active { text-style: bold underline; }
+    /* Compact and tight results only have space for the label, not a second row for the rule. */
+    #body.compact-workspace #result-tabs Underline,
+    #output-slot.tight-output #result-tabs Underline { display: none; }
+    #body.compact-workspace #result-tabs Tab.-active,
+    #output-slot.tight-output #result-tabs Tab.-active { text-style: bold underline; }
 
     PaneSplitter { background: $surface; hatch: vertical $border; }
     PaneSplitter.horizontal { background: $panel; hatch: horizontal $border; }
     PaneSplitter:hover, PaneSplitter:focus, PaneSplitter.dragging { hatch: vertical $primary; }
     PaneSplitter.horizontal:hover, PaneSplitter.horizontal:focus, PaneSplitter.horizontal.dragging {
+        hatch: horizontal $primary;
+    }
+    #output-splitter-grip { hatch: horizontal $border; }
+    #editor-splitter:hover #output-splitter-grip,
+    #editor-splitter:focus #output-splitter-grip,
+    #editor-splitter.dragging #output-splitter-grip {
         hatch: horizontal $primary;
     }
     #editor-splitter:focus .pane-title, #editor-splitter.dragging .pane-title { color: $primary; }

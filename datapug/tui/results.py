@@ -283,7 +283,7 @@ class ResultsTable(DataTable):
         self._extending = False
         self._dragging = False
         super().__init__(*args, **kwargs)
-        self.tooltip = "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ resize"
+        self.tooltip = "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ col · Alt+↑/↓ pane"
         self._selection_caption()
 
     @property

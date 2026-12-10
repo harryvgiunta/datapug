@@ -765,6 +765,58 @@ class Session:
                     self.stage_workspace(source_workspaces=states)
             raise
 
+    def trusted_task_fingerprints(self, source_key: str | None = None) -> frozenset[str]:
+        """Return workspace-scoped trusted project task SHA-256 fingerprints."""
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            state = self.workspace["source_workspaces"].get(key, {})
+            items = state.get("trusted_tasks", ())
+            return frozenset(item for item in items if isinstance(item, str))
+
+    def is_task_trusted(self, fingerprint: str, source_key: str | None = None) -> bool:
+        return bool(fingerprint) and fingerprint in self.trusted_task_fingerprints(source_key)
+
+    def trust_task(self, fingerprint: str, source_key: str | None = None) -> None:
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint):
+            raise ValueError("Invalid task trust fingerprint.")
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+            previous = list(state.get("trusted_tasks", []))
+            if fingerprint in previous:
+                return
+            updated = [*previous, fingerprint][-128:]
+            states[key] = {**state, "trusted_tasks": updated}
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+                if previous:
+                    states[key] = {**state, "trusted_tasks": previous}
+                else:
+                    restored = dict(state)
+                    restored.pop("trusted_tasks", None)
+                    states[key] = restored
+                self.stage_workspace(source_workspaces=states)
+            raise
+
+    def revoke_trusted_tasks(self, source_key: str | None = None) -> None:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            state = states.get(key)
+            if not state or "trusted_tasks" not in state:
+                return
+            updated = dict(state)
+            updated.pop("trusted_tasks", None)
+            states[key] = updated
+            self.stage_workspace(source_workspaces=states)
+        self.flush_workspace()
+
     @property
     def ai_allow_sample_data(self) -> bool:
         """Whether AI tools may read sample records from the current source."""

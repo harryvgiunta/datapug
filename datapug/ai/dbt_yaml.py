@@ -100,7 +100,10 @@ class DbtYamlTools:
     def _path(project: DbtFiles, path: str) -> str:
         if len(path) > 1024 or Path(path).suffix.lower() not in _SUFFIXES:
             raise DbtError("Choose a project-relative .yml or .yaml file.")
-        return project.editable_path(path).resolve().relative_to(project.root).as_posix()
+        canonical = project.editable_path(path).resolve().relative_to(project.root).as_posix()
+        if not project.is_ai_readable(canonical):
+            raise DbtError("Companion configuration and workflow files are not accessible to AI YAML tools.")
+        return canonical
 
     def _view(self, project: DbtFiles, path: str) -> DbtFile:
         if draft := self.drafts.get(path):
@@ -283,7 +286,7 @@ class DbtYamlTools:
                 return {**receipt, "source_expression": "{{ source(" + repr(source_name) + ", " + repr(table_name) + ") }}"}
             query = args.get("query", "").casefold()
             ignored = DbtIgnore(project)
-            visible = set(project.paths(ignore_directory=ignored.git_ignored)) | extra_paths
+            visible = set(project.ai_paths(ignore_directory=ignored.git_ignored)) | extra_paths
             paths = sorted((path for path in visible if Path(path).suffix.lower() in _SUFFIXES
                             and len(path) <= 1024 and query in path.casefold() and not ignored.match_file(path)),
                            key=str.casefold)

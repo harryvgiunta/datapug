@@ -36,8 +36,13 @@ from datapug.dbt_vars import validate_run_vars
 from datapug.pagila_sqlite import SQLITE_UV_ARGS, SQLITE_UV_RUNTIME
 
 DbtRunScope = Literal["run", "run-with-deps", "run-with-descendants", "run-with-both"]
-DbtModelCommand = Literal[DbtRunScope, "build", "test", "build-test", "test-file", "compile", "compile-project",
-                          "debug", "show", "show-test", "show-query", "deps", "parse"]
+IndirectSelection = Literal["eager", "cautious", "buildable", "empty"]
+INDIRECT_SELECTION_MODES: tuple[IndirectSelection, ...] = ("eager", "cautious", "buildable", "empty")
+DbtModelCommand = Literal[
+    DbtRunScope, "build", "test", "build-test", "test-file", "compile", "compile-project",
+    "debug", "show", "show-test", "show-query", "deps", "parse",
+    "seed", "snapshot", "source-freshness", "run-operation",
+]
 MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
     "run": "This model only",
     "run-with-deps": "Model + predecessors (ancestors)",
@@ -46,6 +51,7 @@ MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
 }
 _CLI_ARGS = ("-I", "-c", "from dbt.cli.main import cli; cli(windows_expand_args=False)")
 _SELECTOR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}")
+_MACRO_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}(?:\.[A-Za-z_][A-Za-z0-9_]{0,127})?")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,511}")
 _INVOCATION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.IGNORECASE)
 _ARTIFACTS = ("manifest.json", "run_results.json")
@@ -55,8 +61,14 @@ _CELL_MAX = 4096
 _LIST_LIMIT = 500
 _LIVE_NODE_LIMIT = 2_000
 _SELECTION_TOKEN = re.compile(r"[A-Za-z0-9_*?@+.:/\[\],][A-Za-z0-9_*?@+.:/\[\],=-]{0,511}")
-_LIST_TYPES = {"run": {"model"}, "test": {"test", "unit_test"},
-               "build": {"model", "snapshot", "seed", "test", "unit_test", "saved_query", "exposure", "function"}}
+_LIST_TYPES = {
+    "run": {"model"},
+    "test": {"test", "unit_test"},
+    "build": {"model", "snapshot", "seed", "test", "unit_test", "saved_query", "exposure", "function"},
+    "seed": {"seed"},
+    "snapshot": {"snapshot"},
+    "source-freshness": {"source"},
+}
 
 
 @dataclass(frozen=True)
@@ -257,6 +269,13 @@ class DbtRun:
     project_inputs: tuple = field(default=(), repr=False)
     dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     compile_report: bool = False
+    full_refresh: bool = False
+    threads: int | None = None
+    fail_fast: bool = False
+    store_failures: bool = False
+    indirect_selection: IndirectSelection | None = None
+    macro_name: str = ""
+    macro_args: str = field(default="", repr=False)
 
     @property
     def _needs_graph(self) -> bool:
@@ -279,7 +298,13 @@ class DbtRun:
             args.append("--no-write-json" if verb in {"show", "list"} else "--write-json")
         if verb in {"show", "compile", "parse", "list"}:
             args.append("--no-partial-parse")
-        args.extend((verb, "--project-dir", str(self.root)))
+        if verb == "source-freshness":
+            args.extend(("source", "freshness"))
+        elif verb == "run-operation":
+            args.extend(("run-operation", self.macro_name))
+        else:
+            args.append(verb)
+        args.extend(("--project-dir", str(self.root)))
         if self.target:
             args.extend(("--profiles-dir", str(self.target.profiles_dir), "--profile", self.target.profile,
                          "--target", self.target.name))
@@ -292,13 +317,30 @@ class DbtRun:
         args.extend(("--target-path", str(artifact_dir)))
         if self.verb == "parse":
             return tuple(args)
+        if verb == "run-operation":
+            if self.macro_args:
+                args.extend(("--args", self.macro_args))
+            return tuple(args)
+        if self.threads is not None and verb in {"run", "build", "test", "seed", "snapshot", "source-freshness", "compile"}:
+            args.extend(("--threads", str(self.threads)))
+        if self.fail_fast and verb in {"run", "build", "test", "seed", "snapshot"}:
+            args.append("--fail-fast")
+        if self.full_refresh and verb in {"run", "build", "seed"}:
+            args.append("--full-refresh")
+        if self.store_failures and verb in {"test", "build"}:
+            args.append("--store-failures")
         if self.model_inputs or self.singular_test and verb != "show":
             args.extend(("--indirect-selection", "empty"))
-        args.append("--defer" if self.defer else "--no-defer")
-        if self.state_path:
-            args.extend(("--state", str(self.state_path)))
-            if self.defer:
-                args.extend(("--defer-state", str(self.state_path)))
+        elif self.indirect_selection and verb in {"test", "build", "list"}:
+            args.extend(("--indirect-selection", self.indirect_selection))
+        if verb == "source-freshness":
+            args.extend(("--output", str(artifact_dir / "sources.json")))
+        if verb not in {"source-freshness"}:
+            args.append("--defer" if self.defer else "--no-defer")
+            if self.state_path:
+                args.extend(("--state", str(self.state_path)))
+                if self.defer:
+                    args.extend(("--defer-state", str(self.state_path)))
         if self.verb == "show":
             inline = self._preview_inline or _literal_sql(self.preview_sql)
             # Core's default get_limit_sql appends LIMIT, including on SQLite.
@@ -315,14 +357,18 @@ class DbtRun:
             if self.exclude:
                 args.extend(("--exclude", *self.exclude))
         if verb == "list":
+            if self.verb in {"seed", "snapshot"}:
+                args.extend(("--resource-type", self.verb))
+            elif self.verb == "source-freshness":
+                args.extend(("--resource-type", "source"))
             args.extend(("--output", "json", "--output-keys", "unique_id"))
         return tuple(args)
 
     def selection_command(self) -> str:
         """Copy only reviewed selection args, never environment values or private vars."""
-        if self.verb not in _LIST_TYPES or self._needs_graph:
-            raise DbtError("Copy is available for reviewed dbt selections.")
-        args = (*self.runtime.argv, *replace(self, vars_override="").args)
+        if (self.verb not in _LIST_TYPES and self.verb != "run-operation") or self._needs_graph:
+            raise DbtError("Copy is available for reviewed dbt selections and operations.")
+        args = (*self.runtime.argv, *replace(self, vars_override="", macro_args="").args)
         if os.name == "nt":
             # PowerShell treats curly single quotes as delimiters too.
             return "& " + " ".join("'" + re.sub("['\u2018\u2019\u201a\u201b]", lambda m: m[0] * 2, arg) + "'" for arg in args)
@@ -351,9 +397,8 @@ class DbtRun:
         options = ("STATE", "ARTIFACT_STATE_PATH", "DEFER_STATE", "DEFER", "DEFER_TO_STATE", "FAVOR_STATE",
                    "FAVOR_STATE_MODE", "PARTIAL_PARSE_FILE_PATH", "EXCLUDE", "SELECT", "SELECTOR", "MODELS",
                    "INDIRECT_SELECTION", "RESOURCE_TYPES", "EXCLUDE_RESOURCE_TYPES", "QUIET", "INLINE", "INLINE_DIRECT",
-                   "ENABLE_LEGACY_LOGGER", "UPLOAD_TO_ARTIFACTS_INGEST_API", "SEND_ANONYMOUS_USAGE_STATS")
-        if self.model_inputs or self.project_inputs:
-            options += ("FULL_REFRESH",)
+                   "ENABLE_LEGACY_LOGGER", "UPLOAD_TO_ARTIFACTS_INGEST_API", "SEND_ANONYMOUS_USAGE_STATS",
+                   "FULL_REFRESH", "FAIL_FAST", "STORE_FAILURES", "THREADS")
         if self.verb == "deps":
             options += ("DOWNLOADS_DIR", "ADD_PACKAGE", "UPGRADE", "LOCK", "PROFILES_DIR")
         for name in options:
@@ -437,6 +482,10 @@ class DbtRun:
             return DbtRunResult(code, listed_ids=tuple(events.listed), invocation_id=events.invocation)
         if self.verb == "parse":
             return await asyncio.to_thread(_parse_result, self, before, code, events)
+        if self.verb == "source-freshness":
+            return await asyncio.to_thread(_source_freshness_result, self, before, code, events)
+        if self.verb == "run-operation":
+            return await asyncio.to_thread(_run_operation_result, self, before, code, events)
         return await asyncio.to_thread(_run_result, self, before, code, events)
 
 
@@ -613,18 +662,44 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                     command: DbtModelCommand, *, runtime_path: str = "", named_selector: str = "",
                     state_path: str = "", defer: bool = False, preview_sql: str = "", limit: int = 50,
                     vars_override: str = "", select: str = "", exclude: str = "", cte_name: str | None = None,
-                    compile_report: bool = False) -> DbtRun:
+                    compile_report: bool = False, full_refresh: bool = False, threads: int | None = None,
+                    fail_fast: bool = False, store_failures: bool = False,
+                    indirect_selection: IndirectSelection | None = None,
+                    macro_name: str = "", macro_args: str = "") -> DbtRun:
     if cte_name is not None and command != "show-query":
         raise DbtError("A highlighted CTE can only be used with an authored query preview.")
+    if threads is not None and (type(threads) is not int or not 1 <= threads <= 64):
+        raise DbtError("dbt --threads must be a whole number from 1 to 64.")
+    if indirect_selection is not None and indirect_selection not in INDIRECT_SELECTION_MODES:
+        raise DbtError("Choose an indirect selection mode: eager, cautious, buildable, or empty.")
+    if full_refresh and command not in {*MODEL_RUN_SCOPES, "build", "seed"}:
+        raise DbtError("--full-refresh is only supported on dbt run, build, and seed.")
+    if fail_fast and command not in {*MODEL_RUN_SCOPES, "build", "test", "build-test", "test-file", "seed", "snapshot"}:
+        raise DbtError("--fail-fast is only supported on dbt run, build, test, seed, and snapshot.")
+    if store_failures and command not in {"test", "build", "build-test", "test-file"}:
+        raise DbtError("--store-failures is only supported on dbt test and build.")
+    if indirect_selection is not None and command not in {"test", "build"}:
+        raise DbtError("--indirect-selection is only supported on dbt test and build.")
+    clean_macro = macro_name.strip()
+    clean_macro_args = validate_run_vars(macro_args) if macro_args and macro_args.strip() else ""
+    if command == "run-operation":
+        if not clean_macro or not _MACRO_NAME.fullmatch(clean_macro):
+            raise DbtError("Enter a valid dbt macro name (macro_name or package.macro_name) for run-operation.")
+        if path or revision or named_selector or select or exclude or state_path or defer or preview_sql:
+            raise DbtError("dbt run-operation takes a macro name, optional --args, and optional --vars without selectors or state.")
+    elif clean_macro or clean_macro_args:
+        raise DbtError("Macro name and --args are only used with dbt run-operation.")
     vars_override = validate_run_vars(vars_override)
     include, omit = _selection_tokens(select), _selection_tokens(exclude)
     if (include or omit) and (named_selector or path or revision or
                               command not in _LIST_TYPES and not (command == "compile" and include)):
-        raise DbtError("Use either a named selector or a separate ad hoc dbt selection for run, build, test or compile.")
+        raise DbtError("Use either a named selector or a separate ad hoc dbt selection for run, build, test, seed, snapshot, source freshness, or compile.")
     if command == "compile-project" and (path or revision or named_selector or state_path or defer or vars_override):
         raise DbtError("Compile Project uses all saved project files and the workspace target's default variables.")
     if command == "parse" and (path or revision or named_selector or state_path or defer or preview_sql or vars_override):
         raise DbtError("Parse uses the saved project and the selected target without execution overrides.")
+    if command == "source-freshness" and (path or revision or state_path or defer or preview_sql):
+        raise DbtError("dbt source freshness uses optional source selectors and variables without state/defer or a model file.")
     project = DbtFiles(home)
     if project.config_error:
         raise DbtError("Invalid dbt_project.yml. Fix its YAML before running dbt.")
@@ -692,8 +767,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         if len(preview_inline.encode("utf-16-le", "surrogatepass")) > 48_000:
             raise DbtError("This SQL is too long for an inline dbt preview. Preview a smaller query.")
     if named_selector:
-        if command not in {"run", "build", "test"} or path or revision:
-            raise DbtError("Use a named selector without a model for dbt run, build or test.")
+        if command not in {"run", "build", "test", "seed", "snapshot", "source-freshness"} or path or revision:
+            raise DbtError("Use a named selector without a model for dbt run, build, test, seed, snapshot, or source freshness.")
         if named_selector not in dbt_named_selectors(project):
             raise DbtError("Choose a named selector from selectors.yml.")
         selector = named_selector
@@ -707,25 +782,34 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
             raise DbtError("This test path or package contains a dbt selector operator and cannot be selected literally.")
         selector = f"package:{project.name},path:{path},test_type:singular"
         model_path = path
-    elif command not in {"debug", "compile-project", "parse"} and (command != "show" or path or revision):
-        model = project.model(path)
-        if model is None:
-            raise DbtError("Open a dbt model under the project's configured model-paths.")
-        model_path = path
-        _check_source(project, model_path, revision)
-        if command != "show":
-            package = project.name
-            if not isinstance(package, str) or not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(path):
-                raise DbtError("This model path or package contains a dbt selector operator and cannot be selected literally.")
-            selector = f"package:{package},path:{path}"
-            if model.version:
-                versioned = f"{model.name}.v{model.version}"
-                if not _SELECTOR_NAME.fullmatch(versioned):
-                    raise DbtError("This model version cannot be used as a literal dbt selector.")
-                selector += f",fqn:{versioned}"
-                version_id = f"model.{package}.{versioned}"
-            if command == "compile" and not compile_report and Path(model_path).suffix.lower() != ".sql":
-                raise DbtError("Compiled SQL is available only for SQL models.")
+    elif command in {"seed", "snapshot"} and not path and not revision:
+        pass  # Standalone seed/snapshot executes all seeds/snapshots in the project.
+    elif command not in {"debug", "compile-project", "parse", "source-freshness", "run-operation"} and (command != "show" or path or revision):
+        if command in {"seed", "snapshot"}:
+            _check_source(project, path, revision)
+            if not isinstance(project.name, str) or not _SELECTOR_NAME.fullmatch(project.name) or not _selector_literal(path):
+                raise DbtError("This resource path or package contains a dbt selector operator and cannot be selected literally.")
+            model_path = path
+            selector = f"package:{project.name},path:{path}"
+        else:
+            model = project.model(path)
+            if model is None:
+                raise DbtError("Open a dbt model under the project's configured model-paths.")
+            model_path = path
+            _check_source(project, model_path, revision)
+            if command != "show":
+                package = project.name
+                if not isinstance(package, str) or not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(path):
+                    raise DbtError("This model path or package contains a dbt selector operator and cannot be selected literally.")
+                selector = f"package:{package},path:{path}"
+                if model.version:
+                    versioned = f"{model.name}.v{model.version}"
+                    if not _SELECTOR_NAME.fullmatch(versioned):
+                        raise DbtError("This model version cannot be used as a literal dbt selector.")
+                    selector += f",fqn:{versioned}"
+                    version_id = f"model.{package}.{versioned}"
+                if command == "compile" and not compile_report and Path(model_path).suffix.lower() != ".sql":
+                    raise DbtError("Compiled SQL is available only for SQL models.")
     state = _check_state(project.root, output, state_path, defer)
     debug_profiles = settings.profiles_directory(project.root) if target is None else None
     verb = "compile" if command == "compile-project" else "run" if command in MODEL_RUN_SCOPES else command
@@ -739,7 +823,10 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                   vars_override=vars_override, model_scope=command if command in MODEL_RUN_SCOPES else "run", package=project.name,
                   version_id=version_id, project_revision=project.config_revision, exclude=omit, singular_test=singular_test,
                   state_inputs=_state_inputs(state, output) if state else (),
-                  compile_report=command == "compile" and (compile_report or bool(include)))
+                  compile_report=command == "compile" and (compile_report or bool(include)),
+                  full_refresh=full_refresh, threads=threads, fail_fast=fail_fast,
+                  store_failures=store_failures, indirect_selection=indirect_selection,
+                  macro_name=clean_macro, macro_args=clean_macro_args)
 
 
 def _selector_literal(value: str) -> bool:
@@ -1392,7 +1479,9 @@ type _Stamp = tuple[int, int, int, int, int, str]
 type _Artifact = tuple[_Stamp, dict | None] | None
 _MANIFEST_SCHEMA = re.compile(r"https://schemas\.getdbt\.com/dbt/manifest/v[1-9][0-9]*\.json")
 _RESULT_SCHEMA = re.compile(r"https://schemas\.getdbt\.com/dbt/run-results/v[1-9][0-9]*\.json")
+_SOURCES_SCHEMA = re.compile(r"https://schemas\.getdbt\.com/dbt/sources/v[1-9][0-9]*\.json")
 _STATUSES = {"success", "pass", "warn", "fail", "error", "runtime error", "skipped", "partial success", "no-op", "reused"}
+_FRESHNESS_STATUSES = {"pass", "warn", "error", "runtime error"}
 
 
 def _stat_key(info: os.stat_result) -> _StatKey:
@@ -1506,6 +1595,7 @@ def dbt_artifact_current(run: DbtRun, revision: tuple) -> bool:
 class _Before:
     artifacts: tuple[_Artifact, ...]
     inputs: tuple[_StatKey, ...] = ()
+    sources: _Artifact = None
 
 
 
@@ -1543,8 +1633,9 @@ def _before_run(run: DbtRun) -> _Before:
     if run.model_inputs:
         _check_execution_project(run)
     _check_state(run.root, run.artifact_dir, str(run.state_path) if run.state_path else "", run.defer)
-    _check_output_files(*(run.artifact_dir / name for name in _ARTIFACTS), run.log_dir / "dbt.log")
-    return _Before(_artifact_pair(run.artifact_dir), inputs)
+    _check_output_files(*(run.artifact_dir / name for name in _ARTIFACTS), run.artifact_dir / "sources.json", run.log_dir / "dbt.log")
+    sources_before = _read_current(run.artifact_dir / "sources.json") if run.verb == "source-freshness" else None
+    return _Before(_artifact_pair(run.artifact_dir), inputs, sources_before)
 
 
 def _metadata(artifact: dict, schema: re.Pattern[str], invocation: str) -> dict:
@@ -1668,6 +1759,103 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                    "No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
                    if run.verb == "compile" else "No verified node results for this invocation. Check the dbt target and selection.")
         return DbtRunResult(code, message=f"{failure} {message}" if failure else message)
+
+
+def _freshness_reason(status: str) -> str:
+    if status == "warn":
+        return "Freshness warning threshold exceeded."
+    if status == "error":
+        return "Freshness error threshold exceeded."
+    if status == "runtime error":
+        return "Source freshness check could not run."
+    return ""
+
+
+def _source_freshness_result(run: DbtRun, before: _Before, code: int, events: _Events) -> DbtRunResult:
+    failure = events.failure() if code else ""
+    if not events.invocation or events.conflict:
+        return DbtRunResult(code, message=failure or "dbt did not identify this invocation; no results can be verified.")
+    try:
+        project = DbtFiles(run.root)
+        sources_path = run.artifact_dir / "sources.json"
+        parsed = _read_current(sources_path, parse=True)
+        if parsed is None:
+            raise ValueError
+        sources_stamp, payload = parsed
+        if payload is None or (before.sources is not None and sources_stamp[-1] == before.sources[0][-1]):
+            raise ValueError
+        _metadata(payload, _SOURCES_SCHEMA, events.invocation)
+        entries = payload.get("results")
+        if not isinstance(entries, list):
+            raise ValueError
+        # Optional manifest enriches source YAML file paths and row anchors when present.
+        manifest_entry = _read_current(run.artifact_dir / "manifest.json", parse=True)
+        manifest = manifest_entry[1] if manifest_entry is not None else None
+        nodes: list[DbtNodeResult] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError
+            uid = entry.get("unique_id")
+            status = entry.get("status")
+            if (not isinstance(uid, str) or not _NODE_ID.fullmatch(uid) or uid in seen
+                    or not isinstance(status, str) or status not in _FRESHNESS_STATUSES):
+                raise ValueError
+            seen.add(uid)
+            rel_path = ""
+            row_anchor: int | None = None
+            rev = ""
+            if isinstance(manifest, dict):
+                src = _object(manifest.get("sources")).get(uid)
+                if isinstance(src, dict):
+                    raw_path = src.get("original_file_path")
+                    if isinstance(raw_path, str) and raw_path:
+                        try:
+                            rel_path = project.editable_path(raw_path.replace("\\", "/")).relative_to(project.root).as_posix()
+                            source_doc = project.read(rel_path)
+                            rev = source_doc.revision
+                            try:
+                                yaml_node = yaml.compose(source_doc.text, Loader=yaml.BaseLoader)
+                            except (yaml.YAMLError, RecursionError):
+                                yaml_node = None
+                            if yaml_node is not None:
+                                row_anchor = _node_anchor(yaml_node, manifest, src)
+                        except DbtError:
+                            rel_path = ""
+            nodes.append(DbtNodeResult(
+                unique_id=uid,
+                status=status,
+                reason=_freshness_reason(status),
+                path=rel_path,
+                row=row_anchor,
+                source_revision=rev,
+                execution_time=dbt_execution_time(entry.get("execution_time")),
+            ))
+        if not _unchanged(sources_path, sources_stamp[:-1]):
+            raise ValueError
+        report = tuple(nodes)
+        if not report:
+            msg = failure or "dbt source freshness returned no source results. Check source freshness configuration."
+        elif code:
+            msg = failure or f"dbt source freshness failed · {len(report):,} source result{'s' if len(report) != 1 else ''}."
+        else:
+            msg = f"dbt source freshness completed · {len(report):,} source result{'s' if len(report) != 1 else ''}."
+        return DbtRunResult(code, nodes=report, message=msg, invocation_id=events.invocation)
+    except DbtError as exc:
+        return DbtRunResult(code, message=str(exc))
+    except (ValueError, OSError, RecursionError):
+        msg = "No verified source freshness results for this invocation. Check sources.yml freshness config and target."
+        return DbtRunResult(code, message=f"{failure} {msg}" if failure else msg)
+
+
+def _run_operation_result(run: DbtRun, before: _Before, code: int, events: _Events) -> DbtRunResult:
+    failure = events.failure() if code else ""
+    if not events.invocation or events.conflict:
+        return DbtRunResult(code, message=failure or "dbt did not identify this invocation; no results can be verified.")
+    if code:
+        return DbtRunResult(code, message=failure or "dbt run-operation failed. Check the macro name, arguments, and target.",
+                            invocation_id=events.invocation)
+    return DbtRunResult(0, message="dbt run-operation completed.", invocation_id=events.invocation)
 
 
 def _lookup(manifest: dict, key: str) -> dict:
@@ -2023,3 +2211,80 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
         return replace(run, verb=command, selector=" ".join(selectors), selected_ids=tuple(selected))
     except (KeyError, TypeError, ValueError):
         raise DbtError("Cannot identify every exact model in the fresh parse manifest; nothing was executed.") from None
+
+
+_INCREMENTAL_CONFIG_RE = re.compile(
+    r"""materialized\s*=\s*['"]incremental['"]""",
+    re.IGNORECASE,
+)
+
+
+def _is_incremental_resource(index: Any, resource: Any) -> bool:
+    """Offline check whether an indexed model declares materialized='incremental'."""
+    if getattr(resource, "kind", "") != "model":
+        return False
+    materialized = str(getattr(resource, "materialized", "") or "").strip().lower()
+    if materialized == "incremental":
+        return True
+    path = getattr(resource, "path", "")
+    if path and path.lower().endswith(".sql"):
+        try:
+            text = index.read(path)
+        except Exception:
+            text = ""
+        if text and _INCREMENTAL_CONFIG_RE.search(text):
+            return True
+    return False
+
+
+def full_refresh_incremental_blast_radius(
+    index: Any,
+    *,
+    select: str = "",
+    model_path: str = "",
+    include_upstream: bool = False,
+) -> tuple[str, ...]:
+    """Identify incremental models (especially upstream ancestors) caught in a ``--full-refresh`` selection."""
+    if index is None:
+        return ()
+    resources = getattr(index, "resources", None)
+    if not resources:
+        return ()
+    caught: list[str] = []
+    seen: set[str] = set()
+
+    def _record_ancestors(target_key: str, *, include_self: bool = False) -> None:
+        if include_self and target_key in resources:
+            res = resources[target_key]
+            if _is_incremental_resource(index, res) and res.name not in seen:
+                seen.add(res.name)
+                caught.append(res.name)
+        for dep in index.dependencies(target_key, direction="upstream", transitive=True):
+            if _is_incremental_resource(index, dep) and dep.name not in seen:
+                seen.add(dep.name)
+                caught.append(dep.name)
+
+    if model_path and include_upstream:
+        norm = model_path.replace("\\", "/").lstrip("./")
+        for key, res in resources.items():
+            if res.kind == "model" and res.path == norm:
+                _record_ancestors(key)
+
+    for raw_token in select.split():
+        token = raw_token.strip()
+        if not token:
+            continue
+        has_up = token.startswith("+") or token.startswith("@") or bool(re.match(r"^\d+\+", token))
+        has_down = token.endswith("+") or token.startswith("@") or bool(re.search(r"\+\d+$", token))
+        if not has_up and not include_upstream:
+            continue
+        core = re.sub(r"^(?:@|\d*\+)", "", token)
+        core = re.sub(r"\+\d*$", "", core)
+        core = core.removeprefix("path:")
+        for key, res in resources.items():
+            if res.kind != "model":
+                continue
+            if res.name == core or res.path == core or key == core:
+                _record_ancestors(key, include_self=has_down and has_up)
+
+    return tuple(caught)

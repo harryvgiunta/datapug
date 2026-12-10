@@ -275,9 +275,9 @@ def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path)
             # Sources & Impact tab lists modified source raw.payments and deleted stg_legacy!
             impact_body = str(popup.query_one("#lineage-diff-impact-body", Static).content)
             assert "raw.payments" in impact_body and "stg_legacy" in impact_body
-            await pilot.click("#lineage-diff-close")
+            await pilot.press('escape')
             await pilot.pause()
-            assert not popup.display
+            assert not popup.display and app.lineage.visible and app.lineage.canvas.view.has_focus
 
             # One-click dbt Build Selector modal!
             await pilot.click("#lineage-build-selector")
@@ -376,7 +376,23 @@ def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in
             show_viewer = app.query_one("#lineage-show-code")
             show_rendered = "\n".join(_rendered_lines(show_viewer))
             assert "legacy_flag" in show_rendered and "net_amount" in show_rendered
-            app.lineage.close_show()
+            assert await pilot.click('#lineage-show-diffs')
+            popup = app.query_one(LineageDiffPopup)
+            assert popup.is_on_screen and popup.node_key == stg_key and popup.has_focus
+            diff_text = str(popup.query_one('#unified-diff-content', Static).content)
+            assert 'legacy_flag' in diff_text and 'net_amount' in diff_text
+
+            # A nested modal closes first, then Diffs returns to Show, then to the graph.
+            assert await pilot.click('#lineage-diff-build')
+            assert isinstance(app.screen, DbtBuildSelectorScreen)
+            await pilot.press('escape')
+            assert not app._modal_open() and popup.display and app.lineage.visible
+            assert await pilot.click('#lineage-dag', offset=(0, 0))
+            assert app.lineage.canvas.view.has_focus and popup.display and app.lineage.code_popup.display
+            await pilot.press('escape')
+            assert not popup.display and app.lineage.code_popup.display and show_viewer.has_focus
+            await pilot.press('escape')
+            assert not app.lineage.code_popup.display and app.lineage.visible and app.lineage.canvas.view.has_focus
 
             # 4) Revert Git Hunk restores HEAD and clears the diff + Lineage modified badge!
             app.lineage.edit_node(stg_key)
@@ -584,5 +600,268 @@ def test_missing_git_executable_notifies_user_clearly(tmp_path, monkeypatch):
             await pilot.click("#init-git-cancel")
 
     asyncio.run(scenario())
+
+
+def test_git_diff_debounces_while_typing_like_problems(tmp_path):
+    """Typing a burst of keystrokes must not recompute/apply inline git diffs per keystroke."""
+    from datapug.tui import dbt_authoring
+
+    repo = _make_dbt_repo(tmp_path / "shop")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(140, 40)) as pilot:
+            assert app.diff_controller._DRAFT_DIFF_DELAY == dbt_authoring._DELAY
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None
+            calls = []
+            orig_update = mgr.update_live_draft
+
+            def counted_update(path, live_text, head_text):
+                calls.append(live_text)
+                return orig_update(path, live_text, head_text)
+
+            mgr.update_live_draft = counted_update
+
+            editor = app.editor
+            editor.focus()
+            editor.move_cursor((0, 0))
+            # Type a burst of characters without pausing past the debounce window.
+            for ch in ("-", "-", " ", "n", "o", "t", "e"):
+                editor._replace_via_keyboard(ch, editor.cursor_location, editor.cursor_location)
+                await pilot.pause()
+                assert calls == []
+                assert editor._inline_diff is None
+                assert app.diff_controller._draft_timer is not None
+
+            # Triggering background workspace autosave while the diff debounce timer is
+            # pending must not synchronously recompute or cut the diff debounce short.
+            editor._replace_via_keyboard("!", editor.cursor_location, editor.cursor_location)
+            await pilot.pause()
+            app._flush_workspace(background=True)
+            await pilot.pause()
+            assert calls == []
+            assert editor._inline_diff is None
+            assert app.diff_controller._draft_timer is not None
+
+            # Once typing pauses past the debounce delay, the diff updates cleanly once.
+            async with asyncio.timeout(3):
+                while not calls or editor._inline_diff is None:
+                    await pilot.pause(0.05)
+                    await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(calls) == 1
+            assert calls[0].startswith("-- note!select")
+            assert editor._inline_diff is not None
+            assert app.query_one(UnifiedDiffBar).display
+
+    asyncio.run(scenario())
+
+
+def test_toolbar_git_diff_toggle_swaps_diffs_on_and_off_and_stays_synced(tmp_path):
+    """The toolbar Diff On/Off toggle matches the View toggle and stays synced across actions."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    stg = repo / "models" / "staging" / "stg_orders.sql"
+    stg.write_text(stg.read_text(encoding="utf-8").replace("legacy_flag", "new_flag"), encoding="utf-8", newline="\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(145, 42)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+
+            toggle = app.query_one("#git-diff-controls")
+            on_btn = app.query_one("#git-diff-on", Button)
+            off_btn = app.query_one("#git-diff-off", Button)
+            view_controls = app.query_one("#dbt-view-controls")
+            bar = app.query_one(UnifiedDiffBar)
+
+            assert toggle.display and toggle.is_on_screen
+            assert toggle.region.y == view_controls.region.y and view_controls.region.right <= toggle.region.x
+            assert on_btn.has_class("selected") and not off_btn.has_class("selected")
+            assert "Alt+Shift+G" in str(on_btn.tooltip) and "Alt+Shift+G" in str(off_btn.tooltip)
+            assert bar.display and "legacy_flag" in "\n".join(_rendered_lines(app.editor))
+
+            # Clicking Off hides inline diffs and the diff bar and returns focus to the editor.
+            assert await pilot.click(off_btn)
+            await pilot.pause(0.1)
+            assert app.editor.has_focus
+            assert off_btn.has_class("selected") and not on_btn.has_class("selected")
+            assert not bar.display and app.editor._inline_diff is None
+            assert "legacy_flag" not in "\n".join(_rendered_lines(app.editor))
+
+            # Typing while diff is Off does not re-enable diffs after the debounce interval.
+            app.editor.move_cursor((0, 0))
+            await pilot.press("-")
+            await pilot.pause(0.5)
+            await app.workers.wait_for_complete()
+            assert not bar.display and app.editor._inline_diff is None
+            assert off_btn.has_class("selected")
+
+            # Clicking On restores diffs including edits made while off.
+            assert await pilot.click(on_btn)
+            await pilot.pause(0.15)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert app.editor.has_focus
+            assert on_btn.has_class("selected") and not off_btn.has_class("selected")
+            assert bar.display and app.editor._inline_diff is not None
+            rendered = "\n".join(_rendered_lines(app.editor))
+            assert "legacy_flag" in rendered and "-select" in rendered
+
+            # Shortcut Alt+Shift+G stays in sync with the toolbar toggle.
+            await pilot.press("alt+shift+g")
+            await pilot.pause(0.1)
+            assert off_btn.has_class("selected") and not on_btn.has_class("selected") and not bar.display
+            await pilot.press("alt+shift+g")
+            await pilot.pause(0.15)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert on_btn.has_class("selected") and not off_btn.has_class("selected") and bar.display
+
+            # Keyboard left/right navigation works between segments just like View.
+            on_btn.focus()
+            await pilot.press("right")
+            assert off_btn.has_focus
+            await pilot.press("left")
+            assert on_btn.has_focus
+
+            # Unlinked scratch page hides the toggle; returning to the dbt file restores it.
+            linked_page = app._document_identity
+            app.action_new_query()
+            await pilot.pause(0.1)
+            assert not toggle.display
+            app.open_page(linked_page)
+            await pilot.pause(0.15)
+            await app.workers.wait_for_complete()
+            assert toggle.display and on_btn.has_class("selected")
+
+    asyncio.run(scenario())
+
+
+def test_adding_newlines_in_git_diff_keeps_cursor_inside_editor_viewport(tmp_path):
+    """Adding new lines at the bottom or inside a git diff must never scroll the cursor past the bottom."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = repo / "models" / "staging" / "stg_orders.sql"
+    lines = [f"  col_{i}," for i in range(1, 22)]
+    model.write_text("select\n" + "\n".join(lines) + "\nfrom {{ source('raw', 'orders') }}\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "multiline model")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.35)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+
+            ed = app.editor
+            ed.focus()
+            assert not app.query_one(UnifiedDiffBar).display
+
+            def assert_cursor_visible(context: str) -> tuple[int, int, int]:
+                cy = ed.wrapped_document.location_to_offset(ed.cursor_location).y
+                sy = ed.scroll_offset.y
+                sh = ed.scrollable_content_region.height
+                assert sy <= cy < sy + sh, (
+                    f"{context}: cursor visual row {cy} outside visible [{sy}, {sy + sh}) "
+                    f"(cursor={ed.cursor_location}, max_scroll_y={ed.max_scroll_y})"
+                )
+                return cy, sy, sh
+
+            # 1) Add new lines repeatedly at the bottom of the file, including the very first edit
+            #    that causes UnifiedDiffBar to appear and shrink the editor viewport.
+            ed.move_cursor((ed.document.line_count - 1, len(ed.document[-1])))
+            await pilot.pause(0.1)
+            assert_cursor_visible("before first enter")
+            for step in range(4):
+                await pilot.press("enter")
+                assert_cursor_visible(f"immediately after enter #{step + 1}")
+                await pilot.pause(0.42)
+                await app.workers.wait_for_complete()
+                await pilot.pause(0.1)
+                assert_cursor_visible(f"after debounced diff #{step + 1}")
+            assert app.query_one(UnifiedDiffBar).display
+
+            # 2) Split an existing line at the bottom visible row (creating a removed ghost line above cursor).
+            sh = ed.scrollable_content_region.height
+            ed.scroll_to(y=0, animate=False, immediate=True, force=True)
+            bottom_row = sh - 1
+            ed.move_cursor((bottom_row, 4))
+            await pilot.pause(0.1)
+            assert_cursor_visible("before splitting bottom visible row")
+            await pilot.press("enter")
+            assert_cursor_visible("immediately after splitting bottom visible row")
+            await pilot.pause(0.42)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert_cursor_visible("after debounced diff on split bottom row")
+
+            # 3) Toggling Diff Off then back On with cursor at bottom row keeps cursor visible when bar reappears.
+            ed.move_cursor((ed.document.line_count - 1, len(ed.document[-1])))
+            await pilot.pause(0.05)
+            assert await pilot.click("#git-diff-off")
+            await pilot.pause(0.1)
+            ed.move_cursor((ed.document.line_count - 1, len(ed.document[-1])))
+            await pilot.press("enter")
+            assert_cursor_visible("after enter with diff off")
+            assert await pilot.click("#git-diff-on")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert_cursor_visible("after toggling diff back on at bottom row")
+
+    asyncio.run(scenario())
+
+
+def test_editing_below_multiline_diff_ghosts_does_not_jump_viewport(tmp_path):
+    """Pressing Enter below a block of removed diff ghosts keeps the screen anchored cleanly."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = repo / "models" / "staging" / "stg_orders.sql"
+    orig = [f"select {i} as col_{i}," for i in range(1, 26)]
+    model.write_text("\n".join(orig) + "\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "25 lines")
+    modified = [f"select {i * 10} as new_col_{i}," if i <= 10 else f"select {i} as col_{i}," for i in range(1, 26)]
+    model.write_text("\n".join(modified) + "\n", encoding="utf-8", newline="\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            await pilot.pause(0.4)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.15)
+
+            ed = app.editor
+            ed.focus()
+            ed.scroll_to(y=12, animate=False, immediate=True, force=True)
+            ed.move_cursor((8, 5))
+            await pilot.pause(0.1)
+            before_screen_row = ed.wrapped_document.location_to_offset(ed.cursor_location).y - ed.scroll_offset.y
+
+            await pilot.press("enter")
+            immed_screen_row = ed.wrapped_document.location_to_offset(ed.cursor_location).y - ed.scroll_offset.y
+            assert immed_screen_row == before_screen_row + 1
+
+            await pilot.pause(0.45)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.15)
+            after_cy = ed.wrapped_document.location_to_offset(ed.cursor_location).y
+            after_sy = ed.scroll_offset.y
+            after_screen_row = after_cy - after_sy
+            assert after_screen_row == before_screen_row + 1
+            assert after_sy <= after_cy < after_sy + ed.scrollable_content_region.height
+
+    asyncio.run(scenario())
+
 
 

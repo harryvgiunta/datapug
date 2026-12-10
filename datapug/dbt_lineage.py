@@ -7,16 +7,25 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain, islice
 import re
 from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal
 
 from datapug.dbt import DbtError
-from datapug.dbt_analysis import DbtAnalysis
+from datapug.dbt_analysis import DbtAnalysis, RowInfluence
 from datapug.dbt_index import DbtIndex, DbtResource, DbtTest
 from datapug.sql import relation_parts
+
+EvidenceSource = Literal[
+    'draft', 'saved_sql', 'yaml', 'manifest', 'catalog',
+    'dynamic_jinja', 'analysis_limit', 'unresolved',
+]
+
+if TYPE_CHECKING:
+    from datapug.dbt_run import DbtRun, DbtTargetSettings, IndirectSelection
 
 _STRUCTURAL_KINDS = frozenset({
     'model', 'source', 'seed', 'snapshot', 'exposure', 'metric', 'semantic_model', 'analysis',
@@ -88,6 +97,30 @@ class ColumnEdge:
 class ColumnTrace:
     columns: frozenset[tuple[str, str]]
     edges: tuple[ColumnEdge, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeEvidence:
+    """Per-node provenance and completeness explanation for lineage transparency."""
+
+    key: str
+    sources: tuple[EvidenceSource, ...]
+    complete: bool
+    reasons: tuple[str, ...] = ()
+    dynamic_constructs: tuple[str, ...] = ()
+    unresolved_refs: tuple[str, ...] = ()
+    coverage_note: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class EdgeEvidence:
+    """Per-edge provenance showing where a dependency edge came from."""
+
+    source_key: str
+    target_key: str
+    source: EvidenceSource
+    detail: str
+    column_provenance: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +407,177 @@ class LineageGraph:
                 aliases[resource.relation].add(resource.key)
         self._aliases = {alias: frozenset(keys) for alias, keys in aliases.items()}
 
+        # Build per-node & per-edge provenance evidence and separate row/filter influences
+        # (never mixing row/filter influences into value-origin column_edges).
+        row_inf: dict[str, tuple[RowInfluence, ...]] = {}
+        for key, result in analyses.items():
+            if key in resources and result.row_influences:
+                row_inf[key] = result.row_influences
+        self.row_influences: Mapping[str, tuple[RowInfluence, ...]] = MappingProxyType(row_inf)
+
+        node_ev: dict[str, NodeEvidence] = {}
+        for key, node in chain(self.nodes.items(), self.test_nodes.items()):
+            res = index.resources.get(key)
+            sources_list: list[EvidenceSource] = []
+            reasons: list[str] = []
+            dynamic_constructs: tuple[str, ...] = ()
+            unresolved_refs: list[str] = []
+            coverage_note = ''
+            is_complete = True
+
+            if res is None:
+                sources_list.append('catalog')
+                reasons.append('Inferred from catalog/physical relation referenced in SQL.')
+            else:
+                if node.path:
+                    if node.dirty:
+                        sources_list.append('draft')
+                        reasons.append(f'Read from current unsaved/modified draft ({node.path}).')
+                    elif node.path.lower().endswith('.sql'):
+                        sources_list.append('saved_sql')
+                        reasons.append(f'Read from saved SQL file ({node.path}).')
+                    elif node.path.lower().endswith(('.yml', '.yaml')):
+                        sources_list.append('yaml')
+                        reasons.append(f'Declared in YAML ({node.path}).')
+                else:
+                    sources_list.append('manifest')
+                    reasons.append('Indexed from dbt manifest/artifact metadata (no local authored file).')
+                if res.properties_path:
+                    if 'yaml' not in sources_list:
+                        sources_list.append('yaml')
+                    reasons.append(f'Properties/columns enriched from YAML ({res.properties_path}).')
+                if res.artifact_relation and 'manifest' not in sources_list:
+                    sources_list.append('manifest')
+
+                for call in index.unresolved.get(key, ()):
+                    unresolved_refs.append(f"{call.kind}({', '.join(repr(a) for a in call.args)})" if call.args else f"{call.kind}(...)")
+                if unresolved_refs:
+                    sources_list.append('unresolved')
+                    is_complete = False
+                    reasons.append('Unresolved references: ' + ', '.join(unresolved_refs[:8]))
+
+                analysis = analyses.get(key)
+                if analysis is not None:
+                    coverage_note = analysis.coverage_note
+                    dynamic_constructs = analysis.dynamic_jinja_constructs
+                    if dynamic_constructs:
+                        sources_list.append('dynamic_jinja')
+                        is_complete = False
+                        reasons.append(
+                            'Unresolved or partial column lineage due to dynamic Jinja: '
+                            + ', '.join(dynamic_constructs)
+                        )
+                    if not analysis.complete:
+                        is_complete = False
+                        if coverage_note:
+                            reasons.append(coverage_note)
+                        elif not dynamic_constructs:
+                            reasons.append('Static SQL analysis is partial (e.g. wildcard/unresolved input schema).')
+                elif node.path.lower().endswith('.sql') and node.kind in {'model', 'snapshot', 'analysis'}:
+                    try:
+                        raw_sql = index.read(node.path)
+                    except (DbtError, OSError):
+                        raw_sql = ''
+                    if raw_sql:
+                        from datapug.dbt_analysis import _detect_dynamic_jinja_constructs
+                        dynamic_constructs = _detect_dynamic_jinja_constructs(raw_sql)
+                        if dynamic_constructs:
+                            sources_list.append('dynamic_jinja')
+                            reasons.append(
+                                'Unresolved or partial column lineage due to dynamic Jinja: '
+                                + ', '.join(dynamic_constructs)
+                            )
+                    sources_list.append('analysis_limit')
+                    is_complete = False
+                    reasons.append('Column lineage not analyzed for this node yet (bounded neighborhood limit; focus node to analyze).')
+
+            node_ev[key] = NodeEvidence(
+                key=key,
+                sources=tuple(dict.fromkeys(sources_list)) or ('manifest',),
+                complete=is_complete,
+                reasons=tuple(reasons),
+                dynamic_constructs=dynamic_constructs,
+                unresolved_refs=tuple(unresolved_refs),
+                coverage_note=coverage_note,
+            )
+        self.node_evidence: Mapping[str, NodeEvidence] = MappingProxyType(node_ev)
+
+        cols_by_edge: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for cedge in self.column_edges:
+            cols_by_edge[(cedge.source_model, cedge.target_model)].append(
+                f'{cedge.source_col} -> {cedge.target_col} ({cedge.transformation or "passthrough"})'
+            )
+        edge_ev: dict[tuple[str, str], EdgeEvidence] = {}
+        for source_key, target_key in self.model_edges:
+            t_node = self.nodes.get(target_key)
+            t_res = index.resources.get(target_key)
+            if source_key not in index.resources:
+                src_kind: EvidenceSource = 'catalog'
+                detail = 'Physical table origin detected from analyzed SQL.'
+            elif t_node is not None and t_node.dirty:
+                src_kind = 'draft'
+                detail = f'ref()/source() call in current draft ({t_node.path}).'
+            elif t_res is not None and t_res.path.lower().endswith(('.yml', '.yaml')):
+                src_kind = 'yaml'
+                detail = f'YAML depends_on declaration in {t_res.path}.'
+            elif t_res is not None and t_res.path:
+                src_kind = 'saved_sql'
+                detail = f'Static ref()/source() call in saved file ({t_res.path}).'
+            else:
+                src_kind = 'manifest'
+                detail = 'Dependency edge loaded from dbt manifest.json.'
+            edge_ev[(source_key, target_key)] = EdgeEvidence(
+                source_key=source_key,
+                target_key=target_key,
+                source=src_kind,
+                detail=detail,
+                column_provenance=tuple(cols_by_edge.get((source_key, target_key), ())[:32]),
+            )
+        self.edge_evidence: Mapping[tuple[str, str], EdgeEvidence] = MappingProxyType(edge_ev)
+
+    def explain_node(self, key: str) -> str:
+        """Human-readable provenance and gap explanation for one lineage node."""
+        node = self.node(key)
+        ev = self.node_evidence.get(key)
+        lines = [f'{node.display_name} ({node.kind} · {layer_badge(node.layer)})']
+        if ev is None:
+            lines.append('Provenance: unknown')
+            return '\n'.join(lines)
+        lines.append('Evidence sources: ' + ', '.join(ev.sources))
+        lines.append('Column lineage status: ' + ('Complete' if ev.complete else 'Partial / Unresolved gaps'))
+        for reason in ev.reasons:
+            lines.append(f'  • {reason}')
+        infs = self.row_influences.get(key, ())
+        if infs:
+            lines.append('Row / Filter / Grain influences (separate from value-origin column edges):')
+            for inf in infs:
+                flag = ' [FANOUT RISK]' if inf.fanout_risk else ''
+                lines.append(f'  • [{inf.kind.upper()}]{flag} {inf.detail}')
+        return '\n'.join(lines)
+
+    def explain_edge(self, source_key: str, target_key: str) -> str:
+        """Human-readable provenance explanation for one dependency edge."""
+        ev = self.edge_evidence.get((source_key, target_key))
+        src_name = self.node(source_key).display_name if source_key in self._node_keys else source_key
+        dst_name = self.node(target_key).display_name if target_key in self._node_keys else target_key
+        if ev is None:
+            return f'{src_name} → {dst_name}: no indexed edge evidence.'
+        lines = [
+            f'{src_name} → {dst_name}',
+            f'Source: {ev.source} · {ev.detail}',
+        ]
+        if ev.column_provenance:
+            lines.append(f'Column origins ({len(ev.column_provenance)}):')
+            for item in ev.column_provenance[:20]:
+                lines.append(f'  • {item}')
+        else:
+            t_ev = self.node_evidence.get(target_key)
+            if t_ev and 'dynamic_jinja' in t_ev.sources:
+                lines.append('No static column hops: unresolved due to dynamic Jinja in target model.')
+            else:
+                lines.append('No indexed column hops recorded for this edge.')
+        return '\n'.join(lines)
+
     def node(self, key: str) -> LineageNode:
         """Look up a structural or explicitly selected test node by exact key."""
         return self.nodes[key] if key in self.nodes else self.test_nodes[key]
@@ -454,3 +658,313 @@ class LineageGraph:
                         visited.add(neighbor)
                         pending.append(neighbor)
         return ColumnTrace(frozenset(columns), tuple(self.column_edges[position] for position in sorted(positions)))
+
+
+@dataclass(frozen=True, slots=True)
+class GraphSelectionSpec:
+    """User-authored execution scope intent over the lineage graph.
+
+    This intent is NEVER evaluated by an approximate local selector engine; on
+    explicit user action it is compiled to dbt CLI arguments and resolved via
+    authoritative ``dbt ls`` (``DbtRun.list_nodes``).
+    """
+
+    selected_keys: tuple[str, ...] = ()
+    named_selector: str = ''
+    include_changed: bool = False
+    include_failed: bool = False
+    exclude_selectors: tuple[str, ...] = ()
+    upstream: bool = False
+    downstream: bool = False
+    indirect_selection: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GraphSelectionScope:
+    """Authoritative execution scope resolved from ``dbt ls``."""
+
+    verb: str
+    cli_select: str
+    cli_exclude: str
+    named_selector: str
+    indirect_selection: str | None
+    selected_unique_ids: tuple[str, ...]
+    excluded_unique_ids: tuple[str, ...]
+    indirect_test_ids: tuple[str, ...]
+    selected_keys: frozenset[str]
+    excluded_keys: frozenset[str]
+    indirect_test_keys: frozenset[str]
+    total_selected: int
+    warnings: tuple[str, ...] = ()
+
+
+def node_dbt_selector(graph: LineageGraph, key: str) -> str | None:
+    """Build an exact, literal dbt CLI selector token for one graph node."""
+    from datapug.dbt_run import _selector_literal
+
+    if key not in graph.nodes and key not in graph.test_nodes:
+        return None
+    node = graph.node(key)
+    resource = graph.index.resources.get(key)
+    if node.kind in {'model', 'seed', 'snapshot'}:
+        if node.path and _selector_literal(node.path):
+            return f'path:{node.path}'
+        if resource is not None and _selector_literal(resource.name):
+            return resource.name
+        return None
+    if node.kind == 'source' and resource is not None and resource.source and resource.name:
+        if all(_selector_literal(p) and ':' not in p and '+' not in p for p in (resource.source, resource.name)):
+            return f'source:{resource.source}.{resource.name}'
+        return None
+    if node.kind == 'exposure' and resource is not None and _selector_literal(resource.name):
+        return f'exposure:{resource.name}'
+    if node.kind == 'test':
+        if node.path and node.path.lower().endswith('.sql') and _selector_literal(node.path):
+            return f'path:{node.path}'
+        if resource is not None and _selector_literal(resource.name) and ' ' not in resource.name:
+            return resource.name
+        # Locally indexed YAML generic test: intersect owner selector and test_name:<type>.
+        owner_keys = graph.index.upstream.get(key, ())
+        test_obj = next((t for owner in owner_keys for t in graph.index.tests.get(owner, ()) if t.key == key), None)
+        if test_obj is not None and owner_keys:
+            owner_sel = node_dbt_selector(graph, owner_keys[0])
+            tname = test_obj.type.rsplit('.', 1)[-1]
+            if owner_sel and _selector_literal(tname):
+                return f'{owner_sel},test_name:{tname}'
+        return None
+    if node.kind == 'unit_test' and resource is not None:
+        parts = ['test_type:unit']
+        if node.path and _selector_literal(node.path):
+            parts.append(f'path:{node.path}')
+        if _selector_literal(resource.name):
+            parts.append(resource.name)
+            return ','.join(parts)
+        return None
+    return None
+
+
+def build_selection_expressions(
+    graph: LineageGraph,
+    spec: GraphSelectionSpec,
+    *,
+    changed_keys: Collection[str] = (),
+    failed_keys: Collection[str] = (),
+) -> tuple[str, str, tuple[str, ...]]:
+    """Translate ``GraphSelectionSpec`` into ``(select_expr, exclude_expr, warnings)``."""
+    warnings: list[str] = []
+    named = spec.named_selector.strip()
+
+    exclude_tokens: list[str] = []
+    seen_exclude: set[str] = set()
+    for raw in spec.exclude_selectors:
+        item = raw.strip()
+        if not item:
+            continue
+        if item in graph.nodes or item in graph.test_nodes:
+            token = node_dbt_selector(graph, item)
+            if not token:
+                warnings.append(f'Could not build literal exclude token for {item}.')
+                continue
+        else:
+            token = item
+        for part in token.split():
+            if part not in seen_exclude:
+                seen_exclude.add(part)
+                exclude_tokens.append(part)
+    exclude_expr = ' '.join(exclude_tokens)
+
+    if named:
+        if spec.selected_keys or spec.include_changed or spec.include_failed:
+            warnings.append(
+                f'Named selector {named!r} takes precedence over manual/filter node picks (dbt CLI cannot combine --selector with --select).'
+            )
+        return '', exclude_expr, tuple(warnings)
+
+    keys: list[str] = []
+    seen_keys: set[str] = set()
+
+    def add_key(k: str) -> None:
+        if k not in seen_keys and (k in graph.nodes or k in graph.test_nodes):
+            seen_keys.add(k)
+            keys.append(k)
+
+    for k in spec.selected_keys:
+        add_key(k)
+    if spec.include_changed:
+        for k in sorted(changed_keys):
+            add_key(k)
+    if spec.include_failed:
+        for k in sorted(failed_keys):
+            add_key(k)
+
+    select_tokens: list[str] = []
+    seen_select: set[str] = set()
+    for k in keys:
+        base = node_dbt_selector(graph, k)
+        if not base:
+            warnings.append(f'Skipped unselectable resource {graph.node(k).display_name}.')
+            continue
+        node = graph.node(k)
+        prefix = '+' if (spec.upstream and node.kind != 'source') else ''
+        suffix = '+' if spec.downstream else ''
+        token = f'{prefix}{base}{suffix}'
+        if token not in seen_select:
+            seen_select.add(token)
+            select_tokens.append(token)
+    return ' '.join(select_tokens), exclude_expr, tuple(warnings)
+
+
+def match_unique_ids_to_graph_keys(graph: LineageGraph, unique_ids: Iterable[str]) -> frozenset[str]:
+    """Map dbt CLI ``unique_id`` strings back to cached graph node/test keys."""
+    matched: set[str] = set()
+    all_keys = graph.nodes.keys() | graph.test_nodes.keys()
+    # Index test nodes by (owner_name, test_type, column) for local YAML test matching.
+    local_test_lookup: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for owner_key, owner_tests in graph.index.tests.items():
+        owner = graph.index.resources.get(owner_key)
+        owner_name = owner.name.casefold() if owner else ''
+        for t in owner_tests:
+            tname = t.type.rsplit('.', 1)[-1].casefold()
+            local_test_lookup[(owner_name, tname, t.column.casefold())].append(t.key)
+
+    for uid in unique_ids:
+        if uid in all_keys:
+            matched.add(uid)
+            continue
+        aliases = graph._aliases.get(uid)
+        if aliases:
+            matched.update(aliases)
+            continue
+        parts = uid.split('.')
+        if len(parts) < 3:
+            continue
+        kind, package = parts[0], parts[1]
+        rest = parts[2:]
+        if kind == 'test':
+            # Strip trailing 10-hex hash on manifest generic tests.
+            raw_name = '.'.join(rest[:-1]) if (len(rest) >= 2 and len(rest[-1]) == 10
+                                               and all(c in '0123456789abcdef' for c in rest[-1])) else '.'.join(rest)
+            for candidate in (f'test.{package}.{raw_name}', raw_name):
+                if candidate in all_keys:
+                    matched.add(candidate)
+                elif cand_aliases := graph._aliases.get(candidate):
+                    matched.update(cand_aliases)
+            # Also match local YAML generic tests whose dbt name is <test_type>_<owner>_<col> (or <test_type>_<owner>).
+            folded = raw_name.casefold()
+            for (owner_name, tname, col), tkeys in local_test_lookup.items():
+                expected = f'{tname}_{owner_name}_{col}' if col else f'{tname}_{owner_name}'
+                if folded == expected or (col and folded.startswith(f'{tname}_{owner_name}_{col}')):
+                    matched.update(k for k in tkeys if k in all_keys)
+        elif kind == 'unit_test' and len(rest) >= 2:
+            unit_name = rest[-1]
+            for cand_key in graph.test_nodes:
+                res = graph.index.resources.get(cand_key)
+                if res and res.kind == 'unit_test' and res.name == unit_name:
+                    matched.add(cand_key)
+        else:
+            # Try kind.package.name (with optional version) or bare name.
+            name = '.'.join(rest)
+            for candidate in (f'{kind}.{package}.{name}', f'{package}.{name}', name):
+                if candidate in all_keys:
+                    matched.add(candidate)
+                    break
+                if cand_aliases := graph._aliases.get(candidate):
+                    if len(cand_aliases) == 1:
+                        matched.update(cand_aliases)
+                        break
+    return frozenset(matched)
+
+
+async def resolve_execution_scope_via_dbt_ls(
+    home: str,
+    settings: DbtTargetSettings,
+    spec: GraphSelectionSpec,
+    graph: LineageGraph,
+    *,
+    verb: Literal['run', 'test', 'build', 'seed', 'snapshot'] = 'build',
+    runtime_path: str = '',
+    vars_override: str = '',
+    changed_keys: Collection[str] = (),
+    failed_keys: Collection[str] = (),
+) -> tuple[GraphSelectionScope, DbtRun]:
+    """Resolve execution scope authoritatively via ``dbt ls`` on explicit user action.
+
+    Computes:
+      - Selected unique IDs (from the exact reviewed ``DbtRun.list_nodes()``)
+      - Excluded unique IDs (diff against ``dbt ls`` without ``--exclude``)
+      - Indirectly selected tests (diff against ``dbt ls --indirect-selection empty``)
+    """
+    from datapug.dbt_run import prepare_dbt_run
+
+    select_expr, exclude_expr, warnings = build_selection_expressions(
+        graph, spec, changed_keys=changed_keys, failed_keys=failed_keys,
+    )
+    named = spec.named_selector.strip()
+    if not named and not select_expr and verb not in {'seed', 'snapshot'}:
+        raise DbtError('Select at least one graph node, filter (changed/failed), or named selector before resolving scope.')
+
+    indirect: IndirectSelection | None = (
+        spec.indirect_selection  # type: ignore[assignment]
+        if spec.indirect_selection in {'eager', 'cautious', 'buildable', 'empty'} and verb in {'test', 'build'}
+        else None
+    )
+    run = prepare_dbt_run(
+        home, '', '', settings, verb,
+        runtime_path=runtime_path,
+        named_selector=named,
+        select=select_expr,
+        exclude=exclude_expr,
+        vars_override=vars_override,
+        indirect_selection=indirect,
+    )
+    selected_ids, total_selected = await run.list_nodes()
+    selected_set = set(selected_ids)
+
+    excluded_ids: tuple[str, ...] = ()
+    if exclude_expr:
+        base_run = prepare_dbt_run(
+            home, '', '', settings, verb,
+            runtime_path=runtime_path,
+            named_selector=named,
+            select=select_expr,
+            exclude='',
+            vars_override=vars_override,
+            indirect_selection=indirect,
+        )
+        base_ids, _ = await base_run.list_nodes()
+        excluded_ids = tuple(uid for uid in base_ids if uid not in selected_set)
+
+    indirect_test_ids: tuple[str, ...] = ()
+    if verb in {'test', 'build'} and indirect != 'empty' and selected_ids:
+        direct_run = prepare_dbt_run(
+            home, '', '', settings, verb,
+            runtime_path=runtime_path,
+            named_selector=named,
+            select=select_expr,
+            exclude=exclude_expr,
+            vars_override=vars_override,
+            indirect_selection='empty',
+        )
+        direct_ids, _ = await direct_run.list_nodes()
+        direct_set = set(direct_ids)
+        indirect_test_ids = tuple(
+            uid for uid in selected_ids
+            if uid not in direct_set and uid.startswith(('test.', 'unit_test.'))
+        )
+
+    scope = GraphSelectionScope(
+        verb=verb,
+        cli_select=select_expr,
+        cli_exclude=exclude_expr,
+        named_selector=named,
+        indirect_selection=indirect,
+        selected_unique_ids=selected_ids,
+        excluded_unique_ids=excluded_ids,
+        indirect_test_ids=indirect_test_ids,
+        selected_keys=match_unique_ids_to_graph_keys(graph, selected_ids),
+        excluded_keys=match_unique_ids_to_graph_keys(graph, excluded_ids),
+        indirect_test_keys=match_unique_ids_to_graph_keys(graph, indirect_test_ids),
+        total_selected=total_selected,
+        warnings=warnings,
+    )
+    return scope, run

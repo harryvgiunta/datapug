@@ -109,7 +109,8 @@ class PendingEdits:
                     and not chat.closed and chat.selected and not chat.validation_error
                     and chat.source_key == ide._workspace_key == ide.session.source_key()
                     and ide.ai_chats._provider_current(chat) and not chat.context.replacement_guard(chat.proposal)
-                    and (target == ide.ai_panel._target_for(chat) or ide._chat_page_current(target)))
+                    and (target == ide.ai_panel._target_for(chat) or ide._chat_page_current(target)
+                         or ide.ai_chats._run_fix_current(chat, ide.ai_panel._target_for(chat))))
 
     def _open_file(self) -> tuple[AIChat, str | None, LinePatch] | None:
         ide = self.ide

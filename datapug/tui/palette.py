@@ -56,6 +56,14 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt run with deps", "run the open model and its upstream dependencies", "dbt-run-with-deps"),
     ("dbt build model", "build and test the open model on the workspace target", "dbt-build"),
     ("dbt test model", "run tests selected by the open model", "dbt-test"),
+    ("dbt run full refresh", "reviewed --full-refresh run on the open model", "dbt-run-full-refresh"),
+    ("dbt build full refresh", "reviewed --full-refresh build on the open model", "dbt-build-full-refresh"),
+    ("dbt seed", "run standalone dbt seed on the workspace target", "dbt-seed"),
+    ("dbt snapshot", "run standalone dbt snapshot on the workspace target", "dbt-snapshot"),
+    ("dbt source freshness", "check source freshness and surface freshness badges", "dbt-source-freshness"),
+    ("dbt run-operation", "invoke a dbt macro with optional --args", "dbt-run-operation"),
+    ("dbt exposures", "browse, filter, validate, edit and build upstream for exposures", "dbt-exposures"),
+    ("dbt new exposure", "create a dbt exposure with exact dependency picker", "dbt-new-exposure"),
     ("dbt compile", "compile the saved model and open side-by-side SQL", "dbt-compile"),
     ("dbt compile project", "compile the project and refresh the workspace target's manifest", "dbt-compile-project"),
     ("dbt preview model", "preview rows on the workspace dbt target", "dbt-preview"),
@@ -74,10 +82,12 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt lineage", "follow upstream and downstream models and columns", "dbt-lineage"),
     ("dbt problems", "review this file's live diagnostics", "dbt-problems"),
     ("dbt references", "find usages of the dbt resource or column at the caret", "dbt-references"),
+    ("dbt search & replace", "search and reviewed replace across project files", "dbt-search"),
     ("dbt rename column", "preview an output-column rename", "dbt-rename-column"),
     ("Query to function", "create a function draft from this document", "query-to-fn"),
     ("Export results", "save selected rows, the buffer or the full query result as CSV", "export-results"),
     ("AI", "chat and review an AI-proposed replacement", "ai"),
+    ("Terminal command…", "stream a command in Runs or suspend DataPug for an interactive shell/task", "run-command"),
     ("Workspace insights", "review local recurring runs and opt-in settings", "dreams"),
     ("History", "show/hide the history pane", "history"),
     ("Pages", "show/hide the query pages pane", "toggle_pages"),
@@ -1058,6 +1068,10 @@ class EditorPane(Vertical):
                 raise SkipAction()  # Allow the modal to close when no suggestions are open.
             self.palette.close()
             return
+        ide = cast("DataPugApp", self.app)
+        if (self.palette.session.completion_keys["completion_toggle"] == "escape"
+                and self.editor is ide.editor and ide.lineage.graph_edit and not self.palette.is_open):
+            raise SkipAction()  # Let the floating editor close after its inner completion popup.
         self.palette.escape()
 
     def action_complete_local(self) -> None:

@@ -1005,6 +1005,13 @@ def _workspace_document(value: object) -> dict:
                 if (not isinstance(prefs, dict) or prefs.keys() - _DBT_PREFERENCE_FIELDS
                         or any(type(choice) is not bool for choice in prefs.values())):
                     raise ValueError("invalid workspace dbt preferences")
+            if "trusted_tasks" in workspace:
+                workspace_fields.add("trusted_tasks")
+                trusted = workspace["trusted_tasks"]
+                if (not isinstance(trusted, list) or len(trusted) > 128
+                        or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in trusted)
+                        or len(trusted) != len(set(trusted))):
+                    raise ValueError("invalid workspace trusted tasks")
         _record(workspace, workspace_fields, "source workspace")
         _text(workspace["dbt_project_dir"], "dbt project directory")
         _text(workspace["dbt_profiles_path"], "dbt profiles path")

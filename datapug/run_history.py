@@ -49,12 +49,21 @@ class RunRecord:
     nodes: dict[str, RunNode] = field(default_factory=dict)
     file: str = ""
     reported_rows: int | None = None
+    kind: str = "dbt"  # In-memory only: "dbt" persists to dbt-runs.json, "command" stays session-only.
 
     def add_message(self, text: str) -> bool:
         if not text or text in self.messages:
             return False
         self.messages.append(text)
         self.messages = _bounded_messages(self.messages)
+        return True
+
+    def add_command_line(self, text: str) -> bool:
+        """Append one sanitized output line to an in-memory terminal command record."""
+        if len(self.messages) >= 500:
+            self.messages = [*self.messages[-499:], text]
+        else:
+            self.messages.append(text)
         return True
 
 
@@ -73,6 +82,9 @@ _TARGET_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
 _TARGET = re.compile(rf"{_TARGET_PART}(?: / {_TARGET_PART})?")
 _LABELS = {"dbt run", "Run", "Build", "Test", "Build & test", "Test file", "Run model", "Build model", "Test model",
            "Run selection", "Build selection", "Test selection", "Run unit test",
+           "Seed", "Seed selection", "Snapshot", "Snapshot selection", "Source freshness", "Run operation",
+           "Run model (full refresh)", "Build model (full refresh)", "Run selection (full refresh)",
+           "Build selection (full refresh)", "Seed selection (full refresh)",
            "AI dbt run", "AI dbt build", "AI dbt compile", "AI dbt test", "AI dbt debug"}
 _TERMINAL = {"success", "failed", "cancelled"}
 _NODE_STATES = {"success", "pass", "warn", "fail", "error", "runtime error", "skipped", "partial success", "no-op",
@@ -97,6 +109,9 @@ _REASONS = {
     "Review the test definition and its configured failure thresholds.",
     "Not executed. Check upstream failures and the selection.",
     "Only part of the node succeeded. Review the node and its dependencies before rerunning.",
+    "Freshness warning threshold exceeded.",
+    "Freshness error threshold exceeded.",
+    "Source freshness check could not run.",
 } | {f"SQL syntax error near {token}. Check that clause and the expression immediately before it."
      for token in ("SELECT", "FROM", "WHERE", "JOIN", "ON", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WITH", "AS")}
 _MESSAGES = _REASONS | {
@@ -115,12 +130,19 @@ _MESSAGES = _REASONS | {
     "The dbt workspace or target changed; nothing was executed.",
     "The selected file or run configuration changed; nothing was executed.",
     "PROTECTED: dbt target blocked; nothing was executed.",
+    "dbt source freshness returned no source results. Check source freshness configuration.",
+    "No verified source freshness results for this invocation. Check sources.yml freshness config and target.",
+    "dbt run-operation completed.",
+    "dbt run-operation failed. Check the macro name, arguments, and target.",
 }
 _COUNT = r"(?:0|[1-9][0-9]{0,2}(?:,[0-9]{3}){0,3})"
 _REASON_COUNT = re.compile(rf"{_COUNT} failures? reported\. Review the test definition and affected data\.")
-_MESSAGE_PATTERN = re.compile(rf"Processing node {_COUNT} of {_COUNT}\u2026|dbt (?:build|run|test|parse|compile|debug) "
-                              rf"(?:(?:failed|completed) \u00b7 {_COUNT} node results?\.|returned no node results\. "
-                              r"Check the selection\.|failed\. Check the project and target with dbt debug\.)")
+_MESSAGE_PATTERN = re.compile(
+    rf"Processing node {_COUNT} of {_COUNT}\u2026"
+    rf"|dbt (?:build|run|test|parse|compile|debug|seed|snapshot|source freshness|run-operation) "
+    rf"(?:(?:failed|completed) \u00b7 {_COUNT} (?:node|source) results?\.|returned no (?:node|source) results?\. "
+    r"Check the selection\.|failed\. Check the project and target with dbt debug\.)"
+)
 
 
 def _classified(value: str, *, reason: bool = False) -> bool:

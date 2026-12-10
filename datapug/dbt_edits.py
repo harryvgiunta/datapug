@@ -233,6 +233,86 @@ def add_description(model: DbtModel, before: DbtFile, description: str) -> str:
     return result
 
 
+def add_column_test(model: DbtModel, before: DbtFile, column: str, test_entry: str | dict) -> str:
+    """Append one generic column data_test cleanly without disturbing unrelated YAML."""
+    column = column.strip()
+    if not column or any(ord(c) < 32 for c in column) or len(column) > 256:
+        raise DbtError('Enter a valid column name for the test.')
+    if isinstance(test_entry, str):
+        test_entry = test_entry.strip()
+        if not test_entry or any(ord(c) < 32 for c in test_entry):
+            raise DbtError('Enter a valid generic test name.')
+    elif not isinstance(test_entry, dict) or len(test_entry) != 1:
+        raise DbtError('A parameterized column test must be a single-key mapping.')
+    text = before.text
+    newline = '\r\n' if '\r\n' in text else '\r' if '\r' in text else '\n'
+    if not any(s and not s.startswith('#') for s in map(str.strip, text.splitlines())):
+        text += (newline if text and not text.endswith(('\r', '\n')) else '') + 'version: 2' + newline
+    data, root = _yaml_document(text, model.properties)
+    items = data.get('models', [])
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise DbtError('Properties YAML models must be a list of mappings.')
+    indices = [i for i, item in enumerate(items) if item.get('name') == model.name]
+    if len(indices) > 1:
+        raise DbtError(f'Multiple YAML entries describe {model.name!r}.')
+    models = _child(root, 'models')
+    updated = [dict(item) for item in items]
+    new_col_entry = {'name': column, 'data_tests': [test_entry]}
+    if not indices:
+        if model.version:
+            raise DbtError("The model's version is no longer defined in the properties file.")
+        entry = {'name': model.name, 'columns': [new_col_entry]}
+        updated.append(entry)
+        result = (_append_yaml(text, models, [entry], newline) if models is not None else
+                  _append_yaml(text, root, {'models': [entry]}, newline))
+    else:
+        idx, = indices
+        entry = updated[idx] = dict(items[idx])
+        if not isinstance(models, yaml.SequenceNode):
+            raise DbtError('The YAML properties share an alias or would change unrelated data. Edit the YAML manually.')
+        owner = models.value[idx]
+        cols_raw = entry.get('columns')
+        if cols_raw is None:
+            entry['columns'] = [new_col_entry]
+            result = _append_yaml(text, owner, {'columns': [new_col_entry]}, newline)
+        else:
+            if not isinstance(cols_raw, list) or any(not isinstance(c, dict) for c in cols_raw):
+                raise DbtError('Properties YAML columns must be a list of mappings.')
+            cols_node = _child(owner, 'columns')
+            if not isinstance(cols_node, yaml.SequenceNode):
+                raise DbtError('The YAML columns share an alias or would change unrelated data. Edit the YAML manually.')
+            col_indices = [i for i, c in enumerate(cols_raw) if c.get('name') == column]
+            if len(col_indices) > 1:
+                raise DbtError(f'Multiple YAML column entries describe {column!r}.')
+            updated_cols = [dict(c) for c in cols_raw]
+            entry['columns'] = updated_cols
+            if not col_indices:
+                updated_cols.append(new_col_entry)
+                result = _append_yaml(text, cols_node, [new_col_entry], newline)
+            else:
+                cidx, = col_indices
+                col_entry = updated_cols[cidx] = dict(cols_raw[cidx])
+                col_node = cols_node.value[cidx]
+                key = 'data_tests' if 'data_tests' in col_entry else 'tests' if 'tests' in col_entry else 'data_tests'
+                existing_tests = col_entry.get(key)
+                if existing_tests is None:
+                    col_entry[key] = [test_entry]
+                    result = _append_yaml(text, col_node, {key: [test_entry]}, newline)
+                else:
+                    if not isinstance(existing_tests, list):
+                        raise DbtError(f'Column {column!r} {key} must be a YAML list.')
+                    if test_entry in existing_tests:
+                        raise DbtError(f'Column {column!r} already declares this test.')
+                    tests_node = _child(col_node, key)
+                    if not isinstance(tests_node, yaml.SequenceNode):
+                        raise DbtError('The YAML tests list shares an alias. Edit the YAML manually.')
+                    col_entry[key] = [*existing_tests, test_entry]
+                    result = _append_yaml(text, tests_node, [test_entry], newline)
+    if _yaml(result, Path(model.properties)) != {**data, 'models': updated}:
+        raise DbtError('The YAML edit shares an alias or would change unrelated data. Edit the YAML manually.')
+    return result
+
+
 def model_ref(model: DbtModel) -> str:
     version = f", version={model.version!r}" if model.version else ""
     return "{{ ref(" + repr(model.name) + version + ") }}"

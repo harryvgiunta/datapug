@@ -103,11 +103,29 @@ class WorkspaceSelectOverlay(SelectOverlay):
 class DbtModelRun(Select[str]):
     """One-shot model commands, distinct from the persistent Run mode."""
 
-    COMMANDS: dict[DbtModelCommand, str] = {**MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model"}
+    COMMANDS: dict[DbtModelCommand, str] = {
+        **MODEL_RUN_SCOPES,
+        "build": "Build model and tests",
+        "test": "Test model",
+    }
 
     def __init__(self) -> None:
-        super().__init__([*((label, command) for command, label in self.COMMANDS.items()), ("Custom selection…", "selection")],
-                         prompt="Run Model", compact=True, id="dbt-model-run", tooltip="Run a model scope, build, test, or custom selection")
+        super().__init__(
+            [
+                *((label, command) for command, label in self.COMMANDS.items()),
+                ("Run model (--full-refresh)…", "run-full-refresh"),
+                ("Build model (--full-refresh)…", "build-full-refresh"),
+                ("dbt seed", "seed"),
+                ("dbt snapshot", "snapshot"),
+                ("dbt source freshness", "source-freshness"),
+                ("dbt run-operation…", "run-operation"),
+                ("Custom selection…", "selection"),
+            ],
+            prompt="Run Model",
+            compact=True,
+            id="dbt-model-run",
+            tooltip="Run a model scope, full refresh, seed, snapshot, source freshness, run-operation, or custom selection",
+        )
 
     def compose(self) -> ComposeResult:
         yield SelectCurrent(self.prompt)
@@ -187,15 +205,17 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar.tiny #dbt-model-run { column-span: 3; }
     QueryToolbar.tiny #run-query, QueryToolbar.tiny Select { max-width: 100%; margin: 0; }
     QueryToolbar.split-tools #query-tools { layout: vertical; height: auto; }
+    QueryToolbar.stack-document-tools #document-tools { layout: vertical; height: auto; }
     """
 
     def on_resize(self, event: events.Resize) -> None:
         width = event.size.width
         # Size to the actual editor column, including when either side pane moves.
-        self.set_class(width < 73, "stacked")
+        self.set_class(width < 84, "stacked")
         self.set_class(width < 42, "tiny")
-        self.set_class(width < 80, "narrow")
-        self.set_class(width < 31, "split-tools")  # Pin/Unpin, View segments and three action buttons.
+        self.set_class(width < 88, "narrow")
+        self.set_class(width < 41, "split-tools")  # View/Diff toggles and three action buttons.
+        self.set_class(width < 31, "stack-document-tools")  # Stack View above Diff on ultra-narrow columns.
 
 
 class QueryActions(ModalScreen[str | None]):

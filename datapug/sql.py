@@ -225,6 +225,8 @@ class SchemaContext:
             if parts[0] != self.pg_visibility.database:
                 return None
             parts = parts[1:]
+        elif dialect == 'duckdb' and len(parts) == 3 and parts[0].translate(_ASCII_FOLD) == 'memory':
+            parts = parts[1:]
         return index.get(tuple(p.translate(_ASCII_FOLD) for p in parts) if local else parts)
 
     def has_complete_columns(self, table: TableDef) -> bool:

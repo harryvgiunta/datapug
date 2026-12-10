@@ -216,6 +216,15 @@ class DbtAuthoring:
         if site == previous:
             return
         self._requested = site
+        # Immediately invalidate/recompute cached execution badges on any edit (zero I/O)
+        # so pre-edit passing badges downgrade to stale on the very first keystroke.
+        if (
+            site is not None
+            and previous is not None
+            and site.text != previous.text
+            and self.ide.runs.records
+        ):
+            self.ide.refresh_model_badges()
         if self._pending_navigation is not None and self._pending_navigation[0] != site:
             self._pending_navigation = None
         if self._timer is not None:
@@ -315,6 +324,7 @@ class DbtAuthoring:
             if site.trace:
                 self.ide.lineage.publish(site, feedback.graph)
                 await self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
+            self.ide.refresh_model_badges()
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and not site.native):
                 self.ide.palette.queue_sync()
             if self._pending_navigation is not None and self._pending_navigation[0] == site:
@@ -518,7 +528,8 @@ class DbtAuthoring:
                                 dialect=self.ide.editor.dialect, manual=manual,
                                 auto_cte_from=(self.ide.session.completion_auto_from
                                                and self.ide.session.completion_auto_cte_from),
-                                qualify_columns=self.ide.session.completion_qualify_columns)
+                                qualify_columns=self.ide.session.completion_qualify_columns,
+                                path=self.ide._dbt_file['path'] if self.ide._dbt_file else '')
 
     def compiled_counterpart(self) -> None:
         ide = self.ide

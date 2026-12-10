@@ -1,0 +1,826 @@
+"""Managed same-terminal command runner with streaming, TUI suspend handoff, trust, and change detection."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from time import time
+import tomllib
+from typing import Any, Literal
+
+from datapug.dbt import DbtError, _linked, _safe_root
+from datapug.dbt_run import _WINDOWS_GATE, _WindowsJob, _kill_and_reap, _stop_process_tree
+
+CommandMode = Literal["non_interactive", "interactive"]
+CommandStatus = Literal["success", "failed", "cancelled"]
+
+_MAX_TASK_FILE_BYTES = 128 * 1024
+_MAX_STREAM_BYTES = 1024 * 1024
+_MAX_STREAM_LINES = 4_000
+_MAX_FINGERPRINT_ENTRIES = 10_000
+_MAX_HASH_FILES = 512
+_MAX_HASH_FILE_BYTES = 64 * 1024
+_MAX_HASH_TOTAL_BYTES = 8 * 1024 * 1024
+_FINGERPRINT_SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "target", "logs", "dbt_packages",
+    "dbt_modules", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
+})
+
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_MAKE_TARGET = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})\s*:(?![=:])")
+_JUST_RECIPE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?:\s+[^:#\r\n]*)?:(?!=)")
+
+
+class CommandRunnerError(DbtError):
+    """Safe, user-displayable error from the managed command runner."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectTask:
+    id: str
+    name: str
+    argv: tuple[str, ...]
+    cwd: Path
+    mode: CommandMode
+    source_file: str = ""
+    description: str = ""
+    project_defined: bool = False
+    trust_fingerprint: str = ""
+
+    @property
+    def command_display(self) -> str:
+        return " ".join(shlex.quote(arg) for arg in self.argv)
+
+
+@dataclass(frozen=True, slots=True)
+class CommandSpec:
+    argv: tuple[str, ...]
+    cwd: Path
+    mode: CommandMode = "non_interactive"
+    label: str = ""
+    project_defined: bool = False
+    trust_fingerprint: str = ""
+    source_file: str = ""
+    pause_on_exit: bool = False
+    timeout_seconds: float = 300.0
+    env_overrides: Mapping[str, str] | None = None
+
+    @property
+    def display_label(self) -> str:
+        if self.label:
+            return self.label
+        return " ".join(self.argv)[:80] or "Command"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceFingerprint:
+    project_root: Path | None
+    repo_root: Path | None
+    is_real_git: bool
+    git_markers: tuple[tuple[str, int, int, bytes], ...]
+    files: tuple[tuple[str, int, int, bytes], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FingerprintDiff:
+    changed: bool
+    git_changed: bool = False
+    repo_kind_changed: bool = False
+    changed_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CommandResult:
+    exit_code: int | None
+    status: CommandStatus
+    lines: tuple[str, ...]
+    truncated: bool
+    started: float
+    finished: float
+    changes: FingerprintDiff
+    label: str = ""
+    mode: CommandMode = "non_interactive"
+
+
+def sanitize_output_line(text: str) -> str:
+    """Strip ANSI escape sequences and non-printable terminal control chars from streamed output."""
+    cleaned = _ANSI_ESCAPE.sub("", text).rstrip("\r\n")
+    return "".join(ch if (ch == "\t" or (ch.isprintable() and ord(ch) >= 32)) else " " for ch in cleaned)
+
+
+def task_trust_fingerprint(cwd: Path, argv: tuple[str, ...], source_file: str, source_bytes: bytes) -> str:
+    """Deterministic SHA-256 fingerprint tying task approval to the exact file bytes and argv."""
+    hasher = hashlib.sha256()
+    hasher.update(str(cwd.resolve()).casefold().encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(source_file.encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(hashlib.sha256(source_bytes).digest())
+    hasher.update(b"\0")
+    for part in argv:
+        hasher.update(part.encode("utf-8"))
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def parse_custom_command(command_text: str) -> tuple[str, ...]:
+    """Split a user-entered command into explicit argv tokens without invoking a shell."""
+    raw = command_text.strip()
+    if not raw:
+        raise CommandRunnerError("Enter a command to run.")
+    if any(ord(ch) < 32 and ch not in "\t" for ch in raw):
+        raise CommandRunnerError("Command contains unsupported control characters.")
+    try:
+        tokens = shlex.split(raw, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise CommandRunnerError(f"Could not parse command quoting: {exc}") from None
+    if os.name == "nt":
+        # shlex with posix=False retains wrapping quotes on Windows arguments.
+        cleaned: list[str] = []
+        for token in tokens:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+                cleaned.append(token[1:-1])
+            else:
+                cleaned.append(token)
+        tokens = cleaned
+    if not tokens or not tokens[0]:
+        raise CommandRunnerError("Enter a command to run.")
+    return tuple(tokens)
+
+
+def _read_bounded(path: Path, limit: int = _MAX_TASK_FILE_BYTES) -> bytes | None:
+    try:
+        if _linked(path) or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            return None
+        return data
+    except OSError:
+        return None
+
+
+def _discover_makefile(directory: Path, tasks: list[ProjectTask], seen: set[str]) -> None:
+    for filename in ("Makefile", "makefile", "GNUmakefile"):
+        candidate = directory / filename
+        data = _read_bounded(candidate)
+        if data is None:
+            continue
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeError:
+            continue
+        found = 0
+        for line in text.splitlines():
+            match = _MAKE_TARGET.match(line)
+            if not match:
+                continue
+            target = match.group(1)
+            if target.startswith(".") or target in {"PHONY", "DEFAULT", "SUFFIXES"}:
+                continue
+            argv = ("make", target)
+            key = f"{directory.resolve()}::{' '.join(argv)}"
+            if key in seen:
+                continue
+            seen.add(key)
+            fp = task_trust_fingerprint(directory, argv, filename, data)
+            tasks.append(ProjectTask(
+                id=f"make:{filename}:{target}",
+                name=f"make {target}",
+                argv=argv,
+                cwd=directory,
+                mode="interactive",
+                source_file=filename,
+                description=f"Target from {filename}",
+                project_defined=True,
+                trust_fingerprint=fp,
+            ))
+            found += 1
+            if found >= 32:
+                break
+        break
+
+
+def _discover_justfile(directory: Path, tasks: list[ProjectTask], seen: set[str]) -> None:
+    for filename in ("justfile", "Justfile", ".justfile"):
+        candidate = directory / filename
+        data = _read_bounded(candidate)
+        if data is None:
+            continue
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeError:
+            continue
+        found = 0
+        for line in text.splitlines():
+            if not line or line[0].isspace() or line.startswith(("#", "[", "set ", "alias ", "export ", "import ")):
+                continue
+            match = _JUST_RECIPE.match(line)
+            if not match:
+                continue
+            recipe = match.group(1)
+            if recipe.startswith("_"):
+                continue
+            argv = ("just", recipe)
+            key = f"{directory.resolve()}::{' '.join(argv)}"
+            if key in seen:
+                continue
+            seen.add(key)
+            fp = task_trust_fingerprint(directory, argv, filename, data)
+            tasks.append(ProjectTask(
+                id=f"just:{filename}:{recipe}",
+                name=f"just {recipe}",
+                argv=argv,
+                cwd=directory,
+                mode="interactive",
+                source_file=filename,
+                description=f"Recipe from {filename}",
+                project_defined=True,
+                trust_fingerprint=fp,
+            ))
+            found += 1
+            if found >= 32:
+                break
+        break
+
+
+def _discover_pre_commit(directory: Path, tasks: list[ProjectTask], seen: set[str]) -> None:
+    filename = ".pre-commit-config.yaml"
+    data = _read_bounded(directory / filename)
+    if data is None:
+        return
+    for suffix, argv, desc in (
+        ("staged", ("pre-commit", "run"), "Run pre-commit hooks on staged files"),
+        ("all", ("pre-commit", "run", "--all-files"), "Run pre-commit hooks on all files"),
+    ):
+        key = f"{directory.resolve()}::{' '.join(argv)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        fp = task_trust_fingerprint(directory, argv, filename, data)
+        tasks.append(ProjectTask(
+            id=f"pre-commit:{suffix}",
+            name=" ".join(argv),
+            argv=argv,
+            cwd=directory,
+            mode="interactive",
+            source_file=filename,
+            description=desc,
+            project_defined=True,
+            trust_fingerprint=fp,
+        ))
+
+
+def _discover_pyproject_tasks(directory: Path, tasks: list[ProjectTask], seen: set[str]) -> None:
+    filename = "pyproject.toml"
+    data = _read_bounded(directory / filename)
+    if data is None:
+        return
+    try:
+        parsed = tomllib.loads(data.decode("utf-8-sig"))
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return
+    tool = parsed.get("tool")
+    datapug = tool.get("datapug") if isinstance(tool, dict) else None
+    declared = datapug.get("tasks") if isinstance(datapug, dict) else None
+    if not isinstance(declared, dict):
+        return
+    for name, entry in list(declared.items())[:32]:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        mode: CommandMode = "non_interactive"
+        description = f"Task from {filename}"
+        argv: tuple[str, ...] = ()
+        if isinstance(entry, list) and entry and all(isinstance(x, str) and x for x in entry):
+            argv = tuple(entry)
+        elif isinstance(entry, dict):
+            raw_cmd = entry.get("cmd")
+            if isinstance(raw_cmd, list) and raw_cmd and all(isinstance(x, str) and x for x in raw_cmd):
+                argv = tuple(raw_cmd)
+            raw_mode = entry.get("mode")
+            if raw_mode in {"interactive", "non_interactive"}:
+                mode = raw_mode
+            raw_desc = entry.get("description")
+            if isinstance(raw_desc, str) and raw_desc.strip():
+                description = raw_desc.strip()[:160]
+        if not argv:
+            continue
+        key = f"{directory.resolve()}::{' '.join(argv)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        fp = task_trust_fingerprint(directory, argv, filename, data)
+        tasks.append(ProjectTask(
+            id=f"pyproject:{name}",
+            name=name.strip(),
+            argv=argv,
+            cwd=directory,
+            mode=mode,
+            source_file=filename,
+            description=description,
+            project_defined=True,
+            trust_fingerprint=fp,
+        ))
+
+
+def _discover_datapug_toml_tasks(directory: Path, tasks: list[ProjectTask], seen: set[str]) -> None:
+    filename = ".datapug.toml"
+    data = _read_bounded(directory / filename)
+    if data is None:
+        return
+    try:
+        parsed = tomllib.loads(data.decode("utf-8-sig"))
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return
+    declared = parsed.get("tasks")
+    if not isinstance(declared, dict):
+        tool = parsed.get("tool")
+        datapug = tool.get("datapug") if isinstance(tool, dict) else None
+        declared = datapug.get("tasks") if isinstance(datapug, dict) else None
+    if not isinstance(declared, dict):
+        return
+    for name, entry in list(declared.items())[:32]:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        mode: CommandMode = "non_interactive"
+        description = f"Task from {filename}"
+        argv: tuple[str, ...] = ()
+        if isinstance(entry, list) and entry and all(isinstance(x, str) and x for x in entry):
+            argv = tuple(entry)
+        elif isinstance(entry, dict):
+            raw_cmd = entry.get("cmd")
+            if isinstance(raw_cmd, list) and raw_cmd and all(isinstance(x, str) and x for x in raw_cmd):
+                argv = tuple(raw_cmd)
+            raw_mode = entry.get("mode")
+            if raw_mode in {"interactive", "non_interactive"}:
+                mode = raw_mode
+            raw_desc = entry.get("description")
+            if isinstance(raw_desc, str) and raw_desc.strip():
+                description = raw_desc.strip()[:160]
+        if not argv:
+            continue
+        key = f"{directory.resolve()}::{' '.join(argv)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        fp = task_trust_fingerprint(directory, argv, filename, data)
+        tasks.append(ProjectTask(
+            id=f"datapug_toml:{name}",
+            name=name.strip(),
+            argv=argv,
+            cwd=directory,
+            mode=mode,
+            source_file=filename,
+            description=description,
+            project_defined=True,
+            trust_fingerprint=fp,
+        ))
+
+
+def default_interactive_shell() -> tuple[str, ...]:
+    if os.name == "nt":
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        return (pwsh,) if pwsh else ("cmd.exe",)
+    shell = os.environ.get("SHELL")
+    if shell and Path(shell).is_file():
+        return (shell,)
+    return ("/bin/sh",)
+
+
+def discover_project_tasks(project_root: Path | None, repo_root: Path | None = None) -> tuple[ProjectTask, ...]:
+    """Read-only discovery of project-defined tasks (always requires explicit trust before run)."""
+    roots: list[Path] = []
+    for candidate in (project_root, repo_root):
+        if candidate is None:
+            continue
+        try:
+            safe = _safe_root(candidate)
+        except (DbtError, OSError, ValueError):
+            continue
+        if safe not in roots:
+            roots.append(safe)
+    tasks: list[ProjectTask] = []
+    seen: set[str] = set()
+    for root in roots:
+        _discover_datapug_toml_tasks(root, tasks, seen)
+        _discover_pyproject_tasks(root, tasks, seen)
+        _discover_makefile(root, tasks, seen)
+        _discover_justfile(root, tasks, seen)
+        _discover_pre_commit(root, tasks, seen)
+    return tuple(tasks)
+
+
+def build_command_env(
+    *,
+    runtime_path: str = "",
+    profiles_dir: str = "",
+    dbt_target: str = "",
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Compute environment overrides inheriting the active dbt runtime venv, PATH, profiles, and target."""
+    overrides: dict[str, str] = {}
+    current_path = (base_env if base_env is not None else os.environ).get("PATH", os.defpath)
+    if runtime_path and runtime_path.strip():
+        try:
+            rt = Path(runtime_path).expanduser().resolve()
+            bin_dir = rt.parent if rt.is_file() or rt.parent.name.casefold() in {"scripts", "bin"} else rt
+            if bin_dir.is_dir():
+                venv_root = bin_dir.parent if bin_dir.name.casefold() in {"scripts", "bin"} else None
+                if venv_root is not None and venv_root.is_dir():
+                    overrides["VIRTUAL_ENV"] = str(venv_root)
+                bins = (
+                    (bin_dir, venv_root / "Library" / "bin", venv_root / "Library" / "usr" / "bin", venv_root)
+                    if (os.name == "nt" and venv_root is not None)
+                    else (bin_dir,)
+                )
+                prefix = [str(p) for p in bins if p is not None and p.is_dir()]
+                if prefix:
+                    overrides["PATH"] = os.pathsep.join((*prefix, current_path)) if current_path else os.pathsep.join(prefix)
+        except OSError:
+            pass
+    if profiles_dir and profiles_dir.strip():
+        try:
+            p = Path(profiles_dir).expanduser().resolve()
+            overrides["DBT_PROFILES_DIR"] = str(p.parent if p.is_file() else p)
+        except OSError:
+            overrides["DBT_PROFILES_DIR"] = profiles_dir.strip()
+    if dbt_target and dbt_target.strip():
+        overrides["DBT_TARGET"] = dbt_target.strip()
+    return overrides
+
+
+@contextmanager
+def duckdb_handoff_guard(source_or_holder: Any):
+    """Temporarily release any held DuckDB connection handle across an external command handoff.
+
+    Prevents single-writer DuckDB file lock conflicts when an external dbt run or shell
+    command accesses a local ``.duckdb`` file, and cleanly reopens the handle afterward.
+    """
+    if source_or_holder is None:
+        yield
+        return
+    released = False
+    reopen_fn: Callable[[], object] | None = None
+    conn = getattr(source_or_holder, "connection", None)
+    if conn is not None and type(conn).__module__.lstrip("_").startswith("duckdb"):
+        close_fn = getattr(source_or_holder, "close", None)
+        reconnect_fn = getattr(source_or_holder, "reconnect", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+                released = True
+                if callable(reconnect_fn):
+                    reopen_fn = reconnect_fn
+            except Exception:
+                pass
+    try:
+        yield
+    finally:
+        if released and reopen_fn is not None:
+            try:
+                reopen_fn()
+            except Exception:
+                pass
+
+
+def _find_git_dir(start: Path) -> tuple[Path, Path] | None:
+    """Locate the enclosing .git directory or gitdir file without spawning subprocesses."""
+    for candidate in (start, *start.parents):
+        marker = candidate / ".git"
+        if not os.path.lexists(marker) or _linked(marker):
+            continue
+        if marker.is_dir():
+            return candidate, marker
+        if marker.is_file():
+            try:
+                text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return candidate, marker
+            if text.startswith("gitdir:"):
+                raw = text.partition(":")[2].strip()
+                resolved = (candidate / raw).resolve()
+                return candidate, resolved
+            return candidate, marker
+    return None
+
+
+def capture_workspace_fingerprint(project_root: Path | None, repo_root: Path | None = None) -> WorkspaceFingerprint:
+    """Fast, bounded snapshot of Git refs/index and project files for post-command reconciliation."""
+    proj = project_root.resolve() if project_root and project_root.is_dir() else None
+    repo = repo_root.resolve() if repo_root and repo_root.is_dir() else None
+    probe = proj or repo
+    git_info = _find_git_dir(probe) if probe is not None else None
+    is_real_git = git_info is not None
+    actual_repo = git_info[0] if git_info is not None else repo
+
+    git_markers: list[tuple[str, int, int, bytes]] = []
+    if git_info is not None:
+        _, git_dir = git_info
+        for rel in ("HEAD", "index", "FETCH_HEAD", "packed-refs", "MERGE_HEAD", "REBASE_HEAD"):
+            target = git_dir / rel
+            try:
+                st = target.lstat()
+                digest = b""
+                if rel != "index" and st.st_size <= _MAX_HASH_FILE_BYTES:
+                    digest = hashlib.sha256(target.read_bytes()).digest()
+                git_markers.append((rel, st.st_mtime_ns, st.st_size, digest))
+            except OSError:
+                continue
+        heads_dir = git_dir / "refs" / "heads"
+        if heads_dir.is_dir():
+            try:
+                for root_dir, _, filenames in os.walk(heads_dir):
+                    for fname in sorted(filenames)[:64]:
+                        target = Path(root_dir) / fname
+                        try:
+                            st = target.lstat()
+                            digest = hashlib.sha256(target.read_bytes()).digest() if st.st_size <= 256 else b""
+                            rel_ref = target.relative_to(git_dir).as_posix()
+                            git_markers.append((rel_ref, st.st_mtime_ns, st.st_size, digest))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+    files: list[tuple[str, int, int, bytes]] = []
+    # When the dbt project sits inside an enclosing Git repo, walk from the repo
+    # top-level so out-of-subfolder changes (.github/workflows, pyproject.toml,
+    # sibling projects in a monorepo) are captured too.
+    if actual_repo is not None and proj is not None and proj.is_relative_to(actual_repo):
+        walk_root = actual_repo
+    else:
+        walk_root = proj or actual_repo
+    if walk_root is not None and walk_root.is_dir():
+        visited = 0
+        hashed_files = 0
+        hashed_bytes = 0
+        try:
+            for directory, folders, names in walk_root.walk(follow_symlinks=False):
+                folders[:] = sorted(
+                    d for d in folders
+                    if d.casefold() not in _FINGERPRINT_SKIP_DIRS
+                    and (not d.startswith(".") or d == ".github")
+                    and not _linked(directory / d)
+                )
+                for name in sorted(names):
+                    visited += 1
+                    if visited > _MAX_FINGERPRINT_ENTRIES:
+                        break
+                    full = directory / name
+                    if _linked(full):
+                        continue
+                    try:
+                        st = full.lstat()
+                    except OSError:
+                        continue
+                    rel = full.relative_to(walk_root).as_posix()
+                    digest = b""
+                    if (hashed_files < _MAX_HASH_FILES and st.st_size <= _MAX_HASH_FILE_BYTES
+                            and hashed_bytes + st.st_size <= _MAX_HASH_TOTAL_BYTES):
+                        try:
+                            data = full.read_bytes()
+                            digest = hashlib.sha256(data).digest()
+                            hashed_files += 1
+                            hashed_bytes += len(data)
+                        except OSError:
+                            pass
+                    files.append((rel, st.st_mtime_ns, st.st_size, digest))
+                if visited > _MAX_FINGERPRINT_ENTRIES:
+                    break
+        except OSError:
+            pass
+
+    return WorkspaceFingerprint(
+        project_root=proj,
+        repo_root=actual_repo,
+        is_real_git=is_real_git,
+        git_markers=tuple(sorted(git_markers)),
+        files=tuple(sorted(files)),
+    )
+
+
+def diff_fingerprints(before: WorkspaceFingerprint, after: WorkspaceFingerprint) -> FingerprintDiff:
+    """Compare before/after workspace fingerprints to decide what must be reconciled."""
+    repo_kind_changed = (before.is_real_git != after.is_real_git) or (before.repo_root != after.repo_root)
+    git_changed = repo_kind_changed or (before.git_markers != after.git_markers)
+    before_map = {path: (mtime, size, digest) for path, mtime, size, digest in before.files}
+    after_map = {path: (mtime, size, digest) for path, mtime, size, digest in after.files}
+    changed_paths = sorted(
+        path for path in (before_map.keys() | after_map.keys())
+        if before_map.get(path) != after_map.get(path)
+    )
+    return FingerprintDiff(
+        changed=bool(git_changed or changed_paths),
+        git_changed=git_changed,
+        repo_kind_changed=repo_kind_changed,
+        changed_paths=tuple(changed_paths),
+    )
+
+
+def _resolve_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
+    exe = argv[0]
+    candidate = Path(exe)
+    if candidate.is_absolute() or os.sep in exe or (os.altsep and os.altsep in exe):
+        if not candidate.exists():
+            raise CommandRunnerError(f"Executable not found: {exe}")
+        return (str(candidate), *argv[1:])
+    found = shutil.which(exe)
+    if found is None:
+        raise CommandRunnerError(f"Executable not found on PATH: {exe}")
+    return (found, *argv[1:])
+
+
+def _check_trust(spec: CommandSpec, trusted: bool) -> None:
+    if spec.project_defined and not trusted:
+        raise CommandRunnerError("Project-defined tasks require explicit trust before running.")
+    if not spec.argv or not spec.argv[0]:
+        raise CommandRunnerError("No command executable was specified.")
+    if not spec.cwd.is_dir():
+        raise CommandRunnerError(f"Command working directory does not exist: {spec.cwd}")
+
+
+async def run_command_streaming(
+    spec: CommandSpec,
+    *,
+    on_output: Callable[[str], None] | None = None,
+    project_root: Path | None = None,
+    repo_root: Path | None = None,
+    trusted: bool = False,
+) -> CommandResult:
+    """Run a non-interactive command, streaming sanitized output with full process-tree cancellation."""
+    _check_trust(spec, trusted)
+    argv = _resolve_argv(tuple(spec.argv))
+    before = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+    started = time()
+    env = dict(os.environ)
+    if spec.env_overrides:
+        env.update(spec.env_overrides)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("NO_COLOR", "1")
+
+    job = _WindowsJob() if os.name == "nt" else None
+    spawn_argv = (
+        (getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-c", _WINDOWS_GATE, *argv)
+        if job is not None
+        else argv
+    )
+
+    lines: list[str] = []
+    total_bytes = 0
+    truncated = False
+    status: CommandStatus = "failed"
+    exit_code: int | None = None
+
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        *spawn_argv,
+        cwd=spec.cwd,
+        env=env,
+        stdin=subprocess.PIPE if job is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=job is None,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ))
+    try:
+        async with asyncio.timeout(spec.timeout_seconds):
+            process = await asyncio.shield(spawn)
+            if job is not None:
+                job.assign(process.pid)
+                assert process.stdin is not None
+                process.stdin.write(b"x")
+                process.stdin.close()
+            assert process.stdout is not None
+            while raw_line := await process.stdout.readline():
+                total_bytes += len(raw_line)
+                if total_bytes > _MAX_STREAM_BYTES or len(lines) >= _MAX_STREAM_LINES:
+                    if not truncated:
+                        truncated = True
+                        notice = "Output display limit reached; remaining output is omitted."
+                        lines.append(notice)
+                        if on_output is not None:
+                            on_output(notice)
+                    continue
+                clean = sanitize_output_line(raw_line.decode("utf-8", errors="replace"))
+                lines.append(clean)
+                if on_output is not None:
+                    on_output(clean)
+            exit_code = await process.wait()
+            _stop_process_tree(process, job)
+            status = "success" if exit_code == 0 else "failed"
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        status = "cancelled"
+        raise
+    except TimeoutError:
+        cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        raise CommandRunnerError(f"Command timed out after {int(spec.timeout_seconds)}s and was stopped.") from None
+    except FileNotFoundError:
+        cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
+        await asyncio.shield(cleanup)
+        raise CommandRunnerError(f"Executable not found on PATH: {spec.argv[0]}") from None
+    except OSError as exc:
+        cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
+        await asyncio.shield(cleanup)
+        raise CommandRunnerError(f"Could not launch {spec.argv[0]}: {exc.strerror or exc}") from None
+    finally:
+        if job is not None:
+            job.close()
+
+    after = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+    return CommandResult(
+        exit_code=exit_code,
+        status=status,
+        lines=tuple(lines),
+        truncated=truncated,
+        started=started,
+        finished=max(started, time()),
+        changes=diff_fingerprints(before, after),
+        label=spec.display_label,
+        mode="non_interactive",
+    )
+
+
+def run_command_interactive(
+    spec: CommandSpec,
+    suspend: Callable[[], AbstractContextManager[object]],
+    *,
+    project_root: Path | None = None,
+    repo_root: Path | None = None,
+    trusted: bool = False,
+    runner: Callable[[CommandSpec], int] | None = None,
+) -> CommandResult:
+    """Suspend the TUI, hand over the active terminal session, and cleanly resume."""
+    _check_trust(spec, trusted)
+    before = capture_workspace_fingerprint(project_root or spec.cwd, repo_root)
+    started = time()
+    exit_code: int | None = None
+    lines: list[str] = []
+    status: CommandStatus = "failed"
+
+    with suspend():
+        try:
+            if runner is not None:
+                exit_code = int(runner(spec))
+            else:
+                resolved = _resolve_argv(tuple(spec.argv))
+                env = dict(os.environ)
+                if spec.env_overrides:
+                    env.update(spec.env_overrides)
+                print(f"\n[DataPug] Running interactive command in {spec.cwd}: {spec.display_label}", flush=True)
+                completed = subprocess.run(list(resolved), cwd=spec.cwd, env=env)
+                exit_code = int(completed.returncode)
+                if spec.pause_on_exit:
+                    try:
+                        input(f"\n[DataPug] Exited with status {exit_code}. Press Enter to return to DataPug...")
+                    except (EOFError, KeyboardInterrupt):
+                        pass
+            status = "success" if exit_code == 0 else "failed"
+            lines.append(f"Interactive command finished with exit code {exit_code}.")
+        except KeyboardInterrupt:
+            exit_code = 130
+            status = "cancelled"
+            lines.append("Interactive command interrupted (SIGINT).")
+        except FileNotFoundError:
+            raise CommandRunnerError(f"Executable not found on PATH: {spec.argv[0]}") from None
+        except OSError as exc:
+            raise CommandRunnerError(f"Could not launch {spec.argv[0]}: {exc.strerror or exc}") from None
+
+    after = capture_workspace_fingerprint(project_root or spec.cwd, repo_root)
+    changes = diff_fingerprints(before, after)
+    if changes.changed:
+        lines.append(
+            f"Detected workspace changes ({len(changes.changed_paths)} file(s)"
+            + (", Git state updated" if changes.git_changed else "")
+            + "). Reconciling workspace."
+        )
+    return CommandResult(
+        exit_code=exit_code,
+        status=status,
+        lines=tuple(lines),
+        truncated=False,
+        started=started,
+        finished=max(started, time()),
+        changes=changes,
+        label=spec.display_label,
+        mode="interactive",
+    )

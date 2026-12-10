@@ -115,6 +115,19 @@ class GitInitResult:
     used_fallback_author: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class RepoStateDelta:
+    repo_kind_changed: bool
+    is_real_git: bool
+    work_tree: Path
+    git_dir: Path
+    head_oid: str | None
+    ai_review_active: bool = False
+    externally_modified_ai_paths: tuple[str, ...] = ()
+    head_changed: bool = False
+    ai_review_reset: bool = False
+
+
 def default_gitignore_text() -> str:
     """Load the static robust workspace .gitignore template bundled with DataPug."""
     raw = resources.files("datapug").joinpath("default_gitignore.txt").read_text(encoding="utf-8")
@@ -884,6 +897,30 @@ class ShadowGit:
             return self.head_commit()
         return self.ensure_work_base()
 
+    @_synchronized
+    def resolve_baseline_commit(self, base_ref: str = "HEAD", *, three_dot: bool = True) -> tuple[str | None, bool]:
+        """Resolve a working-tree baseline ref to ``(commit_oid, used_two_dot_fallback)``.
+
+        When ``base_ref`` is ``HEAD`` (or empty), returns the default HEAD commit.
+        For any other Git ref (e.g. ``main`` while working on a feature branch), uses
+        ``merge-base(base_ref, HEAD)`` when ``three_dot=True`` (falling back to the
+        direct ref commit if unrelated histories) or the direct ref commit when ``False``.
+        """
+        if not self.is_real_git:
+            return self.ensure_work_base(), False
+        clean = base_ref.strip() or "HEAD"
+        if clean == "HEAD":
+            return self.head_commit(), False
+        base_oid = self._validate_ref(clean)
+        if three_dot:
+            head_oid = self.head_commit()
+            if head_oid is not None:
+                mb = self.merge_base(clean, "HEAD")
+                if mb is not None:
+                    return mb, False
+            return base_oid, True
+        return base_oid, False
+
     def _read_meta(self) -> dict[str, Any]:
         if not self.meta_path.is_file():
             return {"workspace": str(self.workspace), "tracked": {}, "turns": []}
@@ -1043,6 +1080,8 @@ class ShadowGit:
         meta["tracked"] = tracked
         meta["turns"] = turns[-50:]
         meta["commit"] = commit_oid
+        if existing_base is None:
+            meta["head_at_start"] = (self.head_commit() or "") if self.is_real_git else ""
         self._write_meta(meta)
         return commit_oid
 
@@ -1369,9 +1408,13 @@ class ShadowGit:
         return paths
 
     @_synchronized
-    def diff_working_tree(self, path: str | None = None) -> list[FileDiff]:
-        """Return native Git diff (``HEAD`` -> working tree) or shadow baseline diff for non-Git folders."""
-        base = self.head_commit() if self.is_real_git else self.ensure_work_base()
+    def diff_working_tree(self, path: str | None = None, *, base_commit: str | None = None) -> list[FileDiff]:
+        """Return native Git diff (``base_commit`` or ``HEAD`` -> working tree) or shadow baseline diff."""
+        base = (
+            base_commit
+            if base_commit is not None
+            else (self.head_commit() if self.is_real_git else self.ensure_work_base())
+        )
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if base is not None:
             self._exec("read-tree", base, index_file=self.read_index)
@@ -1453,12 +1496,14 @@ class ShadowGit:
         self,
         drafts: dict[str, str] | None = None,
         path: str | None = None,
+        *,
+        base_commit: str | None = None,
     ) -> list[FileDiff]:
-        """Return ``HEAD`` (or shadow ``work-base``) -> working tree diffs overlaid with live drafts."""
-        base_diffs = {item.path: item for item in self.diff_working_tree(path=path)}
+        """Return ``base_commit`` / ``HEAD`` (or shadow ``work-base``) -> working tree diffs overlaid with live drafts."""
+        base_diffs = {item.path: item for item in self.diff_working_tree(path=path, base_commit=base_commit)}
         if not drafts:
             return sorted(base_diffs.values(), key=lambda d: d.path)
-        base = self.base_commit()
+        base = base_commit if base_commit is not None else self.base_commit()
         for raw_path, live_text in drafts.items():
             try:
                 ws_rel = _normalize_rel_path(raw_path)
@@ -1479,10 +1524,10 @@ class ShadowGit:
         return sorted(base_diffs.values(), key=lambda d: d.path)
 
     @_synchronized
-    def revert_git_hunk(self, path: str, hunk_index: int) -> None:
-        """Reverse-apply one hunk from ``HEAD`` (or shadow baseline) -> working tree."""
+    def revert_git_hunk(self, path: str, hunk_index: int, *, base_commit: str | None = None) -> None:
+        """Reverse-apply one hunk from ``base_commit`` / ``HEAD`` (or shadow baseline) -> working tree."""
         ws_rel = _normalize_rel_path(path)
-        diffs = self.diff_working_tree(ws_rel)
+        diffs = self.diff_working_tree(ws_rel, base_commit=base_commit)
         if not diffs:
             return
         file_diff = diffs[0]
@@ -1490,7 +1535,7 @@ class ShadowGit:
             self._repo_file(self._to_repo_path(ws_rel)).unlink(missing_ok=True)
             return
         if file_diff.status == "deleted":
-            base = self.base_commit()
+            base = base_commit if base_commit is not None else self.base_commit()
             if base:
                 blob = self._read_ref_blob(base, self._to_repo_path(ws_rel))
                 if blob is not None:
@@ -1624,6 +1669,69 @@ class ShadowGit:
         prompt = str(turns[-1].get("prompt", "")) if isinstance(turns, list) and turns else ""
         timestamp = float(turns[-1].get("timestamp", 0.0) or 0.0) if isinstance(turns, list) and turns else 0.0
         return OrphanedReview(commit=commit, paths=paths, prompt=prompt, timestamp=timestamp)
+
+    @_synchronized
+    def reconcile_repository_state(self) -> RepoStateDelta:
+        """Re-detect enclosing Git repository state after external Git or shell actions."""
+        detected = self._detect_real_repo()
+        if detected is not None:
+            new_is_real = True
+            new_work_tree, new_git_dir = detected
+            rel = self.workspace.relative_to(new_work_tree).as_posix()
+            new_prefix = "" if rel in {"", "."} else rel + "/"
+        else:
+            new_is_real = False
+            new_work_tree = self.workspace
+            new_git_dir = self.state_dir / "repo.git"
+            new_prefix = ""
+
+        changed = (
+            new_is_real != self.is_real_git
+            or new_work_tree != self.work_tree
+            or new_git_dir != self.git_dir
+            or new_prefix != self.project_prefix
+        )
+        if changed:
+            self.is_real_git = new_is_real
+            self.work_tree = new_work_tree
+            self.git_dir = new_git_dir
+            self.project_prefix = new_prefix
+            self.read_index.unlink(missing_ok=True)
+
+        head_oid = self.head_commit() if self.is_real_git else self.base_commit()
+        ai_active = self.has_active_ai_review()
+        ai_review_reset = False
+        head_changed = False
+        ext_paths: list[str] = []
+        if ai_active:
+            meta = self._read_meta()
+            head_at_start = str(meta.get("head_at_start") or "")
+            if self.is_real_git and head_at_start and head_oid != head_at_start:
+                # Real Git switched branches / moved HEAD underneath an active AI review:
+                # clear the stale pre-checkout refs/ide/ai-base so diffs do not compute
+                # against an old branch commit hash.
+                head_changed = True
+                self.accept_all()
+                ai_active = False
+                ai_review_reset = True
+            else:
+                try:
+                    for item in self.diff_ai_review():
+                        if item.externally_modified:
+                            ext_paths.append(item.path)
+                except ShadowGitError:
+                    pass
+        return RepoStateDelta(
+            repo_kind_changed=changed,
+            is_real_git=self.is_real_git,
+            work_tree=self.work_tree,
+            git_dir=self.git_dir,
+            head_oid=head_oid,
+            ai_review_active=ai_active,
+            externally_modified_ai_paths=tuple(ext_paths),
+            head_changed=head_changed,
+            ai_review_reset=ai_review_reset,
+        )
 
     @_synchronized
     def cleanup_temp_files(self) -> None:

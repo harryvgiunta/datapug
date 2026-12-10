@@ -139,10 +139,12 @@ async def test_graph_revokes_on_project_disable_and_preview_opens_native_query(t
         assert not app.session.history and d1_harness.requests == requests
         await pilot.press('alt+l')
         await feedback_ready(app, pilot)
+        app.lineage.canvas.move_node(source.key, 10, 5)
         assert app.set_dbt_enabled(False)
         await pilot.pause()
         assert app.lineage.graph is None and not app.lineage.is_open
         assert not app.query_one(LineageCanvas).is_on_screen
+        assert not app.lineage.canvas._box_offsets
         app.lineage.open_node(source.key)
         app.lineage.perform(source.key, 'preview')
         assert app.editor.text == 'SELECT * FROM "raw"."orders" LIMIT 100'
@@ -225,13 +227,86 @@ async def test_lazy_column_focus_retains_trace_and_camera_on_refresh(tmp_path, p
         assert app.lineage.selected == (key, 'id')
         assert key in app.lineage.graph.analyzed_keys
         assert {(app.lineage.graph.node(e.source_model).display_name, e.source_col) for e in app.lineage.trace.edges} == {('root', 'id')}
+        canvas.move_node(key, 8, -3)
+        moved_box = canvas.graph_layout.boxes[key]
         canvas.view.action_pan(3, 2)
         camera = canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom
         app.dbt_authoring.invalidate()
         await feedback_ready(app, pilot)
         assert (canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom) == camera
+        assert canvas.graph_layout.boxes[key] == moved_box
         assert app.lineage.selected == (key, 'id')
         assert not app.session.history
+
+
+@async_test
+async def test_tab_switches_preserve_dragged_layout_camera_focus_and_trace(tmp_path, d1_source, d1_harness):
+    from math import floor
+
+    root, _ = lineage_project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(180, 55)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/staging/stg_orders.sql')
+        staging_page = app._document_identity
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        mart_page = app._document_identity
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas, view = app.lineage.canvas, app.lineage.canvas.view
+        staging = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+        assert staging != app.lineage.root
+        assert canvas.apply_selector('+fct_shutdown_scenarios+')
+        requests = list(d1_harness.requests)
+
+        def view_state():
+            trace = (canvas.trace.columns, frozenset(canvas.trace.edges)) if canvas.trace is not None else None
+            return (canvas.graph_layout.boxes, view.camera_x, view.camera_y, view.zoom,
+                    canvas.focused_key, canvas.selected_column, canvas.selector, trace)
+
+        for traced in (False, True):
+            canvas.focus_node(staging)
+            if traced:
+                canvas.show_trace(staging, 'id')
+            view.action_reset()
+            await feedback_ready(app, pilot)
+            box = canvas.graph_layout.boxes[staging]
+            row = 0.5 if staging in canvas.effective_expanded else 1.5
+            x, y = view.world_to_screen(box.x + 3, box.y + row)
+            start = floor(x), floor(y)
+            finish = start[0] + 5, start[1] + 2
+            await pilot.mouse_down(view, offset=start)
+            await pilot.hover(view, offset=finish)
+            await pilot.mouse_up(view, offset=finish)
+            await pilot.pause()
+            assert canvas.graph_layout.boxes[staging] != box
+            view.action_pan(3, 2)
+            view.zoom_at(0.85)
+            await pilot.pause()
+            before = view_state()
+
+            # Both the current SQL tab and another SQL page must leave the graph intact.
+            for another_page in (False, True):
+                if another_page:
+                    page = staging_page if app._document_identity != staging_page else mart_page
+                    tab = next(b for b in app.query('.pinned-page') if b.name == page)
+                    tab.scroll_visible(animate=False)
+                    await pilot.pause()
+                    assert await pilot.click(tab)
+                else:
+                    assert await pilot.click('#dbt-file-path')
+                await feedback_ready(app, pilot)
+                assert not canvas.is_on_screen
+                assert await pilot.click('#lineage-tab-open')
+                await feedback_ready(app, pilot)
+                assert canvas.is_on_screen and view.has_focus and view_state() == before
+                assert staging in view.rendered_nodes
+
+            # Clicking the already-active Lineage tab must not reset or recenter it either.
+            assert await pilot.click('#lineage-tab-open')
+            await pilot.pause()
+            assert view_state() == before
+        assert not app.session.history and d1_harness.requests == requests
 
 
 @async_test
@@ -402,7 +477,18 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
         assert app.editor.is_on_screen and app.editor.has_focus
 
+        # Inner controls consume Escape without dismissing the floating editor.
+        await pilot.press('ctrl+f')
+        assert app.query_one('#sql-find').has_focus_within
+        await pilot.press('escape')
+        assert not app.query_one('#sql-find').display and app.lineage.graph_edit
+        await pilot.click('#query-actions')
+        assert app._modal_open()
+        await pilot.press('escape')
+        assert not app._modal_open() and app.lineage.graph_edit and app.lineage.visible
+
         # Full Intellisense works inside the in-graph query window and paints on top.
+        app.editor.focus()
         app.editor.move_cursor(app.editor.document.end)
         await pilot.press('enter')
         app.editor.insert("SELECT * FROM {{ ref('")
@@ -411,7 +497,8 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         await pilot.pause()
         assert app.palette.suggestions_visible and app.palette.is_on_screen
         assert app.screen.get_widget_at(*app.palette.region.center)[0] is app.palette
-        app.palette.close()
+        await pilot.press('escape')
+        assert not app.palette.is_open and app.lineage.graph_edit and app.lineage.visible
 
         # Dragging the floating header repositions the in-graph query window.
         hdr = app.query_one('#lineage-editor-header')
@@ -437,10 +524,13 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert app.lineage.visible and app.lineage.graph_edit
 
         # Closing the in-graph editor returns cleanly to the graph without closing Lineage.
-        await pilot.click('#lineage-editor-close')
+        app.editor.focus()
+        app.palette.close()
+        await pilot.press('escape')
         await pilot.pause()
         assert app.lineage.visible and not app.lineage.graph_edit
         assert not window.has_class('in-graph') and canvas.view.has_focus
+        assert app.editor.text == 'SELECT 42 AS answer'
 
         # Pop-out transitions from in-graph Edit into the full-screen editor.
         app.lineage.perform(stg_key, 'edit')
@@ -502,6 +592,75 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         await pilot.press('escape')
         await pilot.pause()
         assert not app.ai_panel.display and app.lineage.visible and canvas.view.has_focus
+
+
+@async_test
+async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_path, d1_source, d1_harness):
+    from math import floor
+
+    from datapug.tui.diff_view import InitGitScreen
+    from datapug.tui.lineage_workspace import LineageAIPromptScreen
+
+    root, sql = lineage_project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas, popup = app.lineage.canvas, app.lineage.code_popup
+        requests = list(d1_harness.requests)
+        model = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+        source = next(k for k, n in canvas.graph.nodes.items() if n.kind == 'source')
+        for target in (model, source):
+            canvas.focus_node(target)
+            canvas.view.action_reset()
+            for expanded in (False, True):
+                if expanded:
+                    await pilot.press('c')
+                await pilot.pause()
+                box = canvas.graph_layout.boxes[target]
+                x, y = canvas.view.world_to_screen(box.x + 3, box.y + 1.5)
+                assert await pilot.click('#lineage-dag', offset=(floor(x), floor(y)), times=2)
+                await pilot.pause()
+                viewer = popup.query_one('#lineage-show-code')
+                assert popup.is_on_screen and popup.node_key == target and viewer.has_focus
+                assert viewer.read_only and viewer.text == canvas.graph.index.read(canvas.graph.node(target).path)
+                assert app._dbt_file['path'] == 'models/marts/fct_shutdown_scenarios.sql'
+                assert app.editor.text == sql and app.lineage.visible
+                assert 'Show diffs' in app.export_screenshot().replace('&#160;', ' ')
+                if not expanded and target == model:
+                    # A floating Show must still own Escape when the graph has focus.
+                    assert await pilot.click('#lineage-dag', offset=(0, 0))
+                    assert canvas.view.has_focus and popup.display
+                await pilot.press('escape')
+                assert not popup.display and app.lineage.visible and canvas.view.has_focus
+                if canvas.trace is not None:
+                    await pilot.press('escape')
+                    assert canvas.trace is None and app.lineage.visible
+                if not expanded:
+                    await pilot.press('escape')
+                    assert not app.lineage.visible and not app.lineage.is_open and app.editor.has_focus
+                    await pilot.press('alt+l')
+                    await feedback_ready(app, pilot)
+
+        # Both keyboard menus and forms unwind without closing their parent graph.
+        canvas.focus_node(model)
+        await pilot.press('m')
+        assert isinstance(app.screen, LineageActions)
+        await pilot.press('escape')
+        assert app.lineage.visible and canvas.view.has_focus
+        app.lineage.perform(model, 'ai-prompt')
+        await pilot.pause()
+        assert isinstance(app.screen, LineageAIPromptScreen)
+        await pilot.press('escape')
+        assert app.lineage.visible and canvas.view.has_focus
+        app.lineage.perform(model, 'compare')
+        await pilot.pause()
+        assert isinstance(app.screen, InitGitScreen)
+        await pilot.press('escape')
+        assert app.lineage.visible and canvas.view.has_focus
+        assert app.editor.text == sql and not app.session.history and d1_harness.requests == requests
 
 
 @async_test

@@ -6,9 +6,10 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache
-from itertools import islice
+from itertools import islice, product
 from pathlib import PurePosixPath
 import re
+from typing import Literal
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
 from jinja2.ext import Extension
@@ -22,7 +23,7 @@ from sqlglot.tokenizer_core import Token, TokenType
 import yaml
 
 from datapug.dbt import DbtError, _UniqueLoader, yaml_error_hint
-from datapug.dbt_index import DbtIndex, DbtResource, template_calls
+from datapug.dbt_index import DbtIndex, DbtResource, _calls, _tags, template_calls
 from datapug.dbt_jinja import syntax_span
 from datapug.dbt_lint import call_warnings, projection_problems, select_warnings, types_incompatible
 from datapug.dbt_source_edits import MissingSource
@@ -113,6 +114,20 @@ class _FieldEvidence(ColumnLineage):
 
 
 @dataclass(frozen=True)
+class RowInfluence:
+    """Structural row/filter/grain influence (strictly separate from value-origin ColumnLineage)."""
+
+    kind: Literal["join", "filter", "aggregation"]
+    detail: str
+    relation: str = ""
+    join_type: str = ""
+    fanout_risk: bool = False
+    predicates: tuple[str, ...] = ()
+    group_by: tuple[str, ...] = ()
+    line: int | None = None
+
+
+@dataclass(frozen=True)
 class DbtAnalysis:
     diagnostics: tuple[Diagnostic, ...] = ()
     hovers: tuple[Insight, ...] = ()
@@ -121,6 +136,8 @@ class DbtAnalysis:
     uses: tuple[ColumnUse, ...] = ()
     complete: bool = False
     coverage_note: str = ""  # Diagnostic coverage, independent of output-column lineage.
+    dynamic_jinja_constructs: tuple[str, ...] = ()
+    row_influences: tuple[RowInfluence, ...] = ()
 
     def output_at(self, offset: int) -> ColumnLineage | None:
         for point in (offset, offset - 1):
@@ -304,6 +321,7 @@ class _Shadow:
         self.starts: list[int] = []
         self.length = 0
         self.refs: dict[str, tuple[DbtResource | None, Insight]] = {}
+        self.this_tables: dict[str, TableDef] = {}
         self.configs: list[tuple[int, int]] = []
         self.opaque: list[int] = []  # Shadow offsets of unrendered template fragments.
         self.synthetic_prefix = ""
@@ -532,6 +550,99 @@ class _Shape:
     complete: bool = False
     resource_key: str = ""
     limited: bool = False
+    star_safe: bool = True
+
+
+_JINJA_TAG_OPEN = re.compile(r"\{[{%#]")
+
+
+def _blank_lines(text: str) -> str:
+    return re.sub(r"[^\r\n]+", lambda match: " " * len(match[0]), text)
+
+
+def _templated_branches(text: str) -> tuple[tuple[str, tuple[tuple[int, int], ...]], ...]:
+    """Enumerate up to 8 reachable branch variants preserving exact character offsets."""
+    always: list[tuple[int, int]] = []
+    groups: list[list[tuple[int, int]]] = []
+    stack: list[tuple[list[tuple[int, int]], int, bool]] = []
+    captures: list[tuple[str, int]] = []
+    last = 0
+    for tag in _tags(text):
+        last = tag.end
+        if not tag.closed or tag.broken:
+            return ()
+        if tag.kind == "#":
+            always.append((tag.start, tag.end))
+            continue
+        if tag.kind == "raw":
+            if _JINJA_TAG_OPEN.search(text, tag.body_start, tag.body_end):
+                return ()
+            always.extend(((tag.start, tag.body_start), (tag.body_end, tag.end)))
+            continue
+        if tag.kind != "%":
+            continue
+        word = tag.tokens[0].text if tag.tokens else ""
+        if word in {"macro", "docs", "test", "snapshot", "materialization"} or (
+                word == "set" and not any(t.text == "=" for t in tag.tokens)):
+            captures.append((word, tag.start))
+        elif captures:
+            if word == "end" + captures[-1][0]:
+                _, start = captures.pop()
+                always.append((start, tag.end))
+        elif word == "if":
+            stack.append(([], tag.end, False))
+        elif word in {"elif", "else", "endif"}:
+            if not stack:
+                return ()
+            arms, start, has_else = stack.pop()
+            arms.append((start, tag.start))
+            if word == "endif":
+                if not has_else:
+                    arms.append((tag.start, tag.start))
+                groups.append(arms)
+            elif not has_else:
+                stack.append((arms, tag.end, word == "else"))
+            else:
+                return ()
+        elif word not in {"set", "do"}:
+            return ()
+        always.append((tag.start, tag.end))
+    if stack or captures or _JINJA_TAG_OPEN.search(text, last):
+        return ()
+    total = 1
+    for arms in groups:
+        total *= len(arms)
+        if total > 8:
+            return ()
+    variants: list[tuple[str, tuple[tuple[int, int], ...]]] = []
+    seen_texts: set[str] = set()
+    for selected in product(*groups) if groups else ((),):
+        raw_hidden = always + [arm for arms, kept in zip(groups, selected) for arm in arms if arm != kept]
+        merged: list[tuple[int, int]] = []
+        for a, b in sorted(raw_hidden):
+            if a >= b:
+                continue
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        if not merged:
+            if text not in seen_texts:
+                seen_texts.add(text)
+                variants.append((text, ()))
+            continue
+        chunks: list[str] = []
+        pos = 0
+        for a, b in merged:
+            chunks.append(text[pos:a])
+            chunks.append(_blank_lines(text[a:b]))
+            pos = b
+        chunks.append(text[pos:])
+        branch_text = "".join(chunks)
+        if branch_text not in seen_texts:
+            seen_texts.add(branch_text)
+            variants.append((branch_text, tuple(merged)))
+    return tuple(variants)
 
 
 @dataclass(frozen=True)
@@ -585,7 +696,7 @@ class _ColumnRewrite:
 
 
 def _shape(columns: tuple[ColumnDef, ...], label: str, *, key: str = "",
-           complete: bool = False) -> _Shape:
+           complete: bool = False, star_safe: bool = True) -> _Shape:
     limited = len(columns) > _MAX_FIELDS
     if limited:
         columns, complete = columns[:_MAX_FIELDS], False
@@ -593,7 +704,7 @@ def _shape(columns: tuple[ColumnDef, ...], label: str, *, key: str = "",
     for column in columns:
         origin = ColumnOrigin(key, label, column.name)
         fields.append(ColumnLineage(column, (origin,), name_from=origin if key else None))
-    return _Shape(tuple(fields), complete, key, limited)
+    return _Shape(tuple(fields), complete, key, limited, star_safe=star_safe)
 
 
 def _deduplicate(origins: Iterable[ColumnOrigin]) -> tuple[ColumnOrigin, ...]:
@@ -682,6 +793,38 @@ class _Analysis:
                                                           declared.doc or column.doc)))
         return replace(shape, fields=tuple(fields))
 
+    def enrich_types(self, shape: _Shape, table: TableDef) -> _Shape:
+        by_name = {self.key(col.name): col for col in table.columns}
+        fields = []
+        for field in shape.fields:
+            column = field.column
+            physical = by_name.get(self.key(column.name))
+            if physical is not None and not column.type and physical.type:
+                field = replace(field, column=replace(column, type=physical.type))
+            fields.append(field)
+        return replace(shape, fields=tuple(fields))
+
+    def catalog_table(self, resource: DbtResource, *, exact: bool = False) -> tuple[TableDef | None, bool]:
+        if resource.relation:
+            if exact:
+                identity = self.relation_parts(resource.relation)
+                table = self.alias_table(identity) if identity else None
+            else:
+                table = self.schema.table_by_name(resource.relation, dialect=self.dialect)
+            if table is not None:
+                proven = (
+                    not resource.path.lower().endswith(".sql")
+                    or self.index is None
+                    or self.index.artifact_matches(resource)
+                )
+                return table, proven
+        if resource.artifact_relation:
+            identity = self.relation_parts(resource.artifact_relation)
+            table = self.alias_table(identity) if identity else None
+            proven = table is not None and (self.index is not None and self.index.artifact_matches(resource))
+            return table, proven
+        return None, False
+
     def resource(self, resource: DbtResource) -> _Shape:
         if resource.key in self.resources:
             return self.resources[resource.key]
@@ -690,7 +833,8 @@ class _Analysis:
         declared = resource.columns
         projected = _Shape()
         inspected: list[_Shape] = []
-        if (self.index is not None and resource.path.lower().endswith(".sql")
+        is_sql = resource.path.lower().endswith(".sql")
+        if (self.index is not None and is_sql
                 and len(self.active) < _MAX_DEPTH and self.upstream_count < _MAX_UPSTREAM
                 and self.upstream_chars < _MAX_UPSTREAM_CHARS):
             try:
@@ -707,35 +851,68 @@ class _Analysis:
                     finally:
                         self.active.remove(resource.key)
         projected = self.enrich(projected, declared)
-        catalog = (self.schema.table_by_name(resource.relation, dialect=self.dialect)
-                   if resource.relation and not resource.path.lower().endswith(".sql") else None)
-        if catalog is not None and not resource.columns_complete:
-            projected = self.enrich(_shape(catalog.columns, resource.label,
-                                          complete=self.schema.has_complete_columns(catalog)), declared)
+        star_safe = projected.star_safe
+        if not is_sql:
+            catalog, _ = self.catalog_table(resource, exact=False)
+            if catalog is not None and not resource.columns_complete:
+                projected = self.enrich(_shape(catalog.columns, resource.label,
+                                              complete=self.schema.has_complete_columns(catalog)), declared)
+                star_safe = projected.star_safe
+        elif not self.document and self.collect_fields:
+            catalog, proven = self.catalog_table(resource, exact=True)
+            if catalog is not None:
+                if projected.complete:
+                    if proven:
+                        projected = self.enrich_types(projected, catalog)
+                elif not resource.columns_complete:
+                    if proven:
+                        projected = self.enrich(_shape(catalog.columns, resource.label,
+                                                      complete=self.schema.has_complete_columns(catalog),
+                                                      star_safe=False), declared)
+                        star_safe = False
+                    else:
+                        existing = {self.key(field.column.name) for field in projected.fields}
+                        extra = tuple(
+                            ColumnLineage(col, (ColumnOrigin(resource.key, resource.label, col.name),))
+                            for col in catalog.columns if self.key(col.name) not in existing
+                        )
+                        projected = self.enrich(replace(projected, fields=projected.fields + extra,
+                                                        complete=False, star_safe=False), declared)
+                        star_safe = False
         columns = tuple(field.column for field in projected.fields)
         if not projected.complete:
             names = {self.key(col.name) for col in columns}
             columns += tuple(col for col in declared if self.key(col.name) not in names)
         complete = projected.complete or resource.columns_complete
         result = _shape(columns, resource.label, key=resource.key, complete=complete)
+        if not star_safe:
+            result = replace(result, star_safe=False)
         if projected.limited:
             result = replace(result, complete=False, limited=True)
         if self.collect_fields:
             # Value evidence crosses the model boundary; the rename edge above
             # still stops at the referenced model's own output column.
             proof = self.enrich(inspected[0], declared) if len(inspected) == 1 else _Shape()
-            if resource.relation and not proof.fields and not (self.document and resource.kind == 'model'):
-                identity = self.relation_parts(resource.relation)
-                if identity and (exact := self.alias_table(identity)) is not None:
-                    proof = self.enrich(_shape(exact.columns, exact.name,
-                                              complete=self.schema.has_complete_columns(exact)), declared)
-            proven = list(proof.fields)
+            if not (self.document and resource.kind == 'model'):
+                exact, proven = self.catalog_table(resource, exact=True)
+                if exact is not None:
+                    if proof.complete:
+                        if proven:
+                            proof = self.enrich_types(proof, exact)
+                    elif proven:
+                        proof = self.enrich(_shape(exact.columns, exact.name,
+                                                  complete=self.schema.has_complete_columns(exact),
+                                                  star_safe=not is_sql), declared)
+                    elif not proof.fields:
+                        proof = self.enrich(_shape(exact.columns, exact.name,
+                                                  complete=False, star_safe=False), declared)
+            proven_fields = list(proof.fields)
             if not proof.complete:
-                names = {self.key(f.column.name) for f in proven}
-                proven.extend(islice((_FieldEvidence(col, (), partial=resource.kind == 'model', declared_only=True) for col in declared
-                                      if self.key(col.name) not in names), _MAX_FIELDS + 1 - len(proven)))
+                names = {self.key(f.column.name) for f in proven_fields}
+                proven_fields.extend(islice((_FieldEvidence(col, (), partial=resource.kind == 'model', declared_only=True) for col in declared
+                                      if self.key(col.name) not in names), _MAX_FIELDS + 1 - len(proven_fields)))
             evidence = []
-            for upstream in proven[:_MAX_FIELDS]:
+            for upstream in proven_fields[:_MAX_FIELDS]:
                 origin = ColumnOrigin(resource.key, resource.label, upstream.column.name)
                 origins = _deduplicate((origin, *upstream.origins))
                 evidence.append(_FieldEvidence(upstream.column, origins or (origin,),
@@ -743,13 +920,239 @@ class _Analysis:
                                                partial=not origins or getattr(upstream, 'partial', False),
                                                declared_only=getattr(upstream, 'declared_only', False)))
             self.field_resources[resource.key] = _Shape(tuple(evidence), (proof.complete or resource.columns_complete)
-                                                       and len(proven) <= _MAX_FIELDS, resource.key)
+                                                       and len(proven_fields) <= _MAX_FIELDS, resource.key,
+                                                       star_safe=proof.star_safe)
         self.resources[resource.key] = result
         return result
 
+    def _templated_shadow(self, branch_text: str, package: str | None,
+                          own_resource: DbtResource | None) -> _Shadow | None:
+        tags = tuple(_tags(branch_text))
+        if not tags:
+            shadow = _Shadow(branch_text)
+            shadow.append(0, len(branch_text))
+            return shadow
+        parts: list[str] = []
+        pos = 0
+        for tag in tags:
+            if not tag.closed or tag.broken or tag.kind != "{":
+                return None
+            parts.extend((branch_text[pos:tag.start], "x" * (tag.end - tag.start)))
+            pos = tag.end
+        parts.append(branch_text[pos:])
+        try:
+            probe = lex_sql("".join(parts), dialect=self.dialect)
+        except SqlError:
+            return None
+        shadow = _Shadow(branch_text)
+        occupied = set(re.findall(r"__datapug_relation_([0-9]+)_", branch_text.lower()))
+        family = 0
+        while str(family) in occupied:
+            family += 1
+        prefix = f"__datapug_relation_{family}_"
+        shadow.synthetic_prefix = prefix
+        pos = 0
+        tok_idx = 0
+        for tag in tags:
+            shadow.append(pos, tag.start)
+            while tok_idx < len(probe) and probe[tok_idx].end <= tag.start:
+                tok_idx += 1
+            token = probe[tok_idx] if tok_idx < len(probe) else None
+            if token is not None and token.kind in {"string", "dollar_string", "comment"}:
+                shadow.append(tag.start, tag.end, _blank_lines(branch_text[tag.start:tag.end]))
+            elif token is not None and token.kind == "quoted_identifier":
+                shadow.append(tag.start, tag.end, "x" * (tag.end - tag.start))
+            else:
+                words = [t.text for t in tag.tokens]
+                if _tag_call(words, "config"):
+                    shadow.append(tag.start, tag.end, _blank_lines(branch_text[tag.start:tag.end]))
+                else:
+                    call = next((c for c in _calls((tag,)) if c.standalone and not c.dynamic), None)
+                    if call is not None:
+                        resource = (self.index.resolve(call.kind, call.args, call.kwargs, package=package)
+                                    if self.index is not None else None)
+                        symbol = f"{prefix}{len(shadow.refs)}"
+                        authored = branch_text[call.start:call.end]
+                        insight = (_relation_insight(call.start, call.end, resource.label, resource.columns, resource.key)
+                                   if resource is not None else Insight(call.start, call.end, authored))
+                        shadow.refs[symbol] = (resource, insight)
+                        shadow.append(tag.start, tag.end, symbol)
+                    elif words == ["this"]:
+                        symbol = f"{prefix}{len(shadow.refs)}"
+                        shadow.refs[symbol] = (None, Insight(tag.start, tag.end, branch_text[tag.start:tag.end]))
+                        if own_resource is not None:
+                            exact, proven = self.catalog_table(own_resource, exact=True)
+                            if exact is not None and proven:
+                                shadow.this_tables[symbol] = exact
+                        shadow.append(tag.start, tag.end, symbol)
+                    else:
+                        shadow.append(tag.start, tag.end, " (NULL) ")
+            pos = tag.end
+        shadow.append(pos, len(branch_text))
+        return shadow
+
+    def _check_templated_bindings(
+        self, text: str, package: str | None, own_resource: DbtResource | None,
+        problems: list[Diagnostic], hovers: list[Insight], warnings: _Warnings | None,
+    ) -> bool:
+        branches = _templated_branches(text)
+        if not branches:
+            return False
+        parser = _editor_parser(self.parser.parser_class)(dialect=self.parser)
+        branch_records: list[tuple[
+            tuple[tuple[int, int], ...],
+            list[tuple[int, int]],
+            dict[tuple[int, int, str, str, str], Diagnostic],
+            dict[tuple[int, int], Insight],
+            dict[tuple[int, int], Insight],
+        ]] = []
+        any_relations = False
+        for branch_text, hidden in branches:
+            bshadow = self._templated_shadow(branch_text, package, own_resource)
+            if bshadow is None:
+                return False
+            bsql = bshadow.text
+            try:
+                lexed = lex_sql(bsql, dialect=self.dialect)
+            except SqlError:
+                return False
+            native = tuple(t for t in lexed if t.kind not in {"whitespace", "comment"})
+            if not native or len(native) > _MAX_TOKENS:
+                return False
+            parsed_spans: list[tuple[int, int]] = []
+            bproblems: dict[tuple[int, int, str, str, str], Diagnostic] = {}
+            bhovers: dict[tuple[int, int], Insight] = {}
+            bcall_details: dict[tuple[int, int], Insight] = {}
+            cte_ends = _cte_ends(native) if any(t.kind == "word" and t.text.upper() == "WITH" for t in native) else {}
+            for start, stop, _, mode in _command_chunks(native, self.dialect):
+                if mode != "parse":
+                    continue
+                begin, end = native[start].start, native[stop - 1].end
+                if _unmatched_parenthesis(native, start, stop):
+                    continue
+                if self.dialect == "postgres" and any(
+                    native[j].text.upper() == "RETURNING" and native[j + 1].text.upper() == "WITH"
+                    and native[j + 2].text == "(" for j in range(start, stop - 2)
+                ):
+                    continue
+                try:
+                    chunk = self.parser.tokenize(bsql[begin:end])
+                    if not chunk:
+                        continue
+                    for token in chunk:
+                        token.start += begin
+                        token.end += begin
+                    if _list_syntax(chunk, self.dialect) is not None:
+                        continue
+                    parsed = parser.parse(chunk, bsql)
+                except (ParseError, TokenError, _OpaqueCommand, RecursionError):
+                    continue
+                if len(parsed) != 1 or parsed[0] is None:
+                    continue
+                statement = parsed[0]
+                if isinstance(statement, exp.Create):
+                    body = statement.args.get("expression")
+                    if not isinstance(body, exp.Query):
+                        continue
+                    statement = body
+                if not isinstance(statement, exp.Query):
+                    continue
+                derived_spans = _derived_spans(chunk)
+                local_warnings = _Warnings(text)
+                local_call_details: dict[Insight, Insight] = {}
+                local_hovers: list[Insight] = []
+                query = _Projection(self, bshadow, local_hovers, None, local_call_details, None, None,
+                                    local_warnings, cte_ends, derived_spans, templated=True)
+                field_query = _FieldProjection(self, bshadow, None, None, {}, None, None, None, cte_ends, derived_spans)
+                field_query.insights = local_hovers
+                binding_problems: list[Diagnostic] = []
+                field_query.binding_problems = binding_problems
+                try:
+                    query.analyze(statement, field_query)
+                except (OptimizeError, RecursionError):
+                    continue
+                stmt_has_relations = any(field_query.binding_inputs.values())
+                if not stmt_has_relations:
+                    continue
+                any_relations = True
+                parsed_spans.append(bshadow.span(begin, end))
+                for diag in binding_problems:
+                    bproblems[(diag.start, diag.end, diag.message, diag.source, diag.severity)] = diag
+                for diag in local_warnings.items:
+                    bproblems[(diag.start, diag.end, diag.message, diag.source, diag.severity)] = diag
+                for item in local_hovers:
+                    if item.column_reference_start is not None:
+                        bhovers.setdefault((item.start, item.end), item)
+                for call_hover, enriched in local_call_details.items():
+                    bcall_details[(call_hover.start, call_hover.end)] = enriched
+            branch_records.append((hidden, parsed_spans, bproblems, bhovers, bcall_details))
+
+        if not any_relations or not branch_records:
+            return False
+
+        def visible_in(start: int, end: int, hidden: tuple[tuple[int, int], ...]) -> bool:
+            return not any(h_start < end and start < h_end for h_start, h_end in hidden)
+
+        def covered_by(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+            return any(p_start <= start and end <= p_end for p_start, p_end in spans)
+
+        existing_diag_spans = {(d.start, d.end) for d in problems}
+        existing_hover_starts = {h.start for h in hovers if h.column_reference_start is not None}
+        all_diag_keys: dict[tuple[int, int, str, str, str], Diagnostic] = {}
+        all_hover_spans: dict[tuple[int, int], Insight] = {}
+        for _, _, bproblems, bhovers, _ in branch_records:
+            all_diag_keys.update(bproblems)
+            for span_key, item in bhovers.items():
+                all_hover_spans.setdefault(span_key, item)
+
+        added = False
+        for key, diag in all_diag_keys.items():
+            start, end = diag.start, diag.end
+            if (start, end) in existing_diag_spans:
+                continue
+            relevant = [rec for rec in branch_records if visible_in(start, end, rec[0])]
+            if relevant and all(covered_by(start, end, rec[1]) and key in rec[2] for rec in relevant):
+                if diag.severity == "warning" and warnings is not None:
+                    warnings.add(start, end, diag.message, diag.source)
+                else:
+                    problems.append(diag)
+                existing_diag_spans.add((start, end))
+                added = True
+
+        for span_key, item in all_hover_spans.items():
+            start, end = span_key
+            if start in existing_hover_starts:
+                continue
+            relevant = [rec for rec in branch_records if visible_in(start, end, rec[0])]
+            if relevant and all(
+                covered_by(start, end, rec[1]) and (other := rec[3].get(span_key)) is not None
+                and other.title == item.title and other.note == item.note
+                for rec in relevant
+            ):
+                hovers.append(item)
+                existing_hover_starts.add(start)
+                added = True
+
+        # Enrich ref/source call hovers with discovered columns when all visible branches agree.
+        for idx, hover in enumerate(hovers):
+            if hover.column_reference_start is not None or not hover.resource_key:
+                continue
+            span_key = (hover.start, hover.end)
+            relevant = [rec for rec in branch_records if visible_in(hover.start, hover.end, rec[0])]
+            if not relevant:
+                continue
+            first = relevant[0][4].get(span_key)
+            if first is not None and all(
+                (other := rec[4].get(span_key)) is not None and other.text == first.text
+                for rec in relevant
+            ):
+                hovers[idx] = first
+        return added
+
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
             rewrite: _ColumnRewrite | None = None, project: bool = False,
-            inspected: list[_Shape] | None = None) -> tuple[_Shape, DbtAnalysis]:
+            inspected: list[_Shape] | None = None,
+            own_resource: DbtResource | None = None) -> tuple[_Shape, DbtAnalysis]:
         present = warnings is not None
         if self.native and not project:
             shadow = _Shadow(text)
@@ -936,13 +1339,21 @@ class _Analysis:
                 results.append(result)
         if call_details:
             hovers = [call_details.get(hover, hover) for hover in hovers]
+        templated_checked = False
+        if (present and rewrite is None and not self.native and not self.document
+                and shadow.opaque and error is None):
+            templated_checked = self._check_templated_bindings(
+                text, package, own_resource, problems, hovers, warnings)
         if invalid_sql:
             # Recovery is for inspection, never for lineage or edits.
             hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition
                       or (h.start, h.end) in call_sites]
         coverage = ''
         if shadow.opaque:
-            coverage = ('Partial: ' if commands else 'Not analyzed: ') + 'opaque Jinja hides SQL from offline checks.'
+            if templated_checked and not commands:
+                coverage = 'Partial: opaque Jinja hides parts of this query; column bindings checked offline.'
+            else:
+                coverage = ('Partial: ' if commands else 'Not analyzed: ') + 'opaque Jinja hides SQL from offline checks.'
         elif invalid_sql:
             coverage = ('Partial: some SQL could not be inspected offline.' if commands or problems else
                         'Not analyzed: statement not supported by offline checks.')
@@ -1253,7 +1664,7 @@ class _Projection:
                  hovers: list[Insight] | None, stars: list[StarExpansion] | None,
                  call_details: dict[Insight, Insight], uses: list[ColumnUse] | None,
                  rewrite: _ColumnRewrite | None, warnings: _Warnings | None, cte_ends: dict[int, int],
-                 derived_spans: dict[int, tuple[int, int]]) -> None:
+                 derived_spans: dict[int, tuple[int, int]], *, templated: bool = False) -> None:
         self.analysis, self.shadow = analysis, shadow
         self.hovers, self.stars = hovers, stars
         self.call_details = call_details
@@ -1261,6 +1672,7 @@ class _Projection:
         self.derived_spans = derived_spans
         self.uses, self.rewrite = uses, rewrite
         self.warnings = warnings
+        self.templated = templated
         self.outputs: dict[int, _Shape] = {}
         self.unverified_input = False
         self.original_names: dict[int, str] = {}
@@ -1713,10 +2125,20 @@ class _Projection:
                     if self.field_only:
                         label = f'CTE {label}'
                 elif len(parts) == 1 and parts[0] in self.shadow.refs:
-                    resource, call = self.shadow.refs[parts[0]]
+                    symbol = parts[0]
+                    resource, call = self.shadow.refs[symbol]
                     label = call.text
                     parts, qualifier = (), ""  # Never expose a synthetic SQL identifier.
-                    if resource is not None:
+                    if (this_table := self.shadow.this_tables.get(symbol)) is not None:
+                        shape = _shape(this_table.columns, this_table.name,
+                                       complete=self.analysis.schema.has_complete_columns(this_table),
+                                       star_safe=False)
+                        label = this_table.name
+                        physical = self.analysis.relation_parts(this_table.name)
+                        if physical:
+                            parts = physical
+                            qualifier = this_table.name
+                    elif resource is not None:
                         shape = self.resource(resource)
                         if self.rewrite is not None and (names := self.rewrite.sources.get(resource.key)):
                             known = {field.column.name for field in shape.fields}
@@ -1728,11 +2150,12 @@ class _Projection:
                             note = f"Preview limited to {_MAX_FIELDS} fields." if shape.limited else ""
                             self.call_details[call] = _relation_insight(call.start, call.end, label, fields,
                                                                        resource.key, note)
-                        if resource.relation:
-                            physical = self.analysis.relation_parts(resource.relation)
+                        physical_name = resource.relation or resource.artifact_relation
+                        if physical_name:
+                            physical = self.analysis.relation_parts(physical_name)
                             if physical:
                                 parts = physical
-                                qualifier = resource.relation
+                                qualifier = physical_name
                 else:
                     shape, label, table = self.physical(parts, qualifier, label)
                 if isinstance(alias, exp.TableAlias) and alias.columns:
@@ -1809,12 +2232,12 @@ class _Projection:
             if field is not None:
                 resolved[id(node)] = field
                 self.use(_span(node.this), field)
-            elif self.warnings is not None and not self.analysis.native:
+            elif self.warnings is not None and not self.analysis.native and not self.templated:
                 self.check_column(node, scope, relations, merged)
 
         if self.warnings is not None:
             self.join_warnings(joins, relations, resolved)
-        if self.warnings is not None and not self.analysis.native:
+        if self.warnings is not None and not self.analysis.native and not self.templated:
 
             def column_type(node: exp.Column) -> str:
                 field = resolved.get(id(node))
@@ -2072,15 +2495,16 @@ class _Projection:
             for field in fields:
                 self.use(span, field, implicit=True)
         complete = not limited and all(relation.shape.complete for relation in relations)
+        star_safe = complete and all(relation.shape.star_safe for relation in relations)
         if self.stars is not None and (span := _span(star)) is not None:
             first = _span(projection.parts[0]) if qualified else span
             if first is not None:
                 start, end = self.shadow.span(first[0], span[1])
-                replacement = self.star_replacement(relations, projection, start, end) if complete else ""
+                replacement = self.star_replacement(relations, projection, start, end) if star_safe else ""
                 self.stars.append(StarExpansion(start, end, tuple(_column_text(f.column) for f in fields), replacement))
-                title = "Star projection" if complete else "Star projection — known columns only (partial schema)"
-                self.relation_hover(span, title, _Shape(fields, complete, limited=limited))
-        return _Shape(fields, complete, limited=limited)
+                title = "Star projection" if star_safe else "Star projection — known columns only (partial schema)"
+                self.relation_hover(span, title, _Shape(fields, complete, limited=limited, star_safe=star_safe))
+        return _Shape(fields, complete, limited=limited, star_safe=star_safe)
 
     def star_replacement(self, relations: tuple[_Relation, ...], projection: exp.Star | exp.Column,
                          start: int, end: int) -> str:
@@ -2756,7 +3180,7 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
     packages = {resource.package for resource in own}
     warnings = _Warnings(text)
     shape, result = analysis.sql(text, package=next(iter(packages)) if len(packages) == 1 else None,
-                                 warnings=warnings)
+                                 warnings=warnings, own_resource=own[0] if len(own) == 1 else None)
     if len(own) == 1:
         expected = {analysis.key(column.name): column.type for column in own[0].columns if column.type}
         for field in shape.fields:
@@ -2767,16 +3191,230 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
                                  f'Output {column.name!r} has known type {column.type}; properties declare {declared}.',
                                  'dbt')
         shape = analysis.enrich(shape, own[0].columns)
-    return _with_feedback(result, shape, warnings)
+    return _with_feedback(
+        result,
+        shape,
+        warnings,
+        dynamic_jinja_constructs=_detect_dynamic_jinja_constructs(text),
+        row_influences=_extract_row_influences(text, index, dialect),
+    )
 
 
-def _with_feedback(result: DbtAnalysis, shape: _Shape, warnings: _Warnings) -> DbtAnalysis:
+_DYNAMIC_JINJA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\{%-?\s*for\b", re.IGNORECASE), "for loop ({% for %})"),
+    (re.compile(r"\{%-?\s*if\b", re.IGNORECASE), "conditional block ({% if %})"),
+    (re.compile(r"\brun_query\s*\(", re.IGNORECASE), "run_query()"),
+    (re.compile(r"\b(?:dbt_utils\.)?union_relations\s*\(", re.IGNORECASE), "dbt_utils.union_relations()"),
+    (re.compile(r"\b(?:adapter\.)?get_columns_in_relation\s*\(", re.IGNORECASE), "adapter.get_columns_in_relation()"),
+    (re.compile(r"\b(?:dbt_utils\.)?star\s*\(", re.IGNORECASE), "dbt_utils.star()"),
+    (re.compile(r"\bvar\s*\(", re.IGNORECASE), "var()"),
+)
+_INFLUENCE_JINJA_COMMENT = re.compile(r"\{#[\s\S]*?#\}")
+_INFLUENCE_JINJA_CONFIG = re.compile(r"\{\{[-+]?\s*config\s*\([\s\S]*?\)\s*[-+]?\}\}", re.IGNORECASE)
+_INFLUENCE_JINJA_BLOCK = re.compile(r"\{%[\s\S]*?%\}")
+_INFLUENCE_JINJA_EXPR = re.compile(r"\{\{[\s\S]*?\}\}")
+
+
+def _detect_dynamic_jinja_constructs(text: str) -> tuple[str, ...]:
+    """Identify dynamic Jinja constructs that prevent complete static column/edge resolution."""
+    if not text or ("{{" not in text and "{%" not in text):
+        return ()
+    stripped = _INFLUENCE_JINJA_COMMENT.sub("", text)
+    found: list[str] = []
+    for pattern, label in _DYNAMIC_JINJA_PATTERNS:
+        if pattern.search(stripped):
+            found.append(label)
+    if any(call.dynamic for call in template_calls(text)):
+        found.append("dynamic ref()/source()")
+    return tuple(dict.fromkeys(found))
+
+
+def _unique_columns_for_resource(index: DbtIndex | None, resource: DbtResource | None) -> frozenset[str]:
+    if index is None or resource is None:
+        return frozenset()
+    cols: set[str] = set()
+    for test in index.tests.get(resource.key, ()):
+        tname = test.type.rsplit(".", 1)[-1].casefold()
+        if tname in {"unique", "primary_key"} and test.column:
+            cols.add(test.column.casefold())
+    return frozenset(cols)
+
+
+def _extract_row_influences(text: str, index: DbtIndex | None, dialect: str) -> tuple[RowInfluence, ...]:
+    """Extract structural join fanout risks, WHERE/HAVING/QUALIFY filters, and GROUP BY grain shifts.
+
+    Strictly separate from value-origin ColumnLineage so column_edges stay unpolluted.
+    """
+    if not text or len(text) > _MAX_CHARS:
+        return ()
+    # Substitute literal {{ ref(...) }} / {{ source(...) }} tags with deterministic placeholder
+    # table names while mapping them back to indexed resources for unique-key verification.
+    placeholder_map: dict[str, tuple[str, DbtResource | None]] = {}
+    counter = 0
+
+    def _replace_jinja_expr(match: re.Match[str]) -> str:
+        nonlocal counter
+        tag_text = match.group(0)
+        calls = template_calls(tag_text)
+        if len(calls) == 1 and not calls[0].dynamic:
+            call = calls[0]
+            ph = f"__dp_rel_{counter}"
+            counter += 1
+            res = (
+                index.resolve(call.kind, call.args, call.kwargs, package=index.package)
+                if index is not None
+                else None
+            )
+            display_rel = (
+                (f"{res.source}.{res.name}" if res.kind == "source" and res.source else res.name)
+                if res is not None
+                else (call.args[-1] if call.args else ph)
+            )
+            placeholder_map[ph.casefold()] = (display_rel, res)
+            return ph
+        return "__dp_expr"
+
+    cleaned = _INFLUENCE_JINJA_COMMENT.sub(" ", text)
+    cleaned = _INFLUENCE_JINJA_CONFIG.sub(" ", cleaned)
+    cleaned = _INFLUENCE_JINJA_BLOCK.sub(" ", cleaned)
+    cleaned = _INFLUENCE_JINJA_EXPR.sub(_replace_jinja_expr, cleaned)
+
+    sql_dialect = {"postgres": "postgres", "duckdb": "duckdb", "sqlite": "sqlite"}.get(dialect, "postgres")
+    try:
+        tree = Dialect.get_or_raise(sql_dialect).parse(cleaned)
+    except (ParseError, TokenError, ValueError):
+        return ()
+    if not tree:
+        return ()
+
+    influences: list[RowInfluence] = []
+    for stmt in tree[:4]:
+        if stmt is None:
+            continue
+        for select in stmt.find_all(exp.Select):
+            # Map table aliases in this SELECT to (display_rel, DbtResource | None).
+            alias_map: dict[str, tuple[str, DbtResource | None]] = {}
+            from_clause = select.args.get("from_") or select.args.get("from")
+            if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Table):
+                tbl = from_clause.this
+                raw_name = tbl.name
+                display_rel, res = placeholder_map.get(raw_name.casefold(), (raw_name, None))
+                alias = (tbl.alias or raw_name).casefold()
+                alias_map[alias] = (display_rel, res)
+                alias_map[raw_name.casefold()] = (display_rel, res)
+
+            # 1) Joins and fanout risk analysis
+            for join in select.args.get("joins") or ():
+                if not isinstance(join, exp.Join):
+                    continue
+                target = join.this
+                raw_name = target.name if isinstance(target, exp.Table) else target.sql(dialect=sql_dialect)[:64]
+                display_rel, res = placeholder_map.get(raw_name.casefold(), (raw_name, None))
+                join_alias = (target.alias if isinstance(target, exp.Table) and target.alias else raw_name).casefold()
+                alias_map[join_alias] = (display_rel, res)
+                alias_map[raw_name.casefold()] = (display_rel, res)
+
+                side = (join.args.get("side") or "").upper()
+                kind_kw = (join.args.get("kind") or "").upper()
+                join_type = " ".join(p for p in (side, kind_kw, "JOIN") if p) or "JOIN"
+
+                on_expr = join.args.get("on")
+                using_expr = join.args.get("using")
+                unique_cols = _unique_columns_for_resource(index, res)
+
+                if kind_kw == "CROSS" or (on_expr is None and not using_expr):
+                    fanout_risk = True
+                    reason = "unconstrained/CROSS join (Cartesian fanout risk)"
+                else:
+                    # Collect columns on the joined relation referenced in equality join predicates.
+                    joined_key_cols: set[str] = set()
+                    if using_expr:
+                        for col_ident in using_expr:
+                            if hasattr(col_ident, "name") and col_ident.name:
+                                joined_key_cols.add(col_ident.name.casefold())
+                    if on_expr is not None:
+                        for eq in on_expr.find_all(exp.EQ):
+                            for side_node in (eq.left, eq.right):
+                                if isinstance(side_node, exp.Column) and side_node.name:
+                                    tbl_qual = (side_node.table or "").casefold()
+                                    if not tbl_qual or tbl_qual in {join_alias, raw_name.casefold(), display_rel.casefold()}:
+                                        joined_key_cols.add(side_node.name.casefold())
+                    has_unique_guarantee = bool(unique_cols and (joined_key_cols & unique_cols))
+                    fanout_risk = not has_unique_guarantee
+                    if has_unique_guarantee:
+                        matched_u = ", ".join(sorted(joined_key_cols & unique_cols))
+                        reason = f"1:1/N:1 lookup via unique key ({matched_u})"
+                    else:
+                        key_hint = ", ".join(sorted(joined_key_cols)) if joined_key_cols else "join key"
+                        reason = f"potential fanout — no unique test on {display_rel} ({key_hint})"
+
+                influences.append(RowInfluence(
+                    kind="join",
+                    detail=f"{join_type} {display_rel}: {reason}",
+                    relation=display_rel,
+                    join_type=join_type,
+                    fanout_risk=fanout_risk,
+                    predicates=((on_expr.sql(dialect=sql_dialect)[:160],) if on_expr is not None else ()),
+                ))
+
+            # 2) Filter predicates (WHERE, HAVING, QUALIFY)
+            for clause_name, clause_label in (("where", "WHERE"), ("having", "HAVING"), ("qualify", "QUALIFY")):
+                clause = select.args.get(clause_name)
+                if clause is None:
+                    continue
+                pred_sql = clause.this.sql(dialect=sql_dialect) if hasattr(clause, "this") and clause.this else clause.sql(dialect=sql_dialect)
+                pred_sql = " ".join(pred_sql.split())[:180]
+                cols = tuple(dict.fromkeys(c.name for c in clause.find_all(exp.Column) if c.name))
+                influences.append(RowInfluence(
+                    kind="filter",
+                    detail=f"{clause_label} {pred_sql}",
+                    predicates=(pred_sql, *cols),
+                ))
+
+            # 3) Grain-changing aggregations (GROUP BY, DISTINCT, aggregate functions)
+            group = select.args.get("group")
+            distinct = select.args.get("distinct")
+            agg_funcs = tuple(dict.fromkeys(type(a).__name__.upper() for a in select.expressions for a in a.find_all(exp.AggFunc)))
+            if group is not None or distinct is not None or agg_funcs:
+                group_cols = tuple(
+                    " ".join(expr.sql(dialect=sql_dialect).split())
+                    for expr in (group.expressions if group is not None else ())
+                )
+                parts: list[str] = []
+                if distinct is not None:
+                    parts.append("SELECT DISTINCT")
+                if group_cols:
+                    parts.append("GROUP BY " + ", ".join(group_cols[:8]))
+                if agg_funcs:
+                    parts.append("aggregates: " + ", ".join(agg_funcs[:6]))
+                influences.append(RowInfluence(
+                    kind="aggregation",
+                    detail=" · ".join(parts) or "Aggregation",
+                    group_by=group_cols,
+                ))
+    return tuple(influences[:64])
+
+
+def _with_feedback(
+    result: DbtAnalysis,
+    shape: _Shape,
+    warnings: _Warnings,
+    *,
+    dynamic_jinja_constructs: tuple[str, ...] = (),
+    row_influences: tuple[RowInfluence, ...] = (),
+) -> DbtAnalysis:
     errors = {(p.start, p.end) for p in result.diagnostics if p.severity == 'error'}
     problems = set(result.diagnostics)
     problems.update(p for p in warnings.items if (p.start, p.end) not in errors or not (
         p.message.startswith('Column ') and p.message.endswith('in the known input schema.')))
-    return replace(result, columns=shape.fields, complete=shape.complete,
-                   diagnostics=tuple(sorted(problems, key=lambda d: (d.start, d.end, d.message))))
+    return replace(
+        result,
+        columns=shape.fields,
+        complete=shape.complete,
+        diagnostics=tuple(sorted(problems, key=lambda d: (d.start, d.end, d.message))),
+        dynamic_jinja_constructs=dynamic_jinja_constructs,
+        row_influences=row_influences,
+    )
 
 
 def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index: DbtIndex | None = None,
