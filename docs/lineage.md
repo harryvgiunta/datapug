@@ -43,11 +43,18 @@ Use a qualified identity when a name is ambiguous. **Tests**, **Sources**, and
 | **/** | Fuzzy node search; Enter centers the match |
 | **F**, **0** | Fit graph, reset zoom |
 | **+ / −**, **Shift+arrows** | Zoom, pan |
-| **Escape** | Clear trace/selection |
+| **Escape** | Close the innermost menu or floating window; on the graph, clear trace/selection first, then close Lineage |
 
 Drag to pan; wheel/trackpad pans, and Ctrl+wheel zooms. Names retain priority
 over badges and have full-name tooltips. The canvas renders the viewport rather
 than mounting a widget for every card.
+
+Double-click a model or source card to **Show** its authored SQL or YAML in a
+read-only floating window without replacing your editor page. **Edit** opens the
+full editor inside Lineage; **Show diffs** opens the node's code, column, and
+impact comparison when a diff is available. Escape from that comparison returns
+to Show; Escape again returns to the graph. Menus, completion, and Find close
+before the floating editor does. Your draft stays intact.
 
 ## Follow a column
 

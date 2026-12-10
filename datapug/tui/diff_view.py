@@ -769,7 +769,7 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
         self.run_worker(run_init(), exit_on_error=False)
 
 
-class LineageDiffPopup(Vertical):
+class LineageDiffPopup(Vertical, can_focus=True):
     """Floating Lineage Diff & Impact Inspector powered by UnifiedDiffRenderer."""
 
     BINDINGS = [Binding("escape", "close", "Close diff view", id="lineage_diff_close")]

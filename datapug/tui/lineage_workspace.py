@@ -114,6 +114,21 @@ class FloatingHeader(Horizontal):
         self._cancel_drag()
 
 
+class LineageEditorWindow(Vertical):
+    """Scope Escape to the floating editor without changing ordinary SQL editing."""
+
+    BINDINGS = [Binding('escape', 'close', 'Close in-graph editor', id='lineage_editor_close')]
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == 'close':
+            lineage = cast("DataPugApp", self.app).lineage
+            return lineage.visible and lineage.graph_edit
+        return super().check_action(action, parameters)
+
+    def action_close(self) -> None:
+        cast("DataPugApp", self.app).lineage.close_graph_editor()
+
+
 class LineageCodePopup(Vertical):
     """Read-only syntax-highlighted code viewer spawned inside the Lineage graph."""
 
@@ -130,6 +145,8 @@ class LineageCodePopup(Vertical):
             yield Static('', id='lineage-show-title', classes='lineage-floating-title', markup=False)
             yield Static('Read-only', id='lineage-show-badge', classes='lineage-floating-badge', markup=False)
             yield Button('Edit', id='lineage-show-edit', compact=True, tooltip='Open in full in-graph query editor')
+            yield Button('Show diffs', id='lineage-show-diffs', compact=True,
+                         tooltip='Inspect code changes, columns, and downstream impact')
             yield Button('Copy', id='lineage-show-copy', compact=True, tooltip='Copy code to clipboard')
             yield Button(Content('[x]'), id='lineage-show-close', classes='pane-close', compact=True,
                          tooltip='Close code preview (Esc)')
@@ -579,7 +596,10 @@ class LineageWorkspace:
         if self.diff_popup.display:
             self.diff_popup.close_popup()
             if self.visible:
-                self.canvas.focus_view()
+                if self.code_popup.display:
+                    self.code_popup.query_one('#lineage-show-code', QueryTextArea).focus()
+                else:
+                    self.canvas.focus_view()
 
     def inspect_node_diff(self, key: str = '') -> None:
         """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""
@@ -600,9 +620,6 @@ class LineageWorkspace:
             self.graph_edit = False
             self.graph_edit_key = ''
             self.ide._sync_layout()
-        if self.code_popup.display:
-            self.code_popup.close_popup()
-            self.graph_show_key = ''
         popup = self.diff_popup
         popup.show_impact(report, impact)
         self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
@@ -816,6 +833,7 @@ class LineageWorkspace:
             self.graph_edit = False
             self.graph_edit_key = ''
             self.ide._sync_layout()
+        self.diff_popup.close_popup()
         self.graph_show_key = key
         popup = self.code_popup
         popup.show_code(key, node.display_name, node.path, text, dialect=self.ide.session.dialect, row=node.row)

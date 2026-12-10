@@ -84,7 +84,7 @@ from .dbt_authoring import DbtAuthoring, DbtProblems
 from .lineage_inspector import DbtLineage
 from .lineage_canvas import LineageCanvas
 from .lineage_workspace import (FloatingHeader, LineageAIPromptScreen, LineageActions, LineageCodePopup,
-                                LineageWorkspace)
+                                LineageEditorWindow, LineageWorkspace)
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
@@ -594,7 +594,7 @@ class DataPugApp(App):
             with Vertical(id="work-bench"):
                 with EditorSlot(id="editor-slot"):
                     with Horizontal(id="dbt-compile-split"):
-                        with Vertical(id="editor-window"):
+                        with LineageEditorWindow(id="editor-window"):
                             with FloatingHeader("#editor-window", id="lineage-editor-header",
                                                 classes="lineage-floating-header"):
                                 yield Static("", id="lineage-editor-title", classes="lineage-floating-title", markup=False)
@@ -4518,6 +4518,12 @@ class DataPugApp(App):
         key = self.lineage.code_popup.node_key
         if key:
             self.lineage.edit_node(key)
+
+    @on(Button.Pressed, '#lineage-show-diffs')
+    def _diff_from_lineage_show(self) -> None:
+        key = self.lineage.code_popup.node_key
+        if key:
+            self.lineage.inspect_node_diff(key)
 
     @on(Button.Pressed, '#lineage-show-copy')
     def _copy_lineage_show(self) -> None:

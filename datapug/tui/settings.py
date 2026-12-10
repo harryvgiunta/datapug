@@ -148,7 +148,7 @@ def binding_catalog() -> list[BindingEntry]:
     from .editor_tools import FindBar
     from .lineage_canvas import DagView, LineageCanvas
     from .lineage_inspector import DbtLineage
-    from .lineage_workspace import LineageAIPromptScreen, LineageActions, LineageCodePopup
+    from .lineage_workspace import LineageAIPromptScreen, LineageActions, LineageCodePopup, LineageEditorWindow
     from .page_details import CopyPageScreen, PageDetails
     from .query_editor import QueryTextArea
     from .query_toolbar import QueryActions
@@ -197,6 +197,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "AI review recovery", OrphanedReviewScreen.BINDINGS),
         ("menus", "Initialize Git", InitGitScreen.BINDINGS),
         ("lineage", "Lineage code preview", LineageCodePopup.BINDINGS),
+        ("lineage", "Lineage editor", LineageEditorWindow.BINDINGS),
         ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
         # 5. Global
         ("global", "Global", global_app_bindings),

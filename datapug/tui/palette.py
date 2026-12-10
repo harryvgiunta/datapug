@@ -1058,6 +1058,10 @@ class EditorPane(Vertical):
                 raise SkipAction()  # Allow the modal to close when no suggestions are open.
             self.palette.close()
             return
+        ide = cast("DataPugApp", self.app)
+        if (self.palette.session.completion_keys["completion_toggle"] == "escape"
+                and self.editor is ide.editor and ide.lineage.graph_edit and not self.palette.is_open):
+            raise SkipAction()  # Let the floating editor close after its inner completion popup.
         self.palette.escape()
 
     def action_complete_local(self) -> None:

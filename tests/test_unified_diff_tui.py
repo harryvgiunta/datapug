@@ -275,9 +275,9 @@ def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path)
             # Sources & Impact tab lists modified source raw.payments and deleted stg_legacy!
             impact_body = str(popup.query_one("#lineage-diff-impact-body", Static).content)
             assert "raw.payments" in impact_body and "stg_legacy" in impact_body
-            await pilot.click("#lineage-diff-close")
+            await pilot.press('escape')
             await pilot.pause()
-            assert not popup.display
+            assert not popup.display and app.lineage.visible and app.lineage.canvas.view.has_focus
 
             # One-click dbt Build Selector modal!
             await pilot.click("#lineage-build-selector")
@@ -376,7 +376,21 @@ def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in
             show_viewer = app.query_one("#lineage-show-code")
             show_rendered = "\n".join(_rendered_lines(show_viewer))
             assert "legacy_flag" in show_rendered and "net_amount" in show_rendered
-            app.lineage.close_show()
+            assert await pilot.click('#lineage-show-diffs')
+            popup = app.query_one(LineageDiffPopup)
+            assert popup.is_on_screen and popup.node_key == stg_key and popup.has_focus
+            diff_text = str(popup.query_one('#unified-diff-content', Static).content)
+            assert 'legacy_flag' in diff_text and 'net_amount' in diff_text
+
+            # A nested modal closes first, then Diffs returns to Show, then to the graph.
+            assert await pilot.click('#lineage-diff-build')
+            assert isinstance(app.screen, DbtBuildSelectorScreen)
+            await pilot.press('escape')
+            assert not app._modal_open() and popup.display and app.lineage.visible
+            await pilot.press('escape')
+            assert not popup.display and app.lineage.code_popup.display and show_viewer.has_focus
+            await pilot.press('escape')
+            assert not app.lineage.code_popup.display and app.lineage.visible and app.lineage.canvas.view.has_focus
 
             # 4) Revert Git Hunk restores HEAD and clears the diff + Lineage modified badge!
             app.lineage.edit_node(stg_key)

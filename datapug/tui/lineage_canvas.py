@@ -311,6 +311,7 @@ class DagView(Widget, can_focus=True):
         self._drag: tuple[int, int] | None = None
         self._drag_node = ''
         self._dragged = False
+        self._click_node = ''
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
 
@@ -562,7 +563,7 @@ class DagView(Widget, can_focus=True):
                 if impact.impacted_by:
                     status_text += ' · via ' + ', '.join(impact.impacted_by)
                 detail += f'\nDiff: {status_text}'
-            detail += '\nDrag to move · Ctrl+click to open · ⋮ or right-click for menu'
+            detail += '\nDouble-click to show · Drag to move · Ctrl+click to open · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
             self.tooltip = None
@@ -584,15 +585,24 @@ class DagView(Widget, can_focus=True):
     def on_click(self, event: events.Click) -> None:
         if self._dragged:
             self._dragged = False
+            self._click_node = ''
             event.stop()
             return
         key, column, menu_hit = self._hit_detail(event.x, event.y)
+        plain_click = event.button == 1 and not (event.ctrl or event.shift or event.meta)
+        show = plain_click and event.chain == 2
+        # The first column click can expand/recenter the graph before the second.
+        if show and self._click_node in self.canvas.visible_keys:
+            key, column, menu_hit = self._click_node, '', False
+        self._click_node = key if plain_click and not menu_hit else ''
         if key:
             self.canvas.focus_node(key, center=False)
             if event.button == 3 or (event.button == 1 and menu_hit and not event.ctrl):
                 self.action_menu((event.screen_x, event.screen_y))
             elif event.button == 1 and event.ctrl:
                 self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
+            elif show:
+                self.canvas.post_message(LineageCanvas.ActionRequested(key, 'show'))
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
             elif event.button == 1 and self.canvas.trace is not None:
