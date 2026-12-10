@@ -9,6 +9,7 @@ from functools import cache
 from itertools import islice, product
 from pathlib import PurePosixPath
 import re
+from typing import Literal
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
 from jinja2.ext import Extension
@@ -113,6 +114,20 @@ class _FieldEvidence(ColumnLineage):
 
 
 @dataclass(frozen=True)
+class RowInfluence:
+    """Structural row/filter/grain influence (strictly separate from value-origin ColumnLineage)."""
+
+    kind: Literal["join", "filter", "aggregation"]
+    detail: str
+    relation: str = ""
+    join_type: str = ""
+    fanout_risk: bool = False
+    predicates: tuple[str, ...] = ()
+    group_by: tuple[str, ...] = ()
+    line: int | None = None
+
+
+@dataclass(frozen=True)
 class DbtAnalysis:
     diagnostics: tuple[Diagnostic, ...] = ()
     hovers: tuple[Insight, ...] = ()
@@ -121,6 +136,8 @@ class DbtAnalysis:
     uses: tuple[ColumnUse, ...] = ()
     complete: bool = False
     coverage_note: str = ""  # Diagnostic coverage, independent of output-column lineage.
+    dynamic_jinja_constructs: tuple[str, ...] = ()
+    row_influences: tuple[RowInfluence, ...] = ()
 
     def output_at(self, offset: int) -> ColumnLineage | None:
         for point in (offset, offset - 1):
@@ -3172,16 +3189,230 @@ def analyze_file(index: DbtIndex | None, path: str, text: str, dialect: str, sch
                                  f'Output {column.name!r} has known type {column.type}; properties declare {declared}.',
                                  'dbt')
         shape = analysis.enrich(shape, own[0].columns)
-    return _with_feedback(result, shape, warnings)
+    return _with_feedback(
+        result,
+        shape,
+        warnings,
+        dynamic_jinja_constructs=_detect_dynamic_jinja_constructs(text),
+        row_influences=_extract_row_influences(text, index, dialect),
+    )
 
 
-def _with_feedback(result: DbtAnalysis, shape: _Shape, warnings: _Warnings) -> DbtAnalysis:
+_DYNAMIC_JINJA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\{%-?\s*for\b", re.IGNORECASE), "for loop ({% for %})"),
+    (re.compile(r"\{%-?\s*if\b", re.IGNORECASE), "conditional block ({% if %})"),
+    (re.compile(r"\brun_query\s*\(", re.IGNORECASE), "run_query()"),
+    (re.compile(r"\b(?:dbt_utils\.)?union_relations\s*\(", re.IGNORECASE), "dbt_utils.union_relations()"),
+    (re.compile(r"\b(?:adapter\.)?get_columns_in_relation\s*\(", re.IGNORECASE), "adapter.get_columns_in_relation()"),
+    (re.compile(r"\b(?:dbt_utils\.)?star\s*\(", re.IGNORECASE), "dbt_utils.star()"),
+    (re.compile(r"\bvar\s*\(", re.IGNORECASE), "var()"),
+)
+_INFLUENCE_JINJA_COMMENT = re.compile(r"\{#[\s\S]*?#\}")
+_INFLUENCE_JINJA_CONFIG = re.compile(r"\{\{[-+]?\s*config\s*\([\s\S]*?\)\s*[-+]?\}\}", re.IGNORECASE)
+_INFLUENCE_JINJA_BLOCK = re.compile(r"\{%[\s\S]*?%\}")
+_INFLUENCE_JINJA_EXPR = re.compile(r"\{\{[\s\S]*?\}\}")
+
+
+def _detect_dynamic_jinja_constructs(text: str) -> tuple[str, ...]:
+    """Identify dynamic Jinja constructs that prevent complete static column/edge resolution."""
+    if not text or ("{{" not in text and "{%" not in text):
+        return ()
+    stripped = _INFLUENCE_JINJA_COMMENT.sub("", text)
+    found: list[str] = []
+    for pattern, label in _DYNAMIC_JINJA_PATTERNS:
+        if pattern.search(stripped):
+            found.append(label)
+    if any(call.dynamic for call in template_calls(text)):
+        found.append("dynamic ref()/source()")
+    return tuple(dict.fromkeys(found))
+
+
+def _unique_columns_for_resource(index: DbtIndex | None, resource: DbtResource | None) -> frozenset[str]:
+    if index is None or resource is None:
+        return frozenset()
+    cols: set[str] = set()
+    for test in index.tests.get(resource.key, ()):
+        tname = test.type.rsplit(".", 1)[-1].casefold()
+        if tname in {"unique", "primary_key"} and test.column:
+            cols.add(test.column.casefold())
+    return frozenset(cols)
+
+
+def _extract_row_influences(text: str, index: DbtIndex | None, dialect: str) -> tuple[RowInfluence, ...]:
+    """Extract structural join fanout risks, WHERE/HAVING/QUALIFY filters, and GROUP BY grain shifts.
+
+    Strictly separate from value-origin ColumnLineage so column_edges stay unpolluted.
+    """
+    if not text or len(text) > _MAX_CHARS:
+        return ()
+    # Substitute literal {{ ref(...) }} / {{ source(...) }} tags with deterministic placeholder
+    # table names while mapping them back to indexed resources for unique-key verification.
+    placeholder_map: dict[str, tuple[str, DbtResource | None]] = {}
+    counter = 0
+
+    def _replace_jinja_expr(match: re.Match[str]) -> str:
+        nonlocal counter
+        tag_text = match.group(0)
+        calls = template_calls(tag_text)
+        if len(calls) == 1 and not calls[0].dynamic:
+            call = calls[0]
+            ph = f"__dp_rel_{counter}"
+            counter += 1
+            res = (
+                index.resolve(call.kind, call.args, call.kwargs, package=index.package)
+                if index is not None
+                else None
+            )
+            display_rel = (
+                (f"{res.source}.{res.name}" if res.kind == "source" and res.source else res.name)
+                if res is not None
+                else (call.args[-1] if call.args else ph)
+            )
+            placeholder_map[ph.casefold()] = (display_rel, res)
+            return ph
+        return "__dp_expr"
+
+    cleaned = _INFLUENCE_JINJA_COMMENT.sub(" ", text)
+    cleaned = _INFLUENCE_JINJA_CONFIG.sub(" ", cleaned)
+    cleaned = _INFLUENCE_JINJA_BLOCK.sub(" ", cleaned)
+    cleaned = _INFLUENCE_JINJA_EXPR.sub(_replace_jinja_expr, cleaned)
+
+    sql_dialect = {"postgres": "postgres", "duckdb": "duckdb", "sqlite": "sqlite"}.get(dialect, "postgres")
+    try:
+        tree = Dialect.get_or_raise(sql_dialect).parse(cleaned)
+    except (ParseError, TokenError, ValueError):
+        return ()
+    if not tree:
+        return ()
+
+    influences: list[RowInfluence] = []
+    for stmt in tree[:4]:
+        if stmt is None:
+            continue
+        for select in stmt.find_all(exp.Select):
+            # Map table aliases in this SELECT to (display_rel, DbtResource | None).
+            alias_map: dict[str, tuple[str, DbtResource | None]] = {}
+            from_clause = select.args.get("from_") or select.args.get("from")
+            if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Table):
+                tbl = from_clause.this
+                raw_name = tbl.name
+                display_rel, res = placeholder_map.get(raw_name.casefold(), (raw_name, None))
+                alias = (tbl.alias or raw_name).casefold()
+                alias_map[alias] = (display_rel, res)
+                alias_map[raw_name.casefold()] = (display_rel, res)
+
+            # 1) Joins and fanout risk analysis
+            for join in select.args.get("joins") or ():
+                if not isinstance(join, exp.Join):
+                    continue
+                target = join.this
+                raw_name = target.name if isinstance(target, exp.Table) else target.sql(dialect=sql_dialect)[:64]
+                display_rel, res = placeholder_map.get(raw_name.casefold(), (raw_name, None))
+                join_alias = (target.alias if isinstance(target, exp.Table) and target.alias else raw_name).casefold()
+                alias_map[join_alias] = (display_rel, res)
+                alias_map[raw_name.casefold()] = (display_rel, res)
+
+                side = (join.args.get("side") or "").upper()
+                kind_kw = (join.args.get("kind") or "").upper()
+                join_type = " ".join(p for p in (side, kind_kw, "JOIN") if p) or "JOIN"
+
+                on_expr = join.args.get("on")
+                using_expr = join.args.get("using")
+                unique_cols = _unique_columns_for_resource(index, res)
+
+                if kind_kw == "CROSS" or (on_expr is None and not using_expr):
+                    fanout_risk = True
+                    reason = "unconstrained/CROSS join (Cartesian fanout risk)"
+                else:
+                    # Collect columns on the joined relation referenced in equality join predicates.
+                    joined_key_cols: set[str] = set()
+                    if using_expr:
+                        for col_ident in using_expr:
+                            if hasattr(col_ident, "name") and col_ident.name:
+                                joined_key_cols.add(col_ident.name.casefold())
+                    if on_expr is not None:
+                        for eq in on_expr.find_all(exp.EQ):
+                            for side_node in (eq.left, eq.right):
+                                if isinstance(side_node, exp.Column) and side_node.name:
+                                    tbl_qual = (side_node.table or "").casefold()
+                                    if not tbl_qual or tbl_qual in {join_alias, raw_name.casefold(), display_rel.casefold()}:
+                                        joined_key_cols.add(side_node.name.casefold())
+                    has_unique_guarantee = bool(unique_cols and (joined_key_cols & unique_cols))
+                    fanout_risk = not has_unique_guarantee
+                    if has_unique_guarantee:
+                        matched_u = ", ".join(sorted(joined_key_cols & unique_cols))
+                        reason = f"1:1/N:1 lookup via unique key ({matched_u})"
+                    else:
+                        key_hint = ", ".join(sorted(joined_key_cols)) if joined_key_cols else "join key"
+                        reason = f"potential fanout — no unique test on {display_rel} ({key_hint})"
+
+                influences.append(RowInfluence(
+                    kind="join",
+                    detail=f"{join_type} {display_rel}: {reason}",
+                    relation=display_rel,
+                    join_type=join_type,
+                    fanout_risk=fanout_risk,
+                    predicates=((on_expr.sql(dialect=sql_dialect)[:160],) if on_expr is not None else ()),
+                ))
+
+            # 2) Filter predicates (WHERE, HAVING, QUALIFY)
+            for clause_name, clause_label in (("where", "WHERE"), ("having", "HAVING"), ("qualify", "QUALIFY")):
+                clause = select.args.get(clause_name)
+                if clause is None:
+                    continue
+                pred_sql = clause.this.sql(dialect=sql_dialect) if hasattr(clause, "this") and clause.this else clause.sql(dialect=sql_dialect)
+                pred_sql = " ".join(pred_sql.split())[:180]
+                cols = tuple(dict.fromkeys(c.name for c in clause.find_all(exp.Column) if c.name))
+                influences.append(RowInfluence(
+                    kind="filter",
+                    detail=f"{clause_label} {pred_sql}",
+                    predicates=(pred_sql, *cols),
+                ))
+
+            # 3) Grain-changing aggregations (GROUP BY, DISTINCT, aggregate functions)
+            group = select.args.get("group")
+            distinct = select.args.get("distinct")
+            agg_funcs = tuple(dict.fromkeys(type(a).__name__.upper() for a in select.expressions for a in a.find_all(exp.AggFunc)))
+            if group is not None or distinct is not None or agg_funcs:
+                group_cols = tuple(
+                    " ".join(expr.sql(dialect=sql_dialect).split())
+                    for expr in (group.expressions if group is not None else ())
+                )
+                parts: list[str] = []
+                if distinct is not None:
+                    parts.append("SELECT DISTINCT")
+                if group_cols:
+                    parts.append("GROUP BY " + ", ".join(group_cols[:8]))
+                if agg_funcs:
+                    parts.append("aggregates: " + ", ".join(agg_funcs[:6]))
+                influences.append(RowInfluence(
+                    kind="aggregation",
+                    detail=" · ".join(parts) or "Aggregation",
+                    group_by=group_cols,
+                ))
+    return tuple(influences[:64])
+
+
+def _with_feedback(
+    result: DbtAnalysis,
+    shape: _Shape,
+    warnings: _Warnings,
+    *,
+    dynamic_jinja_constructs: tuple[str, ...] = (),
+    row_influences: tuple[RowInfluence, ...] = (),
+) -> DbtAnalysis:
     errors = {(p.start, p.end) for p in result.diagnostics if p.severity == 'error'}
     problems = set(result.diagnostics)
     problems.update(p for p in warnings.items if (p.start, p.end) not in errors or not (
         p.message.startswith('Column ') and p.message.endswith('in the known input schema.')))
-    return replace(result, columns=shape.fields, complete=shape.complete,
-                   diagnostics=tuple(sorted(problems, key=lambda d: (d.start, d.end, d.message))))
+    return replace(
+        result,
+        columns=shape.fields,
+        complete=shape.complete,
+        diagnostics=tuple(sorted(problems, key=lambda d: (d.start, d.end, d.message))),
+        dynamic_jinja_constructs=dynamic_jinja_constructs,
+        row_influences=row_influences,
+    )
 
 
 def analyze_native_sql(text: str, dialect: str, schema: SchemaContext, *, index: DbtIndex | None = None,

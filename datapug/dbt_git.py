@@ -1,7 +1,9 @@
 """Local Git status, safe branch creation and file previews for the active project."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from difflib import unified_diff
 from pathlib import Path
 from threading import Timer
-from time import monotonic
+from time import monotonic, time
 
 from datapug.dbt import DbtError, _linked, _relative, _safe_root
 from datapug.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT
@@ -38,10 +40,191 @@ class GitStatus:
     head: str = ""
     ref: str = ""
     worktree_id: tuple[int, int, int] | None = None
+    upstream: str = ""
+    remote: str = ""
+    remotes: tuple[str, ...] = ()
+    ahead: int | None = None
+    behind: int | None = None
+    fetch_freshness: float | None = None
+
+
+@dataclass(frozen=True)
+class GitBranch:
+    name: str
+    current: bool = False
+    remote: bool = False
+    upstream: str = ""
+
+
+@dataclass(frozen=True)
+class GitOpResult:
+    ok: bool
+    message: str
+    output: str = ""
+    diverged: bool = False
+    needs_interactive: bool = False
+
+
+@dataclass(frozen=True)
+class PrHostCli:
+    kind: str  # "gh" or "glab"
+    executable: str
+    remote_url: str = ""
+
+
+@dataclass(frozen=True)
+class PrCheck:
+    name: str
+    status: str
+    conclusion: str = ""
+    url: str = ""
+
+
+@dataclass(frozen=True)
+class PrStatusReport:
+    host: str
+    number: str
+    title: str
+    url: str
+    state: str
+    draft: bool = False
+    merge_state: str = ""
+    checks: tuple[PrCheck, ...] = ()
+    summary: str = ""
+
+
+@dataclass(frozen=True)
+class PrResult:
+    host: str
+    url: str
+    message: str
+    output: str = ""
+    already_exists: bool = False
 
 
 _STATUS_LIMIT = 1024 * 1024
 _PATCH_LIMIT = 128 * 1024
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+):([^/\s@]+)@")
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _sanitize_cli_output(raw: bytes, *, max_chars: int = 8192) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    text = _ANSI_RE.sub("", text)
+    text = _URL_CRED_RE.sub(r"\1***:***@", text)
+    cleaned = "".join(c if (c.isprintable() or c in "\r\n\t") else " " for c in text).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "\n… (output truncated)"
+    return cleaned
+
+
+def format_fetch_freshness(timestamp: float | None, *, now: float | None = None) -> str:
+    """Human-readable age of the last Git fetch (from FETCH_HEAD mtime)."""
+    if timestamp is None:
+        return "never fetched"
+    ref_now = time() if now is None else now
+    age = max(0, int(ref_now - timestamp))
+    if age < 60:
+        return "fetched just now"
+    if age < 3600:
+        return f"fetched {age // 60}m ago"
+    if age < 86400:
+        return f"fetched {age // 3600}h ago"
+    return f"fetched {age // 86400}d ago"
+
+
+class _UserGit:
+    """User-initiated Git/host-CLI runner preserving real hooks, auth, credential helpers, and signing."""
+
+    def __init__(self, executable: str, *, timeout: float = 45.0) -> None:
+        self.executable = executable
+        self.timeout = timeout
+        # Preserve SSH agent, GPG signing, credential helper, and user config.
+        # Strip only repo-override vars that could redirect to an unrelated repo.
+        self.env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"}
+        }
+        self.env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        self.env.setdefault("GCM_INTERACTIVE", "never")
+        self.env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        self.env.setdefault("NO_COLOR", "1")
+
+    def run(self, cwd: Path, *args: str, limit: int = 256 * 1024, git_prefix: bool = True) -> tuple[int, str]:
+        argv = ([self.executable, "--no-pager", "--literal-pathspecs", *args]
+                if git_prefix else [self.executable, *args])
+        env = dict(self.env)
+        # Preserve a repository/user-configured core.sshCommand instead of overriding it
+        # with our default BatchMode wrapper (Git gives GIT_SSH_COMMAND higher precedence).
+        if git_prefix and "GIT_SSH_COMMAND" not in os.environ and env.get("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes":
+            try:
+                probe = subprocess.run(
+                    [self.executable, "--no-pager", "config", "--get", "core.sshCommand"],
+                    cwd=cwd,
+                    env={k: v for k, v in env.items() if k != "GIT_SSH_COMMAND"},
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if probe.returncode == 0 and probe.stdout.strip():
+                    env.pop("GIT_SSH_COMMAND", None)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        job = _WindowsJob() if os.name == "nt" else None
+        try:
+            with subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=job is None,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as process:
+                if job is not None:
+                    try:
+                        job.assign(process.pid)
+                    except OSError:
+                        job.close()
+                        job = None
+
+                def _terminate() -> None:
+                    try:
+                        if job is not None and job.assigned:
+                            job.terminate()
+                        elif sys.platform != "win32":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        elif process.poll() is None:
+                            process.kill()
+                    except OSError:
+                        pass
+
+                deadline = monotonic() + self.timeout
+                timer = Timer(self.timeout, _terminate)
+                timer.start()
+                try:
+                    assert process.stdout is not None
+                    raw = process.stdout.read(limit + 1)
+                    if len(raw) > limit:
+                        _terminate()
+                        raw = raw[:limit]
+                    code = process.wait()
+                    if monotonic() >= deadline:
+                        raise DbtError("Git command timed out. Retry or use the interactive terminal handoff.")
+                    return code, _sanitize_cli_output(raw)
+                finally:
+                    timer.cancel()
+        except DbtError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise DbtError("Could not run Git or the host CLI for the active repository.") from exc
+        finally:
+            if job is not None:
+                job.close()
 
 
 def _displayable(text: str) -> bool:
@@ -205,14 +388,82 @@ def _worktree_id(root: Path) -> tuple[int, int, int]:
     return entry.st_dev, entry.st_ino, entry.st_mtime_ns if stat.S_ISREG(entry.st_mode) else 0
 
 
+def _resolve_git_dirs(root: Path) -> tuple[Path, Path] | None:
+    """Resolve (git_dir, common_dir) locally without spawning git subprocesses."""
+    marker = root / ".git"
+    try:
+        if _linked(marker):
+            return None
+        if marker.is_dir():
+            return marker, marker
+        if marker.is_file():
+            raw = marker.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not raw or not raw[0].startswith("gitdir:"):
+                return None
+            target = Path(raw[0].partition(":")[2].strip())
+            git_dir = target if target.is_absolute() else (root / target)
+            git_dir = git_dir.resolve()
+            if not git_dir.is_dir():
+                return None
+            common_dir = git_dir
+            common_marker = git_dir / "commondir"
+            if not _linked(common_marker) and common_marker.is_file():
+                cm_raw = common_marker.read_text(encoding="utf-8", errors="replace").strip()
+                if cm_raw:
+                    cm_path = Path(cm_raw)
+                    common_dir = (cm_path if cm_path.is_absolute() else (git_dir / cm_path)).resolve()
+            return git_dir, common_dir
+    except OSError:
+        return None
+    return None
+
+
+_CFG_SECTION_RE = re.compile(r'^\s*\[([^\s\]]+)(?:\s+"((?:\\.|[^"\\])*)")?\]\s*(?:[#;].*)?$')
+_CFG_KEYVAL_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*(.*?)\s*(?:[#;].*)?$")
+
+
+def _read_remotes_and_branch_remote(
+    common_dir: Path, ref: str
+) -> tuple[tuple[str, ...], str] | None:
+    """Fast-path read of remotes & branch.<ref>.remote from .git/config; returns None to fall back to git."""
+    cfg_path = common_dir / "config"
+    try:
+        if _linked(cfg_path) or not cfg_path.is_file() or cfg_path.stat().st_size > 262_144:
+            return None
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    remotes: list[str] = []
+    seen_remotes: set[str] = set()
+    branch_remote = ""
+    cur_section = ""
+    cur_sub = ""
+    for line in text.splitlines():
+        m = _CFG_SECTION_RE.match(line)
+        if m:
+            cur_section = m.group(1).lower()
+            cur_sub = m.group(2) or ""
+            if cur_section in {"include", "includeif"}:
+                return None  # Let git evaluate includes faithfully.
+            if cur_section == "remote" and cur_sub and cur_sub not in seen_remotes:
+                seen_remotes.add(cur_sub)
+                remotes.append(cur_sub)
+            continue
+        if cur_section == "branch" and ref and cur_sub == ref:
+            km = _CFG_KEYVAL_RE.match(line)
+            if km and km.group(1).lower() == "remote":
+                branch_remote = km.group(2).strip().strip('"')
+    return tuple(remotes), branch_remote
+
+
 def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
     git.prepare_status(root)
-    code, output = git.run(root, "status", "--porcelain=v2", "--branch", "-z", "--no-ahead-behind",
+    code, output = git.run(root, "status", "--porcelain=v2", "--branch", "-z",
                            "--find-renames", "--untracked-files=all", limit=_STATUS_LIMIT)
     if code:
         raise DbtError("Git could not read the working tree; its status is unknown.")
     changes = []
-    oid = branch = b""
+    oid = branch = upstream_bytes = ab_bytes = b""
     records = iter(output.split(b"\0"))
     try:
         for row in records:
@@ -220,6 +471,10 @@ def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
                 oid = row[len(b"# branch.oid "):]
             elif row.startswith(b"# branch.head "):
                 branch = row[len(b"# branch.head "):]
+            elif row.startswith(b"# branch.upstream "):
+                upstream_bytes = row[len(b"# branch.upstream "):]
+            elif row.startswith(b"# branch.ab "):
+                ab_bytes = row[len(b"# branch.ab "):]
             elif row.startswith(b"? "):
                 changes.append(GitChange("??", os.fsdecode(row[2:])))
             elif row.startswith((b"1 ", b"2 ", b"u ")):
@@ -248,7 +503,68 @@ def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
         elif code:
             raise DbtError("Git could not identify the current branch.")
     display = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in ref) if ref else f"detached @ {head[:12]}"
-    return GitStatus(root, display, tuple(changes), directory, head, ref, _worktree_id(root))
+    upstream = os.fsdecode(upstream_bytes) if upstream_bytes else ""
+    ahead: int | None = None
+    behind: int | None = None
+    if ab_bytes:
+        parts = ab_bytes.decode("ascii", errors="ignore").split()
+        if len(parts) == 2 and parts[0].startswith("+") and parts[1].startswith("-"):
+            try:
+                ahead = int(parts[0][1:])
+                behind = int(parts[1][1:])
+            except ValueError:
+                ahead = behind = None
+
+    git_dirs = _resolve_git_dirs(root)
+    remotes: tuple[str, ...] = ()
+    branch_cfg_remote = ""
+    fast_cfg = _read_remotes_and_branch_remote(git_dirs[1], ref) if git_dirs is not None else None
+    if fast_cfg is not None:
+        remotes, branch_cfg_remote = fast_cfg
+    else:
+        remote_code, remote_raw = git.run(root, "remote")
+        if remote_code == 0 and remote_raw:
+            remotes = tuple(line.strip() for line in os.fsdecode(remote_raw).splitlines() if line.strip())
+    remote = ""
+    if upstream and "/" in upstream:
+        candidate_remote = upstream.partition("/")[0]
+        if candidate_remote in remotes:
+            remote = candidate_remote
+    if not remote and ref:
+        if fast_cfg is not None:
+            remote = branch_cfg_remote
+        else:
+            cfg_code, cfg_raw = git.run(root, "config", "--get", f"branch.{ref}.remote")
+            if cfg_code == 0 and cfg_raw.strip():
+                remote = os.fsdecode(cfg_raw.strip())
+    if not remote and remotes:
+        remote = "origin" if "origin" in remotes else remotes[0]
+
+    fetch_freshness: float | None = None
+    if git_dirs is not None:
+        fh_path = git_dirs[0] / "FETCH_HEAD"
+        try:
+            if not _linked(fh_path) and fh_path.is_file():
+                fetch_freshness = fh_path.stat().st_mtime
+        except OSError:
+            fetch_freshness = None
+    else:
+        fh_code, fh_raw = git.run(root, "rev-parse", "--git-path", "FETCH_HEAD")
+        if fh_code == 0 and fh_raw.strip():
+            fh_path = Path(os.fsdecode(fh_raw.strip()))
+            if not fh_path.is_absolute():
+                fh_path = root / fh_path
+            try:
+                if not _linked(fh_path) and fh_path.is_file():
+                    fetch_freshness = fh_path.stat().st_mtime
+            except OSError:
+                fetch_freshness = None
+
+    return GitStatus(
+        root, display, tuple(changes), directory, head, ref, _worktree_id(root),
+        upstream=upstream, remote=remote, remotes=remotes,
+        ahead=ahead, behind=behind, fetch_freshness=fetch_freshness,
+    )
 
 
 def git_status(home: str | Path) -> GitStatus | None:
@@ -469,3 +785,480 @@ def inline_changes(before: str | None, draft: str) -> InlineChanges:
         if a < b:
             removed[c] = tuple(line.rstrip('\r\n') for line in old[a:b])
     return InlineChanges(frozenset(added), removed)
+
+
+def _needs_interactive_hint(output: str) -> bool:
+    low = output.lower()
+    return any(token in low for token in (
+        "terminal prompts disabled",
+        "could not read username",
+        "could not read password",
+        "authentication failed",
+        "permission denied (publickey)",
+        "gpg failed to sign",
+        "signing failed",
+        "pinentry",
+        "passphrase",
+        "host key verification failed",
+    ))
+
+
+def _is_divergence_output(output: str) -> bool:
+    low = output.lower()
+    return any(token in low for token in (
+        "not possible to fast-forward",
+        "divergent branches",
+        "need to specify how to reconcile",
+        "cannot fast-forward",
+        "non-fast-forward",
+    ))
+
+
+def _user_git(home: str | Path, status: GitStatus) -> tuple[_Git, _UserGit, Path, Path]:
+    git, directory, root = _captured(home, status)
+    return git, _UserGit(git.args[0]), directory, root
+
+
+def list_git_branches(home: str | Path, status: GitStatus) -> tuple[GitBranch, ...]:
+    """List local and remote tracking branches for the captured repository."""
+    git, _, root = _captured(home, status)
+    code, raw = git.run(
+        root,
+        "for-each-ref",
+        "--format=%(HEAD)%00%(refname)%00%(refname:short)%00%(upstream:short)",
+        "refs/heads",
+        "refs/remotes",
+        limit=512 * 1024,
+    )
+    if code:
+        raise DbtError("Git could not list branches for this repository.")
+    local_names: set[str] = set()
+    locals_list: list[GitBranch] = []
+    remotes_list: list[GitBranch] = []
+    for line in raw.splitlines():
+        parts = line.split(b"\x00")
+        if len(parts) != 4:
+            continue
+        head_mark = parts[0] == b"*"
+        full_ref = os.fsdecode(parts[1])
+        short = os.fsdecode(parts[2])
+        upstream = os.fsdecode(parts[3])
+        if not short or short.endswith("/HEAD"):
+            continue
+        if full_ref.startswith("refs/heads/"):
+            local_names.add(short)
+            locals_list.append(GitBranch(short, current=head_mark, remote=False, upstream=upstream))
+        elif full_ref.startswith("refs/remotes/"):
+            remotes_list.append(GitBranch(short, current=False, remote=True))
+    locals_list.sort(key=lambda item: (not item.current, item.name.casefold()))
+    filtered_remotes = [
+        item for item in sorted(remotes_list, key=lambda b: b.name.casefold())
+        if item.name.partition("/")[2] not in local_names
+    ]
+    return tuple((*locals_list, *filtered_remotes))
+
+
+def switch_git_branch(home: str | Path, status: GitStatus, branch: str, *, track_remote: bool = False) -> GitOpResult:
+    """Switch to an existing local branch (or create a tracking branch from a remote ref)."""
+    git, user_git, directory, root = _user_git(home, status)
+    name = branch.strip()
+    if not name or name.startswith("-") or not name.isprintable() or "\n" in name or "\r" in name:
+        raise DbtError("Select a valid Git branch name.")
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("The current Git branch or HEAD changed. Refresh before switching branches.")
+    if not track_remote and name == current.ref:
+        return GitOpResult(True, f"Already on {name}.")
+    args = ("switch", "--no-recurse-submodules", "--track", name) if track_remote else (
+        "switch", "--no-recurse-submodules", name,
+    )
+    code, out = user_git.run(root, *args)
+    if code:
+        detail = out.splitlines()[0] if out else "Check for uncommitted changes or conflicts."
+        return GitOpResult(False, f"Could not switch to {name}: {detail}", output=out,
+                           needs_interactive=_needs_interactive_hint(out))
+    return GitOpResult(True, f"Switched to {name}.", output=out)
+
+
+def git_fetch(home: str | Path, status: GitStatus, *, remote: str = "") -> GitOpResult:
+    """Fetch remote refs using real Git auth and update ahead/behind + FETCH_HEAD freshness."""
+    _, user_git, _, root = _user_git(home, status)
+    target_remote = remote.strip() or status.remote
+    if target_remote:
+        if target_remote.startswith("-") or not target_remote.isprintable():
+            raise DbtError("Invalid Git remote name.")
+        code, out = user_git.run(root, "fetch", "--prune", target_remote)
+        label = target_remote
+    elif status.remotes:
+        code, out = user_git.run(root, "fetch", "--all", "--prune")
+        label = "all remotes"
+    else:
+        raise DbtError("No Git remote is configured for this repository.")
+    if code:
+        detail = out.splitlines()[0] if out else "Check network access and Git credentials."
+        return GitOpResult(False, f"Git fetch failed ({label}): {detail}", output=out,
+                           needs_interactive=_needs_interactive_hint(out))
+    return GitOpResult(True, f"Fetched {label}.", output=out)
+
+
+def git_pull_ff_only(home: str | Path, status: GitStatus) -> GitOpResult:
+    """Pull from upstream strictly with --ff-only, halting cleanly on divergence."""
+    git, user_git, directory, root = _user_git(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("The current Git branch or HEAD changed. Refresh before pulling.")
+    if not current.ref:
+        raise DbtError("Cannot pull while HEAD is detached. Switch to a branch first.")
+    if not current.upstream:
+        raise DbtError(f"Branch {current.ref!r} has no upstream tracking branch configured.")
+    code, out = user_git.run(root, "pull", "--ff-only", "--no-recurse-submodules")
+    if code:
+        low_out = out.lower()
+        if any(tok in low_out for tok in (
+            "local changes", "overwritten by merge", "untracked working tree files", "unstaged changes",
+        )):
+            return GitOpResult(
+                False,
+                "Pull (--ff-only) halted: uncommitted local changes would be overwritten. "
+                "Commit, stage, or stash your local modifications before pulling.",
+                output=out,
+                diverged=False,
+                needs_interactive=True,
+            )
+        if _is_divergence_output(out):
+            ahead_n = current.ahead or 0
+            behind_n = current.behind or 0
+            if ahead_n > 0:
+                detail_counts = f"{ahead_n} local unpushed commit{'s' if ahead_n != 1 else ''} ahead, {behind_n} behind"
+            else:
+                detail_counts = "local unpushed commits vs upstream history"
+            return GitOpResult(
+                False,
+                f"Branch has diverged from upstream ({detail_counts}); pull halted safely (--ff-only). "
+                "Use interactive terminal recovery to rebase or merge.",
+                output=out,
+                diverged=True,
+                needs_interactive=True,
+            )
+        detail = out.splitlines()[0] if out else "Check upstream state, conflicts, or credentials."
+        return GitOpResult(False, f"Git pull (--ff-only) failed: {detail}", output=out,
+                           needs_interactive=_needs_interactive_hint(out))
+    return GitOpResult(True, "Fast-forwarded from upstream." if "Already up to date" not in out else "Already up to date.",
+                       output=out)
+
+
+def git_stage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
+    """Stage one repository-relative path (supports add, modify, and delete)."""
+    _, user_git, _, root = _user_git(home, status)
+    clean = _relative(path).as_posix()
+    code, out = user_git.run(root, "add", "-A", "--", clean)
+    if code:
+        detail = out.splitlines()[0] if out else "Could not update the Git index."
+        return GitOpResult(False, f"Failed to stage {clean}: {detail}", output=out)
+    return GitOpResult(True, f"Staged {clean}.", output=out)
+
+
+def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
+    """Unstage one repository-relative path without discarding working-tree edits."""
+    git, user_git, _, root = _user_git(home, status)
+    clean = _relative(path).as_posix()
+    has_head = git.run(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
+    if has_head:
+        code, out = user_git.run(root, "restore", "--staged", "--", clean)
+    else:
+        code, out = user_git.run(root, "rm", "--cached", "--", clean)
+    if code:
+        detail = out.splitlines()[0] if out else "Could not update the Git index."
+        return GitOpResult(False, f"Failed to unstage {clean}: {detail}", output=out)
+    return GitOpResult(True, f"Unstaged {clean}.", output=out)
+
+
+def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None) -> str:
+    """Preview staged changes safely, respecting project exclusions and display bounds."""
+    git, directory, root = _captured(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git HEAD changed. Refresh before inspecting staged diffs.")
+    staged = [
+        item for item in current.changes
+        if item.xy != "??" and item.xy[0] != " " and (path is None or item.path == path)
+    ]
+    if not staged:
+        return "No staged changes."
+    try:
+        project = DbtFiles(directory) if os.path.lexists(directory / "dbt_project.yml") else None
+    except DbtError:
+        project = None
+    limit = _PATCH_LIMIT // 4
+    sections: list[str] = []
+    for item in staged:
+        if item.submodule:
+            sections.append(f"Staged · {item.path}\nMetadata only: submodule.")
+            continue
+        paths = (item.path, item.original) if item.original else (item.path,)
+        if (project is not None and project.config_error) or not all(_preview_path(directory, root, p, project) for p in paths):
+            sections.append(f"Staged · {item.path}\nMetadata only: path is protected or outside editable project files.")
+            continue
+        if "U" in item.xy or item.xy in {"DD", "AA"}:
+            sections.append(f"Staged · {item.path}\nUnmerged file.")
+            continue
+        index_path = item.original if item.xy[1] in "RC" else item.path
+        head_path = item.original if item.xy[0] in "RC" else index_path
+        index_text = (git.blob(root, item.index_oid, limit) or "") if item.xy[0] != "D" and item.index_oid else ""
+        head_text = (git.blob(root, current.head + ":" + head_path, limit) or "") if item.xy[0] != "A" and current.head != "(initial)" else ""
+        if not (_displayable(head_text) and _displayable(index_text)):
+            sections.append(f"Staged · {item.path}\nMetadata only: non-displayable text.")
+            continue
+        if max(len(head_text.splitlines()), len(index_text.splitlines())) > 2000:
+            sections.append(f"Staged · {item.path}\nExceeds the Git preview line limit.")
+            continue
+        patch = file_diff(head_text, index_text, "HEAD/" + head_path, "index/" + index_path)
+        sections.append(f"Staged · {item.path}\n" + (patch or "No text changes.\n"))
+    return "\n\n".join(sections)
+
+
+def git_commit(home: str | Path, status: GitStatus, message: str) -> GitOpResult:
+    """Commit staged changes preserving real Git hooks, auth, and commit signing."""
+    git, user_git, directory, root = _user_git(home, status)
+    text = message.strip()
+    if not text:
+        raise DbtError("Enter a commit message.")
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before committing.")
+    if not any(item.xy != "??" and item.xy[0] != " " for item in current.changes):
+        raise DbtError("Stage at least one file before committing.")
+    code, out = user_git.run(root, "commit", "-m", text)
+    if code:
+        detail = out.splitlines()[0] if out else "Check Git hooks, author identity, or signing setup."
+        return GitOpResult(False, f"Git commit failed: {detail}", output=out,
+                           needs_interactive=_needs_interactive_hint(out))
+    summary = out.splitlines()[0] if out else "Commit created."
+    return GitOpResult(True, summary, output=out)
+
+
+def git_push(home: str | Path, status: GitStatus, *, remote: str = "", set_upstream: bool = False) -> GitOpResult:
+    """Push the current branch, or publish it with -u when no upstream exists."""
+    git, user_git, directory, root = _user_git(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before pushing.")
+    if not current.ref:
+        raise DbtError("Cannot push a detached HEAD. Switch to or create a branch first.")
+    publish = set_upstream or not current.upstream
+    if publish:
+        target_remote = remote.strip() or current.remote or (current.remotes[0] if current.remotes else "")
+        if not target_remote:
+            raise DbtError("No Git remote is configured for this repository.")
+        if target_remote.startswith("-") or not target_remote.isprintable():
+            raise DbtError("Invalid Git remote name.")
+        code, out = user_git.run(root, "push", "-u", target_remote, current.ref)
+        action = f"Published {current.ref} to {target_remote}"
+    else:
+        code, out = user_git.run(root, "push")
+        action = f"Pushed {current.ref} to {current.upstream}"
+    if code:
+        detail = out.splitlines()[0] if out else "Check remote permissions, hooks, or push rejection."
+        return GitOpResult(False, f"Git push failed: {detail}", output=out,
+                           diverged=_is_divergence_output(out) or "rejected" in out.lower(),
+                           needs_interactive=_needs_interactive_hint(out))
+    return GitOpResult(True, f"{action}.", output=out)
+
+
+def detect_pr_host_cli(home: str | Path, status: GitStatus) -> PrHostCli | None:
+    """Detect an installed host CLI (gh or glab) matching the repository remote or enterprise host env."""
+    git, _, root = _captured(home, status)
+    remotes_to_check = [r for r in (status.remote, "upstream", "origin", *status.remotes) if r]
+    remote_url = ""
+    for candidate in dict.fromkeys(remotes_to_check):
+        code, raw = git.run(root, "remote", "get-url", candidate)
+        if code == 0 and raw.strip():
+            url = _URL_CRED_RE.sub(r"\1***:***@", os.fsdecode(raw.strip()))
+            if not remote_url:
+                remote_url = url
+            if "github" in url.lower() or "gitlab" in url.lower():
+                remote_url = url
+                break
+    gh = shutil.which("gh")
+    glab = shutil.which("glab")
+    low = remote_url.lower()
+    if os.environ.get("GH_HOST") and gh:
+        return PrHostCli("gh", gh, remote_url)
+    if os.environ.get("GITLAB_HOST") and glab:
+        return PrHostCli("glab", glab, remote_url)
+    if "gitlab" in low:
+        if glab:
+            return PrHostCli("glab", glab, remote_url)
+        if gh:
+            return PrHostCli("gh", gh, remote_url)
+        return None
+    if "github" in low:
+        if gh:
+            return PrHostCli("gh", gh, remote_url)
+        if glab:
+            return PrHostCli("glab", glab, remote_url)
+        return None
+    if gh:
+        return PrHostCli("gh", gh, remote_url)
+    if glab:
+        return PrHostCli("glab", glab, remote_url)
+    return None
+
+
+def create_pull_request(
+    home: str | Path,
+    status: GitStatus,
+    *,
+    title: str,
+    body: str = "",
+    base: str = "",
+    draft: bool = False,
+) -> PrResult:
+    """Create a pull/merge request via the installed host CLI (gh or glab)."""
+    _, _, root = _captured(home, status)
+    if not status.ref:
+        raise DbtError("Switch to a branch before creating a pull request.")
+    clean_title = title.strip()
+    if not clean_title:
+        raise DbtError("Enter a pull request title.")
+    host = detect_pr_host_cli(home, status)
+    if host is None:
+        raise DbtError("Neither GitHub CLI (gh) nor GitLab CLI (glab) was found on PATH.")
+    runner = _UserGit(host.executable, timeout=60.0)
+    if host.kind == "gh":
+        args = ["pr", "create", "--title", clean_title, "--body", body]
+        if base.strip():
+            args.extend(["--base", base.strip()])
+        if draft:
+            args.append("--draft")
+    else:
+        args = ["mr", "create", "--title", clean_title, "--description", body, "--yes"]
+        if base.strip():
+            args.extend(["--target-branch", base.strip()])
+        if draft:
+            args.append("--draft")
+    code, out = runner.run(root, *args, git_prefix=False)
+    if code:
+        if "already exists" in out.lower():
+            existing_url = ""
+            url_hit = re.search(r"https?://\S+", out)
+            if url_hit:
+                existing_url = url_hit.group(0)
+            if not existing_url:
+                try:
+                    view_args = (
+                        ("pr", "view", "--json", "url")
+                        if host.kind == "gh"
+                        else ("mr", "view", "-F", "json")
+                    )
+                    v_code, v_out = runner.run(root, *view_args, git_prefix=False)
+                    if v_code == 0 and v_out:
+                        v_data = json.loads(v_out)
+                        existing_url = str(v_data.get("url") or v_data.get("web_url") or "")
+                except (DbtError, ValueError):
+                    pass
+            msg = (
+                f"Existing PR already open for {status.ref}: {existing_url}"
+                if existing_url
+                else f"A PR/MR already exists for branch {status.ref}."
+            )
+            return PrResult(host.kind, existing_url, msg, output=out, already_exists=True)
+        detail = out.splitlines()[0] if out else f"{host.kind} exited with code {code}."
+        raise DbtError(f"Could not create PR via {host.kind}: {detail}")
+    url_match = re.search(r"https?://\S+", out)
+    url = url_match.group(0) if url_match else ""
+    msg = f"Created PR via {host.kind}: {url}" if url else f"Created PR via {host.kind}."
+    return PrResult(host.kind, url, msg, output=out)
+
+
+def pr_check_status(home: str | Path, status: GitStatus) -> PrStatusReport:
+    """Read PR metadata and check rollup for the current branch via gh or glab."""
+    _, _, root = _captured(home, status)
+    if not status.ref:
+        raise DbtError("Switch to a branch to inspect pull request checks.")
+    host = detect_pr_host_cli(home, status)
+    if host is None:
+        raise DbtError("Neither GitHub CLI (gh) nor GitLab CLI (glab) was found on PATH.")
+    runner = _UserGit(host.executable, timeout=45.0)
+    if host.kind == "gh":
+        code, out = runner.run(
+            root,
+            "pr", "view",
+            "--json", "number,title,url,state,isDraft,mergeStateStatus,statusCheckRollup",
+            git_prefix=False,
+        )
+        if code:
+            detail = out.splitlines()[0] if out else "No pull request found for this branch."
+            raise DbtError(f"gh pr view failed: {detail}")
+        try:
+            payload = json.loads(out)
+        except ValueError as exc:
+            raise DbtError("gh returned unreadable PR JSON output.") from exc
+        checks: list[PrCheck] = []
+        for entry in payload.get("statusCheckRollup") or ():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("context") or "check")
+            st = str(entry.get("status") or entry.get("state") or "").upper()
+            conc = str(entry.get("conclusion") or "").upper()
+            url = str(entry.get("detailsUrl") or entry.get("targetUrl") or "")
+            checks.append(PrCheck(name=name, status=st, conclusion=conc, url=url))
+        number = str(payload.get("number") or "")
+        title = str(payload.get("title") or "")
+        url = str(payload.get("url") or "")
+        state = str(payload.get("state") or "")
+        draft = bool(payload.get("isDraft", False))
+        merge_state = str(payload.get("mergeStateStatus") or "")
+        summary = _format_pr_summary(host.kind, number, title, state, draft, merge_state, checks)
+        return PrStatusReport(host.kind, number, title, url, state, draft, merge_state, tuple(checks), summary)
+
+    code, out = runner.run(root, "mr", "view", "-F", "json", git_prefix=False)
+    if code:
+        detail = out.splitlines()[0] if out else "No merge request found for this branch."
+        raise DbtError(f"glab mr view failed: {detail}")
+    try:
+        payload = json.loads(out)
+    except ValueError as exc:
+        raise DbtError("glab returned unreadable MR JSON output.") from exc
+    checks = []
+    pipeline = payload.get("head_pipeline") or payload.get("pipeline")
+    if isinstance(pipeline, dict):
+        checks.append(PrCheck(
+            name=f"pipeline #{pipeline.get('id', '')}".strip(),
+            status=str(pipeline.get("status") or "").upper(),
+            url=str(pipeline.get("web_url") or ""),
+        ))
+    number = str(payload.get("iid") or payload.get("id") or "")
+    title = str(payload.get("title") or "")
+    url = str(payload.get("web_url") or "")
+    state = str(payload.get("state") or "").upper()
+    draft = bool(payload.get("draft") or payload.get("work_in_progress"))
+    merge_state = str(payload.get("detailed_merge_status") or payload.get("merge_status") or "")
+    summary = _format_pr_summary(host.kind, number, title, state, draft, merge_state, checks)
+    return PrStatusReport(host.kind, number, title, url, state, draft, merge_state, tuple(checks), summary)
+
+
+def _format_pr_summary(
+    host: str,
+    number: str,
+    title: str,
+    state: str,
+    draft: bool,
+    merge_state: str,
+    checks: list[PrCheck],
+) -> str:
+    prefix = "PR" if host == "gh" else "MR"
+    tag = f"{prefix} #{number}" if number else prefix
+    flags = [state or "UNKNOWN"]
+    if draft:
+        flags.append("DRAFT")
+    if merge_state:
+        flags.append(merge_state)
+    lines = [f"{tag}: {title} ({' · '.join(flags)})"]
+    if checks:
+        for chk in checks:
+            outcome = chk.conclusion or chk.status or "UNKNOWN"
+            lines.append(f"  [{outcome}] {chk.name}")
+    else:
+        lines.append("  No status checks reported.")
+    return "\n".join(lines)

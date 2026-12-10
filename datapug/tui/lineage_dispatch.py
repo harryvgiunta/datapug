@@ -1,0 +1,322 @@
+"""Shared Graph-to-Action Dispatch for lineage menus, inspector actions, and Phase 4/5 workflows."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from datapug.dbt import DbtError
+from datapug.dbt_exposures import dependency_expression
+from datapug.dbt_index import DbtResource
+from datapug.dbt_lineage import LineageGraph, LineageNode, node_dbt_selector
+from datapug.dbt_run import _selector_literal
+
+if TYPE_CHECKING:
+    from .app import DataPugApp
+    from .lineage_workspace import LineageWorkspace
+
+
+def valid_source_selector(resource: DbtResource | None) -> bool:
+    if resource is None or resource.kind != 'source' or not resource.source or not resource.name:
+        return False
+    return all(_selector_literal(part) and ':' not in part and '+' not in part
+               for part in (resource.source, resource.name))
+
+
+@dataclass(frozen=True, slots=True)
+class GraphActionTarget:
+    """Immutable snapshot of the graph node and workspace context at action time."""
+
+    key: str
+    node: LineageNode
+    resource: DbtResource | None
+    home: str
+    context: tuple
+    selected_keys: tuple[str, ...] = ()
+    column: str = ''
+    failed_run: tuple[str, str, bool] | None = None  # (run_id, unique_id, can_investigate_live)
+    has_diff: bool = False
+    can_edit_exposure: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GraphActionItem:
+    id: str
+    label: str
+    enabled: bool = True
+    separator_before: bool = False
+
+
+def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key: str) -> GraphActionTarget | None:
+    graph = workspace.graph
+    context = workspace.context()
+    if graph is None or context is None or (key not in graph.nodes and key not in graph.test_nodes):
+        return None
+    node = graph.node(key)
+    resource = graph.index.resources.get(key)
+    selected_keys = tuple(sorted(workspace.canvas.multi_selected))
+    col = workspace.canvas.selected_column if workspace.canvas.focused_key == key else ''
+    attached_test_keys = tuple(t.key for t in graph.index.tests.get(key, ()))
+    failed_run = ide.runs.find_failed_node(
+        key,
+        node_path=node.path,
+        kind=node.kind,
+        name=resource.name if resource is not None else node.display_name,
+        attached_test_keys=attached_test_keys,
+    )
+    exposure = graph.index.exposures.get(key) if node.kind == 'exposure' else None
+    can_edit_exposure = bool(exposure is not None and exposure.path)
+    return GraphActionTarget(
+        key=key,
+        node=node,
+        resource=resource,
+        home=ide._dbt_home,
+        context=context,
+        selected_keys=selected_keys,
+        column=col,
+        failed_run=failed_run,
+        has_diff=workspace.impact_report is not None,
+        can_edit_exposure=can_edit_exposure,
+    )
+
+
+def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphActionTarget) -> tuple[GraphActionItem, ...]:
+    node = target.node
+    resource = target.resource
+    has_file = bool(node.path)
+    is_model = node.kind == 'model' and has_file
+    is_sql_model = is_model and node.path.lower().endswith('.sql')
+    runnable = node.kind in {'model', 'seed', 'snapshot'} and has_file
+    is_source = node.kind == 'source' and resource is not None
+    can_source_sel = is_source and valid_source_selector(resource)
+    is_test_node = node.kind in {'test', 'unit_test'}
+    can_run_test = is_test_node and (
+        node_dbt_selector(graph, target.key) is not None
+        or (node.kind == 'unit_test' and has_file and node.path.lower().endswith(('.yml', '.yaml')))
+    )
+    is_exposure = node.kind == 'exposure' and target.key in graph.index.exposures
+    has_yaml = bool(
+        (resource is not None and resource.properties_path)
+        or (has_file and node.path.lower().endswith(('.yml', '.yaml')))
+        or is_model
+    )
+    in_multi = target.key in target.selected_keys
+    busy = ide.session.busy
+    runs_busy = ide.runs.busy
+
+    items: list[GraphActionItem] = [
+        GraphActionItem('edit', 'Edit', enabled=has_file),
+        GraphActionItem('show', 'Show', enabled=has_file),
+        GraphActionItem('ai-prompt', 'AI: New Prompt', enabled=True),
+        GraphActionItem('inspect-diff', 'Inspect Diff / Impact', enabled=target.has_diff),
+        GraphActionItem('explain-evidence', 'Explain Evidence / Gap', enabled=True),
+    ]
+
+    if target.failed_run is not None:
+        _, _, live = target.failed_run
+        label = 'Investigate Failure Evidence…' if live else 'Jump to Failure in Runs…'
+        items.append(GraphActionItem('investigate-failure', label, enabled=True, separator_before=True))
+
+    if is_test_node:
+        items.append(GraphActionItem(
+            'run-test-node',
+            'Run This Unit Test Directly' if node.kind == 'unit_test' else 'Run This Test Directly',
+            enabled=can_run_test and not busy and not runs_busy,
+            separator_before=True,
+        ))
+
+    if is_exposure:
+        items.extend((
+            GraphActionItem('edit-exposure', 'Edit / Delete Exposure…',
+                            enabled=target.can_edit_exposure and not busy, separator_before=True),
+            GraphActionItem('build-exposure-upstream', 'Build Exposure Upstream',
+                            enabled=not busy and not runs_busy),
+            GraphActionItem('test-exposure-upstream', 'Test Exposure Upstream',
+                            enabled=not busy and not runs_busy),
+        ))
+
+    # Execution scopes (preserved option IDs for compatibility)
+    items.extend((
+        GraphActionItem('run', 'Run · model only', enabled=runnable, separator_before=True),
+        GraphActionItem('run-up', 'Run · + predecessors', enabled=runnable),
+        GraphActionItem('run-down', 'Run · + successors', enabled=runnable or can_source_sel),
+        GraphActionItem('run-both', 'Run · + predecessors & successors', enabled=runnable),
+        GraphActionItem('test', 'Test · source only' if is_source else 'Test · model only',
+                        enabled=runnable or can_source_sel, separator_before=True),
+        GraphActionItem('test-up', 'Test · + predecessors', enabled=runnable),
+        GraphActionItem('test-down', 'Test · + successors', enabled=runnable or can_source_sel),
+        GraphActionItem('test-both', 'Test · + predecessors & successors', enabled=runnable),
+        GraphActionItem('build', 'Build · model only', enabled=runnable, separator_before=True),
+        GraphActionItem('build-up', 'Build · + predecessors', enabled=runnable),
+        GraphActionItem('build-down', 'Build · + successors', enabled=runnable or can_source_sel),
+        GraphActionItem('build-both', 'Build · + predecessors & successors', enabled=runnable),
+    ))
+
+    # Selection & authoritative dbt ls execution scope
+    sel_count = len(target.selected_keys)
+    sel_label = 'Remove from Multi-Selection' if in_multi else (
+        f'Add to Multi-Selection ({sel_count} selected)' if sel_count else 'Add to Multi-Selection'
+    )
+    items.extend((
+        GraphActionItem('toggle-select', sel_label, enabled=True, separator_before=True),
+        GraphActionItem('execution-scope', 'Resolve Execution Scope (dbt ls)…', enabled=not busy),
+    ))
+
+    # Authoring, properties, tests & lifecycle actions
+    items.extend((
+        GraphActionItem('open-yaml', 'Jump to YAML Properties', enabled=has_yaml, separator_before=True),
+        GraphActionItem('document-model', 'Document Model (YAML Form)', enabled=has_yaml),
+        GraphActionItem('add-column-test', 'Add Column Test…', enabled=is_model and not busy),
+        GraphActionItem('create-data-test', 'Create Singular Data Test…', enabled=is_model and not busy),
+        GraphActionItem('create-unit-test', 'Create Unit Test…', enabled=is_sql_model and not busy),
+        GraphActionItem('create-exposure',
+                        f'Create Exposure from Selection ({sel_count})…' if sel_count > 1 else 'Create Exposure…',
+                        enabled=not busy and node.kind in {'model', 'source', 'seed', 'snapshot', 'metric'}),
+    ))
+
+    if is_model:
+        items.extend((
+            GraphActionItem('rename-model', 'Rename Model…', enabled=not busy, separator_before=True),
+            GraphActionItem('move-model', 'Move Model…', enabled=not busy and not runs_busy),
+            GraphActionItem('delete-model', 'Delete Model…', enabled=not busy and not runs_busy),
+        ))
+
+    # Open & split preview actions (built relation vs draft model compile+preview)
+    open_label = (
+        'Open Source YAML' if node.kind == 'source'
+        else 'Open Exposure YAML' if node.kind == 'exposure'
+        else 'Open YAML' if has_file and node.path.lower().endswith(('.yml', '.yaml'))
+        else 'Open SQL'
+    )
+    items.extend((
+        GraphActionItem('open', open_label, enabled=has_file, separator_before=True),
+        GraphActionItem('split', 'Open in Split', enabled=has_file),
+        GraphActionItem('preview', 'Query Built Relation',
+                        enabled=node.kind in {'model', 'source', 'seed', 'snapshot'}),
+        GraphActionItem('compile-preview-draft', 'Compile & Preview Current Draft',
+                        enabled=is_sql_model and not busy),
+        GraphActionItem('copy', "Copy source('…')" if node.kind == 'source' else "Copy ref('…')",
+                        enabled=node.kind in {'model', 'source', 'seed', 'snapshot'}),
+    ))
+    return tuple(items)
+
+
+def _exposure_deps_for_target(graph: LineageGraph, target: GraphActionTarget) -> tuple[str, ...]:
+    keys = target.selected_keys if target.selected_keys else (target.key,)
+    deps: list[str] = []
+    seen: set[str] = set()
+    for k in keys:
+        res = graph.index.resources.get(k)
+        if res is None:
+            continue
+        expr = dependency_expression(res, graph.index.package)
+        if expr and expr not in seen:
+            seen.add(expr)
+            deps.append(expr)
+    return tuple(deps)
+
+
+def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
+                          target: GraphActionTarget, action_id: str) -> bool:
+    """Execute one graph action with full stale-context revocation."""
+    if not workspace.current or workspace.context() != target.context or workspace.graph is None:
+        return False
+    graph = workspace.graph
+    key = target.key
+    node = target.node
+
+    if action_id == 'edit':
+        workspace.edit_node(key)
+        return True
+    if action_id == 'show':
+        workspace.show_node(key)
+        return True
+    if action_id == 'ai-prompt':
+        workspace.ai_prompt(key)
+        return True
+    if action_id == 'inspect-diff':
+        workspace.inspect_node_diff(key)
+        return True
+    if action_id == 'explain-evidence':
+        workspace.explain_evidence(key)
+        return True
+    if action_id == 'investigate-failure':
+        if target.failed_run is None:
+            ide._set_status(f'No failed run recorded for {node.display_name}.')
+            return False
+        run_id, node_id, _ = target.failed_run
+        ide.action_investigate_node_failure(run_id, node_id)
+        return True
+    if action_id == 'run-test-node':
+        workspace.run_test_node(key)
+        return True
+    if action_id == 'edit-exposure':
+        ide.action_dbt_edit_exposure(key)
+        return True
+    if action_id == 'build-exposure-upstream':
+        ide.action_dbt_run_exposure_upstream(key, verb='build')
+        return True
+    if action_id == 'test-exposure-upstream':
+        ide.action_dbt_run_exposure_upstream(key, verb='test')
+        return True
+    if action_id == 'create-exposure':
+        deps = _exposure_deps_for_target(graph, target)
+        ide.action_dbt_new_exposure(preselected_deps=deps)
+        return True
+    if action_id == 'toggle-select':
+        workspace.canvas.toggle_multi_select(key)
+        return True
+    if action_id == 'execution-scope':
+        workspace.open_execution_scope()
+        return True
+    if action_id == 'open-yaml':
+        ide._open_dbt_properties(path=node.path or None, resource_key=key, open_yaml_form=False)
+        return True
+    if action_id == 'document-model':
+        ide._open_dbt_properties(path=node.path or None, resource_key=key, open_yaml_form=True)
+        return True
+    if action_id == 'add-column-test':
+        cols = tuple(c.name for c in node.columns)
+        ide.action_add_column_test(path=node.path or None, column=target.column, columns=cols)
+        return True
+    if action_id == 'create-data-test':
+        ide.action_create_dbt_test(path=node.path or None)
+        return True
+    if action_id == 'create-unit-test':
+        ide.action_create_dbt_unit_test(path=node.path or None)
+        return True
+    if action_id == 'rename-model':
+        ide.action_dbt_rename(path=node.path or None)
+        return True
+    if action_id == 'move-model':
+        ide.action_dbt_move_model(path=node.path or None)
+        return True
+    if action_id == 'delete-model':
+        ide.action_dbt_delete_model(path=node.path or None)
+        return True
+    if action_id in {'open', 'split'}:
+        workspace.open_node(key, split=action_id == 'split')
+        return True
+    if action_id in {'preview', 'query-built'}:
+        workspace.preview(key)
+        return True
+    if action_id == 'compile-preview-draft':
+        ide.action_compile_and_preview_draft(path=node.path or None)
+        return True
+    if action_id == 'copy':
+        try:
+            ide.copy_to_clipboard(workspace.reference(key))
+        except DbtError as exc:
+            ide._set_status(str(exc))
+        else:
+            ide._set_status('dbt reference copied')
+        return True
+    for verb in ('run', 'test', 'build'):
+        if action_id in {verb, f'{verb}-up', f'{verb}-down', f'{verb}-both'}:
+            workspace.run_dbt(
+                key,
+                verb,
+                upstream=action_id in {f'{verb}-up', f'{verb}-both'},
+                downstream=action_id in {f'{verb}-down', f'{verb}-both'},
+            )
+            return True
+    return False

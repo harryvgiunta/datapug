@@ -36,7 +36,7 @@ from datapug.dbt_delete import (
     plan_folder_delete, plan_model_delete,
 )
 from datapug.dbt_docs import DbtDocs
-from datapug.dbt_edits import DbtDraft, model_ref, singular_test
+from datapug.dbt_edits import DbtDraft, add_column_test, model_ref, save_dbt_drafts, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
 from datapug.dbt_git import git_diff
 from datapug.dbt_ignore import DbtIgnore
@@ -46,7 +46,8 @@ from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_references import DbtReferences
 from datapug.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from datapug.dbt_run import (
-    MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, dbt_named_selectors, find_dbt_runtime,
+    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult,
+    IndirectSelection, dbt_named_selectors, find_dbt_runtime,
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 from datapug.keybindings import key_label
@@ -1015,9 +1016,10 @@ class DbtCreateScreen(DbtDialog):
 class DbtMoveScreen(DbtDialog):
     """Preview one directory move without changing the model's name or text."""
 
-    def __init__(self, ide: DataPugApp, home: str) -> None:
+    def __init__(self, ide: DataPugApp, home: str, path: str | None = None) -> None:
         super().__init__()
         self.ide, self.home = ide, home
+        self._initial_path = path
         self.source = ide.session.source
         self.workspace = ide._workspace_key
         self.page = ide._document_identity
@@ -1065,8 +1067,11 @@ class DbtMoveScreen(DbtDialog):
         picker.set_options((Text(path), path) for path in paths)
         picker.disabled = False
         link = self.ide._dbt_file
-        if link and link["project_dir"] == self.home and link["path"] in paths:
-            picker.value = link["path"]
+        preferred = self._initial_path if self._initial_path in paths else (
+            link["path"] if link and link["project_dir"] == self.home and link["path"] in paths else None
+        )
+        if preferred:
+            picker.value = preferred
             self.query_one(Input).focus()
         else:
             picker.focus()
@@ -1177,6 +1182,11 @@ class DbtRunOptions:
     vars_override: str = field(default="", repr=False)
     select: str = ""
     exclude: str = ""
+    full_refresh: bool = False
+    threads: int | None = None
+    fail_fast: bool = False
+    store_failures: bool = False
+    indirect_selection: IndirectSelection | None = None
 
 
 class DbtRunOptionsForm(Vertical):
@@ -1197,11 +1207,22 @@ class DbtRunOptionsForm(Vertical):
     DbtRunOptionsForm #dbt-message { color: $text-warning; }
     DbtRunOptionsForm .dbt-buttons { height: auto; }
     DbtRunOptionsForm .dbt-buttons Button { width: 1fr; min-width: 0; padding: 0; }
+    DbtRunOptionsForm .dbt-flag-row { height: auto; }
+    DbtRunOptionsForm .dbt-flag-row Static { width: auto; padding: 0 1; }
     """
-    _COMMANDS: tuple[DbtModelCommand, ...] = ("run", "build", "test")
+    _COMMANDS: tuple[DbtModelCommand, ...] = ("run", "build", "test", "seed", "snapshot", "source-freshness")
+    _COMMAND_LABELS: dict[DbtModelCommand, str] = {
+        "run": "Run",
+        "build": "Build",
+        "test": "Test",
+        "seed": "Seed",
+        "snapshot": "Snapshot",
+        "source-freshness": "Source freshness",
+    }
 
     def __init__(self, home: str, prepare: Callable[[DbtRunOptions], DbtRun], guard: Callable[[DbtRun], None],
-                 approved: Callable[[DbtRunOptions, DbtRun], None], *, project_build: bool = False) -> None:
+                 approved: Callable[[DbtRunOptions, DbtRun], None], *, project_build: bool = False,
+                 initial_command: DbtModelCommand = "build") -> None:
         super().__init__(id="dbt-run-options")
         self.home = home
         self.prepare = prepare
@@ -1209,13 +1230,14 @@ class DbtRunOptionsForm(Vertical):
         self.approved = approved
         self.options: DbtRunOptions | None = None
         self._project_build = project_build
+        self._initial_command: DbtModelCommand = initial_command if initial_command in self._COMMANDS else "build"
         self.reviewed: DbtRun | None = None
 
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             with Vertical(id="dbt-run-options-fields"):
                 yield Static("Custom selection")
-                yield Select(((c.title(), c) for c in self._COMMANDS), value="build",
+                yield Select(((self._COMMAND_LABELS[c], c) for c in self._COMMANDS), value=self._initial_command,
                              allow_blank=False, compact=True, id="dbt-run-options-command")
                 yield Static("Named selector")
                 yield Input(placeholder="Name from selectors.yml", max_length=256, compact=True, id="dbt-run-options-selector")
@@ -1227,6 +1249,26 @@ class DbtRunOptionsForm(Vertical):
                 yield Input(placeholder="Project-relative or absolute path", compact=True, id="dbt-run-options-state")
                 yield Static("Defer to state manifest")
                 yield Switch(animate=False, id="dbt-run-options-defer")
+                yield Static("Execution controls")
+                with Horizontal(classes="dbt-flag-row"):
+                    yield Switch(animate=False, id="dbt-run-options-full-refresh")
+                    yield Static("Full refresh (--full-refresh · rebuilds incremental models)", markup=False)
+                with Horizontal(classes="dbt-flag-row"):
+                    yield Switch(animate=False, id="dbt-run-options-fail-fast")
+                    yield Static("Fail fast (--fail-fast)", markup=False)
+                with Horizontal(classes="dbt-flag-row"):
+                    yield Switch(animate=False, id="dbt-run-options-store-failures")
+                    yield Static("Store failures (--store-failures)", markup=False)
+                yield Static("Threads (--threads, optional 1–64)")
+                yield Input(placeholder="Profile default", max_length=4, compact=True, id="dbt-run-options-threads")
+                yield Static("Indirect selection (--indirect-selection)")
+                yield Select(
+                    [("Default", ""), *((mode, mode) for mode in INDIRECT_SELECTION_MODES)],
+                    value="",
+                    allow_blank=False,
+                    compact=True,
+                    id="dbt-run-options-indirect",
+                )
                 yield Static("Vars · YAML mapping (not copied)")
                 yield DraftTextArea(id="dbt-run-options-vars")
                 yield Static("", id="dbt-run-options-plan", markup=False)
@@ -1267,19 +1309,33 @@ class DbtRunOptionsForm(Vertical):
         if names:
             self.query_one("#dbt-run-options-selector", Input).suggester = SuggestFromList(names)
 
-    @on(Input.Changed, "#dbt-run-options-selector, #dbt-run-options-select, #dbt-run-options-exclude")
-    @on(Select.Changed, "#dbt-run-options-command")
+    @on(Input.Changed, "#dbt-run-options-selector, #dbt-run-options-select, #dbt-run-options-exclude, #dbt-run-options-threads")
+    @on(Select.Changed, "#dbt-run-options-command, #dbt-run-options-indirect")
+    @on(Switch.Changed, "#dbt-run-options-full-refresh, #dbt-run-options-fail-fast, #dbt-run-options-store-failures")
     def _update_plan(self) -> None:
         command = self.query_one("#dbt-run-options-command", Select).value
         named = self.query_one("#dbt-run-options-selector", Input).value.strip()
         select = self.query_one("#dbt-run-options-select", Input).value.strip()
         exclude = self.query_one("#dbt-run-options-exclude", Input).value.strip()
+        threads = self.query_one("#dbt-run-options-threads", Input).value.strip()
+        indirect = str(self.query_one("#dbt-run-options-indirect", Select).value or "")
+        full_refresh = bool(self.query_one("#dbt-run-options-full-refresh", Switch).value)
+        fail_fast = bool(self.query_one("#dbt-run-options-fail-fast", Switch).value)
+        store_failures = bool(self.query_one("#dbt-run-options-store-failures", Switch).value)
+        cmd_display = "source freshness" if command == "source-freshness" else str(command)
         flags = "".join(f" {flag} {value}" for flag, value in
-                        (("--selector", named), ("--select", select), ("--exclude", exclude)) if value)
+                        (("--selector", named), ("--select", select), ("--exclude", exclude),
+                         ("--threads", threads), ("--indirect-selection", indirect)) if value)
+        if full_refresh:
+            flags += " --full-refresh"
+        if fail_fast:
+            flags += " --fail-fast"
+        if store_failures:
+            flags += " --store-failures"
         if named and (select or exclude):
             plan = "Use either a named selector or select/exclude expressions, not both."
-        elif flags:
-            plan = f"Selection to preview: dbt {command}{flags}"
+        elif flags or command in {"seed", "snapshot", "source-freshness"}:
+            plan = f"Selection to preview: dbt {cmd_display}{flags}"
         else:
             plan = "No selection entered."
         self.query_one("#dbt-run-options-plan", Static).update(plan)
@@ -1299,15 +1355,37 @@ class DbtRunOptionsForm(Vertical):
         named = self.query_one("#dbt-run-options-selector", Input).value.strip()
         select = self.query_one("#dbt-run-options-select", Input).value
         exclude = self.query_one("#dbt-run-options-exclude", Input).value
-        if not (named or select.strip() or exclude.strip()):
+        if command not in {"seed", "snapshot", "source-freshness"} and not (named or select.strip() or exclude.strip()):
             self._message("Enter a named selector, selection expression or exclusion.")
             return
         selected_command: DbtModelCommand | None = next((c for c in self._COMMANDS if c == command), None)
         if selected_command is None:
             return
-        options = DbtRunOptions(selected_command, named, self.query_one("#dbt-run-options-state", Input).value.strip(),
-                                self.query_one("#dbt-run-options-defer", Switch).value,
-                                self.query_one("#dbt-run-options-vars", DraftTextArea).text, select, exclude)
+        raw_threads = self.query_one("#dbt-run-options-threads", Input).value.strip()
+        threads: int | None = None
+        if raw_threads:
+            if not raw_threads.isdigit() or not 1 <= int(raw_threads) <= 64:
+                self._message("Threads must be a whole number from 1 to 64.")
+                return
+            threads = int(raw_threads)
+        raw_indirect = str(self.query_one("#dbt-run-options-indirect", Select).value or "")
+        indirect: IndirectSelection | None = (
+            raw_indirect if raw_indirect in INDIRECT_SELECTION_MODES else None  # type: ignore[assignment]
+        )
+        options = DbtRunOptions(
+            selected_command,
+            named,
+            self.query_one("#dbt-run-options-state", Input).value.strip(),
+            self.query_one("#dbt-run-options-defer", Switch).value,
+            self.query_one("#dbt-run-options-vars", DraftTextArea).text,
+            select,
+            exclude,
+            full_refresh=bool(self.query_one("#dbt-run-options-full-refresh", Switch).value),
+            threads=threads,
+            fail_fast=bool(self.query_one("#dbt-run-options-fail-fast", Switch).value),
+            store_failures=bool(self.query_one("#dbt-run-options-store-failures", Switch).value),
+            indirect_selection=indirect,
+        )
         self.query_one("#dbt-run-options-preview", Button).disabled = True
         self.query_one("#dbt-run-options-fields").disabled = True
         self._message("Listing nodes with dbt. No models are being run.")
@@ -1334,8 +1412,21 @@ class DbtRunOptionsForm(Vertical):
                          f"--select {run.selector}" if run.selector else "all nodes")
             if run.exclude:
                 selection += " --exclude " + " ".join(run.exclude)
+            controls: list[str] = []
+            if run.full_refresh:
+                controls.append("--full-refresh")
+            if run.threads is not None:
+                controls.append(f"--threads {run.threads}")
+            if run.fail_fast:
+                controls.append("--fail-fast")
+            if run.store_failures:
+                controls.append("--store-failures")
+            if run.indirect_selection:
+                controls.append(f"--indirect-selection {run.indirect_selection}")
+            verb_display = "source freshness" if run.verb == "source-freshness" else run.verb
+            flags_line = f"\nControls: {' '.join(controls)}" if controls else ""
             self.query_one("#dbt-run-options-summary", Static).update(
-                f"dbt {run.verb} · {selection}\nTarget: {run.target.destination if run.target else 'unresolved'}\n"
+                f"dbt {verb_display} · {selection}{flags_line}\nTarget: {run.target.destination if run.target else 'unresolved'}\n"
                 f"Project: {run.root}\nRuntime: {run.runtime.label}\nState: {run.state_path or 'none'} · "
                 f"defer: {'on' if run.defer else 'off'}\n{total:,} selected node(s)" +
                 (f" · showing first {len(nodes):,}" if len(nodes) < total else "") +
@@ -1345,7 +1436,8 @@ class DbtRunOptionsForm(Vertical):
             submit.disabled = not total
             if total and self.has_focus_within:
                 submit.focus()
-            self._message(("Variable overrides applied. Copy CLI omits --vars; supply it privately. " if run.vars_override else "")
+            warn_fr = "REVIEW: --full-refresh will rebuild incremental models from scratch. " if run.full_refresh else ""
+            self._message(warn_fr + ("Variable overrides applied. Copy CLI omits --vars; supply it privately. " if run.vars_override else "")
                           + "Run selection executes the command and its project hooks on this dbt target.")
         finally:
             if self.app.runs_panel.configuring(self):
@@ -1387,6 +1479,104 @@ class DbtRunOptionsForm(Vertical):
                 self._message(str(exc))
                 return
             self.approved(self.options, self.reviewed)
+
+
+class DbtFullRefreshConfirmScreen(DbtDialog):
+    """Explicit review prompt before running dbt with --full-refresh."""
+
+    AUTO_FOCUS = "#dbt-close"
+
+    def __init__(
+        self,
+        command_label: str,
+        target_label: str,
+        path: str,
+        *,
+        upstream_incrementals: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__()
+        self.command_label = command_label
+        self.target_label = target_label
+        self.path = path
+        self.upstream_incrementals = upstream_incrementals
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            yield Static(f"Confirm {self.command_label} with --full-refresh", markup=False)
+            yield Static(f"Model: {self.path}", markup=False)
+            yield Static(f"dbt target: {self.target_label}", markup=False)
+            yield Static("WARNING: --full-refresh drops and rebuilds incremental tables from scratch. "
+                         "Confirm this destructive rebuild before executing.", markup=False)
+            if self.upstream_incrementals:
+                names = ", ".join(self.upstream_incrementals[:10])
+                if len(self.upstream_incrementals) > 10:
+                    names += f" (+{len(self.upstream_incrementals) - 10} more)"
+                yield Static(
+                    f"BLAST RADIUS WARNING: Upstream incremental models caught in selection: {names}",
+                    id="dbt-full-refresh-blast-radius",
+                    markup=False,
+                )
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Run with --full-refresh", id="dbt-confirm-full-refresh", variant="warning", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-confirm-full-refresh")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+
+class DbtRunOperationScreen(DbtDialog):
+    """Configure and review a dbt run-operation macro invocation with --args."""
+
+    AUTO_FOCUS = "#dbt-op-macro"
+    DEFAULT_CSS = """
+    DbtRunOperationScreen .dbt-dialog { width: 88; }
+    DbtRunOperationScreen #dbt-op-args, DbtRunOperationScreen #dbt-op-vars { height: 4; margin-top: 0; }
+    """
+
+    def __init__(self, macros: tuple[str, ...], target_label: str) -> None:
+        super().__init__()
+        self._macros = macros
+        self._target_label = target_label
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            yield Static("dbt run-operation · Execute a project macro on the active target", markup=False)
+            yield Static(f"Target: {self._target_label}", markup=False)
+            yield Static("Macro name (e.g. my_macro or package.my_macro)", markup=False)
+            yield Input(
+                placeholder="Macro name",
+                suggester=SuggestFromList(self._macros) if self._macros else None,
+                id="dbt-op-macro",
+                compact=True,
+            )
+            yield Static("Macro arguments (--args) · YAML mapping, e.g. {dry_run: true}. Do not enter secrets.", markup=False)
+            yield DraftTextArea("", id="dbt-op-args")
+            yield Static("Variable overrides (--vars) · optional YAML mapping", markup=False)
+            yield DraftTextArea("", id="dbt-op-vars")
+            yield Static("", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Run operation", id="dbt-op-run", variant="primary", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Input.Submitted, "#dbt-op-macro")
+    @on(Button.Pressed, "#dbt-op-run")
+    def _submit(self) -> None:
+        macro = self.query_one("#dbt-op-macro", Input).value.strip()
+        args_text = self.query_one("#dbt-op-args", DraftTextArea).text.strip()
+        vars_text = self.query_one("#dbt-op-vars", DraftTextArea).text.strip()
+        if not macro:
+            self._message("Enter a dbt macro name.")
+            return
+        try:
+            if args_text:
+                validate_run_vars(args_text)
+            if vars_text:
+                validate_run_vars(vars_text)
+        except DbtError as exc:
+            self._message(str(exc))
+            return
+        self.dismiss((macro, args_text, vars_text))
 
 
 class DbtDepsScreen(DbtDialog):
@@ -1753,6 +1943,164 @@ class DbtTestScreen(DbtDialog):
             self.dismiss(DbtDraft(path, DbtFile("", ""), body))
 
 
+class DbtColumnTestScreen(DbtDialog):
+    """Reviewed generic YAML column test addition (not_null, unique, accepted_values, relationships)."""
+
+    DEFAULT_CSS = """
+    DbtColumnTestScreen .dbt-dialog { width: 80; max-width: 92%; height: auto; max-height: 90%; }
+    DbtColumnTestScreen #dbt-coltest-diff { height: 10; margin: 1 0; }
+    """
+
+    def __init__(self, ide: DataPugApp, home: str, model: DbtModel, columns: tuple[str, ...] = (),
+                 *, initial_column: str = "") -> None:
+        super().__init__()
+        self.ide, self.home, self.model = ide, home, model
+        self.columns = columns
+        self.initial_column = initial_column
+        self.source = ide.session.source
+        self.workspace = ide._workspace_key
+        self._draft: DbtDraft | None = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="dbt-dialog"):
+            yield Static(f"Add Column Test · {self.model.name} ({self.model.properties})", markup=False)
+            yield Static("Column name")
+            col_input = Input(value=self.initial_column, placeholder="column_name", id="dbt-coltest-column")
+            if self.columns:
+                col_input.suggester = SuggestFromList(self.columns, case_sensitive=False)
+            yield col_input
+            yield Static("Test type")
+            yield Select(
+                [
+                    ("not_null", "not_null"),
+                    ("unique", "unique"),
+                    ("accepted_values (comma-separated values)", "accepted_values"),
+                    ("relationships (target model & field)", "relationships"),
+                ],
+                value="not_null",
+                allow_blank=False,
+                id="dbt-coltest-type",
+            )
+            yield Input(placeholder="Values (e.g. pending,paid) or ref('model'):column", id="dbt-coltest-arg")
+            diff_view = DraftTextArea(read_only=True, soft_wrap=False, id="dbt-coltest-diff")
+            diff_view.display = False
+            yield diff_view
+            yield Static("Preview the YAML diff before applying. Nothing is executed.", id="dbt-message", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Preview YAML", id="dbt-coltest-preview", variant="primary", compact=True)
+                yield Button("Apply", id="dbt-coltest-apply", variant="success", disabled=True, compact=True)
+                yield Button("Singular SQL Test…", id="dbt-coltest-singular", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    def on_mount(self) -> None:
+        self._sync_arg_hint()
+        if self.initial_column:
+            self.query_one("#dbt-coltest-type", Select).focus()
+        else:
+            self.query_one("#dbt-coltest-column", Input).focus()
+
+    def _sync_arg_hint(self) -> None:
+        kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
+        arg = self.query_one("#dbt-coltest-arg", Input)
+        if kind == "accepted_values":
+            arg.display = True
+            arg.placeholder = "Comma-separated values (e.g. open, closed, pending)"
+        elif kind == "relationships":
+            arg.display = True
+            arg.placeholder = "target_model:target_column (e.g. stg_users:id)"
+        else:
+            arg.display = False
+
+    @on(Select.Changed, "#dbt-coltest-type")
+    def _type_changed(self, event: Select.Changed) -> None:
+        event.stop()
+        self._draft = None
+        self.query_one("#dbt-coltest-apply", Button).disabled = True
+        self._sync_arg_hint()
+
+    def _build_test_entry(self) -> str | dict:
+        kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
+        if kind in {"not_null", "unique"}:
+            return kind
+        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
+        if kind == "accepted_values":
+            vals = [v.strip() for v in raw.split(",") if v.strip()]
+            if not vals:
+                raise DbtError("Enter at least one comma-separated value for accepted_values.")
+            return {"accepted_values": {"values": vals}}
+        if kind == "relationships":
+            if ":" not in raw:
+                raise DbtError("Enter relationships target as target_model:target_column.")
+            target_model, target_field = (part.strip() for part in raw.split(":", 1))
+            if not target_model or not target_field:
+                raise DbtError("Enter both target_model and target_column separated by ':'.")
+            return {"relationships": {"to": f"ref('{target_model}')", "field": target_field}}
+        raise DbtError("Choose a valid column test type.")
+
+    def _check_current(self) -> None:
+        ide = self.ide
+        if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
+                or ide._workspace_key != self.workspace or ide.session.dbt_project_dir != self.home):
+            raise DbtError("The dbt workspace changed. Reopen Add Column Test.")
+
+    @on(Button.Pressed, "#dbt-coltest-preview")
+    @on(Input.Submitted, "#dbt-coltest-column")
+    @on(Input.Submitted, "#dbt-coltest-arg")
+    def _preview(self) -> None:
+        try:
+            self._check_current()
+            column = self.query_one("#dbt-coltest-column", Input).value.strip()
+            if not column:
+                raise DbtError("Enter a column name first.")
+            test_entry = self._build_test_entry()
+            project = DbtFiles(self.home)
+            if self.model.properties in self.ide._dbt_project_drafts(self.home):
+                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
+            before = project.read(self.model.properties, missing=True)
+            after_text = add_column_test(self.model, before, column, test_entry)
+            self._draft = DbtDraft(self.model.properties, before, after_text)
+            diff = "".join(unified_diff(
+                before.text.splitlines(keepends=True),
+                after_text.splitlines(keepends=True),
+                fromfile=self.model.properties,
+                tofile=self.model.properties,
+            ))
+            viewer = self.query_one("#dbt-coltest-diff", DraftTextArea)
+            viewer.load_text(diff or "(no textual diff)")
+            viewer.display = True
+            self.query_one("#dbt-coltest-apply", Button).disabled = False
+            self._message(f"Reviewed edit to {self.model.properties}. Apply writes to disk; nothing runs.")
+        except (DbtError, OSError) as exc:
+            self._draft = None
+            self.query_one("#dbt-coltest-apply", Button).disabled = True
+            self._message(str(exc))
+
+    @on(Button.Pressed, "#dbt-coltest-apply")
+    def _apply(self) -> None:
+        if self._draft is None:
+            return
+        try:
+            self._check_current()
+            if self.model.properties in self.ide._dbt_project_drafts(self.home):
+                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} first.")
+            with self.ide.session.guard_dbt_files(self.home, self._draft.path):
+                saved = save_dbt_drafts(DbtFiles(self.home), (self._draft,))
+                updates = {Path(self._draft.path): (self._draft.path, saved[self._draft.path])}
+                self.ide._finish_dbt_paths(
+                    self.home,
+                    updates,
+                    f"Added column test in {self._draft.path} · nothing executed",
+                )
+        except (DbtError, OSError) as exc:
+            self._message(str(exc))
+        else:
+            self.dismiss(("applied", self._draft.path))
+
+    @on(Button.Pressed, "#dbt-coltest-singular")
+    def _singular(self) -> None:
+        self.dismiss(("singular", self.model.path))
+
+
 class DbtDiffScreen(DbtDialog):
     def __init__(self, path: str, diff: str) -> None:
         super().__init__()
@@ -1971,10 +2319,15 @@ class DbtExplorer(Vertical):
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
         ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
+        ("exposures", "Exposures…"), ("new-exposure", "New Exposure…"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
         ("lineage", "Project Lineage"), ("branch-compare", "Diff Baseline / Branch Compare…"),
         ("compile-project", "Compile Project"), ("debug", "Debug dbt Connection"),
+        ("source-freshness", "Check Source Freshness"), ("run-operation", "Run Operation (Macro)…"),
+        ("seed", "Run dbt Seed"), ("snapshot", "Run dbt Snapshot"),
         ("deps", "Install dbt Packages (deps)"), ("results", "Show dbt Runs"),
+        ("terminal-command", "Run Terminal Command / Task…"),
+        ("project-search", "Search & Replace in Project…"),
         ("docs", "Generate & Serve Documentation"), ("stop-docs", "Stop Documentation Server"),
     )
     _TREE_ACTIONS = sorted((*_PROJECT_ACTIONS, ("reload", "Reload File from Disk"), ("rename", "Rename Open Model"),
@@ -2312,14 +2665,30 @@ class DbtExplorer(Vertical):
             self.ide.action_dbt_compile_project()
         elif value == "debug":
             self.ide.action_dbt_debug()
+        elif value == "source-freshness":
+            self.ide.action_dbt_source_freshness()
+        elif value == "run-operation":
+            self.ide.action_dbt_run_operation()
+        elif value == "seed":
+            self.ide.action_dbt_seed()
+        elif value == "snapshot":
+            self.ide.action_dbt_snapshot()
         elif value == "selection":
             self.ide.action_dbt_selection()
         elif value == "deps":
             self.ide.action_dbt_deps()
         elif value == "results":
             self.ide.action_dbt_results()
+        elif value == "terminal-command":
+            self.ide.action_run_terminal_command()
+        elif value == "project-search":
+            self.ide.action_project_search()
         elif value == "vars":
             self.ide.action_dbt_vars()
+        elif value == "exposures":
+            self.ide.action_dbt_exposures()
+        elif value == "new-exposure":
+            self.ide.action_dbt_new_exposure()
 
     def _docs(self) -> None:
         home = self.ide.session.dbt_project_dir

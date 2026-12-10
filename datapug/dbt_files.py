@@ -18,8 +18,58 @@ _FILE_LIMIT = 2 * 1024 * 1024
 _TREE_LIMIT = 20_000
 _EDITABLE = {".sql", ".yml", ".yaml", ".md", ".csv", ".py"}
 _CONTROL_FILES = {".gitignore", ".dbtignore"}
-_EXCLUDED = {"profiles.yml", "profiles.yaml"}
+_COMPANION_FILES = {".sqlfluff", ".sqlfluffignore", "pyproject.toml", ".env.example", ".env.sample", ".env.template"}
+_COMPANION_SUFFIXES = {".sh", ".bash", ".zsh", ".ps1", ".json"}
+_REQUIREMENTS_RE = re.compile(r"^requirements(?:[._-][A-Za-z0-9._-]+)?\.txt$", re.IGNORECASE)
+_SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks"}
+_LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "composer.lock", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock"}
+_SECRET_COMPANION_RE = re.compile(
+    r"(?:^|[._-])(?:secret|secrets|credential|credentials|password|passwords|token|tokens|apikey|api_key|private_key|service[-_]?account)(?:$|[._-])",
+    re.IGNORECASE,
+)
+_EXCLUDED = {"profiles.yml", "profiles.yaml", ".npmrc", ".pypirc", ".netrc", ".env"}
+_ENV_EXAMPLE_FILES = {".env.example", ".env.sample", ".env.template"}
 _REFERENCE = re.compile(r"\{\{(-)?\s*(?:ref|source)\s*\(")
+
+
+def _is_github_workflow(relative: Path) -> bool:
+    return (
+        len(relative.parts) == 3
+        and relative.parts[0] == ".github"
+        and relative.parts[1] == "workflows"
+        and not relative.name.startswith(".")
+        and relative.suffix.lower() in {".yml", ".yaml"}
+    )
+
+
+def _is_secret_file(relative: Path, *, companion: bool = False) -> bool:
+    name = relative.name
+    folded = name.casefold()
+    if folded in _ENV_EXAMPLE_FILES:
+        return False
+    if folded in _LOCKFILES or relative.suffix.lower() == ".lock":
+        return True
+    if folded in _EXCLUDED or folded.startswith(".env.") or folded.startswith(("id_rsa", "id_ed25519")):
+        return True
+    if relative.suffix.lower() in _SECRET_SUFFIXES:
+        return True
+    if companion and _SECRET_COMPANION_RE.search(relative.stem):
+        return True
+    return False
+
+
+def _is_companion_name(relative: Path) -> bool:
+    if _is_github_workflow(relative):
+        return True
+    name = relative.name
+    folded = name.casefold()
+    if folded in _COMPANION_FILES or folded in _CONTROL_FILES:
+        return True
+    if _REQUIREMENTS_RE.fullmatch(name):
+        return True
+    if not name.startswith(".") and relative.suffix.lower() in _COMPANION_SUFFIXES:
+        return True
+    return False
 
 
 def file_revision(text: str) -> str:
@@ -222,21 +272,50 @@ class DbtFiles:
 
     def _visible(self, path: Path) -> bool:
         relative = path.relative_to(self.root)
-        return not (any(part.startswith(".") or part.casefold() in {"__pycache__", "node_modules"}
+        if _is_github_workflow(relative):
+            return not any(relative.is_relative_to(excluded) for excluded in self.excluded)
+        return not (any(part.startswith(".") or part.casefold() in {"__pycache__", "node_modules", "venv"}
                         for part in relative.parts[:-1]) or any(
             relative.is_relative_to(excluded) for excluded in self.excluded
         ))
 
+    def is_companion_path(self, relative: str) -> bool:
+        """True for UI-editable companion config/CI/script files that stay isolated from AI context."""
+        try:
+            rel = _relative(relative)
+        except DbtError:
+            return False
+        return _is_companion_name(rel)
+
+    def is_ai_readable(self, relative: str) -> bool:
+        """True only for core dbt-authoring files allowed into AI context (never companion configs/secrets)."""
+        try:
+            path = self.editable_path(relative)
+        except DbtError:
+            return False
+        rel = path.relative_to(self.root)
+        if _is_companion_name(rel):
+            return False
+        return not rel.name.startswith(".") and rel.suffix.lower() in _EDITABLE
+
     def editable_path(self, relative: str) -> Path:
         path = self._path(relative)
-        if (path.name.casefold() in _EXCLUDED or
-                path.name not in _CONTROL_FILES and (path.name.startswith(".") or path.suffix.lower() not in _EDITABLE) or
-                not (relative == "dbt_project.yml" or self._visible(path))):
+        rel = path.relative_to(self.root)
+        companion = _is_companion_name(rel)
+        if _is_secret_file(rel, companion=companion):
+            raise DbtError(f"Not an editable dbt project file: {relative}")
+        if _is_github_workflow(rel):
+            if not self._visible(path):
+                raise DbtError(f"Not an editable dbt project file: {relative}")
+            return path
+        if (not companion and (rel.name.startswith(".") or rel.suffix.lower() not in _EDITABLE)
+                or not (relative == "dbt_project.yml" or self._visible(path))):
             raise DbtError(f"Not an editable dbt project file: {relative}")
         return path
 
     def paths(self, *, ignore_directory: Callable[[str], bool] | None = None,
-              folders_out: set[Path] | None = None) -> tuple[str, ...]:
+              folders_out: set[Path] | None = None,
+              include_companions: bool = True) -> tuple[str, ...]:
         """List editable paths, optionally collecting visible project-relative folders in the same walk."""
         paths = []
         visited = 0
@@ -245,13 +324,29 @@ class DbtFiles:
                 visited += len(files) + len(folders)
                 if visited > _TREE_LIMIT:
                     raise DbtError(f"The project exceeds the explorer's {_TREE_LIMIT:,}-entry limit.")
-                folders[:] = sorted(name for name in folders if not name.startswith('.') and
-                                    not _linked(directory / name) and self._visible(directory / name / '_') and
-                                    not (ignore_directory and ignore_directory(
-                                        (directory / name).relative_to(self.root).as_posix() + '/')))
+                parent = directory.relative_to(self.root)
+                kept_folders = []
+                for name in sorted(folders):
+                    child = directory / name
+                    if _linked(child):
+                        continue
+                    rel_dir = (parent / name).as_posix() + "/"
+                    if ignore_directory and ignore_directory(rel_dir):
+                        continue
+                    # Explicitly allow .github/workflows without exposing arbitrary dot-directories.
+                    if parent == Path(".") and name == ".github":
+                        if include_companions and (child / "workflows").is_dir() and not _linked(child / "workflows"):
+                            kept_folders.append(name)
+                        continue
+                    if parent == Path(".github"):
+                        if include_companions and name == "workflows":
+                            kept_folders.append(name)
+                        continue
+                    if not name.startswith(".") and self._visible(child / "_"):
+                        kept_folders.append(name)
+                folders[:] = kept_folders
                 if folders_out is not None:
-                    parent = directory.relative_to(self.root)
-                    folders_out.update(parent / name for name in folders)
+                    folders_out.update(parent / name for name in folders if name != ".github")
                 for name in files:
                     path = directory / name
                     relative = path.relative_to(self.root).as_posix()
@@ -259,11 +354,17 @@ class DbtFiles:
                         self.editable_path(relative)
                     except DbtError:
                         continue
+                    if not include_companions and not self.is_ai_readable(relative):
+                        continue
                     if path.is_file():
                         paths.append(relative)
         except OSError as exc:
             raise DbtError("Cannot list files in the dbt project.") from exc
         return tuple(sorted(paths, key=str.casefold))
+
+    def ai_paths(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[str, ...]:
+        """List only core dbt-authoring files eligible for AI context (excludes companion configs/scripts)."""
+        return self.paths(ignore_directory=ignore_directory, include_companions=False)
 
     def read(self, relative: str, *, missing: bool = False) -> DbtFile:
         return self._read_file(self.editable_path(relative), relative, missing=missing)

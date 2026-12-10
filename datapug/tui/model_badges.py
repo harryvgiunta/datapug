@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from rich.text import Text
 
 from datapug.ai.dbt_run_fix import FAILED_NODE_STATUSES, is_failed_node_status
+from datapug.dbt_files import file_revision
 from datapug.diff_state import DiffMode
 from datapug.lineage_diff import NodeDiffStatus
 from datapug.sql import relation_parts
@@ -51,6 +52,20 @@ _BRANCH_BADGE_STYLES = {
     "renamed": "bold bright_cyan",
     "deleted": "bold bright_red",
     "impacted": "bold bright_magenta",
+}
+
+_FRESHNESS_BADGE_STYLES = {
+    "pass": "bold green",
+    "warn": "bold yellow",
+    "error": "bold red",
+    "runtime error": "bold red",
+}
+
+_FRESHNESS_TOKENS = {
+    "pass": "[FRESH]",
+    "warn": "[STALE]",
+    "error": "[FRESH!]",
+    "runtime error": "[FRESH!]",
 }
 
 
@@ -115,10 +130,28 @@ class ModelBadges:
     git_baseline: str = ""
     branch_status: str = ""
     branch_label: str = ""
+    freshness_status: str = ""
+    freshness_reason: str = ""
+    run_status: str = ""  # "", "pass", "stale_pass", "fail", "upstream_fail"
+    run_target: str = ""
+    run_label: str = ""
+    run_stale: bool = False
+    upstream_failed_by: tuple[str, ...] = ()
 
     @property
     def any(self) -> bool:
-        return bool(self.failed or self.ai_pending or self.git_status or self.branch_status)
+        return bool(
+            self.failed
+            or self.run_status == "stale_pass"
+            or self.upstream_failed_by
+            or self.ai_pending
+            or self.git_status
+            or self.branch_status
+            or self.freshness_status
+        )
+
+    def freshness_token(self) -> str:
+        return _FRESHNESS_TOKENS.get(self.freshness_status, "")
 
     def git_token(self) -> str:
         sym = _STATUS_SYMBOLS.get(self.git_status, "")
@@ -132,6 +165,12 @@ class ModelBadges:
         tokens: list[str] = []
         if self.failed:
             tokens.append("[FAIL]")
+        elif self.run_status == "stale_pass":
+            tokens.append("[PASS·STALE]")
+        if not self.failed and self.upstream_failed_by:
+            tokens.append("[UP-FAIL]")
+        if tok := self.freshness_token():
+            tokens.append(tok)
         if self.ai_pending:
             tokens.append("[AI]")
         if tok := self.git_token():
@@ -153,6 +192,12 @@ class ModelBadges:
 
         if self.failed:
             add("[FAIL]", "bold red")
+        elif self.run_status == "stale_pass":
+            add("[PASS·STALE]", "bold yellow")
+        if not self.failed and self.upstream_failed_by:
+            add("[UP-FAIL]", "bold dark_orange")
+        if tok := self.freshness_token():
+            add(tok, _FRESHNESS_BADGE_STYLES.get(self.freshness_status, "bold yellow"))
         if self.ai_pending:
             add("[AI]", "bold cyan")
         if tok := self.git_token():
@@ -163,10 +208,23 @@ class ModelBadges:
 
     def tooltip_lines(self) -> tuple[str, ...]:
         lines: list[str] = []
+        ctx_parts = [p for p in (self.run_target, self.run_label) if p]
+        ctx = f" ({' · '.join(ctx_parts)})" if ctx_parts else ""
         if self.failed:
-            line = "Last run: FAILED"
+            line = f"Last run: FAILED{ctx}"
             if self.fail_reason:
                 line += f" · {self.fail_reason}"
+            lines.append(line)
+        elif self.run_status == "stale_pass":
+            lines.append(f"Last run: PASSED on older revision{ctx} — STALE / unverified since edit")
+        elif self.run_status == "pass":
+            lines.append(f"Last run: PASSED{ctx}")
+        if self.upstream_failed_by:
+            lines.append("Upstream failed: " + ", ".join(self.upstream_failed_by[:6]))
+        if self.freshness_status:
+            line = f"Source freshness: {self.freshness_status.upper()}"
+            if self.freshness_reason:
+                line += f" · {self.freshness_reason}"
             lines.append(line)
         if self.ai_pending:
             lines.append("Pending AI review edits")
@@ -205,6 +263,13 @@ class WorkspaceModelBadges:
     branch_node_status: dict[str, str] = field(default_factory=dict)
     branch_deleted_model_names: frozenset[str] = frozenset()
     branch_label: str = ""
+    source_freshness: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)  # (source, table) -> (status, reason)
+    source_freshness_paths: dict[str, tuple[str, str]] = field(default_factory=dict)  # yaml path -> worst (status, reason)
+    # Contextual run state: (run_status, target, label, stale) keyed by resource tuple / path
+    run_context_paths: dict[str, tuple[str, str, str, bool]] = field(default_factory=dict)
+    run_context_resources: dict[tuple[str, str, str, str], tuple[str, str, str, bool]] = field(default_factory=dict)
+    run_context_any_pkg: dict[tuple[str, str, str], tuple[str, str, str, bool]] = field(default_factory=dict)
+    upstream_failed_by_key: dict[str, tuple[str, ...]] = field(default_factory=dict)
     model_paths_by_stem: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _resource_by_path: dict[str, tuple[DbtResource, ...]] = field(default_factory=dict)
 
@@ -231,7 +296,36 @@ class WorkspaceModelBadges:
             tuple(sorted(self.branch_node_status.items())),
             tuple(sorted(self.branch_deleted_model_names)),
             self.branch_label,
+            tuple(sorted(self.source_freshness.items())),
+            tuple(sorted(self.run_context_paths.items())),
+            tuple(sorted(self.run_context_resources.items())),
+            tuple(sorted(self.upstream_failed_by_key.items())),
         )
+
+    def _run_context_for_resource(
+        self,
+        *,
+        kind: str,
+        package: str,
+        name: str,
+        version: str,
+        node_path: str,
+    ) -> tuple[str, str, str, bool]:
+        k = kind.casefold()
+        pkg = package.casefold()
+        n = name.casefold()
+        if (k, pkg, n, version) in self.run_context_resources:
+            return self.run_context_resources[(k, pkg, n, version)]
+        if (k, pkg, n, "") in self.run_context_resources:
+            return self.run_context_resources[(k, pkg, n, "")]
+        if (k, n, version) in self.run_context_any_pkg:
+            return self.run_context_any_pkg[(k, n, version)]
+        if (k, n, "") in self.run_context_any_pkg:
+            return self.run_context_any_pkg[(k, n, "")]
+        norm = _norm_path(node_path) if node_path else ""
+        if norm and norm in self.run_context_paths:
+            return self.run_context_paths[norm]
+        return "", "", "", False
 
     def _fail_reason_for_resource(
         self,
@@ -270,6 +364,9 @@ class WorkspaceModelBadges:
         ai_pending = rel in self.ai_paths
         git_status = self.git_path_status.get(rel, "")
         branch_status = self.branch_path_status.get(rel, "")
+        freshness_status, freshness_reason = self.source_freshness_paths.get(rel, ("", ""))
+        run_status, run_target, run_label, run_stale = self.run_context_paths.get(rel, ("", "", "", False))
+        upstream_failed: tuple[str, ...] = ()
         resources = self._resource_by_path.get(rel, ())
         for res in resources:
             if not failed and res.path and _norm_path(res.path) == rel:
@@ -278,13 +375,23 @@ class WorkspaceModelBadges:
                 )
                 if res_failed:
                     failed, fail_reason = True, res_reason
+            if not run_status and res.path and _norm_path(res.path) == rel:
+                run_status, run_target, run_label, run_stale = self._run_context_for_resource(
+                    kind=res.kind, package=res.package, name=res.name, version=res.version, node_path=res.path
+                )
+            if not upstream_failed and res.key in self.upstream_failed_by_key:
+                upstream_failed = self.upstream_failed_by_key[res.key]
             if not ai_pending and res.key in self.ai_node_keys:
                 ai_pending = True
             if not git_status and res.key in self.git_node_status:
                 git_status = self.git_node_status[res.key]
             if not branch_status and res.key in self.branch_node_status:
                 branch_status = self.branch_node_status[res.key]
-        if not (failed or ai_pending or git_status or branch_status):
+        if failed:
+            run_status = "fail"
+        elif not run_status and upstream_failed:
+            run_status = "upstream_fail"
+        if not (failed or run_status or upstream_failed or ai_pending or git_status or branch_status or freshness_status):
             return EMPTY_BADGES
         return ModelBadges(
             failed=failed,
@@ -294,6 +401,13 @@ class WorkspaceModelBadges:
             git_baseline=self.git_baseline if git_status else "",
             branch_status=branch_status,
             branch_label=self.branch_label if branch_status else "",
+            freshness_status=freshness_status,
+            freshness_reason=freshness_reason,
+            run_status=run_status,
+            run_target=run_target,
+            run_label=run_label,
+            run_stale=run_stale,
+            upstream_failed_by=upstream_failed,
         )
 
     def for_node(
@@ -319,10 +433,23 @@ class WorkspaceModelBadges:
         failed, fail_reason = self._fail_reason_for_resource(
             kind=kind, package=package, name=name, version=version, node_path=norm
         )
+        run_status, run_target, run_label, run_stale = self._run_context_for_resource(
+            kind=kind, package=package, name=name, version=version, node_path=norm
+        )
+        upstream_failed = () if failed else self.upstream_failed_by_key.get(key, ())
+        if failed:
+            run_status = "fail"
+        elif not run_status and upstream_failed:
+            run_status = "upstream_fail"
         ai_pending = key in self.ai_node_keys or (bool(norm) and norm in self.ai_paths)
         git_status = self.git_node_status.get(key, "") or (self.git_path_status.get(norm, "") if norm else "")
         branch_status = self.branch_node_status.get(key, "") or (self.branch_path_status.get(norm, "") if norm else "")
-        if not (failed or ai_pending or git_status or branch_status):
+        freshness_status, freshness_reason = "", ""
+        if res is not None and res.kind == "source":
+            freshness_status, freshness_reason = self.source_freshness.get(
+                (res.source.casefold(), res.name.casefold()), ("", "")
+            )
+        if not (failed or run_status or upstream_failed or ai_pending or git_status or branch_status or freshness_status):
             return EMPTY_BADGES
         return ModelBadges(
             failed=failed,
@@ -332,6 +459,13 @@ class WorkspaceModelBadges:
             git_baseline=self.git_baseline if git_status else "",
             branch_status=branch_status,
             branch_label=self.branch_label if branch_status else "",
+            freshness_status=freshness_status,
+            freshness_reason=freshness_reason,
+            run_status=run_status,
+            run_target=run_target,
+            run_label=run_label,
+            run_stale=run_stale,
+            upstream_failed_by=upstream_failed,
         )
 
     def _match_index_resource(self, dataset: str) -> DbtResource | None:
@@ -422,19 +556,47 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
     graph = ide.lineage.graph
     index = graph.index if graph is not None else ide.dbt_authoring._index
 
-    # 1. Last-run failure status per node from WorkspaceRuns (newest finished run wins per node).
-    latest_terminal: dict[str, tuple[bool, object]] = {}
+    # Capture current live draft revisions purely in-memory (zero I/O) for instant stale-pass detection.
+    live_draft_revisions: dict[str, tuple[str, bool]] = {}
+    try:
+        for _, link, draft in ide._dbt_page_drafts(home):
+            if link.get("path"):
+                rel = _norm_path(link["path"])
+                live_draft_revisions[rel] = (file_revision(draft.authored), draft.dirty)
+    except Exception:
+        pass
+
+    # 1. Last-run pass/fail status (with target/label/staleness context) & source freshness from WorkspaceRuns.
+    latest_terminal: dict[str, tuple[bool, object, str, str]] = {}
+    source_freshness: dict[tuple[str, str], tuple[str, str]] = {}
+    source_freshness_paths: dict[str, tuple[str, str]] = {}
+    freshness_severity = {"pass": 1, "warn": 2, "error": 3, "runtime error": 3}
     for record in ide.runs.records:
-        if record.status == "running":
+        if record.status == "running" or getattr(record, "kind", "dbt") != "dbt":
             continue
+        rec_target = getattr(record, "target", "") or ""
+        rec_label = getattr(record, "label", "") or ""
         for uid, rnode in record.nodes.items():
+            status = (rnode.status or "").casefold()
+            if uid.startswith("source.") and status in freshness_severity:
+                parts = uid.split(".")
+                if len(parts) >= 4:
+                    src_key = (parts[2].casefold(), ".".join(parts[3:]).casefold())
+                    if src_key not in source_freshness:
+                        reason = getattr(rnode, "reason", "") or ""
+                        source_freshness[src_key] = (status, reason)
+                        norm_p = _norm_path(getattr(rnode, "path", "") or "")
+                        if norm_p:
+                            prev = source_freshness_paths.get(norm_p)
+                            if prev is None or freshness_severity[status] > freshness_severity.get(prev[0], 0):
+                                source_freshness_paths[norm_p] = (status, reason)
+                continue
             if uid in latest_terminal:
                 continue
-            status = (rnode.status or "").casefold()
             if is_failed_node_status(status):
-                latest_terminal[uid] = (True, rnode)
+                latest_terminal[uid] = (True, rnode, rec_target, rec_label)
             elif status in _PASSED_NODE_STATUSES:
-                latest_terminal[uid] = (False, rnode)
+                latest_terminal[uid] = (False, rnode, rec_target, rec_label)
 
     failed_paths: dict[str, str] = {}
     failed_model_paths: dict[str, str] = {}
@@ -442,12 +604,41 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
     failed_resources: dict[tuple[str, str, str, str], str] = {}
     failed_resources_any_pkg: dict[tuple[str, str, str], str] = {}
     failed_model_names: dict[str, str] = {}
-    for uid, (is_failed, rnode) in latest_terminal.items():
-        if not is_failed:
-            continue
+    run_context_paths: dict[str, tuple[str, str, str, bool]] = {}
+    run_context_resources: dict[tuple[str, str, str, str], tuple[str, str, str, bool]] = {}
+    run_context_any_pkg: dict[tuple[str, str, str], tuple[str, str, str, bool]] = {}
+
+    for uid, (is_failed, rnode, rec_target, rec_label) in latest_terminal.items():
         reason = getattr(rnode, "reason", "") or ""
         kind, pkg, name, version = parse_dbt_unique_id(uid)
         norm = _norm_path(getattr(rnode, "path", "") or "")
+        run_rev = getattr(rnode, "revision", "") or ""
+
+        # Check freshness relative to the current unsaved/edited draft (zero I/O):
+        # NEVER report a pre-edit pass as current!
+        stale = False
+        if norm and norm in live_draft_revisions:
+            live_rev, live_dirty = live_draft_revisions[norm]
+            if live_dirty or (run_rev and live_rev != run_rev):
+                stale = True
+        elif norm and run_rev and index is not None:
+            try:
+                indexed_text = index.read(norm)
+                if file_revision(indexed_text) != run_rev:
+                    stale = True
+            except Exception:
+                pass
+
+        ctx_status = "fail" if is_failed else ("stale_pass" if stale else "pass")
+        ctx_tuple = (ctx_status, rec_target, rec_label, stale)
+        if norm:
+            run_context_paths.setdefault(norm, ctx_tuple)
+        if kind and name:
+            run_context_resources.setdefault((kind.casefold(), pkg.casefold(), name.casefold(), version), ctx_tuple)
+            run_context_any_pkg.setdefault((kind.casefold(), name.casefold(), version), ctx_tuple)
+
+        if not is_failed:
+            continue
         if norm:
             failed_paths.setdefault(norm, reason)
             if kind in _MODEL_RESOURCE_KINDS:
@@ -461,6 +652,37 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
             failed_model_names.setdefault(name.casefold(), reason)
             if version:
                 failed_model_names.setdefault(f"{name}_v{version}".casefold(), reason)
+
+    # Compute upstream failure attribution purely from cached index ancestry + failed set.
+    upstream_failed_by_key: dict[str, tuple[str, ...]] = {}
+    if index is not None and (failed_resources or failed_resources_any_pkg or failed_model_paths):
+        failed_node_keys: dict[str, str] = {}
+        for key, res in index.resources.items():
+            k = res.kind.casefold()
+            pkg = res.package.casefold()
+            n = res.name.casefold()
+            ver = res.version
+            norm_p = _norm_path(res.path) if res.path else ""
+            is_node_failed = (
+                (k, pkg, n, ver) in failed_resources
+                or (k, pkg, n, "") in failed_resources
+                or (k, n, ver) in failed_resources_any_pkg
+                or (k, n, "") in failed_resources_any_pkg
+                or (bool(norm_p) and k in _MODEL_RESOURCE_KINDS and norm_p in failed_model_paths)
+            )
+            if is_node_failed:
+                failed_node_keys[key] = res.name
+        if failed_node_keys:
+            for key in index.resources:
+                if key in failed_node_keys:
+                    continue
+                causes = sorted({
+                    failed_node_keys[anc.key]
+                    for anc in index.dependencies(key, direction="upstream", transitive=True)
+                    if anc.key in failed_node_keys
+                })
+                if causes:
+                    upstream_failed_by_key[key] = tuple(causes)
 
     # 2. Pending AI review edits: pre-Apply chat proposals + post-Apply shadow-git AI_REVIEW locks.
     ai_paths: set[str] = set()
@@ -638,6 +860,12 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         branch_node_status=branch_node_status,
         branch_deleted_model_names=frozenset(branch_deleted_model_names),
         branch_label=branch_label,
+        source_freshness=source_freshness,
+        source_freshness_paths=source_freshness_paths,
+        run_context_paths=run_context_paths,
+        run_context_resources=run_context_resources,
+        run_context_any_pkg=run_context_any_pkg,
+        upstream_failed_by_key=upstream_failed_by_key,
         model_paths_by_stem={k: tuple(v) for k, v in stems.items()},
         _resource_by_path={k: tuple(v) for k, v in resource_by_path.items()},
     )

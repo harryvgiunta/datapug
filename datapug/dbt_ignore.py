@@ -52,7 +52,10 @@ class DbtIgnore:
     def _git(self, path: Path, directory: bool) -> bool:
         for parent in path.parents:
             if parent not in self._specs:
-                self._specs[parent] = self._load((parent / '.gitignore').as_posix())
+                if any(part.startswith('.') for part in parent.parts):
+                    self._specs[parent] = GitIgnoreSpec([])
+                else:
+                    self._specs[parent] = self._load((parent / '.gitignore').as_posix())
             relative = path.relative_to(parent).as_posix() + ('/' if directory else '')
             match = self._specs[parent].check_file(relative).include
             if match is not None:

@@ -136,11 +136,14 @@ class DbtLineage(Vertical):
                 with Collapsible(title=section.title() + ' (0)', collapsed=section == 'tests', id='lineage-' + section):
                     yield Vertical(classes='lineage-list', id='lineage-' + section + '-rows')
         yield Button('Problems', id='lineage-problems', compact=True)
+        yield Button('Explain Evidence', id='lineage-explain-evidence', compact=True,
+                     tooltip='Explain provenance and any dynamic Jinja or analysis gaps for this node')
         yield Static('Offline · indexed dependencies only', id='lineage-summary', markup=False)
 
     def on_mount(self) -> None:
         self.query_one('#lineage-resource').display = False
         self.query_one('#lineage-problems').display = False
+        self.query_one('#lineage-explain-evidence').display = False
 
     def focus_view(self) -> None:
         row = next((r for r in self.query(LineageRow) if r.is_on_screen), None)
@@ -154,6 +157,7 @@ class DbtLineage(Vertical):
         self.query_one('#lineage-open', Button).disabled = True
         self.query_one('#lineage-sections').display = False
         self.query_one('#lineage-resource').display = False
+        self.query_one('#lineage-explain-evidence').display = False
         self.query_one('#lineage-summary', Static).update('')
 
     async def show(self, index: DbtIndex | None, path: str, feedback: _Feedback) -> None:
@@ -192,9 +196,22 @@ class DbtLineage(Vertical):
         self.query_one('#lineage-layer', Static).update(layer_badge(node.layer))
         self.query_one('#lineage-open', Button).disabled = False
         self.query_one('#lineage-sections').display = True
-        self.query_one('#lineage-summary', Static).update(
-            'Partial column evidence · focus a card to inspect nearby SQL' if graph.limited else
-            'Offline · indexed dependencies only')
+        self.query_one('#lineage-explain-evidence').display = True
+        node_ev = graph.node_evidence.get(key)
+        if node_ev is not None:
+            src_summary = ', '.join(node_ev.sources)
+            if node_ev.dynamic_constructs:
+                summary_text = f'{src_summary} · Unresolved due to dynamic Jinja ({", ".join(node_ev.dynamic_constructs[:2])})'
+            elif not node_ev.complete:
+                summary_text = f'{src_summary} · Partial column evidence'
+            else:
+                summary_text = f'Evidence: {src_summary} · Offline'
+        else:
+            summary_text = (
+                'Partial column evidence · focus a card to inspect nearby SQL' if graph.limited else
+                'Offline · indexed dependencies only'
+            )
+        self.query_one('#lineage-summary', Static).update(summary_text)
         groups = {
             'upstream': tuple(graph.nodes[k] for k in graph.upstream.get(key, ())
                               if graph.nodes[k].kind in {'model', 'source', 'seed', 'snapshot'}),
@@ -278,6 +295,11 @@ class DbtLineage(Vertical):
     @on(Button.Pressed, '#lineage-problems')
     def _problems(self) -> None:
         self.ide.action_dbt_problems()
+
+    @on(Button.Pressed, '#lineage-explain-evidence')
+    def _explain_evidence(self) -> None:
+        if self.key:
+            self.ide.lineage.explain_evidence(self.key)
 
     @on(LineageRow.Chosen)
     def _choose(self, event: LineageRow.Chosen) -> None:

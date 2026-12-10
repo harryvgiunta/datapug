@@ -921,9 +921,27 @@ class LineageDiffPopup(Vertical, can_focus=True):
                 lines.append(f"  • {sd.full_name} [{sd.status}]" + (f" · {fields}" if fields else ""))
             lines.append("")
         if report.deleted_nodes:
-            lines.append(f"Deleted Nodes ({len(report.deleted_nodes)}):")
+            lines.append(f"Historical Deleted Nodes ({len(report.deleted_nodes)}):")
             for dn in report.deleted_nodes:
-                lines.append(f"  • {dn.name} ({dn.kind}) — {dn.path}")
+                src_note = (
+                    "verified from baseline manifest"
+                    if dn.baseline_source == "manifest"
+                    else "inferred from raw SQL"
+                )
+                lines.append(f"  • [DEL] {dn.name} ({dn.kind}) — {dn.path} [{src_note}]")
+            lines.append("")
+        if report.edge_diffs:
+            lines.append(f"Topology Changes ({len(report.edge_diffs)} edge(s)):")
+            for ed in report.edge_diffs[:60]:
+                tag = {"added": "[+EDGE]", "removed": "[-EDGE]", "rewired": "[~REWIRED]"}.get(ed.status, "[EDGE]")
+                suffix = f" · {ed.detail}" if ed.detail else ""
+                lines.append(f"  • {tag} {ed.source_name} → {ed.target_name}{suffix}")
+            lines.append("")
+        if report.baseline_notes:
+            prefix = "Baseline Notes (Incomplete Baseline):" if report.baseline_incomplete else "Baseline Notes:"
+            lines.append(prefix)
+            for note in report.baseline_notes:
+                lines.append(f"  • {note}")
             lines.append("")
         if report.macro_changes:
             lines.append(f"Modified Macros ({len(report.macro_changes)}):")
@@ -1399,14 +1417,23 @@ class DiffController:
             except ShadowGitError:
                 pass
         elif mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr):
-            if defer_git_diff or (self._draft_timer is not None and self._draft_target == (home, path)):
+            if defer_git_diff or (
+                (self._draft_timer is not None or self._draft_busy or self._draft_pending)
+                and self._draft_target == (home, path)
+            ):
                 editor.set_diff_lock("")
                 ide._sync_git_diff_toggle()
                 return
             self._cancel_draft_timer()
-            self._last_synced_draft = (home, path, editor.draft_revision)
             cache_key = (str(mgr.workspace), mgr.base_ref, mgr.base_three_dot, path)
-            if cache_key in self._head_cache:
+            already_synced = (
+                self._last_synced_draft == (home, path, editor.draft_revision)
+                and cache_key in self._head_cache
+            )
+            self._last_synced_draft = (home, path, editor.draft_revision)
+            if already_synced:
+                pass
+            elif cache_key in self._head_cache:
                 _, head_text = self._head_cache[cache_key]
                 try:
                     mgr.update_live_draft(path, ide._page_document(editor.text), head_text)
@@ -2065,3 +2092,60 @@ class DiffController:
                 mgr.cleanup()
             except Exception:
                 pass
+
+    def reconcile_external(
+        self,
+        home: str | Path | None = None,
+        *,
+        check_repo_kind: bool = False,
+        repo_root: Path | None = None,
+    ) -> tuple[bool, int]:
+        """Reconcile cached DiffStateManagers after external Git, shell, or cross-file changes.
+
+        Returns ``(repo_kind_changed, externally_modified_ai_count)``.
+        """
+        ide = self.ide
+        if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return False, 0
+        target_keys: list[str] = []
+        if home:
+            key = str(Path(home).expanduser().resolve())
+            if key in self._managers:
+                target_keys.append(key)
+        if repo_root is not None:
+            resolved_repo = repo_root.expanduser().resolve()
+            for key in list(self._managers):
+                try:
+                    if Path(key).is_relative_to(resolved_repo) and key not in target_keys:
+                        target_keys.append(key)
+                except OSError:
+                    continue
+        if not target_keys and ide._dbt_home:
+            key = str(Path(ide._dbt_home).expanduser().resolve())
+            if key in self._managers:
+                target_keys.append(key)
+
+        repo_kind_changed = False
+        ai_flagged = 0
+        for key in target_keys:
+            mgr = self._managers.get(key)
+            if mgr is None:
+                continue
+            self.invalidate_head_cache(key)
+            try:
+                delta = mgr.reconcile_external_change(drafts=self._live_drafts(key))
+            except (ShadowGitError, OSError):
+                continue
+            if delta.repo_kind_changed:
+                repo_kind_changed = True
+                self._notified_non_git.discard(key)
+            ai_flagged += len(delta.externally_modified_ai_paths)
+
+        self._cancel_draft_timer()
+        self._last_synced_draft = None
+        self.invalidate_head_cache(home)
+        self.sync_editor(check_external=True)
+        self.schedule_draft_refresh(immediate=True)
+        self.request_lineage_impact(immediate=True)
+        self._notify_badges()
+        return repo_kind_changed, ai_flagged

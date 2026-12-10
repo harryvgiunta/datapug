@@ -241,6 +241,24 @@ class RunsPanel(Vertical):
         if self.is_mounted:
             self._draw_history()
 
+    def select_run_node(self, run_id: str, node_id: str) -> bool:
+        """Select a specific run and highlight one node inside it."""
+        if run_id not in self._records:
+            return False
+        self._selected = run_id
+        if self.is_mounted:
+            self._draw_history()
+            listing = self.query_one('#runs-nodes', _Nodes)
+            try:
+                idx = listing.get_option_index(node_id)
+            except OptionDoesNotExist:
+                return False
+            listing.highlighted = idx
+            self._controls()
+            listing.focus()
+            return True
+        return True
+
     def _draw_history(self) -> None:
         picker = self.query_one('#runs-history', Select)
         entries = tuple((' · '.join(filter(None, (_when(r), r.label, PureWindowsPath(r.file).name))), r.id)

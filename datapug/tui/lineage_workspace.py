@@ -1,31 +1,43 @@
 """Ephemeral lineage editor tab and explicit, source-guarded IDE actions."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Button, OptionList, Static
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtResource
-from datapug.dbt_lineage import ColumnTrace, LineageGraph, layer_badge
-from datapug.dbt_run import _selector_literal, prepare_dbt_run
+from datapug.dbt_lineage import (
+    ColumnTrace, GraphSelectionScope, GraphSelectionSpec, LineageGraph,
+    layer_badge, node_dbt_selector, resolve_execution_scope_via_dbt_ls,
+)
+from datapug.dbt_run import (
+    DbtRun, _selector_literal, dbt_named_selectors, prepare_dbt_run,
+)
 from datapug.diff_state import DiffMode, file_diff_to_inline_changes
-from datapug.lineage_diff import LineageImpactReport
+from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.sql import quote_identifier, relation_parts
 from .ai import ComposerArea
 from .diff_view import LineageDiffPopup
+from .editing import DraftTextArea
 from .lineage_canvas import LineageCanvas
+from .lineage_dispatch import (
+    GraphActionItem, GraphActionTarget, available_graph_actions,
+    build_graph_action_target, dispatch_graph_action,
+)
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
 from .query_editor import QueryTextArea
@@ -188,46 +200,54 @@ class LineageActions(ModalScreen[str | None]):
     """
 
     def __init__(self, graph: LineageGraph, key: str, *, anchor: tuple[int, int] | None = None,
-                 has_diff: bool = False) -> None:
+                 has_diff: bool = False, items: tuple[GraphActionItem, ...] | None = None) -> None:
         super().__init__()
         self.graph, self.key, self._anchor, self._has_diff = graph, key, anchor, has_diff
+        self._items = items
 
     def compose(self) -> ComposeResult:
         node = self.graph.node(self.key)
-        has_file = bool(node.path)
-        runnable = node.kind in {'model', 'seed', 'snapshot'} and has_file
-        resource = self.graph.index.resources.get(self.key)
-        is_source = node.kind == 'source' and resource is not None
-        can_source_sel = is_source and _valid_source_selector(resource)
-        choices: list[Option | None] = [
-            Option('Edit', id='edit', disabled=not has_file),
-            Option('Show', id='show', disabled=not has_file),
-            Option('AI: New Prompt', id='ai-prompt'),
-            Option('Inspect Diff / Impact', id='inspect-diff', disabled=not self._has_diff),
-            None,
-            Option('Run · model only', id='run', disabled=not runnable),
-            Option('Run · + predecessors', id='run-up', disabled=not runnable),
-            Option('Run · + successors', id='run-down', disabled=not (runnable or can_source_sel)),
-            Option('Run · + predecessors & successors', id='run-both', disabled=not runnable),
-            None,
-            Option('Test · source only' if is_source else 'Test · model only', id='test',
-                   disabled=not (runnable or can_source_sel)),
-            Option('Test · + predecessors', id='test-up', disabled=not runnable),
-            Option('Test · + successors', id='test-down', disabled=not (runnable or can_source_sel)),
-            Option('Test · + predecessors & successors', id='test-both', disabled=not runnable),
-            None,
-            Option('Build · model only', id='build', disabled=not runnable),
-            Option('Build · + predecessors', id='build-up', disabled=not runnable),
-            Option('Build · + successors', id='build-down', disabled=not (runnable or can_source_sel)),
-            Option('Build · + predecessors & successors', id='build-both', disabled=not runnable),
-            None,
-            Option('Open Source YAML' if node.kind == 'source' else 'Open SQL', id='open', disabled=not has_file),
-            Option('Open in Split', id='split', disabled=not has_file),
-            Option('Preview / Query Table', id='preview',
-                   disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
-            Option("Copy ref('…')" if node.kind != 'source' else "Copy source('…')", id='copy',
-                   disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
-        ]
+        choices: list[Option | None] = []
+        if self._items is not None:
+            for item in self._items:
+                if item.separator_before and choices and choices[-1] is not None:
+                    choices.append(None)
+                choices.append(Option(item.label, id=item.id, disabled=not item.enabled))
+        else:
+            has_file = bool(node.path)
+            runnable = node.kind in {'model', 'seed', 'snapshot'} and has_file
+            resource = self.graph.index.resources.get(self.key)
+            is_source = node.kind == 'source' and resource is not None
+            can_source_sel = is_source and _valid_source_selector(resource)
+            choices = [
+                Option('Edit', id='edit', disabled=not has_file),
+                Option('Show', id='show', disabled=not has_file),
+                Option('AI: New Prompt', id='ai-prompt'),
+                Option('Inspect Diff / Impact', id='inspect-diff', disabled=not self._has_diff),
+                None,
+                Option('Run · model only', id='run', disabled=not runnable),
+                Option('Run · + predecessors', id='run-up', disabled=not runnable),
+                Option('Run · + successors', id='run-down', disabled=not (runnable or can_source_sel)),
+                Option('Run · + predecessors & successors', id='run-both', disabled=not runnable),
+                None,
+                Option('Test · source only' if is_source else 'Test · model only', id='test',
+                       disabled=not (runnable or can_source_sel)),
+                Option('Test · + predecessors', id='test-up', disabled=not runnable),
+                Option('Test · + successors', id='test-down', disabled=not (runnable or can_source_sel)),
+                Option('Test · + predecessors & successors', id='test-both', disabled=not runnable),
+                None,
+                Option('Build · model only', id='build', disabled=not runnable),
+                Option('Build · + predecessors', id='build-up', disabled=not runnable),
+                Option('Build · + successors', id='build-down', disabled=not (runnable or can_source_sel)),
+                Option('Build · + predecessors & successors', id='build-both', disabled=not runnable),
+                None,
+                Option('Open Source YAML' if node.kind == 'source' else 'Open SQL', id='open', disabled=not has_file),
+                Option('Open in Split', id='split', disabled=not has_file),
+                Option('Query Built Relation', id='preview',
+                       disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
+                Option("Copy ref('…')" if node.kind != 'source' else "Copy source('…')", id='copy',
+                       disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
+            ]
         menu = OptionList(*choices, id='lineage-node-actions', markup=False)
         menu.border_title = Content(node.display_name)
         menu.border_subtitle = Content(layer_badge(node.layer))
@@ -239,11 +259,13 @@ class LineageActions(ModalScreen[str | None]):
         menu = self.query_one(OptionList)
         ax, ay = self._anchor
         app_w, app_h = self.app.size.width, self.app.size.height
-        width = min(42, max(24, app_w - 2))
+        width = min(44, max(24, app_w - 2))
         wanted_h = menu.option_count + 6  # options + separators + border
-        height = min(wanted_h, max(6, app_h - 2))
+        min_top = 6 if app_h >= 24 else 0
+        max_h = max(6, min(24, app_h - min_top - 1))
+        height = min(wanted_h, max_h)
         x = max(0, min(ax, app_w - width))
-        y = max(0, min(ay + 1 if ay + 1 + height <= app_h else ay - height, app_h - height))
+        y = max(min_top, min(ay + 1 if ay + 1 + height <= app_h else ay - height, app_h - height))
         menu.styles.width = width
         menu.styles.height = height
         menu.styles.offset = (x, y)
@@ -340,6 +362,278 @@ class LineageAIPromptScreen(ModalScreen[str | None]):
         self._submit()
 
     @on(Button.Pressed, '#lineage-ai-cancel')
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | None, DbtRun | None] | None]):
+    """Configure coherent graph selection and resolve authoritative execution scope via ``dbt ls``."""
+
+    BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
+    DEFAULT_CSS = """
+    GraphExecutionScopeScreen { align: center middle; background: $background 55%; }
+    #scope-card {
+        width: 92; max-width: 94%; height: auto; max-height: 92%; padding: 1 2;
+        border: round $primary; background: $surface;
+    }
+    #scope-title { height: 1; text-style: bold; }
+    #scope-summary { height: auto; color: $text-muted; margin-bottom: 1; }
+    #scope-row-top, #scope-row-flags { height: auto; margin-bottom: 1; }
+    #scope-row-top Select { width: 1fr; margin-right: 1; }
+    #scope-row-flags Checkbox { width: auto; margin-right: 1; }
+    #scope-preview { height: 12; margin: 1 0; }
+    #scope-message { height: auto; color: $text-muted; margin-bottom: 1; }
+    #scope-buttons { height: auto; align-horizontal: right; }
+    #scope-buttons Button { margin-left: 1; }
+    """
+
+    def __init__(
+        self,
+        ide: DataPugApp,
+        graph: LineageGraph,
+        home: str,
+        context: tuple,
+        *,
+        selected_keys: tuple[str, ...],
+        focused_key: str,
+        changed_keys: frozenset[str],
+        failed_keys: frozenset[str],
+        named_selectors: tuple[str, ...] = (),
+        has_overlay: bool = False,
+    ) -> None:
+        super().__init__()
+        self.ide = ide
+        self.graph = graph
+        self.home = home
+        self._lineage_context = context
+        self.selected_keys = selected_keys
+        self.focused_key = focused_key
+        self.changed_keys = changed_keys
+        self.failed_keys = failed_keys
+        self.named_selectors = named_selectors
+        self._has_overlay = has_overlay
+        self._resolved: tuple[GraphSelectionScope, DbtRun] | None = None
+        self._resolving = False
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id='scope-card'):
+            yield Static('Graph Execution Scope · Authoritative dbt ls Resolution', id='scope-title', markup=False)
+            if self.selected_keys:
+                names = ', '.join(self.graph.node(k).display_name for k in self.selected_keys[:8])
+                if len(self.selected_keys) > 8:
+                    names += f' (+{len(self.selected_keys) - 8} more)'
+                sel_text = f'Multi-selected ({len(self.selected_keys)}): {names}'
+            elif self.focused_key and (self.focused_key in self.graph.nodes or self.focused_key in self.graph.test_nodes):
+                sel_text = f'Focused node: {self.graph.node(self.focused_key).display_name} (tip: press Space on nodes to multi-select)'
+            else:
+                sel_text = 'No nodes multi-selected; choose Changed/Failed filters or a named selector below.'
+            yield Static(sel_text, id='scope-summary', markup=False)
+            with Horizontal(id='scope-row-top'):
+                yield Select(
+                    [('build', 'build'), ('run', 'run'), ('test', 'test'), ('seed', 'seed'), ('snapshot', 'snapshot')],
+                    value='build', allow_blank=False, id='scope-verb',
+                )
+                sel_opts: list[tuple[str, str]] = [('Named selector: (none)', '')]
+                sel_opts.extend((f'selector: {name}', name) for name in self.named_selectors)
+                yield Select(sel_opts, value='', allow_blank=False, id='scope-named-selector')
+                yield Select(
+                    [
+                        ('Indirect tests: default', ''),
+                        ('eager', 'eager'),
+                        ('cautious', 'cautious'),
+                        ('buildable', 'buildable'),
+                        ('empty (no indirect tests)', 'empty'),
+                    ],
+                    value='', allow_blank=False, id='scope-indirect',
+                )
+            with Horizontal(id='scope-row-flags'):
+                yield Checkbox(f'Changed ({len(self.changed_keys)})', value=False, id='scope-changed')
+                yield Checkbox(f'Failed ({len(self.failed_keys)})', value=False, id='scope-failed')
+                yield Checkbox('+ Upstream', value=False, id='scope-up')
+                yield Checkbox('Downstream +', value=False, id='scope-down')
+            yield Input(placeholder='Exclude (--exclude): space-separated model names, path:..., or tag:...', id='scope-exclude')
+            yield DraftTextArea(
+                'Click "Resolve via dbt ls" to compute the exact selected, excluded, and indirectly selected test nodes.\n',
+                read_only=True, soft_wrap=False, id='scope-preview',
+            )
+            yield Static('No dbt command has been run yet.', id='scope-message', markup=False)
+            with Horizontal(id='scope-buttons'):
+                yield Button('Resolve via dbt ls', id='scope-resolve', variant='primary', compact=True)
+                yield Button('Highlight on Graph', id='scope-highlight', disabled=True, compact=True)
+                yield Button('Run Selection', id='scope-run', variant='success', disabled=True, compact=True)
+                if self._has_overlay:
+                    yield Button('Clear Overlay', id='scope-clear', compact=True)
+                yield Button('Close', id='scope-close', compact=True)
+
+    def _build_spec(self) -> tuple[Literal['run', 'test', 'build', 'seed', 'snapshot'], GraphSelectionSpec]:
+        verb = cast(Literal['run', 'test', 'build', 'seed', 'snapshot'],
+                    str(self.query_one('#scope-verb', Select).value or 'build'))
+        named = str(self.query_one('#scope-named-selector', Select).value or '')
+        indirect_raw = str(self.query_one('#scope-indirect', Select).value or '')
+        inc_changed = self.query_one('#scope-changed', Checkbox).value
+        inc_failed = self.query_one('#scope-failed', Checkbox).value
+        up = self.query_one('#scope-up', Checkbox).value
+        down = self.query_one('#scope-down', Checkbox).value
+        exclude_raw = self.query_one('#scope-exclude', Input).value.strip()
+        excludes = tuple(exclude_raw.split()) if exclude_raw else ()
+        keys = self.selected_keys
+        if not keys and not inc_changed and not inc_failed and not named and self.focused_key:
+            keys = (self.focused_key,)
+        spec = GraphSelectionSpec(
+            selected_keys=keys,
+            named_selector=named,
+            include_changed=inc_changed,
+            include_failed=inc_failed,
+            exclude_selectors=excludes,
+            upstream=up,
+            downstream=down,
+            indirect_selection=indirect_raw or None,
+        )
+        return verb, spec
+
+    def _invalidate_resolved(self) -> None:
+        self._resolved = None
+        if self.is_mounted:
+            self.query_one('#scope-highlight', Button).disabled = True
+            self.query_one('#scope-run', Button).disabled = True
+
+    @on(Select.Changed)
+    @on(Checkbox.Changed)
+    @on(Input.Changed, '#scope-exclude')
+    def _inputs_changed(self) -> None:
+        self._invalidate_resolved()
+
+    @on(Button.Pressed, '#scope-resolve')
+    @on(Input.Submitted, '#scope-exclude')
+    def _resolve_pressed(self) -> None:
+        if self._resolving:
+            return
+        self._invalidate_resolved()
+        self._resolving = True
+        self.query_one('#scope-resolve', Button).disabled = True
+        self.query_one('#scope-message', Static).update('Running authoritative dbt ls to resolve execution scope…')
+        self.run_worker(self._run_resolve, group='lineage-scope-ls', exclusive=True, exit_on_error=False)
+
+    async def _run_resolve(self) -> None:
+        try:
+            if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
+                raise DbtError('The workspace or lineage graph changed. Reopen Graph Execution Scope.')
+            verb, spec = self._build_spec()
+            settings = self.ide.session.dbt_target_settings(self.home)
+            runtime = self.ide.session.dbt_runtime_path
+            scope, run = await resolve_execution_scope_via_dbt_ls(
+                self.home, settings, spec, self.graph,
+                verb=verb, runtime_path=runtime,
+                changed_keys=self.changed_keys, failed_keys=self.failed_keys,
+            )
+            if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
+                raise DbtError('The workspace changed during dbt ls. Review the scope again.')
+            self._resolved = (scope, run)
+            direct_ids = [uid for uid in scope.selected_unique_ids if uid not in set(scope.indirect_test_ids)]
+            lines = [f'Command: {run.selection_command()}']
+            if scope.warnings:
+                lines.append('')
+                lines.append('Notes:')
+                lines.extend(f'  ! {w}' for w in scope.warnings)
+            lines.append('')
+            lines.append(f'Selected ({len(direct_ids)} direct / {scope.total_selected} total):')
+            lines.extend(f'  + {uid}' for uid in direct_ids[:80])
+            if len(direct_ids) > 80:
+                lines.append(f'  … (+{len(direct_ids) - 80} more)')
+            if scope.indirect_test_ids:
+                lines.append('')
+                lines.append(f'Indirectly Selected Tests ({len(scope.indirect_test_ids)}):')
+                lines.extend(f'  ~ {uid}' for uid in scope.indirect_test_ids[:80])
+                if len(scope.indirect_test_ids) > 80:
+                    lines.append(f'  … (+{len(scope.indirect_test_ids) - 80} more)')
+            if scope.excluded_unique_ids:
+                lines.append('')
+                lines.append(f'Excluded by --exclude ({len(scope.excluded_unique_ids)}):')
+                lines.extend(f'  - {uid}' for uid in scope.excluded_unique_ids[:80])
+                if len(scope.excluded_unique_ids) > 80:
+                    lines.append(f'  … (+{len(scope.excluded_unique_ids) - 80} more)')
+            self.query_one('#scope-preview', DraftTextArea).load_text('\n'.join(lines) + '\n')
+            self.query_one('#scope-message', Static).update(
+                f'Resolved via dbt ls: {scope.total_selected} selected'
+                + (f', {len(scope.excluded_unique_ids)} excluded' if scope.excluded_unique_ids else '')
+                + (f', {len(scope.indirect_test_ids)} indirect tests' if scope.indirect_test_ids else '')
+                + '.'
+            )
+            self.query_one('#scope-highlight', Button).disabled = False
+            self.query_one('#scope-run', Button).disabled = scope.total_selected == 0
+        except (DbtError, OSError) as exc:
+            self._resolved = None
+            if self.is_mounted:
+                self.query_one('#scope-message', Static).update(str(exc))
+        finally:
+            self._resolving = False
+            if self.is_mounted:
+                self.query_one('#scope-resolve', Button).disabled = False
+
+    @on(Button.Pressed, '#scope-highlight')
+    def _highlight(self) -> None:
+        if self._resolved is not None:
+            self.dismiss(('highlight', self._resolved[0], self._resolved[1]))
+
+    @on(Button.Pressed, '#scope-run')
+    def _run(self) -> None:
+        if self._resolved is not None:
+            self.dismiss(('run', self._resolved[0], self._resolved[1]))
+
+    @on(Button.Pressed, '#scope-clear')
+    def _clear(self) -> None:
+        self.dismiss(('clear', None, None))
+
+    @on(Button.Pressed, '#scope-close')
+    def action_cancel(self) -> None:
+        if not self._resolving:
+            self.dismiss(None)
+
+
+class LineageEvidenceScreen(ModalScreen[None]):
+    """Per-node and per-edge provenance inspector ('Explain this dependency / gap')."""
+
+    BINDINGS = [Binding('escape', 'cancel', 'Close')]
+    DEFAULT_CSS = """
+    LineageEvidenceScreen { align: center middle; background: $background 55%; }
+    #evidence-card {
+        width: 90; max-width: 94%; height: auto; max-height: 88%; padding: 1 2;
+        border: round $primary; background: $surface;
+    }
+    #evidence-title { height: 1; text-style: bold; margin-bottom: 1; }
+    #evidence-body { height: 18; margin-bottom: 1; }
+    #evidence-buttons { height: auto; align-horizontal: right; }
+    """
+
+    def __init__(self, graph: LineageGraph, key: str) -> None:
+        super().__init__()
+        self.graph, self.key = graph, key
+
+    def compose(self) -> ComposeResult:
+        node = self.graph.node(self.key)
+        sections = [self.graph.explain_node(self.key)]
+        incoming = self.graph.upstream.get(self.key, ())
+        if incoming:
+            sections.append('')
+            sections.append(f'Incoming Dependencies ({len(incoming)}):')
+            for src in incoming[:24]:
+                sections.append(self.graph.explain_edge(src, self.key))
+        outgoing = self.graph.downstream.get(self.key, ())
+        if outgoing:
+            sections.append('')
+            sections.append(f'Outgoing Dependents ({len(outgoing)}):')
+            for dst in outgoing[:24]:
+                sections.append(self.graph.explain_edge(self.key, dst))
+        with Vertical(id='evidence-card'):
+            yield Static(f'Lineage Evidence & Gaps · {node.display_name}', id='evidence-title', markup=False)
+            yield DraftTextArea('\n'.join(sections) + '\n', read_only=True, soft_wrap=True, id='evidence-body')
+            with Horizontal(id='evidence-buttons'):
+                yield Button('Close', id='evidence-close', variant='primary', compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one('#evidence-body', DraftTextArea).focus()
+
+    @on(Button.Pressed, '#evidence-close')
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -889,13 +1183,17 @@ class LineageWorkspace:
             return
         graph, context = self.graph, self._context
         assert graph is not None
+        target = build_graph_action_target(self.ide, self, key)
+        if target is None:
+            return
+        items = available_graph_actions(self.ide, graph, target)
 
         def selected(action: str | None) -> None:
             if action and self.graph is graph and self._context == context and self.current:
-                self.perform(key, action)
+                dispatch_graph_action(self.ide, self, target, action)
 
         self.ide.push_screen(
-            LineageActions(graph, key, anchor=anchor, has_diff=self.impact_report is not None),
+            LineageActions(graph, key, anchor=anchor, has_diff=self.impact_report is not None, items=items),
             selected,
         )
 
@@ -924,31 +1222,152 @@ class LineageWorkspace:
         if action == 'inspect-diff':
             self.inspect_node_diff(key)
             return
+        if action == 'execution-scope':
+            self.open_execution_scope()
+            return
         if not self.current:
             return
-        if action == 'edit':
-            self.edit_node(key)
-        elif action == 'show':
-            self.show_node(key)
-        elif action == 'ai-prompt':
-            self.ai_prompt(key)
-        elif action in {'open', 'split'}:
-            self.open_node(key, split=action == 'split')
-        elif action == 'copy':
-            try:
-                self.ide.copy_to_clipboard(self.reference(key))
-            except DbtError as exc:
-                self.ide._set_status(str(exc))
-            else:
-                self.ide._set_status('dbt reference copied')
-        elif action == 'preview':
-            self.preview(key)
-        else:
-            for verb in ('run', 'test', 'build'):
-                if action in {verb, f'{verb}-up', f'{verb}-down', f'{verb}-both'}:
-                    self.run_dbt(key, verb, upstream=action in {f'{verb}-up', f'{verb}-both'},
-                                 downstream=action in {f'{verb}-down', f'{verb}-both'})
+        target = build_graph_action_target(self.ide, self, key)
+        if target is None:
+            return
+        dispatch_graph_action(self.ide, self, target, action)
+
+    def explain_evidence(self, key: str) -> None:
+        """Open the per-node/per-edge provenance & gap explanation inspector."""
+        if not self.current or self.graph is None or self.ide._modal_open():
+            return
+        if key not in self.graph.nodes and key not in self.graph.test_nodes:
+            return
+        self.ide.push_screen(LineageEvidenceScreen(self.graph, key))
+
+    def run_test_node(self, key: str) -> None:
+        """Execute a single selected test or unit_test node directly."""
+        ide, graph = self.ide, self.graph
+        if not self.current or graph is None or (key not in graph.test_nodes and key not in graph.nodes):
+            return
+        node = graph.node(key)
+        if node.kind not in {'test', 'unit_test'}:
+            return
+        home, context = ide._dbt_home, self._context
+        if node.kind == 'unit_test' and node.path and node.path.lower().endswith(('.yml', '.yaml')):
+            from .dbt_unit_tests import review_unit_test_node
+            review_unit_test_node(ide, home, node.path, node.row)
+            return
+        if not ide._dbt_action_allowed('Run test'):
+            return
+        selector = node_dbt_selector(graph, key)
+        if not selector:
+            ide._set_status(f'Cannot build a literal dbt selector for test {node.display_name}.')
+            return
+        related_paths = {node.path} if node.path else set()
+        for parent_key in graph.index.upstream.get(key, ()):
+            parent_res = graph.index.resources.get(parent_key)
+            if parent_res and parent_res.path:
+                related_paths.add(parent_res.path)
+
+        def saved() -> bool:
+            return (context == self.context() and not any(
+                link['path'] in related_paths and draft.dirty
+                for _, link, draft in ide._dbt_page_drafts(home)
+            ))
+
+        if not saved():
+            ide._set_status('Save modified test/model drafts before running this test.')
+            return
+        settings, runtime = ide.session.dbt_target_settings(home), ide.session.dbt_runtime_path
+        ide._launch_dbt(
+            lambda values: prepare_dbt_run(
+                home, '', '', settings, 'test',
+                select=selector, runtime_path=runtime,
+                vars_override=values, indirect_selection='empty',
+            ),
+            label='Test selection',
+            file_guard=saved,
+        )
+
+    def _changed_and_failed_keys(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Collect changed and failed graph keys from cached state only (zero I/O)."""
+        graph = self.graph
+        if graph is None:
+            return frozenset(), frozenset()
+        changed: set[str] = set()
+        failed: set[str] = set()
+        badges = self.ide.model_badges
+        for key, node in (*graph.nodes.items(), *graph.test_nodes.items()):
+            if node.dirty:
+                changed.add(key)
+            if self.impact_report is not None:
+                imp = self.impact_report.impact_for(key)
+                if imp is not None and imp.status in {NodeDiffStatus.ADDED, NodeDiffStatus.MODIFIED}:
+                    changed.add(key)
+            nb = badges.for_node(key, node_path=node.path, kind=node.kind, name=node.display_name)
+            if nb.git_status in {'added', 'modified', 'renamed'} or nb.branch_status in {'added', 'modified', 'renamed'}:
+                changed.add(key)
+            if nb.failed:
+                failed.add(key)
+        return frozenset(changed), frozenset(failed)
+
+    def open_execution_scope(self) -> None:
+        """Open the coherent graph selection & authoritative dbt ls resolution dialog."""
+        if not self.current or self.ide._modal_open() or self.graph is None:
+            return
+        ide, graph, context = self.ide, self.graph, self._context
+        assert context is not None
+        home = ide._dbt_home
+        try:
+            named_sels = dbt_named_selectors(DbtFiles(home))
+        except (DbtError, OSError):
+            named_sels = ()
+        changed_keys, failed_keys = self._changed_and_failed_keys()
+        selected_keys = tuple(sorted(self.canvas.multi_selected))
+
+        def finished(result: tuple[str, GraphSelectionScope | None, DbtRun | None] | None) -> None:
+            if not result or self.graph is not graph or self._context != context or not self.current:
+                return
+            action, scope, run = result
+            if action == 'clear':
+                self.canvas.set_execution_scope(None)
+                ide._set_status('Cleared graph execution scope overlay.')
+                return
+            if scope is not None:
+                self.canvas.set_execution_scope(scope)
+                ide._set_status(
+                    f'dbt ls ({scope.verb}): {scope.total_selected} selected'
+                    + (f', {len(scope.excluded_unique_ids)} excluded' if scope.excluded_unique_ids else '')
+                    + (f', {len(scope.indirect_test_ids)} indirect tests' if scope.indirect_test_ids else '')
+                )
+            if action == 'run' and scope is not None and run is not None:
+                selected_paths = {graph.node(k).path for k in scope.selected_keys if graph.node(k).path}
+
+                def saved() -> bool:
+                    return (context == self.context() and not any(
+                        link['path'] in selected_paths and draft.dirty
+                        for _, link, draft in ide._dbt_page_drafts(home)
+                    ))
+
+                if not saved():
+                    ide._set_status(f'Save modified drafts in the selected scope before running dbt {scope.verb}.')
                     return
+                verb_label = f'{scope.verb.title()} selection'
+                ide._launch_dbt(
+                    lambda values: replace(run, vars_override=values) if values else run,
+                    label=verb_label,
+                    file_guard=saved,
+                    expected=run,
+                )
+
+        ide.push_screen(
+            GraphExecutionScopeScreen(
+                ide, graph, home, context,
+                selected_keys=selected_keys,
+                focused_key=self.canvas.focused_key,
+                changed_keys=changed_keys,
+                failed_keys=failed_keys,
+                named_selectors=named_sels,
+                has_overlay=self.canvas.execution_scope is not None,
+            ),
+            finished,
+        )
 
     def preview(self, key: str) -> None:
         ide, graph = self.ide, self.graph

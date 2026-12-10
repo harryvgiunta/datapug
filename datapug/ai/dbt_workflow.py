@@ -311,8 +311,10 @@ class DbtWorkflow:
 
     def _paths(self, project: DbtFiles, extra: Iterable[str]) -> tuple[str, ...]:
         ignored = DbtIgnore(project)
-        paths = {p for p in project.paths(ignore_directory=ignored.git_ignored) if not ignored.match_file(p)}
+        paths = {p for p in project.ai_paths(ignore_directory=ignored.git_ignored) if not ignored.match_file(p)}
         for path in extra:
+            if not project.is_ai_readable(path):
+                continue
             project.editable_path(path)
             if not ignored.match_file(path):
                 paths.add(path)
@@ -558,8 +560,8 @@ class DbtWorkflow:
         path = _string(path, "path")
         absolute = self._project.editable_path(path)
         canonical = absolute.relative_to(self._project.root).as_posix()
-        if canonical != path or DbtIgnore(self._project).match_file(path):
-            raise DbtError("Use a canonical, non-ignored project-relative path.")
+        if canonical != path or not self._project.is_ai_readable(canonical) or DbtIgnore(self._project).match_file(path):
+            raise DbtError("Use a canonical, non-ignored project-relative dbt file path.")
         return path
 
     def _make_plan(self, data: dict) -> dict:

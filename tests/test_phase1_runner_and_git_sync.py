@@ -1,0 +1,517 @@
+"""Phase 1 unit and TUI integration tests: Same-Terminal Command Runner, Git Sync & Publish, and Workspace Reconciliation."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
+
+from datapug.command_runner import (
+    CommandRunnerError,
+    CommandSpec,
+    discover_project_tasks,
+    parse_custom_command,
+    run_command_interactive,
+    run_command_streaming,
+)
+from datapug.dbt import DbtError
+from datapug.dbt_git import (
+    create_pull_request,
+    detect_pr_host_cli,
+    format_fetch_freshness,
+    git_commit,
+    git_fetch,
+    git_pull_ff_only,
+    git_push,
+    git_stage_path,
+    git_staged_diff,
+    git_status,
+    git_unstage_path,
+    list_git_branches,
+    pr_check_status,
+    switch_git_branch,
+)
+from datapug.shadow_git import ShadowGit
+from datapug.tui.app import DataPugApp
+from datapug.tui.command_runner import TaskTrustScreen
+from datapug.tui.session import Session
+from tests.test_dbt_exchange import project, put
+from tests.test_native_tui import async_test
+
+
+def _run_git(cwd: Path, *args: str) -> bytes:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_AUTHOR_NAME="Test Author",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test Author",
+        GIT_COMMITTER_EMAIL="test@example.com",
+    )
+    return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.STDOUT)
+
+
+def _init_repo_with_remote(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create a bare remote + working clone with an enclosing repo containing a nested dbt project."""
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    _run_git(bare, "init", "--bare", "-b", "main")
+
+    work = tmp_path / "work"
+    _run_git(tmp_path, "clone", str(bare), str(work))
+    _run_git(work, "config", "user.name", "Test Author")
+    _run_git(work, "config", "user.email", "test@example.com")
+    _run_git(work, "config", "core.autocrlf", "false")
+    _run_git(work, "checkout", "-B", "main")
+
+    dbt_root = project(work)  # work/project
+    put(dbt_root, "models/orders.sql", "select 1 as id\n")
+    put(work, "README.md", "# Enclosing repo\n")
+    _run_git(work, "add", ".")
+    _run_git(work, "commit", "-qm", "initial commit")
+    _run_git(work, "push", "-u", "origin", "main")
+    return bare, work, dbt_root
+
+
+# ---------------------------------------------------------------------------
+# Phase 1A: Command Runner core
+# ---------------------------------------------------------------------------
+
+def test_discover_project_tasks_and_trust_fingerprint_invalidation(tmp_path):
+    root = project(tmp_path)
+    makefile = put(root, "Makefile", ".PHONY: lint test\nlint:\n\techo lint\ntest:\n\techo test\n")
+    put(root, "justfile", "check:\n    echo check\n_internal:\n    echo hidden\n")
+    put(root, ".pre-commit-config.yaml", "repos: []\n")
+    put(
+        root,
+        "pyproject.toml",
+        '[tool.datapug.tasks]\nhello = { cmd = ["python", "-c", "print(1)"], mode = "non_interactive", description = "Say hi" }\n',
+    )
+
+    tasks = discover_project_tasks(root)
+    by_name = {t.name: t for t in tasks}
+    assert "make lint" in by_name and by_name["make lint"].project_defined
+    assert "make test" in by_name
+    assert "just check" in by_name and "just _internal" not in by_name
+    assert "pre-commit run" in by_name and "pre-commit run --all-files" in by_name
+    assert "hello" in by_name and by_name["hello"].mode == "non_interactive"
+
+    fp_before = by_name["make test"].trust_fingerprint
+    assert len(fp_before) == 64
+
+    # Editing Makefile invalidates the trust fingerprint automatically.
+    makefile.write_text(".PHONY: lint test\ntest:\n\techo tampered\n", encoding="utf-8")
+    tasks_after = {t.name: t for t in discover_project_tasks(root)}
+    assert tasks_after["make test"].trust_fingerprint != fp_before
+
+
+def test_command_runner_streaming_cancel_and_trust_gate(tmp_path):
+    root = project(tmp_path)
+    target = put(root, "models/m1.sql", "select 1\n")
+
+    # Project-defined task refused without explicit trust.
+    untrusted = CommandSpec(
+        argv=(sys.executable, "-c", "print('nope')"),
+        cwd=root,
+        mode="non_interactive",
+        project_defined=True,
+        trust_fingerprint="a" * 64,
+    )
+    with pytest.raises(CommandRunnerError, match="explicit trust"):
+        asyncio.run(run_command_streaming(untrusted, trusted=False))
+
+    # Streaming output sanitizes ANSI, detects file changes, and reports exit code.
+    streamed: list[str] = []
+    writer = CommandSpec(
+        argv=(
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "print('\\x1b[31mhello\\x1b[0m'); "
+            "Path('models/m1.sql').write_text('select 2\\n', encoding='utf-8'); "
+            "sys.exit(0)",
+        ),
+        cwd=root,
+        mode="non_interactive",
+    )
+    result = asyncio.run(run_command_streaming(writer, on_output=streamed.append, project_root=root, trusted=True))
+    assert result.status == "success" and result.exit_code == 0
+    assert streamed == ["hello"]
+    assert result.changes.changed and "models/m1.sql" in result.changes.changed_paths
+    assert target.read_text(encoding="utf-8") == "select 2\n"
+
+    # Cancellation stops a long-running process cleanly.
+    async def run_and_cancel():
+        sleeper = CommandSpec(
+            argv=(sys.executable, "-c", "import time; print('started', flush=True); time.sleep(30)"),
+            cwd=root,
+            mode="non_interactive",
+        )
+        seen: list[str] = []
+        started_event = asyncio.Event()
+
+        def on_line(line: str) -> None:
+            seen.append(line)
+            if "started" in line:
+                started_event.set()
+
+        task = asyncio.create_task(run_command_streaming(sleeper, on_output=on_line, project_root=root))
+        await asyncio.wait_for(started_event.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert seen == ["started"]
+
+    asyncio.run(run_and_cancel())
+
+
+def test_command_runner_interactive_suspend_handoff(tmp_path):
+    root = project(tmp_path)
+    model = put(root, "models/m1.sql", "select 10\n")
+    events: list[str] = []
+
+    @contextmanager
+    def fake_suspend():
+        events.append("suspend-enter")
+        try:
+            yield
+        finally:
+            events.append("suspend-exit")
+
+    def fake_runner(spec: CommandSpec) -> int:
+        events.append("run:" + spec.argv[0])
+        model.write_text("select 20\n", encoding="utf-8")
+        return 0
+
+    spec = CommandSpec(argv=("make", "fix"), cwd=root, mode="interactive", project_defined=True, trust_fingerprint="b" * 64)
+    with pytest.raises(CommandRunnerError, match="explicit trust"):
+        run_command_interactive(spec, fake_suspend, project_root=root, trusted=False, runner=fake_runner)
+
+    res = run_command_interactive(spec, fake_suspend, project_root=root, trusted=True, runner=fake_runner)
+    assert events == ["suspend-enter", "run:make", "suspend-exit"]
+    assert res.status == "success" and res.exit_code == 0
+    assert res.changes.changed and "models/m1.sql" in res.changes.changed_paths
+
+
+def test_parse_custom_command_handles_quotes():
+    assert parse_custom_command('git commit -m "hello world"') == ("git", "commit", "-m", "hello world")
+    with pytest.raises(CommandRunnerError):
+        parse_custom_command("   ")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1B: Git Sync & Publish core
+# ---------------------------------------------------------------------------
+
+def test_git_daily_loop_fetch_branch_ff_only_stage_commit_push_and_hooks(tmp_path):
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+
+    # Initial status reports repo, branch, remote, upstream, ahead/behind, and freshness.
+    st = git_status(dbt_root)
+    assert st is not None
+    assert st.root == work and st.branch == "main"
+    assert st.remote == "origin" and st.upstream == "origin/main"
+    assert (st.ahead, st.behind) == (0, 0)
+
+    # Fetch updates FETCH_HEAD freshness.
+    fetch_res = git_fetch(dbt_root, st)
+    assert fetch_res.ok
+    st = git_status(dbt_root)
+    assert st is not None and st.fetch_freshness is not None
+    assert "fetched" in format_fetch_freshness(st.fetch_freshness)
+
+    # Stage, inspect staged diff, unstage, re-stage, and commit with a REAL pre-commit hook!
+    hook_marker = work / "hook-ran.txt"
+    hook = work / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    # Use python via sh shebang-safe POSIX/Git-Bash command on Windows and POSIX.
+    hook.write_text("#!/bin/sh\necho hook_ok > hook-ran.txt\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    put(dbt_root, "models/orders.sql", "select 2 as id\n")
+    st = git_status(dbt_root)
+    assert st is not None
+    assert git_stage_path(dbt_root, st, "project/models/orders.sql").ok
+
+    st = git_status(dbt_root)
+    assert st is not None
+    staged_patch = git_staged_diff(dbt_root, st)
+    assert "-select 1 as id" in staged_patch and "+select 2 as id" in staged_patch
+
+    assert git_unstage_path(dbt_root, st, "project/models/orders.sql").ok
+    st = git_status(dbt_root)
+    assert st is not None and git_staged_diff(dbt_root, st) == "No staged changes."
+
+    assert git_stage_path(dbt_root, st, "project/models/orders.sql").ok
+    st = git_status(dbt_root)
+    assert st is not None
+    commit_res = git_commit(dbt_root, st, "update orders model")
+    assert commit_res.ok
+    assert hook_marker.is_file() and "hook_ok" in hook_marker.read_text(encoding="utf-8")
+
+    # Ahead count is now +1; push brings it back to 0.
+    st = git_status(dbt_root)
+    assert st is not None and st.ahead == 1 and st.behind == 0
+    push_res = git_push(dbt_root, st)
+    assert push_res.ok
+    st = git_status(dbt_root)
+    assert st is not None and (st.ahead, st.behind) == (0, 0)
+
+    # Advance remote via a second clone -> fetch -> behind=1 -> pull --ff-only succeeds.
+    other = tmp_path / "other"
+    _run_git(tmp_path, "clone", str(bare), str(other))
+    _run_git(other, "config", "user.name", "Other")
+    _run_git(other, "config", "user.email", "other@example.com")
+    put(other / "project", "models/orders.sql", "select 3 as id\n")
+    _run_git(other, "commit", "-qam", "remote update")
+    _run_git(other, "push", "origin", "main")
+
+    assert git_fetch(dbt_root, st).ok
+    st = git_status(dbt_root)
+    assert st is not None and st.behind == 1
+    pull_ok = git_pull_ff_only(dbt_root, st)
+    assert pull_ok.ok
+    assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 3 as id\n"
+
+    # Diverge local and remote -> pull --ff-only halts cleanly without mutating HEAD!
+    put(dbt_root, "models/orders.sql", "select 4 as id\n")
+    _run_git(work, "commit", "-qam", "local diverge")
+    put(other / "project", "models/orders.sql", "select 5 as id\n")
+    _run_git(other, "commit", "-qam", "remote diverge")
+    _run_git(other, "push", "origin", "main")
+
+    st = git_status(dbt_root)
+    assert st is not None
+    head_before = st.head
+    assert git_fetch(dbt_root, st).ok
+    st = git_status(dbt_root)
+    assert st is not None and (st.ahead, st.behind) == (1, 1)
+    diverged = git_pull_ff_only(dbt_root, st)
+    assert not diverged.ok and diverged.diverged and diverged.needs_interactive
+    st_after = git_status(dbt_root)
+    assert st_after is not None and st_after.head == head_before
+
+    # Switch branch & publish new branch with -u.
+    _run_git(work, "branch", "feature/demo")
+    branches = list_git_branches(dbt_root, st_after)
+    assert any(b.name == "feature/demo" for b in branches)
+    sw = switch_git_branch(dbt_root, st_after, "feature/demo")
+    assert sw.ok
+    st_feat = git_status(dbt_root)
+    assert st_feat is not None and st_feat.branch == "feature/demo" and not st_feat.upstream
+    pub = git_push(dbt_root, st_feat)
+    assert pub.ok and "Published" in pub.message
+    st_pub = git_status(dbt_root)
+    assert st_pub is not None and st_pub.upstream == "origin/feature/demo"
+
+
+def test_pr_host_cli_create_and_checks(tmp_path, monkeypatch):
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+    _run_git(work, "remote", "set-url", "origin", "https://github.com/org/analytics.git")
+    st = git_status(dbt_root)
+    assert st is not None
+
+    fake_gh = tmp_path / ("gh.cmd" if os.name == "nt" else "gh")
+    helper = tmp_path / "fake_gh.py"
+    helper.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pr', 'create']:\n"
+        "    print('https://github.com/org/analytics/pull/42')\n"
+        "elif args[:2] == ['pr', 'view']:\n"
+        "    print(json.dumps({\n"
+        "        'number': 42, 'title': 'Add orders', 'url': 'https://github.com/org/analytics/pull/42',\n"
+        "        'state': 'OPEN', 'isDraft': False, 'mergeStateStatus': 'CLEAN',\n"
+        "        'statusCheckRollup': [{'name': 'dbt-ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]\n"
+        "    }))\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        fake_gh.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    else:
+        fake_gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+        fake_gh.chmod(0o755)
+
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: str(fake_gh) if name == "gh" else (None if name == "glab" else real_which(name)),
+    )
+
+    host = detect_pr_host_cli(dbt_root, st)
+    assert host is not None and host.kind == "gh"
+
+    created = create_pull_request(dbt_root, st, title="Add orders", body="Details")
+    assert created.host == "gh" and created.url == "https://github.com/org/analytics/pull/42"
+
+    report = pr_check_status(dbt_root, st)
+    assert report.number == "42" and report.state == "OPEN"
+    assert len(report.checks) == 1 and report.checks[0].name == "dbt-ci" and report.checks[0].conclusion == "SUCCESS"
+    assert "[SUCCESS] dbt-ci" in report.summary
+
+
+def test_shadow_git_reconciles_repo_kind_transition(tmp_path):
+    root = project(tmp_path)
+    put(root, "models/m1.sql", "select 1\n")
+    shadow = ShadowGit(root, cache_dir=tmp_path / "cache")
+    assert not shadow.is_real_git
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "add", ".")
+    _run_git(root, "commit", "-qm", "init")
+    delta = shadow.reconcile_repository_state()
+    assert delta.repo_kind_changed and delta.is_real_git and shadow.is_real_git
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 TUI Integration: Suspend/Resume, Trust Prompt, Git Sync & Reconciliation
+# ---------------------------------------------------------------------------
+
+@async_test
+async def test_tui_interactive_suspend_and_reconciliation_preserves_dirty_drafts(tmp_path):
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+    clean_model = put(dbt_root, "models/orders.sql", "select 1 as id\n")
+    dirty_model = put(dbt_root, "models/customers.sql", "select 10 as cid\n")
+    _run_git(work, "add", ".")
+    _run_git(work, "commit", "-qm", "add customers")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    suspended = []
+
+    @contextmanager
+    def fake_suspend():
+        suspended.append("entered")
+        try:
+            yield
+        finally:
+            suspended.append("exited")
+
+    def fake_interactive_runner(spec: CommandSpec) -> int:
+        # Simulate external command mutating both files on disk while TUI is suspended.
+        clean_model.write_text("select 99 as id\n", encoding="utf-8", newline="\n")
+        dirty_model.write_text("select 888 as cid\n", encoding="utf-8", newline="\n")
+        return 0
+
+    async with app.run_test(size=(130, 42)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/customers.sql")
+        await app.workers.wait_for_complete()
+        dirty_page_id = app._document_identity
+        # Make customers.sql dirty in editor (without saving to disk).
+        app.editor.load_text("select 777 as cid\n")
+        # Pause briefly, then open clean orders.sql as active page.
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        assert app.editor.text == "select 1 as id\n"
+
+        # Restore disk copy of dirty_model to original before runner so dirty state is preserved cleanly.
+        # (Autosave may have written customers.sql; force a genuine dirty delta on its stored page.)
+        for page in app.session.workspace["pages"]:
+            if page["id"] == dirty_page_id:
+                page["document"] = "select 777 as cid -- unsaved\n"
+                page["dbt_file"]["revision"] = "0" * 64
+
+        spec = CommandSpec(argv=("make", "regen"), cwd=dbt_root, mode="interactive", label="make regen")
+        app.execute_command_spec(spec, trusted=True, suspend_factory=fake_suspend, interactive_runner=fake_interactive_runner)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert suspended == ["entered", "exited"]
+        # Active clean page was reloaded from disk automatically!
+        assert app.editor.text == "select 99 as id\n"
+        # Dirty page was NOT overwritten!
+        dirty_page = next(p for p in app.session.workspace["pages"] if p["id"] == dirty_page_id)
+        assert dirty_page["document"] == "select 777 as cid -- unsaved\n"
+        # Interactive run was logged in RunsPanel.
+        assert app.runs.records and "[terminal]" in app.runs.records[0].label
+
+
+@async_test
+async def test_tui_project_task_requires_trust_prompt_and_persists_fingerprint(tmp_path):
+    root = project(tmp_path)
+    put(root, "Makefile", "hello:\n\techo hi\n")
+    tasks = discover_project_tasks(root)
+    make_task = next(t for t in tasks if t.name == "make hello")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    ran_count = 0
+
+    @contextmanager
+    def fake_suspend():
+        yield
+
+    def fake_runner(spec: CommandSpec) -> int:
+        nonlocal ran_count
+        ran_count += 1
+        return 0
+
+    async with app.run_test(size=(120, 38)) as pilot:
+        spec = CommandSpec(
+            argv=make_task.argv,
+            cwd=make_task.cwd,
+            mode="interactive",
+            label=make_task.name,
+            project_defined=True,
+            trust_fingerprint=make_task.trust_fingerprint,
+            source_file=make_task.source_file,
+        )
+        # First invocation opens TaskTrustScreen; cancelling must NOT execute.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-cancel")
+        await pilot.pause()
+        assert ran_count == 0
+
+        # Second invocation: click "Trust for workspace" -> runs and persists trust.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        await pilot.pause()
+        assert ran_count == 1
+        assert app.session.is_task_trusted(make_task.trust_fingerprint)
+
+        # Third invocation with same fingerprint runs immediately without trust prompt.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert not isinstance(app.screen, TaskTrustScreen)
+        assert ran_count == 2
+
+
+@async_test
+async def test_tui_git_status_branch_switch_reconciles_open_editor(tmp_path):
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+    # Create an alternate branch with different model SQL.
+    _run_git(work, "checkout", "-b", "alt-branch")
+    put(dbt_root, "models/orders.sql", "select 42 as alt_id\n")
+    _run_git(work, "commit", "-qam", "alt version")
+    _run_git(work, "checkout", "main")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        assert app.editor.text == "select 1 as id\n"
+
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        meta = str(app.screen.query_one("#git-meta", Static).content)
+        assert "origin/main" in meta
+        branch_select = app.screen.query_one("#git-branch-select", Select)
+        branch_select.value = "local:alt-branch"
+        assert await pilot.click("#git-switch-branch")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+
+        # Enclosing-repo branch switch reconciled the clean open editor buffer!
+        assert app.editor.text == "select 42 as alt_id\n"
+        assert "alt-branch" in str(app.git_badge.label)

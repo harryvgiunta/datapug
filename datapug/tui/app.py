@@ -9,7 +9,8 @@ import asyncio
 import json
 import os
 from time import monotonic
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -51,12 +52,23 @@ from datapug.ai.context import AIProposal
 from datapug.ai.dbt import DbtAIContext
 from datapug.ai.dbt_move import requested_file_move
 from datapug.ai.dbt_run_fix import DbtRunFixContext, RunFailureItem, RunFixRequest, is_failed_node_status
+from datapug.command_runner import (
+    CommandMode,
+    CommandRunnerError,
+    CommandSpec,
+    FingerprintDiff,
+    build_command_env,
+    duckdb_handoff_guard,
+    run_command_interactive,
+)
 from datapug.completion.engine import function_insertion
 from datapug.cte_selection import SelectedCte, selected_cte_query
 from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, create_project_file
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
+from datapug.dbt_exposures import exposure_upstream_selector
 from datapug.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
+from datapug.dbt_index import DbtIndex
 from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
@@ -75,14 +87,16 @@ from datapug.themes import CUSTOM_THEMES
 from datapug.yaml_form import YamlFormError
 
 from .add_source import AddSourceModal
+from .command_runner import CommandRunnerScreen, TaskTrustScreen
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
 from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen, DbtDeleteModelScreen, DbtDepsScreen,
-                  DbtExplorer, DbtModelScreen, DbtMoveScreen, DbtNewModelScreen, DbtRemoveProjectScreen,
-                  DbtRenameScreen, DbtRunChoice, DbtRunOptions, DbtRunOptionsForm, DbtRunScreen, DbtRunSelection,
-                  DbtTestScreen, DbtVarsScreen)
+                  DbtColumnTestScreen, DbtExplorer, DbtFullRefreshConfirmScreen, DbtModelScreen, DbtMoveScreen, DbtNewModelScreen,
+                  DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice, DbtRunOperationScreen, DbtRunOptions,
+                  DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
 from .dbt_authoring import DbtAuthoring, DbtProblems
+from .dbt_exposures import ExposureEditorScreen, ExposuresManagerScreen
 from .lineage_inspector import DbtLineage
 from .lineage_canvas import LineageCanvas
 from .lineage_workspace import (FloatingHeader, LineageAIPromptScreen, LineageActions, LineageCodePopup,
@@ -94,7 +108,7 @@ from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
 from .model_badges import WorkspaceModelBadges, collect_workspace_badges
 from .editing import CursorPosition, adjust_sql_indent
-from .editor_tools import FindBar, format_editor
+from .editor_tools import FindBar, ProjectSearchScreen, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
@@ -120,6 +134,16 @@ from .splash import PugSplash
 
 _EMPTY_RESULTS = "No query results"
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileReport:
+    reloaded_pages: tuple[str, ...] = ()
+    missing_pages: tuple[str, ...] = ()
+    conflicting_dirty_pages: tuple[str, ...] = ()
+    repo_changed: bool = False
+    git_head_changed: bool = False
+    ai_reviews_flagged: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -526,6 +550,8 @@ class DataPugApp(App):
         self.runs = WorkspaceRuns(self)
         self._destination_target: DbtTarget | None = None
         self._destination_resolved = False
+        self._reconcile_timer = None
+        self._pending_reconcile: dict[str, Any] | None = None
         self._project_link_available = False
         self._destination_request = 0
         self._project_catalog_note = ""
@@ -1517,7 +1543,47 @@ class DataPugApp(App):
         editor = self.active_sql_editor()
         if editor.parent is not None:
             editor.parent.query_one(CommandPalette).close()
-        self.query_one(FindBar).open(editor, from_toolbar=from_toolbar)
+        trigger = (
+            (lambda q, r, rx, cs: self.action_project_search(initial_query=q, initial_replacement=r,
+                                                             regex=rx, case_sensitive=cs))
+            if self.session.dbt_enabled and self._dbt_home and not self.function_mode
+            else None
+        )
+        self.query_one(FindBar).open(editor, from_toolbar=from_toolbar, on_project_search=trigger)
+
+    def action_project_search(
+        self,
+        *,
+        initial_query: str = "",
+        initial_replacement: str = "",
+        regex: bool = False,
+        case_sensitive: bool = True,
+    ) -> None:
+        """Open Project-Wide Search & Reviewed Cross-File Replace."""
+        if not self.session.dbt_enabled or not self._dbt_home or self.function_mode or self._modal_open():
+            if not self.session.dbt_enabled or not self._dbt_home:
+                self._set_status("Open a dbt project to search across files.")
+            return
+        home = self._dbt_home
+
+        def done(result) -> None:
+            if not isinstance(result, tuple) or not result:
+                return
+            if result[0] == "open" and len(result) == 3:
+                _, path, row = result
+                self.open_dbt_file(home, path, row=row)
+
+        self.push_screen(
+            ProjectSearchScreen(
+                self,
+                home,
+                initial_query=initial_query,
+                initial_replacement=initial_replacement,
+                regex=regex,
+                case_sensitive=case_sensitive,
+            ),
+            done,
+        )
 
     def action_indent_sql(self, dedent: bool = False) -> None:
         editor = self.editor
@@ -3619,10 +3685,10 @@ class DataPugApp(App):
 
         open_dbt_impact(self)
 
-    def action_create_dbt_unit_test(self) -> None:
+    def action_create_dbt_unit_test(self, path: str | None = None) -> None:
         from .dbt_unit_tests import create_for_model
 
-        create_for_model(self)
+        create_for_model(self, path=path)
 
     def action_run_dbt_unit_test(self) -> None:
         from .dbt_unit_tests import review_at_cursor
@@ -3811,11 +3877,22 @@ class DataPugApp(App):
             self.editor.focus()
 
     @on(GitStatusButton.HeadChanged)
-    def _git_baseline_changed(self) -> None:
+    def _git_baseline_changed(self, event: GitStatusButton.HeadChanged) -> None:
+        if not event.initial and self._workspace_ready and self.session.dbt_enabled and self._dbt_home:
+            status = self.git_badge._snapshot[0]
+            self.reconcile_workspace(
+                self._dbt_home,
+                repo_root=status.root if status is not None else None,
+                git_changed=True,
+                check_repo_kind=True,
+                refresh_destination=True,
+            )
+            return
         if self.inline_git:
             self.inline_git.sync(force=True)
         self.diff_controller.invalidate_head_cache(self._dbt_home or None)
-        self.diff_controller.schedule_draft_refresh(immediate=True)
+        if not event.initial or self.diff_controller._draft_timer is None:
+            self.diff_controller.schedule_draft_refresh(immediate=True)
         self.diff_controller.request_lineage_impact(immediate=True)
         self.refresh_model_badges()
 
@@ -4108,6 +4185,34 @@ class DataPugApp(App):
     def _investigate_run_node(self, run_id: str, node_id: str) -> None:
         self.runs.investigate(run_id, node_id)
 
+    def action_investigate_node_failure(self, run_id: str, node_id: str) -> None:
+        """Jump from a failure badge straight to live investigation evidence or the matching Runs entry."""
+        if not self.session.dbt_enabled or self._modal_open():
+            return
+        if self.runs.can_investigate(run_id, node_id):
+            self.runs.investigate(run_id, node_id)
+            return
+        self.show_runs()
+        self.runs_panel.select_run_node(run_id, node_id)
+        self._set_status(f"Focused failure evidence in Runs for {node_id}")
+
+    def action_compile_and_preview_draft(self, path: str | None = None) -> None:
+        """Open a SQL model's current draft and run dbt compile + dbt show preview (distinct from querying built relation)."""
+        if not self._dbt_action_allowed("Compile & preview draft") or not self._finish_yaml_edit():
+            return
+        home = self._dbt_home
+        target_path = path or (self._dbt_file["path"] if self._dbt_file and not self.function_mode else "")
+        if not home or not target_path or not target_path.lower().endswith(".sql"):
+            self._set_status("Select a SQL model in the active dbt project to compile and preview its draft.")
+            return
+        if self.lineage.visible:
+            self.lineage.show_sql()
+        if not self._dbt_file or (self._dbt_file["project_dir"], self._dbt_file["path"]) != (home, target_path):
+            self.open_dbt_file(home, target_path)
+        if not self._dbt_file or (self._dbt_file["project_dir"], self._dbt_file["path"]) != (home, target_path):
+            return
+        self._preview_dbt_model(False)
+
     def _fix_run_node(self, run_id: str, node_id: str) -> None:
         if request := self.runs.fix_request(run_id, node_id):
             self._fix_dbt_run(request)
@@ -4219,24 +4324,68 @@ class DataPugApp(App):
             picker.clear()
         if command == "selection":
             self.action_dbt_selection()
+        elif command == "run-full-refresh":
+            self.action_dbt_full_refresh("run")
+        elif command == "build-full-refresh":
+            self.action_dbt_full_refresh("build")
+        elif command == "seed":
+            self.action_dbt_seed()
+        elif command == "snapshot":
+            self.action_dbt_snapshot()
+        elif command == "source-freshness":
+            self.action_dbt_source_freshness()
+        elif command == "run-operation":
+            self.action_dbt_run_operation()
         elif command in DbtModelRun.COMMANDS:
             self._run_dbt_model(command)
 
     def _choose_dbt_run(self) -> None:
         self._run_dbt_model("run")
 
-    def _run_dbt_model(self, command: DbtModelCommand, vars_override: str = "") -> None:
+    def _run_dbt_model(self, command: DbtModelCommand, vars_override: str = "", *, full_refresh: bool = False) -> None:
         def launch() -> None:
             if model := self._dbt_model_input():
                 home, path, revision, _ = model
-                self._run_saved_dbt_file(command, home, path, revision, vars_override)
+                self._run_saved_dbt_file(command, home, path, revision, vars_override, full_refresh=full_refresh)
         self._with_dbt_model(launch, choice_title=f"Select a model · {DbtModelRun.COMMANDS[command]}")
 
+    def action_dbt_full_refresh(self, command: DbtModelCommand = "run") -> None:
+        """Prompt for explicit review before running a model or build with --full-refresh."""
+        if command not in {"run", "build"}:
+            return
+
+        def launch() -> None:
+            model = self._dbt_model_input()
+            if not model:
+                return
+            home, path, revision, _ = model
+            target = self._destination_target
+            target_label = target.destination if target else "unresolved target"
+            verb_label = "dbt build" if command == "build" else "dbt run"
+
+            def confirmed(ok: bool | None) -> None:
+                if ok is True:
+                    self._run_saved_dbt_file(command, home, path, revision, "", full_refresh=True)
+
+            from datapug.dbt_run import full_refresh_incremental_blast_radius
+            idx = self._current_dbt_index(home)
+            blast = full_refresh_incremental_blast_radius(
+                idx, model_path=path, include_upstream=command in {"run-up", "run-both", "build-up", "build-both"},
+            )
+            self.push_screen(
+                DbtFullRefreshConfirmScreen(verb_label, target_label, path, upstream_incrementals=blast),
+                confirmed,
+            )
+
+        self._with_dbt_model(launch, choice_title=f"Select a model · {command} (--full-refresh)")
+
     def _run_saved_dbt_file(self, command: DbtModelCommand, home: str, path: str, revision: str,
-                            vars_override: str) -> None:
+                            vars_override: str, *, full_refresh: bool = False) -> None:
         settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
         label = {"build-test": "Build & test", "test-file": "Test file", "build": "Build model",
                  "test": "Test model"}.get(command, "Run model")
+        if full_refresh:
+            label = f"{label} (full refresh)"
 
         def file_current() -> bool:
             link = self._dbt_file
@@ -4244,8 +4393,160 @@ class DataPugApp(App):
                     link["revision"] == revision and not self._active_dbt_draft().dirty)
 
         self._launch_dbt(lambda values: prepare_dbt_run(home, path, revision, settings, command,
-                                                       runtime_path=runtime, vars_override=values),
+                                                       runtime_path=runtime, vars_override=values,
+                                                       full_refresh=full_refresh),
                          label=label, vars_override=vars_override, file_guard=file_current)
+
+    def action_dbt_source_freshness(self, *, select: str = "") -> None:
+        if not self._dbt_action_allowed("dbt source freshness") or not (home := self.session.dbt_project_dir):
+            return
+        self._flush_workspace()
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        self._launch_dbt(
+            lambda values: prepare_dbt_run(home, "", "", settings, "source-freshness",
+                                           runtime_path=runtime, select=select, vars_override=values),
+            label="Source freshness",
+        )
+
+    def action_dbt_seed(self, *, select: str = "", full_refresh: bool = False) -> None:
+        if not self._dbt_action_allowed("dbt seed") or not (home := self.session.dbt_project_dir):
+            return
+        self._flush_workspace()
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        label = "Seed selection (full refresh)" if full_refresh else ("Seed selection" if select else "Seed")
+        self._launch_dbt(
+            lambda values: prepare_dbt_run(home, "", "", settings, "seed",
+                                           runtime_path=runtime, select=select,
+                                           full_refresh=full_refresh, vars_override=values),
+            label=label,
+        )
+
+    def action_dbt_snapshot(self, *, select: str = "") -> None:
+        if not self._dbt_action_allowed("dbt snapshot") or not (home := self.session.dbt_project_dir):
+            return
+        self._flush_workspace()
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        label = "Snapshot selection" if select else "Snapshot"
+        self._launch_dbt(
+            lambda values: prepare_dbt_run(home, "", "", settings, "snapshot",
+                                           runtime_path=runtime, select=select, vars_override=values),
+            label=label,
+        )
+
+    def action_dbt_run_operation(self) -> None:
+        if not self._dbt_action_allowed("dbt run-operation") or not (home := self.session.dbt_project_dir):
+            return
+        index = self.dbt_authoring._index
+        macros = tuple(sorted({m.name for m in (index.macros if index is not None else ())}))
+        target_label = self._destination_target.destination if self._destination_target else "unresolved target"
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+
+        def submitted(payload: tuple[str, str, str] | None) -> None:
+            if payload is None or not self._dbt_action_allowed("dbt run-operation"):
+                return
+            macro_name, macro_args, vars_override = payload
+            self._flush_workspace()
+            self._launch_dbt(
+                lambda values: prepare_dbt_run(home, "", "", settings, "run-operation",
+                                               runtime_path=runtime, macro_name=macro_name,
+                                               macro_args=macro_args, vars_override=values),
+                label="Run operation",
+                vars_override=vars_override,
+            )
+
+        self.push_screen(DbtRunOperationScreen(macros, target_label), submitted)
+
+    def _current_dbt_index(self, home: str) -> DbtIndex | None:
+        resolved = str(Path(home).expanduser().resolve())
+        authoring = self.dbt_authoring
+        fresh_cache = (
+            authoring._published is not None
+            and authoring._published.epoch == authoring._epoch
+        )
+        if fresh_cache:
+            graph = self.lineage.graph
+            if graph is not None and str(graph.index.project.root) == resolved:
+                return graph.index
+            cached = authoring._index
+            if cached is not None and str(cached.project.root) == resolved:
+                return cached
+        try:
+            return DbtIndex(DbtFiles(home), self._dbt_project_drafts(home), dialect=self.session.dialect,
+                            target_settings=self.session.dbt_target_settings(home))
+        except (DbtError, OSError):
+            return None
+
+    def action_dbt_exposures(self) -> None:
+        if not self._dbt_action_allowed("Exposures") or not (home := self.session.dbt_project_dir):
+            return
+        index = self._current_dbt_index(home)
+        if index is None:
+            self._set_status("Could not index this dbt project for exposures.")
+            return
+
+        def chosen(result: tuple[str, str] | None) -> None:
+            if not result:
+                return
+            action, key = result
+            if action == "new":
+                self.action_dbt_new_exposure()
+            elif action == "edit":
+                self.action_dbt_edit_exposure(key)
+            elif action == "open":
+                exp = index.exposures.get(key)
+                if exp and exp.path:
+                    self.open_dbt_file(home, exp.path, row=exp.row)
+            elif action in {"build-upstream", "test-upstream"}:
+                self.action_dbt_run_exposure_upstream(key, verb="build" if action == "build-upstream" else "test")
+
+        self.push_screen(ExposuresManagerScreen(self, home, index), chosen)
+
+    def action_dbt_new_exposure(self, *, preselected_deps: tuple[str, ...] = ()) -> None:
+        if not self._dbt_action_allowed("Create Exposure") or not (home := self.session.dbt_project_dir):
+            return
+        index = self._current_dbt_index(home)
+        self.push_screen(ExposureEditorScreen(self, home, index, preselected_deps=preselected_deps))
+
+    def action_dbt_edit_exposure(self, key: str) -> None:
+        if not self._dbt_action_allowed("Edit Exposure") or not (home := self.session.dbt_project_dir):
+            return
+        index = self._current_dbt_index(home)
+        if index is None or key not in index.exposures:
+            self._set_status("Exposure not found in the active dbt index.")
+            return
+        exp = index.exposures[key]
+        if not exp.path:
+            self._set_status(f"Exposure {exp.name!r} comes from a manifest/package and cannot be edited locally.")
+            return
+        self.push_screen(ExposureEditorScreen(self, home, index, existing=exp))
+
+    def action_dbt_run_exposure_upstream(self, key: str, *, verb: str = "build") -> None:
+        if verb not in {"build", "test"}:
+            return
+        if not self._dbt_action_allowed(f"{verb.title()} exposure upstream") or not (home := self.session.dbt_project_dir):
+            return
+        index = self._current_dbt_index(home)
+        if index is None or key not in index.exposures:
+            self._set_status("Exposure not found in the active dbt index.")
+            return
+        exp = index.exposures[key]
+        try:
+            selector, upstream_paths = exposure_upstream_selector(exp, index)
+        except DbtError as exc:
+            self._set_status(str(exc))
+            return
+        path_set = set(upstream_paths)
+        if any(link["path"] in path_set and draft.dirty for _, link, draft in self._dbt_page_drafts(home)):
+            self._set_status(f"Save modified upstream drafts before running dbt {verb} for {exp.name}.")
+            return
+        self._flush_workspace()
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        label = "Build selection" if verb == "build" else "Test selection"
+        self._launch_dbt(
+            lambda values: prepare_dbt_run(home, "", "", settings, verb, select=selector,
+                                           runtime_path=runtime, vars_override=values),
+            label=label,
+        )
 
     def action_dbt_debug(self) -> None:
         if self._dbt_action_allowed("dbt debug") and (home := self.session.dbt_project_dir):
@@ -4269,9 +4570,13 @@ class DataPugApp(App):
                     (settings, runtime) == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
 
         def prepare(options: DbtRunOptions) -> DbtRun:
-            return prepare_dbt_run(home, "", "", settings, options.command, runtime_path=runtime,
-                                   named_selector=options.selector, state_path=options.state_path, defer=options.defer,
-                                   vars_override=options.vars_override, select=options.select, exclude=options.exclude)
+            return prepare_dbt_run(
+                home, "", "", settings, options.command, runtime_path=runtime,
+                named_selector=options.selector, state_path=options.state_path, defer=options.defer,
+                vars_override=options.vars_override, select=options.select, exclude=options.exclude,
+                full_refresh=options.full_refresh, threads=options.threads, fail_fast=options.fail_fast,
+                store_failures=options.store_failures, indirect_selection=options.indirect_selection,
+            )
 
         def guard(run: DbtRun) -> None:
             if not current():
@@ -4283,8 +4588,13 @@ class DataPugApp(App):
         def selected(options: DbtRunOptions, reviewed: DbtRun) -> None:
             if current():
                 self.runs_panel.close_config()
+                if reviewed.verb == "source-freshness":
+                    run_label = "Source freshness"
+                else:
+                    base = f"{reviewed.verb.title()} selection"
+                    run_label = f"{base} (full refresh)" if reviewed.full_refresh else base
                 self._launch_dbt(lambda values: prepare(replace(options, vars_override=values)),
-                                 label=f"{reviewed.verb.title()} selection", vars_override=reviewed.vars_override,
+                                 label=run_label, vars_override=reviewed.vars_override,
                                  expected=reviewed)
 
         self._flush_workspace()
@@ -4875,6 +5185,8 @@ class DataPugApp(App):
         if target.dbt_file:
             _, path, revision = target.dbt_file
             project = DbtFiles(home)
+            if not project.is_ai_readable(path):
+                raise DbtError("Companion configuration files are editable in the UI but excluded from AI context.")
             current = read_file(project, path)
             if current.revision != revision:
                 raise DbtError(f"{path} changed on disk. Reload it before starting an AI request.")
@@ -5112,14 +5424,14 @@ class DataPugApp(App):
                 dirty.add(path)
         return frozenset(dirty)
 
-    def action_dbt_move_model(self) -> None:
+    def action_dbt_move_model(self, path: str | None = None) -> None:
         if not self._dbt_action_allowed("Move model") or not self._finish_yaml_edit():
             return
         if not (home := self.session.dbt_project_dir):
             self._set_status("Open a dbt project home first.")
             return
         self.palette.close()
-        self.push_screen(DbtMoveScreen(self, home))
+        self.push_screen(DbtMoveScreen(self, home, path=path))
 
     def apply_dbt_file_move(self, home: str, move: DbtFileMove) -> str:
         if (self._closing or not self.session.dbt_enabled or self.session.dbt_project_dir != home
@@ -5153,13 +5465,14 @@ class DataPugApp(App):
         self.palette.close()
         self.push_screen(DbtDeleteFolderScreen(self, home, path))
 
-    def action_dbt_rename(self) -> None:
+    def action_dbt_rename(self, path: str | None = None) -> None:
+        target_path = path or (self._dbt_file["path"] if self._dbt_file else "")
         if (not self.session.dbt_enabled or self._modal_open() or self.function_mode
-                or not self._dbt_file or self.refuse_busy("Rename model")):
+                or not self._dbt_home or not target_path or self.refuse_busy("Rename model")):
             return
         self._flush_workspace()
         self.palette.close()
-        self.push_screen(DbtRenameScreen(self, self._dbt_home, self._dbt_file["path"]))
+        self.push_screen(DbtRenameScreen(self, self._dbt_home, target_path))
 
     def action_dbt_rename_column(self) -> None:
         if (not self.session.dbt_enabled or self._modal_open() or self.function_mode or not self._dbt_file
@@ -5234,26 +5547,52 @@ class DataPugApp(App):
         return {path: text for path, text in self._dbt_project_drafts(home).items()
                 if Path(path).suffix.lower() in {".yml", ".yaml"}}
 
-    def _open_dbt_properties(self) -> None:
-        link = self._dbt_file
-        if not self.session.dbt_enabled or link is None:
+    def _open_dbt_properties(self, path: str | None = None, *, resource_key: str = "",
+                             open_yaml_form: bool = False) -> None:
+        if not self.session.dbt_enabled:
             return
-        home, path = link["project_dir"], link["path"]
+        home = self._dbt_home or (self._dbt_file["project_dir"] if self._dbt_file else "")
+        target_path = path or (self._dbt_file["path"] if self._dbt_file else "")
+        if not home:
+            return
+        if self.lineage.visible:
+            self.lineage.show_sql()
         try:
-            project = DbtFiles(home)
-            drafts = self._dbt_yaml_drafts(home)
-            model = project.model(path, drafts)
-            if model is None:
-                entry = project.resource_properties(path, self.editor.text, drafts)
-                if entry is None:
-                    raise DbtError("No YAML properties entry describes this SQL file")
-                self.open_dbt_file(home, entry[0], row=entry[1])
-            elif self._dbt_page(home, model.properties) or project.read(model.properties, missing=True).revision:
-                self.open_dbt_file(home, model.properties, row=model.row)
-            else:
-                before = DbtFile("", "")
-                self.open_dbt_file(home, model.properties,
-                                   draft=DbtDraft(model.properties, before, add_description(model, before, "")))
+            opened = False
+            if resource_key:
+                index = self._current_dbt_index(home)
+                if index is not None:
+                    resource = index.resources.get(resource_key)
+                    if resource is not None and resource.properties_path:
+                        self.open_dbt_file(home, resource.properties_path, row=resource.properties_row)
+                        opened = True
+                    elif resource is not None and resource.path and Path(resource.path).suffix.lower() in {".yml", ".yaml"}:
+                        self.open_dbt_file(home, resource.path, row=resource.row)
+                        opened = True
+            if not opened:
+                if not target_path:
+                    raise DbtError("No YAML properties entry describes this resource.")
+                project = DbtFiles(home)
+                drafts = self._dbt_yaml_drafts(home)
+                model = project.model(target_path, drafts)
+                if model is None:
+                    text = (
+                        self.editor.text
+                        if self._dbt_file and self._dbt_file["path"] == target_path
+                        else project.read(target_path).text
+                    )
+                    entry = project.resource_properties(target_path, text, drafts)
+                    if entry is None:
+                        raise DbtError("No YAML properties entry describes this SQL file")
+                    self.open_dbt_file(home, entry[0], row=entry[1])
+                elif self._dbt_page(home, model.properties) or project.read(model.properties, missing=True).revision:
+                    self.open_dbt_file(home, model.properties, row=model.row)
+                else:
+                    before = DbtFile("", "")
+                    self.open_dbt_file(home, model.properties,
+                                       draft=DbtDraft(model.properties, before, add_description(model, before, "")))
+            if open_yaml_form and self._can_edit_yaml() and self._yaml_form_page is None:
+                self.action_toggle_yaml_form()
         except (DbtError, OSError) as exc:
             self._set_status(str(exc))
 
@@ -5309,7 +5648,7 @@ class DataPugApp(App):
         else:
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
 
-    def action_create_dbt_test(self) -> None:
+    def action_create_dbt_test(self, path: str | None = None) -> None:
         if not self.session.dbt_enabled:
             return
         self._flush_workspace()
@@ -5318,7 +5657,7 @@ class DataPugApp(App):
             if not home:
                 raise DbtError("Open a dbt project home first")
             project = DbtFiles(home)
-            active = self._dbt_file["path"] if self._dbt_file and not self.function_mode else None
+            active = path or (self._dbt_file["path"] if self._dbt_file and not self.function_mode else None)
             model = project.model(active, self._dbt_yaml_drafts(home)) if active else None
             if model is None:
                 paths = project.models()
@@ -5326,11 +5665,11 @@ class DataPugApp(App):
                     raise DbtError("No dbt models found under model-paths")
                 workspace = self._workspace_key
 
-                def selected(path: str | None) -> None:
-                    if path and workspace == self._workspace_key and home == self._dbt_home:
-                        self.open_dbt_file(home, path)
-                        if self._dbt_file and self._dbt_file["path"] == path:
-                            self.action_create_dbt_test()
+                def selected(chosen_path: str | None) -> None:
+                    if chosen_path and workspace == self._workspace_key and home == self._dbt_home:
+                        self.open_dbt_file(home, chosen_path)
+                        if self._dbt_file and self._dbt_file["path"] == chosen_path:
+                            self.action_create_dbt_test(chosen_path)
 
                 self.push_screen(DbtModelScreen(paths), selected)
             else:
@@ -5343,6 +5682,36 @@ class DataPugApp(App):
                 self.push_screen(DbtTestScreen(self.session, project, model), open_test)
         except (DbtError, OSError) as exc:
             self._set_status(str(exc))
+
+    def action_add_column_test(self, path: str | None = None, *, column: str = "",
+                               columns: tuple[str, ...] = ()) -> None:
+        """Open the reviewed generic YAML column test dialog for a model (with singular test switch)."""
+        if not self._dbt_action_allowed("Add column test") or not self._finish_yaml_edit():
+            return
+        self._flush_workspace()
+        home = self._dbt_home
+        target_path = path or (self._dbt_file["path"] if self._dbt_file and not self.function_mode else "")
+        try:
+            if not home or not target_path:
+                raise DbtError("Select a dbt model first.")
+            project = DbtFiles(home)
+            model = project.model(target_path, self._dbt_yaml_drafts(home))
+            if model is None:
+                raise DbtError("Select a dbt model to add a column test.")
+        except (DbtError, OSError) as exc:
+            self._set_status(str(exc))
+            return
+        workspace = self._workspace_key
+
+        def done(result: tuple[str, str] | None) -> None:
+            if not result or workspace != self._workspace_key or home != self._dbt_home:
+                return
+            kind, dest = result
+            if kind == "singular":
+                self.action_create_dbt_test(path=dest)
+
+        self.palette.close()
+        self.push_screen(DbtColumnTestScreen(self, home, model, columns=columns, initial_column=column), done)
 
     def action_dbt_definition(self, offset: int | None = None) -> None:
         if self._modal_open() or not self._workspace_ready:
@@ -5424,7 +5793,467 @@ class DataPugApp(App):
     @on(Button.Pressed, "#git-status")
     def action_git_status(self) -> None:
         if not self._modal_open():
-            self.git_badge.open_status()
+            self.git_badge.open_status(
+                reconcile=lambda root, git_changed: self.reconcile_workspace(
+                    self._dbt_home,
+                    repo_root=root,
+                    git_changed=git_changed,
+                    check_repo_kind=True,
+                    refresh_destination=True,
+                ),
+                open_terminal=lambda root, cmd: self.action_run_terminal_command(
+                    initial_command=cmd,
+                    initial_mode="interactive",
+                    cwd_override=root,
+                ),
+            )
+
+    def _enclosing_git_root(self, home: str | Path | None = None) -> Path | None:
+        status = self.git_badge._snapshot[0]
+        if status is not None and (not home or str(status.home or "") == str(home)):
+            return status.root
+        candidate = home or self._dbt_home or self.session.dbt_project_dir
+        if not candidate:
+            return None
+        try:
+            start = Path(candidate).expanduser().resolve()
+        except OSError:
+            return None
+        for parent in (start, *start.parents):
+            if (parent / ".git").exists():
+                return parent
+        return None
+
+    def schedule_reconcile_workspace(
+        self,
+        home: str | None = None,
+        *,
+        paths: Iterable[str] | None = None,
+        repo_root: Path | None = None,
+        git_changed: bool = False,
+        check_repo_kind: bool = False,
+        reload_clean_pages: bool = True,
+        refresh_explorer: bool = True,
+        invalidate_index: bool = True,
+        refresh_destination: bool = False,
+        status_prefix: str = "",
+        delay: float = 0.12,
+    ) -> None:
+        """Debounced, coalescing scheduler for cascading external file events (e.g. git checkout, dbt deps)."""
+        if not self.is_mounted or self._closing or not self._workspace_ready:
+            return
+        pending = self._pending_reconcile
+        incoming_paths = None if paths is None else {p.replace("\\", "/").lstrip("./") for p in paths}
+        if pending is None:
+            self._pending_reconcile = {
+                "home": home,
+                "paths": incoming_paths,
+                "repo_root": repo_root,
+                "git_changed": git_changed,
+                "check_repo_kind": check_repo_kind,
+                "reload_clean_pages": reload_clean_pages,
+                "refresh_explorer": refresh_explorer,
+                "invalidate_index": invalidate_index,
+                "refresh_destination": refresh_destination,
+                "status_prefix": status_prefix,
+            }
+        else:
+            if home:
+                pending["home"] = home
+            if repo_root is not None:
+                pending["repo_root"] = repo_root
+            if pending["paths"] is None or incoming_paths is None:
+                pending["paths"] = None
+            else:
+                pending["paths"].update(incoming_paths)
+            pending["git_changed"] = pending["git_changed"] or git_changed
+            pending["check_repo_kind"] = pending["check_repo_kind"] or check_repo_kind
+            pending["reload_clean_pages"] = pending["reload_clean_pages"] or reload_clean_pages
+            pending["refresh_explorer"] = pending["refresh_explorer"] or refresh_explorer
+            pending["invalidate_index"] = pending["invalidate_index"] or invalidate_index
+            pending["refresh_destination"] = pending["refresh_destination"] or refresh_destination
+            if status_prefix:
+                pending["status_prefix"] = status_prefix
+
+        if self._reconcile_timer is not None:
+            self._reconcile_timer.stop()
+        self._reconcile_timer = self.set_timer(delay, self._flush_scheduled_reconcile)
+
+    def _flush_scheduled_reconcile(self) -> None:
+        self._reconcile_timer = None
+        pending = self._pending_reconcile
+        self._pending_reconcile = None
+        if pending is None or not self.is_mounted or self._closing or not self._workspace_ready:
+            return
+        self.reconcile_workspace(
+            pending["home"],
+            paths=pending["paths"],
+            repo_root=pending["repo_root"],
+            git_changed=pending["git_changed"],
+            check_repo_kind=pending["check_repo_kind"],
+            reload_clean_pages=pending["reload_clean_pages"],
+            refresh_explorer=pending["refresh_explorer"],
+            invalidate_index=pending["invalidate_index"],
+            refresh_destination=pending["refresh_destination"],
+            status_prefix=pending["status_prefix"],
+        )
+
+    def reconcile_workspace(
+        self,
+        home: str | None = None,
+        *,
+        paths: Iterable[str] | None = None,
+        repo_root: Path | None = None,
+        git_changed: bool = False,
+        check_repo_kind: bool = False,
+        reload_clean_pages: bool = True,
+        refresh_explorer: bool = True,
+        invalidate_index: bool = True,
+        refresh_destination: bool = False,
+        status_prefix: str = "",
+    ) -> ReconcileReport:
+        """Shared Workspace Reconciliation Hook across enclosing repo, open drafts, AI reviews, Git, and Lineage."""
+        if not self.is_mounted or self._closing or not self._workspace_ready:
+            return ReconcileReport()
+        active_home = home or self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
+        resolved_repo = repo_root.expanduser().resolve() if repo_root is not None else self._enclosing_git_root(active_home)
+        filter_paths = {p.replace("\\", "/").lstrip("./") for p in paths} if paths is not None else None
+
+        def _home_in_scope(project_dir: str) -> bool:
+            if not project_dir:
+                return False
+            if active_home and project_dir == active_home:
+                return True
+            if resolved_repo is not None:
+                try:
+                    return Path(project_dir).expanduser().resolve().is_relative_to(resolved_repo)
+                except OSError:
+                    return False
+            return False
+
+        reloaded_pages: list[str] = []
+        missing_pages: list[str] = []
+        conflicting_dirty: list[str] = []
+        affected_homes: set[str] = set()
+        if active_home:
+            affected_homes.add(active_home)
+
+        pages: list[dict] = []
+        pages_changed = False
+        projects_cache: dict[str, DbtFiles | None] = {}
+        active_id = self._document_identity
+
+        def _get_project(project_dir: str) -> DbtFiles | None:
+            if project_dir not in projects_cache:
+                try:
+                    projects_cache[project_dir] = DbtFiles(project_dir)
+                except (DbtError, OSError):
+                    projects_cache[project_dir] = None
+            return projects_cache[project_dir]
+
+        def _path_in_filter(project_dir: str, rel_path: str) -> bool:
+            if filter_paths is None:
+                return True
+            norm_rel = rel_path.replace("\\", "/").lstrip("./")
+            if norm_rel in filter_paths:
+                return True
+            if resolved_repo is not None:
+                try:
+                    full = (Path(project_dir).expanduser().resolve() / norm_rel).resolve()
+                    if full.is_relative_to(resolved_repo) and full.relative_to(resolved_repo).as_posix() in filter_paths:
+                        return True
+                except (OSError, ValueError):
+                    pass
+            return False
+
+        for item in self.session.workspace["pages"]:
+            page = dict(item)
+            link = page.get("dbt_file")
+            if not link or not _home_in_scope(link.get("project_dir", "")):
+                pages.append(page)
+                continue
+            project_dir = link["project_dir"]
+            rel = link["path"]
+            affected_homes.add(project_dir)
+            if not _path_in_filter(project_dir, rel):
+                views = page.get("dbt_views")
+                if views and views.get("project_dir") == project_dir and views.get("artifact_key") != "stale":
+                    page["dbt_views"] = {**views, "artifact_key": "stale"}
+                    pages_changed = True
+                pages.append(page)
+                continue
+
+            # Compute dirty state against the live buffer when this is the active page.
+            if page["id"] == active_id and self._dbt_file and self._dbt_file.get("path") == rel:
+                doc_text = self._page_document(self.editor.text)
+                views = self._dbt_views or page.get("dbt_views") or {}
+                cur_link = self._dbt_file
+            else:
+                doc_text = page.get("document", "")
+                views = page.get("dbt_views") or {}
+                cur_link = link
+            draft_state = _DbtDraftText.from_page(cur_link, doc_text, views)
+            project = _get_project(project_dir)
+            if project is None:
+                pages.append(page)
+                continue
+            try:
+                disk = project.read(rel, missing=True)
+            except (DbtError, OSError):
+                pages.append(page)
+                continue
+
+            if disk.revision == cur_link.get("revision", ""):
+                if git_changed and (v := page.get("dbt_views")) and v.get("artifact_key") != "stale":
+                    page["dbt_views"] = {**v, "artifact_key": "stale"}
+                    pages_changed = True
+                pages.append(page)
+                continue
+
+            if draft_state.dirty:
+                # Never overwrite dirty drafts; flag divergence and mark stale views.
+                conflicting_dirty.append(rel)
+                if (v := page.get("dbt_views")) and v.get("artifact_key") != "stale":
+                    page["dbt_views"] = {**v, "artifact_key": "stale"}
+                    pages_changed = True
+                pages.append(page)
+                continue
+
+            if not reload_clean_pages:
+                pages.append(page)
+                continue
+
+            if not disk.revision:
+                # Clean linked file was removed on disk (e.g. branch switch / pull / command).
+                missing_pages.append(rel)
+                page.pop("dbt_views", None)
+                page.pop("dbt_file", None)
+                page["title"] = page.get("title") or rel
+                page["pinned"] = False
+                pages_changed = True
+                if page["id"] == active_id:
+                    self._dbt_file = None
+                    self._yaml_form_page = None
+                    self._sync_yaml_view()
+                pages.append(page)
+                continue
+
+            # Clean linked file changed on disk: reload silently preserving cursor.
+            reloaded_pages.append(rel)
+            page.pop("dbt_views", None)
+            new_link = {**cur_link, "revision": disk.revision}
+            page.update(document=disk.text, dbt_file=new_link)
+            pages_changed = True
+            if page["id"] == active_id:
+                self.palette.close()
+                self._dbt_file = dict(new_link)
+                caret = self.editor.cursor_location
+                self.editor.load_text(disk.text)
+                max_row = max(0, self.editor.document.line_count - 1)
+                self.editor.move_cursor((min(caret[0], max_row), caret[1]))
+                self._remember_dbt_load(disk.text)
+                if self._yaml_form_page == active_id:
+                    try:
+                        self.query_one(YamlForm).open_document(disk.text, Path(rel).name)
+                    except YamlFormError:
+                        self._yaml_form_page = None
+                        self._sync_yaml_view()
+            pages.append(page)
+
+        if pages_changed:
+            self._capture_workspace()
+            self.save_workspace(pages=pages, **self._workspace_snapshot)
+
+        for project_dir in affected_homes:
+            self._mark_dbt_compile_stale(project_dir)
+            if git_changed or reloaded_pages or missing_pages:
+                self.runs.invalidate(project_dir)
+
+        repo_changed, ai_flagged = self.diff_controller.reconcile_external(
+            active_home or None,
+            check_repo_kind=check_repo_kind or git_changed,
+            repo_root=resolved_repo,
+        )
+        if self.inline_git:
+            self.inline_git.sync(force=True)
+        self.pending_edits.sync()
+        self.ai_panel.target_changed()
+        self._sync_dbt_controls()
+        self.git_badge.request_status()
+
+        if self.session.dbt_enabled and active_home:
+            if refresh_explorer:
+                try:
+                    self.query_one(DbtExplorer).refresh_project(force=True)
+                except Exception:
+                    pass
+            if invalidate_index:
+                self.dbt_authoring.invalidate()
+            if refresh_destination or git_changed or (filter_paths and "dbt_project.yml" in filter_paths):
+                self._refresh_dbt_destination()
+
+        self.refresh_model_badges()
+
+        report = ReconcileReport(
+            reloaded_pages=tuple(reloaded_pages),
+            missing_pages=tuple(missing_pages),
+            conflicting_dirty_pages=tuple(conflicting_dirty),
+            repo_changed=repo_changed,
+            git_head_changed=git_changed,
+            ai_reviews_flagged=ai_flagged,
+        )
+
+        notes: list[str] = []
+        if status_prefix:
+            notes.append(status_prefix)
+        if report.reloaded_pages:
+            notes.append(f"reloaded {len(report.reloaded_pages)} clean file(s)")
+        if report.missing_pages:
+            notes.append(f"{len(report.missing_pages)} deleted file(s) detached")
+        if report.conflicting_dirty_pages:
+            notes.append(f"kept {len(report.conflicting_dirty_pages)} dirty draft(s) — review Git Diff")
+        if report.ai_reviews_flagged:
+            notes.append(f"{report.ai_reviews_flagged} AI review file(s) externally modified")
+        if notes:
+            self._set_status(" · ".join(notes))
+        return report
+
+    def action_run_terminal_command(
+        self,
+        *,
+        initial_command: str = "",
+        initial_mode: CommandMode = "non_interactive",
+        cwd_override: Path | None = None,
+    ) -> None:
+        """Open the same-terminal command runner modal (non-interactive streaming or interactive suspend)."""
+        if self._modal_open() or self._closing:
+            return
+        if self.runs.busy:
+            self._set_status("Wait for or cancel the active run before starting another command.")
+            return
+        home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
+        project_root = cwd_override or (Path(home) if home else None)
+        repo_root = self._enclosing_git_root(home) if home else cwd_override
+
+        def chosen(spec: CommandSpec | None) -> None:
+            if spec is not None:
+                self.execute_command_spec(spec)
+
+        self.push_screen(
+            CommandRunnerScreen(
+                self,
+                project_root=project_root,
+                repo_root=repo_root,
+                initial_command=initial_command,
+                initial_mode=initial_mode,
+            ),
+            chosen,
+        )
+
+    def execute_command_spec(
+        self,
+        spec: CommandSpec,
+        *,
+        trusted: bool = False,
+        suspend_factory: Callable[[], AbstractContextManager[object]] | None = None,
+        interactive_runner: Callable[[CommandSpec], int] | None = None,
+    ) -> None:
+        """Gate project-defined tasks behind trust, then run in non-interactive or interactive mode."""
+        if self._closing:
+            return
+        is_trusted = trusted or not spec.project_defined or (
+            bool(spec.trust_fingerprint) and self.session.is_task_trusted(spec.trust_fingerprint)
+        )
+        if not is_trusted:
+            def trust_decision(choice: str | None) -> None:
+                if choice not in {"once", "workspace"}:
+                    self._set_status("Project task cancelled (not trusted).")
+                    return
+                if choice == "workspace" and spec.trust_fingerprint:
+                    try:
+                        self.session.trust_task(spec.trust_fingerprint)
+                    except ValueError as exc:
+                        self._set_status(str(exc))
+                        return
+                self.execute_command_spec(
+                    spec,
+                    trusted=True,
+                    suspend_factory=suspend_factory,
+                    interactive_runner=interactive_runner,
+                )
+
+            self.push_screen(TaskTrustScreen(spec), trust_decision)
+            return
+
+        # Flush drafts and chats before launching external processes.
+        self._flush_workspace()
+        try:
+            self.ai_panel._flush_chat()
+        except Exception:
+            pass
+
+        home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
+        repo_root = self._enclosing_git_root(home) if home else None
+        if not spec.env_overrides and (home or self.session.dbt_runtime_path):
+            settings = self.session.dbt_target_settings(home) if home else None
+            env_overrides = build_command_env(
+                runtime_path=self.session.dbt_runtime_path,
+                profiles_dir=settings.profiles_path if settings is not None else "",
+                dbt_target=settings.override if settings is not None else "",
+            )
+            if env_overrides:
+                spec = replace(spec, env_overrides=env_overrides)
+
+        def on_reconcile(changes: FingerprintDiff) -> None:
+            if changes.changed:
+                self.reconcile_workspace(
+                    home or None,
+                    paths=None if changes.git_changed else changes.changed_paths,
+                    repo_root=repo_root,
+                    git_changed=changes.git_changed,
+                    check_repo_kind=changes.repo_kind_changed,
+                    refresh_destination=changes.git_changed or any(
+                        p in {"dbt_project.yml", "profiles.yml"} for p in changes.changed_paths
+                    ),
+                    status_prefix=f"Reconciled after {spec.display_label}",
+                )
+
+        if spec.mode == "non_interactive":
+            self.runs.start_command(spec, trusted=True, on_reconcile=on_reconcile)
+            return
+
+        # Interactive mode: suspend TUI, hand over active terminal session, resume cleanly.
+        project_root = Path(home) if home else spec.cwd
+        suspend_cm = suspend_factory or self.suspend
+        try:
+            with duckdb_handoff_guard(self.session.source):
+                result = run_command_interactive(
+                    spec,
+                    suspend_cm,
+                    project_root=project_root,
+                    repo_root=repo_root,
+                    trusted=True,
+                    runner=interactive_runner,
+                )
+        except CommandRunnerError as exc:
+            self._set_status(str(exc))
+            return
+
+        self.show_runs()
+        self.runs.record_command_result(
+            spec,
+            result,
+            rerun=lambda: self.execute_command_spec(
+                spec,
+                trusted=True,
+                suspend_factory=suspend_factory,
+                interactive_runner=interactive_runner,
+            ),
+        )
+        if result.changes.changed:
+            on_reconcile(result.changes)
+        else:
+            self._set_status(f"{spec.display_label} · {result.status} (exit {result.exit_code})")
 
     def action_dbt_diff(self) -> None:
         if not self.session.dbt_enabled or self._dbt_file is None or self.function_mode:
@@ -6403,6 +7232,14 @@ class DataPugApp(App):
             "dbt-run-with-deps": lambda: self._run_dbt_model("run-with-deps"),
             "dbt-build": lambda: self._run_dbt_model("build"),
             "dbt-test": lambda: self._run_dbt_model("test"),
+            "dbt-run-full-refresh": lambda: self.action_dbt_full_refresh("run"),
+            "dbt-build-full-refresh": lambda: self.action_dbt_full_refresh("build"),
+            "dbt-seed": self.action_dbt_seed,
+            "dbt-snapshot": self.action_dbt_snapshot,
+            "dbt-source-freshness": self.action_dbt_source_freshness,
+            "dbt-run-operation": self.action_dbt_run_operation,
+            "dbt-exposures": self.action_dbt_exposures,
+            "dbt-new-exposure": self.action_dbt_new_exposure,
             "dbt-debug": self.action_dbt_debug,
             "dbt-compile": self.action_dbt_compile,
             "dbt-compile-project": self.action_dbt_compile_project,
@@ -6428,6 +7265,8 @@ class DataPugApp(App):
             "query-to-fn": self.action_query_to_fn,
             "export-results": self.action_export_results,
             "ai": self.action_ai,
+            "run-command": self.action_run_terminal_command,
+            "dbt-search": self.action_project_search,
         }
         if command.startswith("fn-new:"):
             self._open_fn(new_name=command[len("fn-new:") :])

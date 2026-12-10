@@ -254,6 +254,8 @@ class DbtRunFixContext(DbtAIContext):
             raise DbtError("Only editable dbt project files (.sql, .yml, .yaml, .py, .csv, .md) can be inspected or fixed.")
         absolute = project.editable_path(path)
         canonical = absolute.relative_to(project.root).as_posix()
+        if not project.is_ai_readable(canonical):
+            raise DbtError("Companion configuration and workflow files are not accessible to AI fix tools.")
         if DbtIgnore(project).match_file(canonical):
             raise DbtError(f"{canonical} is excluded by project ignore rules.")
         return canonical
@@ -282,7 +284,7 @@ class DbtRunFixContext(DbtAIContext):
         ignored = DbtIgnore(project)
         needle = query.casefold()
         paths = [
-            p for p in project.paths(ignore_directory=ignored.git_ignored)
+            p for p in project.ai_paths(ignore_directory=ignored.git_ignored)
             if not ignored.match_file(p)
             and Path(p).suffix.lower() in _EDITABLE_SUFFIXES
             and (not needle or needle in p.casefold())

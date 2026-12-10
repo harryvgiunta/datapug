@@ -136,6 +136,18 @@ class MacroChange:
 
 
 @dataclass(frozen=True, slots=True)
+class EdgeDiff:
+    """Before/after topology change for a single dependency edge."""
+
+    source_key: str
+    target_key: str
+    status: Literal["added", "removed", "rewired"]
+    source_name: str = ""
+    target_name: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class NodeImpact:
     key: str
     name: str
@@ -148,6 +160,9 @@ class NodeImpact:
     column_diffs: tuple[ColumnDiff, ...] = ()
     source_diff: SourceDiff | None = None
     impacted_by: tuple[str, ...] = ()
+    baseline_source: str = ""  # "manifest", "raw_sql", or ""
+    former_upstream: tuple[str, ...] = ()
+    former_downstream: tuple[str, ...] = ()
 
     @property
     def has_breaking_column_change(self) -> bool:
@@ -177,6 +192,9 @@ class LineageImpactReport:
     file_diffs: Mapping[str, FileDiff]
     yaml_changed_entries: Mapping[str, tuple[tuple[str, str, str], ...]]  # path -> ((group, name, status), ...)
     config_files_changed: tuple[str, ...] = ()
+    edge_diffs: tuple[EdgeDiff, ...] = ()
+    baseline_incomplete: bool = False
+    baseline_notes: tuple[str, ...] = ()
 
     @property
     def added_count(self) -> int:
@@ -853,6 +871,7 @@ def analyze_lineage_diff(
     drafts: Mapping[str, str] | None = None,
     dialect: str = "postgres",
     manifest: Mapping[str, Any] | None = None,
+    base_manifest: Mapping[str, Any] | None = None,
     target: DbtTarget | None = None,
     target_settings: DbtTargetSettings | None = None,
 ) -> LineageImpactReport:
@@ -1218,16 +1237,168 @@ def analyze_lineage_diff(
                 impacted_by=tuple(sorted(causes)),
             )
 
+    # Compute before/after topology diffs (added/removed/rewired edges & historical deleted provenance).
+    has_base_manifest = isinstance(base_manifest, Mapping) and isinstance(base_manifest.get("nodes"), Mapping) and bool(base_manifest.get("nodes"))
+    baseline_incomplete = not has_base_manifest
+    baseline_notes: list[str] = []
+    if has_base_manifest:
+        baseline_notes.append("Baseline topology verified from baseline manifest.json.")
+    else:
+        baseline_notes.append(
+            "Baseline manifest.json unavailable — deleted nodes and before-state edges are inferred from raw SQL ref()/source() calls."
+        )
+
+    # Helper: map model/source name -> canonical graph key (or deleted node key).
+    name_to_key: dict[str, str] = {}
+    key_to_name: dict[str, str] = {}
+    if index is not None:
+        for k, res in index.resources.items():
+            key_to_name[k] = res.display_name if hasattr(res, "display_name") else res.name
+            if res.kind == "source" and res.source:
+                name_to_key[f"{res.source}.{res.name}"] = k
+            else:
+                name_to_key.setdefault(res.name, k)
+    for dnode in deleted_nodes:
+        key_to_name[dnode.key] = dnode.name
+        if dnode.kind == "source" and dnode.source_name:
+            name_to_key.setdefault(f"{dnode.source_name}.{dnode.name}", dnode.key)
+        else:
+            name_to_key.setdefault(dnode.name, dnode.key)
+
+    base_manifest_nodes = base_manifest.get("nodes", {}) if has_base_manifest and isinstance(base_manifest, Mapping) else {}
+    base_manifest_by_path: dict[str, dict[str, Any]] = {}
+    base_manifest_by_name: dict[str, dict[str, Any]] = {}
+    for uid, mnode in base_manifest_nodes.items():
+        if not isinstance(mnode, Mapping):
+            continue
+        p = str(mnode.get("original_file_path") or "").replace("\\", "/").lstrip("./")
+        if p:
+            base_manifest_by_path[p] = dict(mnode)
+        nm = str(mnode.get("name") or "")
+        if nm:
+            base_manifest_by_name[nm] = dict(mnode)
+
+    def _baseline_upstream_for(path: str, name: str) -> tuple[tuple[str, ...], str]:
+        if has_base_manifest:
+            entry = base_manifest_by_path.get(path) or base_manifest_by_name.get(name)
+            if entry is not None:
+                dep_nodes = entry.get("depends_on", {})
+                raw_deps = dep_nodes.get("nodes", ()) if isinstance(dep_nodes, Mapping) else ()
+                resolved: list[str] = []
+                for dep_uid in raw_deps:
+                    dep_str = str(dep_uid)
+                    dep_name = dep_str.split(".")[-1]
+                    if dep_str.startswith("source.") and len(dep_str.split(".")) >= 4:
+                        parts = dep_str.split(".")
+                        dep_name = f"{parts[2]}.{'.'.join(parts[3:])}"
+                    resolved.append(name_to_key.get(dep_name, dep_str))
+                return tuple(dict.fromkeys(resolved)), "manifest"
+        old_sql = read_base(path)
+        if not old_sql:
+            return (), "raw_sql"
+        inferred: list[str] = []
+        for call in template_calls(old_sql):
+            if call.dynamic or not call.args:
+                continue
+            if call.kind == "source" and len(call.args) == 2:
+                src_label = f"{call.args[0]}.{call.args[1]}"
+                inferred.append(name_to_key.get(src_label, f"source:{src_label}"))
+            elif call.kind == "ref":
+                ref_name = call.args[-1]
+                inferred.append(name_to_key.get(ref_name, f"ref:{ref_name}"))
+        return tuple(dict.fromkeys(inferred)), "raw_sql"
+
+    edge_diffs: list[EdgeDiff] = []
+    seen_edge_diffs: set[tuple[str, str, str]] = set()
+    former_down_by_deleted: dict[str, list[str]] = {}
+
+    def _add_edge_diff(src_k: str, dst_k: str, status: Literal["added", "removed", "rewired"], detail: str = "") -> None:
+        ident = (src_k, dst_k, status)
+        if ident in seen_edge_diffs:
+            return
+        seen_edge_diffs.add(ident)
+        edge_diffs.append(EdgeDiff(
+            source_key=src_k,
+            target_key=dst_k,
+            status=status,
+            source_name=key_to_name.get(src_k, src_k.split(":")[-1].split(".")[-1]),
+            target_name=key_to_name.get(dst_k, dst_k.split(":")[-1].split(".")[-1]),
+            detail=detail,
+        ))
+
+    # 1) Compare before vs after edges for every modified/added model/snapshot/seed.
+    for key, impact in direct_impacts.items():
+        if impact.kind not in {"model", "snapshot"} or not impact.path:
+            continue
+        cur_up = set(index.upstream.get(key, ())) if index is not None and key in index.resources else set()
+        if impact.status == NodeDiffStatus.ADDED:
+            for src_k in sorted(cur_up):
+                _add_edge_diff(src_k, key, "added", "Added upstream dependency")
+            continue
+        if impact.status == NodeDiffStatus.MODIFIED:
+            old_path = impact.file_diff.old_path if (impact.file_diff and impact.file_diff.status == "renamed") else impact.path
+            base_up_tuple, _ = _baseline_upstream_for(old_path, impact.name)
+            base_up = set(base_up_tuple)
+            removed_up = base_up - cur_up
+            added_up = cur_up - base_up
+            for src_k in sorted(removed_up):
+                _add_edge_diff(src_k, key, "removed", "Removed upstream dependency")
+                if src_k.startswith("deleted:"):
+                    former_down_by_deleted.setdefault(src_k, []).append(key)
+            for src_k in sorted(added_up):
+                status_kind: Literal["added", "rewired"] = "rewired" if removed_up else "added"
+                detail = (
+                    f"Rewired upstream dependency (replaced {', '.join(key_to_name.get(r, r) for r in sorted(removed_up))})"
+                    if removed_up
+                    else "Added upstream dependency"
+                )
+                _add_edge_diff(src_k, key, status_kind, detail)
+
+    # 2) Enrich deleted nodes with baseline_source ("manifest" vs "raw_sql") & their former edges!
+    enriched_deleted: list[NodeImpact] = []
+    for dnode in deleted_nodes:
+        base_up_tuple, b_source = _baseline_upstream_for(dnode.path, dnode.name) if dnode.kind in {"model", "snapshot"} else ((), "manifest" if has_base_manifest else "raw_sql")
+        for src_k in base_up_tuple:
+            _add_edge_diff(
+                src_k,
+                dnode.key,
+                "removed",
+                f"Former edge into deleted node ({'verified from baseline manifest' if b_source == 'manifest' else 'inferred from raw SQL'})",
+            )
+        former_down = tuple(dict.fromkeys(former_down_by_deleted.get(dnode.key, ())))
+        updated_del = NodeImpact(
+            key=dnode.key,
+            name=dnode.name,
+            kind=dnode.kind,
+            path=dnode.path,
+            status=dnode.status,
+            properties_path=dnode.properties_path,
+            source_name=dnode.source_name,
+            file_diff=dnode.file_diff,
+            column_diffs=dnode.column_diffs,
+            source_diff=dnode.source_diff,
+            impacted_by=dnode.impacted_by,
+            baseline_source=b_source,
+            former_upstream=base_up_tuple,
+            former_downstream=former_down,
+        )
+        enriched_deleted.append(updated_del)
+        if dnode.key in all_impacts:
+            all_impacts[dnode.key] = updated_del
+
     return LineageImpactReport(
         mode=mode,
         label=label,
         base_ref=base_ref,
         target_ref=target_ref,
         node_impacts=all_impacts,
-        deleted_nodes=tuple(deleted_nodes),
+        deleted_nodes=tuple(enriched_deleted),
         source_diffs=tuple(source_diffs),
         macro_changes=tuple(macro_changes),
         file_diffs=dict(file_diffs),
         yaml_changed_entries=yaml_changed_entries,
         config_files_changed=tuple(config_files_changed),
+        edge_diffs=tuple(edge_diffs),
+        baseline_incomplete=baseline_incomplete,
+        baseline_notes=tuple(baseline_notes),
     )

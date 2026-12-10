@@ -115,6 +115,19 @@ class GitInitResult:
     used_fallback_author: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class RepoStateDelta:
+    repo_kind_changed: bool
+    is_real_git: bool
+    work_tree: Path
+    git_dir: Path
+    head_oid: str | None
+    ai_review_active: bool = False
+    externally_modified_ai_paths: tuple[str, ...] = ()
+    head_changed: bool = False
+    ai_review_reset: bool = False
+
+
 def default_gitignore_text() -> str:
     """Load the static robust workspace .gitignore template bundled with DataPug."""
     raw = resources.files("datapug").joinpath("default_gitignore.txt").read_text(encoding="utf-8")
@@ -1067,6 +1080,8 @@ class ShadowGit:
         meta["tracked"] = tracked
         meta["turns"] = turns[-50:]
         meta["commit"] = commit_oid
+        if existing_base is None:
+            meta["head_at_start"] = (self.head_commit() or "") if self.is_real_git else ""
         self._write_meta(meta)
         return commit_oid
 
@@ -1654,6 +1669,69 @@ class ShadowGit:
         prompt = str(turns[-1].get("prompt", "")) if isinstance(turns, list) and turns else ""
         timestamp = float(turns[-1].get("timestamp", 0.0) or 0.0) if isinstance(turns, list) and turns else 0.0
         return OrphanedReview(commit=commit, paths=paths, prompt=prompt, timestamp=timestamp)
+
+    @_synchronized
+    def reconcile_repository_state(self) -> RepoStateDelta:
+        """Re-detect enclosing Git repository state after external Git or shell actions."""
+        detected = self._detect_real_repo()
+        if detected is not None:
+            new_is_real = True
+            new_work_tree, new_git_dir = detected
+            rel = self.workspace.relative_to(new_work_tree).as_posix()
+            new_prefix = "" if rel in {"", "."} else rel + "/"
+        else:
+            new_is_real = False
+            new_work_tree = self.workspace
+            new_git_dir = self.state_dir / "repo.git"
+            new_prefix = ""
+
+        changed = (
+            new_is_real != self.is_real_git
+            or new_work_tree != self.work_tree
+            or new_git_dir != self.git_dir
+            or new_prefix != self.project_prefix
+        )
+        if changed:
+            self.is_real_git = new_is_real
+            self.work_tree = new_work_tree
+            self.git_dir = new_git_dir
+            self.project_prefix = new_prefix
+            self.read_index.unlink(missing_ok=True)
+
+        head_oid = self.head_commit() if self.is_real_git else self.base_commit()
+        ai_active = self.has_active_ai_review()
+        ai_review_reset = False
+        head_changed = False
+        ext_paths: list[str] = []
+        if ai_active:
+            meta = self._read_meta()
+            head_at_start = str(meta.get("head_at_start") or "")
+            if self.is_real_git and head_at_start and head_oid != head_at_start:
+                # Real Git switched branches / moved HEAD underneath an active AI review:
+                # clear the stale pre-checkout refs/ide/ai-base so diffs do not compute
+                # against an old branch commit hash.
+                head_changed = True
+                self.accept_all()
+                ai_active = False
+                ai_review_reset = True
+            else:
+                try:
+                    for item in self.diff_ai_review():
+                        if item.externally_modified:
+                            ext_paths.append(item.path)
+                except ShadowGitError:
+                    pass
+        return RepoStateDelta(
+            repo_kind_changed=changed,
+            is_real_git=self.is_real_git,
+            work_tree=self.work_tree,
+            git_dir=self.git_dir,
+            head_oid=head_oid,
+            ai_review_active=ai_active,
+            externally_modified_ai_paths=tuple(ext_paths),
+            head_changed=head_changed,
+            ai_review_reset=ai_review_reset,
+        )
 
     @_synchronized
     def cleanup_temp_files(self) -> None:

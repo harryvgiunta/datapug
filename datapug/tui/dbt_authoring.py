@@ -216,6 +216,15 @@ class DbtAuthoring:
         if site == previous:
             return
         self._requested = site
+        # Immediately invalidate/recompute cached execution badges on any edit (zero I/O)
+        # so pre-edit passing badges downgrade to stale on the very first keystroke.
+        if (
+            site is not None
+            and previous is not None
+            and site.text != previous.text
+            and self.ide.runs.records
+        ):
+            self.ide.refresh_model_badges()
         if self._pending_navigation is not None and self._pending_navigation[0] != site:
             self._pending_navigation = None
         if self._timer is not None:

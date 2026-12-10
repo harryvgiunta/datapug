@@ -8,7 +8,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
@@ -407,6 +407,103 @@ class DbtResource:
         return f"{package}{name}{version} [{self.kind}]"
 
 
+EXPOSURE_TYPES = frozenset({"dashboard", "notebook", "analysis", "ml", "application"})
+EXPOSURE_MATURITIES = frozenset({"high", "medium", "low"})
+
+
+@dataclass(frozen=True, slots=True)
+class DbtExposureOwner:
+    name: str = ""
+    email: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DbtExposure:
+    """First-class indexed metadata for a dbt exposure resource."""
+
+    key: str
+    name: str
+    path: str = ""
+    row: int = 0
+    package: str = ""
+    label: str = ""
+    type: str = ""
+    owner: DbtExposureOwner = field(default_factory=DbtExposureOwner)
+    description: str = ""
+    url: str = ""
+    maturity: str = ""
+    depends_on: tuple[str, ...] = ()
+    resolved_depends_on: tuple[str, ...] = ()
+    unresolved_depends_on: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+
+
+def _exposure_dep_call(expr: str) -> tuple[str, tuple[str, ...], dict[str, str | int | float]] | None:
+    """Parse a literal ref(...), source(...), or metric(...) dependency string."""
+    if not isinstance(expr, str):
+        return None
+    stripped = expr.strip()
+    if not stripped:
+        return None
+    wrapped = stripped if "{{" in stripped else "{{ " + stripped + " }}"
+    calls = template_calls(wrapped)
+    if len(calls) == 1 and not calls[0].dynamic:
+        call = calls[0]
+        if call.kind in {"ref", "source"}:
+            return call.kind, call.args, dict(call.kwargs)
+    # Also support literal metric('name') / metric('pkg', 'name') calls in exposure depends_on.
+    inner = stripped
+    if inner.startswith("{{") and inner.endswith("}}"):
+        inner = inner[2:-2].strip()
+    m = re.fullmatch(
+        r"""metric\s*\(\s*(['"])([^'"]+)\1(?:\s*,\s*(['"])([^'"]+)\3)?\s*\)""",
+        inner,
+    )
+    if m:
+        args = (m.group(2), m.group(4)) if m.group(4) is not None else (m.group(2),)
+        return "metric", args, {}
+    return None
+
+
+def _extract_exposure(key: str, item: Mapping, *, path: str, row: int, package: str) -> DbtExposure:
+    raw_owner = item.get("owner")
+    owner_name = ""
+    owner_email = ""
+    if isinstance(raw_owner, Mapping):
+        if isinstance(raw_owner.get("name"), str):
+            owner_name = raw_owner["name"].strip()
+        if isinstance(raw_owner.get("email"), str):
+            owner_email = raw_owner["email"].strip()
+    raw_deps = item.get("depends_on")
+    deps: list[str] = []
+    if isinstance(raw_deps, list):
+        deps = [str(entry).strip() for entry in raw_deps if isinstance(entry, str) and entry.strip()]
+    elif isinstance(raw_deps, Mapping) and isinstance(raw_deps.get("nodes"), list):
+        deps = [str(entry).strip() for entry in raw_deps["nodes"] if isinstance(entry, str) and entry.strip()]
+    tags_list: list[str] = []
+    for source_map in (item, item.get("config") if isinstance(item.get("config"), Mapping) else {}):
+        raw_tags = source_map.get("tags")
+        if isinstance(raw_tags, str) and raw_tags.strip():
+            tags_list.append(raw_tags.strip())
+        elif isinstance(raw_tags, list):
+            tags_list.extend(t.strip() for t in raw_tags if isinstance(t, str) and t.strip())
+    return DbtExposure(
+        key=key,
+        name=str(item.get("name") or ""),
+        path=path,
+        row=row,
+        package=package,
+        label=item.get("label", "").strip() if isinstance(item.get("label"), str) else "",
+        type=item.get("type", "").strip() if isinstance(item.get("type"), str) else "",
+        owner=DbtExposureOwner(owner_name, owner_email),
+        description=item.get("description", "").strip() if isinstance(item.get("description"), str) else "",
+        url=item.get("url", "").strip() if isinstance(item.get("url"), str) else "",
+        maturity=item.get("maturity", "").strip() if isinstance(item.get("maturity"), str) else "",
+        depends_on=tuple(deps),
+        tags=tuple(dict.fromkeys(tags_list)),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DbtTest:
     key: str
@@ -635,7 +732,7 @@ class DbtIndex:
         self._texts = MappingProxyType(builder.texts)
         self.properties_paths = builder.properties_paths
         by_path = defaultdict(list)
-        refs, sources = defaultdict(lambda: defaultdict(list)), defaultdict(dict)
+        refs, sources, metrics = defaultdict(lambda: defaultdict(list)), defaultdict(dict), defaultdict(dict)
         for item in self.resources.values():
             for path in dict.fromkeys((item.path, item.properties_path)):
                 if path:
@@ -645,10 +742,14 @@ class DbtIndex:
             elif item.kind == "source":
                 owners = sources[item.source, item.name]
                 owners[item.package] = None if item.package in owners else item
+            elif item.kind == "metric":
+                owners = metrics[item.name]
+                owners[item.package] = None if item.package in owners else item
         self._by_path = {path: tuple(items) for path, items in by_path.items()}
         self._refs = {name: {pkg: self._ref_versions(items) for pkg, items in owners.items()}
                       for name, owners in refs.items()}
         self._sources = dict(sources)
+        self._metrics = dict(metrics)
         named = defaultdict(list)
         for item in self.resources.values():
             named[item.kind, item.package, item.name].append(item.key)
@@ -726,6 +827,27 @@ class DbtIndex:
         self.tests: Mapping[str, tuple[DbtTest, ...]] = MappingProxyType(
             {key: tuple(values) for key, values in tests.items()})
         self.unresolved = MappingProxyType({key: tuple(calls) for key, calls in unresolved.items()})
+        exposures: dict[str, DbtExposure] = {}
+        for key, raw_exp in builder.exposures.items():
+            if key not in self.resources:
+                continue
+            resolved_keys = up.get(key, ())
+            unresolved_deps: list[str] = []
+            for expr in raw_exp.depends_on:
+                parsed = _exposure_dep_call(expr)
+                if parsed is None:
+                    unresolved_deps.append(expr)
+                    continue
+                kind_c, args_c, kwargs_c = parsed
+                target = self.resolve(kind_c, args_c, kwargs_c, package=raw_exp.package or self.package)
+                if target is None:
+                    unresolved_deps.append(expr)
+            exposures[key] = replace(
+                raw_exp,
+                resolved_depends_on=resolved_keys,
+                unresolved_depends_on=tuple(unresolved_deps),
+            )
+        self.exposures: Mapping[str, DbtExposure] = MappingProxyType(exposures)
         self.warnings = tuple(builder.warnings)
         revisions = {path: file_revision(builder.texts[path]) for path in {p for p, _ in builder.warnings.values()}
                      if path in builder.texts}
@@ -770,6 +892,14 @@ class DbtIndex:
         owner = self.package if package is None else package
         if kind == "source" and len(args) == 2 and not kwargs:
             candidates = self._sources.get(tuple(args), {})
+            for namespace in dict.fromkeys((self.package, owner)):
+                if namespace in candidates:
+                    return candidates[namespace]
+            return next(iter(candidates.values())) if len(candidates) == 1 else None
+        if kind == "metric" and len(args) in {1, 2} and not kwargs:
+            candidates = self._metrics.get(args[-1], {})
+            if len(args) == 2:
+                return candidates.get(args[0])
             for namespace in dict.fromkeys((self.package, owner)):
                 if namespace in candidates:
                     return candidates[namespace]
@@ -837,6 +967,7 @@ class _IndexBuilder:
         self.symbols: dict[tuple[str, str], DbtResource | None] = {}
         self.symbol_columns: dict[str, int] = {}
         self.description_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
+        self.exposures: dict[str, DbtExposure] = {}
         self.named_inputs: dict[str, tuple] = {}
         self.measures: dict[str, list[str]] = defaultdict(list)
         self.variables: dict[str, tuple[int, str]] = {}
@@ -1112,14 +1243,14 @@ class _IndexBuilder:
                       set(root_kinds) | set(self.roots('function-paths', 'functions')))
         ignored = DbtIgnore(self.project, self.drafts, warn=self.warn)
         try:
-            paths = set(self.project.paths(ignore_directory=ignored.git_ignored))
+            paths = set(self.project.ai_paths(ignore_directory=ignored.git_ignored))
         except DbtError as exc:
             self.warn(str(exc))
             paths = set()
         if len(self.drafts) > _MAX_RESOURCES:
             self.warn("Too many dbt drafts; new draft-only files were omitted.")
         else:
-            paths.update(self.drafts)
+            paths.update(p for p in self.drafts if self.project.is_ai_readable(p))
         nested = {Path(p).parent for p in paths if p.endswith('/dbt_project.yml') and Path(p).as_posix() == p
                   and not Path(p).is_absolute() and '..' not in Path(p).parts}
         other_yaml = []
@@ -1417,8 +1548,11 @@ class _IndexBuilder:
 
         for item, mark in self.entries(data, node, 'exposures', path):
             if _resource_name(item.get('name')) and self.enabled(item, path):
-                self.add('exposure', item['name'], path, row=mark.start_mark.line if mark else 0,
-                         inputs=self.literal_inputs(item.get('depends_on', []), path), metadata=(item,))
+                row_no = mark.start_mark.line if mark else 0
+                key = self.add('exposure', item['name'], path, row=row_no,
+                               inputs=self.literal_inputs(item.get('depends_on', []), path), metadata=(item,))
+                if key:
+                    self.exposures[key] = _extract_exposure(key, item, path=path, row=row_no, package=self.package)
         for item, mark in self.entries(data, node, 'semantic_models', path):
             if not _resource_name(item.get('name')) or not self.enabled(item, path):
                 continue
@@ -1814,9 +1948,11 @@ class _IndexBuilder:
                 artifact_relation=art_relation,
                 artifact_revision=art_revision,
             )
-        for item, _ in external:
+        for item, node in external:
             self.resources[item.key] = item
             ids[item.key] = item.key
+            if item.kind == 'exposure':
+                self.exposures[item.key] = _extract_exposure(item.key, node, path='', row=0, package=item.package)
         edges = {}
         total_edges = 0
         for item, node in external:

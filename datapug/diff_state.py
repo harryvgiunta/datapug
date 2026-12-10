@@ -831,5 +831,23 @@ class DiffStateManager:
             self._publish_git_diff_ownership(clear_orphaned=True)
             self._load_and_publish_post_ai_overlay(transitioned=True)
 
+    def reconcile_external_change(self, *, drafts: dict[str, str] | None = None):
+        """Reconcile enclosing Git repo changes (branch switch, pull, git init, external edits)."""
+        with self._op_lock:
+            delta = self.shadow.reconcile_repository_state()
+            with self._lock:
+                self._mode_epoch += 1
+                self._path_epochs.clear()
+                if self.mode == DiffMode.BRANCH_COMPARE and not delta.is_real_git:
+                    self.comparison = None
+                    self.mode = DiffMode.GIT_DIFF
+                if delta.ai_review_reset or (self.mode == DiffMode.AI_REVIEW and not delta.ai_review_active):
+                    self.mode = DiffMode.GIT_DIFF
+                    self._ai_locked_paths = frozenset()
+                    self._external_warnings.clear()
+                    self._orphaned_review = None
+            self.refresh(drafts=drafts)
+            return delta
+
     def cleanup(self) -> None:
         self.shadow.cleanup_temp_files()

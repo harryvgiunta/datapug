@@ -23,7 +23,7 @@ from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 
-from datapug.dbt_lineage import ColumnTrace, LineageGraph, compact_type, layer_badge
+from datapug.dbt_lineage import ColumnTrace, GraphSelectionScope, LineageGraph, compact_type, layer_badge
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
@@ -256,7 +256,8 @@ class DagView(Widget, can_focus=True):
                          'dag-trace', 'dag-trace-edge',
                          'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
                          'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted',
-                         'dag-run-fail', 'dag-ai-pending', 'dag-branch-diff'}
+                         'dag-run-fail', 'dag-ai-pending', 'dag-branch-diff',
+                         'dag-multi-select', 'dag-scope-selected', 'dag-scope-excluded', 'dag-scope-indirect'}
     DEFAULT_CSS = """
     DagView { height: 1fr; min-height: 3; background: $surface; }
     DagView .dag-card { color: $text; background: $surface; }
@@ -282,6 +283,10 @@ class DagView(Widget, can_focus=True):
     DagView .dag-run-fail { color: #ef4444; text-style: bold; }
     DagView .dag-ai-pending { color: #38bdf8; text-style: bold; }
     DagView .dag-branch-diff { color: #a78bfa; text-style: bold; }
+    DagView .dag-multi-select { color: #38bdf8; text-style: bold; }
+    DagView .dag-scope-selected { color: #22c55e; text-style: bold; }
+    DagView .dag-scope-excluded { color: #f87171; text-style: strike; }
+    DagView .dag-scope-indirect { color: #fbbf24; text-style: bold; }
     DagView:light .dag-ai-pending { color: #0284c7; text-style: bold; }
     DagView:light .dag-branch-diff { color: #7c3aed; text-style: bold; }
     """
@@ -298,6 +303,7 @@ class DagView(Widget, can_focus=True):
         Binding('minus', 'zoom(0.833333333333)', 'Zoom out', show=False, id='lineage_zoom_out'),
         Binding('0', 'reset', 'Reset', id='lineage_zoom_reset'), Binding('f', 'fit', 'Fit', id='lineage_fit'),
         Binding('c', 'columns', 'Columns', id='lineage_columns'), Binding('t', 'trace', 'Trace', id='lineage_trace'),
+        Binding('space', 'toggle_select', 'Multi-select', id='lineage_toggle_select'),
         Binding('escape', 'clear_trace', 'Clear trace / close lineage', id='lineage_escape'),
         Binding('slash', 'search', 'Search', id='lineage_search'),
         Binding('enter', 'open(False)', 'Open', id='lineage_open'),
@@ -460,6 +466,10 @@ class DagView(Widget, can_focus=True):
         if self.canvas.graph and self.canvas.focused_key:
             self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu', anchor))
 
+    def action_toggle_select(self) -> None:
+        if self.canvas.graph and self.canvas.focused_key:
+            self.canvas.toggle_multi_select(self.canvas.focused_key)
+
     def action_close(self) -> None:
         self.canvas.action_close()
 
@@ -566,11 +576,25 @@ class DagView(Widget, can_focus=True):
             node_badges = self.canvas.model_badges.for_node(
                 key, node_path=node.path, kind=node.kind, name=node.display_name,
             )
-            if node_badges.failed:
-                fail_line = 'Last run: FAILED' + (f' · {node_badges.fail_reason}' if node_badges.fail_reason else '')
-                detail += f'\n{fail_line}'
+            if node_badges.failed or node_badges.run_status or node_badges.upstream_failed_by:
+                for tip_line in node_badges.tooltip_lines():
+                    if tip_line.startswith(("Last run:", "Upstream failed:", "Source freshness:")):
+                        detail += f'\n{tip_line}'
             if node_badges.ai_pending:
                 detail += '\nPending AI review edits'
+            node_ev = self.canvas.graph.node_evidence.get(key)
+            if node_ev is not None:
+                ev_line = 'Evidence: ' + ', '.join(node_ev.sources)
+                if not node_ev.complete and node_ev.reasons:
+                    ev_line += f' · {node_ev.reasons[-1]}'
+                detail += f'\n{ev_line}'
+            if self.canvas.influence_mode:
+                infs = self.canvas.graph.row_influences.get(key, ())
+                if infs:
+                    detail += '\nRow/Filter Influence (separate from value origins):'
+                    for inf in infs[:6]:
+                        flag = ' [FANOUT]' if inf.fanout_risk else ''
+                        detail += f'\n  [{inf.kind.upper()}]{flag} {inf.detail}'
             if impact is not None and impact.status != NodeDiffStatus.UNCHANGED:
                 status_text = impact.status.value.replace('_', ' ').title()
                 if impact.file_diff is not None and not impact.file_diff.binary:
@@ -583,7 +607,16 @@ class DagView(Widget, can_focus=True):
                 detail += f'\nBranch compare ({node_badges.branch_label or "refs"}): {node_badges.branch_status}'
             elif node_badges.git_status:
                 detail += f'\nGit diff ({node_badges.git_baseline or "HEAD"}): {node_badges.git_status}'
-            detail += '\nDouble-click to show · Drag to move · Ctrl+click to open · ⋮ or right-click for menu'
+            if key in self.canvas.multi_selected:
+                detail += '\nMulti-selected (Space / Shift+click to toggle)'
+            if (scope := self.canvas.execution_scope) is not None:
+                if key in scope.indirect_test_keys:
+                    detail += f'\ndbt ls ({scope.verb}): Indirectly selected test'
+                elif key in scope.selected_keys:
+                    detail += f'\ndbt ls ({scope.verb}): Selected for execution'
+                elif key in scope.excluded_keys:
+                    detail += f'\ndbt ls ({scope.verb}): Excluded by --exclude'
+            detail += '\nDouble-click to show · Drag to move · Ctrl+click to open · Shift+click select · ⋮ or right-click for menu'
             self.tooltip = Content(detail)
         else:
             self.tooltip = None
@@ -621,6 +654,8 @@ class DagView(Widget, can_focus=True):
                 self.action_menu((event.screen_x, event.screen_y))
             elif event.button == 1 and event.ctrl:
                 self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
+            elif event.button == 1 and event.shift:
+                self.canvas.toggle_multi_select(key)
             elif show:
                 self.canvas.post_message(LineageCanvas.ActionRequested(key, 'show'))
             elif event.button == 1 and column:
@@ -654,7 +689,9 @@ class DagView(Widget, can_focus=True):
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
         frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
-                     self.canvas._layout_revision, id(self.canvas.impact_report), self.canvas._badges_revision)
+                     self.canvas._layout_revision, id(self.canvas.impact_report), self.canvas._badges_revision,
+                     frozenset(self.canvas.multi_selected), id(self.canvas.execution_scope),
+                     self.canvas.influence_mode)
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
@@ -767,6 +804,13 @@ class DagView(Widget, can_focus=True):
                 visible = curve(points, route_style) or visible
             self.rendered_edges += int(visible)
 
+        edge_diff_map: dict[tuple[str, str], str] = {}
+        if self.canvas.impact_report is not None and self.canvas.impact_report.edge_diffs:
+            for ed in self.canvas.impact_report.edge_diffs:
+                edge_diff_map[(ed.source_key, ed.target_key)] = ed.status
+        added_edge_style = self.get_component_rich_style('dag-diff-added')
+        rewired_edge_style = self.get_component_rich_style('dag-diff-modified')
+
         for (source, target, cubics, traced), (left, top, edge_right, edge_bottom) in zip(
                 self.canvas._routes, self.canvas._route_bounds):
             if edge_right < self.camera_x or left >= right or edge_bottom < self.camera_y or top >= bottom:
@@ -776,6 +820,8 @@ class DagView(Widget, can_focus=True):
                     direct_routes.append((cubics, trace_edge_style))
                 else:
                     draw_route(cubics, edge_style)
+            elif (ed_status := edge_diff_map.get((source, target))) in {'added', 'rewired'}:
+                direct_routes.append((cubics, added_edge_style if ed_status == 'added' else rewired_edge_style))
             elif has_focus:
                 is_pred = source in ancestors and target in up_nodes
                 is_succ = source in down_nodes and target in descendants
@@ -849,6 +895,25 @@ class DagView(Widget, can_focus=True):
                     accent = fail_accent
                 elif diff_accent is None and ai_accent is not None:
                     accent = ai_accent
+            scope = self.canvas.execution_scope
+            in_multi = key in self.canvas.multi_selected
+            scope_role = ''
+            if scope is not None:
+                if key in scope.indirect_test_keys:
+                    scope_role = 'indirect'
+                elif key in scope.selected_keys:
+                    scope_role = 'selected'
+                elif key in scope.excluded_keys:
+                    scope_role = 'excluded'
+            if not muted:
+                if scope_role == 'indirect':
+                    accent = self.get_component_rich_style('dag-scope-indirect')
+                elif scope_role == 'excluded':
+                    accent = self.get_component_rich_style('dag-scope-excluded')
+                elif scope_role == 'selected' and fail_accent is None:
+                    accent = self.get_component_rich_style('dag-scope-selected')
+                elif in_multi and fail_accent is None and diff_accent is None:
+                    accent = self.get_component_rich_style('dag-multi-select')
             if muted:
                 accent = style
             if key == self.canvas.focused_key:
@@ -856,8 +921,28 @@ class DagView(Widget, can_focus=True):
             for row in range(max(0, y), min(height, y + h)):
                 text(x, row, ' ' * w, style, w)
             prefix_tokens: list[str] = []
+            if in_multi:
+                prefix_tokens.append('[SEL]')
+            if scope_role == 'indirect':
+                prefix_tokens.append('[IND-T]')
+            elif scope_role == 'selected':
+                prefix_tokens.append('[EXEC]')
+            elif scope_role == 'excluded':
+                prefix_tokens.append('[EXCL]')
             if node_badges.failed:
                 prefix_tokens.append('[FAIL]')
+            elif node_badges.run_status == 'stale_pass':
+                prefix_tokens.append('[PASS·STALE]')
+            if not node_badges.failed and node_badges.upstream_failed_by:
+                prefix_tokens.append('[UP-FAIL]')
+            if self.canvas.influence_mode:
+                infs = graph.row_influences.get(key, ())
+                if any(inf.fanout_risk for inf in infs):
+                    prefix_tokens.append('[FANOUT]')
+                if any(inf.kind == 'filter' for inf in infs):
+                    prefix_tokens.append('[FILT]')
+                if any(inf.kind == 'aggregation' for inf in infs):
+                    prefix_tokens.append('[GRAIN]')
             if node_badges.ai_pending:
                 prefix_tokens.append('[AI]')
             if impact is not None and impact.badge:
@@ -905,8 +990,26 @@ class DagView(Widget, can_focus=True):
                 text(x, y, top_bar, accent, w)
             else:
                 border_tags: list[tuple[str, Style]] = []
+                if in_multi:
+                    border_tags.append(('SEL', self.get_component_rich_style('dag-multi-select')))
+                if scope_role == 'indirect':
+                    border_tags.append(('IND-T', self.get_component_rich_style('dag-scope-indirect')))
+                elif scope_role == 'selected':
+                    border_tags.append(('EXEC', self.get_component_rich_style('dag-scope-selected')))
+                elif scope_role == 'excluded':
+                    border_tags.append(('EXCL', self.get_component_rich_style('dag-scope-excluded')))
                 if node_badges.failed:
                     border_tags.append(('FAIL', fail_accent or accent))
+                elif node_badges.run_status == 'stale_pass':
+                    border_tags.append(('STALE', self.get_component_rich_style('dag-diff-modified')))
+                if not node_badges.failed and node_badges.upstream_failed_by:
+                    border_tags.append(('UP-FAIL', self.get_component_rich_style('dag-run-fail')))
+                if self.canvas.influence_mode:
+                    infs = graph.row_influences.get(key, ())
+                    if any(inf.fanout_risk for inf in infs):
+                        border_tags.append(('FANOUT', self.get_component_rich_style('dag-diff-deleted')))
+                    elif any(inf.kind in {'filter', 'aggregation'} for inf in infs):
+                        border_tags.append(('INFL', self.get_component_rich_style('dag-diff-modified')))
                 if node_badges.ai_pending:
                     border_tags.append(('AI', ai_accent or accent))
                 status_tag = {
@@ -1000,6 +1103,19 @@ class DagView(Widget, can_focus=True):
                     muted_style = self.get_component_rich_style('dag-muted')
                     text(x + 2, y + 1, _ellipsis('(no columns)', available), muted_style, available)
         self.rendered_nodes = tuple(rendered)
+        # Render historical deleted nodes from active diff overlay as muted red banners at bottom strip.
+        if (self.canvas.impact_report is not None and self.canvas.impact_report.deleted_nodes
+                and height >= 4 and width >= 24):
+            del_style = self.get_component_rich_style('dag-diff-deleted')
+            del_names = ', '.join(
+                f"{dn.name} ({'manifest' if dn.baseline_source == 'manifest' else 'raw SQL'})"
+                for dn in self.canvas.impact_report.deleted_nodes[:4]
+            )
+            extra = len(self.canvas.impact_report.deleted_nodes) - 4
+            if extra > 0:
+                del_names += f' (+{extra} more)'
+            banner = _ellipsis(f' [DEL · historical] {del_names} ', width)
+            text(0, height - 1, banner, del_style, width)
         result = []
         for row_chars, row_styles in zip(chars, styles):
             segments = []
@@ -1019,7 +1135,7 @@ class LineageCanvas(Vertical):
     DEFAULT_CSS = """
     LineageCanvas { height: 1fr; min-width: 0; }
     #lineage-toolbar { height: 3; overflow-x: auto; }
-    #lineage-selector { width: 24; min-width: 16; }
+    #lineage-selector { width: 18; min-width: 14; }
     #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
     #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
     #lineage-selector-results { height: auto; max-height: 8; }
@@ -1101,15 +1217,19 @@ class LineageCanvas(Vertical):
         self.impact_report: LineageImpactReport | None = None
         self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
         self._badges_revision = 0
+        self.multi_selected: set[str] = set()
+        self.execution_scope: GraphSelectionScope | None = None
+        self.influence_mode: bool = False
         self.view = DagView(self)
         self.hops = _HopBar(self)
 
     def compose(self) -> ComposeResult:
         with HorizontalScroll(id='lineage-toolbar'):
             yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
-            for name, label in [('tests', 'Tests Off'), ('sources', 'Sources On'),
-                                ('exposures', 'Exposures On'), ('columns', 'Columns Off'),
+            for name, label in [('tests', 'Tests'), ('sources', 'Sources✓'),
+                                ('exposures', 'Exposures✓'), ('columns', 'Columns'),
                                 ('fit', 'Fit View'), ('actions', 'Actions'),
+                                ('scope', 'Scope'), ('influence', 'Influence'),
                                 ('compare', 'Compare')]:
                 yield Button(label, id='lineage-' + name, compact=True)
             yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
@@ -1151,7 +1271,11 @@ class LineageCanvas(Vertical):
         if not self.is_mounted:
             return
         for name in ('tests', 'sources', 'exposures', 'columns'):
-            self.query_one('#lineage-' + name, Button).label = f'{name.title()} {"On" if getattr(self, name) else "Off"}'
+            btn = self.query_one('#lineage-' + name, Button)
+            active = bool(getattr(self, name))
+            btn.label = f'{name.title()}✓' if active else name.title()
+        inf_btn = self.query_one('#lineage-influence', Button)
+        inf_btn.label = 'Influence✓' if self.influence_mode else 'Influence'
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
             if control.id in {'lineage-close', 'lineage-compare'}:
                 control.disabled = False
@@ -1172,6 +1296,35 @@ class LineageCanvas(Vertical):
             self.model_badges = badges
             self._badges_revision += 1
             self.view.invalidate()
+
+    def toggle_multi_select(self, key: str) -> bool:
+        if not self.graph or (key not in self.graph.nodes and key not in self.graph.test_nodes):
+            return False
+        if key in self.multi_selected:
+            self.multi_selected.remove(key)
+            selected = False
+        else:
+            self.multi_selected.add(key)
+            selected = True
+        self.view.invalidate()
+        self.update_status()
+        return selected
+
+    def clear_multi_select(self) -> None:
+        if self.multi_selected:
+            self.multi_selected.clear()
+            self.view.invalidate()
+            self.update_status()
+
+    def set_execution_scope(self, scope: GraphSelectionScope | None) -> None:
+        self.execution_scope = scope
+        if scope is not None and self.graph is not None:
+            reveal = (scope.selected_keys | scope.excluded_keys | scope.indirect_test_keys) - self.visible_keys
+            if reveal:
+                self._revealed.update(k for k in reveal if k in self.graph.nodes or k in self.graph.test_nodes)
+                self._rebuild()
+        self.view.invalidate()
+        self.update_status()
 
     def _sync_diff_badge(self) -> None:
         if not self.is_mounted:
@@ -1210,10 +1363,22 @@ class LineageCanvas(Vertical):
         elif not self.graph:
             status.update('No lineage graph · open an indexed resource · Esc/Ctrl+W close')
         else:
+            sel_part = f'{len(self.multi_selected)} selected · ' if self.multi_selected else ''
+            scope_part = ''
+            if self.execution_scope is not None:
+                sc = self.execution_scope
+                scope_part = (
+                    f'dbt ls ({sc.verb}): {sc.total_selected} sel'
+                    + (f', {len(sc.excluded_unique_ids)} excl' if sc.excluded_unique_ids else '')
+                    + (f', {len(sc.indirect_test_ids)} ind-tests' if sc.indirect_test_ids else '')
+                    + ' · '
+                )
+            infl_part = 'Influence ON (joins/filters/grain — separate from value origins) · ' if self.influence_mode else ''
             status.update(f'{len(self.visible_keys)} nodes · {round(self.view.zoom * 100)}% · '
+                          + sel_part + scope_part + infl_part
                           + ('Partial column evidence · ' if self.graph.limited else '')
                           + ('Overview limited to readable scale; / search · ' if self.view.zoom <= 0.15 else '')
-                          + 'Ctrl+click open · drag boxes · m/⋮ menu · c columns · t trace · / search · Esc close')
+                          + 'Ctrl+click open · Space select · drag boxes · m/⋮ menu · c columns · t trace · / search · Esc close')
 
     def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
         previous = self.graph
@@ -1227,6 +1392,8 @@ class LineageCanvas(Vertical):
             del self._box_offsets[removed]
         self._revealed.intersection_update(available)
         self.expanded.intersection_update(available)
+        self.multi_selected.intersection_update(available)
+        self.execution_scope = None
         if previous is None:
             self.selector = 'All'
             self.focused_key = focus if focus in available else next(iter(graph.roots), next(iter(graph.nodes), ''))
@@ -1342,6 +1509,8 @@ class LineageCanvas(Vertical):
         self.visible_keys = self.effective_expanded = frozenset()
         self.expanded.clear()
         self._revealed.clear()
+        self.multi_selected.clear()
+        self.execution_scope = None
         self._box_offsets.clear()
         self._routes.clear()
         self._route_ports.clear()
@@ -1654,15 +1823,21 @@ class LineageCanvas(Vertical):
             event.stop()
             self.action_close()
             return
-        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git'}:
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git', 'scope'}:
             event.stop()
-            action = 'compare' if name == 'compare-switch' else name
+            action = 'compare' if name == 'compare-switch' else 'execution-scope' if name == 'scope' else name
             self.post_message(self.ActionRequested(self.focused_key, action))
             return
-        if name not in {'tests', 'sources', 'exposures', 'columns', 'fit', 'actions', 'hop-prev', 'hop-next'}:
+        if name not in {'tests', 'sources', 'exposures', 'columns', 'influence', 'fit', 'actions', 'hop-prev', 'hop-next'}:
             return
         event.stop()
         if not self.graph:
+            return
+        if name == 'influence':
+            self.influence_mode = not self.influence_mode
+            self.view.invalidate()
+            self._sync_controls()
+            self.focus_view()
             return
         if name in {'tests', 'sources', 'exposures'}:
             old = getattr(self, name)

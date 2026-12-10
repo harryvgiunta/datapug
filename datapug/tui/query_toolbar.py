@@ -103,11 +103,29 @@ class WorkspaceSelectOverlay(SelectOverlay):
 class DbtModelRun(Select[str]):
     """One-shot model commands, distinct from the persistent Run mode."""
 
-    COMMANDS: dict[DbtModelCommand, str] = {**MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model"}
+    COMMANDS: dict[DbtModelCommand, str] = {
+        **MODEL_RUN_SCOPES,
+        "build": "Build model and tests",
+        "test": "Test model",
+    }
 
     def __init__(self) -> None:
-        super().__init__([*((label, command) for command, label in self.COMMANDS.items()), ("Custom selection…", "selection")],
-                         prompt="Run Model", compact=True, id="dbt-model-run", tooltip="Run a model scope, build, test, or custom selection")
+        super().__init__(
+            [
+                *((label, command) for command, label in self.COMMANDS.items()),
+                ("Run model (--full-refresh)…", "run-full-refresh"),
+                ("Build model (--full-refresh)…", "build-full-refresh"),
+                ("dbt seed", "seed"),
+                ("dbt snapshot", "snapshot"),
+                ("dbt source freshness", "source-freshness"),
+                ("dbt run-operation…", "run-operation"),
+                ("Custom selection…", "selection"),
+            ],
+            prompt="Run Model",
+            compact=True,
+            id="dbt-model-run",
+            tooltip="Run a model scope, full refresh, seed, snapshot, source freshness, run-operation, or custom selection",
+        )
 
     def compose(self) -> ComposeResult:
         yield SelectCurrent(self.prompt)
