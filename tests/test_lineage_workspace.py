@@ -139,10 +139,12 @@ async def test_graph_revokes_on_project_disable_and_preview_opens_native_query(t
         assert not app.session.history and d1_harness.requests == requests
         await pilot.press('alt+l')
         await feedback_ready(app, pilot)
+        app.lineage.canvas.move_node(source.key, 10, 5)
         assert app.set_dbt_enabled(False)
         await pilot.pause()
         assert app.lineage.graph is None and not app.lineage.is_open
         assert not app.query_one(LineageCanvas).is_on_screen
+        assert not app.lineage.canvas._box_offsets
         app.lineage.open_node(source.key)
         app.lineage.perform(source.key, 'preview')
         assert app.editor.text == 'SELECT * FROM "raw"."orders" LIMIT 100'
@@ -225,13 +227,86 @@ async def test_lazy_column_focus_retains_trace_and_camera_on_refresh(tmp_path, p
         assert app.lineage.selected == (key, 'id')
         assert key in app.lineage.graph.analyzed_keys
         assert {(app.lineage.graph.node(e.source_model).display_name, e.source_col) for e in app.lineage.trace.edges} == {('root', 'id')}
+        canvas.move_node(key, 8, -3)
+        moved_box = canvas.graph_layout.boxes[key]
         canvas.view.action_pan(3, 2)
         camera = canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom
         app.dbt_authoring.invalidate()
         await feedback_ready(app, pilot)
         assert (canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom) == camera
+        assert canvas.graph_layout.boxes[key] == moved_box
         assert app.lineage.selected == (key, 'id')
         assert not app.session.history
+
+
+@async_test
+async def test_tab_switches_preserve_dragged_layout_camera_focus_and_trace(tmp_path, d1_source, d1_harness):
+    from math import floor
+
+    root, _ = lineage_project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(180, 55)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/staging/stg_orders.sql')
+        staging_page = app._document_identity
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        mart_page = app._document_identity
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas, view = app.lineage.canvas, app.lineage.canvas.view
+        staging = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
+        assert staging != app.lineage.root
+        assert canvas.apply_selector('+fct_shutdown_scenarios+')
+        requests = list(d1_harness.requests)
+
+        def view_state():
+            trace = (canvas.trace.columns, frozenset(canvas.trace.edges)) if canvas.trace is not None else None
+            return (canvas.graph_layout.boxes, view.camera_x, view.camera_y, view.zoom,
+                    canvas.focused_key, canvas.selected_column, canvas.selector, trace)
+
+        for traced in (False, True):
+            canvas.focus_node(staging)
+            if traced:
+                canvas.show_trace(staging, 'id')
+            view.action_reset()
+            await feedback_ready(app, pilot)
+            box = canvas.graph_layout.boxes[staging]
+            row = 0.5 if staging in canvas.effective_expanded else 1.5
+            x, y = view.world_to_screen(box.x + 3, box.y + row)
+            start = floor(x), floor(y)
+            finish = start[0] + 5, start[1] + 2
+            await pilot.mouse_down(view, offset=start)
+            await pilot.hover(view, offset=finish)
+            await pilot.mouse_up(view, offset=finish)
+            await pilot.pause()
+            assert canvas.graph_layout.boxes[staging] != box
+            view.action_pan(3, 2)
+            view.zoom_at(0.85)
+            await pilot.pause()
+            before = view_state()
+
+            # Both the current SQL tab and another SQL page must leave the graph intact.
+            for another_page in (False, True):
+                if another_page:
+                    page = staging_page if app._document_identity != staging_page else mart_page
+                    tab = next(b for b in app.query('.pinned-page') if b.name == page)
+                    tab.scroll_visible(animate=False)
+                    await pilot.pause()
+                    assert await pilot.click(tab)
+                else:
+                    assert await pilot.click('#dbt-file-path')
+                await feedback_ready(app, pilot)
+                assert not canvas.is_on_screen
+                assert await pilot.click('#lineage-tab-open')
+                await feedback_ready(app, pilot)
+                assert canvas.is_on_screen and view.has_focus and view_state() == before
+                assert staging in view.rendered_nodes
+
+            # Clicking the already-active Lineage tab must not reset or recenter it either.
+            assert await pilot.click('#lineage-tab-open')
+            await pilot.pause()
+            assert view_state() == before
+        assert not app.session.history and d1_harness.requests == requests
 
 
 @async_test

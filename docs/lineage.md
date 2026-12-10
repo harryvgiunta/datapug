@@ -26,6 +26,8 @@ notes stay in **Problems**, reachable from the inspector's Problems button.
 Choose **Open Graph**, press **G** in the inspector, or **Alt+L** in the workspace.
 The **Lineage** editor tab keeps SQL drafts intact. Click the SQL tab to return;
 closing the graph does not close the SQL file.
+Switching SQL tabs and returning to Lineage keeps your dragged card positions,
+pan, zoom, focused node, and column trace for the current project and source.
 
 The graph flows left to right. The selector accepts `model`, `+model`, `model+`,
 `+model+`, bounded forms such as `2+model+1`, and `All`. These are literal names

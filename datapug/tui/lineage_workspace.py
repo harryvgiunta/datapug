@@ -543,8 +543,8 @@ class LineageWorkspace:
         ide.workspace_layout.show_editor()
         ide._sync_layout()
         if self.graph:
-            self.canvas.set_graph(self.graph, focus=self.root)
-            if self.selected:
+            self.canvas.set_graph(self.graph, focus=key or self.canvas.focused_key or self.root)
+            if self.selected and self.canvas.trace != self.trace:
                 self.canvas.show_trace(*self.selected, notify=False)
         ide.call_after_refresh(self.canvas.focus_view)
         ide.dbt_authoring.request()

@@ -265,14 +265,20 @@ async def test_cached_refresh_preserves_camera_scope_and_never_notifies(tmp_path
         await pilot.pause()
         canvas.apply_selector('+int_orders+')
         canvas.show_trace(key(graph.index, 'int_orders'), 'id')
+        moved_key = key(graph.index, 'int_orders')
+        canvas.move_node(moved_key, 7.5, -3.25)
+        moved_box = canvas.graph_layout.boxes[moved_key]
         await pilot.press('shift+right', 'minus')
         await pilot.pause()
         camera = canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom
         focused, traced = list(app.focus_events), list(app.trace_events)
+        canvas.set_graph(graph)
+        assert canvas.graph_layout.boxes[moved_key] == moved_box
         fresh = LineageGraph(graph.index, analyzed(graph.index), graph.roots, limited=True)
         canvas.set_graph(fresh)
         await pilot.pause()
         assert (canvas.view.camera_x, canvas.view.camera_y, canvas.view.zoom) == camera
+        assert canvas.graph_layout.boxes[moved_key] == moved_box
         assert canvas.selector == '+int_orders+'
         assert canvas.trace == fresh.trace(key(graph.index, 'int_orders'), 'id')
         assert app.focus_events == focused and app.trace_events == traced
@@ -776,7 +782,7 @@ async def test_ctrl_click_opens_node_and_menu_trigger_opens_node_menu(tmp_path):
 
 
 @async_test
-async def test_dragging_node_box_moves_box_reroutes_edges_and_resets_on_reload_or_selector(tmp_path):
+async def test_dragging_node_box_survives_refresh_and_resets_on_selector(tmp_path):
     graph = cached_graph(tmp_path)
     app = CanvasApp(graph)
     async with app.run_test(size=(180, 40)) as pilot:
@@ -821,10 +827,19 @@ async def test_dragging_node_box_moves_box_reroutes_edges_and_resets_on_reload_o
         assert canvas.graph_layout.boxes[int_orders] == original_box
         assert not canvas._box_offsets
 
-        # Dragging again and reloading the graph via set_graph also resets dragged positions.
+        # Publishing fresh metadata preserves a manually positioned card.
         canvas.move_node(int_orders, 12.0, -4.0)
-        assert canvas.graph_layout.boxes[int_orders].x == pytest.approx(original_box.x + 12.0)
+        moved_box = canvas.graph_layout.boxes[int_orders]
+        assert moved_box.x == pytest.approx(original_box.x + 12.0)
         fresh = LineageGraph(graph.index, analyzed(graph.index), graph.roots)
+        canvas.set_graph(fresh)
+        await pilot.pause()
+        assert canvas.graph_layout.boxes[int_orders] == moved_box
+        in_cubics = next(c for s, t, c, tr in canvas._routes if (s, t, tr) == (stg_orders, int_orders, False))
+        assert (in_cubics[-1].x3, in_cubics[-1].y3) == pytest.approx((moved_box.x, moved_box.y + 1.5))
+
+        # A real workspace reset must not leak offsets into a new graph with the same keys.
+        canvas.clear()
         canvas.set_graph(fresh)
         await pilot.pause()
         assert canvas.graph_layout.boxes[int_orders] == original_box

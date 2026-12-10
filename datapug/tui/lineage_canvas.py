@@ -1117,9 +1117,14 @@ class LineageCanvas(Vertical):
 
     def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
         previous = self.graph
+        if previous is graph:
+            if focus and focus != self.focused_key:
+                self.focus_node(focus, center=False, notify=False)
+            return
         self.graph = graph
-        self._box_offsets.clear()
         available = graph.nodes.keys() | graph.test_nodes.keys()
+        for removed in self._box_offsets.keys() - available:
+            del self._box_offsets[removed]
         self._revealed.intersection_update(available)
         self.expanded.intersection_update(available)
         if previous is None:
