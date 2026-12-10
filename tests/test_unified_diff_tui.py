@@ -387,6 +387,8 @@ def test_manual_edit_automatically_marks_model_in_lineage_and_shows_git_diffs_in
             assert isinstance(app.screen, DbtBuildSelectorScreen)
             await pilot.press('escape')
             assert not app._modal_open() and popup.display and app.lineage.visible
+            assert await pilot.click('#lineage-dag', offset=(0, 0))
+            assert app.lineage.canvas.view.has_focus and popup.display and app.lineage.code_popup.display
             await pilot.press('escape')
             assert not popup.display and app.lineage.code_popup.display and show_viewer.has_focus
             await pilot.press('escape')

@@ -629,11 +629,20 @@ async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_p
                 assert app._dbt_file['path'] == 'models/marts/fct_shutdown_scenarios.sql'
                 assert app.editor.text == sql and app.lineage.visible
                 assert 'Show diffs' in app.export_screenshot().replace('&#160;', ' ')
+                if not expanded and target == model:
+                    # A floating Show must still own Escape when the graph has focus.
+                    assert await pilot.click('#lineage-dag', offset=(0, 0))
+                    assert canvas.view.has_focus and popup.display
                 await pilot.press('escape')
                 assert not popup.display and app.lineage.visible and canvas.view.has_focus
                 if canvas.trace is not None:
                     await pilot.press('escape')
                     assert canvas.trace is None and app.lineage.visible
+                if not expanded:
+                    await pilot.press('escape')
+                    assert not app.lineage.visible and not app.lineage.is_open and app.editor.has_focus
+                    await pilot.press('alt+l')
+                    await feedback_ready(app, pilot)
 
         # Both keyboard menus and forms unwind without closing their parent graph.
         canvas.focus_node(model)

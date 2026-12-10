@@ -193,7 +193,7 @@ class IdeScreen(Screen):
         Binding("tab", "noop", "Tab", show=False),
         Binding("shift+tab", "previous_field", "Shift Tab", show=False),
         Binding("ctrl+c,super+c", "screen.copy_text", "Copy selected text", show=False),
-        Binding("escape", "dismiss_completion_ai", "Cancel inline AI suggestion", show=False, priority=True),
+        Binding("escape", "dismiss_transient", "Dismiss popup", show=False, priority=True),
     ]
 
     @property
@@ -215,7 +215,17 @@ class IdeScreen(Screen):
         return (self.app.query_one(QueryToolbar).has_focus_within or self.app.query_one("#document-header").has_focus_within
                 or self.app.query_one(AssistantSlot).has_focus_within)
 
-    def action_dismiss_completion_ai(self) -> None:
+    def action_dismiss_transient(self) -> None:
+        lineage = self._ide.lineage
+        if lineage.visible:
+            # Floating windows own Escape even before their deferred focus lands,
+            # or after a mouse click puts focus back on the graph underneath.
+            if lineage.diff_popup.display:
+                lineage.close_diff_popup()
+                return
+            if lineage.code_popup.display:
+                lineage.close_show()
+                return
         editor = self.focused
         if isinstance(editor, QueryTextArea) and editor.dismiss_feedback_hover():
             return
