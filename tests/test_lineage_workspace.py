@@ -81,6 +81,8 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         canvas = app.query_one(LineageCanvas)
         assert canvas.is_on_screen and canvas.has_focus_within
         assert app.query_one('#lineage-tab').is_on_screen and not app.editor.is_on_screen
+        assert canvas.view.horizontal_scrollbar.is_on_screen
+        assert canvas.view.vertical_scrollbar.is_on_screen
         assert app.editor.text == sql
         await pilot.press('f5', 'ctrl+enter', 'ctrl+k')
         assert not app.session.history and d1_harness.requests == requests

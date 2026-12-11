@@ -199,8 +199,8 @@ async def test_search_centers_all_node_match_outside_selector(tmp_path):
         assert not canvas.query_one('#lineage-search').display
         box = canvas.graph_layout.boxes[target]
         x, y = canvas.view.world_to_screen(box.x + box.width / 2, box.y + box.height / 2)
-        assert x == pytest.approx(canvas.view.size.width / 2)
-        assert y == pytest.approx(canvas.view.size.height / 2)
+        assert x == pytest.approx(canvas.view.scrollable_content_region.width / 2)
+        assert y == pytest.approx(canvas.view.scrollable_content_region.height / 2)
         await pilot.press('slash', 'escape')
         assert canvas.view.has_focus
 
@@ -304,6 +304,8 @@ async def test_clear_revokes_search_trace_and_stale_actions(tmp_path):
         await pilot.press('enter', 'shift+enter', 'shift+f10', 't', 'c', 'slash')
         assert (len(app.open_events), len(app.action_events)) == before
         assert all(not canvas.view.render_line(y).text.strip() for y in range(canvas.view.size.height))
+        assert canvas.view.max_scroll_x == canvas.view.max_scroll_y == 0
+        assert canvas.view.scroll_x == canvas.view.scroll_y == 0
 
 
 @async_test
@@ -316,10 +318,11 @@ async def test_pan_zoom_fit_and_mouse_anchor(tmp_path):
         original = view.camera_x, view.camera_y
         await pilot.press('shift+right', 'shift+down')
         assert view.camera_x > original[0] and view.camera_y > original[1]
-        center = view.screen_to_world(view.size.width / 2, view.size.height / 2)
+        size = view.scrollable_content_region.size
+        center = view.screen_to_world(size.width / 2, size.height / 2)
         await pilot.press('plus')
         assert view.zoom > 1
-        assert view.screen_to_world(view.size.width / 2, view.size.height / 2) == pytest.approx(center)
+        assert view.screen_to_world(size.width / 2, size.height / 2) == pytest.approx(center)
         anchor = view.screen_to_world(17, 6)
         view.post_message(events.MouseScrollUp(view, 17, 6, 0, 0, 0, False, False, True))
         await pilot.pause()
@@ -336,8 +339,8 @@ async def test_pan_zoom_fit_and_mouse_anchor(tmp_path):
         assert view.zoom == 1
         await pilot.press('f')
         assert 0.15 <= view.zoom <= 1
-        assert canvas.graph_layout.width * view.zoom <= view.size.width
-        assert canvas.graph_layout.height * view.zoom <= view.size.height
+        assert canvas.graph_layout.width * view.zoom <= size.width
+        assert canvas.graph_layout.height * view.zoom <= size.height
 
 
 @async_test
@@ -384,11 +387,12 @@ async def test_large_graph_culls_offscreen_cards_and_keeps_search_usable(tmp_pat
         canvas, view = app.canvas, app.canvas.view
         await pilot.pause()
         assert len(canvas.visible_keys) == 181
-        strips = [view.render_line(y) for y in range(view.size.height)]
+        size = view.scrollable_content_region.size
+        strips = [view.render_line(y) for y in range(size.height)]
         assert canvas.focused_key in view.rendered_nodes
         assert len(view.rendered_nodes) < 15
-        assert all(strip.cell_length == view.size.width for strip in strips)
-        assert len(view._frame) == view.size.height
+        assert all(strip.cell_length == size.width for strip in strips)
+        assert len(view._frame) == size.height
         assert len(list(canvas.query(DagView))) == 1
         await pilot.press('f')
         assert view.zoom >= 0.15
@@ -844,3 +848,73 @@ async def test_dragging_node_box_survives_refresh_and_resets_on_selector(tmp_pat
         await pilot.pause()
         assert canvas.graph_layout.boxes[int_orders] == original_box
         assert not canvas._box_offsets
+
+
+@async_test
+async def test_scrollbars_drag_and_page_without_losing_the_graph(tmp_path):
+    app = CanvasApp(cached_graph(tmp_path))
+    async with app.run_test(size=(100, 26)) as pilot:
+        canvas, view = app.canvas, app.canvas.view
+        await pilot.pause()
+        horizontal, vertical = view.horizontal_scrollbar, view.vertical_scrollbar
+        assert horizontal.is_on_screen and vertical.is_on_screen
+        view.scroll_to(0, 0, animate=False)
+        await pilot.pause()
+        start = view.camera_x, view.camera_y
+        for bar, end in ((horizontal, (horizontal.size.width - 1, 0)),
+                         (vertical, (0, vertical.size.height - 1))):
+            await pilot.mouse_down(bar, offset=(0, 0))
+            assert app.mouse_captured is bar
+            await pilot.hover(bar, offset=end)
+            await pilot.mouse_up(bar, offset=end)
+            await pilot.wait_for_scheduled_animations()
+        assert view.camera_x > start[0] and view.camera_y > start[1]
+        assert view.scroll_x == view.max_scroll_x and view.scroll_y == view.max_scroll_y
+        assert view.has_focus and not app.open_events and not app.action_events
+
+        # Neither keyboard/wheel pan nor a background drag can escape the scroll range.
+        edge = view.camera_x, view.camera_y
+        view.action_pan(1_000_000, 1_000_000)
+        assert (view.camera_x, view.camera_y) == edge
+        await pilot.click(horizontal, offset=(0, 0))
+        await pilot.wait_for_scheduled_animations()
+        await pilot.click(vertical, offset=(0, 0))
+        await pilot.wait_for_scheduled_animations()
+        assert view.camera_x < edge[0] and view.camera_y < edge[1]
+        view.action_pan(-1_000_000, -1_000_000)
+        assert view.scroll_x == view.scroll_y == 0
+        edge = view.camera_x, view.camera_y
+        view.action_pan(-1_000_000, -1_000_000)
+        assert (view.camera_x, view.camera_y) == edge
+        await pilot.press('f')
+        assert set(view.rendered_nodes) == canvas.visible_keys
+
+
+@async_test
+async def test_scroll_range_tracks_moved_nodes_zoom_resize_and_filtered_graph(tmp_path):
+    app = CanvasApp(cached_graph(tmp_path))
+    async with app.run_test(size=(120, 30)) as pilot:
+        canvas, view = app.canvas, app.canvas.view
+        await pilot.pause()
+        key = canvas.focused_key
+        original_range = view.max_scroll_x, view.max_scroll_y
+        canvas.move_node(key, -400, -200)
+        view.center_node(key)
+        await pilot.pause()
+        assert view.max_scroll_x > original_range[0] and view.max_scroll_y > original_range[1]
+        assert key in view.rendered_nodes
+        before_zoom = view.max_scroll_x, view.max_scroll_y
+        await pilot.press('plus')
+        assert view.max_scroll_x > before_zoom[0] and view.max_scroll_y > before_zoom[1]
+        await pilot.resize_terminal(80, 22)
+        await pilot.press('0')
+        assert key in view.rendered_nodes
+        size = view.scrollable_content_region.size
+        assert view.horizontal_scrollbar.window_size == size.width
+        assert view.vertical_scrollbar.window_size == size.height
+        assert len(view._frame) == size.height
+        assert all(strip.cell_length == size.width for strip in view._frame)
+        assert canvas.apply_selector('stg_orders')
+        await pilot.pause()
+        assert key in view.rendered_nodes
+        assert view.max_scroll_x < original_range[0] and view.max_scroll_y < original_range[1]

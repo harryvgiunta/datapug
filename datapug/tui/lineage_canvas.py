@@ -5,7 +5,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
-from math import floor
+from math import ceil, floor
 import re
 from types import MappingProxyType
 
@@ -18,7 +18,9 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.content import Content
+from textual.geometry import Size
 from textual.message import Message
+from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
@@ -250,7 +252,7 @@ class _HopBar(Widget, can_focus=True):
                     break
 
 
-class DagView(Widget, can_focus=True):
+class DagView(ScrollView, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
@@ -259,7 +261,10 @@ class DagView(Widget, can_focus=True):
                          'dag-run-fail', 'dag-ai-pending', 'dag-branch-diff',
                          'dag-multi-select', 'dag-scope-selected', 'dag-scope-excluded', 'dag-scope-indirect'}
     DEFAULT_CSS = """
-    DagView { height: 1fr; min-height: 3; background: $surface; }
+    DagView {
+        height: 1fr; min-height: 3; background: $surface;
+        overflow: scroll scroll; scrollbar-size: 1 1;
+    }
     DagView .dag-card { color: $text; background: $surface; }
     DagView .dag-focus { color: $primary; text-style: bold; }
     DagView .dag-muted { color: $text-muted 32%; text-style: dim; }
@@ -317,6 +322,10 @@ class DagView(Widget, can_focus=True):
         self.zoom = 1.0
         self.camera_x = 0.0
         self.camera_y = 0.0
+        self._scroll_origin = (0.0, 0.0)
+        self._syncing_camera = False
+        self._bounds_revision = -1
+        self._graph_bounds: tuple[float, float, float, float] | None = None
         self._frame: list[Strip] = []
         self._frame_key: tuple = ()
         self._adj_cache: tuple[int, dict[str, list[str]], dict[str, list[str]]] | None = None
@@ -329,8 +338,65 @@ class DagView(Widget, can_focus=True):
         self.rendered_edges = 0
 
     def invalidate(self) -> None:
+        self._sync_camera_scroll()
         self._frame_key = ()
         self.refresh()
+
+    def _sync_camera_scroll(self) -> None:
+        viewport = self.scrollable_content_region.size
+        if not self.is_mounted or not viewport:
+            return
+        if self._bounds_revision != self.canvas._layout_revision:
+            self._bounds_revision = self.canvas._layout_revision
+            layout = self.canvas.graph_layout
+            self._graph_bounds = None
+            if layout and layout.boxes:
+                left = min(box.x for box in layout.boxes.values())
+                top = min(box.y for box in layout.boxes.values())
+                right = max(box.x + box.width for box in layout.boxes.values())
+                bottom = max(box.y + box.height for box in layout.boxes.values())
+                for x1, y1, x2, y2 in self.canvas._route_bounds:
+                    left, top = min(left, x1), min(top, y1)
+                    right, bottom = max(right, x2), max(bottom, y2)
+                self._graph_bounds = left - 2, top - 2, right + 2, bottom + 2
+        self._syncing_camera = True
+        try:
+            if self._graph_bounds is None:
+                self._scroll_origin = (0.0, 0.0)
+                self.virtual_size = viewport
+            else:
+                left, top, right, bottom = self._graph_bounds
+                # Half a viewport of padding lets edge nodes be centered without
+                # allowing the camera to drift indefinitely into empty space.
+                self._scroll_origin = (left - viewport.width / (2 * self.zoom),
+                                       top - viewport.height / (2 * self.zoom))
+                self.virtual_size = Size(ceil((right - left) * self.zoom) + viewport.width,
+                                         ceil((bottom - top) * self.zoom) + viewport.height)
+            self._scroll_update(self.virtual_size)
+            x, y = self._scroll_origin
+            self.camera_x = min(max(self.camera_x, x), x + self.max_scroll_x / self.zoom)
+            self.camera_y = min(max(self.camera_y, y), y + self.max_scroll_y / self.zoom)
+            self.scroll_to((self.camera_x - x) * self.zoom, (self.camera_y - y) * self.zoom,
+                           animate=False)
+        finally:
+            self._syncing_camera = False
+
+    def watch_scroll_x(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_x(old_value, new_value)
+        if not self._syncing_camera:
+            self.camera_x = self._scroll_origin[0] + new_value / self.zoom
+            self._frame_key = ()
+            self.refresh()
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if not self._syncing_camera:
+            self.camera_y = self._scroll_origin[1] + new_value / self.zoom
+            self._frame_key = ()
+            self.refresh()
+
+    def on_resize(self) -> None:
+        self.invalidate()
 
     def world_to_screen(self, x: float, y: float) -> tuple[float, float]:
         return (x - self.camera_x) * self.zoom, (y - self.camera_y) * self.zoom
@@ -350,16 +416,17 @@ class DagView(Widget, can_focus=True):
 
     def center_node(self, key: str) -> None:
         layout = self.canvas.graph_layout
+        size = self.scrollable_content_region.size
         if layout and key in layout.boxes:
             box = layout.boxes[key]
-            self.camera_x = box.x + box.width / 2 - self.size.width / (2 * self.zoom)
-            target_y = box.y + min(box.height / 2, self.size.height / (4 * self.zoom))
+            self.camera_x = box.x + box.width / 2 - size.width / (2 * self.zoom)
+            target_y = box.y + min(box.height / 2, size.height / (4 * self.zoom))
             if key == self.canvas.focused_key and self.canvas.selected_column and self.canvas.graph:
                 position = next((i for i, column in enumerate(self.canvas.graph.node(key).columns)
                                  if column.name == self.canvas.selected_column), None)
                 if position is not None and key in self.canvas.effective_expanded:
                     target_y = box.y + position + 1.5
-            self.camera_y = target_y - self.size.height / (2 * self.zoom)
+            self.camera_y = target_y - size.height / (2 * self.zoom)
             self.invalidate()
 
     def action_pan(self, dx: float, dy: float) -> None:
@@ -368,8 +435,9 @@ class DagView(Widget, can_focus=True):
         self.invalidate()
 
     def zoom_at(self, factor: float, x: float | None = None, y: float | None = None) -> None:
-        x = self.size.width / 2 if x is None else x
-        y = self.size.height / 2 if y is None else y
+        size = self.scrollable_content_region.size
+        x = size.width / 2 if x is None else x
+        y = size.height / 2 if y is None else y
         wx, wy = self.screen_to_world(x, y)
         self.zoom = min(2.5, max(0.15, self.zoom * factor))
         self.camera_x, self.camera_y = wx - x / self.zoom, wy - y / self.zoom
@@ -386,6 +454,7 @@ class DagView(Widget, can_focus=True):
 
     def action_fit(self) -> None:
         layout = self.canvas.graph_layout
+        size = self.scrollable_content_region.size
         if layout and layout.boxes:
             if self.canvas._box_offsets:
                 min_x = min(box.x for box in layout.boxes.values()) - 2.0
@@ -393,17 +462,17 @@ class DagView(Widget, can_focus=True):
                 max_x = max(box.x + box.width for box in layout.boxes.values()) + 2.0
                 max_y = max(box.y + box.height for box in layout.boxes.values()) + 2.0
                 span_w, span_h = max(1.0, max_x - min_x), max(1.0, max_y - min_y)
-                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / span_w, (self.size.height - 2) / span_h)))
-                self.camera_x = min_x + (span_w - self.size.width / self.zoom) / 2
-                self.camera_y = min_y + (span_h - self.size.height / self.zoom) / 2
-                if span_w * self.zoom > self.size.width or span_h * self.zoom > self.size.height:
+                self.zoom = min(1.0, max(0.15, min((size.width - 2) / span_w, (size.height - 2) / span_h)))
+                self.camera_x = min_x + (span_w - size.width / self.zoom) / 2
+                self.camera_y = min_y + (span_h - size.height / self.zoom) / 2
+                if span_w * self.zoom > size.width or span_h * self.zoom > size.height:
                     self.center_node(self.canvas.focused_key)
             else:
-                self.zoom = min(1.0, max(0.15, min((self.size.width - 2) / max(1, layout.width),
-                                                  (self.size.height - 2) / max(1, layout.height))))
-                self.camera_x = (layout.width - self.size.width / self.zoom) / 2
-                self.camera_y = (layout.height - self.size.height / self.zoom) / 2
-                if layout.width * self.zoom > self.size.width or layout.height * self.zoom > self.size.height:
+                self.zoom = min(1.0, max(0.15, min((size.width - 2) / max(1, layout.width),
+                                                  (size.height - 2) / max(1, layout.height))))
+                self.camera_x = (layout.width - size.width / self.zoom) / 2
+                self.camera_y = (layout.height - size.height / self.zoom) / 2
+                if layout.width * self.zoom > size.width or layout.height * self.zoom > size.height:
                     self.center_node(self.canvas.focused_key)
             self.invalidate()
             self.canvas.update_status()
@@ -429,7 +498,7 @@ class DagView(Widget, can_focus=True):
             position = (position + vertical) % len(columns)
             canvas.selected_column = columns[position].name
             row = (layout.boxes[key].y + position + 1.5 - self.camera_y) * self.zoom
-            if not 1 <= row < self.size.height - 1:
+            if not 1 <= row < self.scrollable_content_region.height - 1:
                 self.center_node(key)
             self.invalidate()
         else:
@@ -672,6 +741,7 @@ class DagView(Widget, can_focus=True):
             self.action_pan((dx or dy) * 4, 0)
         else:
             self.action_pan(dx * 4, dy * 3)
+        event.prevent_default()
         event.stop()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
@@ -688,7 +758,8 @@ class DagView(Widget, can_focus=True):
 
     def render_line(self, y: int) -> Strip:
         styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
-        frame_key = (self.size, self.camera_x, self.camera_y, self.zoom, styles,
+        size = self.scrollable_content_region.size
+        frame_key = (size, self.camera_x, self.camera_y, self.zoom, styles,
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
                      self.canvas._layout_revision, id(self.canvas.impact_report), self.canvas._badges_revision,
                      frozenset(self.canvas.multi_selected), id(self.canvas.execution_scope),
@@ -696,10 +767,11 @@ class DagView(Widget, can_focus=True):
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
-        return self._frame[y] if 0 <= y < len(self._frame) else Strip.blank(self.size.width)
+        return (self._frame[y] if 0 <= y < len(self._frame)
+                else Strip.blank(size.width, self.get_component_rich_style('dag-card')))
 
     def _draw_frame(self) -> list[Strip]:
-        width, height = self.size
+        width, height = self.scrollable_content_region.size
         base = self.get_component_rich_style('dag-card')
         chars = [[' '] * width for _ in range(height)]
         styles = [[base] * width for _ in range(height)]
