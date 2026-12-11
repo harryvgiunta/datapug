@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -42,12 +43,12 @@ from datapug.dbt_git import git_diff
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, reserved_test_directory
 from datapug.dbt_move import DbtFileMove, plan_file_move
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route
 from datapug.dbt_references import DbtReferences
 from datapug.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from datapug.dbt_run import (
     INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult,
-    IndirectSelection, dbt_named_selectors, find_dbt_runtime,
+    IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 from datapug.keybindings import key_label
@@ -321,6 +322,8 @@ class DbtRunScreen(DbtDialog):
                        if self._reviewed.verb == "build" else
                        "Runs only this saved test against existing models. No models are built.")
             self._message(f"{effects} Project hooks can write to the target; the test can store failures.")
+        elif self._reviewed.verb == "debug":
+            self._message("Checks your dbt profile, runtime, and target connection without building models.")
         else:
             self._message("This runs the model's tests on the dbt target; tests can store failures." if self._reviewed.verb == "test"
                           else "This writes model materializations and can execute project hooks on the dbt target.")
@@ -567,8 +570,11 @@ class DBTScreen(DbtDialog):
     """Save the project, target and runtime settings for one source workspace."""
 
     DEFAULT_CSS = """
-    DBTScreen .dbt-buttons { layout: vertical; }
-    DBTScreen .dbt-buttons Button { width: 100%; min-width: 0; margin-right: 0; }
+    DBTScreen .dbt-dialog { width: 92; max-width: 100%; }
+    DBTScreen .dbt-buttons { layout: horizontal; }
+    DBTScreen .dbt-buttons Button { width: auto; min-width: 0; margin-right: 1; }
+    DBTScreen #dbt-mode-hint { color: $text-muted; margin-bottom: 0; }
+    DBTScreen #dbt-route-status { color: $text-muted; margin-bottom: 0; display: none; }
     """
 
     def __init__(self, ide: DataPugApp, *, focus_field: str = "dbt-project-dir", **kwargs) -> None:
@@ -580,28 +586,38 @@ class DBTScreen(DbtDialog):
     def compose(self) -> ComposeResult:
         settings = self.ide.session.dbt_target_settings(self.ide.session.dbt_project_dir)
         with VerticalScroll(classes="dbt-dialog"):
+            yield Static(
+                "Run SQL (Ctrl+Enter) queries the native connection directly and never builds. "
+                "dbt Run / Build / Test use profiles.yml below.",
+                id="dbt-mode-hint",
+                markup=False,
+            )
             yield Static("Workspace project home (directory containing dbt_project.yml)")
-            yield Input(self.ide.session.dbt_project_dir, placeholder="Local project directory", id="dbt-project-dir")
+            yield Input(self.ide.session.dbt_project_dir, placeholder="Local project directory", id="dbt-project-dir", compact=True)
             yield Static("Default sources YAML (project-relative)")
             yield Input(self.ide.session.dbt_sources_path, placeholder="Blank: sources.yml in the first model path",
-                        id="dbt-sources-path")
+                        id="dbt-sources-path", compact=True)
             yield Static("Path to dbt Profiles (directory or profiles.yml)")
-            yield Input(settings.profiles_path, placeholder="Discover profiles.yml", id="dbt-profiles-path")
+            yield Input(settings.profiles_path, placeholder="Discover profiles.yml", id="dbt-profiles-path", compact=True)
             yield Static("Workspace Default Target Override")
-            yield Input(settings.override, placeholder="Use the profile default", id="dbt-target-override")
-            yield Static("Check Setup to see the resolved target and available outputs.", id="dbt-profile-targets",
+            yield Input(settings.override, placeholder="Use the profile default", id="dbt-target-override", compact=True)
+            yield Static("Check Setup to see the resolved target, profiles path, and native match.", id="dbt-profile-targets",
                          markup=False)
+            yield Static("", id="dbt-route-status", markup=False)
             yield Static("dbt runtime override (environment, executable or uv:dbt-sqlite)")
             yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: choose a runtime for the resolved target",
-                        id="dbt-runtime-path")
+                        id="dbt-runtime-path", compact=True)
             yield Static("", id="dbt-runtime-status", markup=False)
             yield Static("", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
                 yield Button("Open & Save Project Home", id="dbt-open", variant="primary", compact=True)
                 yield Button("Check Setup", id="dbt-list-targets", compact=True)
+                yield Button("Run dbt debug…", id="dbt-run-debug", compact=True)
                 yield Button("Close", id="dbt-close", compact=True)
 
     def on_mount(self) -> None:
+        for button in self.query(".dbt-buttons Button").results(Button):
+            button.active_effect_duration = 0
         if self.ide.session.dbt_project_dir:
             self._check_setup()
         self.query_one(f"#{self.focus_field}", Input).focus()
@@ -635,6 +651,9 @@ class DBTScreen(DbtDialog):
         target_input = self.query_one("#dbt-target-override", Input)
         target_input.suggester = None
         status = self.query_one("#dbt-profile-targets", Static)
+        route_status = self.query_one("#dbt-route-status", Static)
+        route_status.update("")
+        route_status.display = False
         try:
             project = self._project()
         except (DbtError, OSError) as exc:
@@ -650,7 +669,14 @@ class DBTScreen(DbtDialog):
             return
         if profile is None:
             self._check_runtime(project)
-            status.update("No profile found. Choose a profiles path to validate a target, or link for offline authoring.")
+            try:
+                searched = settings.profiles_directory(project.root) / "profiles.yml"
+            except DbtError:
+                searched = Path.home() / ".dbt" / "profiles.yml"
+            status.update(
+                f"No profiles.yml found (checked {searched}). "
+                "Set Path to dbt Profiles to validate a target, or save for offline authoring."
+            )
             return
         names = list(profile.outputs)
         session = self.ide.session
@@ -663,13 +689,64 @@ class DBTScreen(DbtDialog):
         default = profile.default or "templated or invalid"
         try:
             target = profile.select(settings.override)
-            resolved = f"dbt target: {target.destination}"
+            resolved = f"dbt target: {target.destination}\nProfiles file: {target.profiles_dir / 'profiles.yml'}"
             self._check_runtime(project, target)
+            if target.adapter == "postgres":
+                diag = diagnose_postgres_route(target, os.environ, source=session.source)
+                if diag.route is not None and diag.matches_native is True:
+                    route_status.update(
+                        "Native match verified: PostgreSQL connection matches dbt target "
+                        "(failure investigation & materialization diff ready)."
+                    )
+                    route_status.display = True
+                elif diag.route is not None and diag.matches_native is False:
+                    route_status.update(
+                        f"dbt route verified ({diag.route.host}:{diag.route.port}/{diag.route.database}.{diag.route.schema}) · "
+                        f"{diag.native_mismatch}"
+                    )
+                    route_status.display = True
+                elif diag.reason:
+                    route_status.update(f"Native verification note: {diag.reason} (dbt commands can still run.)")
+                    route_status.display = True
         except DbtError as exc:
             resolved = str(exc)
             self.query_one("#dbt-runtime-status", Static).update("")
         status.update(f"{resolved}\nProfile default: {default} · Outputs: {outputs}"
                       + (f" · Suggested: {matched}" if matched else ""))
+
+    @on(Button.Pressed, "#dbt-run-debug")
+    def _run_debug(self) -> None:
+        try:
+            project = self._project()
+            settings = self._selection()
+            runtime_path = self._runtime_path()
+            # Validate inputs up front so obvious errors stay inline in Project Home.
+            prepare_dbt_run(str(project.root), "", "", settings, "debug", runtime_path=runtime_path)
+        except (DbtError, OSError) as exc:
+            self._message(str(exc) if isinstance(exc, DbtError) else "Cannot prepare dbt debug for these settings.")
+            return
+        self._message("")
+        root_str = str(project.root)
+        source_key = self.source
+
+        def guard() -> bool:
+            return not self.ide._closing and self.ide.session.dbt_enabled and self.ide.session.source_key() == source_key
+
+        def prepare(_: str) -> DbtRun:
+            if not guard():
+                raise DbtError("The workspace changed. Reopen dbt debug from Project Home.")
+            run = prepare_dbt_run(root_str, "", "", settings, "debug", runtime_path=runtime_path)
+            self.ide.session.check_dbt_dispatch(run.target)
+            return run
+
+        screen = DbtRunScreen(
+            prepare,
+            sql_source=self.ide.session.native_destination(),
+            can_rerun=False,
+            run_label="Run dbt debug",
+            model_guard=guard,
+        )
+        self.app.push_screen(screen)
 
     @on(Button.Pressed, "#dbt-open")
     @on(Input.Submitted, "#dbt-project-dir")

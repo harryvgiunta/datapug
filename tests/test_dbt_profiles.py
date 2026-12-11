@@ -114,3 +114,67 @@ def test_diagnose_postgres_route_reports_missing_env_vars_unsupported_keys_and_n
         d = diagnose_postgres_route(t, {"MY_SECRET_TOKEN": "oops", "PGHOST": "db", "DBT_SCHEMA": "DEV"})
         assert d.route is None, f"Expected refusal for {bad_key}={bad_val!r}"
         assert d.reason
+
+
+def test_tui_dbt_screen_check_setup_diagnostics_and_run_debug_button(tmp_path, monkeypatch):
+    import asyncio
+    from textual.widgets import Button, Input, Static
+    from datapug.tui.app import DataPugApp
+    from datapug.tui.dbt import DBTScreen, DbtRunScreen
+    from datapug.tui.session import Session
+
+    root = tmp_path / "proj"
+    (root / "models").mkdir(parents=True)
+    _write_profile(
+        root,
+        {
+            "type": "postgres",
+            "host": "{{ env_var('TEAM_CHECK_HOST') }}",
+            "port": 5432,
+            "user": "alice",
+            "password": "{{ env_var('TEAM_CHECK_PASS') }}",
+            "dbname": "analytics",
+            "schema": "dbt_alice",
+        },
+        profile_name="team_demo",
+        target_name="dev",
+    )
+    monkeypatch.delenv("TEAM_CHECK_HOST", raising=False)
+
+    async def scenario():
+        app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+        async with app.run_test(size=(130, 44)) as pilot:
+            app.push_screen(DBTScreen(app))
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, DBTScreen)
+            assert "Ctrl+Enter" in str(screen.query_one("#dbt-mode-hint", Static).content)
+
+            # Check Setup reports exact profiles.yml path AND missing env var + .env hint.
+            assert await pilot.click("#dbt-list-targets")
+            await pilot.pause()
+            profile_text = str(screen.query_one("#dbt-profile-targets", Static).content)
+            route_text = str(screen.query_one("#dbt-route-status", Static).content)
+            assert "profiles.yml" in profile_text
+            assert "TEAM_CHECK_HOST" in route_text and ".env" in route_text
+
+            # Once env var is present, Check Setup reports verified dbt route + native connection status.
+            monkeypatch.setenv("TEAM_CHECK_HOST", "localhost")
+            assert await pilot.click("#dbt-list-targets")
+            await pilot.pause()
+            route_text2 = str(screen.query_one("#dbt-route-status", Static).content)
+            assert "localhost:5432/analytics.dbt_alice" in route_text2
+
+            # Clicking Run dbt debug… opens guarded DbtRunScreen without auto-running.
+            assert await pilot.click("#dbt-run-debug")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, DbtRunScreen)
+            assert not app.screen.query_one("#dbt-run-start", Button).disabled
+            assert "without building models" in str(app.screen.query_one("#dbt-message", Static).content)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert isinstance(app.screen, DBTScreen)
+            await pilot.press("escape")
+
+    asyncio.run(scenario())

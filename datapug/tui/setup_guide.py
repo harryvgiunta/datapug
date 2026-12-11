@@ -278,8 +278,8 @@ class SetupGuide(ModalScreen[str]):
             self.query_one("#guide-page-name", Button).disabled = self.ide.function_mode or self.ide._dbt_file is not None
             state = self._workspace_state()
         elif step == 2:
-            description = ("Project home: the local directory containing dbt_project.yml. The dbt target is a profile "
-                           "output, independent of the native SQL connection.")
+            description = ("Project home: the local directory containing dbt_project.yml. Run SQL queries the native "
+                           "connection; dbt run/build/test use your private profiles.yml target.")
             state = self._dbt_state()
         elif step == 3:
             description = "Workspace, SQL editor and results grid bindings"
