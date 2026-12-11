@@ -366,6 +366,7 @@ async def test_companion_yaml_diagnostic_fix_withholds_document_and_tools(tmp_pa
         )
         row, text = fix_hit
         await click_cell(pilot, listing, row, text.index("[FIX]") + 2)
+        await pilot.pause()  # Deliver click -> schedule call_after_refresh(launch) before finish() waits for workers.
         await finish(app, pilot)
         assert len(requests) == 1
         payload = json.dumps(requests[0], ensure_ascii=False)
