@@ -1,0 +1,116 @@
+"""Tests for safe bounded PostgreSQL profile routing and diagnostics."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import yaml
+
+from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route, postgres_route
+from datapug.engine import DataSource
+
+
+def _write_profile(tmp_path, output: dict, *, profile_name: str = "team_analytics", target_name: str = "dev"):
+    (tmp_path / "dbt_project.yml").write_text(
+        f"name: {profile_name}\nprofile: {profile_name}\n",
+        encoding="utf-8",
+    )
+    payload = {profile_name: {"target": target_name, "outputs": {target_name: output}}}
+    (tmp_path / "profiles.yml").write_text(yaml.safe_dump(payload), encoding="utf-8")
+    settings = DbtTargetSettings(str(tmp_path), target_name)
+    target = settings.resolve(tmp_path, {"profile": profile_name})
+    assert target is not None
+    return target
+
+
+def test_team_env_var_and_transport_options_verify_cleanly(tmp_path):
+    output = {
+        "type": "postgres",
+        "host": "{{ env_var('PGHOST', 'localhost') }}",
+        "port": "{{ env_var('PGPORT', 5432) | int }}",
+        "user": "{{ env_var('PGUSER') }}",
+        "password": "{{ env_var('PGPASSWORD') }}",
+        "dbname": "{{ env_var('PGDATABASE') }}",
+        "schema": "{{ env_var('DBT_SCHEMA', 'dbt_dev') }}",
+        "sslmode": "{{ env_var('PGSSLMODE', 'require') }}",
+        "sslrootcert": "/etc/ssl/certs/ca.pem",
+        "application_name": "dbt_local",
+        "keepalives": 1,
+        "keepalives_idle": 60,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+        "threads": 4,
+    }
+    target = _write_profile(tmp_path, output)
+    env = {
+        "PGUSER": "alice",
+        "PGDATABASE": "analytics",
+        "PGPASSWORD": "super-secret-value-never-read",
+    }
+
+    route = postgres_route(target, env)
+    assert route is not None
+    assert (route.host, route.port, route.database, route.user, route.schema, route.sslmode) == (
+        "localhost", "5432", "analytics", "alice", "dbt_dev", "require",
+    )
+    assert "super-secret-value-never-read" not in repr(route)
+
+    # Changing PGHOST overrides the default immediately.
+    route2 = postgres_route(target, {**env, "PGHOST": "db.internal", "PGPORT": "5433", "DBT_SCHEMA": "dbt_alice"})
+    assert route2 is not None
+    assert (route2.host, route2.port, route2.schema) == ("db.internal", "5433", "dbt_alice")
+
+
+def test_diagnose_postgres_route_reports_missing_env_vars_unsupported_keys_and_native_mismatch(tmp_path):
+    # 1. Missing required env vars reports exact variable names + .env note.
+    target = _write_profile(
+        tmp_path,
+        {
+            "type": "postgres",
+            "host": "{{ env_var('TEAM_PG_HOST') }}",
+            "port": 5432,
+            "user": "alice",
+            "password": "{{ env_var('TEAM_PG_PASSWORD') }}",
+            "dbname": "analytics",
+            "schema": "{{ env_var('TEAM_DBT_SCHEMA') }}",
+        },
+    )
+    diag = diagnose_postgres_route(target, {})
+    assert diag.route is None
+    assert diag.missing_env_vars == ("TEAM_PG_HOST", "TEAM_DBT_SCHEMA")
+    assert ".env" in diag.reason
+
+    # 2. Native connection match vs mismatch diagnosis.
+    env = {"TEAM_PG_HOST": "localhost", "TEAM_DBT_SCHEMA": "dbt_alice"}
+    conn_match = SimpleNamespace(info=SimpleNamespace(host="localhost", port=5432, dbname="analytics", user="alice"), closed=False)
+    src_match = DataSource("pg", "pg", "", "postgres-live", "postgres", con=conn_match, default_schema="dbt_alice")
+    ok_diag = diagnose_postgres_route(target, env, source=src_match)
+    assert ok_diag.route is not None and ok_diag.matches_native is True and ok_diag.native_mismatch == ""
+
+    src_diff = DataSource("pg", "pg", "", "postgres-live", "postgres", con=conn_match, default_schema="public")
+    diff_diag = diagnose_postgres_route(target, env, source=src_diff)
+    assert diff_diag.route is not None and diff_diag.matches_native is False
+    assert "schema" in diff_diag.native_mismatch
+
+    # 3. Security-sensitive keys (`role`, `search_path`) and secret env vars in routing fields stay refused.
+    for bad_key, bad_val in (
+        ("role", "analytics_admin"),
+        ("search_path", "other_schema"),
+        ("dbname", "{{ env_var('MY_SECRET_TOKEN') }}"),
+        ("host", "{{ env_var('PGHOST') }}.internal"),
+        ("schema", "{{ env_var('DBT_SCHEMA') | lower }}"),
+        ("password", "{{ run_query('select 1') }}"),
+    ):
+        base = {
+            "type": "postgres",
+            "host": "localhost",
+            "port": 5432,
+            "user": "alice",
+            "password": "",
+            "dbname": "analytics",
+            "schema": "public",
+        }
+        base[bad_key] = bad_val
+        t = _write_profile(tmp_path, base)
+        d = diagnose_postgres_route(t, {"MY_SECRET_TOKEN": "oops", "PGHOST": "db", "DBT_SCHEMA": "DEV"})
+        assert d.route is None, f"Expected refusal for {bad_key}={bad_val!r}"
+        assert d.reason
