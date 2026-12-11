@@ -8,16 +8,20 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, Static
 
-from datapug import dbt_run
+from datapug import dbt_impact, dbt_run
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
-from datapug.dbt_impact import DataChange, compare_materializations, model_impact
+from datapug.dbt_impact import (
+    DataChange, DataDiffSample, RowDiffSample, compare_materializations, model_impact, sample_materialization_changes,
+)
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_profiles import DbtTargetSettings, postgres_route
-from datapug.engine import execute_sql
+from datapug.engine import execute_sql, transaction_open
 from datapug.sql import SchemaContext, relation_name
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_impact import DbtImpactScreen
+from datapug.tui.editing import DraftTextArea
+from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
 from tests.test_dbt_workspace import workspace
@@ -203,6 +207,280 @@ def test_live_comparison_uses_recorded_targets_and_validates_key(tmp_path, postg
         put(root, 'state/run_results.json', '{}')
         with pytest.raises(DbtError, match='changed'):
             compare()
+    finally:
+        for target in created:
+            execute_sql(source, f'DROP TABLE {target}')
+        execute_sql(source, f'DROP SCHEMA {relation_name(base_schema)}')
+
+
+@pytest.mark.postgres
+def test_live_composite_key_sampling_uses_single_query_jsonb_diff_and_server_truncation(
+    tmp_path, postgres_source, monkeypatch
+):
+    source = postgres_source
+    root = project(tmp_path, extra={'profile': 'demo'})
+    put(root, PATH, "select 1 as order_id, 'a' as line_no")
+    params = {k: source.postgres[k] for k in ('host', 'port', 'database', 'user', 'schema')}
+    table = 'impact_sample_' + uuid4().hex[:12]
+    base_schema = 'baseline_' + uuid4().hex[:12]
+    settings = materializations(root, params, (table, table), base_schema=base_schema)
+    result = inspect(root, settings=settings)
+    assert not result.unavailable, result.unavailable
+    dev_rel, base_rel = (relation_name(schema, table) for schema in (params['schema'], base_schema))
+    created = []
+    execute_sql(source, f'CREATE SCHEMA {relation_name(base_schema)}')
+    try:
+        ddl = '(order_id integer, line_no text, amount numeric, flag jsonb, note text, exact_120 text)'
+        for target in (dev_rel, base_rel):
+            execute_sql(source, f'CREATE TABLE {target} {ddl}')
+            created.append(target)
+        execute_sql(
+            source,
+            f"INSERT INTO {base_rel} VALUES "
+            "(1, 'a', 10.00, 'true'::jsonb, 'match', repeat('z', 120)), "
+            "(2, 'a', 100000000000000001, 'true'::jsonb, NULL, repeat('x', 120)), "
+            "(2, repeat('k', 500), 1, '{}'::jsonb, 'before', repeat('e', 120)), "
+            "(4, 'c', 6, 'false'::jsonb, 'removed', 'bye')",
+        )
+        execute_sql(
+            source,
+            f"INSERT INTO {dev_rel} VALUES "
+            "(1, 'a', 10.0, 'true'::jsonb, 'match', repeat('z', 120)), "
+            "(2, 'a', 100000000000000002, '1'::jsonb, E'line1\\n' || repeat('y', 5000), repeat('x', 120)), "
+            "(2, repeat('k', 500), 1, '[1, 2]'::jsonb, 'after', repeat('f', 120)), "
+            "(3, 'b', 5, 'null'::jsonb, 'added', 'ok')",
+        )
+
+        # Composite-key count comparison honors native JSONB numeric/type equality.
+        counts = compare_materializations(result, source, source.con, 'order_id, line_no', Event(), timeout=5)
+        assert counts == DataChange(added=1, removed=1, changed=2, unchanged=1)
+
+        # Spy on real PostgreSQL execution to verify single-query snapshot and server-side truncation.
+        real_execute = dbt_impact.execute_sql
+        calls: list[tuple[str, bool, list]] = []
+
+        def spy_execute(src, query, *args, readonly=False, **kwargs):
+            out = real_execute(src, query, *args, readonly=readonly, **kwargs)
+            calls.append((query, readonly, out['rows']))
+            return out
+
+        monkeypatch.setattr(dbt_impact, 'execute_sql', spy_execute)
+
+        sample = sample_materialization_changes(
+            result, source, source.con, 'order_id, line_no', Event(), timeout=5, limit=3
+        )
+        assert calls and all(readonly for _, readonly, _ in calls)
+        data_calls = [(q, rows) for q, _, rows in calls if 'both_rows' in q]
+        assert len(data_calls) == 1
+        raw_rows = data_calls[0][1]
+        assert raw_rows[0][:7] == [0, 0, 0, 1, 1, 2, 1]
+        assert len(raw_rows) == 5  # 1 stats row + (limit + 1) sample rows to detect truncation
+
+        # Confirm PostgreSQL truncated long values and long keys BEFORE transferring them to Python.
+        first_raw_diffs = json.loads(raw_rows[1][9])
+        note_diff = dict((c, (b, a)) for c, b, a in first_raw_diffs)['note']
+        assert note_diff[0] == 'NULL' and len(note_diff[1]) == 121 and note_diff[1].startswith('line1\n')
+        second_raw_key = json.loads(raw_rows[2][8])
+        assert len(second_raw_key['line_no']) == 121
+
+        assert sample == DataDiffSample(
+            keys=('order_id', 'line_no'),
+            counts=DataChange(added=1, removed=1, changed=2, unchanged=1),
+            rows=(
+                RowDiffSample(
+                    'changed',
+                    (('order_id', '2'), ('line_no', 'a')),
+                    (
+                        ('amount', '100000000000000001', '100000000000000002'),
+                        ('flag', 'true', '1'),
+                        ('note', 'NULL', 'line1 ' + 'y' * 113 + '…'),
+                    ),
+                ),
+                RowDiffSample(
+                    'changed',
+                    (('order_id', '2'), ('line_no', 'k' * 119 + '…')),
+                    (
+                        ('exact_120', 'e' * 120, 'f' * 120),
+                        ('flag', '{}', '[1, 2]'),
+                        ('note', 'before', 'after'),
+                    ),
+                ),
+                RowDiffSample('added', (('order_id', '3'), ('line_no', 'b')), ()),
+            ),
+            truncated=True,
+        )
+
+        # Exact boundary: when limit matches total differing rows, truncated is False and removed rows appear last.
+        full_sample = sample_materialization_changes(
+            result, source, source.con, 'order_id, line_no', Event(), timeout=5, limit=4
+        )
+        assert full_sample.truncated is False and len(full_sample.rows) == 4
+        assert full_sample.rows[3] == RowDiffSample('removed', (('order_id', '4'), ('line_no', 'c')), ())
+        assert not transaction_open(source)
+
+        # Exercise the TUI impact modal against the same live PostgreSQL relations.
+        monkeypatch.setattr(dbt_impact, 'execute_sql', real_execute)
+
+        async def pilot_scenario():
+            session = Session({source.id: source}, data_dir=tmp_path / 'live-workspace')
+            app = DataPugApp(session)
+            async with app.run_test(size=(120, 45)) as pilot:
+                app.set_dbt_enabled(True)
+                app.set_dbt_project_dir(str(root), target_settings=settings)
+                app.open_dbt_file(str(root), PATH)
+                await app.workers.wait_for_complete()
+                await choose_action(app, pilot, 'dbt-impact')
+                screen = app.screen
+                assert isinstance(screen, DbtImpactScreen)
+                screen.query_one('#impact-baseline', Input).value = 'state'
+                await pilot.click('#impact-load')
+                await screen.workers.wait_for_complete()
+                await pilot.pause()
+                assert screen.allowed is True
+                screen.query_one('#impact-key', Input).value = 'order_id, line_no'
+                await pilot.pause()
+                assert not screen.query_one('#impact-sample', Button).disabled
+                await pilot.click('#impact-sample')
+                async with asyncio.timeout(5):
+                    while screen.reading:
+                        await pilot.pause(0.02)
+                await pilot.pause()
+                sample_view = screen.query_one('#impact-sample-view', DraftTextArea)
+                assert sample_view.display is True
+                text = sample_view.text
+                assert '[CHANGED] order_id=2, line_no=a | amount: 100000000000000001 -> 100000000000000002; flag: true -> 1' in text
+                assert '[ADDED] order_id=3, line_no=b' in text
+                assert '[REMOVED] order_id=4, line_no=c' in text
+                status_text = str(screen.query_one('#impact-status', Static).content)
+                assert '1 added, 1 removed, 2 changed, 1 unchanged.' in status_text
+                assert not app.session.history
+                await pilot.click('#impact-read')
+                async with asyncio.timeout(5):
+                    while screen.reading:
+                        await pilot.pause(0.02)
+                await pilot.pause()
+                assert sample_view.display is False
+                assert '1 added, 1 removed, 2 changed, 1 unchanged.' in str(screen.query_one('#impact-status', Static).content)
+
+        asyncio.run(pilot_scenario())
+        assert not transaction_open(source)
+    finally:
+        for target in created:
+            execute_sql(source, f'DROP TABLE {target}')
+        execute_sql(source, f'DROP SCHEMA {relation_name(base_schema)}')
+
+
+@pytest.mark.postgres
+def test_live_sampling_schema_drift_caps_empty_and_key_guards(tmp_path, postgres_source, monkeypatch):
+    source = postgres_source
+    root = project(tmp_path, extra={'profile': 'demo'})
+    put(root, PATH, 'select 1 as id')
+    params = {k: source.postgres[k] for k in ('host', 'port', 'database', 'user', 'schema')}
+    table = 'impact_edge_' + uuid4().hex[:12]
+    base_schema = 'baseline_' + uuid4().hex[:12]
+    settings = materializations(root, params, (table, table), base_schema=base_schema)
+    result = inspect(root, settings=settings)
+    assert not result.unavailable, result.unavailable
+    dev_rel, base_rel = (relation_name(schema, table) for schema in (params['schema'], base_schema))
+    extra_cols = ', '.join(f'c{i:02d} integer' for i in range(1, 26))
+    key_spec = "Order 'ID', payload"
+    created = []
+    execute_sql(source, f'CREATE SCHEMA {relation_name(base_schema)}')
+    try:
+        execute_sql(
+            source,
+            f'CREATE TABLE {base_rel} ("Order \'ID\'" integer, "payload" text, a_removed text, {extra_cols})',
+        )
+        created.append(base_rel)
+        execute_sql(
+            source,
+            f'CREATE TABLE {dev_rel} ("Order \'ID\'" integer, "payload" text, a_added text, {extra_cols})',
+        )
+        created.append(dev_rel)
+
+        base_vals = ', '.join(str(i) for i in range(1, 26))
+        dev_vals = ', '.join(str(i + 100) for i in range(1, 26))
+        execute_sql(source, f"INSERT INTO {base_rel} VALUES (1, 'row1', 'gone', {base_vals})")
+        execute_sql(source, f"INSERT INTO {dev_rel} VALUES (1, 'row1', NULL, {dev_vals})")
+
+        # Spy on PostgreSQL rows to prove server-side LIMIT 20 on differing columns and schema-drift handling.
+        real_execute = dbt_impact.execute_sql
+        raw_queries: list[tuple[str, list]] = []
+
+        def spy_execute(src, query, *args, **kwargs):
+            out = real_execute(src, query, *args, **kwargs)
+            raw_queries.append((query, out['rows']))
+            return out
+
+        monkeypatch.setattr(dbt_impact, 'execute_sql', spy_execute)
+
+        sample = sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5)
+        data_rows = [rows for q, rows in raw_queries if 'both_rows' in q][-1]
+        raw_diffs = json.loads(data_rows[1][9])
+        assert len(raw_diffs) == 20  # Capped on PostgreSQL despite 27 differing columns
+        assert sample.counts == DataChange(added=0, removed=0, changed=1, unchanged=0)
+        assert sample.truncated is False and len(sample.rows) == 1
+        assert sample.rows[0].key_values == (("Order 'ID'", '1'), ('payload', 'row1'))
+        expected_cols = (
+            ('a_added', '<missing>', 'NULL'),
+            ('a_removed', 'gone', '<missing>'),
+            *((f'c{i:02d}', str(i), str(i + 100)) for i in range(1, 19)),
+        )
+        assert sample.rows[0].changed_columns == expected_cols
+
+        # Row limit > 25 is clamped to _MAX_SAMPLE_ROWS (25) with truncated=True and changed rows prioritized.
+        execute_sql(
+            source,
+            f"INSERT INTO {dev_rel} SELECT g, 'extra_' || g, 'v', {dev_vals} FROM generate_series(2, 31) AS g",
+        )
+        capped_sample = sample_materialization_changes(
+            result, source, source.con, key_spec, Event(), timeout=5, limit=100
+        )
+        assert capped_sample.counts == DataChange(added=30, removed=0, changed=1, unchanged=0)
+        assert len(capped_sample.rows) == 25 and capped_sample.truncated is True
+        assert capped_sample.rows[0].status == 'changed'
+        assert all(row.status == 'added' for row in capped_sample.rows[1:])
+        assert 'Showing 25 of 31 differing row(s) (truncated to 25)' in DbtImpactScreen._format_sample(capped_sample)
+
+        # Empty relations produce zero counts and no sample rows.
+        execute_sql(source, f'TRUNCATE {dev_rel}, {base_rel}')
+        assert sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5) == DataDiffSample(
+            ("Order 'ID'", 'payload'), DataChange(0, 0, 0, 0), (), False
+        )
+
+        # Identical relations produce unchanged counts and no sample rows.
+        execute_sql(source, f'ALTER TABLE {base_rel} DROP COLUMN a_removed')
+        execute_sql(source, f'ALTER TABLE {dev_rel} DROP COLUMN a_added')
+        execute_sql(source, f"INSERT INTO {base_rel} VALUES (1, 'same', {base_vals})")
+        execute_sql(source, f"INSERT INTO {dev_rel} VALUES (1, 'same', {base_vals})")
+        assert sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5) == DataDiffSample(
+            ("Order 'ID'", 'payload'), DataChange(0, 0, 0, 1), (), False
+        )
+
+        # Partial NULL or duplicate composite keys in either relation withhold counts and samples.
+        for target in (dev_rel, base_rel):
+            for bad_values in (f'(2, NULL, {base_vals})', f"(1, 'same', {base_vals})"):
+                execute_sql(source, f'INSERT INTO {target} VALUES {bad_values}')
+                with pytest.raises(DbtError, match='nulls or duplicates'):
+                    sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5)
+                execute_sql(source, f'TRUNCATE {target}')
+                execute_sql(source, f"INSERT INTO {target} VALUES (1, 'same', {base_vals})")
+
+        # Key type mismatch and collation mismatch are refused before reading data.
+        raw_queries.clear()
+        execute_sql(source, f'ALTER TABLE {dev_rel} ALTER COLUMN "Order \'ID\'" TYPE bigint')
+        with pytest.raises(DbtError, match='same named key'):
+            sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5)
+        assert not any('both_rows' in q for q, _ in raw_queries)
+
+        raw_queries.clear()
+        execute_sql(source, f'ALTER TABLE {dev_rel} ALTER COLUMN "Order \'ID\'" TYPE integer')
+        execute_sql(source, f'ALTER TABLE {base_rel} ALTER COLUMN "payload" TYPE text COLLATE "C"')
+        execute_sql(source, f'ALTER TABLE {dev_rel} ALTER COLUMN "payload" TYPE text COLLATE "POSIX"')
+        with pytest.raises(DbtError, match='same named key'):
+            sample_materialization_changes(result, source, source.con, key_spec, Event(), timeout=5)
+        assert not any('both_rows' in q for q, _ in raw_queries)
+        assert not transaction_open(source)
     finally:
         for target in created:
             execute_sql(source, f'DROP TABLE {target}')
