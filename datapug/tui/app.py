@@ -57,8 +57,9 @@ from datapug.command_runner import (
     CommandRunnerError,
     CommandSpec,
     FingerprintDiff,
-    build_command_env,
+    apply_dbt_runtime_to_spec,
     duckdb_handoff_guard,
+    resolve_dbt_command_context,
     run_command_interactive,
 )
 from datapug.completion.engine import function_insertion
@@ -6194,15 +6195,14 @@ class DataPugApp(App):
 
         home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
         repo_root = self._enclosing_git_root(home) if home else None
-        if not spec.env_overrides and (home or self.session.dbt_runtime_path):
+        if home or self.session.dbt_runtime_path:
             settings = self.session.dbt_target_settings(home) if home else None
-            env_overrides = build_command_env(
-                runtime_path=self.session.dbt_runtime_path,
-                profiles_dir=settings.profiles_path if settings is not None else "",
-                dbt_target=settings.override if settings is not None else "",
+            ctx = resolve_dbt_command_context(
+                Path(home) if home else None,
+                runtime_override=self.session.dbt_runtime_path,
+                target_settings=settings,
             )
-            if env_overrides:
-                spec = replace(spec, env_overrides=env_overrides)
+            spec = apply_dbt_runtime_to_spec(spec, ctx)
 
         def on_reconcile(changes: FingerprintDiff) -> None:
             if changes.changed:

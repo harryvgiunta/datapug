@@ -515,3 +515,98 @@ async def test_tui_git_status_branch_switch_reconciles_open_editor(tmp_path):
         # Enclosing-repo branch switch reconciled the clean open editor buffer!
         assert app.editor.text == "select 42 as alt_id\n"
         assert "alt-branch" in str(app.git_badge.label)
+
+
+def test_command_runner_resolves_bare_executable_from_env_overrides_and_venv_dir(tmp_path):
+    from datapug.command_runner import apply_dbt_runtime_to_spec, build_command_env, resolve_dbt_command_context
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    venv = tmp_path / "custom_venv"
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    helper = tmp_path / "custom_tool_impl.py"
+    helper.write_text("import os, sys; print('FROM_VENV:' + os.environ.get('VIRTUAL_ENV', ''))\n", encoding="utf-8")
+
+    if os.name == "nt":
+        tool = bin_dir / "datapug_fake_cli.cmd"
+        tool.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    else:
+        tool = bin_dir / "datapug_fake_cli"
+        tool.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+        tool.chmod(0o755)
+
+    # build_command_env accepts a venv root directory (not just an executable path) and sets Scripts/bin + VIRTUAL_ENV.
+    overrides = build_command_env(runtime_path=str(venv), base_env={"PATH": ""})
+    assert overrides["VIRTUAL_ENV"] == str(venv.resolve())
+    assert str(bin_dir.resolve()) in overrides["PATH"]
+
+    # run_command_streaming resolves bare executable via env_overrides["PATH"], NOT parent PATH!
+    spec = CommandSpec(
+        argv=("datapug_fake_cli",),
+        cwd=root,
+        mode="non_interactive",
+        env_overrides=overrides,
+    )
+    streamed: list[str] = []
+    result = asyncio.run(run_command_streaming(spec, on_output=streamed.append, project_root=root, trusted=True))
+    assert result.status == "success" and result.exit_code == 0
+    assert any(f"FROM_VENV:{venv.resolve()}" in line for line in streamed)
+
+    # resolve_dbt_command_context discovers profiles.yml + default target + bundled/auto runtime and routes bare `dbt`.
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n"
+        "  target: analytics_dev\n"
+        "  outputs:\n"
+        "    analytics_dev:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      port: 5432\n"
+        "      user: dev\n"
+        "      password: ''\n"
+        "      dbname: app\n"
+        "      schema: dbt_dev\n",
+    )
+    ctx = resolve_dbt_command_context(root, target_settings=DbtTargetSettings())
+    assert ctx.target_name == "analytics_dev"
+    assert Path(ctx.profiles_dir) == root.resolve()
+    assert ctx.runtime_label and ctx.runtime_argv
+    assert ctx.overrides_dict()["DBT_TARGET"] == "analytics_dev"
+    assert Path(ctx.overrides_dict()["DBT_PROFILES_DIR"]) == root.resolve()
+
+    dbt_spec = apply_dbt_runtime_to_spec(CommandSpec(argv=("dbt", "--version"), cwd=root), ctx)
+    assert dbt_spec.argv[:len(ctx.runtime_argv)] == ctx.runtime_argv
+    assert dbt_spec.argv[-1] == "--version"
+
+
+@async_test
+async def test_tui_command_runner_displays_resolved_dbt_runtime_and_target(tmp_path):
+    from datapug.tui.command_runner import CommandRunnerScreen
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n"
+        "  target: dev_pg\n"
+        "  outputs:\n"
+        "    dev_pg:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      port: 5432\n"
+        "      user: dev\n"
+        "      password: ''\n"
+        "      dbname: app\n"
+        "      schema: dbt_dev\n",
+    )
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.action_run_terminal_command()
+        await pilot.pause()
+        assert isinstance(app.screen, CommandRunnerScreen)
+        summary = str(app.screen.query_one("#cmd-env-summary", Static).content)
+        assert "dbt runtime:" in summary
+        assert "target: dev_pg" in summary
+        await pilot.press("escape")
