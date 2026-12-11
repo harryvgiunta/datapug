@@ -129,7 +129,6 @@ async def _explain(config: client.AIConfig, evidence: str, on_usage) -> str:
     answer = await client.complete_once(
         config,
         messages,
-        max_output_tokens=512,
         max_response_chars=8192,
         on_usage=on_usage,
         oversized_message="Explanation too large.",
