@@ -49,6 +49,9 @@ class RunRecord:
     nodes: dict[str, RunNode] = field(default_factory=dict)
     file: str = ""
     reported_rows: int | None = None
+    invocation_id: str = ""
+    artifact_dir: str = ""
+    log_dir: str = ""
     kind: str = "dbt"  # In-memory only: "dbt" persists to dbt-runs.json, "command" stays session-only.
 
     def add_message(self, text: str) -> bool:
@@ -76,6 +79,7 @@ def _bounded_messages(messages: list[str]) -> list[str]:
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _RUN_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}")
 _TARGET_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
@@ -182,6 +186,26 @@ def _path(path: str) -> str:
     return "/".join(parts)
 
 
+def _rel_dir(path: str) -> str:
+    """Validate a project-relative artifact or log directory (never absolute, traversal, or secret)."""
+    if not isinstance(path, str) or not path or len(path) > 256 or not path.isprintable() or ":" in path:
+        return ""
+    parts = path.replace("\\", "/").strip("/").split("/")
+    if any(
+        not p
+        or p in {".", ".."}
+        or (p.startswith(".") and p != ".datapug-vars")
+        or ntpath.isreserved(p)
+        for p in parts
+    ):
+        return ""
+    return "/".join(parts)
+
+
+def _invocation_id(value: str) -> str:
+    return value if isinstance(value, str) and _UUID.fullmatch(value) else ""
+
+
 def _node(node: RunNode) -> dict | None:
     if (not isinstance(node.unique_id, str) or len(node.unique_id) > 512 or not _NODE_ID.fullmatch(node.unique_id)
             or node.status not in _NODE_STATES):
@@ -219,13 +243,17 @@ def _encode(record: RunRecord) -> dict:
             "label": record.label if record.label in _LABELS else "dbt run", "file": _path(record.file),
             "target": record.target if isinstance(record.target, str) and _TARGET.fullmatch(record.target) else "",
             "reported_rows": record.reported_rows,
+            "invocation_id": _invocation_id(record.invocation_id),
+            "artifact_dir": _rel_dir(record.artifact_dir),
+            "log_dir": _rel_dir(record.log_dir),
             "messages": [s for s in _bounded_messages(record.messages) if _classified(s)], "nodes": nodes}
 
 
 def _unpack(entry: dict, workspace: str, project: str) -> RunRecord:
     return RunRecord(entry["id"], workspace, project, entry["label"], entry["target"], entry["started"], entry["status"],
                      entry["finished"], entry["exit_code"], list(entry["messages"]),
-                     {n["unique_id"]: RunNode(**n) for n in entry["nodes"]}, entry["file"], entry["reported_rows"])
+                     {n["unique_id"]: RunNode(**n) for n in entry["nodes"]}, entry["file"], entry["reported_rows"],
+                     entry["invocation_id"], entry["artifact_dir"], entry["log_dir"])
 
 
 def _document(value: object) -> dict:
@@ -239,14 +267,20 @@ def _document(value: object) -> dict:
     for entry in doc["runs"]:
         if isinstance(entry, dict):
             entry.setdefault("reported_rows", None)  # Older journals did not record metrics.
+            entry.setdefault("invocation_id", "")
+            entry.setdefault("artifact_dir", "")
+            entry.setdefault("log_dir", "")
         _record(entry, {"scope", "id", "started", "finished", "status", "exit_code", "label", "file", "target",
-                        "reported_rows", "messages", "nodes"}, "historical run")
+                        "reported_rows", "invocation_id", "artifact_dir", "log_dir", "messages", "nodes"}, "historical run")
         scope, nodes, messages = entry["scope"], entry["nodes"], entry["messages"]
         try:
             if (not _HASH.fullmatch(scope) or not isinstance(nodes, list) or len(nodes) > MAX_NODES
                     or not isinstance(messages, list) or len(messages) > MAX_MESSAGES or not all(map(_classified, messages))
                     or entry["label"] not in _LABELS or (entry["target"] != "" and not _TARGET.fullmatch(entry["target"]))
-                    or _path(entry["file"]) != entry["file"]):
+                    or _path(entry["file"]) != entry["file"]
+                    or (entry["invocation_id"] != "" and _invocation_id(entry["invocation_id"]) != entry["invocation_id"])
+                    or (entry["artifact_dir"] != "" and _rel_dir(entry["artifact_dir"]) != entry["artifact_dir"])
+                    or (entry["log_dir"] != "" and _rel_dir(entry["log_dir"]) != entry["log_dir"])):
                 raise ValueError
             node_ids = set()
             for n in nodes:

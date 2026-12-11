@@ -224,6 +224,8 @@ class RunsPanel(Vertical):
                     yield Button('Cancel', id='runs-cancel', compact=True, tooltip='Cancel the active dbt run')
                     yield Button('Rerun', id='runs-rerun', compact=True, tooltip='Repeat this invocation')
                     yield Button('Investigate', id='runs-investigate', compact=True, tooltip='Inspect this failed test')
+                    yield Button('Context / Log…', id='runs-revalidate', compact=True,
+                                 tooltip='Inspect changes since this run, view local dbt.log, or revalidate investigation')
         yield Vertical(id='runs-config')
 
     def on_mount(self) -> None:
@@ -436,6 +438,8 @@ class RunsPanel(Vertical):
         self.query_one('#runs-rerun', Button).display = bool(key and runs.can_repeat(key))
         self.query_one('#runs-investigate', Button).display = bool(
             key and row and row.id and runs.can_investigate(key, row.id))
+        can_reval = getattr(runs, 'can_revalidate', None)
+        self.query_one('#runs-revalidate', Button).display = bool(key and callable(can_reval) and can_reval(key))
 
     @on(OptionList.OptionHighlighted, '#runs-nodes')
     def _highlight(self, event: OptionList.OptionHighlighted) -> None:
@@ -470,6 +474,9 @@ class RunsPanel(Vertical):
                 row = self.query_one('#runs-nodes', _Nodes).highlighted_option
                 if row and row.id and runs.can_investigate(key, row.id):
                     self.ide._investigate_run_node(key, row.id)
+            case 'runs-revalidate' if key and runs.can_revalidate(key):
+                row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+                runs.open_revalidation(key, node_id=str(row.id) if (row and row.id) else "")
 
     def configuring(self, widget: Widget) -> bool:
         return self._config is widget and self.is_attached

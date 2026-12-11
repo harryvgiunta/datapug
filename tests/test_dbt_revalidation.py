@@ -1,0 +1,154 @@
+"""Tests for historical dbt run inspection, local log viewing, and explicit revalidation."""
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+from textual.widgets import Button, Static, TextArea
+
+from datapug import dbt_run as dbt
+from datapug.dbt_revalidation import inspect_historical_run, read_local_dbt_log
+from datapug.run_history import RunHistory, RunRecord
+from datapug.tui.app import DataPugApp
+from datapug.tui.dbt_investigation import InvestigationScreen, RunRevalidateScreen
+from datapug.tui.session import Session
+from tests.test_dbt_investigation import TEST_ID, open_report, report
+from tests.test_native_tui import async_test
+
+
+def test_run_history_persists_invocation_and_relative_dirs_safely(tmp_path):
+    store = RunHistory(tmp_path)
+    inv = "12345678-1234-1234-1234-123456789abc"
+    rec = RunRecord(
+        "r1",
+        "ws-1",
+        "C:/proj",
+        "Build",
+        "demo / dev",
+        10.0,
+        status="failed",
+        finished=12.0,
+        exit_code=1,
+        invocation_id=inv,
+        artifact_dir="target/dev/.datapug-vars",
+        log_dir="logs",
+    )
+    store.save(rec)
+    loaded, = RunHistory(tmp_path).load("ws-1", "C:/proj")
+    assert loaded.invocation_id == inv
+    assert loaded.artifact_dir == "target/dev/.datapug-vars"
+    assert loaded.log_dir == "logs"
+
+    # Unsafe paths / non-UUIDs are stripped on encode and rejected if tampered on disk.
+    bad = replace(rec, id="r2", invocation_id="not-a-uuid", artifact_dir="../escape", log_dir="C:/abs/logs")
+    store.save(bad)
+    loaded2 = [r for r in RunHistory(tmp_path).load("ws-1", "C:/proj") if r.id == "r2"][0]
+    assert loaded2.invocation_id == "" and loaded2.artifact_dir == "" and loaded2.log_dir == ""
+
+    journal_path = tmp_path / "dbt-runs.json"
+    doc = json.loads(journal_path.read_text(encoding="utf-8"))
+    doc["runs"][0]["artifact_dir"] = "../tampered"
+    journal_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        RunHistory(tmp_path).load("ws-1", "C:/proj")
+
+
+def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching_artifacts(tmp_path):
+    run, result, _, settings = report(tmp_path, stored=False)
+    log_path = run.log_dir / "dbt.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("\x1b[31mERROR\x1b[0m failed relationship test\n", encoding="utf-8")
+
+    # Build a RunRecord matching what WorkspaceRuns persists.
+    record = RunRecord(
+        "hist1",
+        "ws",
+        str(run.root),
+        "Build",
+        "demo / dev",
+        100.0,
+        status="failed",
+        finished=105.0,
+        exit_code=1,
+        nodes={
+            n.unique_id: replace(
+                __import__("datapug.run_history", fromlist=["RunNode"]).RunNode(
+                    n.unique_id, n.status, n.reason, n.path, n.row, n.source_revision
+                )
+            )
+            for n in result.nodes
+        },
+        file=run.model_path,
+        invocation_id=result.invocation_id,
+        artifact_dir=run.artifact_dir.relative_to(run.root).as_posix(),
+        log_dir=run.log_dir.relative_to(run.root).as_posix(),
+    )
+
+    insp = inspect_historical_run(record, target_settings=settings)
+    assert insp.log_file == log_path
+    assert "ERROR failed relationship test" in read_local_dbt_log(log_path)
+    assert "\x1b[" not in read_local_dbt_log(log_path)
+    assert insp.revalidated_run is not None
+    assert TEST_ID in insp.revalidated_evidence
+    assert all(state == "unchanged" for _, state in insp.file_changes)
+
+    # Modifying the test file on disk is flagged and blocks stale revalidation.
+    (run.root / "models/schema.yml").write_text("# changed later\n", encoding="utf-8")
+    insp_dirty = inspect_historical_run(record, target_settings=settings)
+    assert ("models/schema.yml", "modified since run") in insp_dirty.file_changes
+    assert TEST_ID not in insp_dirty.revalidated_evidence
+
+    # Overwriting artifacts with a newer invocation blocks revalidation cleanly.
+    manifest_file = run.artifact_dir / "manifest.json"
+    mdata = json.loads(manifest_file.read_text(encoding="utf-8"))
+    mdata["metadata"]["invocation_id"] = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    manifest_file.write_text(json.dumps(mdata), encoding="utf-8")
+    insp_stale = inspect_historical_run(record, target_settings=settings)
+    assert insp_stale.revalidated_run is None
+    assert "different invocations" in insp_stale.artifact_status or "newer invocation" in insp_stale.artifact_status
+
+
+@async_test
+async def test_tui_restored_run_stays_non_executing_until_explicit_revalidation_and_views_log(tmp_path):
+    run, result, _, _ = report(tmp_path, stored=False)
+    log_path = run.log_dir / "dbt.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("12:00:01 Finished running 1 data test with 1 error\n", encoding="utf-8")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "state"))
+    async with app.run_test(size=(140, 50)) as pilot:
+        await open_report(pilot, app, run, result)
+        await pilot.press("escape")
+        run_id = app.runs.records[0].id
+
+    # Restart into a fresh session: restored run is display-only until user explicitly revalidates.
+    restored = DataPugApp(Session(data_dir=tmp_path / "state"))
+    async with restored.run_test(size=(140, 50)) as pilot:
+        restored.show_runs()
+        await restored.workers.wait_for_complete()
+        await pilot.pause()
+        record, = restored.runs.records
+        assert record.id == run_id and record.invocation_id == result.invocation_id
+        assert not restored.runs.can_repeat(run_id)
+        assert not restored.runs.can_investigate(run_id, TEST_ID)
+
+        # Open explicit Context / Log… revalidation modal.
+        assert await pilot.click("#runs-revalidate")
+        await pilot.pause()
+        assert isinstance(restored.screen, RunRevalidateScreen)
+        assert "unchanged" in str(restored.screen.query_one("#reval-files", Static).content)
+
+        # View local dbt.log directly in modal.
+        assert await pilot.click("#reval-log")
+        await pilot.pause()
+        log_view = restored.screen.query_one("#reval-log-text", TextArea)
+        assert log_view.display and "Finished running 1 data test" in log_view.text
+
+        # Explicitly open InvestigationScreen (still zero automatic DB reads).
+        assert await pilot.click("#reval-investigate")
+        await pilot.pause()
+        assert isinstance(restored.screen, InvestigationScreen)
+        assert restored.screen.sample is None
+        await pilot.press("escape")
+        await pilot.press("escape")

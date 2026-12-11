@@ -154,6 +154,16 @@ class WorkspaceRuns:
                     raise DbtError("The selected file or run configuration changed; nothing was executed.")
                 record.file = plan.model_path
                 try:
+                    if plan.artifact_dir.is_relative_to(plan.root):
+                        record.artifact_dir = plan.artifact_dir.relative_to(plan.root).as_posix()
+                except ValueError:
+                    pass
+                try:
+                    if plan.log_dir.is_relative_to(plan.root):
+                        record.log_dir = plan.log_dir.relative_to(plan.root).as_posix()
+                except ValueError:
+                    pass
+                try:
                     app.session.check_dbt_dispatch(plan.target)
                 except DbtError:
                     raise DbtError("PROTECTED: dbt target blocked; nothing was executed.") from None
@@ -169,6 +179,7 @@ class WorkspaceRuns:
                 if self._here(record):
                     app.runs_panel.show_runs(self._records)
                 result = await plan.execute(message, node_progress=node_update)
+                record.invocation_id = result.invocation_id
                 record.exit_code = result.exit_code
                 record.status = "success" if result.exit_code == 0 else "failed"
                 if result.nodes:
@@ -468,6 +479,52 @@ class WorkspaceRuns:
                                                 app._query_runner, action.current,
                                                 session.dbt_target_settings(str(action.plan.root)),
                                                 min(10, session.query_timeout(session.source))))
+
+    def can_revalidate(self, run_id: str) -> bool:
+        record = self.run_record(run_id)
+        return bool(record is not None and record.kind == "dbt" and record.status != "running")
+
+    def open_revalidation(self, run_id: str, node_id: str = "") -> None:
+        record = self.run_record(run_id)
+        if record is None or record.kind != "dbt" or record.status == "running":
+            return
+        from datapug.dbt_revalidation import inspect_historical_run
+        from .dbt_investigation import RunRevalidateScreen
+
+        app = self.ide
+        session = app.session
+        scope = self._context()
+        source = session.source
+        target = app._destination_target
+        settings = session.dbt_target_settings(record.project)
+        runtime_path = session.dbt_runtime_path
+
+        def current() -> bool:
+            return (
+                not app._closing
+                and scope == self._context()
+                and source is session.source
+                and target == app._destination_target
+                and (settings, runtime_path) == (session.dbt_target_settings(record.project), session.dbt_runtime_path)
+            )
+
+        inspection = inspect_historical_run(
+            record,
+            target_settings=settings,
+            runtime_path=runtime_path,
+            source=source,
+        )
+        app.push_screen(
+            RunRevalidateScreen(
+                inspection,
+                requested_node_id=node_id,
+                source=source,
+                runner=app._query_runner,
+                current=current,
+                settings=settings,
+                timeout=min(10, session.query_timeout(source)),
+            )
+        )
 
     def find_failed_node(
         self,
