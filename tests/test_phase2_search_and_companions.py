@@ -182,12 +182,23 @@ async def test_tui_find_bar_regex_lock_and_project_replace_workflow(tmp_path):
     app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
     async with app.run_test(size=(130, 44)) as pilot:
         app.open_dbt_file(str(root), "models/one.sql")
-        await app.workers.wait_for_complete()
+        # Wait for open/diff/impact/git workers and timers to settle before applying a
+        # synthetic diff lock, otherwise an in-flight overlay refresh clears it to "".
+        dc = app.diff_controller
+        for _ in range(40):
+            await pilot.pause(0.05)
+            await app.workers.wait_for_complete()
+            if (dc._draft_timer is None and not dc._draft_busy and not dc._draft_pending
+                    and dc._impact_timer is None and not dc._impact_busy and not dc._impact_pending
+                    and not app.git_badge._reading and not app.git_badge._pending):
+                break
+        await pilot.pause()
 
         # Verify FindBar respects diff_lock_reason (cannot replace locked buffer).
         app.editor.set_diff_lock("Locked in AI Review")
         await pilot.press("ctrl+f")
         bar = app.query_one(FindBar)
+        assert bar.display
         assert not bar.query_one("#find-replacement").display
         await pilot.press("escape")
         app.editor.set_diff_lock("")
