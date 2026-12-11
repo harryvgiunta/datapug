@@ -5602,8 +5602,11 @@ class DataPugApp(App):
         if (self._closing or not self.session.dbt_enabled or not home or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; reopen the project before creating a file.")
-        path, contents = create_project_file(DbtFiles(home), destination, text, model=model, folder=folder,
-                                             occupied=self._dbt_open_paths(home), reviewed_path=reviewed_path)
+        path, contents = create_project_file(
+            DbtFiles(home), destination, text, model=model, folder=folder,
+            occupied=self._dbt_open_paths(home), reviewed_path=reviewed_path,
+            allow_companions=(not model and folder is None and reviewed_path is None),
+        )
         page = self._dbt_file_page(home, path, contents)
         self._capture_workspace()
         self.save_workspace(pages=[*self.session.workspace["pages"], page], **self._workspace_snapshot)

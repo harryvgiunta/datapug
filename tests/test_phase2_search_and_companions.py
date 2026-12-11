@@ -221,3 +221,55 @@ async def test_tui_find_bar_regex_lock_and_project_replace_workflow(tmp_path):
         assert m2.read_text(encoding="utf-8") == "select legacy_id from raw_b\n"
         # Active clean editor reconciled automatically!
         assert app.editor.text == "select modern_id from raw_a\n"
+
+
+def test_task_definition_companions_editable_creatable_manually_but_blocked_for_ai(tmp_path):
+    from datapug.dbt_create import create_project_file
+
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    manual_companions = [
+        "Makefile",
+        "justfile",
+        ".justfile",
+        ".pre-commit-config.yaml",
+        ".datapug.toml",
+        ".sqlfluff",
+        ".gitignore",
+        ".dbtignore",
+        ".env.example",
+        ".github/workflows/dbt-ci.yml",
+    ]
+
+    # AI/default path (allow_companions=False) must refuse creating companion/task files.
+    for rel in manual_companions:
+        with pytest.raises(DbtError):
+            create_project_file(files, rel, "# blocked\n", model=False)
+
+    # Manual UI creation (allow_companions=True) succeeds and stays strictly outside AI context.
+    for rel in manual_companions:
+        created, saved = create_project_file(files, rel, "# created\n", model=False, allow_companions=True)
+        assert created == rel and saved.text == "# created\n"
+        assert files.is_companion_path(rel)
+        assert not files.is_ai_readable(rel)
+
+    listed = set(files.paths())
+    ai_listed = set(files.ai_paths())
+    index = DbtIndex(files, {})
+    for rel in manual_companions:
+        assert rel in listed
+        assert rel not in ai_listed
+        assert rel not in index.properties_paths
+
+    # Secrets and arbitrary hidden files stay refused even with allow_companions=True.
+    for forbidden in (
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".github/CODEOWNERS",
+        "profiles.yml",
+        "models/.hidden.sql",
+        "config/db_credentials.json",
+    ):
+        with pytest.raises(DbtError):
+            create_project_file(files, forbidden, "nope\n", model=False, allow_companions=True)

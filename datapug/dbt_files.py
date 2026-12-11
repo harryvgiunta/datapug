@@ -18,7 +18,12 @@ _FILE_LIMIT = 2 * 1024 * 1024
 _TREE_LIMIT = 20_000
 _EDITABLE = {".sql", ".yml", ".yaml", ".md", ".csv", ".py"}
 _CONTROL_FILES = {".gitignore", ".dbtignore"}
-_COMPANION_FILES = {".sqlfluff", ".sqlfluffignore", "pyproject.toml", ".env.example", ".env.sample", ".env.template"}
+_COMPANION_FILES = {
+    ".sqlfluff", ".sqlfluffignore", "pyproject.toml",
+    ".env.example", ".env.sample", ".env.template",
+    "makefile", "gnumakefile", "justfile", ".justfile",
+    ".pre-commit-config.yaml", ".datapug.toml",
+}
 _COMPANION_SUFFIXES = {".sh", ".bash", ".zsh", ".ps1", ".json"}
 _REQUIREMENTS_RE = re.compile(r"^requirements(?:[._-][A-Za-z0-9._-]+)?\.txt$", re.IGNORECASE)
 _SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks"}
