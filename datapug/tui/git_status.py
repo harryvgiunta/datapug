@@ -24,12 +24,15 @@ from datapug.dbt_git import (
     format_fetch_freshness,
     git_change_diff,
     git_commit,
+    git_discard_path,
     git_fetch,
     git_pull_ff_only,
     git_push,
+    git_stage_all,
     git_stage_path,
     git_staged_diff,
     git_status,
+    git_unstage_all,
     git_unstage_path,
     list_git_branches,
     pr_check_status,
@@ -121,6 +124,37 @@ class GitCreatePrScreen(DbtDialog):
         self.dismiss((title, body, base, draft))
 
 
+class GitDiscardConfirmScreen(DbtDialog):
+    """Explicit confirmation before reverting working-tree edits on a tracked file."""
+
+    AUTO_FOCUS = "#dbt-close"
+    DEFAULT_CSS = """
+    GitDiscardConfirmScreen .dbt-dialog { width: 76; max-width: 100%; }
+    GitDiscardConfirmScreen .discard-detail { color: $text-muted; margin-bottom: 1; }
+    """
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._path = path
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dbt-dialog"):
+            yield Static(f"Discard working-tree changes to {_display(self._path)}?", markup=False)
+            yield Static(
+                "This restores the file on disk to the staged index (or HEAD) copy. "
+                "Local unstaged edits on disk cannot be recovered via Git.",
+                classes="discard-detail",
+                markup=False,
+            )
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Discard changes", id="git-discard-confirm", variant="error", compact=True)
+                yield Button("Cancel", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#git-discard-confirm")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+
 class GitStatusScreen(DbtDialog):
     BINDINGS = [
         Binding("f5", "refresh_status", "Refresh"),
@@ -130,16 +164,20 @@ class GitStatusScreen(DbtDialog):
     AUTO_FOCUS = "#git-changes"
     DEFAULT_CSS = """
     GitStatusScreen {
-        .dbt-dialog { width: 96; height: 92%; padding: 0 1; }
+        .dbt-dialog { width: 104; max-width: 100%; height: 92%; padding: 0 1; }
         #git-summary { text-style: bold; margin-bottom: 0; }
         #git-meta { color: $text-muted; margin-bottom: 0; }
+        #git-draft-warning { color: $warning; display: none; margin-bottom: 0; }
+        #git-remote-row { height: auto; display: none; margin-top: 0; }
+        #git-remote-label { width: auto; padding: 0 1 0 0; color: $text-muted; }
+        #git-remote-select { width: 28; }
         #git-sync-row, #git-stage-row, #git-branch-row, #git-commit-row { height: auto; margin-top: 0; }
         #git-changes { height: 1fr; min-height: 4; }
         #git-branch-select { width: 1fr; }
         #git-branch-name, #git-commit-message { width: 1fr; }
         #dbt-message { margin-bottom: 0; }
         .dbt-buttons Button, #git-sync-row Button, #git-stage-row Button, #git-branch-row Button, #git-commit-row Button {
-            width: auto; min-width: 6; margin-right: 1;
+            width: auto; min-width: 5; margin-right: 1;
         }
     }
     """
@@ -153,6 +191,7 @@ class GitStatusScreen(DbtDialog):
         publish: Callable[[GitStatus | None, str], None],
         reconcile: Callable[[Path, bool], object] | None = None,
         open_terminal: Callable[[Path, str], None] | None = None,
+        unsaved_drafts: Callable[[], tuple[str, ...]] | None = None,
     ) -> None:
         super().__init__()
         self.home, self._root = home, status.root
@@ -160,14 +199,20 @@ class GitStatusScreen(DbtDialog):
         self._is_current, self._publish = current, publish
         self._reconcile = reconcile
         self._open_terminal = open_terminal
+        self._unsaved_drafts = unsaved_drafts
         self._branches: tuple[GitBranch, ...] = ()
         self._host_kind: str = ""
+        self._suggested_terminal_cmd: str = ""
         self._busy = self._creating = False
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
             yield Static(id="git-summary", markup=False)
             yield Static(id="git-meta", markup=False)
+            yield Static("", id="git-draft-warning", markup=False)
+            with Horizontal(id="git-remote-row"):
+                yield Static("Remote:", id="git-remote-label", markup=False)
+                yield Select([], prompt="Select remote…", allow_blank=True, id="git-remote-select", compact=True)
             with Horizontal(id="git-sync-row"):
                 yield Button("Fetch", id="git-fetch", compact=True)
                 yield Button("Pull (--ff-only)", id="git-pull", compact=True)
@@ -181,7 +226,10 @@ class GitStatusScreen(DbtDialog):
             yield changes
             with Horizontal(id="git-stage-row"):
                 yield Button("Stage", id="git-stage", compact=True)
+                yield Button("Stage All", id="git-stage-all", compact=True)
                 yield Button("Unstage", id="git-unstage", compact=True)
+                yield Button("Unstage All", id="git-unstage-all", compact=True)
+                yield Button("Discard…", id="git-discard", variant="warning", compact=True)
                 yield Button("Staged Diff", id="git-staged-diff", compact=True)
                 yield Button("Refresh", id="git-refresh", compact=True)
             with Horizontal(id="git-commit-row"):
@@ -200,11 +248,61 @@ class GitStatusScreen(DbtDialog):
         self._show_status(self.status)
         self.call_after_refresh(self.action_refresh_status)
 
+    def _selected_remote(self) -> str:
+        status = self.status
+        if status is None or not status.remotes:
+            return ""
+        if len(status.remotes) == 1:
+            return status.remote or status.remotes[0]
+        try:
+            raw = self.query_one("#git-remote-select", Select).value
+            if isinstance(raw, str) and raw in status.remotes:
+                return raw
+        except Exception:
+            pass
+        return status.remote or status.remotes[0]
+
+    def _update_remote_select(self) -> None:
+        status = self.status
+        row = self.query_one("#git-remote-row", Horizontal)
+        remotes = status.remotes if status is not None else ()
+        if len(remotes) <= 1:
+            row.display = False
+            return
+        row.display = True
+        picker = self.query_one("#git-remote-select", Select)
+        current_val = picker.value if isinstance(picker.value, str) and picker.value in remotes else None
+        preferred = current_val or (status.remote if status and status.remote in remotes else remotes[0])
+        with picker.prevent(Select.Changed):
+            picker.set_options([(r, r) for r in remotes])
+            picker.value = preferred
+
+    def _update_draft_warning(self) -> None:
+        banner = self.query_one("#git-draft-warning", Static)
+        drafts = self._unsaved_drafts() if self._unsaved_drafts is not None else ()
+        if not drafts:
+            banner.display = False
+            banner.update("")
+            return
+        preview = ", ".join(_display(p) for p in drafts[:3])
+        extra = f" (+{len(drafts) - 3} more)" if len(drafts) > 3 else ""
+        banner.update(f"Unsaved editor draft(s) (Git stages saved files on disk): {preview}{extra}")
+        banner.display = True
+
     def _set_controls_enabled(self) -> None:
         status = self.status
         busy = self._busy
         unavailable = busy or status is None
         staged_count = sum(1 for c in (status.changes if status else ()) if c.xy != "??" and c.xy[0] != " ")
+        unstaged_count = sum(1 for c in (status.changes if status else ()) if c.xy == "??" or c.xy[1] != " ")
+        selected = self._selected_change()
+        can_discard = bool(
+            selected is not None
+            and selected.xy != "??"
+            and selected.xy not in _CONFLICTS
+            and len(selected.xy) == 2
+            and selected.xy[1] != " "
+        )
         has_remote = bool(status and (status.remote or status.remotes))
         has_upstream = bool(status and status.upstream)
         for btn_id, disabled in (
@@ -216,7 +314,10 @@ class GitStatusScreen(DbtDialog):
             ("#git-pull", unavailable or not has_upstream or not (status and status.ref)),
             ("#git-push", unavailable or not has_remote or not (status and status.ref)),
             ("#git-stage", unavailable or not (status and status.changes)),
+            ("#git-stage-all", unavailable or not unstaged_count),
             ("#git-unstage", unavailable or not staged_count),
+            ("#git-unstage-all", unavailable or not staged_count),
+            ("#git-discard", unavailable or not can_discard),
             ("#git-staged-diff", unavailable or not staged_count),
             ("#git-commit", unavailable or not staged_count),
             ("#git-pr-create", unavailable or not self._host_kind or not (status and status.ref)),
@@ -230,6 +331,27 @@ class GitStatusScreen(DbtDialog):
         try:
             push_btn = self.query_one("#git-push", Button)
             push_btn.label = "Publish" if (status is not None and not status.upstream) else "Push"
+        except Exception:
+            pass
+        try:
+            pr_tip = (
+                f"Create PR/MR via {self._host_kind}"
+                if self._host_kind
+                else "Install GitHub CLI (gh) or GitLab CLI (glab) on PATH to create PRs here."
+            )
+            chk_tip = (
+                f"View PR/MR checks via {self._host_kind}"
+                if self._host_kind
+                else "Install GitHub CLI (gh) or GitLab CLI (glab) on PATH to view PR checks here."
+            )
+            self.query_one("#git-pr-create", Button).tooltip = pr_tip
+            self.query_one("#git-pr-checks", Button).tooltip = chk_tip
+            term_btn = self.query_one("#git-terminal", Button)
+            term_btn.tooltip = (
+                f"Open terminal prefilled with: {self._suggested_terminal_cmd}"
+                if self._suggested_terminal_cmd
+                else "Open interactive terminal in repository root"
+            )
         except Exception:
             pass
 
@@ -249,11 +371,15 @@ class GitStatusScreen(DbtDialog):
             meta = f"Repo: {_display(status.root.name)} · {_sync_summary_suffix(status)}"
             if self._host_kind:
                 meta += f" · CLI: {self._host_kind}"
+            else:
+                meta += " · PR CLI: install gh or glab"
             changes.add_options(_change_label(change) for change in status.changes)
             if changes.option_count:
                 changes.highlighted = min(prev_index or 0, changes.option_count - 1)
         self.query_one("#git-summary", Static).update(summary)
         self.query_one("#git-meta", Static).update(meta)
+        self._update_draft_warning()
+        self._update_remote_select()
         self._update_branch_select()
         self._set_controls_enabled()
 
@@ -292,7 +418,11 @@ class GitStatusScreen(DbtDialog):
                     await job()
             except (DbtError, OSError) as exc:
                 if self._active():
-                    self._message(str(exc) if isinstance(exc, DbtError) else "Git could not access the repository.")
+                    msg = str(exc) if isinstance(exc, DbtError) else "Git could not access the repository."
+                    if self._host_kind and any(tok in msg.lower() for tok in ("auth", "login", "token", "logged in")):
+                        self._suggested_terminal_cmd = f"{self._host_kind} auth login"
+                        msg += f" (Click Terminal… for `{self._suggested_terminal_cmd}`.)"
+                    self._message(msg)
             finally:
                 self._busy = self._creating = False
                 if self.is_mounted:
@@ -357,6 +487,10 @@ class GitStatusScreen(DbtDialog):
 
         self._start("Reading saved changes…", show_diff)
 
+    @on(OptionList.OptionHighlighted, "#git-changes")
+    def _change_highlighted(self) -> None:
+        self._set_controls_enabled()
+
     @on(Button.Pressed, "#git-stage")
     def action_stage_selected(self) -> None:
         status = self.status
@@ -371,6 +505,19 @@ class GitStatusScreen(DbtDialog):
 
         self._start(f"Staging {_display(change.path)}…", do_stage)
 
+    @on(Button.Pressed, "#git-stage-all")
+    def _stage_all(self) -> None:
+        status = self.status
+        if status is None or self._busy or not self._active():
+            return
+
+        async def do_stage_all() -> None:
+            result = await asyncio.to_thread(git_stage_all, self.home, status)
+            if self._active():
+                await self._reload(result.message, trigger_reconcile=result.ok)
+
+        self._start("Staging all changes…", do_stage_all)
+
     @on(Button.Pressed, "#git-unstage")
     def action_unstage_selected(self) -> None:
         status = self.status
@@ -384,6 +531,39 @@ class GitStatusScreen(DbtDialog):
                 await self._reload(result.message, trigger_reconcile=result.ok)
 
         self._start(f"Unstaging {_display(change.path)}…", do_unstage)
+
+    @on(Button.Pressed, "#git-unstage-all")
+    def _unstage_all(self) -> None:
+        status = self.status
+        if status is None or self._busy or not self._active():
+            return
+
+        async def do_unstage_all() -> None:
+            result = await asyncio.to_thread(git_unstage_all, self.home, status)
+            if self._active():
+                await self._reload(result.message, trigger_reconcile=result.ok)
+
+        self._start("Unstaging all changes…", do_unstage_all)
+
+    @on(Button.Pressed, "#git-discard")
+    def _discard_selected(self) -> None:
+        status = self.status
+        change = self._selected_change()
+        if status is None or change is None or self._busy or not self._active():
+            return
+
+        def confirmed(ok: bool | None) -> None:
+            if not ok or not self._active():
+                return
+
+            async def do_discard() -> None:
+                result = await asyncio.to_thread(git_discard_path, self.home, status, change.path, xy=change.xy)
+                if self._active():
+                    await self._reload(result.message, trigger_reconcile=result.ok)
+
+            self._start(f"Discarding {_display(change.path)}…", do_discard, creating=True)
+
+        self.app.push_screen(GitDiscardConfirmScreen(change.path), confirmed)
 
     @on(Button.Pressed, "#git-staged-diff")
     def _inspect_staged_diff(self) -> None:
@@ -417,9 +597,11 @@ class GitStatusScreen(DbtDialog):
             if self._active():
                 if result.ok and field.value.strip() == message:
                     field.value = ""
+                    self._suggested_terminal_cmd = ""
                 notice = result.message
                 if not result.ok and result.needs_interactive:
-                    notice += " (Use Terminal… for interactive signing/hooks.)"
+                    self._suggested_terminal_cmd = "git commit"
+                    notice += " (Click Terminal… to run `git commit` interactively.)"
                 # Always reconcile after git commit (even on non-zero exit), because
                 # pre-commit hooks frequently reformat staged/working-tree files before failing.
                 await self._reload(notice, trigger_reconcile=True)
@@ -431,16 +613,20 @@ class GitStatusScreen(DbtDialog):
         status = self.status
         if status is None or self._busy or not self._active():
             return
+        remote = self._selected_remote()
 
         async def do_fetch() -> None:
-            result = await asyncio.to_thread(git_fetch, self.home, status)
+            result = await asyncio.to_thread(git_fetch, self.home, status, remote=remote)
             if self._active():
                 notice = result.message
-                if not result.ok and result.needs_interactive:
-                    notice += " (Use Terminal… for interactive credentials.)"
+                if result.ok:
+                    self._suggested_terminal_cmd = ""
+                elif result.needs_interactive:
+                    self._suggested_terminal_cmd = f"git fetch --prune {remote}".strip()
+                    notice += f" (Click Terminal… to run `{self._suggested_terminal_cmd}` interactively.)"
                 await self._reload(notice)
 
-        self._start("Fetching from remote…", do_fetch)
+        self._start(f"Fetching from {remote or 'remote'}…", do_fetch)
 
     @on(Button.Pressed, "#git-pull")
     def _pull(self) -> None:
@@ -451,7 +637,16 @@ class GitStatusScreen(DbtDialog):
         async def do_pull() -> None:
             result = await asyncio.to_thread(git_pull_ff_only, self.home, status)
             if self._active():
-                await self._reload(result.message, trigger_reconcile=result.ok)
+                notice = result.message
+                if result.ok:
+                    self._suggested_terminal_cmd = ""
+                elif result.diverged:
+                    self._suggested_terminal_cmd = "git pull --rebase"
+                    notice += " (Click Terminal… for `git pull --rebase`.)"
+                elif result.needs_interactive:
+                    self._suggested_terminal_cmd = "git pull"
+                    notice += " (Click Terminal… to resolve interactively.)"
+                await self._reload(notice, trigger_reconcile=result.ok)
 
         self._start("Pulling (--ff-only)…", do_pull, creating=True)
 
@@ -460,13 +655,24 @@ class GitStatusScreen(DbtDialog):
         status = self.status
         if status is None or self._busy or not self._active():
             return
+        remote = self._selected_remote()
 
         async def do_push() -> None:
-            result = await asyncio.to_thread(git_push, self.home, status)
+            result = await asyncio.to_thread(git_push, self.home, status, remote=remote)
             if self._active():
                 notice = result.message
-                if not result.ok and result.needs_interactive:
-                    notice += " (Use Terminal… for interactive credentials.)"
+                if result.ok:
+                    self._suggested_terminal_cmd = ""
+                elif result.diverged:
+                    self._suggested_terminal_cmd = "git pull --rebase"
+                    notice += " (Click Terminal… for `git pull --rebase`.)"
+                elif result.needs_interactive:
+                    self._suggested_terminal_cmd = (
+                        f"git push -u {remote} {status.ref}".strip()
+                        if (not status.upstream and remote and status.ref)
+                        else "git push"
+                    )
+                    notice += f" (Click Terminal… to run `{self._suggested_terminal_cmd}` interactively.)"
                 await self._reload(notice, trigger_reconcile=result.ok)
 
         self._start("Pushing branch…", do_push, creating=True)
@@ -543,6 +749,7 @@ class GitStatusScreen(DbtDialog):
             report = await asyncio.to_thread(pr_check_status, self.home, status)
             if self._active():
                 self._message("")
+                self._suggested_terminal_cmd = "gh pr checks --watch" if report.host == "gh" else "glab mr view"
                 text = report.summary + (f"\n\nURL: {report.url}" if report.url else "")
                 self.app.push_screen(DbtDiffScreen(f"PR Checks ({report.host})", text))
 
@@ -553,8 +760,11 @@ class GitStatusScreen(DbtDialog):
         if self._busy or not self._active() or self._open_terminal is None:
             return
         root = self._root
+        cmd = self._suggested_terminal_cmd
+        if not cmd and self.status is not None and not (self.status.remote or self.status.remotes):
+            cmd = "git remote -v"
         self.dismiss(None)
-        self._open_terminal(root, "")
+        self._open_terminal(root, cmd)
 
     @on(Button.Pressed, "#git-close")
     def action_cancel(self) -> None:
@@ -649,6 +859,7 @@ class GitStatusButton(Button):
         *,
         reconcile: Callable[[Path, bool], object] | None = None,
         open_terminal: Callable[[Path, str], None] | None = None,
+        unsaved_drafts: Callable[[], tuple[str, ...]] | None = None,
     ) -> None:
         target = self._target
         status, error = self._snapshot
@@ -665,4 +876,5 @@ class GitStatusButton(Button):
             current=lambda: self.is_mounted and target is self._target,
             reconcile=reconcile,
             open_terminal=open_terminal,
+            unsaved_drafts=unsaved_drafts,
         ))

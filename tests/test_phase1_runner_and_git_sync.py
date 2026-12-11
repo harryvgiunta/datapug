@@ -610,3 +610,135 @@ async def test_tui_command_runner_displays_resolved_dbt_runtime_and_target(tmp_p
         assert "dbt runtime:" in summary
         assert "target: dev_pg" in summary
         await pilot.press("escape")
+
+
+def test_git_stage_all_unstage_all_and_safe_discard(tmp_path):
+    from datapug.dbt_git import git_discard_path, git_stage_all, git_unstage_all
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    put(dbt_root, "models/orders.sql", "select 2 as id\n")
+    put(dbt_root, "models/extra.sql", "select 99 as extra\n")
+
+    st = git_status(dbt_root)
+    assert st is not None and len(st.changes) == 2
+
+    # Discard refuses untracked files without deleting them!
+    untracked_res = git_discard_path(dbt_root, st, "project/models/extra.sql", xy="??")
+    assert not untracked_res.ok and "untracked" in untracked_res.message.lower()
+    assert (dbt_root / "models/extra.sql").is_file()
+
+    # Stage All stages both modified and untracked files.
+    assert git_stage_all(dbt_root, st).ok
+    st_staged = git_status(dbt_root)
+    assert st_staged is not None
+    assert all(c.xy != "??" and c.xy[0] != " " for c in st_staged.changes)
+
+    # Discard refuses staged-only file (no unstaged worktree edit).
+    staged_only = git_discard_path(dbt_root, st_staged, "project/models/orders.sql", xy="M ")
+    assert not staged_only.ok and "unstage" in staged_only.message.lower()
+
+    # Unstage All unstages everything without losing working tree edits.
+    assert git_unstage_all(dbt_root, st_staged).ok
+    st_unstaged = git_status(dbt_root)
+    assert st_unstaged is not None
+    assert all(c.xy == "??" or c.xy[0] == " " for c in st_unstaged.changes)
+    assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 2 as id\n"
+
+    # Discard restores tracked working-tree modification cleanly.
+    discard_ok = git_discard_path(dbt_root, st_unstaged, "project/models/orders.sql", xy=" M")
+    assert discard_ok.ok
+    assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 1 as id\n"
+
+
+@async_test
+async def test_tui_git_status_stage_all_discard_remote_picker_draft_warning_and_prefilled_terminal(tmp_path, monkeypatch):
+    from datapug.tui.command_runner import CommandRunnerScreen
+    from datapug.tui.git_status import GitDiscardConfirmScreen, GitStatusScreen
+
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+    # Add a second remote to verify multi-remote picker appears.
+    bare2 = tmp_path / "upstream.git"
+    bare2.mkdir()
+    _run_git(bare2, "init", "--bare", "-b", "main")
+    _run_git(work, "remote", "add", "upstream", str(bare2))
+
+    # Create divergence on main so Pull (--ff-only) suggests `git pull --rebase`.
+    other = tmp_path / "other"
+    _run_git(tmp_path, "clone", str(bare), str(other))
+    _run_git(other, "config", "user.name", "Other")
+    _run_git(other, "config", "user.email", "other@example.com")
+    put(other / "project", "models/orders.sql", "select 500 as id\n")
+    _run_git(other, "commit", "-qam", "remote diverge")
+    _run_git(other, "push", "origin", "main")
+
+    put(dbt_root, "models/orders.sql", "select 200 as id\n")
+    _run_git(work, "commit", "-qam", "local diverge")
+    _run_git(work, "fetch", "origin")
+
+    # Modify tracked file on disk for Stage All / Discard testing.
+    put(dbt_root, "models/orders.sql", "select 300 as id\n")
+
+    # Simulate missing gh/glab to verify disabled PR hint.
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if name in {"gh", "glab"} else real_which(name, *a, **kw))
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        # Simulate an unsaved editor draft diverging from saved disk revision.
+        app._dbt_file["revision"] = "0" * 64
+
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+
+        # Unsaved draft banner & multi-remote picker & missing PR CLI hint all visible!
+        draft_warn = app.screen.query_one("#git-draft-warning", Static)
+        assert draft_warn.display and "models/orders.sql" in str(draft_warn.content)
+        remote_select = app.screen.query_one("#git-remote-select", Select)
+        assert app.screen.query_one("#git-remote-row").display
+        assert remote_select.value in {"origin", "upstream"}
+        assert "install gh or glab" in str(app.screen.query_one("#git-meta", Static).content)
+        assert app.screen.query_one("#git-pr-create", Button).disabled
+
+        # Stage All -> Unstage All -> Discard (Cancel then Confirm).
+        assert await pilot.click("#git-stage-all")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.screen.query_one("#git-stage-all", Button).disabled
+        assert not app.screen.query_one("#git-unstage-all", Button).disabled
+
+        assert await pilot.click("#git-unstage-all")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app.screen.query_one("#git-discard", Button).disabled
+
+        # Discard -> Cancel keeps edits; Discard -> Confirm restores tracked file on disk!
+        assert await pilot.click("#git-discard")
+        await pilot.pause()
+        assert isinstance(app.screen, GitDiscardConfirmScreen)
+        assert await pilot.click("#dbt-close")
+        await pilot.pause()
+        assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 300 as id\n"
+
+        assert await pilot.click("#git-discard")
+        await pilot.pause()
+        assert isinstance(app.screen, GitDiscardConfirmScreen)
+        assert await pilot.click("#git-discard-confirm")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 200 as id\n"
+
+        # Diverged Pull (--ff-only) -> Terminal… prefills `git pull --rebase`!
+        assert await pilot.click("#git-pull")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "git pull --rebase" in str(app.screen.query_one("#dbt-message", Static).content)
+
+        assert await pilot.click("#git-terminal")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandRunnerScreen)
+        assert app.screen.query_one("#cmd-input", Input).value == "git pull --rebase"
+        await pilot.press("escape")

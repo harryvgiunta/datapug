@@ -5791,6 +5791,18 @@ class DataPugApp(App):
         self._flush_workspace()
         self._set_status(f"Reloaded {self._dbt_file['path']} · undo to restore the draft")
 
+    def _unsaved_dbt_draft_paths(self) -> tuple[str, ...]:
+        """Return project-relative paths of open dbt drafts whose editor text differs from disk revision."""
+        home = self._dbt_home
+        if not home or not self.session.dbt_enabled:
+            return ()
+        dirty = {
+            str(link["path"])
+            for _, link, draft in self._dbt_page_drafts(home)
+            if draft.dirty and link.get("path")
+        }
+        return tuple(sorted(dirty))
+
     @on(Button.Pressed, "#git-status")
     def action_git_status(self) -> None:
         if not self._modal_open():
@@ -5807,6 +5819,7 @@ class DataPugApp(App):
                     initial_mode="interactive",
                     cwd_override=root,
                 ),
+                unsaved_drafts=self._unsaved_dbt_draft_paths,
             )
 
     def _enclosing_git_root(self, home: str | Path | None = None) -> Path | None:

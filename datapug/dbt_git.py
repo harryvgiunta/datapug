@@ -958,6 +958,16 @@ def git_stage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResul
     return GitOpResult(True, f"Staged {clean}.", output=out)
 
 
+def git_stage_all(home: str | Path, status: GitStatus) -> GitOpResult:
+    """Stage all working-tree additions, modifications, and deletions in the repository."""
+    _, user_git, _, root = _user_git(home, status)
+    code, out = user_git.run(root, "add", "-A")
+    if code:
+        detail = out.splitlines()[0] if out else "Could not stage repository changes."
+        return GitOpResult(False, f"Failed to stage all changes: {detail}", output=out)
+    return GitOpResult(True, "Staged all changes.", output=out)
+
+
 def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
     """Unstage one repository-relative path without discarding working-tree edits."""
     git, user_git, _, root = _user_git(home, status)
@@ -971,6 +981,48 @@ def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpRes
         detail = out.splitlines()[0] if out else "Could not update the Git index."
         return GitOpResult(False, f"Failed to unstage {clean}: {detail}", output=out)
     return GitOpResult(True, f"Unstaged {clean}.", output=out)
+
+
+def git_unstage_all(home: str | Path, status: GitStatus) -> GitOpResult:
+    """Unstage all staged changes without modifying working-tree files."""
+    git, user_git, _, root = _user_git(home, status)
+    has_head = git.run(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
+    if has_head:
+        code, out = user_git.run(root, "restore", "--staged", "--", ".")
+    else:
+        code, out = user_git.run(root, "rm", "-r", "--cached", "--", ".")
+    if code:
+        detail = out.splitlines()[0] if out else "Could not unstage repository changes."
+        return GitOpResult(False, f"Failed to unstage all changes: {detail}", output=out)
+    return GitOpResult(True, "Unstaged all changes.", output=out)
+
+
+def git_discard_path(home: str | Path, status: GitStatus, path: str, *, xy: str = "") -> GitOpResult:
+    """Discard working-tree edits for one tracked file (never deletes untracked files or unmerged paths)."""
+    git, user_git, directory, root = _user_git(home, status)
+    clean = _relative(path).as_posix()
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before discarding changes.")
+    live_change = next((c for c in current.changes if c.path == clean), None)
+    eff_xy = live_change.xy if live_change is not None else xy
+    if eff_xy == "??":
+        return GitOpResult(
+            False,
+            f"{clean} is untracked; Discard never deletes untracked files. Delete it explicitly if unwanted.",
+        )
+    if "U" in eff_xy or eff_xy in {"DD", "AA"}:
+        return GitOpResult(False, f"{clean} has merge conflicts. Resolve conflicts before discarding.")
+    if live_change is None or (len(eff_xy) == 2 and eff_xy[1] == " "):
+        return GitOpResult(
+            False,
+            f"{clean} has no unstaged working-tree edits to discard (use Unstage for staged changes).",
+        )
+    code, out = user_git.run(root, "restore", "--worktree", "--", clean)
+    if code:
+        detail = out.splitlines()[0] if out else "Could not restore working-tree file."
+        return GitOpResult(False, f"Failed to discard {clean}: {detail}", output=out)
+    return GitOpResult(True, f"Discarded working-tree changes to {clean}.", output=out)
 
 
 def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None) -> str:
