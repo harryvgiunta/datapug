@@ -71,7 +71,7 @@ async def test_sqlfluff_matches_indent_builtin_format_and_intellisense_without_c
         await app.workers.wait_for_complete()
         await pilot.pause()
 
-        assert app.editor.indent_width == 2
+        assert app._editor_formatting_profile(app.editor.dialect).indent_size == 2
         assert app._completion_style().keyword_case == "lower"
 
         # Tab indents by 2 spaces matching .sqlfluff.

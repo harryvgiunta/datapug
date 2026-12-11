@@ -92,6 +92,8 @@ class FormattingSettings(Vertical):
         self._fields: dict[str, Input | Select[str] | Checkbox] = {}
         self._drafts: dict[str, dict[str, str | bool]] = {}
         self._preview_key: tuple[str, FormattingProfile] | None = None
+        self._repo_status_busy = False
+        self._repo_status_pending = False
 
     def compose(self) -> ComposeResult:
         profile = self.session.formatting_profile(self._dialect)
@@ -164,7 +166,10 @@ class FormattingSettings(Vertical):
             summary.update("Repository formatting: Built-in DataPug profile only (ignoring .sqlfluff / sqlfmt).")
         elif cfg is None:
             summary.update("Checking repository formatting configuration…")
-            self.run_worker(self._load_repo_status, group="settings-repo-format", exclusive=True, exit_on_error=False)
+            self._repo_status_pending = True
+            if not self._repo_status_busy:
+                self._repo_status_busy = True
+                self.run_worker(self._load_repo_status, group="settings-repo-format", exit_on_error=False)
         elif cfg.is_repo_managed:
             tool = PROJECT_TOOLS.get(cfg.tool, cfg.tool)
             if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
@@ -187,12 +192,17 @@ class FormattingSettings(Vertical):
         revoke_btn.display = bool(self.session.trusted_formatter_fingerprints())
 
     async def _load_repo_status(self) -> None:
-        home = self.session.dbt_project_dir
-        if not self.session.dbt_enabled or not home:
-            return
-        await asyncio.to_thread(self.session.refresh_repo_formatting, home)
-        if self.is_mounted:
-            self.refresh_repo_status()
+        try:
+            while self._repo_status_pending and self.is_mounted:
+                self._repo_status_pending = False
+                home = self.session.dbt_project_dir
+                if not self.session.dbt_enabled or not home:
+                    continue
+                await asyncio.to_thread(self.session.refresh_repo_formatting, home)
+                if self.is_mounted:
+                    self.refresh_repo_status()
+        finally:
+            self._repo_status_busy = False
 
     @on(Select.Changed, "#repo-format-mode")
     def _repo_mode_changed(self, event: Select.Changed) -> None:

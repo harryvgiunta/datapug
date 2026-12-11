@@ -562,6 +562,8 @@ class DataPugApp(App):
         self._reconcile_timer = None
         self._repo_format_timer: Timer | None = None
         self._repo_format_seq = 0
+        self._repo_format_scan_busy = False
+        self._repo_format_scan_pending: tuple[str, bool] | None = None
         self._declined_formatter_fps: set[str] = set()
         self._last_cli_formatted: tuple[str, str, str] | None = None
         self._pending_reconcile: dict[str, Any] | None = None
@@ -1664,9 +1666,6 @@ class DataPugApp(App):
     def _sync_repo_formatting_ui(self) -> None:
         if not self.is_mounted or self._closing:
             return
-        profile = self._editor_formatting_profile(self.editor.dialect)
-        if self.editor.indent_width != profile.indent_size:
-            self.editor.indent_width = profile.indent_size
         base_tip = binding_tooltip(self.BINDINGS, "format_sql")
         cfg = self._active_repo_format_config()
         if cfg is not None and cfg.is_repo_managed:
@@ -1694,36 +1693,53 @@ class DataPugApp(App):
         if not self.is_mounted or self._closing:
             return
         if not self.session.dbt_enabled or not self.session.dbt_project_dir:
+            self._repo_format_scan_pending = None
             self._cancel_repo_format_timer()
             self._sync_repo_formatting_ui()
             return
-        workspace = self._workspace_key
-        home = self.session.dbt_project_dir
-        target_path = file_path or (self._dbt_file["path"] if self._dbt_file and self._dbt_file["project_dir"] == home else "")
-        repo_root = self._enclosing_git_root(home)
+        prev = self._repo_format_scan_pending
+        merged_path = file_path or (prev[0] if prev is not None else "")
+        merged_announce = announce or (prev[1] if prev is not None else False)
+        self._repo_format_scan_pending = (merged_path, merged_announce)
+        if not self._repo_format_scan_busy:
+            self._repo_format_scan_busy = True
+            self.run_worker(self._repo_format_scan_loop, group="repo-formatting", exit_on_error=False)
 
-        async def _scan() -> None:
-            cfg = await asyncio.to_thread(
-                self.session.refresh_repo_formatting,
-                home,
-                file_path=target_path,
-                repo_root=repo_root,
-                source_key=workspace,
-            )
-            if (self._closing or not self.is_mounted or self._workspace_key != workspace
-                    or not self.session.dbt_enabled or self.session.dbt_project_dir != home):
-                return
-            self._sync_repo_formatting_ui()
-            if announce and cfg is not None and cfg.is_repo_managed:
-                if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
-                    suffix = "CLI active" if cfg.idle_autosave_eligible else "CLI trusted (Ctrl+Shift+F / Ctrl+S)"
-                elif cfg.executable is not None:
-                    suffix = "editor style matched · Ctrl+Shift+F or Ctrl+S to trust CLI"
-                else:
-                    suffix = "CLI not found · editor style matched"
-                self._set_status(f"Repo formatter: {cfg.summary} · {suffix}")
-
-        self.run_worker(_scan, group="repo-formatting", exclusive=True, exit_on_error=False)
+    async def _repo_format_scan_loop(self) -> None:
+        try:
+            while self._repo_format_scan_pending is not None and not self._closing and self.is_mounted:
+                file_path, announce = self._repo_format_scan_pending
+                self._repo_format_scan_pending = None
+                if not self.session.dbt_enabled or not self.session.dbt_project_dir:
+                    self._sync_repo_formatting_ui()
+                    continue
+                workspace = self._workspace_key
+                home = self.session.dbt_project_dir
+                target_path = file_path or (
+                    self._dbt_file["path"] if self._dbt_file and self._dbt_file["project_dir"] == home else ""
+                )
+                repo_root = self._enclosing_git_root(home)
+                cfg = await asyncio.to_thread(
+                    self.session.refresh_repo_formatting,
+                    home,
+                    file_path=target_path,
+                    repo_root=repo_root,
+                    source_key=workspace,
+                )
+                if (self._closing or not self.is_mounted or self._workspace_key != workspace
+                        or not self.session.dbt_enabled or self.session.dbt_project_dir != home):
+                    continue
+                self._sync_repo_formatting_ui()
+                if announce and cfg is not None and cfg.is_repo_managed:
+                    if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
+                        suffix = "CLI active" if cfg.idle_autosave_eligible else "CLI trusted (Ctrl+Shift+F / Ctrl+S)"
+                    elif cfg.executable is not None:
+                        suffix = "editor style matched · Ctrl+Shift+F or Ctrl+S to trust CLI"
+                    else:
+                        suffix = "CLI not found · editor style matched"
+                    self._set_status(f"Repo formatter: {cfg.summary} · {suffix}")
+        finally:
+            self._repo_format_scan_busy = False
 
     def _schedule_repo_autosave_format(self) -> None:
         self._cancel_repo_format_timer()
@@ -4319,7 +4335,7 @@ class DataPugApp(App):
 
     @on(GitStatusButton.SnapshotChanged)
     def _lineage_git_changed(self) -> None:
-        if self._workspace_ready and self.session.dbt_enabled:
+        if self._workspace_ready and self.session.dbt_enabled and not self._closing and self.is_mounted:
             self.dbt_authoring.request()
             self.diff_controller.sync_editor(check_external=True)
             self.diff_controller.request_lineage_impact()
