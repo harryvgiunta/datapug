@@ -24,10 +24,11 @@ from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_project_docs import DocColumn, DocCounts, DocProgress, DocTable
 from datapug.engine import transaction_open
 from datapug.formatting import FormattingProfile
+from datapug.repo_formatting import TOOL_LABELS as PROJECT_TOOLS, RepoFormatConfig
 from datapug.sql import SchemaContext
 from .dbt import DbtDialog
 from .dbt_maintenance_catalog import current_doc_schema
-from .dbt_maintenance_plan import LinkedInput, MaintenancePlan, build_maintenance_plan
+from .dbt_maintenance_plan import LinkedInput, MaintenancePlan, build_cli_format_plan, build_maintenance_plan
 from .editing import DraftTextArea
 
 if TYPE_CHECKING:
@@ -118,6 +119,8 @@ class _ReviewSite:
     address: tuple[str, str, str, str]
     pages: tuple[LinkedInput, ...]
     documentation: _DocumentationSettings | None
+    repo_format: RepoFormatConfig | None = None
+    repo_cli_trusted: bool = False
 
 
 class ProjectMaintenanceScreen(DbtDialog):
@@ -167,20 +170,38 @@ class ProjectMaintenanceScreen(DbtDialog):
         documentation = (_DocumentationSettings(session.ai_config, session.ai_provider_revision,
                                                  session.ai_allow_schema_refreshes, session.ai_schema_permission_revision)
                          if self.document_project else None)
+        repo_format = None if self.document_project else session.cached_repo_formatting(self.home)
+        repo_cli_trusted = bool(
+            repo_format is not None
+            and repo_format.is_repo_managed
+            and repo_format.executable is not None
+            and session.is_formatter_trusted(repo_format.trust_fingerprint, ide._workspace_key)
+        )
         return _ReviewSite(ide._workspace_key, (id(source), id(source.con), id(source.datasets), id(schema)), live,
                            session.dialect, session.formatting_profile(session.dialect),
-                           session.dbt_target_settings(self.home), address, pages, documentation)
+                           session.dbt_target_settings(self.home), address, pages, documentation,
+                           repo_format=repo_format, repo_cli_trusted=repo_cli_trusted)
 
     def _current(self) -> bool:
         return (not self.ide._closing and self.is_mounted and self.ide.screen is self
                 and self.ide._workspace_key == self.ide.session.source_key() and self.ide.session.dbt_enabled
                 and self.home == self.ide.session.dbt_project_dir and self._capture_site() == self.site)
 
+    def _format_title(self) -> str:
+        if self.document_project:
+            return f'{self.label} | {self._mode}'
+        repo = self.site.repo_format
+        if repo is not None and repo.is_repo_managed:
+            tool = PROJECT_TOOLS.get(repo.tool, repo.tool)
+            if self.site.repo_cli_trusted:
+                return f'{self.label} | {tool}'
+            return f'{self.label} | DataPug matching {tool}'
+        return self.label
+
     def compose(self) -> ComposeResult:
         classes = 'dbt-dialog diff manifest-dialog' if self.document_project else 'dbt-dialog diff'
         with Vertical(classes=classes):
-            yield Static(f'{self.label} | {self._mode}' if self.document_project else self.label,
-                         id='maintenance-title', markup=False)
+            yield Static(self._format_title(), id='maintenance-title', markup=False)
             stage = ('Reading current source schema...' if self.site.can_read_schema else 'Reading dbt project...')
             yield Static(stage if self.document_project else 'Reading project files...', id='maintenance-summary', markup=False)
             if self.document_project:
@@ -360,13 +381,32 @@ class ProjectMaintenanceScreen(DbtDialog):
                 replayed.add(request)
                 return self._responses[request]
 
-            fresh = await asyncio.to_thread(build_maintenance_plan, home=self.home, pages=site.pages,
-                                            document=self.document_project, dialect=site.dialect,
-                                            formatting=site.formatting, settings=site.settings, schema=schema,
-                                            project_only=site.workspace.startswith('dbt:'),
-                                            postgres=site.address, progress=(lambda e: self._progress(e, recheck=apply))
-                                            if self.document_project else None,
-                                            describe=(replay if apply else self._describe) if self._use_ai else None)
+            if not self.document_project and site.repo_format is not None and site.repo_cli_trusted:
+                fresh_repo = await asyncio.to_thread(
+                    self.ide.session.refresh_repo_formatting,
+                    self.home,
+                    repo_root=self.ide._enclosing_git_root(self.home),
+                    source_key=site.workspace,
+                )
+                self._check_site()
+                if (fresh_repo is None or fresh_repo.trust_fingerprint != site.repo_format.trust_fingerprint
+                        or not self.ide.session.is_formatter_trusted(fresh_repo.trust_fingerprint, site.workspace)):
+                    raise DbtError("Repository formatter configuration changed. Reopen Format Project.")
+                fresh = await build_cli_format_plan(
+                    self.home,
+                    site.pages,
+                    dialect=site.dialect,
+                    repo_config=fresh_repo,
+                )
+            else:
+                fresh = await asyncio.to_thread(build_maintenance_plan, home=self.home, pages=site.pages,
+                                                document=self.document_project, dialect=site.dialect,
+                                                formatting=site.formatting, settings=site.settings, schema=schema,
+                                                project_only=site.workspace.startswith('dbt:'),
+                                                postgres=site.address, progress=(lambda e: self._progress(e, recheck=apply))
+                                                if self.document_project else None,
+                                                describe=(replay if apply else self._describe) if self._use_ai else None,
+                                                repo_config=site.repo_format)
             self._check_site()
             if apply:
                 if len(replayed) != len(self._responses):

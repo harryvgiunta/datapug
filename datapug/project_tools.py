@@ -13,13 +13,14 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from datapug.dbt import DbtError
+from datapug.dbt import DbtError, _linked, _safe_root
 from datapug.dbt_create import ARTIFACT_ROOTS
 from datapug.dbt_edits import DbtDraft, save_dbt_drafts
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_git import git_status
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_run import _WindowsJob, _kill_and_reap, _native_dbt, _stop_process_tree
+from datapug.repo_formatting import detect_repo_formatting, is_sqlfluff_ignored, is_sqlfmt_excluded
 from datapug.sql import SqlError, lex_sql, statement_spans
 from datapug.tui.dbt_layout import DbtFormatError, _holes
 
@@ -64,10 +65,21 @@ class ToolReport:
     tool: str
     files: tuple[CheckedFile, ...]
     controls: dict[str, bytes | None]
+    config_root: Path | None = None
 
     @property
     def drafts(self) -> tuple[DbtDraft, ...]:
         return tuple(entry.draft for entry in self.files if entry.draft is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class BufferFormatResult:
+    tool: str
+    text: str
+    changed: bool
+    skipped_reason: str = ''
+    note: str = ''
+    findings: tuple[ToolFinding, ...] = ()
 
 
 def _executable(tool: str, chosen: str, perl: str) -> tuple[str, ...]:
@@ -157,7 +169,37 @@ def _inputs(project: DbtFiles, current: str | None) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
-def _controls(project: DbtFiles, tool: str, paths: tuple[str, ...]) -> dict[str, bytes | None]:
+def _resolved_config_root(project: DbtFiles, config_root: Path | None) -> Path:
+    if config_root is None:
+        return project.root
+    try:
+        candidate = _safe_root(config_root)
+    except (DbtError, OSError, ValueError):
+        return project.root
+    return candidate if project.root.is_relative_to(candidate) else project.root
+
+
+def _ancestor_config_file(project_root: Path, relative_path: str, filename: str,
+                          config_root: Path | None = None) -> Path | None:
+    limit = config_root if config_root is not None and project_root.is_relative_to(config_root) else project_root
+    folder = (project_root / relative_path).parent
+    while True:
+        candidate = folder / filename
+        try:
+            if not _linked(candidate) and stat.S_ISREG(candidate.lstat().st_mode):
+                return candidate
+        except OSError:
+            pass
+        if folder == limit or folder.parent == folder:
+            break
+        if _linked(folder.parent):
+            break
+        folder = folder.parent
+    return None
+
+
+def _controls(project: DbtFiles, tool: str, paths: tuple[str, ...],
+              *, config_root: Path | None = None) -> dict[str, bytes | None]:
     controls = {'dbt_project.yml', '.dbtignore'}
     for relative in paths:
         for folder in Path(relative).parents:
@@ -180,16 +222,56 @@ def _controls(project: DbtFiles, tool: str, paths: tuple[str, ...]) -> dict[str,
             if len(data) > _FILE or total > _BATCH:
                 raise DbtError('Project tool settings exceed review limits.')
             result[relative] = hashlib.sha256(data).digest()
+    effective_root = _resolved_config_root(project, config_root)
+    if effective_root != project.root:
+        # Also snapshot enclosing repo-root config files above dbt_project.yml.
+        extra_folders: list[Path] = []
+        folder = project.root.parent
+        while True:
+            extra_folders.append(folder)
+            if folder == effective_root or folder.parent == folder:
+                break
+            folder = folder.parent
+        for folder in extra_folders:
+            for name in (*_CONTROLS[tool], '.pre-commit-config.yaml'):
+                candidate = folder / name
+                rel_key = os.path.relpath(candidate, project.root).replace('\\', '/')
+                try:
+                    if _linked(candidate):
+                        raise DbtError('Project tool settings must be regular files.')
+                    info = candidate.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        raise DbtError('Project tool settings must be regular files.')
+                    with candidate.open('rb') as stream:
+                        data = stream.read(_FILE + 1)
+                except FileNotFoundError:
+                    result[rel_key] = None
+                else:
+                    total += len(data)
+                    if len(data) > _FILE or total > _BATCH:
+                        raise DbtError('Project tool settings exceed review limits.')
+                    result[rel_key] = hashlib.sha256(data).digest()
     return result
 
 
-def _prepare(home: str, tool: str, current: str | None, blocked: frozenset[str]) -> ToolReport:
+def _prepare(home: str, tool: str, current: str | None, blocked: frozenset[str],
+             *, paths: tuple[str, ...] | None = None, config_root: Path | None = None) -> ToolReport:
     project = DbtFiles(home)
     if project.config_error:
         raise DbtError('Repair dbt_project.yml before running a project tool.')
-    paths = _inputs(project, current)
+    if paths is not None:
+        ignored = DbtIgnore(project)
+        validated: list[str] = []
+        for item in paths:
+            resolved = project.editable_path(item)
+            if resolved.suffix.lower() != '.sql' or resolved.relative_to(project.root).as_posix() != item or ignored.match_file(item):
+                continue
+            validated.append(item)
+        selected = tuple(sorted(dict.fromkeys(validated)))
+    else:
+        selected = _inputs(project, current)
     files, total = [], 0
-    for relative in paths:
+    for relative in selected:
         if relative in blocked:
             raise DbtError(f'Save or reload the open draft for {relative} first.')
         source = project.read(relative)
@@ -198,7 +280,10 @@ def _prepare(home: str, tool: str, current: str | None, blocked: frozenset[str])
         if size > _FILE or total > _BATCH:
             raise DbtError('Tool review limit: 128 KiB per file and 2 MiB per selection.')
         files.append(CheckedFile(relative, source))
-    return ToolReport(project.root, tool, tuple(files), _controls(project, tool, paths))
+    effective_root = _resolved_config_root(project, config_root)
+    return ToolReport(project.root, tool, tuple(files),
+                      _controls(project, tool, selected, config_root=effective_root),
+                      config_root=effective_root if effective_root != project.root else None)
 
 
 def _positions(text: str):
@@ -215,7 +300,8 @@ def _positions(text: str):
     return position
 
 
-def _lint_record(entry: CheckedFile, root: Path, payload: str, code: int) -> tuple[CheckedFile, bool]:
+def _lint_record(entry: CheckedFile, root: Path, payload: str, code: int,
+                 *, cwd: Path | None = None, stdin: bool = False) -> tuple[CheckedFile, bool]:
     if code not in (0, 1):
         raise DbtError('SQLFluff could not lint this file. Check the selected version, dialect, project and templater.')
     try:
@@ -225,7 +311,16 @@ def _lint_record(entry: CheckedFile, root: Path, payload: str, code: int) -> tup
         if not isinstance(rows, list) or len(rows) != 1:
             raise ValueError
         record = rows[0]
-        if root / record['filepath'] != root / entry.path:
+        reported = record['filepath']
+        if not isinstance(reported, str):
+            raise ValueError
+        expected = (root / entry.path).resolve()
+        matched_path = (
+            (root / reported).resolve() == expected
+            or (cwd is not None and (cwd / reported).resolve() == expected)
+            or (stdin and reported in {'stdin', '<stdin>'})
+        )
+        if not matched_path:
             raise ValueError
         violations = record['violations']
         if not isinstance(violations, list) or len(violations) > 1000 or (code and not violations):
@@ -323,10 +418,11 @@ def _sqlfmt_scope(project: DbtFiles, entry: CheckedFile, dialect: str = 'postgre
 async def _check_file(report: ToolReport, project: DbtFiles, entry: CheckedFile, executable: tuple[str, ...],
                       fixes: bool, dialect: str, safe_config: str) -> CheckedFile:
     root, path = report.root, str(report.root / entry.path)
+    run_cwd = report.config_root or root
     tool = report.tool
     if tool == 'sqlfluff':
-        code, payload = await _invoke(executable, root, ('lint', '--format', 'json', '--processes', '1', '--', path))
-        entry, can_fix = _lint_record(entry, root, payload, code)
+        code, payload = await _invoke(executable, run_cwd, ('lint', '--format', 'json', '--processes', '1', '--', path))
+        entry, can_fix = _lint_record(entry, root, payload, code, cwd=run_cwd)
         if not fixes or not can_fix:
             return entry
         # SQLFluff's own fix engine filters templated patches and checks even
@@ -335,10 +431,9 @@ async def _check_file(report: ToolReport, project: DbtFiles, entry: CheckedFile,
     elif tool == 'sqlfmt':
         if not _sqlfmt_scope(project, entry, dialect):
             return replace(entry, note='Skipped: sqlfmt requires an authored dbt model query, not native DDL.')
-        config = next((str(root / folder / 'pyproject.toml') for folder in Path(entry.path).parents
-                       if report.controls.get((folder / 'pyproject.toml').as_posix()) is not None), None)
-        options = ('--config', config) if config else ()
-        code, _ = await _invoke(executable, root, ('--check', '--single-process', *options, '--', path))
+        cfg_file = _ancestor_config_file(root, entry.path, 'pyproject.toml', report.config_root)
+        options = ('--config', str(cfg_file)) if cfg_file else ()
+        code, _ = await _invoke(executable, run_cwd, ('--check', '--single-process', *options, '--', path))
         if code not in (0, 1):
             return replace(entry, note='sqlfmt could not check this file; no fix proposed.')
         if code == 0 or not fixes:
@@ -352,8 +447,8 @@ async def _check_file(report: ToolReport, project: DbtFiles, entry: CheckedFile,
         # Explicit CLI switches take precedence over output/inplace settings in the rcfile.
         args = ('--no-rcfile', '--noinplace', '--output', '-', '--format', 'text', '--maxlength', '0',
                 *(('--config', config) if config else ()), '-')
-    code, output = await _invoke(executable, root, args, entry.before.text.encode('utf-8'))
-    if code:
+    code, output = await _invoke(executable, run_cwd, args, entry.before.text.encode('utf-8'))
+    if code and not (tool == 'sqlfluff' and code == 1):
         return replace(entry, note=f'{TOOLS[tool]} could not safely format this file (exit {code}); no fix proposed.')
     entry = _propose(replace(entry, checked=True), output)
     if not fixes and entry.draft:
@@ -364,7 +459,7 @@ async def _check_file(report: ToolReport, project: DbtFiles, entry: CheckedFile,
 def recheck_report(report: ToolReport) -> DbtFiles:
     project = DbtFiles(report.root)
     paths = tuple(entry.path for entry in report.files)
-    if _controls(project, report.tool, paths) != report.controls:
+    if _controls(project, report.tool, paths, config_root=report.config_root) != report.controls:
         raise DbtError('Project settings or ignore rules changed. Run the tool again.')
     if any(project.read(entry.path) != entry.before for entry in report.files):
         raise DbtError('A checked file changed. Run the tool again.')
@@ -375,14 +470,111 @@ def apply_report(report: ToolReport) -> dict[str, DbtFile]:
     return save_dbt_drafts(recheck_report(report), report.drafts)
 
 
+async def format_buffer_with_tool(
+    home: str,
+    relative_path: str,
+    text: str,
+    tool: str,
+    chosen: str,
+    *,
+    trusted: bool,
+    dialect: str,
+    config_root: Path | None = None,
+    timeout: float = 20.0,
+) -> BufferFormatResult:
+    """Safely format one in-memory dbt SQL buffer via stdin->stdout without touching disk."""
+    if not trusted:
+        raise DbtError('Trust this project and selected executable explicitly before running it.')
+    if tool not in {'sqlfmt', 'sqlfluff'}:
+        raise DbtError('Only sqlfmt and SQLFluff support repository buffer formatting.')
+    executable = _executable(tool, chosen, '')
+    raw_bytes = text.encode('utf-8')
+    if len(raw_bytes) > _FILE:
+        return BufferFormatResult(tool, text, False, skipped_reason='File exceeds the 128 KiB external formatter limit.')
+
+    def _validate() -> tuple[DbtFiles, Path, CheckedFile, str]:
+        project = DbtFiles(home)
+        if project.config_error:
+            raise DbtError('Repair dbt_project.yml before running a project formatter.')
+        ignored = DbtIgnore(project)
+        resolved = project.editable_path(relative_path)
+        if resolved.suffix.lower() != '.sql' or resolved.relative_to(project.root).as_posix() != relative_path:
+            raise DbtError('Select an editable project SQL file.')
+        if ignored.match_file(relative_path):
+            return project, _resolved_config_root(project, config_root), CheckedFile(relative_path, DbtFile(text, '')), 'Ignored by .dbtignore / .gitignore.'
+        effective_root = _resolved_config_root(project, config_root)
+        disk = project.read(relative_path, missing=True)
+        entry = CheckedFile(relative_path, DbtFile(text, disk.revision, disk.bom))
+        if tool == 'sqlfmt':
+            if not _sqlfmt_scope(project, entry, dialect):
+                return project, effective_root, entry, 'Skipped: sqlfmt requires an authored dbt model query, not native DDL.'
+            detected = detect_repo_formatting(project.root, repo_root=effective_root, file_path=relative_path, mode='sqlfmt')
+            if is_sqlfmt_excluded(detected, relative_path):
+                return project, effective_root, entry, 'Excluded by sqlfmt configuration.'
+        elif is_sqlfluff_ignored(project.root, effective_root, relative_path):
+            return project, effective_root, entry, 'Ignored by .sqlfluffignore.'
+        return project, effective_root, entry, ''
+
+    try:
+        async with asyncio.timeout(timeout):
+            project, effective_root, entry, skip_reason = await asyncio.to_thread(_validate)
+            if skip_reason:
+                return BufferFormatResult(tool, text, False, skipped_reason=skip_reason)
+            abs_path = str(project.root / relative_path)
+            if tool == 'sqlfmt':
+                cfg_file = _ancestor_config_file(project.root, relative_path, 'pyproject.toml', effective_root)
+                options = ('--config', str(cfg_file)) if cfg_file else ()
+                args = ('--single-process', '--safe', '--no-jinjafmt', *options, '-')
+                code, output = await _invoke(executable, effective_root, args, raw_bytes)
+                if code:
+                    return BufferFormatResult(tool, text, False, note=f'sqlfmt could not format this file (exit {code}).')
+                proposed = _propose(replace(entry, checked=True), output)
+                if proposed.note:
+                    return BufferFormatResult(tool, text, False, note=proposed.note)
+                if proposed.draft is None:
+                    return BufferFormatResult(tool, text, False)
+                return BufferFormatResult(tool, proposed.draft.text, True)
+
+            # SQLFluff: lint stdin first to confirm safe parse/template & fixability.
+            lint_args = ('lint', '--format', 'json', '--processes', '1', '--stdin-filename', abs_path, '-')
+            code, payload = await _invoke(executable, effective_root, lint_args, raw_bytes)
+            checked, can_fix = _lint_record(entry, project.root, payload, code, cwd=effective_root, stdin=True)
+            if not can_fix:
+                return BufferFormatResult(
+                    tool, text, False,
+                    skipped_reason=checked.note,
+                    findings=checked.findings,
+                )
+            with tempfile.TemporaryDirectory(prefix='datapug-fmt-') as temp:
+                safety = Path(temp) / '.sqlfluff'
+                safety.write_text('[sqlfluff]\nfix_even_unparsable = False\n', encoding='utf-8')
+                fix_args = ('fix', '--config', str(safety), '--stdin-filename', abs_path, '-')
+                fix_code, output = await _invoke(executable, effective_root, fix_args, raw_bytes)
+            if fix_code not in (0, 1):
+                return BufferFormatResult(
+                    tool, text, False,
+                    note=f'SQLFluff could not safely format this file (exit {fix_code}).',
+                    findings=checked.findings,
+                )
+            proposed = _propose(checked, output)
+            if proposed.note:
+                return BufferFormatResult(tool, text, False, note=proposed.note, findings=checked.findings)
+            if proposed.draft is None:
+                return BufferFormatResult(tool, text, False, findings=checked.findings)
+            return BufferFormatResult(tool, proposed.draft.text, True, findings=checked.findings)
+    except TimeoutError:
+        return BufferFormatResult(tool, text, False, note=f'{TOOLS[tool]} timed out; draft left unchanged.')
+
+
 async def run_project_tool(home: str, tool: str, chosen: str, current: str | None, *, trusted: bool,
-                           fixes: bool, dialect: str, blocked: frozenset[str] = frozenset(), perl: str = '') -> ToolReport:
+                           fixes: bool, dialect: str, blocked: frozenset[str] = frozenset(), perl: str = '',
+                           paths: tuple[str, ...] | None = None, config_root: Path | None = None) -> ToolReport:
     if not trusted:
         raise DbtError('Trust this project and selected executable explicitly before running it.')
     executable = _executable(tool, chosen, perl)
     try:
         async with asyncio.timeout(_TIMEOUT):
-            report = await asyncio.to_thread(_prepare, home, tool, current, blocked)
+            report = await asyncio.to_thread(_prepare, home, tool, current, blocked, paths=paths, config_root=config_root)
             project = DbtFiles(report.root)
             with tempfile.TemporaryDirectory(prefix='datapug-tools-') as temp:
                 safety = Path(temp) / '.sqlfluff'

@@ -18,7 +18,12 @@ _FILE_LIMIT = 2 * 1024 * 1024
 _TREE_LIMIT = 20_000
 _EDITABLE = {".sql", ".yml", ".yaml", ".md", ".csv", ".py"}
 _CONTROL_FILES = {".gitignore", ".dbtignore"}
-_COMPANION_FILES = {".sqlfluff", ".sqlfluffignore", "pyproject.toml", ".env.example", ".env.sample", ".env.template"}
+_COMPANION_FILES = {
+    ".sqlfluff", ".sqlfluffignore", "pyproject.toml",
+    ".env.example", ".env.sample", ".env.template",
+    "makefile", "gnumakefile", "justfile", ".justfile",
+    ".pre-commit-config.yaml", ".datapug.toml",
+}
 _COMPANION_SUFFIXES = {".sh", ".bash", ".zsh", ".ps1", ".json"}
 _REQUIREMENTS_RE = re.compile(r"^requirements(?:[._-][A-Za-z0-9._-]+)?\.txt$", re.IGNORECASE)
 _SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks"}
@@ -70,6 +75,17 @@ def _is_companion_name(relative: Path) -> bool:
     if not name.startswith(".") and relative.suffix.lower() in _COMPANION_SUFFIXES:
         return True
     return False
+
+
+def is_ai_candidate_path(relative: str) -> bool:
+    """Fast path-only check mirroring DbtFiles.is_ai_readable for in-memory draft lists."""
+    try:
+        rel = _relative(relative)
+    except DbtError:
+        return False
+    if _is_companion_name(rel) or _is_secret_file(rel, companion=False):
+        return False
+    return not rel.name.startswith(".") and rel.suffix.lower() in _EDITABLE
 
 
 def file_revision(text: str) -> str:
@@ -470,7 +486,7 @@ class DbtFiles:
 
     def _models(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[list[str], list[str]]:
         roots = self.directories("model-paths", "models")
-        paths = [path for path in self.paths(ignore_directory=ignore_directory)
+        paths = [path for path in self.ai_paths(ignore_directory=ignore_directory)
                  if any((self.root / path).is_relative_to(root) for root in roots)]
         return ([path for path in paths if Path(path).suffix.lower() in {".sql", ".py"}],
                 [path for path in paths if Path(path).suffix.lower() in {".yml", ".yaml"}])
@@ -480,7 +496,7 @@ class DbtFiles:
 
     def _properties(self, paths: list[str], drafts: dict[str, str]):
         for path in sorted(set(paths) | set(drafts)):
-            if Path(path).suffix.lower() not in {".yml", ".yaml"}:
+            if Path(path).suffix.lower() not in {".yml", ".yaml"} or not self.is_ai_readable(path):
                 continue
             try:
                 text = drafts[path] if path in drafts else self.read(path).text
@@ -559,7 +575,7 @@ class DbtFiles:
         if not groups:
             return None
         matches = {}
-        for candidate, data, node in self._properties(list(self.paths()), drafts):
+        for candidate, data, node in self._properties(list(self.ai_paths()), drafts):
             for group in groups:
                 entries = data.get(group)
                 for index, item in enumerate(entries if isinstance(entries, list) else []):

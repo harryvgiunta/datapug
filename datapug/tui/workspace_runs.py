@@ -12,6 +12,7 @@ from uuid import uuid4
 from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
+from datapug.dbt_profiles import route_fingerprint
 from datapug.dbt_run import DBT_STARTUP_MESSAGES, DbtNodeResult, DbtNodeUpdate, DbtRun
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
@@ -154,6 +155,16 @@ class WorkspaceRuns:
                     raise DbtError("The selected file or run configuration changed; nothing was executed.")
                 record.file = plan.model_path
                 try:
+                    if plan.artifact_dir.is_relative_to(plan.root):
+                        record.artifact_dir = plan.artifact_dir.relative_to(plan.root).as_posix()
+                except ValueError:
+                    pass
+                try:
+                    if plan.log_dir.is_relative_to(plan.root):
+                        record.log_dir = plan.log_dir.relative_to(plan.root).as_posix()
+                except ValueError:
+                    pass
+                try:
                     app.session.check_dbt_dispatch(plan.target)
                 except DbtError:
                     raise DbtError("PROTECTED: dbt target blocked; nothing was executed.") from None
@@ -169,6 +180,9 @@ class WorkspaceRuns:
                 if self._here(record):
                     app.runs_panel.show_runs(self._records)
                 result = await plan.execute(message, node_progress=node_update)
+                record.invocation_id = result.invocation_id
+                if plan.target is not None and result.invocation_route is not None:
+                    record.route_digest = route_fingerprint(plan.target, result.invocation_route)
                 record.exit_code = result.exit_code
                 record.status = "success" if result.exit_code == 0 else "failed"
                 if result.nodes:
@@ -238,6 +252,7 @@ class WorkspaceRuns:
         *,
         trusted: bool = False,
         on_reconcile: Callable[[FingerprintDiff], None] | None = None,
+        rerun: Callable[[], None] | None = None,
     ) -> str | None:
         """Run a non-interactive terminal command in the existing Runs surface with cancellation."""
         app = self.ide
@@ -262,16 +277,23 @@ class WorkspaceRuns:
             if self._here(record):
                 app.runs_panel.progress(record, message=line or " ")
 
-        def rerun() -> None:
+        def _default_rerun() -> None:
             self.start_command(spec, trusted=trusted, on_reconcile=on_reconcile)
 
-        self._actions[record.id] = _Actions(None, current, rerun, {})
+        rerun_fn = rerun if rerun is not None else _default_rerun
+
+        self._actions[record.id] = _Actions(None, current, rerun_fn, {})
         if len(self._actions) > 8:
             del self._actions[next(iter(self._actions))]
 
         async def execute() -> None:
             self._started = True
             changes: FingerprintDiff | None = None
+
+            def capture_changes(diff: FingerprintDiff) -> None:
+                nonlocal changes
+                changes = diff
+
             try:
                 if self._cancelling:
                     raise asyncio.CancelledError
@@ -280,6 +302,7 @@ class WorkspaceRuns:
                 result = await run_command_streaming(
                     spec,
                     on_output=on_output,
+                    on_changes=capture_changes,
                     project_root=project_root,
                     repo_root=repo_root,
                     trusted=trusted,
@@ -294,6 +317,8 @@ class WorkspaceRuns:
                 on_output("Command cancelled.")
             except (CommandRunnerError, DbtError) as exc:
                 record.status = "failed"
+                if isinstance(exc, CommandRunnerError) and exc.changes is not None:
+                    changes = exc.changes
                 on_output(str(exc))
             except (OSError, ValueError):
                 record.status = "failed"
@@ -468,6 +493,52 @@ class WorkspaceRuns:
                                                 app._query_runner, action.current,
                                                 session.dbt_target_settings(str(action.plan.root)),
                                                 min(10, session.query_timeout(session.source))))
+
+    def can_revalidate(self, run_id: str) -> bool:
+        record = self.run_record(run_id)
+        return bool(record is not None and record.kind == "dbt" and record.status != "running")
+
+    def open_revalidation(self, run_id: str, node_id: str = "") -> None:
+        record = self.run_record(run_id)
+        if record is None or record.kind != "dbt" or record.status == "running":
+            return
+        from datapug.dbt_revalidation import inspect_historical_run
+        from .dbt_investigation import RunRevalidateScreen
+
+        app = self.ide
+        session = app.session
+        scope = self._context()
+        source = session.source
+        target = app._destination_target
+        settings = session.dbt_target_settings(record.project)
+        runtime_path = session.dbt_runtime_path
+
+        def current() -> bool:
+            return (
+                not app._closing
+                and scope == self._context()
+                and source is session.source
+                and target == app._destination_target
+                and (settings, runtime_path) == (session.dbt_target_settings(record.project), session.dbt_runtime_path)
+            )
+
+        inspection = inspect_historical_run(
+            record,
+            target_settings=settings,
+            runtime_path=runtime_path,
+            source=source,
+        )
+        app.push_screen(
+            RunRevalidateScreen(
+                inspection,
+                requested_node_id=node_id,
+                source=source,
+                runner=app._query_runner,
+                current=current,
+                settings=settings,
+                timeout=min(10, session.query_timeout(source)),
+            )
+        )
 
     def find_failed_node(
         self,

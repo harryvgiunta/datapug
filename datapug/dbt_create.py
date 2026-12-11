@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Literal
 
 from datapug.dbt import DbtError, _relative, _safe_root
-from datapug.dbt_files import DbtFile, DbtFiles, _TREE_LIMIT
+from datapug.dbt_files import (
+    DbtFile, DbtFiles, _TREE_LIMIT, _is_companion_name, _is_github_workflow, _is_secret_file,
+)
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import _yaml_document, reserved_test_directory
 
@@ -104,10 +106,20 @@ def _check_new_name(project: DbtFiles, path: Path, roots: tuple[Path, ...], igno
         _check_models(project, roots, path.stem, ignored)
 
 
-def _create_path(destination: str) -> Path:
+def _create_path(destination: str, *, allow_companions: bool = False) -> Path:
     path = _relative(destination)
-    if path.as_posix() != destination or not path.name or any(part.startswith(".") for part in path.parts):
+    if path.as_posix() != destination or not path.name:
         raise DbtError("Choose a project-relative file without dot, hidden, or empty path components.")
+    if any(part.startswith(".") for part in path.parts):
+        allowed_dot_companion = (
+            allow_companions
+            and not any(part in {".", ".."} for part in path.parts)
+            and _is_companion_name(path)
+            and not _is_secret_file(path, companion=True)
+            and (_is_github_workflow(path) or not any(part.startswith(".") for part in path.parts[:-1]))
+        )
+        if not allowed_dot_companion:
+            raise DbtError("Choose a project-relative file without dot, hidden, or empty path components.")
     return path
 
 
@@ -131,10 +143,10 @@ def _model_path(path: Path, project: DbtFiles, roots: tuple[Path, ...], subfolde
 
 def project_file_destination(project: DbtFiles, destination: str, *, model: bool, occupied: Iterable[str] = (),
                              model_subfolders: bool = False, requested_model: str | None = None,
-                             folder: ArtifactFolder | None = None) -> str:
+                             folder: ArtifactFolder | None = None, allow_companions: bool = False) -> str:
     """Resolve a create-only path; compare any named model request before checking for collisions."""
     _safe_root(project.root)
-    path = _create_path(destination)
+    path = _create_path(destination, allow_companions=allow_companions and not model and folder is None)
     if folder is not None and not model:
         path = folder.destination(project, path)
 
@@ -148,6 +160,8 @@ def project_file_destination(project: DbtFiles, destination: str, *, model: bool
             if expected.as_posix() != path.as_posix():
                 raise DbtError("Use the model name or path requested by the user.")
     relative = path.as_posix()
+    if not allow_companions and project.is_companion_path(relative):
+        raise DbtError(f"Companion or CI configuration files cannot be created here: {relative}.")
     absolute = project.editable_path(relative)
     under_models = any(root in absolute.parents for root in roots)
     if model and not under_models:
@@ -177,10 +191,10 @@ def singular_test_destination(project: DbtFiles, destination: str) -> str:
 
 def create_project_file(project: DbtFiles, destination: str, text: str, *, model: bool,
                         occupied: Iterable[str] = (), folder: ArtifactFolder | None = None,
-                        reviewed_path: str | None = None) -> tuple[str, DbtFile]:
+                        reviewed_path: str | None = None, allow_companions: bool = False) -> tuple[str, DbtFile]:
     """Publish a new file and return its canonical editor path and saved revision."""
     relative = project_file_destination(project, destination, model=model, occupied=occupied,
-                                        model_subfolders=model, folder=folder)
+                                        model_subfolders=model, folder=folder, allow_companions=allow_companions)
     if reviewed_path is not None and relative != reviewed_path:
         raise DbtError("The project destination changed. Generate a new draft for the intended path.")
     return relative, project.save(relative, text, expected="")

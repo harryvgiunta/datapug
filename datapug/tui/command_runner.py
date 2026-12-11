@@ -18,6 +18,7 @@ from datapug.command_runner import (
     default_interactive_shell,
     discover_project_tasks,
     parse_custom_command,
+    resolve_dbt_command_context,
 )
 from .dbt import DbtDialog
 
@@ -76,6 +77,7 @@ class CommandRunnerScreen(DbtDialog):
     AUTO_FOCUS = "#cmd-input"
     DEFAULT_CSS = """
     CommandRunnerScreen .dbt-dialog { width: 92; height: 86%; padding: 1 2; }
+    CommandRunnerScreen #cmd-env-summary { color: $text-muted; margin-bottom: 1; }
     CommandRunnerScreen #cmd-tasks { height: 1fr; min-height: 5; margin-bottom: 1; }
     CommandRunnerScreen .cmd-row { height: auto; margin-bottom: 1; }
     CommandRunnerScreen .cmd-row Select { width: 1fr; margin-right: 1; }
@@ -143,8 +145,17 @@ class CommandRunnerScreen(DbtDialog):
         self._tasks = (*discovered, *self._builtin_tasks(default_cwd))
         trusted_fps = self.ide.session.trusted_task_fingerprints()
 
+        home = self.ide._dbt_home or (self.ide.session.dbt_project_dir if self.ide.session.dbt_enabled else "")
+        settings = self.ide.session.dbt_target_settings(home) if home else None
+        env_ctx = resolve_dbt_command_context(
+            Path(home) if home else self.project_root,
+            runtime_override=self.ide.session.dbt_runtime_path,
+            target_settings=settings,
+        )
+
         with Vertical(classes="dbt-dialog"):
             yield Static("Terminal Command Runner · Stream in Runs or Suspend TUI", markup=False)
+            yield Static(env_ctx.summary_line, id="cmd-env-summary", markup=False)
             task_list = OptionList(id="cmd-tasks", markup=False)
             task_list.border_title = "Project tasks & presets (Enter to load)"
             for task in self._tasks:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from functools import wraps
+from time import monotonic
 
 import pytest
 from textual.widgets import Input, OptionList, Static, Tree
@@ -470,9 +471,11 @@ async def test_ai_multiline_preview_manual_acceptance_and_permissions(parquet_so
 @async_test
 async def test_automatic_ai_only_after_real_typing_idle(parquet_source, monkeypatch):
     requests = []
+    requested_at = []
     ready = asyncio.Event()
 
     async def provider(config, request, *, on_usage):
+        requested_at.append(monotonic())
         requests.append(request)
         ready.set()
         return (AICompletion("label"),)
@@ -495,10 +498,13 @@ async def test_automatic_ai_only_after_real_typing_idle(parquet_source, monkeypa
         await pilot.press("left", "right")
         await pilot.pause(0.85)
         assert not requests
+        typed_at = monotonic()
         await pilot.press("a")
         await pilot.pause(0.1)
-        assert not requests
+        if monotonic() - typed_at < 0.7:
+            assert not requests
         await asyncio.wait_for(ready.wait(), 3)
+        assert requested_at[0] - typed_at >= 0.7
         await pilot.pause()
         assert len(requests) == 1
         assert app.editor.text == "SELECT la FROM data"

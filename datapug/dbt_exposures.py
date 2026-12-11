@@ -26,6 +26,9 @@ from datapug.dbt_index import (
 _DEP_KINDS = frozenset({"model", "source", "seed", "snapshot", "metric"})
 _EXPOSURE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _URL_SCHEME_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_FORM_OWNED_KEYS = frozenset({
+    "name", "label", "type", "maturity", "url", "description", "depends_on", "owner", "tags",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +91,8 @@ def dependency_expression(resource: DbtResource, project_package: str = "") -> s
     if resource.kind == "source":
         return f"source({resource.source!r}, {resource.name!r})"
     if resource.kind == "metric":
+        if resource.package and project_package and resource.package != project_package:
+            return f"metric({resource.package!r}, {resource.name!r})"
         return f"metric({resource.name!r})"
     if resource.package and project_package and resource.package != project_package:
         args = f"{resource.package!r}, {resource.name!r}"
@@ -228,13 +233,42 @@ def _selector_references(project: DbtFiles, exposure_name: str) -> tuple[str, ..
     doc = project.read("selectors.yml", missing=True)
     if not doc.revision or not doc.text:
         return ()
-    pattern = re.compile(rf"\bexposure:{re.escape(exposure_name)}\b")
-    hits = [
-        f"selectors.yml:{lineno}"
-        for lineno, line in enumerate(doc.text.splitlines(), 1)
-        if pattern.search(line)
-    ]
-    return tuple(hits)
+    pattern = re.compile(rf"(?<![A-Za-z0-9_])exposure:{re.escape(exposure_name)}(?![A-Za-z0-9_])")
+    try:
+        root = yaml.compose(doc.text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        hits = [
+            f"selectors.yml:{lineno}"
+            for lineno, line in enumerate(doc.text.splitlines(), 1)
+            if pattern.search(line)
+        ]
+        return tuple(hits)
+
+    lines: set[int] = set()
+
+    def _walk(node: yaml.Node | None) -> None:
+        if isinstance(node, yaml.MappingNode):
+            method_val: str | None = None
+            value_node: yaml.ScalarNode | None = None
+            for k_node, v_node in node.value:
+                if isinstance(k_node, yaml.ScalarNode):
+                    key = str(k_node.value).strip()
+                    if key == "method" and isinstance(v_node, yaml.ScalarNode):
+                        method_val = str(v_node.value).strip().lower()
+                    elif key == "value" and isinstance(v_node, yaml.ScalarNode):
+                        value_node = v_node
+                _walk(v_node)
+            if method_val == "exposure" and value_node is not None and str(value_node.value).strip() == exposure_name:
+                lines.add(value_node.start_mark.line + 1)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                _walk(item)
+        elif isinstance(node, yaml.ScalarNode):
+            if pattern.search(str(node.value)):
+                lines.add(node.start_mark.line + 1)
+
+    _walk(root)
+    return tuple(f"selectors.yml:{lineno}" for lineno in sorted(lines))
 
 
 def _exposure_dict(spec: ExposureSpec) -> dict:
@@ -323,9 +357,22 @@ def _entry_span(text: str, seq: yaml.SequenceNode, idx: int) -> tuple[int, int, 
                 break
         entry_end = starts[end_line]
     else:
-        end_line = item.end_mark.line
-        if end_line + 1 < len(starts):
-            entry_end = starts[end_line + 1]
+        # PyYAML sets end_mark to column 0 of the *next* line (e.g. a following `models:`
+        # top-level section) once a block mapping ends; never consume that following line.
+        if item.end_mark.column == 0:
+            end_line = item.end_mark.line
+        else:
+            end_line = item.end_mark.line + 1
+        while end_line > scan_line + 1 and end_line < len(starts):
+            prev_start = starts[end_line - 1]
+            prev_end = starts[end_line]
+            stripped = text[prev_start:prev_end].strip()
+            if not stripped or stripped.startswith("#"):
+                end_line -= 1
+            else:
+                break
+        if end_line < len(starts):
+            entry_end = starts[end_line]
         else:
             entry_end = len(text)
     return entry_start, entry_end, indent
@@ -349,8 +396,8 @@ def _patch_exposure_entry(
         if first_k.start_mark.column > indent:
             key_indent = first_k.start_mark.column
 
-    # Map existing top-level keys of this exposure to their exact (key_start, span_end, parsed_val).
-    existing_keys: list[tuple[str, int, int, object, yaml.Node]] = []
+    # Map existing top-level keys of this exposure to their exact (key_start, line_start, span_end, parsed_val).
+    existing_keys: list[tuple[str, int, int, int, object, yaml.Node]] = []
     loader = yaml.SafeLoader(text)
     try:
         pairs = list(item_node.value)
@@ -374,9 +421,19 @@ def _patch_exposure_entry(
             else:
                 span_end = entry_end
             val = loader.construct_object(v_node, deep=True)
-            existing_keys.append((k_name, k_node.start_mark.index, span_end, val, v_node))
+            existing_keys.append((k_name, k_node.start_mark.index, starts[k_line], span_end, val, v_node))
     finally:
         loader.dispose()
+
+    # Preserve custom subkeys under owner: (e.g. slack/team) if the existing mapping had any.
+    for k_name, _, _, _, old_val, _ in existing_keys:
+        if k_name == "owner" and isinstance(old_val, dict):
+            extra_owner = {ek: ev for ek, ev in old_val.items() if ek not in {"name", "email"}}
+            if extra_owner:
+                merged_owner = dict(desired.get("owner", {}))
+                merged_owner.update(extra_owner)
+                desired["owner"] = merged_owner
+            break
 
     def _render_field(k: str, v: object, *, first_on_dash_line: bool) -> str:
         dumped = yaml.safe_dump({k: v}, sort_keys=False, allow_unicode=True).rstrip("\r\n")
@@ -389,18 +446,48 @@ def _patch_exposure_entry(
         return newline.join(out_lines) + newline
 
     # Collect surgical edits inside [entry_start, entry_end] (applied right-to-left).
+    # Never delete keys outside _FORM_OWNED_KEYS (preserves meta, config, access, etc. and comments).
     edits: list[tuple[int, int, str]] = []
-    present_names: set[str] = set()
-    for idx_k, (k_name, k_idx, span_end, old_val, _v_node) in enumerate(existing_keys):
-        present_names.add(k_name)
+    present_names: set[str] = {k_name for k_name, *_ in existing_keys}
+    handled_indices: set[int] = set()
+
+    for idx_k, (k_name, k_idx, line_start, span_end, old_val, _v_node) in enumerate(existing_keys):
+        if idx_k in handled_indices:
+            continue
+        if k_name not in _FORM_OWNED_KEYS:
+            continue
         is_first = idx_k == 0
-        line_start = starts[item_node.value[idx_k][0].start_mark.line]
         if k_name not in desired:
             if not is_first:
                 edits.append((line_start, span_end, ""))
             else:
-                # Never delete the `-` dash line; fall back to full render if first key disappears.
-                return _render_exposure_yaml_item(spec, indent=indent, newline=newline)
+                # Never delete the `- ` dash line or drop non-form keys/comments when the first key is cleared.
+                # Look for the first surviving key to promote onto the `- ` line if no comments intervene.
+                first_survivor = next(
+                    (j for j in range(1, len(existing_keys))
+                     if existing_keys[j][0] not in _FORM_OWNED_KEYS or existing_keys[j][0] in desired),
+                    None,
+                )
+                if first_survivor is not None:
+                    # Check whether any comment/non-empty lines sit between keys 0..first_survivor.
+                    surv_name, surv_k_idx, surv_line_start, surv_span_end, surv_old_val, _ = existing_keys[first_survivor]
+                    has_intervening_comment = any(
+                        text[existing_keys[m][3]:existing_keys[m + 1][2]].strip()
+                        for m in range(first_survivor)
+                    )
+                    if not has_intervening_comment:
+                        for m in range(1, first_survivor):
+                            handled_indices.add(m)
+                        handled_indices.add(first_survivor)
+                        if surv_name in _FORM_OWNED_KEYS and surv_old_val != desired[surv_name]:
+                            edits.append((k_idx, surv_span_end, _render_field(surv_name, desired[surv_name], first_on_dash_line=True)))
+                        else:
+                            edits.append((k_idx, surv_k_idx, ""))
+                    else:
+                        # Preserve intervening comment lines by keeping the bare `-` dash line.
+                        edits.append((k_idx, span_end, newline))
+                else:
+                    edits.append((k_idx, span_end, newline))
         elif old_val != desired[k_name]:
             if is_first:
                 edits.append((k_idx, span_end, _render_field(k_name, desired[k_name], first_on_dash_line=True)))

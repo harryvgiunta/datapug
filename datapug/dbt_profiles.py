@@ -13,12 +13,75 @@ from datapug.dbt import DbtError, _literal, _yaml
 
 _PROFILE_LIMIT = 1024 * 1024
 _TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
-_ROUTE_KEYS = {"type", "host", "port", "user", "pass", "password", "dbname", "database", "schema",
-               "threads", "sslmode", "connect_timeout", "retries", "keepalives_idle"}
+# Only keys that cannot silently alter PostgreSQL database/schema/role identity.
+# Keys such as `role` and `search_path` remain excluded because they change effective
+# session privileges or schema resolution relative to the native connection.
+_ROUTE_KEYS = {
+    "type", "host", "port", "user", "pass", "password", "dbname", "database", "schema",
+    "threads", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslcrl",
+    "connect_timeout", "retries", "keepalives", "keepalives_idle", "keepalives_interval",
+    "keepalives_count", "application_name",
+}
+_INT_TUNING_KEYS = frozenset({
+    "port", "threads", "connect_timeout", "retries",
+    "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count",
+})
+_ENV_VAR_EXPR = re.compile(
+    r"^\{\{\s*env_var\(\s*"
+    r"(?P<q1>['\"])(?P<name>[A-Za-z_][A-Za-z0-9_]{0,127})(?P=q1)"
+    r"(?:\s*,\s*(?:(?P<q2>['\"])(?P<default_str>[^'\"{}\r\n]{0,256})(?P=q2)|(?P<default_int>[0-9]{1,6})))?"
+    r"\s*\)\s*(?P<int_filter>\|\s*int\s*)?\}\}$"
+)
+_SECRET_VAR_MARKERS = ("DBT_ENV_SECRET_", "PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY")
+
+
+def _parse_env_var(value: str, *, allow_int_filter: bool = False) -> tuple[str, str | None] | None:
+    """Strictly parse a standalone {{ env_var('NAME'[, 'default']) [| int] }} without Jinja eval."""
+    match = _ENV_VAR_EXPR.fullmatch(value.strip())
+    if match is None:
+        return None
+    if match.group("int_filter") and not allow_int_filter:
+        return None
+    name = match.group("name")
+    default = match.group("default_str")
+    if default is None:
+        default = match.group("default_int")
+    return name, default
+
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper.startswith("DBT_ENV_SECRET_") or any(tok in upper for tok in _SECRET_VAR_MARKERS)
+
+
+def _env_lookup(env: Mapping[str, str], name: str) -> tuple[str | None, bool]:
+    """Match dbt Core's env_var lookup: presence-based (empty string stays empty) and case-insensitive on Windows."""
+    if name in env:
+        return env[name], True
+    if os.name == "nt":
+        folded = name.upper()
+        for key, value in env.items():
+            if key.upper() == folded:
+                return value, True
+    return None, False
+
+
+def route_fingerprint(target: DbtTarget, route: PostgresRoute) -> str:
+    """Non-secret SHA-256 digest binding a verified PostgreSQL route to its target identity."""
+    payload = "\0".join((
+        target.protection_key,
+        route.host,
+        route.port,
+        route.database,
+        route.user,
+        route.schema,
+        route.sslmode,
+    ))
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 def postgres_profile_output(project: str) -> dict:
-    """The only environment expressions recognized by native evidence reads."""
+    """Wizard-generated environment-based PostgreSQL profile output template."""
     return {"type": "postgres", "host": "{{ env_var('DBT_PG_HOST') }}",
             "port": "{{ env_var('DBT_PG_PORT', '5432') | int }}", "user": "{{ env_var('DBT_PG_USER') }}",
             "password": "{{ env_var('DBT_ENV_SECRET_PG_PASSWORD') }}", "dbname": "{{ env_var('DBT_PG_DATABASE') }}",
@@ -85,52 +148,176 @@ def _profile_stamp(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def postgres_route(target: DbtTarget, env: Mapping[str, str]) -> PostgresRoute | None:
-    """Resolve only literal or exact wizard fields. Never render Jinja or resolve a password."""
-    if target.adapter != "postgres" or any(env.get(key) for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE")):
-        return None
+@dataclass(frozen=True)
+class PostgresRouteDiagnosis:
+    """Structured explanation of whether a dbt PostgreSQL target can be safely verified."""
+
+    route: PostgresRoute | None
+    reason: str = ""
+    missing_env_vars: tuple[str, ...] = ()
+    matches_native: bool | None = None
+    native_mismatch: str = ""
+
+
+def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[PostgresRoute | None, str, tuple[str, ...]]:
+    """Resolve literal or strictly bounded non-secret env_var fields. Never render Jinja or read passwords."""
+    if target.adapter != "postgres":
+        return None, f"Adapter {target.adapter or 'unknown'!r} is not PostgreSQL.", ()
+    blocked_pg = [key for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE") if _env_lookup(env, key)[0]]
+    if blocked_pg:
+        return None, f"Environment override {', '.join(blocked_pg)} prevents strict destination verification.", ()
     path = target.profiles_dir / "profiles.yml"
     try:
         stamp = _profile_stamp(path)
         data = _profile_bytes(path)
         if sha256(data).digest() != target.profile_revision or _profile_stamp(path) != stamp:
-            return None
+            return None, "profiles.yml changed on disk since target resolution.", ()
         out = _yaml(data.decode("utf-8-sig"), path)[target.profile]["outputs"][target.name]
-        if not isinstance(out, dict) or out.keys() - _ROUTE_KEYS or out.get("type") != "postgres":
-            return None
-        if "database" in out and "dbname" in out or "password" in out and "pass" in out:
-            return None
-        if not _literal(out.get("schema")) and not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", target.profile):
-            return None  # A generated schema default contains the wizard's validated project identifier.
-        example = postgres_profile_output(target.profile)
+        if not isinstance(out, dict) or out.get("type") != "postgres":
+            return None, "Target output is not a valid PostgreSQL mapping.", ()
+        unsupported_keys = sorted(out.keys() - _ROUTE_KEYS)
+        if unsupported_keys:
+            return (
+                None,
+                f"Profile key(s) {', '.join(unsupported_keys)} are not eligible for native read verification.",
+                (),
+            )
+        if "database" in out and "dbname" in out:
+            return None, "Profile output specifies both 'database' and 'dbname'.", ()
+        if "password" in out and "pass" in out:
+            return None, "Profile output specifies both 'password' and 'pass'.", ()
+
+        # Validate every field shape up front without ever evaluating arbitrary Jinja or reading passwords.
         for key, value in out.items():
-            if key in ("password", "pass") and value == "":
+            if key in ("password", "pass"):
+                if value == "":
+                    continue
+                if type(value) is not str:
+                    return None, f"Unsupported {key!r} value type in profiles.yml.", ()
+                if not _literal(value) and _parse_env_var(value, allow_int_filter=False) is None:
+                    return None, f"Unsupported Jinja expression in {key!r}.", ()
                 continue
             if type(value) not in (int, str):
-                return None
-            if isinstance(value, str) and not _literal(value) and value != example.get(
-                    {"database": "dbname", "pass": "password"}.get(key, key)):
-                return None
+                return None, f"Unsupported value type for {key!r} in profiles.yml.", ()
+            if isinstance(value, str) and not _literal(value):
+                parsed = _parse_env_var(value, allow_int_filter=(key in _INT_TUNING_KEYS))
+                if parsed is None:
+                    return None, f"Unsupported Jinja expression in {key!r} (only standalone env_var() is verified).", ()
+                var_name, _ = parsed
+                if _is_secret_env_name(var_name):
+                    return None, f"Secret environment variable {var_name!r} is refused in routing field {key!r}.", ()
 
-        def resolve(key: str, variable: str, default: str = "") -> str:
-            value = out.get(key, out.get("database") if key == "dbname" else default)
-            if value == example[key]:
-                value = env.get(variable, default)
-            if key == "port" and type(value) is int:
-                value = str(value)
-            return value if (_literal(value) and value.isprintable() and "{" not in value and "}" not in value
-                             and "DBT_ENV_SECRET_" not in value) else ""
+        missing_vars: list[str] = []
+        empty_vars: list[str] = []
 
-        host, user = resolve("host", "DBT_PG_HOST"), resolve("user", "DBT_PG_USER")
-        db, port = resolve("dbname", "DBT_PG_DATABASE"), resolve("port", "DBT_PG_PORT", "5432")
-        schema = resolve("schema", "DBT_PG_SCHEMA", "dbt_" + target.profile) if "schema" in out else ""
-        sslmode = resolve("sslmode", "DBT_PG_SSLMODE")
-        if (not all((host, user, db, schema)) or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535
-                or "," in host or "=" in db or "://" in db or "sslmode" in out and not sslmode):
-            return None
-        return PostgresRoute(host, port, db, user, schema, sslmode, stamp)
+        def resolve(key: str, default: str = "") -> str:
+            raw = out.get(key, out.get("database") if key == "dbname" else default)
+            if key == "port" and type(raw) is int:
+                return str(raw)
+            if isinstance(raw, str) and not _literal(raw):
+                parsed = _parse_env_var(raw, allow_int_filter=(key == "port"))
+                if parsed is None:
+                    return ""
+                var_name, expr_default = parsed
+                if _is_secret_env_name(var_name):
+                    return ""
+                env_val, found = _env_lookup(env, var_name)
+                if found:
+                    assert env_val is not None
+                    if env_val == "":
+                        if var_name not in empty_vars:
+                            empty_vars.append(var_name)
+                        return ""
+                    raw = env_val
+                elif expr_default is not None:
+                    raw = expr_default
+                else:
+                    if var_name not in missing_vars:
+                        missing_vars.append(var_name)
+                    return ""
+            return raw if (isinstance(raw, str) and _literal(raw) and raw.isprintable()
+                           and "{" not in raw and "}" not in raw and "DBT_ENV_SECRET_" not in raw) else ""
+
+        host = resolve("host")
+        user = resolve("user")
+        db = resolve("dbname")
+        port = resolve("port", "5432")
+        schema = resolve("schema") if "schema" in out else ""
+        sslmode = resolve("sslmode") if "sslmode" in out else ""
+
+        if empty_vars:
+            return (
+                None,
+                f"Environment variable(s) set to empty string: {', '.join(empty_vars)} "
+                "(dbt keeps empty values rather than falling back to defaults).",
+                tuple(empty_vars),
+            )
+        if missing_vars:
+            return (
+                None,
+                f"Unset environment variable(s) in profiles.yml: {', '.join(missing_vars)} "
+                "(DataPug does not auto-load .env files; export them before starting DataPug).",
+                tuple(missing_vars),
+            )
+        if not all((host, user, db, schema)):
+            missing_fields = [name for name, val in (("host", host), ("user", user), ("dbname", db), ("schema", schema)) if not val]
+            return None, f"Missing required PostgreSQL routing field(s): {', '.join(missing_fields)}.", ()
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            return None, f"Invalid PostgreSQL port value {port!r}.", ()
+        if "," in host or "=" in db or "://" in db:
+            return None, "Multi-host or URI-style PostgreSQL routing fields are not supported for verification.", ()
+        if "sslmode" in out and not sslmode:
+            return None, "sslmode could not be resolved.", ()
+        return PostgresRoute(host, port, db, user, schema, sslmode, stamp), "", ()
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return None
+        return None, "Could not inspect profiles.yml for route verification.", ()
+
+
+def postgres_route(target: DbtTarget, env: Mapping[str, str]) -> PostgresRoute | None:
+    """Resolve literal or strictly bounded non-secret env_var fields. Never render Jinja or resolve a password."""
+    route, _, _ = _resolve_postgres_route(target, env)
+    return route
+
+
+def diagnose_postgres_route(target: DbtTarget, env: Mapping[str, str], source=None) -> PostgresRouteDiagnosis:
+    """Return a user-facing verification diagnosis comparing a dbt target with an optional native source."""
+    route, reason, missing = _resolve_postgres_route(target, env)
+    if route is None:
+        return PostgresRouteDiagnosis(None, reason=reason, missing_env_vars=missing)
+    if source is None:
+        return PostgresRouteDiagnosis(route)
+    if getattr(source, "kind", "") != "postgres-live":
+        return PostgresRouteDiagnosis(
+            route,
+            matches_native=False,
+            native_mismatch="No live native PostgreSQL connection is active in this workspace.",
+        )
+    conn = getattr(source, "con", None)
+    info = getattr(conn, "info", None) if conn is not None and not getattr(conn, "closed", False) else None
+    if info is None:
+        return PostgresRouteDiagnosis(
+            route,
+            matches_native=False,
+            native_mismatch="Native PostgreSQL connection is disconnected.",
+        )
+    mismatches: list[str] = []
+    if getattr(info, "host", None) != route.host:
+        mismatches.append(f"host ({getattr(info, 'host', '?')} vs {route.host})")
+    if str(getattr(info, "port", None)) != route.port:
+        mismatches.append(f"port ({getattr(info, 'port', '?')} vs {route.port})")
+    if getattr(info, "dbname", None) != route.database:
+        mismatches.append(f"database ({getattr(info, 'dbname', '?')} vs {route.database})")
+    if getattr(info, "user", None) != route.user:
+        mismatches.append(f"user ({getattr(info, 'user', '?')} vs {route.user})")
+    if getattr(source, "default_schema", "") != route.schema:
+        mismatches.append(f"schema ({getattr(source, 'default_schema', '?')} vs {route.schema})")
+    if mismatches:
+        return PostgresRouteDiagnosis(
+            route,
+            matches_native=False,
+            native_mismatch="Native PostgreSQL differs from dbt target on: " + ", ".join(mismatches) + ".",
+        )
+    return PostgresRouteDiagnosis(route, matches_native=True)
 
 
 def verify_postgres_route(target: DbtTarget | None, route: PostgresRoute | None, source, connection,

@@ -12,10 +12,13 @@ from textual.widgets import Button, Input, Static
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
-from datapug.dbt_impact import Impact, compare_materializations, model_impact, verify_comparison
+from datapug.dbt_impact import (
+    DataDiffSample, Impact, compare_materializations, model_impact, sample_materialization_changes, verify_comparison,
+)
 from datapug.dbt_index import DbtIndex
 from datapug.engine import EngineError
 from datapug.sql import relation_name
+from .editing import DraftTextArea
 from .query_runner import QueryCompleted, QueryFailed
 
 
@@ -34,6 +37,7 @@ class DbtImpactScreen(ModalScreen):
     DbtImpactScreen Static, DbtImpactScreen Horizontal { height: auto; }
     DbtImpactScreen Button { min-width: 0; margin-right: 1; }
     DbtImpactScreen #impact-status { color: $text-warning; }
+    DbtImpactScreen #impact-sample-view { height: 12; display: none; margin-top: 1; }
     '''
 
     def __init__(self, *, path, build, source, runner, current, timeout):
@@ -52,12 +56,19 @@ class DbtImpactScreen(ModalScreen):
             yield Button('Compare metadata', id='impact-load', compact=True)
             yield Static('No baseline selected.', id='impact-report', markup=False)
             yield Static('Data comparison: not authorized.', id='impact-targets', markup=False)
-            yield Input(placeholder='Exact comparison key column', id='impact-key', max_length=63, disabled=True)
+            yield Input(
+                placeholder='Exact key column(s), comma-separated (e.g. id or order_id, line_no)',
+                id='impact-key',
+                max_length=512,
+                disabled=True,
+            )
             with Horizontal():
                 yield Button('Authorize both reads', id='impact-read', compact=True, disabled=True)
+                yield Button('Sample changed rows (≤25)', id='impact-sample', compact=True, disabled=True)
                 yield Button('Cancel read', id='impact-cancel', compact=True, disabled=True)
                 yield Button('Close', id='impact-close', compact=True)
             yield Static('', id='impact-status', markup=False)
+            yield DraftTextArea('', read_only=True, soft_wrap=False, id='impact-sample-view')
 
     def _status(self, text):
         self.query_one('#impact-status', Static).update(text)
@@ -67,7 +78,9 @@ class DbtImpactScreen(ModalScreen):
         self.query_one('#impact-load', Button).disabled = self.reading
         key = self.query_one('#impact-key', Input)
         key.disabled = self.reading or not self.allowed
-        self.query_one('#impact-read', Button).disabled = self.reading or not self.allowed or not key.value
+        can_run = not self.reading and self.allowed and bool(key.value.strip())
+        self.query_one('#impact-read', Button).disabled = not can_run
+        self.query_one('#impact-sample', Button).disabled = not can_run
         self.query_one('#impact-cancel', Button).disabled = not self.reading
 
     def _active(self):
@@ -80,11 +93,17 @@ class DbtImpactScreen(ModalScreen):
         self.allowed = False
         self.query_one('#impact-report', Static).update('No reviewed baseline.')
         self.query_one('#impact-targets', Static).update('Data comparison: not authorized.')
+        sample_view = self.query_one('#impact-sample-view', DraftTextArea)
+        sample_view.load_text('')
+        sample_view.display = False
         self._controls()
         self._status('')
 
     @on(Input.Changed, '#impact-key')
     def _key_changed(self):
+        sample_view = self.query_one('#impact-sample-view', DraftTextArea)
+        sample_view.load_text('')
+        sample_view.display = False
         self._status('')
         self._controls()
 
@@ -133,7 +152,7 @@ class DbtImpactScreen(ModalScreen):
                 if entry:
                     destinations.append(f'{label}: {entry.target.profile}/{entry.target.name}  {relation_name(*entry.relation)}')
             destinations.append('Data comparison unavailable: ' + reason if reason else
-                                'Read both current relations, not historical rows or the unsaved draft. Full scan; JSONB row differences by key. Counts only.')
+                                'Read both current relations, not historical rows or the unsaved draft. Full scan; single or composite keys. Authorize counts only, or explicitly sample up to 25 differing rows.')
             self.query_one('#impact-targets', Static).update('\n'.join(destinations))
             self._status('Metadata only. No database read performed.')
             self._controls()
@@ -141,6 +160,34 @@ class DbtImpactScreen(ModalScreen):
 
     @on(Button.Pressed, '#impact-read')
     def _read(self):
+        self._start_comparison(sample=False)
+
+    @on(Button.Pressed, '#impact-sample')
+    def _sample(self):
+        self._start_comparison(sample=True)
+
+    @staticmethod
+    def _format_sample(sample: DataDiffSample) -> str:
+        counts = sample.counts
+        total_diff = counts.added + counts.removed + counts.changed
+        if not sample.rows:
+            return 'No differing rows found between baseline and development.'
+        header = (
+            f'Showing {len(sample.rows)} of {total_diff} differing row(s)'
+            + (' (truncated to 25)' if sample.truncated else '')
+            + ' — read-only live sample, not saved to history:\n'
+        )
+        lines = [header]
+        for row in sample.rows:
+            key_str = ', '.join(f'{col}={val}' for col, val in row.key_values)
+            if row.status == 'changed' and row.changed_columns:
+                col_diffs = '; '.join(f'{col}: {before} -> {after}' for col, before, after in row.changed_columns)
+                lines.append(f'[CHANGED] {key_str} | {col_diffs}')
+            else:
+                lines.append(f'[{row.status.upper()}] {key_str}')
+        return '\n'.join(lines)
+
+    def _start_comparison(self, *, sample: bool):
         if not self._active():
             self._invalidate()
             self._status('Draft, workspace or connection changed. Reopen Impact.')
@@ -149,17 +196,21 @@ class DbtImpactScreen(ModalScreen):
             return
         report, generation = self.impact, self.generation
         key = self.query_one('#impact-key', Input).value
-        if not key:
+        if not key.strip():
             return
         self.reading, self.cancelled = True, False
         self._controls()
+
         def work(source, stop):
             try:
                 if stop.is_set() or not self.app.call_from_thread(self._active):
                     raise DbtError('Context changed before dispatch. No read performed.')
+                if sample:
+                    return sample_materialization_changes(report, source, self.connection, key, stop, timeout=self.timeout)
                 return compare_materializations(report, source, self.connection, key, stop, timeout=self.timeout)
             except DbtError as exc:
                 raise EngineError(str(exc)) from None
+
         def done(result):
             self.reading = False
             if not self.is_mounted:
@@ -169,15 +220,24 @@ class DbtImpactScreen(ModalScreen):
                 self._invalidate()
                 self._status('Read cancelled or context changed. No comparison published.')
             elif isinstance(result, QueryCompleted):
-                counts = result.value
+                sample_view = self.query_one('#impact-sample-view', DraftTextArea)
+                if sample and isinstance(result.value, DataDiffSample):
+                    counts = result.value.counts
+                    sample_view.load_text(self._format_sample(result.value))
+                    sample_view.display = True
+                else:
+                    counts = result.value
+                    sample_view.load_text('')
+                    sample_view.display = False
                 self._status(f'Live data, baseline to development, key {key}: {counts.added} added, '
                              f'{counts.removed} removed, {counts.changed} changed, {counts.unchanged} unchanged.')
             else:
                 self._status(result.message if isinstance(result, QueryFailed) else 'Read not completed.')
             self._controls()
+
         try:
-            self.runner.start(self.source, 'dbt Impact comparison', work, done)
-            self._status('Comparing the two reviewed relations...')
+            self.runner.start(self.source, 'dbt Impact sample' if sample else 'dbt Impact comparison', work, done)
+            self._status('Sampling differing rows...' if sample else 'Comparing the two reviewed relations...')
         except RuntimeError:
             self.reading = False
             self._status('Connection unavailable or already reserved.')

@@ -515,3 +515,667 @@ async def test_tui_git_status_branch_switch_reconciles_open_editor(tmp_path):
         # Enclosing-repo branch switch reconciled the clean open editor buffer!
         assert app.editor.text == "select 42 as alt_id\n"
         assert "alt-branch" in str(app.git_badge.label)
+
+
+def test_command_runner_resolves_bare_executable_from_env_overrides_and_venv_dir(tmp_path):
+    from datapug.command_runner import apply_dbt_runtime_to_spec, build_command_env, resolve_dbt_command_context
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    venv = tmp_path / "custom_venv"
+    bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    helper = tmp_path / "custom_tool_impl.py"
+    helper.write_text("import os, sys; print('FROM_VENV:' + os.environ.get('VIRTUAL_ENV', ''))\n", encoding="utf-8")
+
+    if os.name == "nt":
+        tool = bin_dir / "datapug_fake_cli.cmd"
+        tool.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    else:
+        tool = bin_dir / "datapug_fake_cli"
+        tool.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+        tool.chmod(0o755)
+
+    # build_command_env accepts a venv root directory (not just an executable path) and sets Scripts/bin + VIRTUAL_ENV.
+    overrides = build_command_env(runtime_path=str(venv), base_env={"PATH": ""})
+    assert overrides["VIRTUAL_ENV"] == str(venv.resolve())
+    assert str(bin_dir.resolve()) in overrides["PATH"]
+
+    # run_command_streaming resolves bare executable via env_overrides["PATH"], NOT parent PATH!
+    spec = CommandSpec(
+        argv=("datapug_fake_cli",),
+        cwd=root,
+        mode="non_interactive",
+        env_overrides=overrides,
+    )
+    streamed: list[str] = []
+    result = asyncio.run(run_command_streaming(spec, on_output=streamed.append, project_root=root, trusted=True))
+    assert result.status == "success" and result.exit_code == 0
+    assert any(f"FROM_VENV:{venv.resolve()}" in line for line in streamed)
+
+    # resolve_dbt_command_context discovers profiles.yml + default target + bundled/auto runtime and routes bare `dbt`.
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n"
+        "  target: analytics_dev\n"
+        "  outputs:\n"
+        "    analytics_dev:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      port: 5432\n"
+        "      user: dev\n"
+        "      password: ''\n"
+        "      dbname: app\n"
+        "      schema: dbt_dev\n",
+    )
+    ctx = resolve_dbt_command_context(root, target_settings=DbtTargetSettings())
+    assert ctx.target_name == "analytics_dev"
+    assert Path(ctx.profiles_dir) == root.resolve()
+    assert ctx.runtime_label and ctx.runtime_argv
+    assert ctx.overrides_dict()["DBT_TARGET"] == "analytics_dev"
+    assert Path(ctx.overrides_dict()["DBT_PROFILES_DIR"]) == root.resolve()
+
+    dbt_spec = apply_dbt_runtime_to_spec(CommandSpec(argv=("dbt", "--version"), cwd=root), ctx)
+    assert dbt_spec.argv[:len(ctx.runtime_argv)] == ctx.runtime_argv
+    assert dbt_spec.argv[-1] == "--version"
+
+
+@async_test
+async def test_tui_command_runner_displays_resolved_dbt_runtime_and_target(tmp_path):
+    from datapug.tui.command_runner import CommandRunnerScreen
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n"
+        "  target: dev_pg\n"
+        "  outputs:\n"
+        "    dev_pg:\n"
+        "      type: postgres\n"
+        "      host: 127.0.0.1\n"
+        "      port: 5432\n"
+        "      user: dev\n"
+        "      password: ''\n"
+        "      dbname: app\n"
+        "      schema: dbt_dev\n",
+    )
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.action_run_terminal_command()
+        await pilot.pause()
+        assert isinstance(app.screen, CommandRunnerScreen)
+        summary = str(app.screen.query_one("#cmd-env-summary", Static).content)
+        assert "dbt runtime:" in summary
+        assert "target: dev_pg" in summary
+        await pilot.press("escape")
+
+
+def test_git_stage_all_unstage_all_and_safe_discard(tmp_path):
+    from datapug.dbt_git import git_discard_path, git_stage_all, git_unstage_all
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    put(dbt_root, "models/orders.sql", "select 2 as id\n")
+    put(dbt_root, "models/extra.sql", "select 99 as extra\n")
+
+    st = git_status(dbt_root)
+    assert st is not None and len(st.changes) == 2
+
+    # Discard refuses untracked files without deleting them!
+    untracked_res = git_discard_path(dbt_root, st, "project/models/extra.sql", xy="??")
+    assert not untracked_res.ok and "untracked" in untracked_res.message.lower()
+    assert (dbt_root / "models/extra.sql").is_file()
+
+    # Stage All stages both modified and untracked files.
+    assert git_stage_all(dbt_root, st).ok
+    st_staged = git_status(dbt_root)
+    assert st_staged is not None
+    assert all(c.xy != "??" and c.xy[0] != " " for c in st_staged.changes)
+
+    # Discard refuses staged-only file (no unstaged worktree edit).
+    staged_only = git_discard_path(dbt_root, st_staged, "project/models/orders.sql", xy="M ")
+    assert not staged_only.ok and "unstage" in staged_only.message.lower()
+
+    # Unstage All unstages everything without losing working tree edits.
+    assert git_unstage_all(dbt_root, st_staged).ok
+    st_unstaged = git_status(dbt_root)
+    assert st_unstaged is not None
+    assert all(c.xy == "??" or c.xy[0] == " " for c in st_unstaged.changes)
+    assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 2 as id\n"
+
+    # Discard restores tracked working-tree modification cleanly.
+    discard_ok = git_discard_path(dbt_root, st_unstaged, "project/models/orders.sql", xy=" M")
+    assert discard_ok.ok
+    assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 1 as id\n"
+
+
+@async_test
+async def test_tui_git_status_stage_all_discard_remote_picker_draft_warning_and_prefilled_terminal(tmp_path, monkeypatch):
+    from datapug.tui.command_runner import CommandRunnerScreen
+    from datapug.tui.git_status import GitDiscardConfirmScreen, GitStatusScreen
+
+    bare, work, dbt_root = _init_repo_with_remote(tmp_path)
+    # Add a second remote to verify multi-remote picker appears.
+    bare2 = tmp_path / "upstream.git"
+    bare2.mkdir()
+    _run_git(bare2, "init", "--bare", "-b", "main")
+    _run_git(work, "remote", "add", "upstream", str(bare2))
+
+    # Create divergence on main so Pull (--ff-only) suggests `git pull --rebase`.
+    other = tmp_path / "other"
+    _run_git(tmp_path, "clone", str(bare), str(other))
+    _run_git(other, "config", "user.name", "Other")
+    _run_git(other, "config", "user.email", "other@example.com")
+    put(other / "project", "models/orders.sql", "select 500 as id\n")
+    _run_git(other, "commit", "-qam", "remote diverge")
+    _run_git(other, "push", "origin", "main")
+
+    put(dbt_root, "models/orders.sql", "select 200 as id\n")
+    _run_git(work, "commit", "-qam", "local diverge")
+    _run_git(work, "fetch", "origin")
+
+    # Modify tracked file on disk for Stage All / Discard testing.
+    put(dbt_root, "models/orders.sql", "select 300 as id\n")
+
+    # Simulate missing gh/glab to verify disabled PR hint.
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: None if name in {"gh", "glab"} else real_which(name, *a, **kw))
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        # Simulate an unsaved editor draft diverging from saved disk revision.
+        app._dbt_file["revision"] = "0" * 64
+
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+
+        # Unsaved draft banner & multi-remote picker & missing PR CLI hint all visible!
+        draft_warn = app.screen.query_one("#git-draft-warning", Static)
+        assert draft_warn.display and "models/orders.sql" in str(draft_warn.content)
+        remote_select = app.screen.query_one("#git-remote-select", Select)
+        assert app.screen.query_one("#git-remote-row").display
+        assert remote_select.value in {"origin", "upstream"}
+        assert "install gh or glab" in str(app.screen.query_one("#git-meta", Static).content)
+        assert app.screen.query_one("#git-pr-create", Button).disabled
+
+        # Stage All -> Unstage All -> Discard (Cancel then Confirm).
+        assert await pilot.click("#git-stage-all")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.screen.query_one("#git-stage-all", Button).disabled
+        assert not app.screen.query_one("#git-unstage-all", Button).disabled
+
+        assert await pilot.click("#git-unstage-all")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app.screen.query_one("#git-discard", Button).disabled
+
+        # Discard -> Cancel keeps edits; Discard -> Confirm restores tracked file on disk!
+        assert await pilot.click("#git-discard")
+        await pilot.pause()
+        assert isinstance(app.screen, GitDiscardConfirmScreen)
+        assert await pilot.click("#dbt-close")
+        await pilot.pause()
+        assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 300 as id\n"
+
+        assert await pilot.click("#git-discard")
+        await pilot.pause()
+        assert isinstance(app.screen, GitDiscardConfirmScreen)
+        assert await pilot.click("#git-discard-confirm")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert (dbt_root / "models/orders.sql").read_text(encoding="utf-8") == "select 200 as id\n"
+
+        # Diverged Pull (--ff-only) -> Terminal… prefills `git pull --rebase`!
+        assert await pilot.click("#git-pull")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "git pull --rebase" in str(app.screen.query_one("#dbt-message", Static).content)
+
+        assert await pilot.click("#git-terminal")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandRunnerScreen)
+        assert app.screen.query_one("#cmd-input", Input).value == "git pull --rebase"
+        await pilot.press("escape")
+
+
+def test_command_runner_cwd_relative_exe_invalid_runtime_refusal_and_unique_nested_task_ids(tmp_path):
+    from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
+
+    # 1. Nested repo + nested dbt project both defining `make test` produce unique task IDs.
+    enclosing = tmp_path / "repo"
+    enclosing.mkdir()
+    put(enclosing, "Makefile", "test:\n\techo root\n")
+    nested = project(enclosing)
+    put(nested, "Makefile", "test:\n\techo nested\n")
+    tasks = discover_project_tasks(nested, enclosing)
+    ids = [t.id for t in tasks]
+    assert len(ids) == len(set(ids)) and len(tasks) == 2
+
+    # 2. Relative executable path resolves against spec.cwd, not process cwd!
+    helper = nested / "scripts" / "say_hi.py"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text("print('REL_OK')\n", encoding="utf-8")
+    if os.name == "nt":
+        rel_tool = nested / "scripts" / "run_hi.cmd"
+        rel_tool.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+        rel_arg = "./scripts/run_hi.cmd"
+    else:
+        rel_tool = nested / "scripts" / "run_hi.sh"
+        rel_tool.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+        rel_tool.chmod(0o755)
+        rel_arg = "./scripts/run_hi.sh"
+
+    lines: list[str] = []
+    res = asyncio.run(run_command_streaming(CommandSpec(argv=(rel_arg,), cwd=nested), on_output=lines.append, trusted=True))
+    assert res.status == "success" and any("REL_OK" in line for line in lines)
+
+    # 3. Invalid explicit dbt runtime override refuses bare `dbt` instead of falling back to PATH.
+    bad_ctx = resolve_dbt_command_context(nested, runtime_override=str(tmp_path / "does_not_exist"))
+    assert bad_ctx.runtime_error
+    with pytest.raises(CommandRunnerError, match="Invalid dbt runtime override"):
+        apply_dbt_runtime_to_spec(CommandSpec(argv=("dbt", "--version"), cwd=nested), bad_ctx)
+    # Unrelated commands (e.g. git status) still proceed without breaking.
+    git_spec = apply_dbt_runtime_to_spec(CommandSpec(argv=("git", "status"), cwd=nested), bad_ctx)
+    assert git_spec.argv == ("git", "status")
+
+
+@async_test
+async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_target(tmp_path):
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n  target: dev\n  outputs:\n    dev:\n      type: postgres\n      dbname: a\n      schema: s1\n"
+        "    staging:\n      type: postgres\n      dbname: b\n      schema: s2\n",
+    )
+    makefile = put(root, "Makefile", "check:\n\techo v1\n")
+    task = next(t for t in discover_project_tasks(root) if t.name == "make check")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    observed_targets: list[str] = []
+
+    @contextmanager
+    def fake_suspend():
+        yield
+
+    def fake_runner(spec: CommandSpec) -> int:
+        observed_targets.append((spec.env_overrides or {}).get("DBT_TARGET", ""))
+        return 0
+
+    async with app.run_test(size=(130, 44)) as pilot:
+        spec = CommandSpec(
+            argv=task.argv,
+            cwd=task.cwd,
+            mode="interactive",
+            label=task.name,
+            project_defined=True,
+            trust_fingerprint=task.trust_fingerprint,
+            source_file=task.source_file,
+        )
+        # First run: trust for workspace -> executes with target=dev.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        await pilot.pause()
+        assert observed_targets == ["dev"]
+        run_id = app.runs.records[0].id
+
+        # Switch workspace target override to `staging` -> Rerun must pick up `staging` (not stale `dev`)!
+        app.set_dbt_project_dir(str(root), target_settings=DbtTargetSettings(str(root), "staging"))
+        await app.workers.wait_for_complete()
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert observed_targets == ["dev", "staging"]
+
+        # Tamper with Makefile after approval -> Rerun MUST re-prompt TaskTrustScreen instead of silently running!
+        makefile.write_text("check:\n\techo tampered\n", encoding="utf-8")
+        app.runs.rerun(app.runs.records[0].id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-cancel")
+        await pilot.pause()
+        assert len(observed_targets) == 2
+
+
+def test_pr_creation_revalidates_branch_and_remote_urls_sanitize_credentials(tmp_path):
+    from datapug.dbt_git import create_pull_request, git_remote_urls
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    _run_git(work, "remote", "add", "fork", "https://user:supersecret@github.com/org/fork.git")
+    _run_git(work, "remote", "add", "tokenremote", "https://ghp_secrettoken123@github.com/org/tok.git")
+    status = git_status(dbt_root)
+    assert status is not None
+
+    urls = git_remote_urls(dbt_root, status)
+    assert urls["fork"] == "https://***:***@github.com/org/fork.git"
+    assert urls["tokenremote"] == "https://***@github.com/org/tok.git"
+    assert "supersecret" not in str(urls) and "ghp_secrettoken123" not in str(urls)
+
+    # Switch branch after capturing status -> create_pull_request MUST refuse stale branch snapshot!
+    _run_git(work, "checkout", "-b", "other-branch")
+    with pytest.raises(DbtError, match="branch or HEAD changed"):
+        create_pull_request(dbt_root, status, title="Stale branch PR")
+
+
+@async_test
+async def test_tui_git_dialog_shows_sanitized_remote_url_and_conflict_recovery_hint(tmp_path):
+    from datapug.tui.git_status import GitStatusScreen
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    _run_git(work, "remote", "add", "fork", "https://alice:pw123@github.com/alice/dbt.git")
+
+    # Create a real merge conflict in models/orders.sql.
+    rel_orders = (dbt_root / "models/orders.sql").relative_to(work).as_posix()
+    _run_git(work, "checkout", "-b", "conflict-b")
+    put(dbt_root, "models/orders.sql", "select 2 as id\n")
+    _run_git(work, "add", rel_orders)
+    _run_git(work, "commit", "-m", "branch b")
+    _run_git(work, "checkout", "-")
+    put(dbt_root, "models/orders.sql", "select 3 as id\n")
+    _run_git(work, "add", rel_orders)
+    _run_git(work, "commit", "-m", "branch main")
+    proc = subprocess.run(["git", "merge", "conflict-b"], cwd=work, capture_output=True, text=True)
+    assert proc.returncode != 0
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        summary = str(app.screen.query_one("#git-summary", Static).content)
+        assert "Conflicts" in summary
+        assert app.screen._suggested_terminal_cmd == "git status"
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "conflict" in msg.lower()
+
+        # Switch selected remote to `fork` and verify sanitized URL appears in #git-meta (without password).
+        app.screen.query_one("#git-remote-select", Select).value = "fork"
+        await pilot.pause()
+        meta = str(app.screen.query_one("#git-meta", Static).content)
+        assert "github.com/alice/dbt.git" in meta
+        assert "pw123" not in meta
+        await pilot.press("escape")
+
+
+@pytest.mark.parametrize("mode", ["interactive", "non_interactive"])
+@async_test
+async def test_tui_task_unsaved_editor_edit_requires_renewed_trust_before_launch(tmp_path, mode):
+    from datapug.command_runner import refresh_command_spec_trust
+
+    root = project(tmp_path)
+    makefile = put(root, "Makefile", "check:\n\techo v1\n")
+    marker = tmp_path / f"launched_{mode}.log"
+    launches: list[str] = []
+
+    @contextmanager
+    def fake_suspend():
+        yield
+
+    def fake_runner(spec: CommandSpec) -> int:
+        launches.append(makefile.read_text(encoding="utf-8"))
+        return 0
+
+    if mode == "interactive":
+        task = next(t for t in discover_project_tasks(root) if t.name == "make check")
+        spec = CommandSpec(
+            argv=task.argv,
+            cwd=task.cwd,
+            mode="interactive",
+            label=task.name,
+            project_defined=True,
+            trust_fingerprint=task.trust_fingerprint,
+            source_file=task.source_file,
+        )
+    else:
+        script = (
+            f"import pathlib\n"
+            f"p = pathlib.Path({str(marker)!r})\n"
+            f"prev = p.read_text(encoding='utf-8') if p.exists() else ''\n"
+            f"p.write_text(prev + 'ran\\n', encoding='utf-8')\n"
+        )
+        spec = refresh_command_spec_trust(CommandSpec(
+            argv=(sys.executable, "-c", script),
+            cwd=root,
+            mode="non_interactive",
+            label="streamed check",
+            project_defined=True,
+            source_file="Makefile",
+        ))
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        # 1. Approve task for workspace and execute once.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+        run_id = app.runs.records[0].id
+
+        # 2. Modify Makefile in the editor WITHOUT saving to disk yet.
+        app.open_dbt_file(str(root), "Makefile")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        modified = "check:\n\techo edited_before_autosave\n"
+        app.editor.load_text(modified)
+        assert makefile.read_text(encoding="utf-8") == "check:\n\techo v1\n"
+
+        # 3. Immediately rerun before autosave -> must flush edit first and demand renewed trust BEFORE launch.
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert makefile.read_text(encoding="utf-8") == modified
+        assert not app.runs.busy
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+
+        # 4. Cancelling trust keeps launch count unchanged; approving once runs the updated task.
+        assert await pilot.click("#task-trust-cancel")
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-once")
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 2 and launches[-1] == modified
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran", "ran"]
+
+
+@async_test
+async def test_tui_cancelled_and_timed_out_commands_reconcile_partial_file_edits(tmp_path):
+    root = project(tmp_path)
+    orders = put(root, "models/orders.sql", "select 1 as id\n")
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.editor.text == "select 1 as id\n"
+
+        # 1. Cancelled streaming command mutates file before cancellation -> clean buffer must reconcile.
+        cancel_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 201 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_CANCEL', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", cancel_script),
+            cwd=root,
+            mode="non_interactive",
+            label="cancel-writer",
+        ))
+        async with asyncio.timeout(10):
+            while not (app.runs.records and any("WRITTEN_CANCEL" in m for m in app.runs.records[0].messages)):
+                await pilot.pause(0.02)
+        app.runs.cancel()
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        assert app.runs.records[0].status == "cancelled"
+        assert app.editor.text == "select 201 as id\n"
+
+        # 2. Timed-out streaming command mutates file before timeout -> clean buffer must reconcile.
+        timeout_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 302 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_TIMEOUT', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", timeout_script),
+            cwd=root,
+            mode="non_interactive",
+            label="timeout-writer",
+            timeout_seconds=0.8,
+        ))
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.05)
+        await pilot.pause()
+        assert app.runs.records[0].status == "failed"
+        assert any("timed out" in m.lower() for m in app.runs.records[0].messages)
+        assert app.editor.text == "select 302 as id\n"
+
+        # 3. Dirty buffer is preserved (never overwritten) when a timed-out command mutates disk.
+        app.editor.load_text("select 999 as dirty_draft\n")
+        dirty_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 404 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"time.sleep(30)\n"
+        )
+        # Prevent pre-launch autosave from saving dirty_draft by marking disk revision stale.
+        app._dbt_file["revision"] = "0" * 64
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", dirty_script),
+            cwd=root,
+            mode="non_interactive",
+            label="dirty-timeout-writer",
+            timeout_seconds=0.8,
+        ))
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.05)
+        await pilot.pause()
+        assert orders.read_text(encoding="utf-8") == "select 404 as id\n"
+        assert app.editor.text == "select 999 as dirty_draft\n"
+
+        # 4. Source/workspace guard: cancelling after switching workspace must NOT reconcile into the new scope.
+        reconciled_after_switch: list[object] = []
+        guard_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 505 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_GUARD', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.runs.start_command(
+            CommandSpec(argv=(sys.executable, "-c", guard_script), cwd=root, mode="non_interactive", label="guard-writer"),
+            trusted=True,
+            on_reconcile=reconciled_after_switch.append,
+        )
+        async with asyncio.timeout(10):
+            while not (app.runs.records and any("WRITTEN_GUARD" in m for m in app.runs.records[0].messages)):
+                await pilot.pause(0.02)
+        from datapug.engine import DataSource
+
+        app.session.sources[app.session.active_id] = DataSource(
+            app.session.active_id, "Replaced", "", "disconnected", "postgres"
+        )
+        app.runs.cancel()
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        assert not reconciled_after_switch
+
+
+@async_test
+async def test_tui_timed_out_git_commit_hook_reconciles_clean_buffer(tmp_path, monkeypatch):
+    from datapug import dbt_git
+    from datapug.tui.git_status import GitStatusScreen
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    orders = put(dbt_root, "models/orders.sql", "select 10 as staged\n")
+    rel_orders = orders.relative_to(work).as_posix()
+    _run_git(work, "add", rel_orders)
+
+    # Pre-commit hook reformats orders.sql, then hangs past the Git timeout.
+    hook = work / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(
+        f"#!/bin/sh\n"
+        f"printf 'select 777 as hook_formatted\\n' > '{rel_orders}'\n"
+        f"sleep 30\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    orig_init = dbt_git._UserGit.__init__
+
+    def fast_timeout_init(self, executable: str, *, timeout: float = 45.0) -> None:
+        orig_init(self, executable, timeout=min(timeout, 0.8))
+
+    monkeypatch.setattr(dbt_git._UserGit, "__init__", fast_timeout_init)
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.editor.text == "select 10 as staged\n"
+
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        app.screen.query_one("#git-commit-message", Input).value = "trigger slow hook"
+        assert await pilot.click("#git-commit")
+        async with asyncio.timeout(15):
+            while app.screen._busy:
+                await pilot.pause(0.05)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "timed out" in msg.lower()
+        assert orders.read_text(encoding="utf-8") == "select 777 as hook_formatted\n"
+        assert app.editor.text == "select 777 as hook_formatted\n"
+        await pilot.press("escape")
+

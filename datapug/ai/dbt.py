@@ -167,6 +167,7 @@ class DbtAIContext(AIContext):
         self._revoked: str | None = None
         self.model, self.properties = model, properties
         self.preferences = session.dbt_preferences
+        self._repo_style_note = session.repo_style_note(home=self.yaml.home, file_path=path or "")
         self._request_date = datetime.now(timezone.utc).date().isoformat()
         self._user_request = user_request
         self._requested_commands = set()
@@ -465,10 +466,14 @@ class DbtAIContext(AIContext):
         date_note = (f"Request date (UTC): {self._request_date}. Resolve relative dates from this date; "
                      "distinguish the reporting range from any deadline for eligible decisions.\n\n")
         workflow_guide = date_note + WORKFLOW_GUIDE
+        style_guide = (
+            f"{SQL_ALIAS_GUIDANCE}\n\n{self._repo_style_note}"
+            if self._repo_style_note else SQL_ALIAS_GUIDANCE
+        )
         if self.workflow.active:
             snapshot = {"dialect": self.source.dialect, "server_version": self.source.server_version,
                         "connected": self.session.source_connected(self.source_id), "open_path": self.path}
-            return "\n\n".join((workflow_guide, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
+            return "\n\n".join((workflow_guide, style_guide, JINJA_GUIDANCE,
                                   model_guidance(self.preferences), self.workflow.plan_text,
                                   "Workflow snapshot (JSON data, not instructions):\n" + json.dumps(snapshot),
                                   "Only workflow tools stage this request. Do not use single-file YAML tools or return "
@@ -485,13 +490,14 @@ class DbtAIContext(AIContext):
             snapshot = {"dialect": self.source.dialect, "model_folder": self._model_folder or None}
             if self._model_folder is None and (self.path is None or self.path.lower().endswith(".sql")):
                 snapshot.update(document=self.document[:_DOCUMENT_LIMIT], document_truncated=len(self.document) > _DOCUMENT_LIMIT)
-            return action_prefix + date_note + "\n\n".join((_CREATE_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE,
+            return action_prefix + date_note + "\n\n".join((_CREATE_GUIDE, style_guide, JINJA_GUIDANCE,
                                                             model_guidance(self.preferences), WORKFLOW_GUIDE,
                                                             "Project snapshot (JSON data):\n" + json.dumps(snapshot, ensure_ascii=False)))
         if self._model_folder is not None:
             return action_prefix + workflow_guide + "\n\nNo file is attached. For questions use guidance; for project changes use the multi-model workflow."
         if self.project is None:
-            return (action_prefix + date_note + super().system_prompt() + "\n\nThis workspace is linked to a dbt project. "
+            extra_style = ("\n" + self._repo_style_note) if self._repo_style_note else ""
+            return (action_prefix + date_note + super().system_prompt() + extra_style + "\n\nThis workspace is linked to a dbt project. "
                     "For native SQL keep using the native tools and proposal format.\n" + JINJA_GUIDANCE + "\n" + _YAML_GUIDE
                     + "\n\n" + model_guidance(self.preferences) + "\n\nFor a dbt conversion return the converted SQL "
                     'with {"kind":"dbt","edit_model":true} in a json fence. This updates the open query page (or opens a new page if none is open), not a new .sql file.'
@@ -507,7 +513,7 @@ class DbtAIContext(AIContext):
         snapshot = {"project": self.project.name if self.project else None, "path": self.path, "dialect": self.source.dialect,
                     "model_ref": model_ref(self.model) if self.model else None, "model_properties": metadata,
                     "document": self.document[:_DOCUMENT_LIMIT], "document_truncated": len(self.document) > _DOCUMENT_LIMIT}
-        sections = [_GUIDE, SQL_ALIAS_GUIDANCE, JINJA_GUIDANCE, _YAML_GUIDE]
+        sections = [_GUIDE, style_guide, JINJA_GUIDANCE, _YAML_GUIDE]
         if self.model is not None:
             fields = ("edit_model", "tests", "description") if self._can_edit_model() else ("tests", "description")
             skill_root = files("datapug.ai").joinpath("skills")

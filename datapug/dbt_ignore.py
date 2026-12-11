@@ -25,17 +25,24 @@ class DbtIgnore:
         self._specs = {Path('.'): self._load('.gitignore')}
         self._dirs: dict[Path, bool] = {Path('.'): False}
 
-    def _load(self, path: str) -> GitIgnoreSpec:
+    def _load(self, path: str, *, allow_github_gitignore: bool = False) -> GitIgnoreSpec:
         try:
-            self.project.editable_path(path)
-            if path in self.drafts:
-                text = self.drafts[path]
-                self.controls.add(path)
-            else:
-                file = self.project.read(path, missing=True)
+            if allow_github_gitignore:
+                resolved = self.project._path(path)
+                file = self.project._read_file(resolved, path, missing=True)
                 if file.revision:
                     self.controls.add(path)
                 text = file.text
+            else:
+                self.project.editable_path(path)
+                if path in self.drafts:
+                    text = self.drafts[path]
+                    self.controls.add(path)
+                else:
+                    file = self.project.read(path, missing=True)
+                    if file.revision:
+                        self.controls.add(path)
+                    text = file.text
             lines = text.splitlines()
             self._bytes += len(text)
             self._rule_count += len(lines)
@@ -52,7 +59,9 @@ class DbtIgnore:
     def _git(self, path: Path, directory: bool) -> bool:
         for parent in path.parents:
             if parent not in self._specs:
-                if any(part.startswith('.') for part in parent.parts):
+                if parent in {Path('.github'), Path('.github/workflows')}:
+                    self._specs[parent] = self._load((parent / '.gitignore').as_posix(), allow_github_gitignore=True)
+                elif any(part.startswith('.') for part in parent.parts):
                     self._specs[parent] = GitIgnoreSpec([])
                 else:
                     self._specs[parent] = self._load((parent / '.gitignore').as_posix())

@@ -81,11 +81,26 @@ Configured dbt roots (such as `models`, `tests`, and `macros`), excluded directo
 
 Already have a failed test? [Follow a failing key](investigate-tests.md).
 
-## Compare changes with Git
+## Search and replace across the project
 
-1. Click the footer's branch and **clean** or **dirty** indicator, or press **Alt+G**, inside a Git worktree. The dialog lists staged, working-tree, and untracked paths, even outside a nested project. Select a changed project file for its saved diff. Status updates after saves and checks for external changes every 15 seconds; **Refresh** checks immediately.
-2. To branch from the current `HEAD`, enter a new branch name and choose **Create and switch**. Staged changes, edits, and untracked files stay with you. DataPug doesn't stage, commit, or contact a remote.
-3. For the active file, **Actions → Git Diff** takes you to pending edit controls when present; otherwise it shows staged, working-tree, and unsaved changes. **Alt+Shift+G** toggles the read-only inline comparison with `HEAD`. Pending edits take display priority. Selection, copying, undo, and saving use only your draft. Above 128 KiB or 2,000 lines, use the full Git Diff for the Git comparison.
+Use **Actions → Search & Replace** (`\dbt-search`) or click **Project Search** from the in-file Find bar (**Ctrl+F**) to search across project dbt files and editable companion files with optional regex, case sensitivity, and glob filters. `.dbtignore` rules are honored. Choose **Preview Replace** to inspect per-file diffs, toggle individual files on or off, and **Apply** with conflict checks against disk revisions, dirty drafts, and AI review locks.
+
+## Manage dbt exposures
+
+1. Use **Actions → dbt exposures** (`\dbt-exposures`) to browse exposures, validate metadata and `depends_on` references offline, filter by owner, maturity, tag, or transitive upstream resource, or trigger upstream builds/tests (`+exposure:<name>`).
+2. Choose **New Exposure…** (`\dbt-new-exposure`, or **Create Exposure…** from selected nodes in **Lineage**) to create or edit exposures with an exact `ref()`/`source()`/`metric()` picker and reviewed YAML diff. Editing preserves non-form metadata (`meta`, `config`, custom keys) and comments. Renaming or deleting reports matching `selectors.yml` references, including structured `method: exposure` definitions.
+
+## Companion and task-definition files
+
+DataPug allows viewing, editing, and manually creating explicitly allowlisted non-secret companion files—including `.sqlfluff`, `.sqlfluffignore`, `.gitignore`, `.dbtignore`, `.env.example`, `pyproject.toml`, `requirements*.txt`, `Makefile`, `justfile`/`.justfile`, `.pre-commit-config.yaml`, `.datapug.toml`, `.github/workflows/*.yml`, and non-secret scripts. These files stay strictly excluded from AI context and dbt YAML indexing; private files such as `profiles.yml`, `.env`, keys, and credential JSON remain blocked.
+
+## Sync, commit, and review changes with Git
+
+1. Click the footer's branch and **clean** or **dirty** indicator, or press **Alt+G**, inside a Git worktree. The dialog shows your branch, remote/upstream ahead-behind status, last fetch freshness, and staged, working-tree, and untracked paths (even outside a nested project). Select a changed project file and press **Enter** for its saved diff. Status updates after saves and checks for external changes every 15 seconds; **Refresh** (**F5**) checks immediately.
+2. **Stage and commit:** Use **Stage** (**s**), **Stage All**, **Unstage** (**u**), **Unstage All**, and **Staged Diff** to prepare a commit. Enter a commit message and choose **Commit**—real Git hooks and commit signing are preserved. Use **Discard…** (with confirmation) to revert unstaged working-tree edits to a tracked file; Discard never deletes untracked files. Git operates on saved files on disk; if any open dbt drafts differ from disk, a warning banner highlights them.
+3. **Branch, sync, and PRs:** Create or switch local/remote tracking branches, pick a remote when multiple remotes exist, **Fetch**, **Pull (`--ff-only`)**, and **Push** (or **Publish** for an unpublished branch). Pull halts safely on divergence without mutating `HEAD`. When GitHub CLI (`gh`) or GitLab CLI (`glab`) is installed on `PATH`, **Create PR…** and **PR Checks** open pull/merge requests and inspect CI status directly.
+4. **Interactive recovery:** Choose **Terminal…** to hand off to an interactive command in the same terminal (prefilled with the relevant recovery command such as `git pull --rebase` or `gh auth login` after a failed operation). Returning to DataPug reconciles updated files and Git status while preserving divergent editor drafts.
+5. For the active file, **Actions → Git Diff** takes you to pending edit controls when present; otherwise it shows staged, working-tree, and unsaved changes. **Alt+Shift+G** toggles the read-only inline comparison with `HEAD`. Pending edits take display priority. Selection, copying, undo, and saving use only your draft. Above 128 KiB or 2,000 lines, use the full Git Diff for the Git comparison.
 
 If the file changes on disk, autosave keeps your draft without overwriting the external edit. **Actions → Reload File from Disk** loads the new baseline; **Undo** can recover your previous editor text.
 

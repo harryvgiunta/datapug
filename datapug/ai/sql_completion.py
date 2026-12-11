@@ -36,6 +36,7 @@ class CompletionRequest:
     metadata_cache_info: str = ""
     dbt_enabled: bool = False
     dbt_file: bool = False
+    repo_style_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,8 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
         from .dbt_validation import JINJA_GUIDANCE
 
         guide += "\nFor a dbt edit only: " + JINJA_GUIDANCE
+        if request.repo_style_note:
+            guide += "\n" + request.repo_style_note
     messages = [{"role": "system", "content": guide},
                 {"role": "user", "content": _bounded_packet(packet)}]
     bounded = replace(config, max_attempts=1, max_tool_rounds=1, max_tool_calls=1,

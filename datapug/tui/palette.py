@@ -23,7 +23,7 @@ from textual.widgets.option_list import Option
 from datapug.ai.client import AIConfig
 from datapug.completion.engine import complete, distinct_choices, distinct_field
 from datapug.completion.context import analyze, command_span
-from datapug.completion.models import Completion, Field, Signature
+from datapug.completion.models import Completion, CompletionStyle, Field, Signature
 from datapug.dbt import has_query_jinja
 from datapug.engine import DataSource
 from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_identity, key_label
@@ -163,7 +163,8 @@ def _completion_entries(result: Completion) -> list[Entry]:
 
 def view_for(session: Session, doc: str, line: str, column: int, *,
              parameters: Iterable[str] = (), row: int = 0,
-             query_history: bool = True, manual: bool = False, commands_only: bool = False) -> View | None:
+             query_history: bool = True, manual: bool = False, commands_only: bool = False,
+             style: CompletionStyle | None = None) -> View | None:
     offset = _offset(doc, (row, column))
     source = session.source
     action = command_span(doc, offset, dialect=source.dialect)
@@ -182,7 +183,7 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
                       values=lambda table, column: session.cached_values(source, table, column),
                       manual=manual, auto_from=session.completion_auto_from,
                       auto_cte_from=session.completion_auto_from and session.completion_auto_cte_from,
-                      qualify_columns=session.completion_qualify_columns)
+                      qualify_columns=session.completion_qualify_columns, style=style)
     context = result.context
     value_field = None if context.blocked else context.value_field
     entries = _completion_entries(result)
@@ -300,6 +301,8 @@ class CommandPalette(OptionList):
                  parameters: Callable[[], Iterable[str]] | None = None,
                  local_completion: Callable[[str, int, bool], Completion] | None = None,
                  template_completion: Callable[[str, int, bool], Completion | None] | None = None,
+                 completion_style: Callable[[], CompletionStyle] | None = None,
+                 repo_style_note: Callable[[], str] | None = None,
                  **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
@@ -310,6 +313,8 @@ class CommandPalette(OptionList):
         # history, schema/value requests, or AI. Its editor dialect is already pinned.
         self.local_completion = local_completion
         self.template_completion = template_completion
+        self.completion_style = completion_style
+        self.repo_style_note = repo_style_note
         self.editor = None
         self.details: CompletionDetails | None = None
         self._view: View | None = None
@@ -520,9 +525,11 @@ class CommandPalette(OptionList):
         line = editor.document[row]
         with self.session.target_source(self.source_id):
             editor.dialect = self.session.source.dialect
+            style = self.completion_style() if self.completion_style is not None else None
             view = view_for(self.session, editor.text, line, column, parameters=self._parameters(),
                             row=row, query_history=self.workspace_actions, manual=manual,
-                            commands_only=self._sql_muted or getattr(editor, "dbt_template", False))
+                            commands_only=self._sql_muted or getattr(editor, "dbt_template", False),
+                            style=style)
             if (manual and view is not None and view.phase == "argument" and view.value_field is not None
                     and not self.session.busy and self.session.value_cache_enabled):
                 value_field = view.value_field
@@ -551,8 +558,10 @@ class CommandPalette(OptionList):
             return False
         row, column = editor.cursor_location
         with self.session.target_source(self.source_id):
+            style = self.completion_style() if self.completion_style is not None else None
             view = view_for(self.session, editor.text, editor.document[row], column,
-                            parameters=self._parameters(), row=row, query_history=False)
+                            parameters=self._parameters(), row=row, query_history=False,
+                            style=style)
         if view is None:
             return False
         choices = [index for index, entry in enumerate(view.entries)
@@ -663,7 +672,8 @@ class CommandPalette(OptionList):
                     schema=self.session.schema, parameters=self._parameters(),
                     allow_schema=self.session.ai_allow_schema_refreshes,
                     metadata_cache_info=self.session.schema_cache_info(), dbt_enabled=bool(snapshot.target.dbt_project),
-                    dbt_file=bool(snapshot.target.dbt_file))
+                    dbt_file=bool(snapshot.target.dbt_file),
+                    repo_style_note=self.repo_style_note() if (self.repo_style_note and snapshot.target.dbt_project) else "")
                 config = self.session.ai_config
             keys = self.session.completion_keys
             toggle = key_label(keys["completion_toggle"])

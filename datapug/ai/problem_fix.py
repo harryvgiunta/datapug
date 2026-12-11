@@ -151,8 +151,10 @@ def problem_context(session, target, *, advice_only: bool, save_guard, offset: i
     suffix = Path(path).suffix.lower() if path else ""
     raw = suffix in {".csv", ".md", ".py"}
     project = DbtFiles(target.dbt_file[0]) if path and not advice_only else None
-    if project is not None and path is not None and DbtIgnore(project).match_file(path):
-        advice_only = True  # An old finding cannot authorize sharing a now-ignored file.
+    if project is not None and path is not None and (
+        not project.is_ai_readable(path) or DbtIgnore(project).match_file(path)
+    ):
+        advice_only = True  # Companion configs and ignored files never share contents or tools with AI.
     if advice_only or path and not raw and suffix not in {".sql", ".yaml", ".yml"}:
         advice = AdviceContext(session, target.source_id, "")
         advice.tools = []

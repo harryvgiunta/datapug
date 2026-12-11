@@ -105,13 +105,21 @@ class PrResult:
 _STATUS_LIMIT = 1024 * 1024
 _PATCH_LIMIT = 128 * 1024
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+):([^/\s@]+)@")
+_HTTP_TOKEN_URL_RE = re.compile(r"(https?://)([^/\s@:]+)@")
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _sanitize_remote_url(raw: str) -> str:
+    url = _URL_CRED_RE.sub(r"\1***:***@", raw.strip())
+    url = _HTTP_TOKEN_URL_RE.sub(r"\1***@", url)
+    return "".join(c if c.isprintable() else " " for c in url).strip()
 
 
 def _sanitize_cli_output(raw: bytes, *, max_chars: int = 8192) -> str:
     text = raw.decode("utf-8", errors="replace")
     text = _ANSI_RE.sub("", text)
     text = _URL_CRED_RE.sub(r"\1***:***@", text)
+    text = _HTTP_TOKEN_URL_RE.sub(r"\1***@", text)
     cleaned = "".join(c if (c.isprintable() or c in "\r\n\t") else " " for c in text).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "\n… (output truncated)"
@@ -958,6 +966,16 @@ def git_stage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResul
     return GitOpResult(True, f"Staged {clean}.", output=out)
 
 
+def git_stage_all(home: str | Path, status: GitStatus) -> GitOpResult:
+    """Stage all working-tree additions, modifications, and deletions in the repository."""
+    _, user_git, _, root = _user_git(home, status)
+    code, out = user_git.run(root, "add", "-A")
+    if code:
+        detail = out.splitlines()[0] if out else "Could not stage repository changes."
+        return GitOpResult(False, f"Failed to stage all changes: {detail}", output=out)
+    return GitOpResult(True, "Staged all changes.", output=out)
+
+
 def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
     """Unstage one repository-relative path without discarding working-tree edits."""
     git, user_git, _, root = _user_git(home, status)
@@ -971,6 +989,48 @@ def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpRes
         detail = out.splitlines()[0] if out else "Could not update the Git index."
         return GitOpResult(False, f"Failed to unstage {clean}: {detail}", output=out)
     return GitOpResult(True, f"Unstaged {clean}.", output=out)
+
+
+def git_unstage_all(home: str | Path, status: GitStatus) -> GitOpResult:
+    """Unstage all staged changes without modifying working-tree files."""
+    git, user_git, _, root = _user_git(home, status)
+    has_head = git.run(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
+    if has_head:
+        code, out = user_git.run(root, "restore", "--staged", "--", ".")
+    else:
+        code, out = user_git.run(root, "rm", "-r", "--cached", "--", ".")
+    if code:
+        detail = out.splitlines()[0] if out else "Could not unstage repository changes."
+        return GitOpResult(False, f"Failed to unstage all changes: {detail}", output=out)
+    return GitOpResult(True, "Unstaged all changes.", output=out)
+
+
+def git_discard_path(home: str | Path, status: GitStatus, path: str, *, xy: str = "") -> GitOpResult:
+    """Discard working-tree edits for one tracked file (never deletes untracked files or unmerged paths)."""
+    git, user_git, directory, root = _user_git(home, status)
+    clean = _relative(path).as_posix()
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before discarding changes.")
+    live_change = next((c for c in current.changes if c.path == clean), None)
+    eff_xy = live_change.xy if live_change is not None else xy
+    if eff_xy == "??":
+        return GitOpResult(
+            False,
+            f"{clean} is untracked; Discard never deletes untracked files. Delete it explicitly if unwanted.",
+        )
+    if "U" in eff_xy or eff_xy in {"DD", "AA"}:
+        return GitOpResult(False, f"{clean} has merge conflicts. Resolve conflicts before discarding.")
+    if live_change is None or (len(eff_xy) == 2 and eff_xy[1] == " "):
+        return GitOpResult(
+            False,
+            f"{clean} has no unstaged working-tree edits to discard (use Unstage for staged changes).",
+        )
+    code, out = user_git.run(root, "restore", "--worktree", "--", clean)
+    if code:
+        detail = out.splitlines()[0] if out else "Could not restore working-tree file."
+        return GitOpResult(False, f"Failed to discard {clean}: {detail}", output=out)
+    return GitOpResult(True, f"Discarded working-tree changes to {clean}.", output=out)
 
 
 def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None) -> str:
@@ -1065,6 +1125,19 @@ def git_push(home: str | Path, status: GitStatus, *, remote: str = "", set_upstr
     return GitOpResult(True, f"{action}.", output=out)
 
 
+def git_remote_urls(home: str | Path, status: GitStatus) -> dict[str, str]:
+    """Return credential-sanitized URLs for all remotes in the captured repository."""
+    git, _, root = _captured(home, status)
+    urls: dict[str, str] = {}
+    for remote in status.remotes:
+        if not remote or remote.startswith("-"):
+            continue
+        code, raw = git.run(root, "remote", "get-url", remote)
+        if code == 0 and raw.strip():
+            urls[remote] = _sanitize_remote_url(os.fsdecode(raw.strip()))
+    return urls
+
+
 def detect_pr_host_cli(home: str | Path, status: GitStatus) -> PrHostCli | None:
     """Detect an installed host CLI (gh or glab) matching the repository remote or enterprise host env."""
     git, _, root = _captured(home, status)
@@ -1073,7 +1146,7 @@ def detect_pr_host_cli(home: str | Path, status: GitStatus) -> PrHostCli | None:
     for candidate in dict.fromkeys(remotes_to_check):
         code, raw = git.run(root, "remote", "get-url", candidate)
         if code == 0 and raw.strip():
-            url = _URL_CRED_RE.sub(r"\1***:***@", os.fsdecode(raw.strip()))
+            url = _sanitize_remote_url(os.fsdecode(raw.strip()))
             if not remote_url:
                 remote_url = url
             if "github" in url.lower() or "gitlab" in url.lower():
@@ -1115,13 +1188,16 @@ def create_pull_request(
     draft: bool = False,
 ) -> PrResult:
     """Create a pull/merge request via the installed host CLI (gh or glab)."""
-    _, _, root = _captured(home, status)
-    if not status.ref:
+    git, directory, root = _captured(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before creating a pull request.")
+    if not current.ref:
         raise DbtError("Switch to a branch before creating a pull request.")
     clean_title = title.strip()
     if not clean_title:
         raise DbtError("Enter a pull request title.")
-    host = detect_pr_host_cli(home, status)
+    host = detect_pr_host_cli(home, current)
     if host is None:
         raise DbtError("Neither GitHub CLI (gh) nor GitLab CLI (glab) was found on PATH.")
     runner = _UserGit(host.executable, timeout=60.0)

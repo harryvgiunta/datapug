@@ -29,6 +29,7 @@ from textual.css.query import NoMatches
 from textual.content import Content
 from textual.driver import Driver
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import (
     Button,
@@ -57,17 +58,20 @@ from datapug.command_runner import (
     CommandRunnerError,
     CommandSpec,
     FingerprintDiff,
-    build_command_env,
+    apply_dbt_runtime_to_spec,
     duckdb_handoff_guard,
+    refresh_command_spec_trust,
+    resolve_dbt_command_context,
     run_command_interactive,
 )
 from datapug.completion.engine import function_insertion
+from datapug.completion.models import CompletionStyle
 from datapug.cte_selection import SelectedCte, selected_cte_query
 from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, create_project_file
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from datapug.dbt_exposures import exposure_upstream_selector
-from datapug.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
+from datapug.dbt_files import DbtFile, DbtFiles, file_revision, is_ai_candidate_path, reference_at
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
@@ -79,7 +83,9 @@ from datapug.dbt_source_edits import plan_source_table, validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
+from datapug.formatting import FormattingProfile
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
+from datapug.repo_formatting import REPO_FORMAT_CONFIG_NAMES, TOOL_LABELS as PROJECT_TOOLS, RepoFormatConfig
 from datapug.diff_state import DiffMode
 from datapug.run_history import RunNode, RunRecord
 from datapug.sql import ColumnDef, SqlError, format_parameters, line_column, relation_parts, statement_at
@@ -465,6 +471,8 @@ class DataPugApp(App):
     }
     # Autosave after typing pauses; one timer absorbs the whole key-repeat burst.
     _WORKSPACE_SAVE_INTERVAL = 0.2
+    # Idle pause before running a trusted fast repo formatter CLI (sqlfmt / non-dbt sqlfluff).
+    _REPO_FORMAT_IDLE_DELAY = 1.5
 
     # Priority bindings so they win over the focused editor's own keys — the
     # editor claims ctrl+k for "delete to line end" and the app needs it.
@@ -484,6 +492,7 @@ class DataPugApp(App):
         Binding("f10", "query_actions", "Query actions", show=False, id="app_query_actions"),
         Binding("shift+f8", "go_to_run_error", "Go to query error", show=False, id="editor_go_to_run_error"),
         Binding("ctrl+f", "find_sql", "Find / Replace", priority=True, show=False, id="editor_find_sql"),
+        Binding("ctrl+s", "save_file", "Save / Format file", priority=True, show=False, id="editor_save_file"),
         Binding("ctrl+shift+f", "format_sql", "Format SQL", priority=True, show=False, id="editor_format_sql"),
         Binding("f7", "query_sections", "Collapse or expand all SQL sections", priority=True, show=False, id="editor_query_sections"),
         Binding("ctrl+k", "compile", "SQL preview", priority=True, id="editor_compile"),
@@ -551,6 +560,12 @@ class DataPugApp(App):
         self._destination_target: DbtTarget | None = None
         self._destination_resolved = False
         self._reconcile_timer = None
+        self._repo_format_timer: Timer | None = None
+        self._repo_format_seq = 0
+        self._repo_format_scan_busy = False
+        self._repo_format_scan_pending: tuple[str, bool] | None = None
+        self._declined_formatter_fps: set[str] = set()
+        self._last_cli_formatted: tuple[str, str, str] | None = None
         self._pending_reconcile: dict[str, Any] | None = None
         self._project_link_available = False
         self._destination_request = 0
@@ -738,10 +753,12 @@ class DataPugApp(App):
                                     yield FileReviewBar()
                                     yield UnifiedDiffBar(id="diff-review-bar")
                                     yield CompletionTextArea(self._initial_document, dialect=self.session.source.dialect,
-                                                             formatting_profile=self.session.formatting_profile,
+                                                             formatting_profile=self._editor_formatting_profile,
                                                              show_line_numbers=True, id="editor")
                                     yield CommandPalette(self.session, id="palette", markup=False,
-                                                         template_completion=self.dbt_authoring.complete)
+                                                         template_completion=self.dbt_authoring.complete,
+                                                         completion_style=self._completion_style,
+                                                         repo_style_note=self._repo_style_note)
                                 yield YamlForm(self._apply_yaml_form, id="yaml-form")
                                 with Vertical(id="dbt-compiled-pane"):
                                     yield Static("", id="dbt-compiled-status", markup=False)
@@ -1089,6 +1106,7 @@ class DataPugApp(App):
 
     def _prepare_workspace_switch(self) -> None:
         """Capture outgoing widgets before their source or stable identities change."""
+        self._cancel_repo_format_timer()
         self.dreams.revoke()
         for palette in self.query(CommandPalette):
             palette.close()
@@ -1406,6 +1424,7 @@ class DataPugApp(App):
 
     def _restore_page(self, page: dict | None, *, keep_lineage: bool = False) -> None:
         """Swap the stable draft and its offline target without running or connecting."""
+        self._cancel_repo_format_timer()
         if not keep_lineage:
             self.lineage.visible = self.lineage.split = self.lineage.graph_edit = False
             self.lineage.graph_edit_key = self.lineage.graph_show_key = ""
@@ -1422,6 +1441,10 @@ class DataPugApp(App):
             self._remember_open_page(page["id"])
         self._load_page_text(page)
         self.ai_panel.target_changed()
+        if self._dbt_file and self.session.dbt_enabled and self._dbt_file["project_dir"] == self.session.dbt_project_dir:
+            self._refresh_repo_formatting(file_path=self._dbt_file["path"])
+        else:
+            self._sync_repo_formatting_ui()
 
     def _page_document(self, displayed: str) -> str:
         # TextArea chooses one newline convention. Preserve the exact loaded file
@@ -1585,10 +1608,412 @@ class DataPugApp(App):
             done,
         )
 
+    def _is_dbt_formatting_context(self) -> bool:
+        if not self.session.dbt_enabled or self.function_mode:
+            return False
+        home = self.session.dbt_project_dir
+        if not home:
+            return False
+        if self._dbt_file and self._dbt_file["project_dir"] == home:
+            return True
+        return self._workspace_key.startswith("dbt:")
+
+    def _active_dbt_sql_path(self) -> tuple[str, str] | None:
+        if not self.session.dbt_enabled or self.function_mode:
+            return None
+        home = self.session.dbt_project_dir
+        link = self._dbt_file
+        if (not home or not link or link["project_dir"] != home
+                or self.editor.file_format != "sql" or self.editor.read_only
+                or getattr(self.editor, "diff_lock_reason", "")
+                or self._dbt_preview_key() is not None):
+            return None
+        return home, link["path"]
+
+    def _active_repo_format_config(self) -> RepoFormatConfig | None:
+        if not self._is_dbt_formatting_context():
+            return None
+        path = self._dbt_file["path"] if (self._dbt_file and self._dbt_file["project_dir"] == self.session.dbt_project_dir) else ""
+        return self.session.cached_repo_formatting(file_path=path)
+
+    def _cli_autosave_active(self) -> bool:
+        if self._active_dbt_sql_path() is None or not self.session.repo_format_on_autosave:
+            return False
+        cfg = self._active_repo_format_config()
+        return (cfg is not None and cfg.idle_autosave_eligible
+                and self.session.is_formatter_trusted(cfg.trust_fingerprint))
+
+    def _editor_formatting_profile(self, dialect: str) -> FormattingProfile:
+        dbt_ctx = self._is_dbt_formatting_context()
+        path = self._dbt_file["path"] if (dbt_ctx and self._dbt_file) else ""
+        profile = self.session.effective_formatting_profile(dialect, dbt_context=dbt_ctx, file_path=path)
+        if self._cli_autosave_active() and profile.format_as_you_type:
+            # Avoid built-in format-as-you-type clashing with trusted idle CLI formatting.
+            return replace(profile, format_as_you_type=False)
+        return profile
+
+    def _completion_style(self) -> CompletionStyle:
+        dbt_ctx = self._is_dbt_formatting_context()
+        path = self._dbt_file["path"] if (dbt_ctx and self._dbt_file) else ""
+        return self.session.completion_style(self.editor.dialect, dbt_context=dbt_ctx, file_path=path)
+
+    def _repo_style_note(self) -> str:
+        if not self._is_dbt_formatting_context():
+            return ""
+        path = self._dbt_file["path"] if self._dbt_file else ""
+        return self.session.repo_style_note(file_path=path)
+
+    def _sync_repo_formatting_ui(self) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        base_tip = binding_tooltip(self.BINDINGS, "format_sql")
+        cfg = self._active_repo_format_config()
+        if cfg is not None and cfg.is_repo_managed:
+            if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
+                extra = f"{cfg.summary} · CLI active"
+            elif cfg.executable is not None:
+                extra = f"{cfg.summary} · click or Ctrl+S to trust CLI"
+            else:
+                extra = f"DataPug matching {cfg.summary}"
+            tip = f"{base_tip} · {extra}"
+        else:
+            tip = f"{base_tip} · Selection or whole draft"
+        try:
+            self.query_one("#format-query", Button).tooltip = tip
+        except NoMatches:
+            pass
+
+    def _cancel_repo_format_timer(self) -> None:
+        self._repo_format_seq += 1
+        if self._repo_format_timer is not None:
+            self._repo_format_timer.stop()
+            self._repo_format_timer = None
+
+    def _refresh_repo_formatting(self, *, file_path: str = "", announce: bool = False) -> None:
+        if not self.is_mounted or self._closing:
+            return
+        if not self.session.dbt_enabled or not self.session.dbt_project_dir:
+            self._repo_format_scan_pending = None
+            self._cancel_repo_format_timer()
+            self._sync_repo_formatting_ui()
+            return
+        prev = self._repo_format_scan_pending
+        merged_path = file_path or (prev[0] if prev is not None else "")
+        merged_announce = announce or (prev[1] if prev is not None else False)
+        self._repo_format_scan_pending = (merged_path, merged_announce)
+        if not self._repo_format_scan_busy:
+            self._repo_format_scan_busy = True
+            self.run_worker(self._repo_format_scan_loop, group="repo-formatting", exit_on_error=False)
+
+    async def _repo_format_scan_loop(self) -> None:
+        try:
+            while self._repo_format_scan_pending is not None and not self._closing and self.is_mounted:
+                file_path, announce = self._repo_format_scan_pending
+                self._repo_format_scan_pending = None
+                if not self.session.dbt_enabled or not self.session.dbt_project_dir:
+                    self._sync_repo_formatting_ui()
+                    continue
+                workspace = self._workspace_key
+                home = self.session.dbt_project_dir
+                target_path = file_path or (
+                    self._dbt_file["path"] if self._dbt_file and self._dbt_file["project_dir"] == home else ""
+                )
+                repo_root = self._enclosing_git_root(home)
+                cfg = await asyncio.to_thread(
+                    self.session.refresh_repo_formatting,
+                    home,
+                    file_path=target_path,
+                    repo_root=repo_root,
+                    source_key=workspace,
+                )
+                if (self._closing or not self.is_mounted or self._workspace_key != workspace
+                        or not self.session.dbt_enabled or self.session.dbt_project_dir != home):
+                    continue
+                self._sync_repo_formatting_ui()
+                if announce and cfg is not None and cfg.is_repo_managed:
+                    if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
+                        suffix = "CLI active" if cfg.idle_autosave_eligible else "CLI trusted (Ctrl+Shift+F / Ctrl+S)"
+                    elif cfg.executable is not None:
+                        suffix = "editor style matched · Ctrl+Shift+F or Ctrl+S to trust CLI"
+                    else:
+                        suffix = "CLI not found · editor style matched"
+                    self._set_status(f"Repo formatter: {cfg.summary} · {suffix}")
+        finally:
+            self._repo_format_scan_busy = False
+
+    def _schedule_repo_autosave_format(self) -> None:
+        self._cancel_repo_format_timer()
+        editor = self.editor
+        if (editor.draft_revision == editor.undo_revision
+                or editor.user_edit_serial <= editor.programmatic_edit_serial
+                or not self._cli_autosave_active()):
+            return
+        sig = (self._workspace_key, self._document_identity, file_revision(editor.text))
+        if sig == self._last_cli_formatted:
+            return
+        seq = self._repo_format_seq
+        self._repo_format_timer = self.set_timer(
+            self._REPO_FORMAT_IDLE_DELAY,
+            lambda: self._fire_repo_autosave_format(seq),
+        )
+
+    def _fire_repo_autosave_format(self, seq: int) -> None:
+        if seq != self._repo_format_seq:
+            return
+        self._repo_format_timer = None
+        if (self._closing or not self.is_mounted or self._modal_open()
+                or not self.editor.selection.is_empty or self.palette.suggestions_visible):
+            return
+        target = self._active_dbt_sql_path()
+        if target is None or not self._cli_autosave_active():
+            return
+        cfg = self._active_repo_format_config()
+        if cfg is None or not cfg.idle_autosave_eligible:
+            return
+        self._run_cli_format(target[0], target[1], save_after=True, silent=True)
+
+    @staticmethod
+    def _apply_formatted_buffer(editor: TextArea, formatted: str) -> bool:
+        before = editor.text
+        if formatted == before:
+            return False
+        doc = editor.document
+        assert isinstance(doc, Document)
+        old_row, old_col = editor.cursor_location
+        old_scroll = editor.scroll_offset
+        prefix = 0
+        limit = min(len(before), len(formatted))
+        while prefix < limit and before[prefix] == formatted[prefix]:
+            prefix += 1
+        suffix = 0
+        rem = limit - prefix
+        while suffix < rem and before[len(before) - 1 - suffix] == formatted[len(formatted) - 1 - suffix]:
+            suffix += 1
+        start = doc.get_location_from_index(prefix)
+        end = doc.get_location_from_index(len(before) - suffix)
+        replacement = formatted[prefix:len(formatted) - suffix]
+        editor.history.checkpoint()
+        editor.replace(replacement, start, end, maintain_selection_offset=False)
+        new_row = min(old_row, max(0, doc.line_count - 1))
+        new_col = min(old_col, len(doc.get_line(new_row)))
+        editor.move_cursor((new_row, new_col))
+        editor.scroll_to(old_scroll.x, old_scroll.y, animate=False)
+        editor.history.checkpoint()
+        return True
+
+    def _format_builtin(self, editor: QueryTextArea, *, label_override: str = "") -> bool:
+        profile = self._editor_formatting_profile(editor.dialect)
+        changed = format_editor(editor, editor.dialect, profile, dbt_template=editor.dbt_template, strict=True)
+        if changed:
+            cfg = self._active_repo_format_config()
+            if label_override:
+                self._set_status(label_override)
+            elif cfg is not None and cfg.is_repo_managed:
+                self._set_status(f"SQL formatted (matching {PROJECT_TOOLS.get(cfg.tool, cfg.tool)}) · undo to restore")
+            else:
+                self._set_status("SQL formatted · undo to restore")
+        else:
+            self._set_status("No formatting changes")
+        return changed
+
+    def _prompt_formatter_trust(self, config: RepoFormatConfig, home: str, path: str,
+                                *, save_after: bool, fallback_builtin: bool) -> None:
+        from .project_tools import RepoFormatterTrustScreen
+
+        workspace = self._workspace_key
+        page = self._document_identity
+
+        def _done(choice: str | None) -> None:
+            if (self._closing or not self.is_mounted or self._workspace_key != workspace
+                    or self._document_identity != page):
+                return
+            if choice == "workspace":
+                try:
+                    self.session.trust_formatter(config.trust_fingerprint, workspace)
+                except ValueError as exc:
+                    self._set_status(str(exc))
+                    return
+                self._sync_repo_formatting_ui()
+                self._run_cli_format(home, path, save_after=save_after, silent=False)
+            elif choice == "once":
+                self._run_cli_format(home, path, save_after=save_after, silent=False,
+                                     approved_once_fp=config.trust_fingerprint)
+            elif choice == "builtin":
+                if config.trust_fingerprint:
+                    self._declined_formatter_fps.add(config.trust_fingerprint)
+                if fallback_builtin:
+                    try:
+                        self._format_builtin(self.editor)
+                    except ValueError as exc:
+                        self._set_status(str(exc) or "Could not format SQL.")
+                else:
+                    self._set_status(f"Saved {path} · using matched built-in style")
+                self.editor.focus()
+
+        self.push_screen(RepoFormatterTrustScreen(config, allow_builtin=True), _done)
+
+    def _run_cli_format(self, home: str, path: str, *, save_after: bool, silent: bool,
+                        approved_once_fp: str = "", fallback_builtin: bool = False) -> None:
+        self._cancel_repo_format_timer()
+        workspace = self._workspace_key
+        source = self.session.source
+        page = self._document_identity
+        editor = self.editor
+        revision = editor.draft_revision
+        captured_text = editor.text
+        captured_authored = self._page_document(captured_text)
+        dialect = editor.dialect
+        repo_root = self._enclosing_git_root(home)
+
+        def _still_current() -> bool:
+            return (
+                not self._closing
+                and self.is_mounted
+                and self._workspace_key == workspace
+                and self.session.source is source
+                and self._document_identity == page
+                and not self.function_mode
+                and self._dbt_file is not None
+                and self._dbt_file["project_dir"] == home
+                and self._dbt_file["path"] == path
+                and not editor.read_only
+                and not getattr(editor, "diff_lock_reason", "")
+                and editor.draft_revision == revision
+                and editor.text == captured_text
+            )
+
+        async def _worker() -> None:
+            fresh = await asyncio.to_thread(
+                self.session.refresh_repo_formatting,
+                home,
+                file_path=path,
+                repo_root=repo_root,
+                source_key=workspace,
+            )
+            if not _still_current():
+                return
+            self._sync_repo_formatting_ui()
+            if fresh is None or not fresh.is_repo_managed or fresh.executable is None:
+                if not silent:
+                    if fallback_builtin:
+                        try:
+                            self._format_builtin(editor)
+                        except ValueError as exc:
+                            self._set_status(str(exc) or "Could not format SQL.")
+                    elif save_after:
+                        self._set_status(f"Saved {path}")
+                return
+            fp = fresh.trust_fingerprint
+            trusted = self.session.is_formatter_trusted(fp, workspace) or (bool(approved_once_fp) and fp == approved_once_fp)
+            if not trusted:
+                if not silent:
+                    self._prompt_formatter_trust(fresh, home, path, save_after=save_after, fallback_builtin=fallback_builtin)
+                return
+            if silent and not fresh.idle_autosave_eligible:
+                return
+            tool_label = PROJECT_TOOLS.get(fresh.tool, fresh.tool)
+            if not silent:
+                prefix = f"Saved {path} · " if save_after else ""
+                self._set_status(f"{prefix}formatting with {tool_label}…")
+            try:
+                from datapug.project_tools import format_buffer_with_tool
+
+                result = await format_buffer_with_tool(
+                    home,
+                    path,
+                    captured_authored,
+                    fresh.tool,
+                    str(fresh.executable),
+                    trusted=True,
+                    dialect=dialect,
+                    config_root=fresh.root if fresh.root != Path(home) else None,
+                )
+            except (DbtError, OSError, ValueError) as exc:
+                if _still_current() and not silent:
+                    prefix = f"Saved {path} · " if save_after else ""
+                    self._set_status(f"{prefix}{exc}")
+                return
+            if not _still_current():
+                return
+            if result.changed:
+                displayed_after = result.text.replace("\r\n", "\n").replace("\r", "\n")
+                self._apply_formatted_buffer(editor, displayed_after)
+                self._dbt_load_baseline = (editor.text, result.text) if editor.text != result.text else None
+                self._last_cli_formatted = (workspace, page, file_revision(editor.text))
+                if save_after:
+                    self._save_active_dbt_file(self._page_document(editor.text))
+                    self._capture_workspace()
+                if self.inline_git:
+                    self.inline_git.changed()
+                self.diff_controller.sync_editor()
+                if silent:
+                    self._set_status(f"Autosaved & formatted {path} ({tool_label}) · undo to restore")
+                elif save_after:
+                    self._set_status(f"Saved & formatted with {tool_label} · undo to restore")
+                else:
+                    self._set_status(f"Formatted with {tool_label} · undo to restore")
+                return
+            self._last_cli_formatted = (workspace, page, file_revision(captured_text))
+            if silent:
+                return
+            if result.skipped_reason:
+                if fallback_builtin and not save_after:
+                    try:
+                        self._format_builtin(editor)
+                    except ValueError as exc:
+                        self._set_status(str(exc) or result.skipped_reason)
+                else:
+                    prefix = f"Saved {path} · " if save_after else ""
+                    self._set_status(f"{prefix}{result.skipped_reason}")
+            elif result.note:
+                prefix = f"Saved {path} · " if save_after else ""
+                self._set_status(f"{prefix}{result.note}")
+            else:
+                self._set_status(f"Saved {path} · clean ({tool_label})" if save_after else f"No formatting changes ({tool_label})")
+
+        self.run_worker(_worker, group="editor-format", exclusive=True, exit_on_error=False)
+
     def action_indent_sql(self, dedent: bool = False) -> None:
         editor = self.editor
         self.palette.close()
-        adjust_sql_indent(editor, self.session.formatting_profile(editor.dialect), dedent=dedent)
+        adjust_sql_indent(editor, self._editor_formatting_profile(editor.dialect), dedent=dedent)
+
+    def action_save_file(self) -> None:
+        if self._modal_open() or not self._workspace_ready:
+            return
+        if self.function_mode:
+            self.function_editor.flush_draft()
+            self._set_status("Function draft saved")
+            return
+        self._cancel_repo_format_timer()
+        self.palette.close()
+        self._flush_workspace()
+        target = self._active_dbt_sql_path()
+        if target is None:
+            if self._dbt_file and self.session.dbt_enabled:
+                self._set_status(f"Saved {self._dbt_file['path']}")
+            else:
+                self._set_status("Workspace saved")
+            return
+        home, path = target
+        cfg = self._active_repo_format_config()
+        if cfg is None:
+            # First save before initial background scan finished: let worker scan & decide.
+            self._run_cli_format(home, path, save_after=True, silent=False)
+            return
+        if not cfg.is_repo_managed:
+            self._set_status(f"Saved {path}")
+            return
+        if cfg.executable is None:
+            self._set_status(f"Saved {path} · {PROJECT_TOOLS.get(cfg.tool, cfg.tool)} not installed (editor matched repo style)")
+            return
+        if self.session.is_formatter_trusted(cfg.trust_fingerprint):
+            self._run_cli_format(home, path, save_after=True, silent=False)
+            return
+        if cfg.trust_fingerprint in self._declined_formatter_fps:
+            self._set_status(f"Saved {path}")
+            return
+        self._prompt_formatter_trust(cfg, home, path, save_after=True, fallback_builtin=False)
 
     @on(Button.Pressed, "#format-query")
     def action_format_sql(self) -> None:
@@ -1607,15 +2032,24 @@ class DataPugApp(App):
         self.query_one(FindBar).close(restore_focus=False)
         if editor.parent is not None:
             editor.parent.query_one(CommandPalette).close()
+        target = self._active_dbt_sql_path() if editor is self.editor else None
+        if target is not None and editor.selection.is_empty:
+            home, path = target
+            cfg = self._active_repo_format_config()
+            if cfg is not None and cfg.is_repo_managed and cfg.executable is not None:
+                if self.session.is_formatter_trusted(cfg.trust_fingerprint):
+                    self._run_cli_format(home, path, save_after=False, silent=False, fallback_builtin=True)
+                    editor.focus()
+                    return
+                if cfg.trust_fingerprint not in self._declined_formatter_fps:
+                    self._prompt_formatter_trust(cfg, home, path, save_after=False, fallback_builtin=True)
+                    return
         try:
-            changed = format_editor(editor, editor.dialect, self.session.formatting_profile(editor.dialect),
-                                    dbt_template=editor.dbt_template, strict=True)
+            self._format_builtin(editor)
         except ValueError as exc:
             message = str(exc) or "Could not format SQL."
             self._set_status(message)
             self.notify(message, title="Format SQL", severity="warning", timeout=8)
-        else:
-            self._set_status("SQL formatted · undo to restore" if changed else "No formatting changes")
         editor.focus()
 
     def _fold_all_clicked(self) -> None:
@@ -1810,6 +2244,7 @@ class DataPugApp(App):
             self.diff_controller.schedule_draft_refresh()
             self.ai_panel.target_changed()
             self._queue_workspace_save()
+            self._schedule_repo_autosave_format()
 
     @on(TextArea.SelectionChanged, "#editor")
     def _document_caret_changed(self) -> None:
@@ -2319,7 +2754,7 @@ class DataPugApp(App):
             return self._workspace_ready and self.session.dbt_enabled and not self.function_mode and not self._modal_open()
         if self.lineage.visible and (not self.lineage.editor_visible or self.lineage.canvas.has_focus_within
                                      or self.lineage.code_popup.has_focus_within):
-            if action in {'run', 'run_default', 'run_selected', 'compile', 'explain', 'format_sql', 'query_sections'}:
+            if action in {'run', 'run_default', 'run_selected', 'compile', 'explain', 'format_sql', 'save_file', 'query_sections'}:
                 return False  # Never execute or mutate the SQL hidden behind the graph tab.
             if action == 'run_or_chat' and not self.ai_panel.has_focus_within:
                 return False
@@ -2375,7 +2810,7 @@ class DataPugApp(App):
         if action == "indent_sql":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and self.focused is self.editor and self.editor.file_format == "sql" and not self.editor.read_only)
-        if action in {"find_sql", "format_sql", "query_sections"}:
+        if action in {"find_sql", "format_sql", "save_file", "query_sections"}:
             if not self._workspace_ready or self._modal_open():
                 return False
             if action == "find_sql" and isinstance(self.focused, ResultsTable):
@@ -3369,6 +3804,7 @@ class DataPugApp(App):
         self._sync_dbt_controls()
         if self.session.dbt_enabled and self._dbt_home:
             self.call_after_refresh(self.diff_controller.check_orphaned_on_open, self._dbt_home)
+        self._refresh_repo_formatting(announce=True)
         self.workspace_layout.apply()
 
     @property
@@ -3547,6 +3983,7 @@ class DataPugApp(App):
         self.query_one("#open-find", Button).disabled = not self.function_mode and self._yaml_form_page is not None
         self.query_one("#format-query", Button).disabled = (not self.function_mode and
                                                             (self.editor.file_format != "sql" or self.editor.read_only))
+        self._sync_repo_formatting_ui()
 
     def _query_action_items(self):
         """Stable IDs bind commands. Recompute availability after the menu closes."""
@@ -3898,7 +4335,7 @@ class DataPugApp(App):
 
     @on(GitStatusButton.SnapshotChanged)
     def _lineage_git_changed(self) -> None:
-        if self._workspace_ready and self.session.dbt_enabled:
+        if self._workspace_ready and self.session.dbt_enabled and not self._closing and self.is_mounted:
             self.dbt_authoring.request()
             self.diff_controller.sync_editor(check_external=True)
             self.diff_controller.request_lineage_impact()
@@ -5154,13 +5591,15 @@ class DataPugApp(App):
     def _read_dbt_page(link: dict[str, str]) -> DbtFile:
         return DbtFiles(link["project_dir"]).read(link["path"])
 
-    def _dbt_draft_reader(self, home: str) -> tuple[Callable[[DbtFiles, str], DbtFile], tuple[str, ...]]:
+    def _dbt_draft_reader(self, home: str, *, ai_only: bool = False) -> tuple[Callable[[DbtFiles, str], DbtFile], tuple[str, ...]]:
         # Tool calls may run on a worker thread. Capture page state on the UI thread;
         # only immutable text and revision values are consulted alongside the disk file.
         edits = {link["path"]: (draft.authored, link["revision"])
                  for _, link, draft in self._dbt_page_drafts(home) if draft.authored_dirty}
 
         def read_file(project: DbtFiles, path: str) -> DbtFile:
+            if ai_only and not project.is_ai_readable(path):
+                raise DbtError("Companion configuration files are editable in the UI but excluded from AI context.")
             disk = project.read(path, missing=True)
             if path not in edits:
                 return disk
@@ -5169,13 +5608,16 @@ class DataPugApp(App):
                 raise DbtError(f"{path} changed on disk. Review Git Diff or reload before applying.")
             return DbtFile(text, revision, disk.bom)
 
-        return read_file, tuple(path for path in edits if Path(path).suffix.lower() in {".yml", ".yaml"})
+        return read_file, tuple(
+            path for path in edits
+            if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
+        )
 
     def dbt_ai_context(self, target: AITarget, *, ask_user, save_guard, user_request: str) -> DbtAIContext:
         if not target.dbt_home or target != self.ai_panel.snapshot():
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
-        read_file, draft_paths = self._dbt_draft_reader(home)
+        read_file, draft_paths = self._dbt_draft_reader(home, ai_only=True)
         project: DbtFiles | str = home  # An ordinary query turn need not open the project.
         path = target.dbt_file[1] if target.dbt_file else None
         move_request = requested_file_move(user_request, path)
@@ -5191,15 +5633,18 @@ class DataPugApp(App):
             if current.revision != revision:
                 raise DbtError(f"{path} changed on disk. Reload it before starting an AI request.")
             if move_request is None and Path(path).suffix.lower() in {".sql", ".py"}:
-                yaml_edits = {p: read_file(project, p).text for p in draft_paths}
+                yaml_edits = {p: read_file(project, p).text for p in draft_paths if project.is_ai_readable(p)}
                 model = project.model(path, yaml_edits)
-                properties = read_file(project, model.properties) if model else None
+                properties = (
+                    read_file(project, model.properties)
+                    if model and project.is_ai_readable(model.properties) else None
+                )
         return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
                             ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
                             user_request=user_request, move_request=move_request, occupied=self._dbt_open_paths(home),
                             model_folder=target.model_folder, history=self.ai_panel.messages,
                             dirty=self._dbt_rename_dirty(home) if move_request else (),
-                            review_files=lambda: self._dbt_draft_reader(home))
+                            review_files=lambda: self._dbt_draft_reader(home, ai_only=True))
 
     def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
         written: dict[str, DbtFile] = {}
@@ -5372,6 +5817,7 @@ class DataPugApp(App):
         if self.function_mode:
             self.action_workspace()
         if self._document_identity != page["id"]:
+            self._cancel_repo_format_timer()
             self._restore_page(page, keep_lineage=keep_lineage)
         if draft is not None and autosave:
             self._dbt_autosave_text = draft.before.text
@@ -5383,6 +5829,7 @@ class DataPugApp(App):
         elif focus_editor:
             self.focus_raw_editor()
         self._flush_workspace()
+        self._refresh_repo_formatting(file_path=path)
         if not self._autosave_error and not autosave:
             self._set_status(f"dbt · {path}")
 
@@ -5474,9 +5921,18 @@ class DataPugApp(App):
         self.palette.close()
         self.push_screen(DbtRenameScreen(self, self._dbt_home, target_path))
 
-    def action_dbt_rename_column(self) -> None:
-        if (not self.session.dbt_enabled or self._modal_open() or self.function_mode or not self._dbt_file
-                or self.editor.file_format != 'sql' or self.refuse_busy('Rename column')):
+    def action_dbt_rename_column(self, *, path: str | None = None, column: str = "") -> None:
+        if not self.session.dbt_enabled or self._modal_open() or self.function_mode or self.refuse_busy('Rename column'):
+            return
+        if path and column:
+            if not (home := self._dbt_home or self.session.dbt_project_dir):
+                self._set_status("Open a dbt project home first.")
+                return
+            self._flush_workspace()
+            self.palette.close()
+            self.push_screen(DbtRenameScreen(self, home, path, column_name=column))
+            return
+        if not self._dbt_file or self.editor.file_format != 'sql':
             return
         views = self._active_page().get('dbt_views', {})
         if self.editor.text == views.get('sql') and views.get('sql') != views.get('jinja'):
@@ -5601,8 +6057,11 @@ class DataPugApp(App):
         if (self._closing or not self.session.dbt_enabled or not home or self.session.dbt_project_dir != home
                 or self._workspace_key != self.session.source_key()):
             raise DbtError("The dbt workspace changed; reopen the project before creating a file.")
-        path, contents = create_project_file(DbtFiles(home), destination, text, model=model, folder=folder,
-                                             occupied=self._dbt_open_paths(home), reviewed_path=reviewed_path)
+        path, contents = create_project_file(
+            DbtFiles(home), destination, text, model=model, folder=folder,
+            occupied=self._dbt_open_paths(home), reviewed_path=reviewed_path,
+            allow_companions=(not model and folder is None and reviewed_path is None),
+        )
         page = self._dbt_file_page(home, path, contents)
         self._capture_workspace()
         self.save_workspace(pages=[*self.session.workspace["pages"], page], **self._workspace_snapshot)
@@ -5615,7 +6074,8 @@ class DataPugApp(App):
             explorer.file_created(folder, path)
         return path
 
-    def action_new_dbt_file(self, *, model: bool = False, folder: ArtifactFolder | None = None) -> None:
+    def action_new_dbt_file(self, *, model: bool = False, folder: ArtifactFolder | None = None,
+                            initial_body: str = "") -> None:
         if not self._dbt_action_allowed("Create dbt file") or not self._finish_yaml_edit():
             return
         if not (home := self.session.dbt_project_dir):
@@ -5640,10 +6100,12 @@ class DataPugApp(App):
             elif mode == "ai":
                 self.start_dbt_model_chat(folder)
             else:
-                self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
+                self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
 
         self.palette.close()
-        if model or (folder is not None and folder.kind == "model"):
+        if initial_body:
+            self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
+        elif model or (folder is not None and folder.kind == "model"):
             self.push_screen(DbtNewModelScreen(home, folder), choose)
         else:
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
@@ -5772,6 +6234,9 @@ class DataPugApp(App):
             self.ai_panel.target_changed()
             if new or link["path"] == "dbt_project.yml":
                 self.query_one(DbtExplorer).refresh_project(force=True)
+            if Path(link["path"]).name.casefold() in REPO_FORMAT_CONFIG_NAMES:
+                self.session.invalidate_repo_formatting(link["project_dir"])
+                self._refresh_repo_formatting()
             self._set_status(f"Autosaved {link['path']} · nothing executed")
 
     def reload_dbt_file(self) -> None:
@@ -5790,6 +6255,18 @@ class DataPugApp(App):
         self._flush_workspace()
         self._set_status(f"Reloaded {self._dbt_file['path']} · undo to restore the draft")
 
+    def _unsaved_dbt_draft_paths(self) -> tuple[str, ...]:
+        """Return project-relative paths of open dbt drafts whose editor text differs from disk revision."""
+        home = self._dbt_home
+        if not home or not self.session.dbt_enabled:
+            return ()
+        dirty = {
+            str(link["path"])
+            for _, link, draft in self._dbt_page_drafts(home)
+            if draft.dirty and link.get("path")
+        }
+        return tuple(sorted(dirty))
+
     @on(Button.Pressed, "#git-status")
     def action_git_status(self) -> None:
         if not self._modal_open():
@@ -5806,6 +6283,7 @@ class DataPugApp(App):
                     initial_mode="interactive",
                     cwd_override=root,
                 ),
+                unsaved_drafts=self._unsaved_dbt_draft_paths,
             )
 
     def _enclosing_git_root(self, home: str | Path | None = None) -> Path | None:
@@ -6091,6 +6569,8 @@ class DataPugApp(App):
                 self.dbt_authoring.invalidate()
             if refresh_destination or git_changed or (filter_paths and "dbt_project.yml" in filter_paths):
                 self._refresh_dbt_destination()
+            self.session.invalidate_repo_formatting(active_home)
+            self._refresh_repo_formatting()
 
         self.refresh_model_badges()
 
@@ -6161,7 +6641,26 @@ class DataPugApp(App):
         """Gate project-defined tasks behind trust, then run in non-interactive or interactive mode."""
         if self._closing:
             return
-        is_trusted = trusted or not spec.project_defined or (
+        # Flush pending editor drafts before fingerprinting task definitions or launching processes,
+        # so an unsaved edit to a Makefile/task file cannot slip in after trust verification.
+        self._flush_workspace()
+        try:
+            self.ai_panel._flush_chat()
+        except Exception:
+            pass
+
+        intent_spec = spec
+        fingerprint_changed = False
+        if spec.project_defined:
+            try:
+                refreshed = refresh_command_spec_trust(spec)
+                fingerprint_changed = bool(spec.trust_fingerprint and refreshed.trust_fingerprint != spec.trust_fingerprint)
+                spec = refreshed
+                intent_spec = spec
+            except CommandRunnerError as exc:
+                self._set_status(str(exc))
+                return
+        is_trusted = (trusted and not fingerprint_changed) or not spec.project_defined or (
             bool(spec.trust_fingerprint) and self.session.is_task_trusted(spec.trust_fingerprint)
         )
         if not is_trusted:
@@ -6185,24 +6684,29 @@ class DataPugApp(App):
             self.push_screen(TaskTrustScreen(spec), trust_decision)
             return
 
-        # Flush drafts and chats before launching external processes.
-        self._flush_workspace()
-        try:
-            self.ai_panel._flush_chat()
-        except Exception:
-            pass
-
         home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
         repo_root = self._enclosing_git_root(home) if home else None
-        if not spec.env_overrides and (home or self.session.dbt_runtime_path):
+        if home or self.session.dbt_runtime_path:
             settings = self.session.dbt_target_settings(home) if home else None
-            env_overrides = build_command_env(
-                runtime_path=self.session.dbt_runtime_path,
-                profiles_dir=settings.profiles_path if settings is not None else "",
-                dbt_target=settings.override if settings is not None else "",
+            ctx = resolve_dbt_command_context(
+                Path(home) if home else None,
+                runtime_override=self.session.dbt_runtime_path,
+                target_settings=settings,
             )
-            if env_overrides:
-                spec = replace(spec, env_overrides=env_overrides)
+            try:
+                spec = apply_dbt_runtime_to_spec(spec, ctx)
+            except CommandRunnerError as exc:
+                self._set_status(str(exc))
+                return
+
+        def rerun_intent() -> None:
+            # Always re-verify project task fingerprints and current dbt runtime/target on rerun.
+            self.execute_command_spec(
+                intent_spec,
+                trusted=False,
+                suspend_factory=suspend_factory,
+                interactive_runner=interactive_runner,
+            )
 
         def on_reconcile(changes: FingerprintDiff) -> None:
             if changes.changed:
@@ -6219,7 +6723,7 @@ class DataPugApp(App):
                 )
 
         if spec.mode == "non_interactive":
-            self.runs.start_command(spec, trusted=True, on_reconcile=on_reconcile)
+            self.runs.start_command(spec, trusted=True, on_reconcile=on_reconcile, rerun=rerun_intent)
             return
 
         # Interactive mode: suspend TUI, hand over active terminal session, resume cleanly.
@@ -6240,16 +6744,7 @@ class DataPugApp(App):
             return
 
         self.show_runs()
-        self.runs.record_command_result(
-            spec,
-            result,
-            rerun=lambda: self.execute_command_spec(
-                spec,
-                trusted=True,
-                suspend_factory=suspend_factory,
-                interactive_runner=interactive_runner,
-            ),
-        )
+        self.runs.record_command_result(spec, result, rerun=rerun_intent)
         if result.changes.changed:
             on_reconcile(result.changes)
         else:

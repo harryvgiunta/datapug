@@ -1472,14 +1472,21 @@ class DiffController:
         if immediate:
             ide.call_after_refresh(self._start_draft_refresh, seq)
         else:
-            self._draft_timer = ide.set_timer(self._DRAFT_DIFF_DELAY, lambda: self._start_draft_refresh(seq))
+            expected_rev = ide.editor.draft_revision
+            self._draft_timer = ide.set_timer(
+                self._DRAFT_DIFF_DELAY,
+                lambda: self._start_draft_refresh(seq, expected_rev=expected_rev),
+            )
 
-    def _start_draft_refresh(self, seq: int | None = None) -> None:
+    def _start_draft_refresh(self, seq: int | None = None, *, expected_rev: int | None = None) -> None:
         if seq is not None and seq != self._draft_timer_seq:
             return
         self._draft_timer = None
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
+            return
+        if expected_rev is not None and ide.editor.draft_revision != expected_rev:
+            self.schedule_draft_refresh()
             return
         self._draft_pending = True
         if not self._draft_busy:

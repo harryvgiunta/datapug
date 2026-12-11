@@ -395,3 +395,95 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
         await pilot.click("#lineage-influence")
         await pilot.pause()
         assert canvas.influence_mode is False
+
+
+@async_test
+async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_downstream_model(tmp_path, monkeypatch):
+    from textual.widgets import TextArea
+    from datapug.tui.dbt import DbtCreateScreen
+
+    root = _continuity_project(tmp_path)
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(root))
+
+    freshness_calls: list[str] = []
+
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / "data"))
+    monkeypatch.setattr(app, "action_dbt_source_freshness", lambda *, select="": freshness_calls.append(select))
+
+    async with app.run_test(size=(160, 54)) as pilot:
+        app.open_dbt_file(str(root), "models/marts/fct_orders.sql")
+        await pilot.press("alt+l")
+        await feedback_ready(app, pilot)
+        graph = app.lineage.graph
+        canvas = app.lineage.canvas
+        assert graph is not None
+
+        fct_key = next(k for k, n in graph.nodes.items() if n.display_name == "fct_orders")
+        stg_key = next(k for k, n in graph.nodes.items() if n.display_name == "stg_orders")
+        src_key = next(k for k, n in graph.nodes.items() if n.kind == "source")
+
+        # 1. Source node offers Check Source Freshness scoped to exact source selector.
+        src_target = build_graph_action_target(app, app.lineage, src_key)
+        assert src_target is not None
+        assert "source-freshness" in {item.id for item in available_graph_actions(app, graph, src_target)}
+        app.lineage.perform(src_key, "source-freshness")
+        assert freshness_calls == ["source:raw.orders"]
+
+        # 2. Multi-selected upstream resources offer Create Downstream Model prefilled with exact refs;
+        # actually create the file on disk and verify its generated SQL (plus reserved-keyword CTE quoting & stale-key filtering).
+        canvas.focus_node(stg_key)
+        await pilot.press("space")
+        canvas.focus_node(fct_key)
+        await pilot.press("space")
+        canvas.multi_selected.add("model.demo.deleted_stale_node")
+        await pilot.pause()
+        app.lineage.perform(fct_key, "create-downstream-model")
+        await pilot.pause()
+        assert isinstance(app.screen, DbtCreateScreen)
+        body = app.screen.query_one("#dbt-create-body", TextArea).text
+        assert "{{ ref('stg_orders') }}" in body and "{{ ref('fct_orders') }}" in body
+        app.screen.query_one("#dbt-create-path", Input).value = "models/marts/order_summary.sql"
+        await pilot.pause()
+        assert await pilot.click("#dbt-create-submit")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        created_path = root / "models/marts/order_summary.sql"
+        assert created_path.is_file()
+        created_sql = created_path.read_text(encoding="utf-8")
+        assert "{{ ref('stg_orders') }}" in created_sql and "{{ ref('fct_orders') }}" in created_sql
+
+        # Reserved SQL keyword model name gets a quoted CTE identifier.
+        from datapug.tui.lineage_dispatch import _format_cte_alias
+        assert _format_cte_alias("order") == '"order"'
+        assert _format_cte_alias("select") == '"select"'
+        assert _format_cte_alias("stg_orders") == "stg_orders"
+
+        # 3. Focused column on SQL model offers Rename Column; remove dynamic_union so bindings are verifiable,
+        # then preview AND apply reviewed column rename directly from Lineage!
+        (root / "models/marts/dynamic_union.sql").unlink()
+        await pilot.press("alt+l")
+        await feedback_ready(app, pilot)
+        assert app.lineage.graph is not None
+        canvas.focus_node(fct_key)
+        canvas.selected_column = "amount"
+        col_target = build_graph_action_target(app, app.lineage, fct_key)
+        assert col_target is not None and col_target.column == "amount"
+        assert "rename-column" in {item.id for item in available_graph_actions(app, app.lineage.graph, col_target)}
+        app.lineage.perform(fct_key, "rename-column")
+        await pilot.pause()
+        assert isinstance(app.screen, DbtRenameScreen)
+        assert app.screen.column_name == "amount"
+        app.screen.query_one("#dbt-rename-name", Input).value = "gross_amount"
+        assert await pilot.click("#dbt-rename-submit")
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+        diff_text = app.screen.query_one("#dbt-rename-diff", TextArea).text
+        assert "gross_amount" in diff_text, str(app.screen.query_one("#dbt-message", Static).content)
+        submit_btn = app.screen.query_one("#dbt-rename-submit", Button)
+        assert str(submit_btn.label) == "Apply Rename" and not submit_btn.disabled
+        assert await pilot.click("#dbt-rename-submit")
+        await app.workers.wait_for_complete()
+        await feedback_ready(app, pilot)
+        assert "gross_amount" in (root / "models/marts/fct_orders.sql").read_text(encoding="utf-8")
+        assert "gross_amount" in (root / "models/schema.yml").read_text(encoding="utf-8")
+        assert "gross_amount" in (root / "tests/assert_positive_orders.sql").read_text(encoding="utf-8")

@@ -18,7 +18,17 @@ import tomllib
 from typing import Any, Literal
 
 from datapug.dbt import DbtError, _linked, _safe_root
-from datapug.dbt_run import _WINDOWS_GATE, _WindowsJob, _kill_and_reap, _stop_process_tree
+from datapug.dbt_files import DbtFiles
+from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_run import (
+    _WINDOWS_GATE,
+    _WindowsJob,
+    _dbt_in,
+    _environment_of,
+    _kill_and_reap,
+    _stop_process_tree,
+    find_dbt_runtime,
+)
 
 CommandMode = Literal["non_interactive", "interactive"]
 CommandStatus = Literal["success", "failed", "cancelled"]
@@ -42,6 +52,10 @@ _JUST_RECIPE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?:\s+[^:#\r\n]*)?
 
 class CommandRunnerError(DbtError):
     """Safe, user-displayable error from the managed command runner."""
+
+    def __init__(self, message: str, *, changes: FingerprintDiff | None = None) -> None:
+        super().__init__(message)
+        self.changes = changes
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,13 +425,115 @@ def discover_project_tasks(project_root: Path | None, repo_root: Path | None = N
             roots.append(safe)
     tasks: list[ProjectTask] = []
     seen: set[str] = set()
-    for root in roots:
+    seen_ids: set[str] = set()
+    for root_idx, root in enumerate(roots):
+        before_len = len(tasks)
         _discover_datapug_toml_tasks(root, tasks, seen)
         _discover_pyproject_tasks(root, tasks, seen)
         _discover_makefile(root, tasks, seen)
         _discover_justfile(root, tasks, seen)
         _discover_pre_commit(root, tasks, seen)
+        for idx in range(before_len, len(tasks)):
+            task = tasks[idx]
+            if task.id in seen_ids:
+                unique_id = f"{task.id}@{root_idx}"
+                tasks[idx] = ProjectTask(
+                    id=unique_id,
+                    name=task.name,
+                    argv=task.argv,
+                    cwd=task.cwd,
+                    mode=task.mode,
+                    source_file=task.source_file,
+                    description=task.description,
+                    project_defined=task.project_defined,
+                    trust_fingerprint=task.trust_fingerprint,
+                )
+                seen_ids.add(unique_id)
+            else:
+                seen_ids.add(task.id)
     return tuple(tasks)
+
+
+def refresh_command_spec_trust(spec: CommandSpec) -> CommandSpec:
+    """Recompute the trust fingerprint from current source-file bytes before running or rerunning a task."""
+    if not spec.project_defined:
+        return spec
+    if not spec.source_file:
+        raise CommandRunnerError("Project-defined task has no verifiable source file.")
+    candidate = spec.cwd / spec.source_file
+    data = _read_bounded(candidate)
+    if data is None:
+        raise CommandRunnerError(f"Task definition file is missing or unreadable: {spec.source_file}")
+    fresh_fp = task_trust_fingerprint(spec.cwd, tuple(spec.argv), spec.source_file, data)
+    if fresh_fp == spec.trust_fingerprint:
+        return spec
+    return CommandSpec(
+        argv=spec.argv,
+        cwd=spec.cwd,
+        mode=spec.mode,
+        label=spec.label,
+        project_defined=spec.project_defined,
+        trust_fingerprint=fresh_fp,
+        source_file=spec.source_file,
+        pause_on_exit=spec.pause_on_exit,
+        timeout_seconds=spec.timeout_seconds,
+        env_overrides=spec.env_overrides,
+    )
+
+
+def _get_env_path(env: Mapping[str, str]) -> str:
+    if os.name == "nt":
+        for key, value in env.items():
+            if key.upper() == "PATH":
+                return value
+        return os.defpath
+    return env.get("PATH", os.defpath)
+
+
+def _merged_env(overrides: Mapping[str, str] | None = None, *, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    if overrides:
+        if os.name == "nt":
+            existing_by_upper = {k.upper(): k for k in env}
+            for key, value in overrides.items():
+                prev = existing_by_upper.get(key.upper())
+                if prev is not None and prev != key:
+                    env.pop(prev, None)
+                env[key] = value
+                existing_by_upper[key.upper()] = key
+        else:
+            env.update(overrides)
+    return env
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCommandContext:
+    """Resolved dbt runtime, profiles directory, target, and merged env overrides for the command runner."""
+
+    runtime_label: str = ""
+    runtime_argv: tuple[str, ...] = ()
+    runtime_env_path: str = ""
+    profiles_dir: str = ""
+    target_name: str = ""
+    env_overrides: tuple[tuple[str, str], ...] = ()
+    warning: str = ""
+    runtime_error: str = ""
+
+    def overrides_dict(self) -> dict[str, str]:
+        return dict(self.env_overrides)
+
+    @property
+    def summary_line(self) -> str:
+        parts: list[str] = []
+        if self.runtime_label:
+            parts.append(f"dbt runtime: {self.runtime_label}")
+        if self.target_name:
+            parts.append(f"target: {self.target_name}")
+        if self.profiles_dir:
+            parts.append(f"profiles: {self.profiles_dir}")
+        if self.warning:
+            parts.append(f"({self.warning})")
+        return " · ".join(parts) if parts else "Environment: inheriting current shell PATH"
 
 
 def build_command_env(
@@ -429,13 +545,31 @@ def build_command_env(
 ) -> dict[str, str]:
     """Compute environment overrides inheriting the active dbt runtime venv, PATH, profiles, and target."""
     overrides: dict[str, str] = {}
-    current_path = (base_env if base_env is not None else os.environ).get("PATH", os.defpath)
+    current_path = _get_env_path(os.environ if base_env is None else base_env)
     if runtime_path and runtime_path.strip():
         try:
             rt = Path(runtime_path).expanduser().resolve()
-            bin_dir = rt.parent if rt.is_file() or rt.parent.name.casefold() in {"scripts", "bin"} else rt
-            if bin_dir.is_dir():
-                venv_root = bin_dir.parent if bin_dir.name.casefold() in {"scripts", "bin"} else None
+            bin_dir: Path | None = None
+            venv_root: Path | None = None
+            if rt.is_dir():
+                subdir_name = "Scripts" if os.name == "nt" else "bin"
+                sub = rt / subdir_name
+                if sub.is_dir():
+                    bin_dir = sub
+                    venv_root = rt
+                elif rt.name.casefold() in {"scripts", "bin"}:
+                    bin_dir = rt
+                    venv_root = rt.parent if rt.parent.is_dir() else None
+                else:
+                    bin_dir = rt
+                    venv_root = _environment_of(rt)
+            else:
+                bin_dir = rt.parent
+                if bin_dir.name.casefold() in {"scripts", "bin"} and bin_dir.parent.is_dir():
+                    venv_root = bin_dir.parent
+                else:
+                    venv_root = _environment_of(rt)
+            if bin_dir is not None and bin_dir.is_dir():
                 if venv_root is not None and venv_root.is_dir():
                     overrides["VIRTUAL_ENV"] = str(venv_root)
                 bins = (
@@ -457,6 +591,129 @@ def build_command_env(
     if dbt_target and dbt_target.strip():
         overrides["DBT_TARGET"] = dbt_target.strip()
     return overrides
+
+
+def resolve_dbt_command_context(
+    project_root: Path | None,
+    *,
+    runtime_override: str = "",
+    target_settings: DbtTargetSettings | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> ResolvedCommandContext:
+    """Resolve the exact dbt runtime, profiles directory, target, and env used by structured dbt commands."""
+    settings = target_settings or DbtTargetSettings()
+    target = None
+    profiles_dir = settings.profiles_path.strip()
+    target_name = settings.override.strip()
+    warning = ""
+    runtime_label = ""
+    runtime_argv: tuple[str, ...] = ()
+    runtime_env_path = runtime_override.strip()
+    runtime_error = ""
+
+    if project_root is not None and project_root.is_dir():
+        project: DbtFiles | None = None
+        try:
+            project = DbtFiles(project_root)
+        except (DbtError, OSError):
+            project = None
+        if project is not None:
+            try:
+                target = settings.resolve(project.root, project.config)
+                if target is not None:
+                    profiles_dir = str(target.profiles_dir)
+                    target_name = target.name
+            except (DbtError, OSError) as exc:
+                warning = str(exc)
+                if not profiles_dir:
+                    try:
+                        candidate = settings.profiles_directory(project.root)
+                        if (candidate / "profiles.yml").is_file():
+                            profiles_dir = str(candidate)
+                    except DbtError:
+                        pass
+        try:
+            runtime = find_dbt_runtime(project.root if project is not None else project_root, runtime_override, target=target)
+            runtime_label = runtime.label
+            runtime_argv = runtime.argv
+            if runtime.environment is not None:
+                runtime_env_path = str(runtime.environment)
+            elif runtime.argv:
+                exe = Path(runtime.argv[0])
+                if runtime.label == "Bundled dbt Core":
+                    py_dir = Path(sys.executable).parent
+                    if _dbt_in(py_dir) is not None or _environment_of(Path(sys.executable)) is not None:
+                        runtime_env_path = str(py_dir)
+                elif exe.is_file():
+                    runtime_env_path = str(exe)
+        except (DbtError, OSError) as exc:
+            runtime_error = str(exc)
+            runtime_env_path = ""
+            if not warning:
+                warning = runtime_error
+    elif runtime_override.strip():
+        try:
+            runtime = find_dbt_runtime(Path.cwd(), runtime_override)
+            runtime_label = runtime.label
+            runtime_argv = runtime.argv
+            if runtime.environment is not None:
+                runtime_env_path = str(runtime.environment)
+        except (DbtError, OSError) as exc:
+            runtime_error = str(exc)
+            runtime_env_path = ""
+            if not warning:
+                warning = runtime_error
+
+    overrides = build_command_env(
+        runtime_path=runtime_env_path,
+        profiles_dir=profiles_dir,
+        dbt_target=target_name,
+        base_env=base_env,
+    )
+    return ResolvedCommandContext(
+        runtime_label=runtime_label,
+        runtime_argv=runtime_argv,
+        runtime_env_path=runtime_env_path,
+        profiles_dir=overrides.get("DBT_PROFILES_DIR", profiles_dir),
+        target_name=target_name,
+        env_overrides=tuple(overrides.items()),
+        warning=warning,
+        runtime_error=runtime_error,
+    )
+
+
+def apply_dbt_runtime_to_spec(spec: CommandSpec, ctx: ResolvedCommandContext) -> CommandSpec:
+    """Apply resolved dbt environment overrides and route bare `dbt` invocations to the active dbt runtime."""
+    merged_overrides = ctx.overrides_dict()
+    if spec.env_overrides:
+        merged_overrides.update(spec.env_overrides)
+    argv = tuple(spec.argv)
+    if argv:
+        exe = argv[0]
+        is_bare_dbt = (
+            os.sep not in exe
+            and (not os.altsep or os.altsep not in exe)
+            and exe.casefold() in {"dbt", "dbt.exe"}
+        )
+        if is_bare_dbt:
+            if ctx.runtime_error:
+                raise CommandRunnerError(ctx.runtime_error)
+            if ctx.runtime_argv:
+                argv = (*ctx.runtime_argv, *argv[1:])
+    if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}):
+        return spec
+    return CommandSpec(
+        argv=argv,
+        cwd=spec.cwd,
+        mode=spec.mode,
+        label=spec.label,
+        project_defined=spec.project_defined,
+        trust_fingerprint=spec.trust_fingerprint,
+        source_file=spec.source_file,
+        pause_on_exit=spec.pause_on_exit,
+        timeout_seconds=spec.timeout_seconds,
+        env_overrides=merged_overrides or None,
+    )
 
 
 @contextmanager
@@ -627,14 +884,21 @@ def diff_fingerprints(before: WorkspaceFingerprint, after: WorkspaceFingerprint)
     )
 
 
-def _resolve_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
+def _resolve_argv(
+    argv: tuple[str, ...],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[str, ...]:
     exe = argv[0]
     candidate = Path(exe)
     if candidate.is_absolute() or os.sep in exe or (os.altsep and os.altsep in exe):
-        if not candidate.exists():
+        resolved_path = candidate if candidate.is_absolute() or cwd is None else (cwd / candidate)
+        if not resolved_path.exists():
             raise CommandRunnerError(f"Executable not found: {exe}")
-        return (str(candidate), *argv[1:])
-    found = shutil.which(exe)
+        return (str(resolved_path), *argv[1:])
+    search_path = _get_env_path(env) if env is not None else None
+    found = shutil.which(exe, path=search_path)
     if found is None:
         raise CommandRunnerError(f"Executable not found on PATH: {exe}")
     return (found, *argv[1:])
@@ -653,20 +917,36 @@ async def run_command_streaming(
     spec: CommandSpec,
     *,
     on_output: Callable[[str], None] | None = None,
+    on_changes: Callable[[FingerprintDiff], None] | None = None,
     project_root: Path | None = None,
     repo_root: Path | None = None,
     trusted: bool = False,
 ) -> CommandResult:
     """Run a non-interactive command, streaming sanitized output with full process-tree cancellation."""
     _check_trust(spec, trusted)
-    argv = _resolve_argv(tuple(spec.argv))
-    before = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
-    started = time()
-    env = dict(os.environ)
-    if spec.env_overrides:
-        env.update(spec.env_overrides)
+    env = _merged_env(spec.env_overrides)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("NO_COLOR", "1")
+    argv = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
+    before = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+    started = time()
+
+    async def _capture_changes() -> FingerprintDiff:
+        snap = asyncio.create_task(
+            asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+        )
+        after: WorkspaceFingerprint | None = None
+        while not snap.done():
+            try:
+                after = await asyncio.shield(snap)
+            except asyncio.CancelledError:
+                continue
+        if after is None:
+            after = snap.result()
+        diff = diff_fingerprints(before, after)
+        if on_changes is not None:
+            on_changes(diff)
+        return diff
 
     job = _WindowsJob() if os.name == "nt" else None
     spawn_argv = (
@@ -724,6 +1004,7 @@ async def run_command_streaming(
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 continue
+        await _capture_changes()
         status = "cancelled"
         raise
     except TimeoutError:
@@ -733,7 +1014,11 @@ async def run_command_streaming(
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 continue
-        raise CommandRunnerError(f"Command timed out after {int(spec.timeout_seconds)}s and was stopped.") from None
+        diff = await _capture_changes()
+        raise CommandRunnerError(
+            f"Command timed out after {int(spec.timeout_seconds)}s and was stopped.",
+            changes=diff,
+        ) from None
     except FileNotFoundError:
         cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
         await asyncio.shield(cleanup)
@@ -746,7 +1031,7 @@ async def run_command_streaming(
         if job is not None:
             job.close()
 
-    after = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+    changes = await _capture_changes()
     return CommandResult(
         exit_code=exit_code,
         status=status,
@@ -754,7 +1039,7 @@ async def run_command_streaming(
         truncated=truncated,
         started=started,
         finished=max(started, time()),
-        changes=diff_fingerprints(before, after),
+        changes=changes,
         label=spec.display_label,
         mode="non_interactive",
     )
@@ -782,10 +1067,8 @@ def run_command_interactive(
             if runner is not None:
                 exit_code = int(runner(spec))
             else:
-                resolved = _resolve_argv(tuple(spec.argv))
-                env = dict(os.environ)
-                if spec.env_overrides:
-                    env.update(spec.env_overrides)
+                env = _merged_env(spec.env_overrides)
+                resolved = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
                 print(f"\n[DataPug] Running interactive command in {spec.cwd}: {spec.display_label}", flush=True)
                 completed = subprocess.run(list(resolved), cwd=spec.cwd, env=env)
                 exit_code = int(completed.returncode)

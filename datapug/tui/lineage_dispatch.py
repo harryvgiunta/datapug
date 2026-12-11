@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING
 
+from datapug.completion.catalog import KEYWORDS
 from datapug.dbt import DbtError
 from datapug.dbt_exposures import dependency_expression
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import LineageGraph, LineageNode, node_dbt_selector
 from datapug.dbt_run import _selector_literal
+from datapug.sql import quote_identifier
+
+_CTE_KEYWORDS = frozenset(KEYWORDS)
+_SAFE_UNQUOTED_CTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -53,7 +59,7 @@ def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key:
         return None
     node = graph.node(key)
     resource = graph.index.resources.get(key)
-    selected_keys = tuple(sorted(workspace.canvas.multi_selected))
+    selected_keys = tuple(sorted(k for k in workspace.canvas.multi_selected if k in graph.nodes or k in graph.test_nodes))
     col = workspace.canvas.selected_column if workspace.canvas.focused_key == key else ''
     attached_test_keys = tuple(t.key for t in graph.index.tests.get(key, ()))
     failed_run = ide.runs.find_failed_node(
@@ -124,6 +130,14 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
             separator_before=True,
         ))
 
+    if is_source:
+        items.append(GraphActionItem(
+            'source-freshness',
+            'Check Source Freshness',
+            enabled=can_source_sel and not busy and not runs_busy,
+            separator_before=True,
+        ))
+
     if is_exposure:
         items.extend((
             GraphActionItem('edit-exposure', 'Edit / Delete Exposure…',
@@ -166,8 +180,16 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
         GraphActionItem('open-yaml', 'Jump to YAML Properties', enabled=has_yaml, separator_before=True),
         GraphActionItem('document-model', 'Document Model (YAML Form)', enabled=has_yaml),
         GraphActionItem('add-column-test', 'Add Column Test…', enabled=is_model and not busy),
+        *(
+            (GraphActionItem('rename-column', f'Rename Column {target.column!r}…', enabled=not busy),)
+            if is_sql_model and target.column
+            else ()
+        ),
         GraphActionItem('create-data-test', 'Create Singular Data Test…', enabled=is_model and not busy),
         GraphActionItem('create-unit-test', 'Create Unit Test…', enabled=is_sql_model and not busy),
+        GraphActionItem('create-downstream-model',
+                        f'Create Downstream Model from Selection ({sel_count})…' if sel_count > 1 else 'Create Downstream Model…',
+                        enabled=not busy and node.kind in {'model', 'source', 'seed', 'snapshot'}),
         GraphActionItem('create-exposure',
                         f'Create Exposure from Selection ({sel_count})…' if sel_count > 1 else 'Create Exposure…',
                         enabled=not busy and node.kind in {'model', 'source', 'seed', 'snapshot', 'metric'}),
@@ -215,6 +237,47 @@ def _exposure_deps_for_target(graph: LineageGraph, target: GraphActionTarget) ->
     return tuple(deps)
 
 
+def _format_cte_alias(name: str) -> str:
+    if not _SAFE_UNQUOTED_CTE.fullmatch(name) or name.upper() in _CTE_KEYWORDS:
+        return quote_identifier(name)
+    return name
+
+
+def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str:
+    """Build starter SQL referencing the exact selected upstream model/source/seed/snapshot resources."""
+    candidate_keys = [k for k in target.selected_keys if k in graph.index.resources]
+    keys = tuple(candidate_keys) if candidate_keys else (target.key,)
+    ctes: list[tuple[str, str]] = []
+    seen_exprs: set[str] = set()
+    used_names: set[str] = set()
+    for k in keys:
+        res = graph.index.resources.get(k)
+        if res is None or res.kind not in {'model', 'source', 'seed', 'snapshot'}:
+            continue
+        expr = dependency_expression(res, graph.index.package)
+        if not expr or expr in seen_exprs:
+            continue
+        seen_exprs.add(expr)
+        raw_alias = f"{res.source}_{res.name}" if res.kind == 'source' and res.source else res.name
+        alias = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in raw_alias).strip('_') or 'upstream'
+        if alias[0].isdigit():
+            alias = 'src_' + alias
+        base = alias
+        n = 2
+        while alias.casefold() in used_names:
+            alias = f"{base}_{n}"
+            n += 1
+        used_names.add(alias.casefold())
+        ctes.append((_format_cte_alias(alias), expr))
+    if not ctes:
+        return ""
+    blocks = [f"{alias} as (\n    select * from {{{{ {expr} }}}}\n)" for alias, expr in ctes]
+    body = "with " + ",\n\n".join(blocks) + f"\n\nselect *\nfrom {ctes[0][0]}\n"
+    for alias, _ in ctes[1:]:
+        body += f"-- join {alias} on ...\n"
+    return body
+
+
 def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
                           target: GraphActionTarget, action_id: str) -> bool:
     """Execute one graph action with full stale-context revocation."""
@@ -249,6 +312,15 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
     if action_id == 'run-test-node':
         workspace.run_test_node(key)
         return True
+    if action_id == 'source-freshness':
+        res = target.resource
+        if res is None or not valid_source_selector(res):
+            return False
+        selector = f"source:{res.source}.{res.name}"
+        if res.package and res.package != graph.index.package and _selector_literal(res.package):
+            selector = f"package:{res.package},{selector}"
+        ide.action_dbt_source_freshness(select=selector)
+        return True
     if action_id == 'edit-exposure':
         ide.action_dbt_edit_exposure(key)
         return True
@@ -277,6 +349,15 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
     if action_id == 'add-column-test':
         cols = tuple(c.name for c in node.columns)
         ide.action_add_column_test(path=node.path or None, column=target.column, columns=cols)
+        return True
+    if action_id == 'rename-column':
+        if not node.path or not target.column:
+            return False
+        ide.action_dbt_rename_column(path=node.path, column=target.column)
+        return True
+    if action_id == 'create-downstream-model':
+        starter_sql = _downstream_model_sql(graph, target)
+        ide.action_new_dbt_file(model=True, initial_body=starter_sql)
         return True
     if action_id == 'create-data-test':
         ide.action_create_dbt_test(path=node.path or None)

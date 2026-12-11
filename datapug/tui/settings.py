@@ -299,7 +299,11 @@ class SettingsScreen(ModalScreen[None]):
                         yield Switch(self.session.dbt_enabled, animate=False, id="workspace-dbt-enabled",
                                      tooltip="Enable dbt for this source workspace")
                     yield OptionList(id="settings-menu")
-                    yield FormattingSettings(self.session, self.ide.active_sql_editor().dialect)
+                    yield FormattingSettings(
+                        self.session,
+                        self.ide.active_sql_editor().dialect,
+                        on_repo_change=self.ide._refresh_repo_formatting,
+                    )
             yield Static("", id="settings-hint")
 
     def on_mount(self) -> None:
@@ -324,6 +328,7 @@ class SettingsScreen(ModalScreen[None]):
         formatting.display = self.menu == "formatting"
         if formatting.display:
             formatting.follow_active_dialect(self.ide.active_sql_editor().dialect)
+            formatting.refresh_repo_status()
         self.query_one("#workspace-dbt-setting").display = self.menu == "workspace"
         switch = self.query_one("#workspace-dbt-enabled", Switch)
         with switch.prevent(Switch.Changed):
@@ -467,6 +472,28 @@ class SettingsScreen(ModalScreen[None]):
                 Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
                     "dbt", "dbt-sources-path"),
             ] if self.session.dbt_enabled else []
+            if self.session.dbt_enabled and self.session.dbt_project_dir:
+                cfg = self.session.cached_repo_formatting()
+                mode = self.session.repo_formatter_mode
+                if mode == "native":
+                    fmt_detail = "Built-in DataPug only (repo config ignored)"
+                elif cfg is not None and cfg.is_repo_managed:
+                    status = (
+                        "CLI trusted" if (cfg.executable and self.session.is_formatter_trusted(cfg.trust_fingerprint))
+                        else "CLI found · needs trust" if cfg.executable
+                        else "CLI not installed · style matched"
+                    )
+                    fmt_detail = f"{mode} · {cfg.summary} · {status}"
+                else:
+                    fmt_detail = f"{mode} · built-in DataPug (no .sqlfluff / sqlfmt detected)"
+                existing.append(Row("Repo SQL Formatter", fmt_detail, "open-formatting"))
+                trusted_fmts = self.session.trusted_formatter_fingerprints()
+                if trusted_fmts:
+                    existing.append(Row(
+                        "Revoke trusted formatter CLIs",
+                        f"{len(trusted_fmts)} trusted workspace fingerprint(s)",
+                        "revoke-formatters",
+                    ))
             return [*existing, Row("New dbt Project with AI", "create and open a new project", "dbt-setup")]
         if self.menu == "ai":
             config = self.session.ai_config
@@ -659,6 +686,21 @@ class SettingsScreen(ModalScreen[None]):
             prefs[row.value] = not prefs[row.value]
             self.ide._capture_workspace()
             self.ide._dbt_workspace_settings(dbt_preferences=prefs)
+        elif row.action == "open-formatting":
+            self.menu = "formatting"
+            sidebar = self.query_one("#settings-sidebar", OptionList)
+            sidebar.highlighted = sidebar.get_option_index("formatting")
+            self._draw()
+            self.action_details()
+            return
+        elif row.action == "revoke-formatters":
+            try:
+                self.session.revoke_trusted_formatters()
+            except ValueError as exc:
+                self.ide.notify(str(exc), severity="error")
+            else:
+                self.ide._sync_repo_formatting_ui()
+                self.ide.notify("Revoked trusted repository formatter CLIs for this workspace.")
         elif row.action == "dbt-setup":
             self.dismiss(None)
             # Run on the app's message pump, not the closing Settings screen's.

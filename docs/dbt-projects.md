@@ -30,12 +30,21 @@ Open **dbt → Project Home**. These settings apply to dbt, not to **Run SQL** o
 | Setting | What to choose |
 | --- | --- |
 | **Path to dbt Profiles** | A private `profiles.yml` or its directory. If blank, DataPug looks in `DBT_PROFILES_DIR`, the project directory, then `~/.dbt`. |
-| **Workspace Default Target Override** | Leave blank for the `target:` in the profile named by `dbt_project.yml`. If the default is templated, select a literal output. **Check Setup** lists the default and available outputs; saving verifies the effective target without connecting or running dbt. |
+| **Workspace Default Target Override** | Leave blank for the `target:` in the profile named by `dbt_project.yml`. If the default is templated, select a literal output. **Check Setup** shows the resolved `profiles.yml` path, available outputs, and whether the dbt PostgreSQL route matches your native connection (including any unset `env_var()` names). **Run dbt debug…** tests the profile and runtime through a guarded confirmation dialog. |
 | **dbt Runtime Override** | A dbt executable or the directory of a Python environment containing dbt. Use an absolute or project-relative path. An invalid override is an error; DataPug does not silently use another runtime. |
 
 With no runtime override, DataPug tries the project's `.venv` or `venv`, the active virtualenv or Conda environment, `PATH`, then bundled dbt Core. The SQLite example selects `uv:dbt-sqlite` for its isolated adapter; you can specify your own dbt-sqlite environment instead.
 
-Set credentials and routing variables **before starting DataPug**, or use your private `profiles.yml`. Reviewed dbt commands inherit DataPug's process environment; they do not source activation scripts or load `.env` files from the project or a parent directory.
+Set credentials and routing variables **before starting DataPug**, or use your private `profiles.yml`. Reviewed dbt commands inherit DataPug's process environment; they do not source activation scripts or load `.env` files from the project or a parent directory. For PostgreSQL targets, native failure investigation and materialization comparison verify literal or standalone non-secret `env_var()` routing fields without evaluating arbitrary Jinja or reading passwords.
+
+## Run terminal commands and project tasks
+
+Use **Terminal command…** (`\run-command`) to stay in one terminal without losing workspace state:
+
+- **Non-interactive (stream in Runs):** runs a command with sanitized streamed output and cancellation in the **Runs** panel.
+- **Interactive (suspend TUI):** suspends DataPug, hands the active terminal session to a command or interactive shell, then resumes and automatically reconciles modified files, Git state, and dbt metadata while preserving dirty drafts.
+
+Before launch, the dialog displays the active dbt runtime, target, and profiles directory. Commands inherit the resolved dbt runtime environment (`PATH`, `VIRTUAL_ENV`, `DBT_PROFILES_DIR`, `DBT_TARGET`), and bare `dbt` invocations route to the active dbt runtime. Project-defined tasks discovered from `.datapug.toml`, `pyproject.toml`, `Makefile`, `justfile`, or `.pre-commit-config.yaml` require explicit trust bound to the file's SHA-256 fingerprint.
 
 ## Protect a destination
 

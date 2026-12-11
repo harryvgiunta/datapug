@@ -605,7 +605,7 @@ class AIChats:
                     save_guard=lambda: self._mutation_guard(chat, generation, background=True),
                 )
             elif run_fix is not None:
-                read_file, draft_paths = self.app._dbt_draft_reader(run_fix.project)
+                read_file, draft_paths = self.app._dbt_draft_reader(run_fix.project, ai_only=True)
                 context, system = dbt_run_fix_context(
                     self.session,
                     target,
@@ -613,7 +613,7 @@ class AIChats:
                     save_guard=lambda: self._mutation_guard(chat, generation, background=True),
                     read_file=read_file,
                     draft_paths=draft_paths,
-                    review_files=lambda: self.app._dbt_draft_reader(run_fix.project),
+                    review_files=lambda: self.app._dbt_draft_reader(run_fix.project, ai_only=True),
                 )
             elif attachment:
                 attachment.check()
@@ -2092,14 +2092,24 @@ class AIPanel(Vertical):
         prompt = json.dumps({"diagnostic": message[:4000]}, ensure_ascii=False)
         # A local provider can finish before a newly revealed panel's first layout.
         # Start on that layout, not before it or after the user has left this target.
-        def launch() -> None:
-            if self.snapshot() != target or provider != self.session.ai_provider_revision or not self.manager._foreground(chat, self):
+        def launch(retries: int = 2) -> None:
+            if (self.snapshot() != target or provider != self.session.ai_provider_revision
+                    or self.chat_id != chat.id or not self.display or self.screen is not self.app.screen
+                    or chat.source_key != self.session.source_key()
+                    or not all(getattr(ancestor, "display", True) for ancestor in self.ancestors)):
+                chat.status_text = 'The target or provider changed. Choose FIX again on the current problem.'
+                self.manager.changed(chat)
+                return
+            if not self.is_on_screen:
+                if retries > 0:
+                    self.app.call_after_refresh(launch, retries - 1)
+                    return
                 chat.status_text = 'The target or provider changed. Choose FIX again on the current problem.'
                 self.manager.changed(chat)
                 return
             self.manager.start(chat, target, prompt, problem='advice' if advice_only else 'repair', problem_offset=offset)
 
-        self.call_after_refresh(launch)
+        self.app.call_after_refresh(launch)
 
     def fix_dbt_run(self, request: RunFixRequest) -> None:
         self.target_changed()

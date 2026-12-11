@@ -21,6 +21,7 @@ DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To ins
 
 | Task | Start here |
 | --- | --- |
+| Moving from dbt Cloud IDE? | [Coming from dbt Cloud](docs/dbt-cloud-quickstart.md): habit mapping and first 5 minutes on PostgreSQL. |
 | See where a model or column gets its data | [Trace lineage, step by step](docs/lineage.md) |
 | Check what depends on a model before editing it | [Review the impact of a change](docs/lineage.md#review-the-impact-of-a-change) |
 | Find where a failing key was lost or duplicated | [Investigate a failed test](docs/investigate-tests.md) · [Watch the walkthrough](assets/investigate-order-grain.gif) |

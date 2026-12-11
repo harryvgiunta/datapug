@@ -328,3 +328,52 @@ async def test_newly_ignored_target_gets_only_guidance(tmp_path, monkeypatch):
         await finish(app, pilot)
         assert len(requests) == 1 and 'unshared literal' not in str(requests[0]) and not requests[0].get('tools')
         assert file.read_text() == before and app.ai_panel.query_one('#ai-apply', Button).disabled
+
+
+@pytest.mark.parametrize(
+    ("path", "malformed"),
+    [
+        (".github/workflows/ci.yml", "# COMPANION_SECRET_MARKER_7319\nname: CI\njobs: [}\n"),
+        (".pre-commit-config.yaml", "# COMPANION_SECRET_MARKER_7319\nrepos: [}\n"),
+    ],
+)
+@async_test
+async def test_companion_yaml_diagnostic_fix_withholds_document_and_tools(tmp_path, monkeypatch, path, malformed):
+    home = project(tmp_path)
+    file = put(home, path, malformed)
+    app = project_app(tmp_path, home)
+    requests = []
+
+    async def respond(body):
+        requests.append(body)
+        return stream_response(completed("Fix the unclosed YAML bracket manually.\n```yaml\nversion: 2\n```"))
+
+    transport(monkeypatch, respond)
+    async with app.run_test(size=(130, 45)) as pilot:
+        await settle_catalog(app, pilot)
+        app.open_dbt_file(str(home), path)
+        await feedback_ready(app, pilot)
+        assert app.query_one(ProblemsPanel).diagnostics
+        app.action_dbt_problems()
+        await pilot.pause()
+        view = app.query_one("#result-tabs").query_one(ProblemsDock)
+        listing = view.query_one(OptionList)
+        fix_hit = next(
+            (y, line)
+            for idx in range(listing.option_count)
+            for y, line in visible_lines(listing, idx)
+            if "[FIX]" in line
+        )
+        row, text = fix_hit
+        await click_cell(pilot, listing, row, text.index("[FIX]") + 2)
+        await pilot.pause()  # Deliver click -> schedule call_after_refresh(launch) before finish() waits for workers.
+        await finish(app, pilot)
+        assert len(requests) == 1
+        payload = json.dumps(requests[0], ensure_ascii=False)
+        assert "COMPANION_SECRET_MARKER_7319" not in payload
+        assert "jobs: [}" not in payload and "repos: [}" not in payload
+        assert not requests[0].get("tools")
+        assert "No document or tools are attached." in requests[0]["messages"][0]["content"]
+        assert file.read_text(encoding="utf-8") == malformed
+        assert app.editor.text == malformed
+        assert app.ai_panel.query_one("#ai-apply", Button).disabled

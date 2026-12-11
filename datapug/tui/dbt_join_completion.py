@@ -10,7 +10,7 @@ from datapug.completion.context import _MAX_TOKENS, _Model, _active, _scan
 from datapug.completion.engine import _Offers, _alias, _following, _following_alias, _identifier
 from datapug.completion.index import completion_table, parts, table_index
 from datapug.completion.matching import name_match
-from datapug.completion.models import Completion, Context, Suggestion
+from datapug.completion.models import DEFAULT_COMPLETION_STYLE, Completion, CompletionStyle, Context, Suggestion
 from datapug.dbt_index import DbtIndex, _REF_KINDS
 from datapug.sql import SchemaContext
 
@@ -150,7 +150,8 @@ def _resource_calls(index: DbtIndex):
 
 
 def relation_menu(index: DbtIndex | None, document: str, schema: SchemaContext, dialect: str,
-                  slots: list[JoinSlot], reserved: set[str]) -> Completion | None:
+                  slots: list[JoinSlot], reserved: set[str],
+                  *, style: CompletionStyle | None = None) -> Completion | None:
     slot = slots[0]
     c = slot.context
     if any((s.context.start, s.context.end, s.join_end, s.alias_end, s.has_alias, s.has_as) !=
@@ -182,9 +183,11 @@ def relation_menu(index: DbtIndex | None, document: str, schema: SchemaContext, 
             insert = '.'.join(_identifier(part, dialect) for part in components)
             add(table.name, insert, components[-1], table.doc or table.kind, 'table', 2)
     items = []
+    kw_case = (style or DEFAULT_COMPLETION_STYLE).keyword_case
+    as_kw = 'as' if kw_case == 'lower' else 'AS'
     for item in offers.result():
         assert item.table is not None
-        alias = '' if slot.has_alias else (' ' if slot.has_as else ' AS ') + _identifier(_alias(item.table, context), dialect)
+        alias = '' if slot.has_alias else (' ' if slot.has_as else f' {as_kw} ') + _identifier(_alias(item.table, context), dialect)
         items.append(replace(item, insert=lead + item.insert + tail + alias + separator, table=None,
                              end=slot.alias_end, cursor_back=len(separator)))
     return Completion(Context(c.start, c.end, c.token, clause='join'), tuple(items))

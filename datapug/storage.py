@@ -24,6 +24,7 @@ from datapug.credentials import CredentialError, CredentialVault
 from datapug.dbt_preferences import DbtPreferences, POST_AI_HOOKS
 from datapug.formatting import normalize_formatting_profiles
 from datapug.keybindings import completion_keymap, normalize_keybindings
+from datapug.repo_formatting import REPO_FORMATTER_MODE_KEYS
 from datapug.source_keys import connection_template, is_d1_key, profile_key, split_workspace_key
 from datapug.themes import DEFAULT_THEME, THEMES
 
@@ -1012,6 +1013,24 @@ def _workspace_document(value: object) -> dict:
                         or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in trusted)
                         or len(trusted) != len(set(trusted))):
                     raise ValueError("invalid workspace trusted tasks")
+            if "repo_formatter_mode" in workspace:
+                workspace_fields.add("repo_formatter_mode")
+                if workspace["repo_formatter_mode"] not in REPO_FORMATTER_MODE_KEYS:
+                    raise ValueError("invalid workspace repo formatter mode")
+            if "repo_formatter_executable" in workspace:
+                workspace_fields.add("repo_formatter_executable")
+                _text(workspace["repo_formatter_executable"], "repo formatter executable")
+            if "repo_format_on_autosave" in workspace:
+                workspace_fields.add("repo_format_on_autosave")
+                if type(workspace["repo_format_on_autosave"]) is not bool:
+                    raise ValueError("invalid workspace repo format on autosave setting")
+            if "trusted_formatters" in workspace:
+                workspace_fields.add("trusted_formatters")
+                trusted_fmt = workspace["trusted_formatters"]
+                if (not isinstance(trusted_fmt, list) or len(trusted_fmt) > 32
+                        or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in trusted_fmt)
+                        or len(trusted_fmt) != len(set(trusted_fmt))):
+                    raise ValueError("invalid workspace trusted formatters")
         _record(workspace, workspace_fields, "source workspace")
         _text(workspace["dbt_project_dir"], "dbt project directory")
         _text(workspace["dbt_profiles_path"], "dbt profiles path")

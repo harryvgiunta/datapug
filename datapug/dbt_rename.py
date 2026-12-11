@@ -76,10 +76,14 @@ def _patch(text: str, patches: Collection[_Patch]) -> str:
         raise DbtError("Too many edits in one file to rename safely.")
     chunks = []
     end = 0
+    last_insert: int | None = None
     for start, stop, replacement in sorted(patches):
-        if not end <= start < stop <= len(text):
+        if not (end <= start <= stop <= len(text) and (start < stop or replacement)):
+            raise DbtError("Overlapping or unrecognized model reference spans.")
+        if start == stop and last_insert == start:
             raise DbtError("Overlapping or unrecognized model reference spans.")
         chunks.extend((text[end:start], replacement))
+        last_insert = start if start == stop else None
         end = stop
     chunks.append(text[end:])
     return "".join(chunks)

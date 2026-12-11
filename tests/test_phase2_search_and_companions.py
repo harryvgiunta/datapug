@@ -182,12 +182,23 @@ async def test_tui_find_bar_regex_lock_and_project_replace_workflow(tmp_path):
     app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
     async with app.run_test(size=(130, 44)) as pilot:
         app.open_dbt_file(str(root), "models/one.sql")
-        await app.workers.wait_for_complete()
+        # Wait for open/diff/impact/git workers and timers to settle before applying a
+        # synthetic diff lock, otherwise an in-flight overlay refresh clears it to "".
+        dc = app.diff_controller
+        for _ in range(40):
+            await pilot.pause(0.05)
+            await app.workers.wait_for_complete()
+            if (dc._draft_timer is None and not dc._draft_busy and not dc._draft_pending
+                    and dc._impact_timer is None and not dc._impact_busy and not dc._impact_pending
+                    and not app.git_badge._reading and not app.git_badge._pending):
+                break
+        await pilot.pause()
 
         # Verify FindBar respects diff_lock_reason (cannot replace locked buffer).
         app.editor.set_diff_lock("Locked in AI Review")
         await pilot.press("ctrl+f")
         bar = app.query_one(FindBar)
+        assert bar.display
         assert not bar.query_one("#find-replacement").display
         await pilot.press("escape")
         app.editor.set_diff_lock("")
@@ -221,3 +232,126 @@ async def test_tui_find_bar_regex_lock_and_project_replace_workflow(tmp_path):
         assert m2.read_text(encoding="utf-8") == "select legacy_id from raw_b\n"
         # Active clean editor reconciled automatically!
         assert app.editor.text == "select modern_id from raw_a\n"
+
+
+def test_task_definition_companions_editable_creatable_manually_but_blocked_for_ai(tmp_path):
+    from datapug.dbt_create import create_project_file
+
+    root = project(tmp_path)
+    files = DbtFiles(root)
+    manual_companions = [
+        "Makefile",
+        "justfile",
+        ".justfile",
+        ".pre-commit-config.yaml",
+        ".datapug.toml",
+        ".sqlfluff",
+        ".gitignore",
+        ".dbtignore",
+        ".env.example",
+        ".github/workflows/dbt-ci.yml",
+    ]
+
+    # AI/default path (allow_companions=False) must refuse creating companion/task files.
+    for rel in manual_companions:
+        with pytest.raises(DbtError):
+            create_project_file(files, rel, "# blocked\n", model=False)
+
+    # Manual UI creation (allow_companions=True) succeeds and stays strictly outside AI context.
+    for rel in manual_companions:
+        created, saved = create_project_file(files, rel, "# created\n", model=False, allow_companions=True)
+        assert created == rel and saved.text == "# created\n"
+        assert files.is_companion_path(rel)
+        assert not files.is_ai_readable(rel)
+
+    listed = set(files.paths())
+    ai_listed = set(files.ai_paths())
+    index = DbtIndex(files, {})
+    for rel in manual_companions:
+        assert rel in listed
+        assert rel not in ai_listed
+        assert rel not in index.properties_paths
+
+    # Secrets and arbitrary hidden files stay refused even with allow_companions=True.
+    for forbidden in (
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".github/CODEOWNERS",
+        "profiles.yml",
+        "models/.hidden.sql",
+        "config/db_credentials.json",
+    ):
+        with pytest.raises(DbtError):
+            create_project_file(files, forbidden, "nope\n", model=False, allow_companions=True)
+
+
+@async_test
+async def test_indirect_companion_to_ai_bypass_blocked_when_model_paths_is_dot(tmp_path):
+    """model-paths: ['.'] must never let companion YAML become model properties or leak into AI context."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    put(root, "dbt_project.yml", "name: demo\nversion: '1.0'\nmodel-paths: ['.']\n")
+    put(root, "orders.sql", "select 1 as id\n")
+    # Companion YAML files deliberately containing a dbt-like `models:` entry for `orders`.
+    put(root, ".pre-commit-config.yaml", "models:\n  - name: orders\n    description: SECRET_PRECOMMIT_MARKER\n")
+    put(root, ".github/workflows/ci.yml", "models:\n  - name: orders\n    description: SECRET_WORKFLOW_MARKER\n")
+
+    files = DbtFiles(root)
+    # project.model() must ignore companion YAML on disk AND in dirty drafts.
+    resolved = files.model("orders.sql", {
+        ".pre-commit-config.yaml": "models:\n  - name: orders\n    description: DRAFT_MARKER\n",
+        ".github/workflows/ci.yml": "models:\n  - name: orders\n    description: DRAFT_WF_MARKER\n",
+    })
+    assert resolved is not None
+    assert resolved.properties == "orders.yml"
+    assert not files.is_companion_path(resolved.properties)
+
+    # Full TUI dbt_ai_context() with an open dirty companion YAML tab alongside orders.sql.
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(120, 38)) as pilot:
+        app.open_dbt_file(str(root), ".github/workflows/ci.yml")
+        await app.workers.wait_for_complete()
+        app.editor.text = "models:\n  - name: orders\n    description: DIRTY_COMPANION_TEXT\n"
+        await pilot.pause()
+
+        app.open_dbt_file(str(root), "orders.sql")
+        await app.workers.wait_for_complete()
+        target = app.ai_panel.snapshot()
+        ctx = app.dbt_ai_context(target, ask_user=None, save_guard=None, user_request="describe orders")
+        assert ".github/workflows/ci.yml" not in ctx.yaml._draft_paths
+        assert ".pre-commit-config.yaml" not in ctx.yaml._draft_paths
+        assert ".github/workflows/ci.yml" not in ctx.workflow._draft_paths
+        listed_yaml = ctx.yaml.call("list_dbt_yaml", {})["paths"]
+        assert ".github/workflows/ci.yml" not in listed_yaml
+        assert ".pre-commit-config.yaml" not in listed_yaml
+        prompt_text = ctx.system_prompt()
+        for secret_marker in ("SECRET_PRECOMMIT_MARKER", "SECRET_WORKFLOW_MARKER", "DIRTY_COMPANION_TEXT"):
+            assert secret_marker not in prompt_text
+            assert ctx.properties is None or secret_marker not in ctx.properties.text
+        with pytest.raises(DbtError, match="excluded from AI context"):
+            ctx._naming_reader(files, ".github/workflows/ci.yml")
+        with pytest.raises(DbtError, match="excluded from AI context"):
+            ctx._naming_reader(files, ".pre-commit-config.yaml")
+
+
+def test_nested_github_gitignore_rules_are_honored(tmp_path):
+    from datapug.dbt_ignore import DbtIgnore
+
+    root = project(tmp_path)
+    put(root, ".github/.gitignore", "workflows/local-only.yml\n")
+    put(root, ".github/workflows/.gitignore", "scratch-*.yaml\n")
+    put(root, ".github/workflows/ci.yml", "name: CI\n# findme_token\n")
+    put(root, ".github/workflows/local-only.yml", "name: Local\n# findme_token\n")
+    put(root, ".github/workflows/scratch-dev.yaml", "name: Scratch\n# findme_token\n")
+
+    files = DbtFiles(root)
+    ignored = DbtIgnore(files)
+    assert not ignored.match_file(".github/workflows/ci.yml")
+    assert ignored.match_file(".github/workflows/local-only.yml")
+    assert ignored.match_file(".github/workflows/scratch-dev.yaml")
+
+    plan = search_project(root, "findme_token")
+    found = [entry.path for entry in plan.files]
+    assert found == [".github/workflows/ci.yml"]
+

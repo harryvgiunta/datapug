@@ -321,6 +321,7 @@ class QueryTextArea(DraftTextArea):
         self.user_edit_serial = 0
         self.programmatic_edit_serial = 0
         self.document_load_serial = 0
+        self.undo_revision = -1
         self.selection_revision = 0
         self._syntax_revision = 0
         self._defer_cursor_scroll = False
@@ -1148,6 +1149,7 @@ class QueryTextArea(DraftTextArea):
         super().action_undo()
         if before != self.text:
             self.user_edit_serial += 1
+            self.undo_revision = self._syntax_revision
 
     def action_redo(self) -> None:
         if self._diff_lock_reason:

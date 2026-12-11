@@ -19,8 +19,10 @@ from datapug.dbt_investigation import (
     Capture, LIMIT, MAX_CELL, MAX_COLUMNS, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target,
 )
 from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_revalidation import HistoricalRunInspection, read_local_dbt_log
 from datapug.dbt_run import DbtNodeResult, DbtRun
 from datapug.engine import DataSource, EngineError
+from .editing import DraftTextArea
 from .query_runner import QueryCompleted, QueryFailed, QueryRunner
 
 
@@ -294,3 +296,135 @@ class InvestigationScreen(ModalScreen):
         self._cancelled = True
         if self._dispatched:
             self.runner.cancel()
+
+
+class RunRevalidateScreen(ModalScreen):
+    """Inspect changes since a historical dbt run, view local dbt.log, and explicitly revalidate investigation."""
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+    DEFAULT_CSS = """
+    RunRevalidateScreen { align: center middle; background: $background 65%; }
+    RunRevalidateScreen #reval-body { width: 98; max-width: 98%; height: 92%; border: thick $primary; background: $surface; padding: 0 1; }
+    RunRevalidateScreen Static, RunRevalidateScreen Horizontal { height: auto; }
+    RunRevalidateScreen Button { margin-right: 1; min-width: 0; }
+    RunRevalidateScreen #reval-status { color: $text-warning; }
+    RunRevalidateScreen #reval-log-text { height: 14; display: none; margin-top: 1; }
+    """
+
+    def __init__(
+        self,
+        inspection: HistoricalRunInspection,
+        *,
+        requested_node_id: str,
+        source: DataSource,
+        runner: QueryRunner,
+        current: Callable[[], bool],
+        settings: DbtTargetSettings,
+        timeout: float,
+    ) -> None:
+        super().__init__()
+        self.inspection = inspection
+        self._requested_node_id = requested_node_id
+        self._node_id = inspection.preferred_node_id(requested_node_id)
+        self.source, self.runner, self.current = source, runner, current
+        self.settings, self.timeout = settings, timeout
+        self._log_loaded = False
+
+    def compose(self) -> ComposeResult:
+        insp = self.inspection
+        rec = insp.record
+        inv_short = rec.invocation_id or "not recorded"
+        art_label = rec.artifact_dir or (str(insp.artifact_dir.name) if insp.artifact_dir else "not found")
+        log_label = str(insp.log_file) if insp.log_file is not None else "no local dbt.log found"
+
+        file_lines = [f"  • {path}: {state}" for path, state in insp.file_changes[:40]]
+        if len(insp.file_changes) > 40:
+            file_lines.append(f"  … and {len(insp.file_changes) - 40} more file(s)")
+        changes_text = (
+            "Files recorded in this run:\n" + "\n".join(file_lines)
+            if file_lines
+            else "Files recorded in this run: none"
+        )
+        can_investigate = bool(insp.revalidated_run is not None and self._node_id in insp.revalidated_evidence)
+        if not can_investigate and self._requested_node_id.startswith(("test.", "unit_test.")) and insp.revalidated_evidence:
+            status_note = (
+                f"Selected test {self._requested_node_id} cannot be revalidated (missing or modified since run); "
+                "refusing to substitute another test."
+            )
+        elif can_investigate:
+            status_note = (
+                f"Offline inspection only — no queries run. Ready to investigate {self._node_id}."
+            )
+        else:
+            status_note = "Offline inspection only — no database queries or dbt commands have been run."
+
+        with VerticalScroll(id="reval-body"):
+            yield Static(
+                f"Run Context & Revalidation · {rec.label} ({rec.status})\n"
+                f"Recorded target: {rec.target or 'unknown'} | Invocation: {inv_short}\n"
+                f"Artifacts: {art_label} | Local log: {log_label}",
+                id="reval-header",
+                markup=False,
+            )
+            yield Static(f"\nArtifact verification:\n  {insp.artifact_status}", id="reval-artifacts", markup=False)
+            yield Static(f"\nTarget & native connection:\n  {insp.route_status}", id="reval-route", markup=False)
+            yield Static(f"\n{changes_text}", id="reval-files", markup=False)
+            with Horizontal():
+                yield Button(
+                    "Revalidate & Investigate Test…",
+                    id="reval-investigate",
+                    variant="primary",
+                    compact=True,
+                    disabled=not can_investigate,
+                )
+                yield Button(
+                    "View local dbt.log",
+                    id="reval-log",
+                    compact=True,
+                    disabled=insp.log_file is None,
+                )
+                yield Button("Close", id="reval-close", compact=True)
+            yield Static(
+                status_note,
+                id="reval-status",
+                markup=False,
+            )
+            yield DraftTextArea("", read_only=True, soft_wrap=False, id="reval-log-text")
+
+    @on(Button.Pressed, "#reval-log")
+    def _toggle_log(self) -> None:
+        log_box = self.query_one("#reval-log-text", DraftTextArea)
+        if log_box.display:
+            log_box.display = False
+            self.query_one("#reval-log", Button).label = "View local dbt.log"
+            return
+        if self.inspection.log_file is None:
+            return
+        if not self._log_loaded:
+            try:
+                text = read_local_dbt_log(self.inspection.log_file)
+            except DbtError as exc:
+                self.query_one("#reval-status", Static).update(str(exc))
+                return
+            log_box.load_text(text or "(dbt.log is empty)")
+            self._log_loaded = True
+        log_box.display = True
+        self.query_one("#reval-log", Button).label = "Hide local dbt.log"
+        self.query_one("#reval-status", Static).update(f"Loaded local log tail from {self.inspection.log_file.name}.")
+
+    @on(Button.Pressed, "#reval-investigate")
+    def _open_investigation(self) -> None:
+        run = self.inspection.revalidated_run
+        node = self.inspection.revalidated_evidence.get(self._node_id)
+        if run is None or node is None or node.evidence is None:
+            return
+        if not self.current():
+            self.query_one("#reval-status", Static).update("Workspace or target changed. Close and inspect again.")
+            return
+        self.app.push_screen(
+            InvestigationScreen(run, node, self.source, self.runner, self.current, self.settings, self.timeout)
+        )
+
+    @on(Button.Pressed, "#reval-close")
+    def action_close(self) -> None:
+        self.dismiss(None)

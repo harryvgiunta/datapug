@@ -96,6 +96,7 @@ def test_format_sql_action_notifies_on_syntax_readonly_and_non_sql(tmp_path, par
             # 2. Diff-locked / read-only editor explains why formatting was blocked.
             notifications.clear()
             editor.load_text("select id from data")
+            await pilot.pause()
             editor.set_diff_lock("Review AI edits before editing this buffer.")
             await pilot.press("ctrl+shift+f")
             status = str(app.query_one("#status", Static).content)
