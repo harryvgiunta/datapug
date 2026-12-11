@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from time import monotonic
 
 import httpx
 from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
@@ -612,6 +613,10 @@ def test_git_diff_debounces_while_typing_like_problems(tmp_path):
         app = _app_for_project(tmp_path, repo, auto_accept=False)
         async with app.run_test(size=(140, 40)) as pilot:
             assert app.diff_controller._DRAFT_DIFF_DELAY == dbt_authoring._DELAY
+            # Give busy CI runners generous headroom without weakening debounce behavior:
+            # pilot.pause(0) drains messages without wait_for_idle's up-to-1s CPU spin.
+            debounce_delay = 0.6
+            app.diff_controller._DRAFT_DIFF_DELAY = debounce_delay
             app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
             await pilot.pause(0.35)
             await app.workers.wait_for_complete()
@@ -620,9 +625,11 @@ def test_git_diff_debounces_while_typing_like_problems(tmp_path):
             mgr = app.diff_controller.active_manager()
             assert mgr is not None
             calls = []
+            called_at = []
             orig_update = mgr.update_live_draft
 
             def counted_update(path, live_text, head_text):
+                called_at.append(monotonic())
                 calls.append(live_text)
                 return orig_update(path, live_text, head_text)
 
@@ -631,20 +638,44 @@ def test_git_diff_debounces_while_typing_like_problems(tmp_path):
             editor = app.editor
             editor.focus()
             editor.move_cursor((0, 0))
+
+            async def drain_to_app(min_seq: int) -> None:
+                # pilot.pause(0) drains one hop without wait_for_idle's up-to-1s CPU spin;
+                # TextArea.Changed bubbles from editor up to app across widget hops.
+                for _ in range(10):
+                    await pilot.pause(0)
+                    if app.diff_controller._draft_timer_seq >= min_seq:
+                        return
+
             # Type a burst of characters without pausing past the debounce window.
+            prev_seq = app.diff_controller._draft_timer_seq
             for ch in ("-", "-", " ", "n", "o", "t", "e"):
                 editor._replace_via_keyboard(ch, editor.cursor_location, editor.cursor_location)
-                await pilot.pause()
+                await drain_to_app(prev_seq + 1)
                 assert calls == []
                 assert editor._inline_diff is None
                 assert app.diff_controller._draft_timer is not None
+                assert app.diff_controller._draft_timer_seq > prev_seq
+                prev_seq = app.diff_controller._draft_timer_seq
+
+            # Simulate an expiring timer callback racing ahead of a newer synchronous edit's
+            # TextArea.Changed message: the stale expected_rev must defer instead of computing early.
+            stale_seq = app.diff_controller._draft_timer_seq
+            stale_rev = editor.draft_revision
+            last_edit_at = monotonic()
+            editor._replace_via_keyboard("!", editor.cursor_location, editor.cursor_location)
+            app.diff_controller._start_draft_refresh(stale_seq, expected_rev=stale_rev)
+            assert app.diff_controller._draft_timer_seq == stale_seq + 1
+            await drain_to_app(stale_seq + 2)
+            assert calls == []
+            assert editor._inline_diff is None
+            assert app.diff_controller._draft_timer is not None
 
             # Triggering background workspace autosave while the diff debounce timer is
             # pending must not synchronously recompute or cut the diff debounce short.
-            editor._replace_via_keyboard("!", editor.cursor_location, editor.cursor_location)
-            await pilot.pause()
             app._flush_workspace(background=True)
-            await pilot.pause()
+            await pilot.pause(0)
+            await pilot.pause(0)
             assert calls == []
             assert editor._inline_diff is None
             assert app.diff_controller._draft_timer is not None
@@ -654,8 +685,9 @@ def test_git_diff_debounces_while_typing_like_problems(tmp_path):
                 while not calls or editor._inline_diff is None:
                     await pilot.pause(0.05)
                     await app.workers.wait_for_complete()
-            await pilot.pause()
+            await pilot.pause(0)
             assert len(calls) == 1
+            assert called_at[0] - last_edit_at >= debounce_delay - 0.05
             assert calls[0].startswith("-- note!select")
             assert editor._inline_diff is not None
             assert app.query_one(UnifiedDiffBar).display
