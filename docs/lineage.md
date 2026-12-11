@@ -67,11 +67,20 @@ shown as branches rather than pretending to form a single path. Transformation
 details distinguish passthrough, renamed, derived, and aggregated values.
 
 **Actions** on a focused node (or right-click) offers **Open SQL**, **Open in Split**,
-four dbt build scopes, **Preview / Query Table**, and **Copy ref**. Split shows the
-real editor alongside the graph. Preview opens a native `SELECT * … LIMIT 100`
+four dbt build/run/test scopes, **Query Built Relation**, **Compile & Preview Current Draft**,
+**Document Model**, test/unit-test/exposure creation, model rename/move/delete,
+failure investigation when a run failed, and **Copy ref**/**Copy source**. Split shows
+the real editor alongside the graph. Preview opens a native `SELECT * … LIMIT 100`
 draft; it does not execute it. Builds use the existing guarded dbt runner and
 require saved selected drafts. F5 and SQL-run shortcuts do not execute the SQL
 hidden behind a full graph tab.
+
+## Multi-select, execution scope, diffs, and row influence
+
+- **Multi-select & authoritative scope:** Press **Space** or **Shift+click** nodes to select several resources, then open **Execution Scope (`dbt ls`)** to preview the exact nodes (including indirect tests and `--exclude` rules) that dbt itself will execute before running.
+- **Diff & impact overlays:** Overlay Git changes, branch comparisons, or pending AI edits directly on the graph to see added, modified, deleted, and downstream-impacted models and columns.
+- **Run & freshness badges:** Recent run pass/fail/stale states and `dbt source freshness` statuses appear on cards, with direct jump-to-investigation actions on failed nodes.
+- **Row/filter influence:** Toggle **Influence** to inspect join fanout risks, filters, and grain-changing aggregations separately from value-origin column edges.
 
 ## Read partial evidence
 

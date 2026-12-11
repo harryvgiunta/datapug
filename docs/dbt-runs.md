@@ -56,6 +56,10 @@ DataPug checks the saved file, project, target, and execution protection before 
 | `\dbt-run-with-deps` | Run the model and its upstream dependencies. |
 | `\dbt-build` | Build the model, including applicable tests. |
 | `\dbt-test` | Run tests selected for the model. |
+| `\dbt-run-full-refresh`, `\dbt-build-full-refresh` | Reviewed `--full-refresh` run or build on the open model. |
+| `\dbt-seed`, `\dbt-snapshot` | Run standalone `dbt seed` or `dbt snapshot` on the workspace target. |
+| `\dbt-source-freshness` | Run `dbt source freshness` and surface freshness badges in Lineage. |
+| `\dbt-run-operation` | Invoke a dbt macro with optional `--args`. |
 
 ### Read a run report
 

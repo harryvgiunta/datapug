@@ -11,8 +11,9 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 
 ## Work on a dbt project
 
-- <a name="dbt-workspace"></a><a name="open-and-edit-an-existing-project"></a><a name="create-a-project-with-the-setup-assistant"></a>[Open or create a project](docs/dbt-projects.md) and choose its profile, target, and runtime.
-- <a name="explorer-actions"></a><a name="rename-a-model-or-output-column"></a>[Edit files and rename models or columns](docs/dbt-files.md), or [check files with your team's SQL tools](docs/dbt-projects.md#run-project-sql-tools).
+- [Coming from dbt Cloud](docs/dbt-cloud-quickstart.md): quick habit mapping and first 5 minutes on PostgreSQL.
+- <a name="dbt-workspace"></a><a name="open-and-edit-an-existing-project"></a><a name="create-a-project-with-the-setup-assistant"></a>[Open or create a project](docs/dbt-projects.md) and choose its profile, target, and runtime, or [run terminal commands and project tasks](docs/dbt-projects.md#run-terminal-commands-and-project-tasks).
+- <a name="explorer-actions"></a><a name="rename-a-model-or-output-column"></a>[Edit files, search & replace, manage exposures, and sync with Git](docs/dbt-files.md), or [check files with your team's SQL tools](docs/dbt-projects.md#run-project-sql-tools).
 - <a name="sql--dbt-switch"></a><a name="compile-and-preview-with-dbt"></a>[Switch between SQL and dbt](docs/dbt-runs.md#switch-between-sql-and-dbt) or [compile and preview one model](docs/dbt-runs.md#compile-and-preview-a-model).
 - <a name="run-a-model-with-dbt"></a><a name="project-variables-and-per-run-overrides"></a>[Run a model, build, or test](docs/dbt-runs.md#run-a-model-with-dbt) or [set variables for one run](docs/dbt-runs.md#set-project-variables-or-override-one-run).
 - [Build or update several models with one AI request](docs/ai.md#build-or-update-several-dbt-models), review their SQL/YAML together, then authorize scoped dbt verification.
