@@ -77,6 +77,17 @@ def _is_companion_name(relative: Path) -> bool:
     return False
 
 
+def is_ai_candidate_path(relative: str) -> bool:
+    """Fast path-only check mirroring DbtFiles.is_ai_readable for in-memory draft lists."""
+    try:
+        rel = _relative(relative)
+    except DbtError:
+        return False
+    if _is_companion_name(rel) or _is_secret_file(rel, companion=False):
+        return False
+    return not rel.name.startswith(".") and rel.suffix.lower() in _EDITABLE
+
+
 def file_revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -475,7 +486,7 @@ class DbtFiles:
 
     def _models(self, *, ignore_directory: Callable[[str], bool] | None = None) -> tuple[list[str], list[str]]:
         roots = self.directories("model-paths", "models")
-        paths = [path for path in self.paths(ignore_directory=ignore_directory)
+        paths = [path for path in self.ai_paths(ignore_directory=ignore_directory)
                  if any((self.root / path).is_relative_to(root) for root in roots)]
         return ([path for path in paths if Path(path).suffix.lower() in {".sql", ".py"}],
                 [path for path in paths if Path(path).suffix.lower() in {".yml", ".yaml"}])
@@ -485,7 +496,7 @@ class DbtFiles:
 
     def _properties(self, paths: list[str], drafts: dict[str, str]):
         for path in sorted(set(paths) | set(drafts)):
-            if Path(path).suffix.lower() not in {".yml", ".yaml"}:
+            if Path(path).suffix.lower() not in {".yml", ".yaml"} or not self.is_ai_readable(path):
                 continue
             try:
                 text = drafts[path] if path in drafts else self.read(path).text
@@ -564,7 +575,7 @@ class DbtFiles:
         if not groups:
             return None
         matches = {}
-        for candidate, data, node in self._properties(list(self.paths()), drafts):
+        for candidate, data, node in self._properties(list(self.ai_paths()), drafts):
             for group in groups:
                 entries = data.get(group)
                 for index, item in enumerate(entries if isinstance(entries, list) else []):

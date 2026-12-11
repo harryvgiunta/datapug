@@ -92,6 +92,7 @@ class MissingSource:
 def _eligible(project: DbtFiles, relative: str, roots: tuple[Path, ...]) -> bool:
     name = Path(relative)
     return (properties_name(relative)
+            and project.is_ai_readable(relative)
             and any(root in (project.root / name).parents for root in roots))
 
 
@@ -169,7 +170,7 @@ def _scan(project: DbtFiles, read_file: Callable[[str], DbtFile], relations: Col
         raise DbtError('Too many open project drafts to check source declarations safely.')
     nested = {Path(p).parent for p in draft_paths if p.endswith('/dbt_project.yml')}
     indexed = set(index_snapshot.properties_paths) if index_snapshot is not None else None
-    inventory = indexed if indexed is not None else (*project.paths(ignore_directory=ignored.git_ignored), *draft_paths)
+    inventory = indexed if indexed is not None else (*project.ai_paths(ignore_directory=ignored.git_ignored), *draft_paths)
     paths = {p for p in inventory if _eligible(project, p, roots) and not nested_owner(project, p, nested)}
     default = (roots[0] / 'sources.yml').relative_to(project.root).as_posix()
     if nested_owner(project, target or default, nested):

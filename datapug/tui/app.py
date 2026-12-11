@@ -69,7 +69,7 @@ from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, create_project_file
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from datapug.dbt_exposures import exposure_upstream_selector
-from datapug.dbt_files import DbtFile, DbtFiles, file_revision, reference_at
+from datapug.dbt_files import DbtFile, DbtFiles, file_revision, is_ai_candidate_path, reference_at
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
@@ -5156,13 +5156,15 @@ class DataPugApp(App):
     def _read_dbt_page(link: dict[str, str]) -> DbtFile:
         return DbtFiles(link["project_dir"]).read(link["path"])
 
-    def _dbt_draft_reader(self, home: str) -> tuple[Callable[[DbtFiles, str], DbtFile], tuple[str, ...]]:
+    def _dbt_draft_reader(self, home: str, *, ai_only: bool = False) -> tuple[Callable[[DbtFiles, str], DbtFile], tuple[str, ...]]:
         # Tool calls may run on a worker thread. Capture page state on the UI thread;
         # only immutable text and revision values are consulted alongside the disk file.
         edits = {link["path"]: (draft.authored, link["revision"])
                  for _, link, draft in self._dbt_page_drafts(home) if draft.authored_dirty}
 
         def read_file(project: DbtFiles, path: str) -> DbtFile:
+            if ai_only and not project.is_ai_readable(path):
+                raise DbtError("Companion configuration files are editable in the UI but excluded from AI context.")
             disk = project.read(path, missing=True)
             if path not in edits:
                 return disk
@@ -5171,13 +5173,16 @@ class DataPugApp(App):
                 raise DbtError(f"{path} changed on disk. Review Git Diff or reload before applying.")
             return DbtFile(text, revision, disk.bom)
 
-        return read_file, tuple(path for path in edits if Path(path).suffix.lower() in {".yml", ".yaml"})
+        return read_file, tuple(
+            path for path in edits
+            if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
+        )
 
     def dbt_ai_context(self, target: AITarget, *, ask_user, save_guard, user_request: str) -> DbtAIContext:
         if not target.dbt_home or target != self.ai_panel.snapshot():
             raise DbtError("The dbt project or editor target changed; send a new request.")
         home = target.dbt_home
-        read_file, draft_paths = self._dbt_draft_reader(home)
+        read_file, draft_paths = self._dbt_draft_reader(home, ai_only=True)
         project: DbtFiles | str = home  # An ordinary query turn need not open the project.
         path = target.dbt_file[1] if target.dbt_file else None
         move_request = requested_file_move(user_request, path)
@@ -5193,15 +5198,18 @@ class DataPugApp(App):
             if current.revision != revision:
                 raise DbtError(f"{path} changed on disk. Reload it before starting an AI request.")
             if move_request is None and Path(path).suffix.lower() in {".sql", ".py"}:
-                yaml_edits = {p: read_file(project, p).text for p in draft_paths}
+                yaml_edits = {p: read_file(project, p).text for p in draft_paths if project.is_ai_readable(p)}
                 model = project.model(path, yaml_edits)
-                properties = read_file(project, model.properties) if model else None
+                properties = (
+                    read_file(project, model.properties)
+                    if model and project.is_ai_readable(model.properties) else None
+                )
         return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
                             ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
                             user_request=user_request, move_request=move_request, occupied=self._dbt_open_paths(home),
                             model_folder=target.model_folder, history=self.ai_panel.messages,
                             dirty=self._dbt_rename_dirty(home) if move_request else (),
-                            review_files=lambda: self._dbt_draft_reader(home))
+                            review_files=lambda: self._dbt_draft_reader(home, ai_only=True))
 
     def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
         written: dict[str, DbtFile] = {}

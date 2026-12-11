@@ -605,7 +605,7 @@ class AIChats:
                     save_guard=lambda: self._mutation_guard(chat, generation, background=True),
                 )
             elif run_fix is not None:
-                read_file, draft_paths = self.app._dbt_draft_reader(run_fix.project)
+                read_file, draft_paths = self.app._dbt_draft_reader(run_fix.project, ai_only=True)
                 context, system = dbt_run_fix_context(
                     self.session,
                     target,
@@ -613,7 +613,7 @@ class AIChats:
                     save_guard=lambda: self._mutation_guard(chat, generation, background=True),
                     read_file=read_file,
                     draft_paths=draft_paths,
-                    review_files=lambda: self.app._dbt_draft_reader(run_fix.project),
+                    review_files=lambda: self.app._dbt_draft_reader(run_fix.project, ai_only=True),
                 )
             elif attachment:
                 attachment.check()

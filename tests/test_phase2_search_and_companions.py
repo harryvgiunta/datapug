@@ -273,3 +273,74 @@ def test_task_definition_companions_editable_creatable_manually_but_blocked_for_
     ):
         with pytest.raises(DbtError):
             create_project_file(files, forbidden, "nope\n", model=False, allow_companions=True)
+
+
+@async_test
+async def test_indirect_companion_to_ai_bypass_blocked_when_model_paths_is_dot(tmp_path):
+    """model-paths: ['.'] must never let companion YAML become model properties or leak into AI context."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    put(root, "dbt_project.yml", "name: demo\nversion: '1.0'\nmodel-paths: ['.']\n")
+    put(root, "orders.sql", "select 1 as id\n")
+    # Companion YAML files deliberately containing a dbt-like `models:` entry for `orders`.
+    put(root, ".pre-commit-config.yaml", "models:\n  - name: orders\n    description: SECRET_PRECOMMIT_MARKER\n")
+    put(root, ".github/workflows/ci.yml", "models:\n  - name: orders\n    description: SECRET_WORKFLOW_MARKER\n")
+
+    files = DbtFiles(root)
+    # project.model() must ignore companion YAML on disk AND in dirty drafts.
+    resolved = files.model("orders.sql", {
+        ".pre-commit-config.yaml": "models:\n  - name: orders\n    description: DRAFT_MARKER\n",
+        ".github/workflows/ci.yml": "models:\n  - name: orders\n    description: DRAFT_WF_MARKER\n",
+    })
+    assert resolved is not None
+    assert resolved.properties == "orders.yml"
+    assert not files.is_companion_path(resolved.properties)
+
+    # Full TUI dbt_ai_context() with an open dirty companion YAML tab alongside orders.sql.
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(120, 38)) as pilot:
+        app.open_dbt_file(str(root), ".github/workflows/ci.yml")
+        await app.workers.wait_for_complete()
+        app.editor.text = "models:\n  - name: orders\n    description: DIRTY_COMPANION_TEXT\n"
+        await pilot.pause()
+
+        app.open_dbt_file(str(root), "orders.sql")
+        await app.workers.wait_for_complete()
+        target = app.ai_panel.snapshot()
+        ctx = app.dbt_ai_context(target, ask_user=None, save_guard=None, user_request="describe orders")
+        assert ".github/workflows/ci.yml" not in ctx.yaml._draft_paths
+        assert ".pre-commit-config.yaml" not in ctx.yaml._draft_paths
+        assert ".github/workflows/ci.yml" not in ctx.workflow._draft_paths
+        listed_yaml = ctx.yaml.call("list_dbt_yaml", {})["paths"]
+        assert ".github/workflows/ci.yml" not in listed_yaml
+        assert ".pre-commit-config.yaml" not in listed_yaml
+        prompt_text = ctx.system_prompt()
+        for secret_marker in ("SECRET_PRECOMMIT_MARKER", "SECRET_WORKFLOW_MARKER", "DIRTY_COMPANION_TEXT"):
+            assert secret_marker not in prompt_text
+            assert ctx.properties is None or secret_marker not in ctx.properties.text
+        with pytest.raises(DbtError, match="excluded from AI context"):
+            ctx._naming_reader(files, ".github/workflows/ci.yml")
+        with pytest.raises(DbtError, match="excluded from AI context"):
+            ctx._naming_reader(files, ".pre-commit-config.yaml")
+
+
+def test_nested_github_gitignore_rules_are_honored(tmp_path):
+    from datapug.dbt_ignore import DbtIgnore
+
+    root = project(tmp_path)
+    put(root, ".github/.gitignore", "workflows/local-only.yml\n")
+    put(root, ".github/workflows/.gitignore", "scratch-*.yaml\n")
+    put(root, ".github/workflows/ci.yml", "name: CI\n# findme_token\n")
+    put(root, ".github/workflows/local-only.yml", "name: Local\n# findme_token\n")
+    put(root, ".github/workflows/scratch-dev.yaml", "name: Scratch\n# findme_token\n")
+
+    files = DbtFiles(root)
+    ignored = DbtIgnore(files)
+    assert not ignored.match_file(".github/workflows/ci.yml")
+    assert ignored.match_file(".github/workflows/local-only.yml")
+    assert ignored.match_file(".github/workflows/scratch-dev.yaml")
+
+    plan = search_project(root, "findme_token")
+    found = [entry.path for entry in plan.files]
+    assert found == [".github/workflows/ci.yml"]
+
