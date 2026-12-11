@@ -70,6 +70,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
     #dbt-setup-message { color: $text-warning; }
     #dbt-setup-actions Button { width: auto; min-width: 0; padding: 0 1; }
     #dbt-setup-actions { height: auto; }
+    #dbt-setup-advice-actions { height: auto; }
     """
 
     def __init__(self, ide: DataPugApp, *, example: Literal["postgres", "sqlite"] | None = None) -> None:
@@ -146,13 +147,16 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                     yield Select([(label, key) for key, label in WORKLOADS.items()], value="explore",
                                  allow_blank=False, id="dbt-setup-workload")
                     yield Checkbox("My input should always have rows", id="dbt-setup-expects-rows")
-                    yield Static("Continue asks the configured AI provider using only the target type and the last "
-                                 "two choices, not your names, paths, connection details or data.")
+                    yield Static("On the next step, you can optionally ask the configured AI provider using only "
+                                 "the target type and the last two choices, not your names, paths, connection details or data.")
                 with Vertical(id="dbt-setup-step-3"):
                     yield Static("3 / 3 · How should we model and test the input?")
                     yield Static("", id="dbt-setup-create-info", markup=False)
-                    yield Static("", id="dbt-setup-ai-status", markup=False)
-                    yield Button("Use AI choices", id="dbt-setup-use-advice", compact=True, disabled=True)
+                    yield Static("Choose models and tests below, or click Get AI recommendations to ask the configured AI provider.",
+                                 id="dbt-setup-ai-status", markup=False)
+                    with Horizontal(id="dbt-setup-advice-actions"):
+                        yield Button("Get AI recommendations", id="dbt-setup-get-advice", compact=True)
+                        yield Button("Use AI choices", id="dbt-setup-use-advice", compact=True, disabled=True)
                     yield Label("Staging model name (a second model summarizes its row count)")
                     yield Input("stg_records", id="dbt-setup-model", max_length=48)
                     yield Label("Materialize the starter models as")
@@ -289,6 +293,7 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 id(self.session.sources.get(source_id)), self.session.source_connected(source_id),
                 self.session.ai_provider_revision, self.session.ai_config)
 
+    @on(Button.Pressed, "#dbt-setup-get-advice")
     def _request_advice(self) -> None:
         self._cancel_advice()
         self.advice = None
@@ -463,8 +468,15 @@ class DbtSetupScreen(ModalScreen[tuple[str, str] | None]):
                 picker.set_options((Content(name), name) for name in upstream.columns)
                 picker.value = previous if previous in upstream.columns else Select.NULL
                 self._link = self._project_link(self._selected_source())
+                self._cancel_advice()
+                self.advice = None
+                self._advice_snapshot = None
+                self._advice_source_key = None
+                self.query_one("#dbt-setup-use-advice", Button).disabled = True
+                self.query_one("#dbt-setup-ai-status", Static).update(
+                    "Choose models and tests below, or click Get AI recommendations to ask the configured AI provider."
+                )
                 self._show_step(3)
-                self._request_advice()
         except (DbtError, OSError) as exc:
             self._message(str(exc))
 

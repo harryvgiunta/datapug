@@ -13,7 +13,8 @@ from textual.widgets import Static, Tree
 
 from datapug.ai import sql_completion
 from datapug.ai.client import AIConfig
-from datapug.ai.context import AIContext
+from datapug.ai.tasks import TaskEnvelope, build_system_prompt
+from tests.omp_test_support import broker_call
 from datapug.engine import close_source, execute_sql, refresh_source_schema
 from datapug.schema_cache import SchemaCacheStore
 from datapug.sql import relation_name
@@ -73,11 +74,15 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
     cache_info = session.schema_cache_info()
     assert "may be stale" in cache_info
     assert session.source.datasets[dataset]["rows"] is None
-    context = AIContext(session, session.active_id, document)
-    snapshot = json.loads(context.system_prompt().split("Editor snapshot (JSON data):\n", 1)[1])
-    assert snapshot["connected"] is False
-    assert snapshot["metadata_cache_info"] == cache_info
-    schema = json.loads(await context.call_tool("schema", {}))
+    envelope = TaskEnvelope(
+        action_id="chat", skill="sql-authoring", source_key=key,
+        dialect=session.source.dialect, server_version=session.source.server_version,
+        connected=session.source_connected(), metadata_cache_info=cache_info,
+    )
+    prompt_text = build_system_prompt(envelope)
+    assert cache_info in prompt_text
+    assert "connected=False" in prompt_text or "disconnected" in prompt_text.lower()
+    schema = await broker_call(session, "inspect_schema", {})
     assert schema["metadata_cache_info"] == cache_info
     assert schema["connected"] is False
     assert any(table["name"] == dataset for table in schema["tables"])

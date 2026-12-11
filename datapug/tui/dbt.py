@@ -25,9 +25,17 @@ from textual.widgets import Button, Input, OptionList, Select, Static, Switch, T
 from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
-from datapug.ai.client import AIError
-from datapug.ai.dbt_artifact import artifact_attachment, check_artifact_references, generate_dbt_artifact
+from uuid import uuid4
+
+from datapug.ai.client import AIError, credential_values, reject_credentials
+from datapug.ai.dbt_validation import validate_dbt_sql
+from datapug.ai.host_tools import HostToolBroker
+from datapug.ai.overlay import WorkspaceOverlay
+from datapug.ai.sandbox import SandboxRunner
+from datapug.ai.tasks import TaskEnvelope
 from datapug.dbt import DbtError
+from datapug.dbt_artifact_checks import artifact_attachment, check_artifact_references
+from datapug.dbt_index import template_declarations
 from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_create import (
     ARTIFACT_ROOTS, ArtifactFolder, ArtifactKind, project_file_destination, singular_test_destination,
@@ -1021,9 +1029,99 @@ class DbtCreateScreen(DbtDialog):
                     await current_index()
                 if not current():
                     return
-                sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
-                                                  attachment=attachment,
-                                                  on_usage=session.ai_usage_recorder(self._workspace, "utility"))
+                task_id = f"artifact-{uuid4().hex}"
+                runtime = self.ide.ai_chats.runtime
+                runtime.configured_omp_bin = session.omp_bin
+                if getattr(session, "omp_transport_factory", None) is not None:
+                    runtime._transport_factory = session.omp_transport_factory
+                live_drafts = dict(self.ide._dbt_project_drafts(self.home))
+                overlay = WorkspaceOverlay(
+                    project_root=Path(self.home),
+                    dbt_enabled=True,
+                    live_drafts=live_drafts,
+                )
+                sandbox = SandboxRunner(mode="overlay", overlay=overlay)
+                secrets = credential_values(config)
+                broker = HostToolBroker(
+                    session=session,
+                    source=self._source,
+                    source_key=self._workspace,
+                    overlay=overlay,
+                    sandbox=sandbox,
+                    generation_check=current,
+                    credentials=secrets,
+                    allow_file_tools=True,
+                    allow_db_tools=True,
+                    allow_dbt_tools=False,
+                    allow_shell_tool=False,
+                )
+                skill = "dbt-test-authoring" if kind == "test" else "dbt-macro-authoring"
+                envelope = TaskEnvelope(
+                    action_id=f"dbt-create-{kind}",
+                    skill=skill,
+                    request_class="agent",
+                    source_key=self._workspace,
+                    dialect=self._source.dialect,
+                    server_version=self._source.server_version,
+                    connected=session.source_connected(self._source.id),
+                    dbt_enabled=True,
+                    project_root=self.home,
+                    file_path=path,
+                    execution_mode="overlay",
+                    dbt_preferences=session.dbt_preferences,
+                    task_elapsed_seconds=min(session.ai_task_elapsed_seconds, 300),
+                )
+                task_prompt = (
+                    f"Create the dbt {kind} file at `{path}` using write_file.\n"
+                    f"User request: {prompt}\n"
+                )
+                if attachment is not None:
+                    task_prompt += (
+                        f"Attached resource: {attachment.unique_id} via {attachment.call}\n"
+                        + (
+                            "Known columns: "
+                            + ", ".join(f"{n} ({t})" if t else n for n, t in attachment.columns)
+                            + "\n"
+                            if attachment.columns
+                            else ""
+                        )
+                    )
+                try:
+                    outcome = await runtime.run_turn(
+                        chat_id=task_id,
+                        envelope=envelope,
+                        prompt=task_prompt,
+                        config=config,
+                        broker=broker,
+                        on_event=lambda _ev: None,
+                        on_ui_request=None,
+                        on_usage=session.ai_usage_recorder(self._workspace, "utility"),
+                        effort=config.effort,
+                    )
+                finally:
+                    try:
+                        await runtime.delete_chat(self._workspace, task_id)
+                    except Exception:
+                        pass
+                if not current():
+                    return
+                if outcome.status != "completed":
+                    raise AIError(outcome.error_message or "Draft generation did not complete.")
+                staged = overlay.staged_files.get(path)
+                if staged is None and len(overlay.staged_files) == 1:
+                    staged = next(iter(overlay.staged_files.values()))
+                if staged is None or staged.deleted or not staged.after_text.strip():
+                    raise AIError(f"Expected the agent to stage `{path}` via write_file; no draft was produced.")
+                sql = staged.after_text
+                reject_credentials(sql, secrets)
+                if any(ord(c) < 32 and c not in "\r\n\t" or c == "\x7f" for c in sql):
+                    raise AIError("The generated file contains invalid control characters.")
+                validate_dbt_sql(sql, self._source.dialect, dbt_file=True)
+                declarations = template_declarations(sql)
+                if kind == "macro" and not any(item.kind == "macro" for item in declarations):
+                    raise AIError("The generated file does not define a dbt macro.")
+                if kind != "macro" and declarations:
+                    raise AIError(f"Expected a {kind} query, not a Jinja block declaration.")
                 if current():
                     index = await current_index()
                     if current():

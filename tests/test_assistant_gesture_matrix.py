@@ -12,7 +12,8 @@ from datapug.ai.evidence import fixture_models
 from datapug.tui.app import DataPugApp
 from datapug.tui.evidence import AttachmentScreen, RegressionScreen
 from datapug.tui.session import Session
-from tests.test_ai_client import CONFIG, completed, delta, event, stream_response, tool_call
+from tests.omp_test_support import finish_chat, install_omp
+from tests.test_ai_client import CONFIG, completed, stream_response
 from tests.test_ai_evidence import example
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_investigation import KEY, report
@@ -102,15 +103,29 @@ async def test_guide_theme_privacy_and_nested_cancel_survive_restart(tmp_path, p
             await activate(app, pilot, '#guide-next')
         await activate(app, pilot, '#guide-ai-permissions')
         settings = app.screen
-        assert settings.menu == 'ai'
+        assert settings.menu == 'ai_permissions'
         menu = settings.query_one('#settings-menu', OptionList)
         menu.focus()
-        for action, attr in attrs.items():
-            menu.highlighted = next(i for i,r in enumerate(settings.rows) if r.action == action)
+        perm_attrs = {'ai-sample-data': 'ai_allow_sample_data', 'ai-schema-refreshes': 'ai_allow_schema_refreshes',
+                      'ai-test-queries': 'ai_test_queries', 'ai-query-execution': 'ai_allow_query_execution'}
+        for action, attr in perm_attrs.items():
+            menu.highlighted = next(i for i, r in enumerate(settings.rows) if r.action == action)
             await pilot.press('enter')
             assert getattr(session, attr) is not initial[action]
-        # Read-only usage rows must not toggle a permission or start a request.
-        menu.highlighted = next(i for i,r in enumerate(settings.rows) if not r.action)
+        # Switch to Assistance & Skills for auto-accept and inline completion
+        sidebar = settings.query_one('#settings-sidebar', OptionList)
+        sidebar.focus()
+        sidebar.highlighted = sidebar.get_option_index('ai_assistance')
+        await pilot.press('right')
+        for action, attr in {'ai-auto-accept': 'ai_auto_accept', 'ai-completion': 'ai_completion'}.items():
+            menu.highlighted = next(i for i, r in enumerate(settings.rows) if r.action == action)
+            await pilot.press('enter')
+            assert getattr(session, attr) is not initial[action]
+        # Switch to Usage — read-only usage rows must not toggle a permission or start a request.
+        sidebar.focus()
+        sidebar.highlighted = sidebar.get_option_index('ai_usage')
+        await pilot.press('right')
+        menu.highlighted = next(i for i, r in enumerate(settings.rows) if not r.action)
         await pilot.press('enter', 'f5')
         assert app.screen is settings and not session.history
         await pilot.press('left', 'escape')
@@ -219,19 +234,22 @@ async def test_evidence_plans_need_separate_approval_and_stale_files_disable_val
 async def test_clarification_gestures_send_only_the_selected_answer(parquet_source, monkeypatch, how):
     session = Session({parquet_source.id: parquet_source})
     session.update_settings(ai=CONFIG, ai_test_queries=False)
-    requests = []
+    received = []
 
-    def reply(request):
-        if request.method == 'GET':
-            return httpx.Response(404)
-        requests.append(json.loads(request.content))
-        if len(requests) == 1:
-            question = {'question': 'Which population?', 'options': [{'label': 'All'}, {'label': 'Active'}]}
-            call = tool_call('ask_user', json.dumps(question), id='population')
-            return stream_response(event(delta(tools=[call], finish='tool_calls')), b'data: [DONE]\n\n')
-        return stream_response(completed('Selection recorded.'))
+    async def turn(transport, frame):
+        pid = str(frame.get('id') or '')
+        reply = await transport.ask_ui(
+            'select',
+            title='Clarification',
+            message='Which population?',
+            approval=False,
+            options=[{'value': 'All', 'label': 'All'}, {'value': 'Active', 'label': 'Active'}],
+        )
+        received.append(reply)
+        await transport.emit_text('Selection recorded.')
+        await transport.finish_turn(pid, status='completed', settled=True)
 
-    monkeypatch.setattr(client, 'create_client', lambda _: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
+    install_omp(session, turn, config=None)
     app = DataPugApp(session)
     async with app.run_test(size=(159, 60)) as pilot:
         sql = 'SELECT 209'
@@ -253,7 +271,7 @@ async def test_clarification_gestures_send_only_the_selected_answer(parquet_sour
             other = panel.query_one('#ai-question-other', Input)
             assert other.has_focus and submit.disabled
             await pilot.press('space', 'enter')
-            assert submit.disabled and len(requests) == 1 and other.has_focus
+            assert submit.disabled and not received and other.has_focus
             await pilot.press(*'Archived')
             assert not submit.disabled
             if how == 'other-button':
@@ -263,10 +281,8 @@ async def test_clarification_gestures_send_only_the_selected_answer(parquet_sour
             else:
                 await pilot.press('enter')
             expected = 'Archived'
-        await app.workers.wait_for_complete()
-        assert len(requests) == 2
-        answer, = [m for m in requests[1]['messages'] if m.get('tool_call_id') == 'population']
-        assert json.loads(answer['content']) == {'answer': expected}
+        await finish_chat(app, pilot)
+        assert len(received) == 1 and received[0].get('value') == expected
         assert not panel.query_one('#ai-question').display and 'Selection recorded.' in visible_text(panel, 'ai-transcript')
         assert app.editor.text == sql and not session.history
 
@@ -351,11 +367,11 @@ async def test_settings_provider_rows_focus_the_selected_field_without_committin
         await pilot.press('ctrl+comma')
         settings = app.screen
         sidebar = settings.query_one('#settings-sidebar', OptionList)
-        sidebar.highlighted = sidebar.get_option_index('ai')
+        sidebar.highlighted = sidebar.get_option_index('ai_providers')
         await pilot.press('right')
         menu = settings.query_one('#settings-menu', OptionList)
-        fields = ('provider','base-url','model','thinking-level','reasoning-effort','request-usage','api-key',
-                  'headers','tool-rounds','tool-calls','sample-rows','attempts','timeout')
+        fields = ('provider', 'base-url', 'model', 'effort', 'request-usage', 'api-key',
+                  'headers', 'attempts', 'timeout')
         for name in fields:
             field_id = 'ai-' + name
             menu.highlighted = next(i for i,r in enumerate(settings.rows) if r.value == field_id)

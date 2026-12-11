@@ -278,7 +278,7 @@ def test_settings_have_no_cross_dialect_preferences(tmp_path):
 
 def test_auto_complete_settings_default_and_round_trip(tmp_path):
     path = tmp_path / "settings.json"
-    original = b'{"version":3,"ai_providers":[]}'
+    original = b'{"version":4,"ai_providers":[]}'
     path.write_bytes(original)
     store = SettingsStore(tmp_path)
     keys = ("completion_auto_from", "completion_auto_cte_from", "completion_qualify_columns")
@@ -294,11 +294,11 @@ def test_auto_complete_settings_default_and_round_trip(tmp_path):
         assert path.read_bytes() == saved
 
 
-def test_post_hooks_restore_order_without_rewriting_legacy_settings(tmp_path):
+def test_post_hooks_restore_order_without_rewriting_minimal_settings(tmp_path):
     from datapug.tui.session import Session
 
     path = tmp_path / "settings.json"
-    original = b'{"version":3,"ai_providers":[],"ai_test_queries":true}'
+    original = b'{"version":4,"ai_providers":[],"ai_test_queries":true}'
     path.write_bytes(original)
     session = Session(data_dir=tmp_path)
     assert session.ai_post_hooks == () and path.read_bytes() == original
@@ -317,9 +317,9 @@ def test_post_hooks_restore_order_without_rewriting_legacy_settings(tmp_path):
     assert Session(data_dir=tmp_path).ai_post_hooks == ()
 
 
-def test_formatting_profiles_accept_older_settings_and_reject_invalid_or_stale_saves(tmp_path):
+def test_formatting_profiles_accept_minimal_settings_and_reject_invalid_or_stale_saves(tmp_path):
     path = tmp_path / "settings.json"
-    before = b'{"version":3,"ai_providers":[],"default_rows":23}'
+    before = b'{"version":4,"ai_providers":[],"default_rows":23}'
     path.write_bytes(before)
     store, stale = SettingsStore(tmp_path), SettingsStore(tmp_path)
     assert store.document["formatting"] == {} and path.read_bytes() == before
@@ -512,57 +512,28 @@ def test_complete_tool_exchange_roundtrips_without_execution(tmp_path):
     assert WorkspaceStore(tmp_path).document == document
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_legacy_settings_migrate_in_memory_without_rewriting(tmp_path, credential_backend, configured):
-    config = asdict(AIConfig(max_attempts=2, sample_rows=7))
-    config.pop("headers")
-    config.pop("api_key")
-    for field in ("thinking_level", "reasoning_effort", "request_usage"):
-        config.pop(field)
-    reference = None
-    if configured:
-        config.update(base_url="https://legacy.example.test/v1", model="legacy-model")
-        reference = CredentialVault(tmp_path).put("legacy-key")
-    config["api_key_ref"] = reference
-    legacy = {"version": 2, "ai": config, "ai_remember_key": True, "default_rows": 87}
+@pytest.mark.parametrize("payload", [
+    {"version": 2, "ai": {"base_url": "https://example.test/v1", "model": "m", "api_key_ref": None}},
+    {"version": 3, "ai_providers": []},
+    {"version": 4, "ai_providers": [], "panes": {"agents": True}},
+    {"version": 4, "ai_providers": [{"id": str(uuid4()), "name": "Old", "remember": False, "config": {
+        "base_url": "https://example.test/v1", "model": "m", "api_key_ref": None, "headers_ref": None,
+        "max_tool_rounds": 40,
+    }}]},
+    {"version": 4, "ai_providers": [{"id": str(uuid4()), "name": "Old", "remember": False, "config": {
+        "base_url": "https://example.test/v1", "model": "m", "api_key_ref": None, "headers_ref": None,
+        "thinking_level": "high",
+    }}]},
+])
+def test_older_settings_versions_and_obsolete_fields_rejected_without_rewriting(tmp_path, payload):
     path = tmp_path / "settings.json"
-    original = json.dumps(legacy).encode()
+    original = json.dumps(payload).encode()
     path.write_bytes(original)
     loaded = SettingsStore(tmp_path)
-    assert not loaded.error
+    assert loaded.error
     assert path.read_bytes() == original
-    profile = loaded.document["ai_providers"][0]
-    assert profile["name"] == "Default"
-    assert profile["config"]["max_attempts"] == 2
-    assert profile["config"]["sample_rows"] == 7
-    assert profile["config"]["api_key"] == ("legacy-key" if configured else "")
-    assert profile["config"]["headers"] == ""
-    assert profile["config"]["thinking_level"] == profile["config"]["reasoning_effort"] == ""
-    assert profile["config"]["request_usage"] is False
-    assert loaded.document["ai_active_provider"] == profile["id"]
-    assert SettingsStore(tmp_path).document["ai_providers"][0]["id"] == profile["id"]
-    loaded.save(loaded.document)
-    disk = json.loads(path.read_text())
-    assert disk["version"] == 3
-    assert "ai" not in disk and "ai_remember_key" not in disk
-    assert disk["ai_providers"][0]["config"]["api_key_ref"] == reference
-    assert "api_key" not in disk["ai_providers"][0]["config"]
-    assert "headers" not in disk["ai_providers"][0]["config"]
-
-
-def test_locked_legacy_migration_retains_original_reference(tmp_path, monkeypatch):
-    path = tmp_path / "settings.json"
-    legacy = {"version": 2, "ai": {"base_url": "https://legacy.example.test/v1", "model": "legacy",
-                                      "api_key_ref": "legacy-reference"}}
-    original = json.dumps(legacy).encode()
-    path.write_bytes(original)
-    locked_backend(monkeypatch)
-    loaded = SettingsStore(tmp_path)
-    assert not loaded.error
-    assert loaded.ai_credentials_missing
-    assert path.read_bytes() == original
-    loaded.save({**loaded.document, "default_rows": 90})
-    assert json.loads(path.read_text())["ai_providers"][0]["config"]["api_key_ref"] == "legacy-reference"
+    with pytest.raises(ValueError):
+        loaded.save(loaded.document)
 
 
 def test_provider_stale_writer_rolls_back_both_new_secrets(tmp_path, credential_backend):
@@ -612,7 +583,7 @@ def test_second_secret_vault_failure_rolls_back_first(tmp_path, monkeypatch, cre
 
 
 @pytest.mark.parametrize("secret", ["api_key", "headers"])
-def test_v3_plaintext_secret_is_rejected(tmp_path, credential_backend, secret):
+def test_v4_plaintext_secret_is_rejected(tmp_path, credential_backend, secret):
     store = SettingsStore(tmp_path)
     store.save(ai_settings(store))
     disk = json.loads(store.path.read_text())
@@ -649,28 +620,32 @@ def test_invalid_headers_are_rejected_before_any_vault_write(tmp_path, credentia
     assert not credential_backend.values
 
 
-def test_workspace_legacy_reasoning_and_usage_restore_without_rewriting(tmp_path):
+def test_workspace_chat_effort_and_usage_roundtrip(tmp_path):
     store = WorkspaceStore(tmp_path)
-    legacy = workspace(store)
-    legacy.pop("ai_usage")
-    original = json.dumps(legacy).encode()
+    doc = workspace(store)
+    doc.pop("ai_usage")
+    original = json.dumps(doc).encode()
     store.path.write_bytes(original)
     loaded = WorkspaceStore(tmp_path)
     assert not loaded.error and loaded.path.read_bytes() == original
     assert loaded.document["ai_usage"] == {}
     chat = loaded.document["chats"]["chat1"]
-    assert chat["thinking_level"] is chat["reasoning_effort"] is None
-    chat.update(thinking_level="", reasoning_effort="high")
+    chat["effort"] = "high"
     loaded.save(loaded.document)
-    assert WorkspaceStore(tmp_path).document["chats"]["chat1"] == chat
+    assert WorkspaceStore(tmp_path).document["chats"]["chat1"]["effort"] == "high"
 
 
-@pytest.mark.parametrize("field,value", [("thinking_level", "secret-like-invalid"), ("reasoning_effort", False)])
+@pytest.mark.parametrize("field,value", [
+    ("effort", "secret-like-invalid"),
+    ("effort", False),
+    ("thinking_level", "high"),
+    ("reasoning_effort", "high"),
+])
 def test_workspace_rejects_invalid_chat_overrides(tmp_path, field, value):
     store = WorkspaceStore(tmp_path)
     document = workspace(store)
     document["chats"]["chat1"][field] = value
-    with pytest.raises(ValueError, match="invalid saved chat reasoning option"):
+    with pytest.raises(ValueError):
         store.save(document)
     assert not store.path.exists()
 

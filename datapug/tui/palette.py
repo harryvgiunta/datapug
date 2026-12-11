@@ -420,7 +420,7 @@ class CommandPalette(OptionList):
                     and editor.selection.start == editor.selection.end
                     and (self.session.intellisense or allow_commands and sql and self.local_completion is None)
                     and (not sql or not self._sql_muted or allow_commands)
-                    and (not ai or (self.local_completion is None and not self.session.busy
+                    and (not ai or (self.local_completion is None
                                     and not getattr(editor, "dbt_template", False)))
                     and not getattr(self.app, "_closing", False))
 

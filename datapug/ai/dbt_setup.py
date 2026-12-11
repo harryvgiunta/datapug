@@ -1,10 +1,8 @@
 """Tool-free assistant turn for the structured dbt setup interview."""
 from __future__ import annotations
 
-import asyncio
 import json
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from datapug.ai import client
 from datapug.dbt_setup import CHECKS, MATERIALIZATIONS, TARGETS
@@ -38,28 +36,22 @@ async def recommend_setup(config: client.AIConfig, target: str, workload: str, e
     messages = [{"role": "system", "content": _GUIDE}, {"role": "user", "content": json.dumps({
         "target": target, "workload": workload, "expects_rows": expects_rows,
     })}]
-    bounded = replace(config, max_attempts=1, max_tool_rounds=1, max_tool_calls=1,
-                      timeout=min(config.timeout, 15.0))
-
-    async def no_tools(name, arguments):
-        raise client.AIError("dbt setup guidance cannot invoke tools.")
-
-    size = 0
-    async with asyncio.timeout(bounded.timeout):
-        async with aclosing(client.run_turn(bounded, messages, [], no_tools, on_usage=on_usage)) as events:
-            async for event in events:
-                if event.kind == "text":
-                    size += len(event.text)
-                    if size > 1024:
-                        raise client.AIError("The dbt setup response was too large.")
+    answer = await client.complete_once(
+        config,
+        messages,
+        max_response_chars=1024,
+        timeout=15.0,
+        on_usage=on_usage,
+        oversized_message="The dbt setup response was too large.",
+        timeout_message="The dbt setup guidance request timed out.",
+    )
     try:
-        text = messages[-1]["content"].strip()
+        text = answer.strip()
         lines = text.splitlines()
         if len(lines) >= 3 and lines[0] == "```json" and lines[-1] == "```":
             text = "\n".join(lines[1:-1])
         result = json.loads(text)
-        if (messages[-1]["role"] == "assistant" and isinstance(result, dict)
-                and result.keys() == {"materialization", "check"}):
+        if isinstance(result, dict) and result.keys() == {"materialization", "check"}:
             materialization, check = result["materialization"], result["check"]
             if (isinstance(materialization, str) and materialization in MATERIALIZATIONS
                     and isinstance(check, str) and check in CHECKS and (check != "nonempty" or expects_rows)):

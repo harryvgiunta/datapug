@@ -18,8 +18,7 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtRunScreen
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
-from tests.test_ai_client import completed, stream_response
-from tests.test_dbt_ai_yaml import calls, project_app, provider
+from tests.omp_test_support import finish_chat, project_app, script_steps
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
 from tests.test_execution_destinations import settle, sqlite_project
@@ -252,15 +251,12 @@ async def test_native_keyboard_runs_linked_jinja_despite_build_mode(tmp_path, re
 @async_test
 async def test_chat_keyboard_creates_model_without_running_then_editor_queries_it(tmp_path, sqlite_project,
                                                                                sqlite_dispatch, monkeypatch):
-    text = "{{ config(materialized='table') }}\nselect orders from {{ ref('orders') }}"
-
-    def respond(messages, tools):
-        if messages[-1]["role"] == "user":
-            return calls(("create_dbt_model", {"destination": "keyboard_created", "sql": text}))
-        return stream_response(completed("Model ready."))
-
-    provider(monkeypatch, respond)
-    app = project_app(tmp_path, sqlite_project)
+    text = "select orders from {{ ref('orders') }}"
+    turn = script_steps(
+        [("write_file", {"path": "models/keyboard_created.sql", "content": text, "create_only": True})],
+        reply="Model ready.",
+    )
+    app = project_app(tmp_path, sqlite_project, turn, auto_accept=True)
     async with app.run_test(size=(150, 58)) as pilot:
         await settle(app, pilot)
         await choose_action(app, pilot, "open-ai")
@@ -268,6 +264,7 @@ async def test_chat_keyboard_creates_model_without_running_then_editor_queries_i
         field.load_text("Create a new dbt model named keyboard_created from select orders from orders")
         field.focus()
         await pilot.press("ctrl+enter")
+        await finish_chat(app, pilot)
         await settle(app, pilot)
         assert not sqlite_dispatch and not app.session.history
         path = "models/keyboard_created.sql"

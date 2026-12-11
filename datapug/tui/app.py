@@ -50,9 +50,8 @@ from textual.widgets.option_list import Option
 from textual.widgets.text_area import Document
 
 from datapug.ai.context import AIProposal
-from datapug.ai.dbt import DbtAIContext
-from datapug.ai.dbt_move import requested_file_move
-from datapug.ai.dbt_run_fix import DbtRunFixContext, RunFailureItem, RunFixRequest, is_failed_node_status
+from datapug.ai.review_context import OverlayReviewContext
+from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import (
     CommandMode,
     CommandRunnerError,
@@ -831,7 +830,7 @@ class DataPugApp(App):
                 yield ConversationTabs(id="conversation-tabs")
                 yield AIPanel(
                     self.session, self._ai_target, self._apply_ai_document,
-                    self.action_workspace, reveal=self._reveal_ai_chat, review=self.pending_edits, id="workspace-ai",
+                    self._return_from_ai, reveal=self._reveal_ai_chat, review=self.pending_edits, id="workspace-ai",
                 )
                 yield RunsPanel(self, id="runs-panel")
         yield Static("", id="compact-dbt-target", markup=False)
@@ -959,7 +958,7 @@ class DataPugApp(App):
             palette.close()
         self._cancel_connection()
         self.session.clear_value_cache()
-        self.ai_chats.shutdown()
+        await self.ai_chats.shutdown_async()
         self.diff_controller.cleanup()
         self._flush_workspace()
 
@@ -2486,6 +2485,10 @@ class DataPugApp(App):
                 palette.close()
         if changes.get("ai_auto_document_pages") is False:
             self.query_one("#page-details", PageDetails).cancel_automatic_generations()
+        if {"ai", "omp_bin", "ai_sandbox_cpus", "ai_sandbox_memory_mb", "ai_sandbox_command_timeout",
+                "ai_task_elapsed_seconds", "ai_allow_sample_data", "ai_allow_schema_refreshes",
+                "ai_test_queries", "ai_allow_query_execution", "ai_dbt_hooks_authorized"} & changes.keys():
+            self.ai_chats.providers_changed()
         if self.session.value_cache_epoch != value_epoch:
             self.value_cache_changed()
         if "theme" in changes:
@@ -3708,7 +3711,7 @@ class DataPugApp(App):
         elif action == "provider":
             self.push_screen(AIProviderScreen(self), resumed)
         else:
-            menu = {"panes": "menus", "theme": "theme", "keys": "keys", "ai-permissions": "ai"}.get(action)
+            menu = {"panes": "menus", "theme": "theme", "keys": "keys", "ai-permissions": "ai_permissions"}.get(action)
             if menu:
                 self.push_screen(SettingsScreen(self, menu=menu), resumed)
 
@@ -4665,8 +4668,8 @@ class DataPugApp(App):
             self._set_status("Open the dbt project for this run before requesting an AI fix.")
             return
         config = self.session.ai_config
-        if not config.base_url or not config.model:
-            self.notify("Configure the AI provider, then choose FIX again. Nothing was sent.")
+        if not config.base_url or not config.model or self.session.ai_credentials_missing:
+            self.notify("Configure or unlock the AI provider in Settings, then choose FIX again. Nothing was sent.")
             self.push_screen(AIProviderScreen(self))
             return
         self.palette.close()
@@ -5613,39 +5616,6 @@ class DataPugApp(App):
             if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
         )
 
-    def dbt_ai_context(self, target: AITarget, *, ask_user, save_guard, user_request: str) -> DbtAIContext:
-        if not target.dbt_home or target != self.ai_panel.snapshot():
-            raise DbtError("The dbt project or editor target changed; send a new request.")
-        home = target.dbt_home
-        read_file, draft_paths = self._dbt_draft_reader(home, ai_only=True)
-        project: DbtFiles | str = home  # An ordinary query turn need not open the project.
-        path = target.dbt_file[1] if target.dbt_file else None
-        move_request = requested_file_move(user_request, path)
-        if move_request is not None and target.model_folder is not None:
-            raise DbtError("This chat creates new models. Request file moves in a page chat.")
-        current, model, properties = DbtFile(target.document, ""), None, None
-        if target.dbt_file:
-            _, path, revision = target.dbt_file
-            project = DbtFiles(home)
-            if not project.is_ai_readable(path):
-                raise DbtError("Companion configuration files are editable in the UI but excluded from AI context.")
-            current = read_file(project, path)
-            if current.revision != revision:
-                raise DbtError(f"{path} changed on disk. Reload it before starting an AI request.")
-            if move_request is None and Path(path).suffix.lower() in {".sql", ".py"}:
-                yaml_edits = {p: read_file(project, p).text for p in draft_paths if project.is_ai_readable(p)}
-                model = project.model(path, yaml_edits)
-                properties = (
-                    read_file(project, model.properties)
-                    if model and project.is_ai_readable(model.properties) else None
-                )
-        return DbtAIContext(self.session, target.source_id, path, project, current, model, properties,
-                            ask_user=ask_user, save_guard=save_guard, read_file=read_file, draft_paths=draft_paths,
-                            user_request=user_request, move_request=move_request, occupied=self._dbt_open_paths(home),
-                            model_folder=target.model_folder, history=self.ai_panel.messages,
-                            dirty=self._dbt_rename_dirty(home) if move_request else (),
-                            review_files=lambda: self._dbt_draft_reader(home, ai_only=True))
-
     def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
         written: dict[str, DbtFile] = {}
         status = self._apply_dbt_drafts(proposal, target, written=written)
@@ -5667,16 +5637,13 @@ class DataPugApp(App):
         project = DbtFiles(home)
         read_file, _ = self._dbt_draft_reader(home)
         context = self.ai_panel.chat.context if self.ai_panel.chat else None
-        workflow = context.workflow if isinstance(context, DbtAIContext) and context.workflow.active else None
         for draft in proposal.dbt_drafts:
             if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
-                if (workflow is None or draft.path not in workflow.model_paths) and not (
-                    isinstance(context, DbtRunFixContext) and draft.path in context.staged_paths
-                ):
-                    raise DbtError("An unlinked query can only propose project YAML or reviewed dbt workflow models.")
+                if not (isinstance(context, OverlayReviewContext) and draft.path in context.staged_paths):
+                    raise DbtError("Only reviewed staged overlay files or project YAML may be published.")
             if read_file(project, draft.path) != draft.before:
                 raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
-        receipts = written if written is not None else {} if workflow is not None else None
+        receipts = written if written is not None else {}
         target_paths = tuple(draft.path for draft in proposal.dbt_drafts)
         ai_prompt = ""
         if chat is not None:
@@ -5687,7 +5654,7 @@ class DataPugApp(App):
         status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
         if target_paths:
             self.diff_controller.finish_ai_write(home, target_paths)
-        if workflow is not None and isinstance(context, DbtAIContext) and receipts is not None:
+        if isinstance(context, OverlayReviewContext) and receipts:
             for path, contents in receipts.items():
                 context.record_publication(path, contents)
         return status
@@ -6813,13 +6780,21 @@ class DataPugApp(App):
         self.palette.close()
         self.ai_panel.open(editor=True)
 
+    def _return_from_ai(self) -> None:
+        """Fix C08: closing/hiding AI from Function mode keeps Function mode and focuses FnEditor."""
+        if self.function_mode:
+            self.workspace_layout.show_editor()
+            self.function_editor.query_one("#fn-body").focus()
+            return
+        self.action_workspace()
+
     def fix_problem(self, message: str, *, advice_only: bool = False) -> None:
         """Start a fresh request on the verified target, without steering its existing chat."""
         if self._modal_open():
             return
         config = self.session.ai_config
-        if not config.base_url or not config.model:
-            self.notify("Configure the AI provider, then choose FIX again. Nothing was sent.")
+        if not config.base_url or not config.model or self.session.ai_credentials_missing:
+            self.notify("Configure or unlock the AI provider in Settings, then choose FIX again. Nothing was sent.")
             self.push_screen(AIProviderScreen(self))
             return
         self.palette.close()
@@ -6862,7 +6837,7 @@ class DataPugApp(App):
         self.ai_panel.action_clear()
 
     def open_ai_chat(self, chat_id: str | None) -> None:
-        chat = self.ai_chats.chats.get(chat_id)
+        chat = self.ai_chats.chats.get(chat_id) if chat_id else None
         if chat is None:
             return
         try:

@@ -51,11 +51,28 @@ class _Plan:
         return summary
 
 
-def _snapshot(directory: Path, name: str) -> _JSONStore:
+def _pgtui_settings_document(value: object) -> dict:
+    """Read PGTUI v3 settings strictly for AI provider import without altering storage.py."""
+    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] not in (3, 4):
+        raise ValueError("unsupported PGTUI settings version")
+    converted = deepcopy(value)
+    converted["version"] = 4
+    providers = converted.get("ai_providers")
+    if isinstance(providers, list):
+        for profile in providers:
+            if isinstance(profile, dict) and isinstance(profile.get("config"), dict):
+                cfg = profile["config"]
+                for retired in ("max_tool_rounds", "max_tool_calls", "thinking_level", "reasoning_effort"):
+                    cfg.pop(retired, None)
+    return _settings_document(converted)
+
+
+def _snapshot(directory: Path, name: str, *, legacy: bool = False) -> _JSONStore:
     if name == "memory":
         default, validate = {"version": 2, "functions": {}, "postgres_profiles": [], "d1_profiles": []}, _memory_document
     elif name == "settings":
-        default, validate = _settings_document({"version": 3, "ai_providers": []}), _settings_document
+        validate = _pgtui_settings_document if legacy else _settings_document
+        default = _settings_document({"version": 4, "ai_providers": []})
     else:
         default, validate = _empty_workspace(), _workspace_document
     path = directory / (name + ".json")
@@ -243,7 +260,7 @@ def migrate_from_pgtui(directory: str = "", *, apply: bool = False, connections_
         if source.name.casefold() in {".anyql", ".d8r"} or not source.is_dir():
             raise MigrationError("No PGTUI data directory found. Supply the original data directory after --migrate-from-pgtui.")
         names = ("memory", "workspace") if connections_only else ("memory", "workspace", "settings")
-        old = {name: _snapshot(source, name) for name in names}
+        old = {name: _snapshot(source, name, legacy=True) for name in names}
         if all(s._snapshot is None for s in old.values()):
             raise MigrationError("No saved PGTUI data found for this import. Use the original data directory, not the Git checkout.")
         new = {name: _snapshot(dest, name) for name in names}

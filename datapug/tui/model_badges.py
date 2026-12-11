@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
-from datapug.ai.dbt_run_fix import FAILED_NODE_STATUSES, is_failed_node_status
+from datapug.dbt_run_status import FAILED_NODE_STATUSES, is_failed_node_status
 from datapug.dbt_files import file_revision
 from datapug.diff_state import DiffMode
 from datapug.lineage_diff import NodeDiffStatus

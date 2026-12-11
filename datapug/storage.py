@@ -17,9 +17,9 @@ from pathlib import Path
 import tempfile
 from threading import local
 import time
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
-from datapug.ai.client import AIConfig, REASONING_EFFORTS, THINKING_LEVELS
+from datapug.ai.client import AIConfig, EFFORT_LEVELS
 from datapug.credentials import CredentialError, CredentialVault
 from datapug.dbt_preferences import DbtPreferences, POST_AI_HOOKS
 from datapug.formatting import normalize_formatting_profiles
@@ -36,6 +36,7 @@ _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 
 DEFAULT_QUERY_TIMEOUT = 30
 MAX_QUERY_TIMEOUT = 3600
+AI_EXECUTION_MODES = ("overlay", "sandbox", "trusted_host")
 
 
 def validate_query_timeout(value: object) -> int:
@@ -184,7 +185,7 @@ def _validate(value: object) -> dict:
 def _settings(value: object) -> dict:
     """Validate editable settings and fill omitted keys without retaining aliases."""
     defaults = {
-        "version": 3, "intellisense": True,
+        "version": 4, "intellisense": True,
         "completion_keys": {},
         "keybindings": {},
         "completion_auto_from": True,
@@ -206,17 +207,23 @@ def _settings(value: object) -> dict:
         "ai_allow_schema_refreshes": True,
         "ai_test_queries": True,
         "ai_allow_query_execution": False,
+        "ai_dbt_hooks_authorized": False,
         "ai_post_hooks": [],
         "ai_completion": False,
         "ai_auto_document_pages": False,
         "ai_providers": [],
         "ai_active_provider": "",
+        "omp_bin": "",
+        "ai_task_elapsed_seconds": 900,
+        "ai_sandbox_cpus": 2,
+        "ai_sandbox_memory_mb": 2048,
+        "ai_sandbox_command_timeout": 120,
     }
     if not isinstance(value, dict) or not value.keys() <= defaults.keys():
         raise ValueError("invalid settings fields")
     document = defaults | value
-    if type(document["version"]) is not int or document["version"] != 3:
-        raise ValueError("unsupported settings version (expected 3)")
+    if type(document["version"]) is not int or document["version"] != 4:
+        raise ValueError("unsupported settings version (expected 4)")
     for key in ("intellisense", "completion_auto_from", "completion_auto_cte_from", "completion_qualify_columns"):
         if type(document[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
@@ -234,9 +241,22 @@ def _settings(value: object) -> dict:
     if type(document["ai_auto_accept"]) is not bool:
         raise ValueError("ai_auto_accept must be a boolean")
     for field in ("ai_allow_sample_data", "ai_allow_schema_refreshes", "ai_test_queries",
-                  "ai_allow_query_execution", "ai_completion", "ai_auto_document_pages"):
+                  "ai_allow_query_execution", "ai_dbt_hooks_authorized", "ai_completion",
+                  "ai_auto_document_pages"):
         if type(document[field]) is not bool:
             raise ValueError(f"{field} must be a boolean")
+    _text(document["omp_bin"], "omp_bin")
+    if len(document["omp_bin"]) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in document["omp_bin"]):
+        raise ValueError("OMP binary path must be at most 4096 printable characters.")
+    for field, minimum, maximum, label in (
+        ("ai_task_elapsed_seconds", 60, 86400, "AI task elapsed ceiling (seconds)"),
+        ("ai_sandbox_cpus", 1, 64, "AI sandbox CPUs"),
+        ("ai_sandbox_memory_mb", 256, 65536, "AI sandbox memory (MiB)"),
+        ("ai_sandbox_command_timeout", 5, 3600, "AI sandbox command timeout (seconds)"),
+    ):
+        val = document[field]
+        if type(val) is not int or not minimum <= val <= maximum:
+            raise ValueError(f"{label} must be an integer between {minimum} and {maximum}.")
     hooks = document["ai_post_hooks"]
     if (type(hooks) not in (list, tuple) or len(hooks) > len(POST_AI_HOOKS)
             or any(type(hook) is not str or hook not in POST_AI_HOOKS for hook in hooks)
@@ -249,12 +269,6 @@ def _settings(value: object) -> dict:
         raise ValueError("Values per column must be an integer between 1 and 10000.")
     for field in ("panes", "pane_sizes"):
         provided = document[field]
-        if field == "panes" and isinstance(provided, dict) and "agents" in provided:
-            provided = dict(provided)
-            legacy = provided.pop("agents")
-            if type(legacy) is not bool or ("ai" in provided and type(provided["ai"]) is not bool):
-                raise ValueError("pane visibility must be a boolean")
-            provided["ai"] = provided.get("ai", False) or legacy
         if not isinstance(provided, dict) or not provided.keys() <= defaults[field].keys():
             raise ValueError(f"invalid {field} settings fields")
         document[field] = defaults[field] | provided
@@ -337,26 +351,12 @@ def _memory_document(value: object) -> dict:
 
 
 def _settings_document(value: object) -> dict:
-    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] not in (2, 3):
-        raise ValueError("unsupported saved settings version (expected 2 or 3)")
-    value = deepcopy(value)
-    if value["version"] == 2:
-        ai = value.pop("ai", None)
-        if not isinstance(ai, dict) or "api_key_ref" not in ai or any(key in ai for key in ("api_key", "headers", "headers_ref")):
-            raise ValueError("invalid AI credential metadata")
-        if "ai_providers" in value or "ai_active_provider" in value:
-            raise ValueError("invalid legacy AI provider fields")
-        identity = str(uuid5(NAMESPACE_URL, "datapug:legacy-ai-provider"))
-        value["ai_providers"] = [{"id": identity, "name": "Default", "config": {**ai, "headers_ref": None},
-                                  "remember": value.pop("ai_remember_key", True)}]
-        value["ai_active_provider"] = identity
-        value["version"] = 3
+    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 4:
+        raise ValueError("unsupported saved settings version (expected 4)")
     profiles = value.get("ai_providers")
     if not isinstance(profiles, list):
         raise ValueError("invalid saved AI provider profiles")
     runtime = deepcopy(value)
-    # In older files an explicitly enabled Test AI Queries authorized execution.
-    runtime.setdefault("ai_allow_query_execution", runtime.get("ai_test_queries", False))
     for profile in runtime["ai_providers"]:
         if not isinstance(profile, dict) or not isinstance(profile.get("config"), dict):
             raise ValueError("invalid AI provider metadata")
@@ -1031,6 +1031,38 @@ def _workspace_document(value: object) -> dict:
                         or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in trusted_fmt)
                         or len(trusted_fmt) != len(set(trusted_fmt))):
                     raise ValueError("invalid workspace trusted formatters")
+            if "ai_execution_mode" in workspace:
+                workspace_fields.add("ai_execution_mode")
+                if workspace["ai_execution_mode"] not in AI_EXECUTION_MODES:
+                    raise ValueError("invalid workspace AI execution mode")
+            if "ai_sandbox_network" in workspace:
+                workspace_fields.add("ai_sandbox_network")
+                if type(workspace["ai_sandbox_network"]) is not bool:
+                    raise ValueError("invalid workspace AI sandbox network setting")
+            if "ai_additional_roots" in workspace:
+                workspace_fields.add("ai_additional_roots")
+                roots = workspace["ai_additional_roots"]
+                if (not isinstance(roots, list) or len(roots) > 32
+                        or any(not isinstance(item, str) or not item.strip() or len(item) > 4096
+                               or any(ord(c) < 32 or ord(c) == 127 for c in item) for item in roots)
+                        or len(roots) != len(set(roots))):
+                    raise ValueError("invalid workspace AI additional file roots")
+            if "ai_isolated_target" in workspace:
+                workspace_fields.add("ai_isolated_target")
+                iso = workspace["ai_isolated_target"]
+                if not isinstance(iso, str) or len(iso) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in iso):
+                    raise ValueError("invalid workspace AI isolated validation target")
+            if "ai_dbt_target_grants" in workspace:
+                workspace_fields.add("ai_dbt_target_grants")
+                grants = workspace["ai_dbt_target_grants"]
+                if not isinstance(grants, dict) or len(grants) > 64:
+                    raise ValueError("invalid workspace AI dbt target grants")
+                for tkey, cmds in grants.items():
+                    _text(tkey, "dbt target grant key", nonempty=True)
+                    if (not isinstance(cmds, list) or len(cmds) > len(POST_AI_HOOKS)
+                            or any(not isinstance(cmd, str) or cmd not in POST_AI_HOOKS for cmd in cmds)
+                            or len(set(cmds)) != len(cmds)):
+                        raise ValueError("invalid workspace AI dbt target grant commands")
         _record(workspace, workspace_fields, "source workspace")
         _text(workspace["dbt_project_dir"], "dbt project directory")
         _text(workspace["dbt_profiles_path"], "dbt profiles path")
@@ -1049,26 +1081,24 @@ def _workspace_document(value: object) -> dict:
         raise ValueError("invalid saved chats")
     for key, chat in document["chats"].items():
         _text(key, "chat key", nonempty=True)
-        legacy = {"messages", "transcript", "input", "turns", "visible"}
-        if isinstance(chat, dict) and chat.keys() == legacy:
-            _chat_messages(chat["messages"])
-            # The old target key remains a stable chat id; subsequent chats use
-            # UUIDs. Migration adds only inert metadata, never a runnable job.
-            chat = {**chat, "target_key": key, "title": next(
-                (message["content"][:80] for message in chat["messages"]
-                 if isinstance(message, dict) and message.get("role") == "user"), "New chat"),
-                "status": "idle", "status_text": "Conversation restored; send for a fresh proposal.",
-                "unread": False, "selected": True}
-            document["chats"][key] = chat
+        chat_fields = {
+            "messages", "transcript", "input", "turns", "visible",
+            "target_key", "title", "status", "status_text", "unread", "selected", "closed",
+        }
         if isinstance(chat, dict):
             chat.setdefault("closed", False)
-            chat.setdefault("thinking_level", None)
-            chat.setdefault("reasoning_effort", None)
-        _record(chat, legacy | {"target_key", "title", "status", "status_text", "unread", "selected", "closed",
-                                "thinking_level", "reasoning_effort"}, "chat")
-        for field, options in (("thinking_level", THINKING_LEVELS), ("reasoning_effort", REASONING_EFFORTS)):
-            if chat[field] is not None and (not isinstance(chat[field], str) or chat[field] not in options):
-                raise ValueError("invalid saved chat reasoning option")
+            for opt_text, limit in (("omp_session_id", 128), ("provider_override", 128), ("model_override", 256)):
+                if opt_text in chat:
+                    chat_fields.add(opt_text)
+                    val = chat[opt_text]
+                    if not isinstance(val, str) or len(val) > limit or any(ord(c) < 32 or ord(c) == 127 for c in val):
+                        raise ValueError(f"invalid saved chat {opt_text}")
+            if "effort" in chat:
+                chat_fields.add("effort")
+                eff = chat["effort"]
+                if eff is not None and (not isinstance(eff, str) or eff not in EFFORT_LEVELS):
+                    raise ValueError("invalid saved chat effort option")
+        _record(chat, chat_fields, "chat")
         _chat_messages(chat["messages"])
         for field in ("transcript", "input", "target_key", "title", "status_text"):
             _text(chat[field], f"chat {field}")

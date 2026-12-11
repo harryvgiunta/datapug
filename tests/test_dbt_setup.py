@@ -119,6 +119,12 @@ def test_create_d1_project_keeps_secure_credentials_out_of_advice_and_files(
             await pilot.click("#dbt-setup-next")
             await app.workers.wait_for_complete()
             await pilot.pause()
+            # Advancing from Step 2 to Step 3 must not implicitly call AI.
+            assert not requests
+            assert not setup.query_one("#dbt-setup-get-advice", Button).disabled
+            await pilot.click("#dbt-setup-get-advice")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
             assert not setup.query_one("#dbt-setup-use-advice", Button).disabled
             assert session.ai_usage()["utility"]["requests"] == 0  # PostgreSQL is still active.
             await pilot.click("#dbt-setup-use-advice")

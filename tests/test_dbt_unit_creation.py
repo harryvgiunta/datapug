@@ -6,7 +6,7 @@ import pytest
 import yaml
 from textual.widgets import Button, OptionList
 
-from datapug.ai.dbt_artifact import artifact_attachment, check_artifact_references
+from datapug.dbt_artifact_checks import artifact_attachment, check_artifact_references
 from datapug.dbt import DbtError
 from datapug.dbt_create import ArtifactFolder, create_project_file, singular_test_destination
 from datapug.dbt_files import DbtFiles

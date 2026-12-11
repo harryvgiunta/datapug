@@ -11,8 +11,7 @@ from datapug.line_patch import LinePatch
 from datapug.tui.app import DataPugApp
 from datapug.tui.pending_edits import FileReviewBar, NewFileReview
 from datapug.tui.session import Session
-from tests.test_ai_client import completed, stream_response
-from tests.test_dbt_ai_yaml import project_app, provider, send
+from tests.omp_test_support import install_omp, project_app, script_steps, send_chat as send
 from tests.test_dbt_exchange import project, put
 from tests.test_pending_editor import cell, frame
 
@@ -64,13 +63,16 @@ def test_dbt_hunks_rebase_file_only_header_and_companion_navigation(tmp_path, mo
     yml = 'models/properties.yml'
     properties = 'version: 2\nmodels:\n  - name: orders\n    description: Before\n'
     meta = put(home, yml, properties)
-    reply = f'```sql\n{final}```\n```json\n' + json.dumps({'kind': 'dbt', 'edit_model': True,
-                                                           'description': 'Reviewed order fields'}) + '\n```'
-    provider(monkeypatch, lambda *_: stream_response(completed(reply)))
+    turn = script_steps(
+        [
+            ("write_file", {"path": path, "content": final}),
+            ("edit_file", {"path": yml, "old_text": "description: Before", "new_text": "description: Reviewed order fields"}),
+        ],
+        reply="Updated orders model and properties.",
+    )
 
     async def scenario():
-        app = project_app(tmp_path, home)
-        app.session.update_settings(ai_auto_accept=False)
+        app = project_app(tmp_path, home, turn, auto_accept=False)
         async with app.run_test(size=(158, 64)) as pilot:
             app.open_dbt_file(str(home), path)
             await send(app, pilot, 'Update the orders model and its description')
@@ -115,12 +117,12 @@ def test_dbt_hunks_rebase_file_only_header_and_companion_navigation(tmp_path, mo
 def test_native_header_after_partial_apply_does_not_follow_changed_page(tmp_path, parquet_source, monkeypatch):
     before = 'select 1 as n;\n-- unchanged\nselect 2 as n;\n-- unchanged\nselect 3 as n;'
     after = before.replace('1 as n', '10 as n').replace('2 as n', '20 as n').replace('3 as n', '30 as n')
-    provider(monkeypatch, lambda *_: stream_response(completed(f'```sql\n{after}\n```')))
 
     async def scenario():
         session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state')
         session.update_settings(ai=client.AIConfig('https://provider.invalid/v1', 'test'), ai_auto_accept=False,
                                 ai_test_queries=False)
+        install_omp(session, script_steps([("stage_sql_page", {"sql": after})], reply="Updated constants."), config=None)
         app = DataPugApp(session)
         async with app.run_test(size=(150, 58)) as pilot:
             app.editor.load_text(before)
@@ -166,12 +168,13 @@ def test_new_file_applies_only_from_its_review(tmp_path, monkeypatch):
     original = put(home, path, 'select 1 as n\n')
     test_path = 'tests/nonnegative_orders.sql'
     check = "select * from {{ ref('orders') }} where n < 0\n"
-    reply = f'```sql\n{check}```\n```json\n{{"kind":"dbt","tests":["nonnegative_orders"]}}\n```'
-    provider(monkeypatch, lambda *_: stream_response(completed(reply)))
+    turn = script_steps(
+        [("write_file", {"path": test_path, "content": check, "create_only": True})],
+        reply="Added nonnegative orders test.",
+    )
 
     async def scenario():
-        app = project_app(tmp_path, home)
-        app.session.update_settings(ai_auto_accept=False)
+        app = project_app(tmp_path, home, turn, auto_accept=False)
         async with app.run_test(size=(150, 58)) as pilot:
             app.open_dbt_file(str(home), path)
             await send(app, pilot, 'Add a nonnegative orders test')

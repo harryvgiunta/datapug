@@ -5,7 +5,7 @@ from threading import Event
 
 import pytest
 
-from datapug.ai.context import AIContext
+from datapug.ai.tasks import TaskEnvelope, build_system_prompt
 from datapug.completion.engine import complete
 from datapug.sql import relation_name
 from datapug.tui import session as session_module
@@ -164,7 +164,10 @@ def test_held_samples_remain_out_of_saved_state_and_ai_prompt(parquet_source, tm
     assert session.run("SELECT label FROM data WHERE id = 1").ok
     assert session.run("SELECT label FROM data WHERE id = 2").ok
     assert session.cached_values(source, "data", "label") == (["beta", "alpha"], False)
-    prompt = AIContext(session, source.id, "SELECT label FROM data").system_prompt()
+    prompt = build_system_prompt(TaskEnvelope(
+        action_id="chat", skill="sql-authoring", source_key=session.source_key(source.id),
+        dialect=source.dialect, server_version=source.server_version, connected=True,
+    ))
     assert '"alpha"' not in prompt and '"beta"' not in prompt
     saved = list(home.glob("*.json"))
     assert saved

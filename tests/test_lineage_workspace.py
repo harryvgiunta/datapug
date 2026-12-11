@@ -548,18 +548,19 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
     from datapug.ai import client
     from datapug.tui.lineage_workspace import LineageAIPromptScreen
 
+    from tests.omp_test_support import finish_chat, install_omp
+
     root, _ = lineage_project(tmp_path)
-    sent: list[dict] = []
+    sent: list[str] = []
 
-    async def fake_run_turn(config, messages, tools, call_tool, **kwargs):
-        sent.append({'messages': list(messages)})
-        reply = 'Looked at stg_orders.'
-        yield client.TextDelta(reply)
-        messages.append({'role': 'assistant', 'content': reply})
+    async def turn(transport, frame):
+        sent.append(str(frame.get("message") or ""))
+        await transport.emit_text("Looked at stg_orders.")
+        await transport.finish_turn(str(frame.get("id") or ""), status="completed", settled=True)
 
-    monkeypatch.setattr(client, 'run_turn', fake_run_turn)
     session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace')
     session.update_settings(ai=client.AIConfig(base_url='http://localhost:11434/v1', model='test-model'))
+    install_omp(session, turn, config=None)
     app = DataPugApp(session)
     async with app.run_test(size=(160, 52)) as pilot:
         await open_home(app, pilot, root)
@@ -577,15 +578,14 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         assert prompt_box.has_focus
         prompt_box.insert('Explain the grain of stg_orders')
         await pilot.press('enter')
-        await app.workers.wait_for_complete()
-        await pilot.pause()
+        await finish_chat(app, pilot)
 
         # Prompt box dismissed, stg_orders loaded into AI context, AI assistant popped up & sent!
         assert not isinstance(app.screen, LineageAIPromptScreen)
         assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
         assert app.ai_panel.display and app.query_one('#assistant-slot').display
         assert app.lineage.visible and canvas.is_on_screen
-        assert sent and sent[-1]['messages'][-1]['content'] == 'Explain the grain of stg_orders'
+        assert sent and 'Explain the grain of stg_orders' in sent[-1]
         assert app.ai_panel.chat is not None and app.ai_panel.chat.target is not None
         assert app.ai_panel.chat.target.dbt_file[1] == 'models/staging/stg_orders.sql'
 

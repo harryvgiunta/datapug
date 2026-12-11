@@ -27,19 +27,9 @@ from datapug.tui.diff_view import (
 )
 from datapug.tui.session import Session
 from datapug.tui.settings import SettingsScreen
-from tests.test_ai_client import completed, delta, event, stream_response, tool_call
+from tests.omp_test_support import finish_chat, install_omp, script_steps
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.toolbar_support import action_available, choose_action
-
-
-def _provider(monkeypatch, respond):
-    def handler(request):
-        if request.method == "GET":
-            return httpx.Response(404)
-        body = json.loads(request.content)
-        return respond(body["messages"], {tool["function"]["name"] for tool in body.get("tools", ())})
-
-    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 def _app_for_project(tmp_path: Path, home: Path, *, auto_accept: bool = True) -> DataPugApp:
@@ -56,7 +46,7 @@ def _rendered_lines(editor) -> list[str]:
     return [editor.render_line(y).text for y in range(editor.wrapped_document.height)]
 
 
-def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path, monkeypatch):
+def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path):
     repo = _make_dbt_repo(tmp_path / "shop")
     stg_path = repo / "models" / "staging" / "stg_orders.sql"
     # Make a prior uncommitted human edit before AI runs.
@@ -71,13 +61,16 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
     stg_path.write_text(human_sql, encoding="utf-8", newline="\n")
     ai_sql = human_sql.replace("  amount,\n", "  amount * 100 as amount_cents,\n")
 
-    def respond(messages, tools):
-        return stream_response(completed(f"```sql\n{ai_sql}```"))
-
-    _provider(monkeypatch, respond)
-
     async def scenario():
         app = _app_for_project(tmp_path, repo, auto_accept=True)
+        install_omp(
+            app.session,
+            script_steps(
+                [("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})],
+                reply="Updated amount to amount_cents.",
+            ),
+            config=None,
+        )
         async with app.run_test(size=(155, 55)) as pilot:
             app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
             await pilot.pause()
@@ -85,8 +78,7 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             composer = app.query_one("#ai-input", TextArea)
             composer.load_text("Convert amount to cents")
             await pilot.click("#ai-send")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await finish_chat(app, pilot)
 
             # 1) AI edit entered AI_REVIEW, locked the editor, and rendered previous vs new lines!
             mgr = app.diff_controller.active_manager()

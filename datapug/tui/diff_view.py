@@ -22,6 +22,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, TabbedContent, TabPane
 
+from datapug.ai.overlay import OverlayError, PublicationJournal, RollbackReport
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
@@ -1023,6 +1024,8 @@ class DiffController:
         self._init_git_tokens: dict[str, tuple[str, str]] = {}
         self._init_git_seq: int = 0
         self.impact_report: LineageImpactReport | None = None
+        self._journals: dict[str, PublicationJournal] = {}
+        self._journal_dir = Path(self.ide.session._memory.path.parent) / "journals"
 
     def _cache_dir(self) -> Path:
         return Path(self.ide.session._memory.path.parent) / "cache"
@@ -1218,45 +1221,72 @@ class DiffController:
         except Exception:
             return {}
 
+    def active_journal(self, home: str) -> PublicationJournal | None:
+        key = str(Path(home).expanduser().resolve())
+        return self._journals.get(key)
+
+    def rollback_last_ai_journal(self, home: str) -> RollbackReport:
+        """Restore files from the most recent verified PublicationJournal without clobbering later user edits."""
+        key = str(Path(home).expanduser().resolve())
+        journal = self._journals.get(key)
+        if journal is None:
+            raise DbtError("No atomic AI publication journal is available for this project.")
+        report = journal.rollback()
+        if report.complete:
+            self._journals.pop(key, None)
+        return report
+
     def capture_before_ai(self, home: str, paths: list[str] | tuple[str, ...], *, prompt: str = "") -> None:
         if not paths:
             return
         if self.is_git_init_busy(home):
             raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
+        resolved = Path(home).expanduser().resolve()
+        try:
+            journal = PublicationJournal.capture(
+                resolved,
+                paths,
+                journal_dir=self._journal_dir,
+                prompt=prompt,
+            )
+        except (OverlayError, OSError) as exc:
+            raise DbtError(
+                f"Could not create atomic pre-write rollback journal; no project files were changed ({exc})."
+            ) from None
+        self._journals[str(resolved)] = journal
         mgr = self.manager_for(home)
         if mgr is None:
             if self._git_missing_error and not self._notified_missing_git:
                 self._notified_missing_git = True
                 msg = (
-                    "Git is not installed or not on PATH — install Git to enable "
-                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                    "Git is not installed or not on PATH — atomic pre-write rollback journal is active "
+                    "for AI edits. Install Git to enable inline diffs, Lineage tracking, and Branch Compare."
                 )
                 self.ide._set_status(msg)
-                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
+                self.ide.notify(msg, title="Git Not Found · Rollback Journal Active", severity="warning", timeout=8)
             return
         try:
             mgr.begin_ai_turn(paths, prompt=prompt)
-        except ShadowGitError:
-            pass
+        except ShadowGitError as exc:
+            self.ide._set_status(f"ShadowGit baseline unavailable ({exc}); atomic pre-write rollback journal is active.")
 
     def finish_ai_write(self, home: str, paths: list[str] | tuple[str, ...]) -> None:
         if not paths or self.is_git_init_busy(home):
             return
+        resolved_key = str(Path(home).expanduser().resolve())
+        journal = self._journals.get(resolved_key)
+        if journal is not None:
+            try:
+                journal.record_post_write(paths)
+            except (OverlayError, OSError):
+                pass
         mgr = self.manager_for(home)
         if mgr is None:
-            if self._git_missing_error and not self._notified_missing_git:
-                self._notified_missing_git = True
-                msg = (
-                    "Git is not installed or not on PATH — install Git to enable "
-                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
-                )
-                self.ide._set_status(msg)
-                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
         try:
             mgr.finish_ai_turn(paths)
         except ShadowGitError as exc:
-            self.ide._set_status(str(exc))
+            self.ide._set_status(f"ShadowGit update unavailable ({exc}); atomic rollback journal recorded post-write state.")
             self.sync_editor()
             return
         self._git_diff_dismissed.discard(str(mgr.workspace))

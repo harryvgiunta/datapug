@@ -9,7 +9,7 @@ from time import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
+from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
 from datapug.dbt_profiles import route_fingerprint

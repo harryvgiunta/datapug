@@ -1,13 +1,11 @@
 """Metadata-only attachments and revision-bound dbt regression proposals."""
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import re
 from collections.abc import Callable, Mapping
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from datapug.ai import client
 from datapug.dbt import DbtError, DbtProject
@@ -206,29 +204,18 @@ async def reviewed_answer(config, messages: list[dict], current: Callable[[], bo
     """One explicitly approved, tool-free request; never publish a partial reply."""
     secrets = client.credential_values(config)
     client.reject_credentials(messages, secrets)
-
-    async def no_tools(name, args):
-        raise client.AIError('Reviewed evidence does not allow tools.')
-
     if not current():
         raise client.AIError('Evidence or provider changed. Nothing was sent.')
-    try:
-        async with asyncio.timeout(config.timeout):
-            async with aclosing(client.run_turn(replace(config, max_attempts=1), messages, [], no_tools,
-                                                on_usage=on_usage)) as events:
-                size = 0
-                async for event in events:
-                    if not current():
-                        raise client.AIError('Evidence or provider changed. Response discarded.')
-                    if event.kind == 'text':
-                        size += len(event.text)
-                        if size > 65_536:
-                            raise client.AIError('Evidence reply exceeded the size limit.')
-    except TimeoutError:
-        raise client.AIError('Evidence request timed out; no proposal was produced.') from None
-    if not current() or messages[-1].get('role') != 'assistant':
-        raise client.AIError('No complete response for the current evidence.')
-    answer = messages[-1].get('content')
+    answer = await client.complete_once(
+        config,
+        messages,
+        max_response_chars=65_536,
+        on_usage=on_usage,
+        check_current=current,
+        oversized_message='Evidence reply exceeded the size limit.',
+        timeout_message='Evidence request timed out; no proposal was produced.',
+        stale_message='Evidence or provider changed. Response discarded.',
+    )
     if not isinstance(answer, str) or not 0 < len(answer) <= 65_536:
         raise client.AIError('No complete evidence reply.')
     client.reject_credentials(answer, secrets)

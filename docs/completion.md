@@ -71,8 +71,8 @@ The snapshot includes catalog names, columns, keys, indexes, partition links, ro
 
 ## AI completion
 
-1. Configure your OpenAI-compatible provider in [AI settings and permissions](ai.md). To request a proposal at the caret, press **F4** or **Ctrl+Shift+Space**. There is no automatic key import or hidden provider fallback.
-2. To request proposals automatically, opt in to **AI completion while typing** in AI settings. It waits 750 ms after a real edit, not a caret move, startup or page restore. Local suggestions do not wait for AI.
+1. Configure your OpenAI-compatible provider in [AI settings and permissions](ai.md). To request a proposal at the caret (in either the SQL editor or the function body editor), press **F4** or **Ctrl+Shift+Space**. There is no automatic key import or hidden provider fallback.
+2. To request proposals automatically, opt in to **AI completion while typing** under **Settings → AI: Assistance & Skills**. It waits 750 ms after a real edit, not a caret move, startup or page restore. Local suggestions do not wait for AI, and inline AI completion runs over DataPug's fast stateless utility transport so it stays responsive even while SQL queries are running or an OMP chat turn is active.
 3. Inspect the visible preview; use **Alt+Up/Down** to scroll, then the configured accept key (**Tab** by default) to apply an edit. Nothing applies automatically, even with automatic chat edits enabled. Accepting does not run SQL or save a function. Use chat for a larger replacement.
 
 **What leaves the editor:** A bounded window of current SQL and, if allowed, cached schema and signatures. **SQL literals can contain sensitive data.** Inline requests never read the database, call tools, attach separate row values, or send query history or unrelated pages. Disable schema sharing to omit schema context too.

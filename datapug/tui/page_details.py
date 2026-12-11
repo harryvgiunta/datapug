@@ -334,7 +334,7 @@ class PageDetails(Vertical):
         saved = {"title": page.get("title", ""), "description": page.get("description", "")}
         switched = self.page_id != page_id
         if switched:
-            self.cancel_generation()
+            self._cancel_foreground()
             self.page_id = page_id
             if page_id in self._bg_workers:
                 self._status("Documenting page with AI in background…")
@@ -354,6 +354,7 @@ class PageDetails(Vertical):
         fg_busy = self.worker is not None and active_id == self.page_id
         busy = bg_busy or fg_busy
         self.query_one("#page-details-generate", Button).disabled = busy
+        self.query_one("#page-details-cancel", Button).display = busy
         try:
             toolbar_btn = self.ide.query_one("#page-doc-ai", Button)
         except Exception:
@@ -415,7 +416,7 @@ class PageDetails(Vertical):
             self._fill(title, description)
             self.ide._flush_workspace()
             if target[3] != self.values():
-                self.ide.session.record_ai_accept(target[1], "utility", automatic=True)
+                self.ide.session.record_ai_accept(target[1], "utility", automatic=False)
             self._status("Details generated and saved; query unchanged." if not self.ide._autosave_error
                          else "Details generated but not saved; resolve the workspace save error.")
         except asyncio.CancelledError:
@@ -518,7 +519,7 @@ class PageDetails(Vertical):
                 self._fill(title, description)
                 self.ide._flush_workspace()
                 if initial_details != self.values():
-                    self.ide.session.record_ai_accept(source_key, "utility", automatic=True)
+                    self.ide.session.record_ai_accept(source_key, "utility", automatic=automatic)
                 message = ("Details generated and saved; query unchanged." if not self.ide._autosave_error
                            else "Details generated but not saved; resolve the workspace save error.")
                 self._status(message)
@@ -535,7 +536,7 @@ class PageDetails(Vertical):
                 self.ide._capture_workspace()
                 self.ide.save_workspace(pages=updated_pages, **self.ide._workspace_snapshot)
                 if live_details != {"title": title, "description": description}:
-                    self.ide.session.record_ai_accept(source_key, "utility", automatic=True)
+                    self.ide.session.record_ai_accept(source_key, "utility", automatic=automatic)
                 self.ide._refresh_pages()
                 if not automatic:
                     self.ide._set_status(f"Documented page in background: {title}")
@@ -563,12 +564,24 @@ class PageDetails(Vertical):
                 del self._bg_workers[page_id]
         self.sync_doc_button()
 
-    @on(Button.Pressed, "#page-details-cancel")
-    def cancel_generation(self) -> None:
+    def _cancel_foreground(self) -> None:
         if self.worker is not None:
             self.worker.cancel()
             self.worker = None
+
+    @on(Button.Pressed, "#page-details-cancel")
+    def cancel_generation(self) -> None:
+        cancelled = False
+        if self.worker is not None:
+            self.worker.cancel()
+            self.worker = None
+            cancelled = True
+        active_id = self.ide._document_identity or self.page_id
+        if active_id and active_id in self._bg_workers:
+            bg_worker, _ = self._bg_workers.pop(active_id)
+            bg_worker.cancel()
+            cancelled = True
         if self.is_mounted:
-            self.query_one("#page-details-cancel", Button).display = False
             self.sync_doc_button()
-            self._status("Generation cancelled; existing details kept.")
+            if cancelled:
+                self._status("Generation cancelled; existing details kept.")

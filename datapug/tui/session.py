@@ -62,8 +62,8 @@ from datapug.sql import (
     relation_parts, statement_ranges, statement_spans, validate_function,
 )
 from datapug.storage import (
-    AI_TOKEN_FIELDS, DEFAULT_QUERY_TIMEOUT, MemoryStore, SettingsStore, WorkspaceStore, empty_ai_usage,
-    no_saved_state, validate_query_timeout,
+    AI_EXECUTION_MODES, AI_TOKEN_FIELDS, DEFAULT_QUERY_TIMEOUT, MemoryStore, SettingsStore, WorkspaceStore,
+    empty_ai_usage, no_saved_state, validate_query_timeout,
 )
 from datapug.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
 
@@ -481,6 +481,7 @@ class Session:
         self.ai_provider_revision = 0
         self.ai_schema_permission_revision = 0
         self.ai_execution_permission_revision = 0
+        self.omp_transport_factory = None  # Test seam for deterministic OMP RPC harnesses.
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
         self._workspace = WorkspaceStore(self._memory.path.parent)
@@ -1089,9 +1090,198 @@ class Session:
         return self._settings.document["ai_allow_query_execution"]
 
     @property
+    def ai_dbt_hooks_authorized(self) -> bool:
+        """Explicit authorization for configured post-AI dbt hooks (independent of native SQL checks)."""
+        return self._settings.document["ai_dbt_hooks_authorized"]
+
+    @property
     def ai_post_hooks(self) -> tuple[str, ...]:
         """Ordered dbt commands to request after AI file publication; empty means save only."""
         return tuple(self._settings.document["ai_post_hooks"])
+
+    @property
+    def omp_bin(self) -> str:
+        """Configured OMP executable override (empty means DATAPUG_OMP_BIN or PATH)."""
+        return self._settings.document["omp_bin"]
+
+    @property
+    def ai_task_elapsed_seconds(self) -> int:
+        return self._settings.document["ai_task_elapsed_seconds"]
+
+    @property
+    def ai_sandbox_cpus(self) -> int:
+        return self._settings.document["ai_sandbox_cpus"]
+
+    @property
+    def ai_sandbox_memory_mb(self) -> int:
+        return self._settings.document["ai_sandbox_memory_mb"]
+
+    @property
+    def ai_sandbox_command_timeout(self) -> int:
+        return self._settings.document["ai_sandbox_command_timeout"]
+
+    def ai_execution_mode(self, source_key: str | None = None) -> str:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            mode = self.workspace["source_workspaces"].get(key, {}).get("ai_execution_mode", "overlay")
+            return mode if mode in AI_EXECUTION_MODES else "overlay"
+
+    def set_ai_execution_mode(self, mode: str, source_key: str | None = None) -> None:
+        if mode not in AI_EXECUTION_MODES:
+            raise ValueError("Choose overlay, sandbox, or trusted_host execution mode.")
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            prev = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if mode == "overlay":
+                state.pop("ai_execution_mode", None)
+            else:
+                state["ai_execution_mode"] = mode
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if prev is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = prev
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.ai_execution_permission_revision += 1
+
+    def ai_sandbox_network(self, source_key: str | None = None) -> bool:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            return self.workspace["source_workspaces"].get(key, {}).get("ai_sandbox_network") is True
+
+    def set_ai_sandbox_network(self, enabled: bool, source_key: str | None = None) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("Invalid sandbox network preference.")
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            prev = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if enabled:
+                state["ai_sandbox_network"] = True
+            else:
+                state.pop("ai_sandbox_network", None)
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if prev is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = prev
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.ai_execution_permission_revision += 1
+
+    def ai_additional_roots(self, source_key: str | None = None) -> tuple[str, ...]:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            raw = self.workspace["source_workspaces"].get(key, {}).get("ai_additional_roots", ())
+            return tuple(item for item in raw if isinstance(item, str) and item.strip())
+
+    def set_ai_additional_roots(self, roots: Sequence[str], source_key: str | None = None) -> None:
+        cleaned = list(dict.fromkeys(item.strip() for item in roots if isinstance(item, str) and item.strip()))
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            prev = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if cleaned:
+                state["ai_additional_roots"] = cleaned
+            else:
+                state.pop("ai_additional_roots", None)
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if prev is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = prev
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.ai_execution_permission_revision += 1
+
+    def ai_isolated_target(self, source_key: str | None = None) -> str:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            val = self.workspace["source_workspaces"].get(key, {}).get("ai_isolated_target", "")
+            return val if isinstance(val, str) else ""
+
+    def set_ai_isolated_target(self, target_name: str, source_key: str | None = None) -> None:
+        cleaned = target_name.strip()
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            prev = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if cleaned:
+                state["ai_isolated_target"] = cleaned
+            else:
+                state.pop("ai_isolated_target", None)
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if prev is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = prev
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.ai_execution_permission_revision += 1
+
+    def ai_dbt_target_grants(self, source_key: str | None = None) -> dict[str, tuple[str, ...]]:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            raw = self.workspace["source_workspaces"].get(key, {}).get("ai_dbt_target_grants", {})
+            if not isinstance(raw, dict):
+                return {}
+            return {k: tuple(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, list)}
+
+    def set_ai_dbt_target_grants(self, grants: Mapping[str, Sequence[str]], source_key: str | None = None) -> None:
+        normalized = {k: list(dict.fromkeys(v)) for k, v in grants.items() if k and v}
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            prev = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if normalized:
+                state["ai_dbt_target_grants"] = normalized
+            else:
+                state.pop("ai_dbt_target_grants", None)
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if prev is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = prev
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.ai_execution_permission_revision += 1
 
     @property
     def ai_completion(self) -> bool:
@@ -1174,11 +1364,19 @@ class Session:
     def _save_provider_settings(self, document: dict) -> None:
         before = (self.active_ai_provider, asdict(self.ai_config), self.ai_credentials_missing)
         shared = self.ai_allow_schema_refreshes
-        execution = self.ai_test_queries, self.ai_allow_query_execution, self.ai_post_hooks
+        execution = (
+            self.ai_test_queries, self.ai_allow_query_execution, self.ai_dbt_hooks_authorized,
+            self.ai_post_hooks, self.omp_bin, self.ai_task_elapsed_seconds,
+            self.ai_sandbox_cpus, self.ai_sandbox_memory_mb, self.ai_sandbox_command_timeout,
+        )
         self._settings.save(document)
         if shared != self.ai_allow_schema_refreshes:
             self.ai_schema_permission_revision += 1
-        if execution != (self.ai_test_queries, self.ai_allow_query_execution, self.ai_post_hooks):
+        if execution != (
+            self.ai_test_queries, self.ai_allow_query_execution, self.ai_dbt_hooks_authorized,
+            self.ai_post_hooks, self.omp_bin, self.ai_task_elapsed_seconds,
+            self.ai_sandbox_cpus, self.ai_sandbox_memory_mb, self.ai_sandbox_command_timeout,
+        ):
             self.ai_execution_permission_revision += 1
         self.ai_credentials_missing = self._settings.ai_credentials_missing
         self.ai_config = self.ai_provider_config(self.active_ai_provider) if self.active_ai_provider else AIConfig()
@@ -1249,9 +1447,15 @@ class Session:
         ai_allow_schema_refreshes: bool | None = None,
         ai_test_queries: bool | None = None,
         ai_allow_query_execution: bool | None = None,
+        ai_dbt_hooks_authorized: bool | None = None,
         ai_post_hooks: tuple[str, ...] | list[str] | EllipsisType = ...,
         ai_completion: bool | None = None,
         ai_auto_document_pages: bool | None = None,
+        omp_bin: str | None = None,
+        ai_task_elapsed_seconds: int | None = None,
+        ai_sandbox_cpus: int | None = None,
+        ai_sandbox_memory_mb: int | None = None,
+        ai_sandbox_command_timeout: int | None = None,
         pane_sizes: dict[str, int] | None = None,
         value_cache_enabled: bool | None = None,
         value_cache_limit: int | None = None,
@@ -1324,12 +1528,24 @@ class Session:
             document["ai_test_queries"] = ai_test_queries
         if ai_allow_query_execution is not None:
             document["ai_allow_query_execution"] = ai_allow_query_execution
+        if ai_dbt_hooks_authorized is not None:
+            document["ai_dbt_hooks_authorized"] = ai_dbt_hooks_authorized
         if ai_post_hooks is not ...:
             document["ai_post_hooks"] = ai_post_hooks
         if ai_completion is not None:
             document["ai_completion"] = ai_completion
         if ai_auto_document_pages is not None:
             document["ai_auto_document_pages"] = ai_auto_document_pages
+        if omp_bin is not None:
+            document["omp_bin"] = omp_bin
+        if ai_task_elapsed_seconds is not None:
+            document["ai_task_elapsed_seconds"] = ai_task_elapsed_seconds
+        if ai_sandbox_cpus is not None:
+            document["ai_sandbox_cpus"] = ai_sandbox_cpus
+        if ai_sandbox_memory_mb is not None:
+            document["ai_sandbox_memory_mb"] = ai_sandbox_memory_mb
+        if ai_sandbox_command_timeout is not None:
+            document["ai_sandbox_command_timeout"] = ai_sandbox_command_timeout
         if value_cache_enabled is not None:
             document["value_cache_enabled"] = value_cache_enabled
         if value_cache_limit is not None:

@@ -1,462 +1,191 @@
-"""Deterministic native SQL AI tools and editor safety boundaries."""
+"""Native PostgreSQL & Parquet AI authoring, HostToolBroker permission boundaries, and local functions."""
 from __future__ import annotations
 
 import asyncio
-import json
-import threading
-from dataclasses import replace
 from functools import wraps
-from types import SimpleNamespace
+import json
+from typing import Any
 
 import pytest
+from textual.widgets import Button, TextArea
 
-from datapug.ai import context as context_module
-from datapug.ai.client import AIConfig, AIError, AIEvent
-from datapug.ai.context import AIContext, AIProposal
-from datapug.ai.page_details import generate_details
-from datapug.sql import ColumnDef, FnDef
-from datapug.tui.ai import AIChat, AIChats, AITarget
+from datapug.ai.client import AIConfig
+from datapug.ai.host_tools import HostToolBroker
+from datapug.ai.overlay import WorkspaceOverlay
+from datapug.ai.sandbox import SandboxRunner
+from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
+from tests.omp_test_support import (
+    DEFAULT_TEST_AI,
+    ScriptedOmpTransport,
+    broker_call,
+    finish_chat,
+    install_omp,
+    script_steps,
+    send_chat,
+)
 
 
-def run_async(function):
-    @wraps(function)
-    def run(*args, **kwargs):
-        return asyncio.run(function(*args, **kwargs))
-    return run
+def run_async(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
-@pytest.fixture
-def session(parquet_source, tmp_path):
-    return Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "ai-state")
+@run_async
+async def test_host_broker_schema_sample_history_and_permission_boundaries(parquet_source, tmp_path):
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "broker-perms")
+    assert sess.run("SELECT label FROM data WHERE id = 1").ok
+
+    # Schema sharing off -> inspect_schema refused
+    sess.update_settings(ai_allow_schema_refreshes=False, ai_allow_sample_data=False)
+    refused_schema = await broker_call(sess, "inspect_schema", {})
+    assert "error" in refused_schema
+
+    # Schema sharing on -> tables visible, no row values leaked
+    sess.update_settings(ai_allow_schema_refreshes=True)
+    schema = await broker_call(sess, "inspect_schema", {"table": "data"})
+    assert schema["dialect"] == "duckdb"
+    assert [c["name"] for c in schema["tables"][0]["columns"]] == ["id", "label"]
+
+    # Sample off -> sample_table refused
+    refused_sample = await broker_call(sess, "sample_table", {"table": "data"})
+    assert "error" in refused_sample
+
+    # Sample on -> bounded unordered sample returned; invalid column rejected
+    sess.update_settings(ai_allow_sample_data=True)
+    sample = await broker_call(sess, "sample_table", {"table": "data", "columns": ["id", "label"], "limit": 2})
+    assert len(sample["rows"]) == 2
+    bad_col = await broker_call(sess, "sample_table", {"table": "data", "columns": ["nonexistent"]})
+    assert "error" in bad_col
+
+    # Profile table uses bounded sample only and stays non-exhaustive
+    profile = await broker_call(sess, "profile_table", {"table": "data", "columns": ["label"], "limit": 3})
+    assert profile["columns"]["label"]["sampled_rows"] <= 3
+    assert "non-exhaustive" in profile["note"].lower()
+
+    # Query history off by default -> refused; enabled -> returned
+    refused_hist = await broker_call(sess, "read_query_history", {})
+    assert "error" in refused_hist
+    sess.set_chat_history_access(True)
+    hist = await broker_call(sess, "read_query_history", {"query": "label"})
+    assert hist["history"] and "SELECT label FROM data" in hist["history"][0]["document"]
 
 
-def context_for(session, **kwargs):
-    return AIContext(session, session.active_id, "SELECT * FROM data", **kwargs)
+@run_async
+async def test_host_broker_validate_and_test_query_respect_readonly_and_sample_flags(parquet_source, tmp_path):
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "broker-sql")
+    sess.update_settings(ai_test_queries=True, ai_allow_query_execution=False, ai_allow_sample_data=False)
+
+    # Plan-only validation works without execution
+    planned = await broker_call(sess, "validate_sql", {"sql": "SELECT id, label FROM data"})
+    assert planned["valid"] is True and planned["prepared"] is True and planned["executed"] is False
+
+    # test_query refused while ai_allow_query_execution=False
+    refused = await broker_call(sess, "test_query", {"sql": "SELECT id FROM data"})
+    assert refused["executed"] is False
+
+    # Enable read-only execution without sample data -> counts & columns only, NO row values
+    sess.update_settings(ai_allow_query_execution=True, ai_allow_sample_data=False)
+    checked = await broker_call(sess, "test_query", {"sql": "SELECT id, label FROM data"})
+    assert checked["executed"] is True and checked["row_count"] > 0
+    assert "rows" not in checked
+
+    # Write statement refused by read-only engine guard
+    write_refused = await broker_call(sess, "test_query", {"sql": "CREATE TABLE illegal_write(x INT)"})
+    assert write_refused["executed"] is False
+
+    # Enable sample data -> bounded row preview included
+    sess.update_settings(ai_allow_sample_data=True)
+    with_rows = await broker_call(sess, "test_query", {"sql": "SELECT id, label FROM data ORDER BY id"})
+    assert with_rows["executed"] is True and with_rows["rows"][0][0] == 1
 
 
-async def tool(context, tool_name, **arguments):
-    return json.loads(await context.call_tool(tool_name, arguments))
+@run_async
+async def test_native_sql_staging_review_apply_never_executes_and_function_save_requires_approval(parquet_source, tmp_path):
+    save_reply_seen: dict[str, Any] = {}
+    approval_ready = asyncio.Event()
+
+    async def fn_turn(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get("id") or "")
+        await transport.call_host_tool("stage_function_draft", {
+            "name": "top_labels",
+            "parameters": ["lim:expression"],
+            "body": "SELECT id, label FROM data LIMIT @lim",
+            "description": "Top N records",
+            "arguments": "2",
+        })
+        approval_ready.set()
+        res = await transport.call_host_tool("request_save_function", {
+            "name": "top_labels",
+            "parameters": ["lim:expression"],
+            "body": "SELECT id, label FROM data LIMIT @lim",
+            "description": "Top N records",
+        })
+        save_reply_seen.update(res["data"])
+        await transport.emit_text("Function processed.")
+        await transport.finish_turn(pid, status="completed", settled=True)
+
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "fn-save")
+    sess.update_settings(ai_auto_accept=False)
+    install_omp(sess, fn_turn)
+    app = DataPugApp(sess)
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.action_ai()
+        await pilot.pause()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Save function top_labels")
+        app.ai_panel.action_send()
+        await asyncio.wait_for(approval_ready.wait(), 3)
+        chat = app.ai_panel.chat
+        assert chat is not None
+        async with asyncio.timeout(3):
+            while chat.ui_request is None or not chat.ui_request.approval:
+                await pilot.pause(0.02)
+        # Explicitly approve saving the function (index 1 = Save function)
+        app.ai_panel.query_one("#ai-question-options").highlighted = 1
+        app.ai_panel.action_answer_question()
+        await finish_chat(app, pilot)
+        assert save_reply_seen.get("saved") is True
+        assert "top_labels" in sess.fns
+        assert not sess.history  # Saving never executes SQL!
 
 
-def test_prompt_names_actual_native_source_and_sql_fences(session):
-    context = context_for(session)
-    prompt = context.system_prompt()
-    assert "PostgreSQL 18.7" in prompt
-    snapshot = json.loads(prompt.split("Editor snapshot (JSON data):\n", 1)[1])
-    assert snapshot["dialect"] == "duckdb"
-    assert snapshot["source_kind"] == "parquet"
-    assert snapshot["server_version"] == context.source.server_version
-    assert context.read_proposal("An explanation.\n```text\nSELECT 1\n```") is None
-    proposal = context.read_proposal("```sql\nSELECT * FROM data\n```")
-    assert proposal.body == "SELECT * FROM data"
-    assert context.validate_replacement(proposal) is None
-    with pytest.raises(ValueError, match="incomplete"):
-        context.read_proposal("```sql\nSELECT 1")
-
-
-def test_multiple_sql_pages_and_function_metadata(session):
-    context = context_for(session)
-    proposal = context.read_proposal(
-        '```sql\nSELECT id FROM data\n```\n'
-        '```sql\nSELECT label FROM data\n```\n'
-        '```json\n{"kind":"queries","titles":["IDs","Labels"]}\n```'
+@run_async
+async def test_auto_accept_applies_query_only_never_executes_or_saves_function(parquet_source, tmp_path):
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "auto-accept")
+    sess.update_settings(ai_auto_accept=True, ai_test_queries=False)
+    install_omp(
+        sess,
+        script_steps([("stage_sql_page", {"sql": "SELECT id, label FROM data ORDER BY id"})], reply="Updated query."),
     )
-    assert [query.title for query in proposal.queries] == ["IDs", "Labels"]
-    assert context.validate_replacement(proposal) is None
-    with pytest.raises(ValueError, match="matching titles"):
-        context.read_proposal("```sql\nSELECT 1\n```\n```sql\nSELECT 2\n```")
-    with pytest.raises(ValueError, match="fences are incomplete"):
-        context.read_proposal(
-            '```sql\nSELECT 1\n```\n```sql\nSELECT 2\n'
-            '```json\n{"kind":"queries","titles":["One","Two"]}\n```'
-        )
-    with pytest.raises(ValueError, match="nonempty"):
-        context.read_proposal('```sql\nSELECT 1\n```\n```sql\n\n```\n'
-                              '```json\n{"kind":"queries","titles":["One","Two"]}\n```')
-    function = context.read_proposal(
-        '```sql\nSELECT * FROM data WHERE id = @n\n```\n'
-        '```json\n{"kind":"function","original_name":null,"name":"by_id",'
-        '"description":"One ID","parameters":["n"],"arguments":"1"}\n```'
-    )
-    assert function.function.params == ("n",)
-    assert context.validate_replacement(function) is None
+    app = DataPugApp(sess)
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.editor.load_text("SELECT 1")
+        await send_chat(app, pilot, "Order by id")
+        assert app.editor.text == "SELECT id, label FROM data ORDER BY id"
+        assert not sess.history
 
 
 @run_async
-async def test_offline_validation_is_honest_and_never_executes(session, monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Offline validation must not execute SQL")
+async def test_credential_echo_in_omp_output_or_tool_result_is_blocked(parquet_source, tmp_path):
+    secret = "super-secret-omp-token-999"
+    cfg = AIConfig("https://provider.invalid/v1", "test-model", secret)
 
-    monkeypatch.setattr(context_module, "execute_sql", forbidden)
-    context = context_for(session)
-    result = await tool(context, "validate_sql", text="SELECT missing FROM nonexistent")
-    assert result["valid"] is True
-    assert result["scope"] == "lexical/template-only"
-    result = await tool(context, "validate_sql", text="SELECT 'unterminated")
-    assert result["valid"] is False
-    result = await tool(context, "validate_sql", text="SELECT @n AS n", parameters=["n"])
-    assert result["valid"] is True
-    assert (await tool(context, "validate_sql", text="SELECT @missing", parameters=[]))["valid"] is False
+    async def leaky_turn(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get("id") or "")
+        await transport.emit_text(f"Leaked: {secret}")
+        await transport.finish_turn(pid, status="completed", settled=True)
 
-
-@run_async
-async def test_sample_and_execution_permissions_default_off(session):
-    assert session.ai_allow_sample_data is False
-    assert session.ai_test_queries is True
-    assert session.ai_allow_query_execution is False
-    context = context_for(session)
-    tools = {item["function"]["name"] for item in context.tools}
-    assert "sample_rows" not in tools
-    assert "test_query" not in tools
-    assert "disabled" in (await tool(context, "sample_rows", table="data"))["error"]
-    result = await tool(context, "test_query", text="SELECT * FROM data")
-    assert result["executed"] is False
-    assert "disabled" in result["error"]
-
-
-@run_async
-async def test_history_consent_pins_workspace_and_revokes_outstanding_grants(session, tmp_path):
-    assert session.run("SELECT 'history_marker'").ok
-    session.update_settings(ai_allow_sample_data=True)
-    off = context_for(session)
-    assert "query_history" not in {item["function"]["name"] for item in off.tools}
-    assert "disabled" in (await tool(off, "query_history"))["error"]
-    session.set_chat_history_access(True)
-    assert "error" in await tool(off, "query_history")  # No retroactive grant.
-    session.update_settings(ai_allow_sample_data=False)
-    on = context_for(session)
-    assert "query_history" in {item["function"]["name"] for item in on.tools}
-    assert "sample_rows" not in {item["function"]["name"] for item in on.tools}
-    assert Session(session.sources, data_dir=tmp_path / "ai-state").chat_history_grant(on.source_key) is not None
-    receipt = await on.call_tool("query_history", {})
-    assert json.loads(receipt)["history"][0]["document"] == "SELECT 'history_marker'"
-    other = replace(session.source, id="other", workspace_key="other-workspace")
-    session.sources[other.id] = other
-    with session.target_source(other.id):
-        assert session.chat_history_grant() is None
-        assert "error" in await tool(context_for(session), "query_history")
-    session.set_chat_history_access(False)
-    with pytest.raises(AIError, match="new chat"):
-        context_for(session).guard_result("query_history", receipt)  # Saved exchange.
-    session.set_chat_history_access(True)
-    with pytest.raises(AIError, match="new chat"):
-        on.ensure_request_grants()
-    assert on.replacement_guard(AIProposal("SELECT 1"))
-    assert "error" in await tool(on, "query_history")
-    assert "history" in await tool(context_for(session), "query_history")
-
-
-@run_async
-async def test_metadata_is_cached_native_columns(session, monkeypatch):
-    session.update_settings(ai_allow_schema_refreshes=True)
-    context = context_for(session)
-    monkeypatch.setattr(context_module, "execute_sql", lambda *a, **kw: pytest.fail("metadata executed SQL"))
-    result = await tool(context, "schema", table="data")
-    assert result["dialect"] == "duckdb"
-    assert result["server_version"] == context.source.server_version
-    assert [col["name"] for col in result["tables"][0]["columns"]] == ["id", "label"]
-    assert "capabilities" not in result
-    assert (await tool(context, "schema", query="not_a_column"))["tables"] == []
-
-
-@run_async
-async def test_schema_discovery_stays_compact_and_finds_named_tables_past_inventory(session):
-    session.update_settings(ai_allow_schema_refreshes=True)
-    context = context_for(session)
-    wide = tuple(ColumnDef(f"unrelated_{n}", "character varying") for n in range(200))
-    target = '"reporting"."Interview Changes"'
-    context.source.datasets = {
-        **{f'"legacy"."wide_{n}"': {"columns": wide, "doc": "irrelevant prose" * 100} for n in range(50)},
-        '"other"."counts"': {"columns": (ColumnDef("interview_id", "text"),)},
-        target: {"columns": (*wide, ColumnDef("interview_event_id", "bigint", values=("never-share",)))},
-    }
-    inventory = await context.call_tool("schema", {})
-    packet = json.loads(inventory)
-    assert len(inventory.encode()) < 4096 and "unrelated_" not in inventory and "irrelevant prose" not in inventory
-    assert len(packet["tables"]) == packet["next_offset"] == 40
-    assert all(table["column_count"] == 200 for table in packet["tables"])
-    assert target not in {table["name"] for table in packet["tables"]}
-
-    second = await tool(context, "schema", offset=packet["next_offset"])
-    assert second["tables"][-1]["name"] == target and second["next_offset"] is None
-    found = await tool(context, "schema", query="INTERVIEW")
-    assert [table["name"] for table in found["tables"]] == [target, '"other"."counts"']
-    exact = await tool(context, "schema", table=target)
-    assert exact["tables"][0]["column_count"] == 201 and exact["next_offset"] == 100
-    filtered = await tool(context, "schema", table=target, query="EVENT_ID")
-    assert filtered["tables"][0]["columns"] == [{"name": "interview_event_id", "type": "bigint"}]
-    assert filtered["next_offset"] is None and "never-share" not in str(filtered)
-
-
-@run_async
-async def test_schema_pages_by_utf8_size_without_splitting_records(session):
-    session.update_settings(ai_allow_schema_refreshes=True)
-    context = context_for(session)
-    columns = tuple(ColumnDef(f"col_{n}", "type_" + "中" * 950) for n in range(5))
-    huge = ColumnDef("oversized", "界" * 12_000)
-    context.source.datasets["data"] = {"columns": (huge, *columns)}
-    first_raw = await context.call_tool("schema", {"table": "data"})
-    first = json.loads(first_raw)
-    assert len(first_raw.encode()) < 13_000
-    assert first["oversized_records_omitted"] == 1 and first["next_offset"] == 5
-    second = await tool(context, "schema", table="data", offset=first["next_offset"])
-    shown = first["tables"][0]["columns"] + second["tables"][0]["columns"]
-    assert shown == [{"name": col.name, "type": col.type} for col in columns]
-    assert second["next_offset"] is None
-
-
-@run_async
-async def test_readonly_checks_withhold_values_and_never_change_history(session):
-    session.update_settings(ai_allow_query_execution=True, ai=replace(session.ai_config, sample_rows=2))
-    context = context_for(session)
-    before = list(session.history_for(context.source_key))
-    result = await tool(context, "test_query", text="SELECT * FROM data ORDER BY id")
-    assert result["executed"] is True
-    assert result["row_count"] == 2
-    assert result["has_rows"] is True
-    assert "rows" not in result
-    assert "Row values withheld" in result["note"]
-    assert session.history_for(context.source_key) == before
-    assert "rows" not in context.query_checks["SELECT * FROM data ORDER BY id"]
-    assert (await tool(context, "test_query", text="SELECT 1; SELECT 2"))["executed"] is False
-    assert (await tool(context, "test_query", text="CREATE TABLE forbidden(id INTEGER)"))["executed"] is False
-    assert "forbidden" not in context.source.datasets
-    empty = await tool(context, "test_query", text="SELECT * FROM data WHERE id < 0")
-    assert empty["executed"] is True
-    assert empty["has_rows"] is False
-
-
-@run_async
-async def test_samples_are_projected_bounded_and_revocable(session):
-    session.update_settings(ai_allow_sample_data=True, ai=replace(session.ai_config, sample_rows=2))
-    context = context_for(session)
-    result = await tool(context, "sample_rows", table="data", columns=["label"], limit=1)
-    assert result["columns"] == ["label"]
-    assert len(result["rows"]) == 1
-    assert all(len(row) == 1 for row in result["rows"])
-    assert "error" in await tool(context, "sample_rows", table="data", columns=["missing"])
-    assert "error" in await tool(context, "sample_rows", table="data", limit=3)
-    assert "error" in await tool(context, "sample_rows", table="data", columns=["id", "id"])
-    session.update_settings(ai_allow_sample_data=False)
-    assert "disabled" in (await tool(context, "sample_rows", table="data"))["error"]
-
-
-@run_async
-async def test_authorized_function_save_is_guarded_and_offline(session, monkeypatch):
-    monkeypatch.setattr(context_module, "execute_sql", lambda *a, **kw: pytest.fail("save executed SQL"))
-    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
-    args = dict(name="by_id", original_name=None, description="Filter by ID",
-                parameters=["n"], body="SELECT * FROM data WHERE id = @n")
-    result = await tool(context, "save_function", **args)
-    assert result == {"saved": True, "name": "by_id"}
-    assert session.functions_for()["by_id"] == context.saved_functions["by_id"]
-    assert context.document == "SELECT * FROM data"
-    edited = {**args, "original_name": "by_id", "body": "SELECT id FROM data WHERE id = @n"}
-    assert not (await tool(context, "save_function", **edited))["saved"]  # One successful save per turn.
-    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
-    assert not (await tool(context, "save_function", **{**args, "name": "other"}))["saved"]
-    assert (await tool(context, "save_function", **edited))["saved"] is True
-    context = context_for(session, save_guard=lambda: None, user_request="Save function by_id")
-    session.save_fn("by_id", "n", "SELECT label FROM data WHERE id = @n", "Manual change")
-    assert (await tool(context, "save_function", **edited))["saved"] is False
-    blocked = context_for(session, save_guard=lambda: "The editor target changed.", user_request="Save function other")
-    assert (await tool(blocked, "save_function", **{**args, "name": "other"}))["saved"] is False
-    assert "other" not in session.functions_for()
-    unavailable = context_for(session)
-    assert (await tool(unavailable, "save_function", **args))["saved"] is False
-
-
-@pytest.mark.parametrize("prompt", ["Review my function", "Preview an edit to my_function, don't save it",
-                                    "Save function my_function\nonly as an example", "Do not save function my_function"])
-@run_async
-async def test_preview_cannot_save_even_with_a_current_target(session, tmp_path, prompt):
-    original = session.save_fn("my_function", "", "SELECT 1", "Original")
-    context = context_for(session, save_guard=lambda: None, user_request=prompt)
-    assert all(item["function"]["name"] != "save_function" for item in context.tools)
-    result = await tool(context, "save_function", name=original.name, original_name=original.name,
-                        parameters=[], body="SELECT 2", description="Replacement")
-    assert not result["saved"] and not context.saved_functions
-    restored = Session(session.sources, data_dir=tmp_path / "ai-state")
-    assert restored.functions_for()[original.name] == original
-
-
-def test_frozen_definition_and_source_guards(session):
-    saved = session.save_fn("by_id", "n", "SELECT * FROM data WHERE id = @n", "Saved")
-    context = context_for(session)
-    with pytest.raises(TypeError):
-        context._functions["other"] = saved
-    candidate = AIProposal(saved.body, saved, original_name="by_id")
-    session.save_fn("by_id", "n", "SELECT id FROM data WHERE id = @n", "Changed")
-    assert "changed" in context.replacement_guard(candidate)
-    source = context.source
-    session.sources[source.id] = replace(source)
-    assert "source changed" in context.replacement_guard(AIProposal("SELECT 1")).lower()
-
-
-@run_async
-async def test_questions_validate_before_callback_and_resume(session):
-    received = []
-
-    async def answer(question):
-        received.append(question)
-        return "Use all rows"
-
-    context = context_for(session, ask_user=answer)
-    result = await tool(context, "ask_user", question="Which rows?",
-                        options=[{"label": "All"}, {"label": "Recent"}], recommended=0)
-    assert result == {"answer": "Use all rows"}
-    assert received[0].recommended == 0
-    assert "error" in await tool(context, "ask_user", question="Which rows?",
-                                 options=[{"label": "All"}, {"label": "Other"}])
-    assert len(received) == 1
-
-
-@run_async
-async def test_eager_immediate_context_tools_release_lane_before_next_call(session):
-    session.update_settings(ai_allow_schema_refreshes=True)
-    session.set_chat_history_access(True)
-    context = context_for(session)
-    manager = AIChats(SimpleNamespace(screen_stack=[]), session)
-    chat = AIChat("chat", "target", provider_snapshot=(session.ai_provider_revision, session.ai_config))
-    loop = asyncio.get_running_loop()
-    factory = loop.get_task_factory()
-    loop.set_task_factory(asyncio.eager_task_factory)
-    try:
-        for name, args, key in (("schema", {}, "tables"), ("schema", {"table": "data"}, "tables"),
-                                ("functions", {}, "functions"), ("query_history", {}, "history")):
-            result = json.loads(await manager._call_tool(chat, context, name, args, 0))
-            assert key in result, result
-            assert not session.busy and not manager.context_tasks
-    finally:
-        loop.set_task_factory(factory)
-
-
-@run_async
-async def test_cancelled_turn_holds_shared_lane_until_read_finishes(session, monkeypatch):
-    session.update_settings(ai_allow_query_execution=True)
-    context = context_for(session)
-    manager = AIChats(SimpleNamespace(), session)
-    chat = AIChat("chat", "target", provider_snapshot=(session.ai_provider_revision, session.ai_config))
-    entered = asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-    observed = {}
-
-    def execute(source, sql, **options):
-        observed.update(options)
-        loop.call_soon_threadsafe(entered.set)
-        release.wait(5)
-        return {"rows": [[1]], "columns": ["id"]}
-
-    monkeypatch.setattr(context_module, "execute_sql", execute)
-    waiter = asyncio.create_task(manager._call_tool(chat, context, "test_query", {"text": "SELECT id FROM data"}, 0))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        waiter.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
-        assert session.busy == "AI context lookup running"
-        assert len(manager.context_tasks) == 1
-        blocked = json.loads(await manager._call_tool(chat, context, "schema", {}, 0))
-        assert "try again" in blocked["error"]
-        assert observed["readonly"] is True
-        assert observed["max_rows"] == context.sample_rows
-        assert observed["timeout"] <= 30
-    finally:
-        release.set()
-        await asyncio.gather(*manager.context_tasks)
-    assert session.busy == ""
-    assert not manager.context_tasks
-
-
-@run_async
-async def test_sample_permission_revoked_during_read_discards_data(session, monkeypatch):
-    session.update_settings(ai_allow_sample_data=True)
-    context = context_for(session)
-    entered = asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-
-    def sample(*args):
-        loop.call_soon_threadsafe(entered.set)
-        release.wait(5)
-        return {"rows": [["private"]], "columns": ["label"]}
-
-    monkeypatch.setattr(context_module, "sample_rows", sample)
-    task = asyncio.create_task(context.call_tool("sample_rows", {"table": "data"}))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        session.update_settings(ai_allow_sample_data=False)
-    finally:
-        release.set()
-    result = await task
-    assert "private" not in result
-    assert "disabled" in json.loads(result)["error"]
-
-
-@run_async
-async def test_page_details_preserves_sql_and_disables_tools(monkeypatch):
-    from datapug.ai import page_details
-
-    async def run_turn(config, messages, tools, callback, *, on_usage=None):
-        assert tools == []
-        assert json.loads(messages[1]["content"])["document"] == "SELECT id FROM data"
-        messages.append({"role": "assistant", "content": json.dumps({"title": "IDs", "description": "Select IDs."})})
-        yield AIEvent("text", "")
-
-    monkeypatch.setattr(page_details.client, "run_turn", run_turn)
-    assert await generate_details(AIConfig(), "SELECT id FROM data") == ("IDs", "Select IDs.")
-
-
-def test_apply_guards_target_lane_and_automatic_function_saves(session, monkeypatch):
-    context = context_for(session)
-    target = AITarget((session.source_key(), "page"), session.active_id, context.document)
-    screen = object()
-    manager = AIChats(SimpleNamespace(screen_stack=[], screen=screen), session)
-    chat = AIChat("chat", target.key, target=target, context=context,
-                  proposal=AIProposal("SELECT id FROM data"),
-                  provider_snapshot=(session.ai_provider_revision, session.ai_config))
-    manager.chats[chat.id] = chat
-    applied = []
-    panel = SimpleNamespace(snapshot=lambda: target, apply_document=applied.append, chat_id=chat.id,
-                            screen=screen, display=True, is_on_screen=True)
-    monkeypatch.setattr(context_module, "execute_sql", lambda *a, **kw: pytest.fail("Apply executed SQL"))
-    stale = replace(target, document="SELECT label FROM data")
-    panel.snapshot = lambda: stale
-    assert manager.apply(chat, panel) is False
-    panel.snapshot = lambda: target
-    session.busy = "Another query running"
-    assert manager.apply(chat, panel) is False
-    session.busy = ""
-    assert not applied
-    assert manager.apply(chat, panel, automatic=True) is True
-    assert applied[0].body == "SELECT id FROM data"
-    assert chat.proposal is None
-    function = FnDef("saved", body="SELECT 1 AS value")
-    chat.proposal = AIProposal(function.body, function)
-    assert manager.apply(chat, panel, automatic=True) is False
-    assert "saved" not in session.functions_for()
-
-
-def test_postgres_prompt_includes_actual_server_version(session):
-    source = session.sources[session.active_id]
-    session.sources[source.id] = replace(source, kind="postgres-live", dialect="postgres", server_version="18.7")
-    prompt = context_for(session).system_prompt()
-    snapshot = json.loads(prompt.split("Editor snapshot (JSON data):\n", 1)[1])
-    assert snapshot["server_version"] == "18.7"
-    assert snapshot["dialect"] == "postgres"
-
-
-@run_async
-async def test_driver_error_text_is_never_sent_to_provider(session, monkeypatch):
-    session.update_settings(ai_allow_query_execution=True)
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("password=private-password api-key=private-key")
-
-    monkeypatch.setattr(context_module, "execute_sql", fail)
-    result = await context_for(session).call_tool("test_query", {"text": "SELECT id FROM data"})
-    assert json.loads(result)["executed"] is False
-    assert "private-password" not in result
-    assert "private-key" not in result
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "secret-guard")
+    install_omp(sess, leaky_turn, config=cfg)
+    app = DataPugApp(sess)
+    async with app.run_test(size=(140, 50)) as pilot:
+        await send_chat(app, pilot, "Answer safely")
+        chat = app.ai_panel.chat
+        assert chat is not None
+        assert chat.status == "error"
+        assert secret not in chat.transcript
+        assert secret not in chat.status_text
+        assert chat.proposal is None

@@ -28,7 +28,7 @@ from tests.test_dbt_run import _artifacts, _event
 from tests.test_dbt_workspace import tree_node
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.test_native_tui import async_test
-from tests.test_problem_ai_fix import finish, transport
+from tests.omp_test_support import finish_chat as finish, install_omp, script_steps
 from tests.test_shadow_git import _snapshot_real_git
 from tests.test_sqlite_project_schema import settle_catalog
 
@@ -323,10 +323,11 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         "from {{ source('raw', 'orders') }}\n"
     )
 
-    async def respond(body):
-        return stream_response(completed(f"```sql\n{ai_sql}```"))
-
-    transport(monkeypatch, respond)
+    install_omp(
+        app.session,
+        script_steps([("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})], reply="Updated stg_orders."),
+        config=None,
+    )
     async with app.run_test(size=(155, 50)) as pilot:
         await settle_catalog(app, pilot)
         app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
