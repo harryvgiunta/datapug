@@ -214,10 +214,10 @@ def _settings(value: object) -> dict:
         "ai_providers": [],
         "ai_active_provider": "",
         "omp_bin": "",
-        "ai_task_elapsed_seconds": 900,
-        "ai_sandbox_cpus": 2,
-        "ai_sandbox_memory_mb": 2048,
-        "ai_sandbox_command_timeout": 120,
+        "ai_task_elapsed_seconds": 14_400,
+        "ai_sandbox_cpus": 4,
+        "ai_sandbox_memory_mb": 4096,
+        "ai_sandbox_command_timeout": 600,
     }
     if not isinstance(value, dict) or not value.keys() <= defaults.keys():
         raise ValueError("invalid settings fields")
@@ -248,8 +248,10 @@ def _settings(value: object) -> dict:
     _text(document["omp_bin"], "omp_bin")
     if len(document["omp_bin"]) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in document["omp_bin"]):
         raise ValueError("OMP binary path must be at most 4096 printable characters.")
+    task_elapsed = document["ai_task_elapsed_seconds"]
+    if type(task_elapsed) is not int or (task_elapsed != 0 and not 60 <= task_elapsed <= 86400):
+        raise ValueError("AI task elapsed ceiling (seconds) must be 0 (unlimited) or an integer between 60 and 86400.")
     for field, minimum, maximum, label in (
-        ("ai_task_elapsed_seconds", 60, 86400, "AI task elapsed ceiling (seconds)"),
         ("ai_sandbox_cpus", 1, 64, "AI sandbox CPUs"),
         ("ai_sandbox_memory_mb", 256, 65536, "AI sandbox memory (MiB)"),
         ("ai_sandbox_command_timeout", 5, 3600, "AI sandbox command timeout (seconds)"),

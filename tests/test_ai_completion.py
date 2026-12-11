@@ -11,7 +11,7 @@ import pytest
 
 from datapug.ai import client
 from datapug.ai.client import AIConfig, AIError
-from datapug.ai.sql_completion import AICompletion, CompletionRequest, complete_sql
+from datapug.ai.sql_completion import AICompletion, CompletionRequest, MAX_INSERT_CHARS, complete_sql
 from datapug.sql import ColumnDef, FnDef, SchemaContext, TableDef
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, delta, event, stream_response
@@ -101,7 +101,7 @@ async def test_schema_permission_does_not_send_hidden_names(request_context, pro
     '{"suggestions":[{"insert":"label","cursor_back":NaN}]}',
     '{"suggestions":[{"insert":"   "}]}',
     json.dumps({'suggestions':[{'insert':'x'}]*4}),
-    json.dumps({'suggestions':[{'insert':'x'*2049}]}),
+    pytest.param(json.dumps({'suggestions':[{'insert':'x'*(MAX_INSERT_CHARS + 1)}]}), id='oversized-insert'),
 ])
 @run_async
 async def test_invalid_completion_never_returns_a_partial_edit(request_context, provider, answer):

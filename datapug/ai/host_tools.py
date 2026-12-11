@@ -38,9 +38,9 @@ from .omp_rpc import HostToolResult, HostToolSpec
 from .overlay import OverlayError, StagedFunctionDraft, WorkspaceOverlay
 from .sandbox import SandboxRunner
 
-SCHEMA_PAGE_LIMIT = 24_000
-MAX_RESULT_CHARS = 128_000
-MAX_QUERY_CHARS = 64_000
+SCHEMA_PAGE_LIMIT = 262_144
+MAX_RESULT_CHARS = 1_048_576
+MAX_QUERY_CHARS = 524_288
 
 DbtRunnerCallback = Callable[[str, str, str], Awaitable[dict[str, Any]]]
 SaveFunctionApprover = Callable[[StagedFunctionDraft], Awaitable[tuple[bool, str]]]
@@ -146,7 +146,7 @@ class HostToolBroker:
                         "type": "object",
                         "properties": {
                             "prefix": {"type": "string"},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
                         },
                     },
                 ),
@@ -158,7 +158,7 @@ class HostToolBroker:
                         "properties": {
                             "path": {"type": "string"},
                             "offset": {"type": "integer", "minimum": 0},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 64000},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 1000000},
                         },
                         "required": ["path"],
                     },
@@ -172,7 +172,7 @@ class HostToolBroker:
                             "query": {"type": "string"},
                             "regex": {"type": "boolean"},
                             "glob": {"type": "string"},
-                            "max_matches": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "max_matches": {"type": "integer", "minimum": 1, "maximum": 2000},
                         },
                         "required": ["query"],
                     },
@@ -331,8 +331,8 @@ class HostToolBroker:
                         "type": "object",
                         "properties": {
                             "table": {"type": "string"},
-                            "columns": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "columns": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                         },
                         "required": ["table"],
                     },
@@ -344,15 +344,15 @@ class HostToolBroker:
                         "type": "object",
                         "properties": {
                             "table": {"type": "string"},
-                            "columns": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "columns": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                         },
                         "required": ["table", "columns"],
                     },
                 ),
                 HostToolSpec(
                     "read_query_history",
-                    "Read up to 10 recent queries from this source workspace (requires per-workspace Allow Query History permission).",
+                    "Read up to 50 recent queries from this source workspace (requires per-workspace Allow Query History permission).",
                     {
                         "type": "object",
                         "properties": {"query": {"type": "string"}},
@@ -402,7 +402,7 @@ class HostToolBroker:
                         "type": "object",
                         "properties": {
                             "command": {"type": "string"},
-                            "timeout": {"type": "integer", "minimum": 1, "maximum": 600},
+                            "timeout": {"type": "integer", "minimum": 1, "maximum": 3600},
                         },
                         "required": ["command"],
                     },
@@ -466,18 +466,18 @@ class HostToolBroker:
     async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         # Overlay file tools
         if name == "list_files":
-            files = self.overlay.list_files(str(args.get("prefix") or ""), limit=int(args.get("limit") or 200))
+            files = self.overlay.list_files(str(args.get("prefix") or ""), limit=int(args.get("limit") or 2000))
             return {"files": files, "count": len(files)}
         if name == "read_file":
             return self.overlay.read_file(
-                str(args["path"]), offset=int(args.get("offset") or 0), limit=int(args.get("limit") or 32_000)
+                str(args["path"]), offset=int(args.get("offset") or 0), limit=int(args.get("limit") or 262_144)
             )
         if name == "search_files":
             matches = self.overlay.search_files(
                 str(args["query"]),
                 regex=bool(args.get("regex", False)),
                 glob=str(args.get("glob") or ""),
-                max_matches=int(args.get("max_matches") or 50),
+                max_matches=int(args.get("max_matches") or 500),
             )
             return {"matches": matches, "count": len(matches)}
         if name == "write_file":
@@ -610,7 +610,7 @@ class HostToolBroker:
             matches = (e for e in self.session.history_for(self.source_key) if q in e.doc.casefold())
             return {
                 "source": self.source.id,
-                "history": [{"document": e.doc[:6000], "rows": e.rows, "at": e.at} for e in islice(matches, 10)],
+                "history": [{"document": e.doc[:24_000], "rows": e.rows, "at": e.at} for e in islice(matches, 50)],
             }
         if name == "run_dbt":
             assert self._dbt_runner is not None
@@ -741,7 +741,7 @@ class HostToolBroker:
 
     async def _check_query(self, sql: str, *, execute: bool) -> dict[str, Any]:
         if not sql.strip() or len(sql) > MAX_QUERY_CHARS:
-            return {"executed": False, "error": "Supply one query of at most 64,000 characters."}
+            return {"executed": False, "error": f"Supply one query of at most {MAX_QUERY_CHARS:,} characters."}
         if self.source.con is None:
             return {"executed": False, "error": "Source is disconnected; reconnect it first."}
         if transaction_open(self.source):
@@ -752,7 +752,7 @@ class HostToolBroker:
         if len(doc.statements) != 1:
             return {"executed": False, "error": "Test one read-only statement at a time."}
         limit = int(self.session.ai_config.sample_rows)
-        timeout = min(float(self.session.ai_config.timeout), 30.0)
+        timeout = min(float(self.session.ai_config.timeout), 300.0)
         stmt = doc.statements[0]
         try:
             if not execute:
@@ -777,11 +777,11 @@ class HostToolBroker:
             "row_count": len(rows),
             "has_rows": bool(rows),
             "limit": limit,
-            "columns": raw["columns"][:20],
+            "columns": raw["columns"][:500],
             "note": "Bounded read-only execution check (not a total row count).",
         }
         if self.session.ai_allow_sample_data:
-            res["rows"] = [[v[:500] if isinstance(v, str) else v for v in row[:20]] for row in rows]
+            res["rows"] = [[v[:4000] if isinstance(v, str) else v for v in row[:500]] for row in rows]
         else:
             res["note"] += " Row values withheld: Allow Sample Data is off."
         self.query_checks[sql] = {k: v for k, v in res.items() if k not in {"rows", "columns"}}
@@ -791,7 +791,7 @@ class HostToolBroker:
         if self.source.dialect != "postgres":
             return {"explained": False, "error": "explain_query is only available on PostgreSQL sources."}
         if not sql.strip() or len(sql) > MAX_QUERY_CHARS:
-            return {"explained": False, "error": "Supply one query of at most 64,000 characters."}
+            return {"explained": False, "error": f"Supply one query of at most {MAX_QUERY_CHARS:,} characters."}
         if self.source.con is None:
             return {"explained": False, "error": "Source is disconnected."}
         if transaction_open(self.source):
@@ -801,7 +801,7 @@ class HostToolBroker:
             return {"explained": False, "error": f"line {doc.errors[0].line}: {doc.errors[0].message}"}
         if len(doc.statements) != 1:
             return {"explained": False, "error": "Explain one read-only query at a time."}
-        timeout = min(float(self.session.ai_config.timeout), 30.0)
+        timeout = min(float(self.session.ai_config.timeout), 300.0)
         stmt = doc.statements[0]
         try:
             result = await self._run_db_shielded(lambda: explain_sql(self.source, stmt, timeout=timeout))
@@ -833,22 +833,22 @@ class HostToolBroker:
         if entry is None:
             return {"error": f"Table '{table}' is not registered in this source."}
         registered = [c.name for c in entry["columns"]]
-        cols = registered[:20] if projection is None else list(projection)
+        cols = registered[:500] if projection is None else list(projection)
         if any(c not in registered for c in cols):
             return {"error": "Projection columns must be exact registered column names."}
-        capped = max(1, min(int(limit), int(self.session.ai_config.sample_rows), 100))
+        capped = max(1, min(int(limit), int(self.session.ai_config.sample_rows), 1000))
         raw = await self._run_db_shielded(lambda: sample_rows(self.source, table, cols, capped))
         if not self.session.ai_allow_sample_data or not self.session.ai_allow_schema_refreshes:
             return {"error": "Sample or schema permission was revoked while reading."}
         return {
             "table": table,
             "columns": raw["columns"],
-            "rows": [[v[:500] if isinstance(v, str) else v for v in row] for row in raw["rows"][:capped]],
+            "rows": [[v[:4000] if isinstance(v, str) else v for v in row] for row in raw["rows"][:capped]],
             "note": f"Unordered bounded sample (at most {capped} rows; never exhaustive).",
         }
 
     async def _profile_table(self, table: str, columns: list[str], limit: int) -> dict[str, Any]:
-        sample = await self._sample_table(table, columns[:20], limit)
+        sample = await self._sample_table(table, columns[:200], limit)
         if "error" in sample:
             return sample
         rows = sample["rows"]

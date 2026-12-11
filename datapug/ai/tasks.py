@@ -40,7 +40,7 @@ BUNDLED_SKILLS: tuple[str, ...] = (
     "dbt-documentation",
 )
 
-DEFAULT_TASK_ELAPSED_SECONDS = 900  # 15 minutes active task ceiling
+DEFAULT_TASK_ELAPSED_SECONDS = 14_400  # 4 hours active ceiling (0 = unlimited)
 
 
 @dataclass(frozen=True)

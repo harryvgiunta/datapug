@@ -369,6 +369,8 @@ def test_live_omp_round_trip_through_proxy(tmp_path: Path, monkeypatch: pytest.M
         call_idx["n"] += 1
         assert request.headers["authorization"] == "Bearer sk-real-live-test"
         body = json.loads(request.content.decode("utf-8"))
+        # Auto mode (max_output_tokens=None) must strip OMP's synthetic placeholder max_tokens.
+        assert "max_tokens" not in body and "max_completion_tokens" not in body
         seen_tools.append([t.get("function", {}).get("name", "") for t in body.get("tools", [])])
         if call_idx["n"] == 1:
             chunks = [
@@ -408,6 +410,8 @@ def test_live_omp_round_trip_through_proxy(tmp_path: Path, monkeypatch: pytest.M
         write_isolated_agent_config(
             agent_dir, proxy_base_url=grant.base_url, proxy_nonce=grant.nonce, model_id="mock-m"
         )
+        models_yml = (agent_dir / "models.yml").read_text(encoding="utf-8")
+        assert "maxTokens: 1000000" in models_yml and "contextWindow: 1000000" in models_yml
         cmd = build_omp_command(runtime.path, scratch_cwd=scratch_cwd, session_dir=session_dir, model_id="mock-m")
         transport = SubprocessOmpTransport(cmd, env=build_omp_env(agent_dir), cwd=scratch_cwd)
         received_texts: list[str] = []

@@ -27,10 +27,10 @@ from datapug.dbt_files import DbtFile, DbtFiles, file_revision
 from datapug.dbt_ignore import DbtIgnore
 from datapug.line_patch import LinePatch, editor_replacement
 
-MAX_OVERLAY_FILE_BYTES = 512 * 1024
-MAX_READ_CHARS = 64_000
-MAX_LIST_FILES = 500
-MAX_SEARCH_MATCHES = 100
+MAX_OVERLAY_FILE_BYTES = 10 * 1024 * 1024
+MAX_READ_CHARS = 1_000_000
+MAX_LIST_FILES = 10_000
+MAX_SEARCH_MATCHES = 2_000
 _FORBIDDEN_DIRS = frozenset({
     ".git", ".venv", "venv", "target", "logs", "dbt_packages", "dbt_modules",
     "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".omp",

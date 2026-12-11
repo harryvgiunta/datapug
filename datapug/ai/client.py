@@ -15,14 +15,14 @@ import httpx
 
 from .diagnostics import secret_forms
 
-MAX_RESPONSE_BYTES = 1_048_576
-MAX_REQUEST_BYTES = 1_048_576
+MAX_RESPONSE_BYTES = 16_777_216
+MAX_REQUEST_BYTES = 16_777_216
 MAX_OUTPUT_TOKENS = 2**31 - 1
-MAX_EVENT_BYTES = 262_144
-MAX_CONTENT_BYTES = 262_144
+MAX_EVENT_BYTES = 2_097_152
+MAX_CONTENT_BYTES = 4_194_304
 MAX_HEADER_BYTES = 16_384
 MAX_HEADERS = 32
-MAX_MODELS = 1000
+MAX_MODELS = 5000
 MAX_DISCOVERY_TIMEOUT = 30.0
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 EFFORT_LEVELS = ("", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
@@ -76,9 +76,9 @@ class AIConfig:
     base_url: str = ""
     model: str = ""
     api_key: str = field(default="", repr=False)
-    max_attempts: int = 3
-    timeout: float = 60.0
-    sample_rows: int = 5
+    max_attempts: int = 5
+    timeout: float = 300.0
+    sample_rows: int = 50
     headers: str = field(default="", repr=False)
     effort: str = ""
     request_usage: bool = False
@@ -138,16 +138,16 @@ class AIConfig:
             raise ValueError("Request streaming usage must be a boolean.")
         if self.max_output_tokens is not None and not _is_token_count(self.max_output_tokens):
             raise ValueError(f"Max output tokens must be Auto or a whole number between 1 and {MAX_OUTPUT_TOKENS:,}.")
-        if type(self.sample_rows) is not int or not 1 <= self.sample_rows <= 100:
-            raise ValueError("AI sample records per read must be an integer between 1 and 100.")
-        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 5:
-            raise ValueError("AI attempts must be an integer between 1 and 5.")
+        if type(self.sample_rows) is not int or not 1 <= self.sample_rows <= 1000:
+            raise ValueError("AI sample records per read must be an integer between 1 and 1000.")
+        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 20:
+            raise ValueError("AI attempts must be an integer between 1 and 20.")
         if (
             type(self.timeout) not in {int, float}
-            or not 0 < self.timeout <= 300
+            or not 0 < self.timeout <= 3600
             or not math.isfinite(self.timeout)
         ):
-            raise ValueError("AI timeout must be greater than zero and at most 300 seconds.")
+            raise ValueError("AI timeout must be greater than zero and at most 3600 seconds.")
 
 
 class AIError(Exception):

@@ -26,8 +26,8 @@ import yaml
 from datapug.dbt_run import _WindowsJob
 
 MIN_OMP_VERSION = (19, 0, 0)
-DEFAULT_MAX_FRAME_BYTES = 1_048_576
-DEFAULT_MAX_REASSEMBLED_BYTES = 67_108_864
+DEFAULT_MAX_FRAME_BYTES = 4_194_304
+DEFAULT_MAX_REASSEMBLED_BYTES = 268_435_456
 _VERSION_RE = re.compile(r"\b(?:omp/|omp\s+v?)(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]+)?", re.IGNORECASE)
 _SENSITIVE_ENV_PREFIXES = (
     "PI_", "OMP_", "DATAPUG_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "AZURE_OPENAI_",
@@ -245,7 +245,7 @@ def write_isolated_agent_config(
     model_id: str,
     provider_name: str = "datapug-proxy",
     max_tokens: int | None = None,
-    context_window: int = 128_000,
+    context_window: int = 1_000_000,
     reasoning: bool = False,
     supports_usage: bool = False,
     available_models: tuple[str, ...] = (),
@@ -261,7 +261,7 @@ def write_isolated_agent_config(
             "reasoning": bool(reasoning),
             "input": ["text"],
             "contextWindow": int(context_window),
-            "maxTokens": int(max_tokens) if max_tokens and max_tokens > 0 else 16_384,
+            "maxTokens": int(max_tokens) if max_tokens and max_tokens > 0 else 1_000_000,
         }
         if supports_usage:
             entry["compat"] = {"supportsUsageInStreaming": True}
@@ -673,7 +673,7 @@ class OmpRpcClient:
         async with self._write_lock:
             await self._transport.write_line(encoded)
 
-    async def request(self, command: str, *, timeout: float = 30.0, **params: Any) -> Any:
+    async def request(self, command: str, *, timeout: float = 120.0, **params: Any) -> Any:
         req_id = self._next_id("cmd")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -753,7 +753,7 @@ class OmpRpcClient:
         params: dict[str, Any] = {}
         if custom_instructions:
             params["customInstructions"] = custom_instructions
-        return await self.request("compact", timeout=120.0, **params)
+        return await self.request("compact", timeout=600.0, **params)
 
     async def open_session(
         self,
@@ -810,7 +810,7 @@ class OmpRpcClient:
             payload["streamingBehavior"] = streaming_behavior
         try:
             await self._send_raw(payload)
-            response = await asyncio.wait_for(resp_fut, timeout=30.0)
+            response = await asyncio.wait_for(resp_fut, timeout=120.0)
         except BaseException as exc:
             self._pending_responses.pop(req_id, None)
             self._pending_prompts.pop(req_id, None)

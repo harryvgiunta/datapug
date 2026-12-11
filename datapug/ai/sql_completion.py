@@ -10,8 +10,8 @@ from .catalog import index_metadata
 from .client import AIConfig, AIError, UsageCallback, complete_once, credential_values, reject_credentials
 from .sql_guidance import SQL_ALIAS_GUIDANCE
 
-MAX_INSERT_CHARS = 2048
-MAX_RESPONSE_CHARS = 8192
+MAX_INSERT_CHARS = 16_384
+MAX_RESPONSE_CHARS = 131_072
 MAX_SUGGESTIONS = 3
 MAX_REQUEST_BYTES = 48_000
 
@@ -212,7 +212,7 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
         config,
         messages,
         max_response_chars=MAX_RESPONSE_CHARS,
-        timeout=15.0,
+        timeout=45.0,
         on_usage=on_usage,
         oversized_message="The SQL completion response was too large; nothing was inserted.",
         timeout_message="SQL completion timed out; nothing was inserted.",

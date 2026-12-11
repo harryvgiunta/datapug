@@ -39,8 +39,8 @@ async def recommend_setup(config: client.AIConfig, target: str, workload: str, e
     answer = await client.complete_once(
         config,
         messages,
-        max_response_chars=1024,
-        timeout=15.0,
+        max_response_chars=65_536,
+        timeout=60.0,
         on_usage=on_usage,
         oversized_message="The dbt setup response was too large.",
         timeout_message="The dbt setup guidance request timed out.",

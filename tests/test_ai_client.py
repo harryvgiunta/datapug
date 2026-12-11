@@ -385,7 +385,7 @@ def test_discovery_never_retries_redirects_or_reveals_error_body(transport, stat
         b'{"data": [{"id": NaN}]}',
         b"[" * 2000,
         json.dumps({"data": [{"id": "a" * 257}]}).encode(),
-        json.dumps({"data": [{"id": "duplicate"}] * 1001}).encode(),
+        pytest.param(json.dumps({"data": [{"id": "duplicate"}] * (ai.MAX_MODELS + 1)}).encode(), id="too-many-models"),
         json.dumps({"data": [{"id": "good"}, {"id": None}]}).encode(),
     ],
 )

@@ -34,7 +34,7 @@ from .client import (
 )
 
 DiagnosticCallback = Callable[[str, str], None]
-_MAX_INBOUND_BODY = 4 * 1024 * 1024
+_MAX_INBOUND_BODY = 64 * 1024 * 1024
 _MAX_INBOUND_HEADERS = 65_536
 
 
@@ -280,6 +280,10 @@ class LoopbackProviderProxy:
         payload["model"] = route.config.model.strip()
         if route.config.max_output_tokens is not None:
             payload["max_tokens"] = route.config.max_output_tokens
+        else:
+            # Auto: never let OMP's synthetic models.yml placeholder cap upstream output.
+            payload.pop("max_tokens", None)
+            payload.pop("max_completion_tokens", None)
         if payload.get("stream") and (route.config.request_usage or urlsplit(url).hostname == "api.openai.com"):
             payload.setdefault("stream_options", {"include_usage": True})
         out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

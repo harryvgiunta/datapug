@@ -369,22 +369,24 @@ class OmpSessionRuntime:
                 except OmpRpcError:
                     pass
             outcome_fut = await worker.client.prompt(prompt, abort_existing=abort_existing)
-            ceiling = max(30, int(envelope.task_elapsed_seconds or DEFAULT_TASK_ELAPSED_SECONDS))
+            raw_ceiling = envelope.task_elapsed_seconds
+            ceiling = 0 if raw_ceiling == 0 else max(30, int(raw_ceiling or DEFAULT_TASK_ELAPSED_SECONDS))
             while not outcome_fut.done():
-                # Check active task elapsed ceiling excluding human approval wait time.
-                paused = worker.ui_wait_accumulated + (
-                    (monotonic() - worker.ui_wait_started) if worker.ui_wait_started is not None else 0.0
-                )
-                active_elapsed = (monotonic() - worker.turn_started) - paused
-                if active_elapsed >= ceiling:
-                    try:
-                        await worker.client.abort()
-                    except OmpRpcError:
-                        pass
-                    raise AIError(
-                        f"Agent task reached its active elapsed ceiling ({ceiling // 60} min). "
-                        "Staged overlay progress was retained; send Continue to resume explicitly."
+                if ceiling > 0:
+                    # Check active task elapsed ceiling excluding human approval wait time.
+                    paused = worker.ui_wait_accumulated + (
+                        (monotonic() - worker.ui_wait_started) if worker.ui_wait_started is not None else 0.0
                     )
+                    active_elapsed = (monotonic() - worker.turn_started) - paused
+                    if active_elapsed >= ceiling:
+                        try:
+                            await worker.client.abort()
+                        except OmpRpcError:
+                            pass
+                        raise AIError(
+                            f"Agent task reached its active elapsed ceiling ({ceiling // 60} min). "
+                            "Staged overlay progress was retained; send Continue to resume explicitly."
+                        )
                 done, _ = await asyncio.wait({outcome_fut}, timeout=0.5)
                 if done:
                     break

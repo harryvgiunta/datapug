@@ -11,8 +11,8 @@ async def generate_details(config: client.AIConfig, document: str, *,
     """Only a complete, typed response may replace the two metadata fields."""
     if not document.strip():
         raise client.AIError("Write a query before generating its details.")
-    if len(document) > 65_536:
-        raise client.AIError("This query is too large to generate page details (65,536 character limit).")
+    if len(document) > 524_288:
+        raise client.AIError("This query is too large to generate page details (524,288 character limit).")
     messages = [
         {"role": "system", "content": (
             "Name and describe a native SQL document in DataPug (PostgreSQL, Cloudflare D1 SQLite, or local Parquet DuckDB). "
@@ -29,8 +29,8 @@ async def generate_details(config: client.AIConfig, document: str, *,
     answer = await client.complete_once(
         config,
         messages,
-        max_response_chars=16_384,
-        timeout=30.0,
+        max_response_chars=262_144,
+        timeout=120.0,
         on_usage=on_usage,
         oversized_message="AI returned oversized page details; existing details were kept.",
         timeout_message="Page details generation timed out; existing details were kept.",

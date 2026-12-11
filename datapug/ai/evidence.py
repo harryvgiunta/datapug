@@ -209,14 +209,14 @@ async def reviewed_answer(config, messages: list[dict], current: Callable[[], bo
     answer = await client.complete_once(
         config,
         messages,
-        max_response_chars=65_536,
+        max_response_chars=524_288,
         on_usage=on_usage,
         check_current=current,
         oversized_message='Evidence reply exceeded the size limit.',
         timeout_message='Evidence request timed out; no proposal was produced.',
         stale_message='Evidence or provider changed. Response discarded.',
     )
-    if not isinstance(answer, str) or not 0 < len(answer) <= 65_536:
+    if not isinstance(answer, str) or not 0 < len(answer) <= 524_288:
         raise client.AIError('No complete evidence reply.')
     client.reject_credentials(answer, secrets)
     return answer

@@ -1069,7 +1069,7 @@ class DbtCreateScreen(DbtDialog):
                     file_path=path,
                     execution_mode="overlay",
                     dbt_preferences=session.dbt_preferences,
-                    task_elapsed_seconds=min(session.ai_task_elapsed_seconds, 300),
+                    task_elapsed_seconds=session.ai_task_elapsed_seconds,
                 )
                 task_prompt = (
                     f"Create the dbt {kind} file at `{path}` using write_file.\n"

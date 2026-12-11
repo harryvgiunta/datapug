@@ -7,9 +7,9 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-MAX_LOG_CHARS = 262_144
-MAX_ENTRY_CHARS = 65_536
-MAX_LOG_ENTRIES = 256
+MAX_LOG_CHARS = 2_097_152
+MAX_ENTRY_CHARS = 262_144
+MAX_LOG_ENTRIES = 2_000
 
 
 def secret_forms(secrets: Iterable[str]) -> tuple[str, ...]:

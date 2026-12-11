@@ -561,7 +561,12 @@ class SettingsScreen(ModalScreen[None]):
                 Row(
                     "Sandbox & task limits",
                     f"{self.session.ai_sandbox_cpus} CPU · {self.session.ai_sandbox_memory_mb} MiB · "
-                    f"{self.session.ai_sandbox_command_timeout}s cmd · {self.session.ai_task_elapsed_seconds}s active task",
+                    f"{self.session.ai_sandbox_command_timeout}s cmd · "
+                    + (
+                        f"{self.session.ai_task_elapsed_seconds}s active task"
+                        if self.session.ai_task_elapsed_seconds
+                        else "unlimited active task"
+                    ),
                     "ai-sandbox-limits",
                 ),
                 Row(
@@ -1480,8 +1485,8 @@ class AIProviderScreen(ModalScreen[None]):
             yield Input(config.model, placeholder="Exact provider model ID", id="ai-model")
             yield Static("Max output tokens")
             yield Input(str(config.max_output_tokens or ""), placeholder="Auto", id="ai-max-output-tokens",
-                        tooltip="Chat and repairs: Auto uses the model's advertised limits, or the provider default. "
-                                "Enter a whole number, 50K, 100k, 500k or 1m to override.")
+                        tooltip="Auto omits any output token cap so the provider uses its full model limit. "
+                                "Enter a whole number, 50K, 100k, 500k or 1m to set an explicit cap.")
             yield Static("Default effort")
             yield Select([(item or "Provider default", item) for item in ai_client.EFFORT_LEVELS],
                          value=config.effort, allow_blank=False, id="ai-effort")
@@ -1489,13 +1494,13 @@ class AIProviderScreen(ModalScreen[None]):
                            id="ai-request-usage")
             yield Static("OpenAI usage is requested automatically. Leave unchecked for older compatible endpoints that reject stream_options. "
                          "Reported counts are otherwise recorded when supplied.", markup=False)
-            yield Static("Maximum attempts (1–5; transient failures only)")
+            yield Static("Maximum attempts (1–20; transient failures only)")
             yield Input(str(config.max_attempts), type="integer", id="ai-attempts")
             yield Static("1 initial attempt + remaining attempts as transient retries. Stateless utilities always use 1 attempt.", markup=False)
-            yield Static("Request timeout in seconds (without stream progress)")
+            yield Static("Request timeout in seconds (without stream progress, up to 3600)")
             yield Input(str(config.timeout), type="number", id="ai-timeout")
             yield Static("Active streams may take longer; keepalive comments do not count as progress. "
-                         "Model discovery and each context-tool read or query check have a total deadline of at most 30 seconds.", markup=False)
+                         "Each context-tool DB check is capped at 300 seconds.", markup=False)
             yield Static("", id="ai-settings-error", markup=False)
             with actions(id="ai-settings-buttons"):
                 yield Button("Save & use", id="ai-settings-save", variant="primary")
@@ -1876,7 +1881,7 @@ class SandboxLimitsScreen(ModalScreen[None]):
             yield Input(str(s.ai_sandbox_memory_mb), type="integer", id="sandbox-memory")
             yield Static("Per-command timeout in seconds (5–3600)")
             yield Input(str(s.ai_sandbox_command_timeout), type="integer", id="sandbox-cmd-timeout")
-            yield Static("Active agent task elapsed ceiling in seconds (60–86400; pauses during human prompts)")
+            yield Static("Active agent task elapsed ceiling in seconds (0 = unlimited, or 60–86400; pauses during human prompts)")
             yield Input(str(s.ai_task_elapsed_seconds), type="integer", id="task-elapsed")
             yield Static("", id="sandbox-limits-error", markup=False)
             with Horizontal():
@@ -1929,7 +1934,7 @@ class SampleRowsScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="sample-rows-box"):
-            yield Static("Sample records per read (1–100)")
+            yield Static("Sample records per read (1–1000)")
             yield Static(
                 "Bounds returned rows for AI sample_table and test_query reads. "
                 "Aggregates or unindexed scans can still inspect more rows on the database.",
@@ -1949,10 +1954,10 @@ class SampleRowsScreen(ModalScreen[None]):
     def _save(self) -> None:
         try:
             value = int(self.query_one("#sample-rows-input", Input).value)
-            if not 1 <= value <= 100:
+            if not 1 <= value <= 1000:
                 raise ValueError
         except ValueError:
-            self.query_one("#sample-rows-error", Static).update("Enter a whole number from 1 to 100.")
+            self.query_one("#sample-rows-error", Static).update("Enter a whole number from 1 to 1000.")
             return
         from dataclasses import replace as _replace
         updated = _replace(self.ide.session.ai_config, sample_rows=value)
