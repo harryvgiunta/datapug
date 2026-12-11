@@ -170,11 +170,18 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
     action = command_span(doc, offset, dialect=source.dialect)
     if action is not None:
         start, end, token = action
+        needle = token.casefold()
         entries = [Entry(label, detail=detail, action=name, kind="action")
                    for label, detail, name in ACTIONS
                    if (session.dbt_enabled or name not in _DBT_ACTIONS)
                    and (name not in _PG_ACTIONS or (source.dialect == "postgres" and query_history))
-                   and (token.casefold() in label.casefold() or token.casefold() in name.casefold())]
+                   and (needle in label.casefold() or needle in name.casefold())]
+        def rank(entry: Entry) -> int:
+            name, label = entry.action.casefold(), entry.label.casefold().removesuffix("…")
+            if needle in (name, label):
+                return 0
+            return 1 if name.startswith(needle) or label.startswith(needle) else 2
+        entries.sort(key=rank)
         return View(start, token, entries, "command", end) if entries else None
     if commands_only:
         return None
@@ -411,7 +418,7 @@ class CommandPalette(OptionList):
                     and self.app.focused is editor and not editor.read_only
                     and (sql or not ai and self.raw_dbt_yaml())
                     and editor.selection.start == editor.selection.end
-                    and self.session.intellisense
+                    and (self.session.intellisense or allow_commands and sql and self.local_completion is None)
                     and (not sql or not self._sql_muted or allow_commands)
                     and (not ai or (self.local_completion is None and not self.session.busy
                                     and not getattr(editor, "dbt_template", False)))
@@ -502,7 +509,7 @@ class CommandPalette(OptionList):
         row, column = editor.cursor_location
         result: Completion | None = None
         sql = getattr(editor, "file_format", "sql") == "sql"
-        muted = sql and self._sql_muted
+        muted = sql and (self._sql_muted or not self.session.intellisense)
         if self.local_completion is not None:
             if muted:
                 self._hide()
@@ -528,7 +535,7 @@ class CommandPalette(OptionList):
             style = self.completion_style() if self.completion_style is not None else None
             view = view_for(self.session, editor.text, line, column, parameters=self._parameters(),
                             row=row, query_history=self.workspace_actions, manual=manual,
-                            commands_only=self._sql_muted or getattr(editor, "dbt_template", False),
+                            commands_only=muted or getattr(editor, "dbt_template", False),
                             style=style)
             if (manual and view is not None and view.phase == "argument" and view.value_field is not None
                     and not self.session.busy and self.session.value_cache_enabled):

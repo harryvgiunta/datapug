@@ -9,6 +9,7 @@ import subprocess
 from time import monotonic
 
 import httpx
+import pytest
 from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
 
 from datapug.ai import client
@@ -25,6 +26,7 @@ from datapug.tui.diff_view import (
     UnifiedDiffRenderer,
 )
 from datapug.tui.session import Session
+from datapug.tui.settings import SettingsScreen
 from tests.test_ai_client import completed, delta, event, stream_response, tool_call
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.toolbar_support import action_available, choose_action
@@ -892,6 +894,68 @@ def test_editing_below_multiline_diff_ghosts_does_not_jump_viewport(tmp_path):
             after_screen_row = after_cy - after_sy
             assert after_screen_row == before_screen_row + 1
             assert after_sy <= after_cy < after_sy + ed.scrollable_content_region.height
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("completion", ["enabled", "muted", "disabled"])
+def test_backslash_commands_with_git_diff_leave_no_command_in_draft_or_file(tmp_path, completion):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = repo / "models/staging/stg_orders.sql"
+    draft = model.read_text(encoding="utf-8").replace("legacy_flag", "new_flag")
+    model.write_text(draft, encoding="utf-8", newline="\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        app.session.update_settings(intellisense=completion != "disabled")
+        async with app.run_test(size=(130, 35)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            editor = app.editor
+
+            async def diff_ready():
+                async with asyncio.timeout(5):
+                    while editor._inline_diff is None:
+                        await pilot.pause(0.05)
+                await pilot.pause()
+
+            await diff_ready()
+            assert app.query_one("#git-diff-on", Button).has_class("selected")
+            assert "legacy_flag" in "\n".join(_rendered_lines(editor))
+            editor.focus()
+            if completion == "muted":
+                await pilot.press("escape")
+
+            for command in ("ai", "settings"):
+                editor.focus()
+                # No separating space: remove only the command, not the following FROM.
+                editor.move_cursor((4, 0))
+                await pilot.press("backslash", *command)
+                await diff_ready()
+                assert app.palette.suggestions_visible
+                assert app.palette.view.entries[app.palette.highlighted].action == command
+                app._flush_workspace(background=True)
+                await app.workers.wait_for_complete()
+                assert model.read_text(encoding="utf-8") == draft
+
+                await pilot.press(app.session.completion_keys["completion_accept"])
+                await pilot.pause()
+                assert editor.text == draft
+                assert editor.cursor_location == (4, 0)
+                if command == "ai":
+                    assert app.ai_panel.display and app.ai_panel.has_focus_within
+                    assert all(chat.status != "working" for chat in app.ai_chats.chats.values())
+                    app.ai_panel.action_close()
+                else:
+                    assert isinstance(app.screen, SettingsScreen)
+                    await pilot.press("escape")
+
+                await diff_ready()
+                app._flush_workspace(background=True)
+                await app.workers.wait_for_complete()
+                assert editor.text == model.read_text(encoding="utf-8") == draft
+                assert "\\" + command not in "\n".join(_rendered_lines(editor))
+                assert app.query_one(UnifiedDiffBar).display
+                assert not app.session.history
 
     asyncio.run(scenario())
 
