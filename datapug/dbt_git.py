@@ -105,13 +105,21 @@ class PrResult:
 _STATUS_LIMIT = 1024 * 1024
 _PATCH_LIMIT = 128 * 1024
 _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+):([^/\s@]+)@")
+_HTTP_TOKEN_URL_RE = re.compile(r"(https?://)([^/\s@:]+)@")
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _sanitize_remote_url(raw: str) -> str:
+    url = _URL_CRED_RE.sub(r"\1***:***@", raw.strip())
+    url = _HTTP_TOKEN_URL_RE.sub(r"\1***@", url)
+    return "".join(c if c.isprintable() else " " for c in url).strip()
 
 
 def _sanitize_cli_output(raw: bytes, *, max_chars: int = 8192) -> str:
     text = raw.decode("utf-8", errors="replace")
     text = _ANSI_RE.sub("", text)
     text = _URL_CRED_RE.sub(r"\1***:***@", text)
+    text = _HTTP_TOKEN_URL_RE.sub(r"\1***@", text)
     cleaned = "".join(c if (c.isprintable() or c in "\r\n\t") else " " for c in text).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "\n… (output truncated)"
@@ -1117,6 +1125,19 @@ def git_push(home: str | Path, status: GitStatus, *, remote: str = "", set_upstr
     return GitOpResult(True, f"{action}.", output=out)
 
 
+def git_remote_urls(home: str | Path, status: GitStatus) -> dict[str, str]:
+    """Return credential-sanitized URLs for all remotes in the captured repository."""
+    git, _, root = _captured(home, status)
+    urls: dict[str, str] = {}
+    for remote in status.remotes:
+        if not remote or remote.startswith("-"):
+            continue
+        code, raw = git.run(root, "remote", "get-url", remote)
+        if code == 0 and raw.strip():
+            urls[remote] = _sanitize_remote_url(os.fsdecode(raw.strip()))
+    return urls
+
+
 def detect_pr_host_cli(home: str | Path, status: GitStatus) -> PrHostCli | None:
     """Detect an installed host CLI (gh or glab) matching the repository remote or enterprise host env."""
     git, _, root = _captured(home, status)
@@ -1125,7 +1146,7 @@ def detect_pr_host_cli(home: str | Path, status: GitStatus) -> PrHostCli | None:
     for candidate in dict.fromkeys(remotes_to_check):
         code, raw = git.run(root, "remote", "get-url", candidate)
         if code == 0 and raw.strip():
-            url = _URL_CRED_RE.sub(r"\1***:***@", os.fsdecode(raw.strip()))
+            url = _sanitize_remote_url(os.fsdecode(raw.strip()))
             if not remote_url:
                 remote_url = url
             if "github" in url.lower() or "gitlab" in url.lower():
@@ -1167,13 +1188,16 @@ def create_pull_request(
     draft: bool = False,
 ) -> PrResult:
     """Create a pull/merge request via the installed host CLI (gh or glab)."""
-    _, _, root = _captured(home, status)
-    if not status.ref:
+    git, directory, root = _captured(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("Git branch or HEAD changed. Refresh before creating a pull request.")
+    if not current.ref:
         raise DbtError("Switch to a branch before creating a pull request.")
     clean_title = title.strip()
     if not clean_title:
         raise DbtError("Enter a pull request title.")
-    host = detect_pr_host_cli(home, status)
+    host = detect_pr_host_cli(home, current)
     if host is None:
         raise DbtError("Neither GitHub CLI (gh) nor GitLab CLI (glab) was found on PATH.")
     runner = _UserGit(host.executable, timeout=60.0)

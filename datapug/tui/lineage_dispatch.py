@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING
 
+from datapug.completion.catalog import KEYWORDS
 from datapug.dbt import DbtError
 from datapug.dbt_exposures import dependency_expression
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import LineageGraph, LineageNode, node_dbt_selector
 from datapug.dbt_run import _selector_literal
+from datapug.sql import quote_identifier
+
+_CTE_KEYWORDS = frozenset(KEYWORDS)
+_SAFE_UNQUOTED_CTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -53,7 +59,7 @@ def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key:
         return None
     node = graph.node(key)
     resource = graph.index.resources.get(key)
-    selected_keys = tuple(sorted(workspace.canvas.multi_selected))
+    selected_keys = tuple(sorted(k for k in workspace.canvas.multi_selected if k in graph.nodes or k in graph.test_nodes))
     col = workspace.canvas.selected_column if workspace.canvas.focused_key == key else ''
     attached_test_keys = tuple(t.key for t in graph.index.tests.get(key, ()))
     failed_run = ide.runs.find_failed_node(
@@ -231,9 +237,16 @@ def _exposure_deps_for_target(graph: LineageGraph, target: GraphActionTarget) ->
     return tuple(deps)
 
 
+def _format_cte_alias(name: str) -> str:
+    if not _SAFE_UNQUOTED_CTE.fullmatch(name) or name.upper() in _CTE_KEYWORDS:
+        return quote_identifier(name)
+    return name
+
+
 def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str:
     """Build starter SQL referencing the exact selected upstream model/source/seed/snapshot resources."""
-    keys = target.selected_keys if target.selected_keys else (target.key,)
+    candidate_keys = [k for k in target.selected_keys if k in graph.index.resources]
+    keys = tuple(candidate_keys) if candidate_keys else (target.key,)
     ctes: list[tuple[str, str]] = []
     seen_exprs: set[str] = set()
     used_names: set[str] = set()
@@ -255,7 +268,7 @@ def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str
             alias = f"{base}_{n}"
             n += 1
         used_names.add(alias.casefold())
-        ctes.append((alias, expr))
+        ctes.append((_format_cte_alias(alias), expr))
     if not ctes:
         return ""
     blocks = [f"{alias} as (\n    select * from {{{{ {expr} }}}}\n)" for alias, expr in ctes]
@@ -303,7 +316,10 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         res = target.resource
         if res is None or not valid_source_selector(res):
             return False
-        ide.action_dbt_source_freshness(select=f"source:{res.source}.{res.name}")
+        selector = f"source:{res.source}.{res.name}"
+        if res.package and res.package != graph.index.package and _selector_literal(res.package):
+            selector = f"package:{res.package},{selector}"
+        ide.action_dbt_source_freshness(select=selector)
         return True
     if action_id == 'edit-exposure':
         ide.action_dbt_edit_exposure(key)

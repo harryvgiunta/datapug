@@ -844,3 +844,68 @@ async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_tar
         assert await pilot.click("#task-trust-cancel")
         await pilot.pause()
         assert len(observed_targets) == 2
+
+
+def test_pr_creation_revalidates_branch_and_remote_urls_sanitize_credentials(tmp_path):
+    from datapug.dbt_git import create_pull_request, git_remote_urls
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    _run_git(work, "remote", "add", "fork", "https://user:supersecret@github.com/org/fork.git")
+    _run_git(work, "remote", "add", "tokenremote", "https://ghp_secrettoken123@github.com/org/tok.git")
+    status = git_status(dbt_root)
+    assert status is not None
+
+    urls = git_remote_urls(dbt_root, status)
+    assert urls["fork"] == "https://***:***@github.com/org/fork.git"
+    assert urls["tokenremote"] == "https://***@github.com/org/tok.git"
+    assert "supersecret" not in str(urls) and "ghp_secrettoken123" not in str(urls)
+
+    # Switch branch after capturing status -> create_pull_request MUST refuse stale branch snapshot!
+    _run_git(work, "checkout", "-b", "other-branch")
+    with pytest.raises(DbtError, match="branch or HEAD changed"):
+        create_pull_request(dbt_root, status, title="Stale branch PR")
+
+
+@async_test
+async def test_tui_git_dialog_shows_sanitized_remote_url_and_conflict_recovery_hint(tmp_path):
+    from datapug.tui.git_status import GitStatusScreen
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    _run_git(work, "remote", "add", "fork", "https://alice:pw123@github.com/alice/dbt.git")
+
+    # Create a real merge conflict in models/orders.sql.
+    rel_orders = (dbt_root / "models/orders.sql").relative_to(work).as_posix()
+    _run_git(work, "checkout", "-b", "conflict-b")
+    put(dbt_root, "models/orders.sql", "select 2 as id\n")
+    _run_git(work, "add", rel_orders)
+    _run_git(work, "commit", "-m", "branch b")
+    _run_git(work, "checkout", "-")
+    put(dbt_root, "models/orders.sql", "select 3 as id\n")
+    _run_git(work, "add", rel_orders)
+    _run_git(work, "commit", "-m", "branch main")
+    proc = subprocess.run(["git", "merge", "conflict-b"], cwd=work, capture_output=True, text=True)
+    assert proc.returncode != 0
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        summary = str(app.screen.query_one("#git-summary", Static).content)
+        assert "Conflicts" in summary
+        assert app.screen._suggested_terminal_cmd == "git status"
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "conflict" in msg.lower()
+
+        # Switch selected remote to `fork` and verify sanitized URL appears in #git-meta (without password).
+        app.screen.query_one("#git-remote-select", Select).value = "fork"
+        await pilot.pause()
+        meta = str(app.screen.query_one("#git-meta", Static).content)
+        assert "github.com/alice/dbt.git" in meta
+        assert "pw123" not in meta
+        await pilot.press("escape")
+

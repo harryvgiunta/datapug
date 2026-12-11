@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 import json
 import ntpath
@@ -421,6 +422,17 @@ def _preview_value(value: object) -> str:
     return text if len(text) <= _MAX_CELL_PREVIEW else text[:_MAX_CELL_PREVIEW - 1] + '…'
 
 
+def _json_exact_equal(a: object, b: object) -> bool:
+    """Compare decoded JSON values preserving PostgreSQL JSONB boolean-vs-number distinction."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_exact_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_exact_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def diff_row_payloads(base_row: object, dev_row: object) -> tuple[tuple[str, str, str], ...]:
     """Return bounded (column, before_preview, after_preview) tuples for differing JSONB row fields."""
     base_map = base_row if isinstance(base_row, dict) else {}
@@ -429,7 +441,7 @@ def diff_row_payloads(base_row: object, dev_row: object) -> tuple[tuple[str, str
     for col in sorted(base_map.keys() | dev_map.keys()):
         before_val = base_map.get(col)
         after_val = dev_map.get(col)
-        if (col in base_map) != (col in dev_map) or before_val != after_val:
+        if (col in base_map) != (col in dev_map) or not _json_exact_equal(before_val, after_val):
             diffs.append((
                 str(col),
                 '<missing>' if col not in base_map else _preview_value(before_val),
@@ -501,30 +513,41 @@ def _compare_snapshot(
         null_pred = ' OR '.join(f'k{i} IS NULL' for i in range(len(quoted)))
         dev_rel = relation_name(*dev[1:])
         base_rel = relation_name(*base[1:])
-        counts_query = f'''WITH both_rows AS (
-            SELECT {d_keys}, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {dev_rel} AS d
-            UNION ALL
-            SELECT {b_keys}, pg_catalog.to_jsonb(b.*), false FROM {base_rel} AS b
-        ), grain AS (
-            SELECT {k_refs}, count(*) FILTER (WHERE dev) AS nd, count(*) FILTER (WHERE NOT dev) AS nb,
-                   count(DISTINCT payload) AS variants FROM both_rows GROUP BY {k_refs}
-        ) SELECT count(*) FILTER (WHERE {null_pred} OR nd>1 OR nb>1),
-                 count(*) FILTER (WHERE nb=0), count(*) FILTER (WHERE nd=0),
-                 count(*) FILTER (WHERE nb=1 AND nd=1 AND variants>1),
-                 count(*) FILTER (WHERE nb=1 AND nd=1 AND variants=1) FROM grain'''
-        rows = read(counts_query, 1)
-        if stop.is_set():
-            raise DbtError('Read cancelled; no comparison published.')
-        if rows[0][0]:
-            raise DbtError('Comparison key contains nulls or duplicates; change counts withheld.')
-        counts = DataChange(*rows[0][1:])
-
+        capped = min(max(0, int(sample_limit)), _MAX_SAMPLE_ROWS)
         samples: list[RowDiffSample] = []
         truncated = False
-        capped = min(max(0, int(sample_limit)), _MAX_SAMPLE_ROWS)
-        if capped > 0 and (counts.added or counts.removed or counts.changed):
-            key_json_pairs = ', '.join(f'{pg.Literal(name).as_string(conn)}, k{i}' for i, name in enumerate(keys))
-            sample_query = f'''WITH both_rows AS (
+        if capped == 0:
+            counts_query = f'''WITH both_rows AS (
+                SELECT {d_keys}, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {dev_rel} AS d
+                UNION ALL
+                SELECT {b_keys}, pg_catalog.to_jsonb(b.*), false FROM {base_rel} AS b
+            ), grain AS (
+                SELECT {k_refs}, count(*) FILTER (WHERE dev) AS nd, count(*) FILTER (WHERE NOT dev) AS nb,
+                       count(DISTINCT payload) AS variants FROM both_rows GROUP BY {k_refs}
+            ) SELECT count(*) FILTER (WHERE {null_pred} OR nd>1 OR nb>1),
+                     count(*) FILTER (WHERE nb=0), count(*) FILTER (WHERE nd=0),
+                     count(*) FILTER (WHERE nb=1 AND nd=1 AND variants>1),
+                     count(*) FILTER (WHERE nb=1 AND nd=1 AND variants=1) FROM grain'''
+            rows = read(counts_query, 1)
+            if stop.is_set():
+                raise DbtError('Read cancelled; no comparison published.')
+            if rows[0][0]:
+                raise DbtError('Comparison key contains nulls or duplicates; change counts withheld.')
+            counts = DataChange(*rows[0][1:])
+        else:
+            # Single read-only SQL statement guarantees one MVCC snapshot for counts AND bounded row diffs,
+            # enforces exact PostgreSQL JSONB equality (preserving numeric precision and bool vs int), and
+            # truncates previews to _MAX_CELL_PREVIEW + 1 chars / _MAX_DIFF_COLS_PER_ROW columns on the server.
+            preview_bound = _MAX_CELL_PREVIEW + 1
+            g_keys = ', '.join(f'g.k{i}' for i in range(len(quoted)))
+            b_join = ' AND '.join(f'b_row.k{i} = p.k{i}' for i in range(len(quoted)))
+            d_join = ' AND '.join(f'd_row.k{i} = p.k{i}' for i in range(len(quoted)))
+            key_json_pairs = ', '.join(
+                f"{pg.Literal(name).as_string(conn)}, "
+                f"CASE WHEN p.k{i} IS NULL THEN NULL ELSE pg_catalog.left(p.k{i}::text, {preview_bound}) END"
+                for i, name in enumerate(keys)
+            )
+            combined_query = f'''WITH both_rows AS (
                 SELECT {d_keys}, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {dev_rel} AS d
                 UNION ALL
                 SELECT {b_keys}, pg_catalog.to_jsonb(b.*), false FROM {base_rel} AS b
@@ -532,29 +555,105 @@ def _compare_snapshot(
                 SELECT {k_refs},
                        count(*) FILTER (WHERE dev) AS nd,
                        count(*) FILTER (WHERE NOT dev) AS nb,
-                       count(DISTINCT payload) AS variants,
-                       max(payload::text) FILTER (WHERE NOT dev) AS base_payload,
-                       max(payload::text) FILTER (WHERE dev) AS dev_payload
+                       count(DISTINCT payload) AS variants
                 FROM both_rows GROUP BY {k_refs}
-            ) SELECT CASE WHEN nb=1 AND nd=1 THEN 'changed' WHEN nb=0 THEN 'added' ELSE 'removed' END AS status,
-                     pg_catalog.jsonb_build_object({key_json_pairs})::text AS key_obj,
-                     base_payload, dev_payload
-              FROM grain
-              WHERE nb=0 OR nd=0 OR variants>1
-              ORDER BY CASE WHEN nb=1 AND nd=1 THEN 0 WHEN nb=0 THEN 1 ELSE 2 END, {k_refs}
-              LIMIT {capped + 1}'''
-            diff_rows = read(sample_query, capped + 1)
+            ), stats AS (
+                SELECT count(*) FILTER (WHERE {null_pred} OR nd>1 OR nb>1) AS bad_keys,
+                       count(*) FILTER (WHERE nb=0) AS added,
+                       count(*) FILTER (WHERE nd=0) AS removed,
+                       count(*) FILTER (WHERE nb=1 AND nd=1 AND variants>1) AS changed,
+                       count(*) FILTER (WHERE nb=1 AND nd=1 AND variants=1) AS unchanged
+                FROM grain
+            ), picked AS (
+                SELECT {g_keys},
+                       CASE WHEN g.nb=1 AND g.nd=1 THEN 'changed' WHEN g.nb=0 THEN 'added' ELSE 'removed' END AS status,
+                       row_number() OVER (
+                           ORDER BY CASE WHEN g.nb=1 AND g.nd=1 THEN 0 WHEN g.nb=0 THEN 1 ELSE 2 END, {g_keys}
+                       ) AS ord
+                FROM grain AS g CROSS JOIN stats AS st
+                WHERE st.bad_keys = 0 AND (g.nb=0 OR g.nd=0 OR g.variants>1)
+                ORDER BY ord
+                LIMIT {capped + 1}
+            ), sampled AS (
+                SELECT p.ord,
+                       p.status,
+                       pg_catalog.jsonb_build_object({key_json_pairs})::text AS key_obj,
+                       CASE WHEN p.status = 'changed' THEN (
+                           SELECT pg_catalog.jsonb_agg(
+                               pg_catalog.jsonb_build_array(d.col_name, d.before_val, d.after_val)
+                               ORDER BY d.col_name
+                           )::text
+                           FROM (
+                               SELECT coalesce(b_kv.key, d_kv.key) AS col_name,
+                                      CASE
+                                          WHEN b_kv.key IS NULL THEN '<missing>'
+                                          WHEN b_kv.value = 'null'::jsonb THEN 'NULL'
+                                          WHEN pg_catalog.jsonb_typeof(b_kv.value) = 'string'
+                                              THEN pg_catalog.left(b_kv.value #>> '{{}}', {preview_bound})
+                                          ELSE pg_catalog.left(b_kv.value::text, {preview_bound})
+                                      END AS before_val,
+                                      CASE
+                                          WHEN d_kv.key IS NULL THEN '<missing>'
+                                          WHEN d_kv.value = 'null'::jsonb THEN 'NULL'
+                                          WHEN pg_catalog.jsonb_typeof(d_kv.value) = 'string'
+                                              THEN pg_catalog.left(d_kv.value #>> '{{}}', {preview_bound})
+                                          ELSE pg_catalog.left(d_kv.value::text, {preview_bound})
+                                      END AS after_val
+                               FROM pg_catalog.jsonb_each(b_row.payload) AS b_kv(key, value)
+                               FULL OUTER JOIN pg_catalog.jsonb_each(d_row.payload) AS d_kv(key, value)
+                                 ON b_kv.key = d_kv.key
+                               WHERE b_kv.key IS NULL OR d_kv.key IS NULL OR b_kv.value IS DISTINCT FROM d_kv.value
+                               ORDER BY coalesce(b_kv.key, d_kv.key)
+                               LIMIT {_MAX_DIFF_COLS_PER_ROW}
+                           ) AS d
+                       ) ELSE NULL END AS diffs_json
+                FROM picked AS p
+                LEFT JOIN both_rows AS b_row ON p.status = 'changed' AND NOT b_row.dev AND {b_join}
+                LEFT JOIN both_rows AS d_row ON p.status = 'changed' AND d_row.dev AND {d_join}
+            )
+            SELECT 0 AS row_kind, 0::bigint AS ord,
+                   st.bad_keys, st.added, st.removed, st.changed, st.unchanged,
+                   NULL::text AS status, NULL::text AS key_obj, NULL::text AS diffs_json
+            FROM stats AS st
+            UNION ALL
+            SELECT 1 AS row_kind, s.ord,
+                   NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint,
+                   s.status, s.key_obj, s.diffs_json
+            FROM sampled AS s
+            ORDER BY row_kind, ord'''
+            combined_rows = read(combined_query, capped + 2)
+            if stop.is_set():
+                raise DbtError('Read cancelled; no comparison published.')
+            if not combined_rows or combined_rows[0][0] != 0:
+                raise DbtError('Could not read comparison snapshot from PostgreSQL.')
+            if combined_rows[0][2]:
+                raise DbtError('Comparison key contains nulls or duplicates; change counts withheld.')
+            counts = DataChange(*combined_rows[0][3:7])
+            diff_rows = [r for r in combined_rows[1:] if r[0] == 1]
             if len(diff_rows) > capped:
                 truncated = True
                 diff_rows = diff_rows[:capped]
-            for status_str, key_raw, base_raw, dev_raw in diff_rows:
-                key_obj = json.loads(key_raw) if isinstance(key_raw, str) else (key_raw if isinstance(key_raw, dict) else {})
+            for row in diff_rows:
+                status_str, key_raw, diffs_raw = row[7], row[8], row[9]
+                key_obj = (
+                    json.loads(key_raw, parse_float=Decimal)
+                    if isinstance(key_raw, str)
+                    else (key_raw if isinstance(key_raw, dict) else {})
+                )
                 key_vals = tuple((name, _preview_value(key_obj.get(name))) for name in keys)
                 changed_cols: tuple[tuple[str, str, str], ...] = ()
-                if status_str == 'changed':
-                    base_obj = json.loads(base_raw) if isinstance(base_raw, str) else base_raw
-                    dev_obj = json.loads(dev_raw) if isinstance(dev_raw, str) else dev_raw
-                    changed_cols = diff_row_payloads(base_obj, dev_obj)
+                if status_str == 'changed' and diffs_raw is not None:
+                    parsed_diffs = (
+                        json.loads(diffs_raw, parse_float=Decimal)
+                        if isinstance(diffs_raw, str)
+                        else diffs_raw
+                    )
+                    if isinstance(parsed_diffs, list):
+                        changed_cols = tuple(
+                            (str(item[0]), _preview_value(item[1]), _preview_value(item[2]))
+                            for item in parsed_diffs[:_MAX_DIFF_COLS_PER_ROW]
+                            if isinstance(item, (list, tuple)) and len(item) == 3
+                        )
                 samples.append(RowDiffSample(str(status_str), key_vals, changed_cols))
 
         verify_comparison(impact, source, connection)

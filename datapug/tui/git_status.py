@@ -28,6 +28,7 @@ from datapug.dbt_git import (
     git_fetch,
     git_pull_ff_only,
     git_push,
+    git_remote_urls,
     git_stage_all,
     git_stage_path,
     git_staged_diff,
@@ -201,6 +202,7 @@ class GitStatusScreen(DbtDialog):
         self._open_terminal = open_terminal
         self._unsaved_drafts = unsaved_drafts
         self._branches: tuple[GitBranch, ...] = ()
+        self._remote_urls: dict[str, str] = {}
         self._host_kind: str = ""
         self._suggested_terminal_cmd: str = ""
         self._busy = self._creating = False
@@ -276,6 +278,26 @@ class GitStatusScreen(DbtDialog):
         with picker.prevent(Select.Changed):
             picker.set_options([(r, r) for r in remotes])
             picker.value = preferred
+
+    @on(Select.Changed, "#git-remote-select")
+    def _remote_changed(self) -> None:
+        if self.status is not None:
+            self._update_meta_line(self.status)
+
+    def _update_meta_line(self, status: GitStatus) -> None:
+        meta = f"Repo: {_display(status.root.name)} · {_sync_summary_suffix(status)}"
+        selected_remote = self._selected_remote()
+        remote_url = self._remote_urls.get(selected_remote, "") if selected_remote else ""
+        if remote_url:
+            short_url = remote_url if len(remote_url) <= 64 else remote_url[:61] + "…"
+            meta += f" · {selected_remote}: {_display(short_url)}"
+        if self._host_kind:
+            meta += f" · CLI: {self._host_kind}"
+        else:
+            meta += " · PR CLI: install gh or glab"
+        meta_widget = self.query_one("#git-meta", Static)
+        meta_widget.update(meta)
+        meta_widget.tooltip = remote_url or _display(str(status.root))
 
     def _update_draft_warning(self) -> None:
         banner = self.query_one("#git-draft-warning", Static)
@@ -362,24 +384,28 @@ class GitStatusScreen(DbtDialog):
         changes.clear_options()
         if status is None:
             summary = "Git · Status unavailable"
-            meta = ""
+            self.query_one("#git-meta", Static).update("")
         else:
             n = len(status.changes)
             staged = sum(1 for c in status.changes if c.xy != "??" and c.xy[0] != " ")
-            state = f"Dirty · {n} changed path{'s' if n != 1 else ''}" + (f" ({staged} staged)" if staged else "") if n else "Clean · No changes"
-            summary = f"Git · {status.branch} · {state}"
-            meta = f"Repo: {_display(status.root.name)} · {_sync_summary_suffix(status)}"
-            if self._host_kind:
-                meta += f" · CLI: {self._host_kind}"
+            conflicts = sum(1 for c in status.changes if c.xy in _CONFLICTS)
+            if conflicts:
+                state = f"Conflicts · {conflicts} unmerged path{'s' if conflicts != 1 else ''}"
+                if not self._suggested_terminal_cmd:
+                    self._suggested_terminal_cmd = "git status"
+            elif n:
+                state = f"Dirty · {n} changed path{'s' if n != 1 else ''}" + (f" ({staged} staged)" if staged else "")
             else:
-                meta += " · PR CLI: install gh or glab"
+                state = "Clean · No changes"
+            summary = f"Git · {status.branch} · {state}"
             changes.add_options(_change_label(change) for change in status.changes)
             if changes.option_count:
                 changes.highlighted = min(prev_index or 0, changes.option_count - 1)
         self.query_one("#git-summary", Static).update(summary)
-        self.query_one("#git-meta", Static).update(meta)
         self._update_draft_warning()
         self._update_remote_select()
+        if status is not None:
+            self._update_meta_line(status)
         self._update_branch_select()
         self._set_controls_enabled()
 
@@ -433,6 +459,7 @@ class GitStatusScreen(DbtDialog):
     async def _reload(self, notice: str = "", *, trigger_reconcile: bool = False) -> None:
         error = ""
         branches: tuple[GitBranch, ...] = ()
+        remote_urls: dict[str, str] = {}
         host_kind = ""
         try:
             status = await asyncio.to_thread(git_status, self.home)
@@ -442,6 +469,10 @@ class GitStatusScreen(DbtDialog):
                 branches = await asyncio.to_thread(list_git_branches, self.home, status)
             except DbtError:
                 branches = ()
+            try:
+                remote_urls = await asyncio.to_thread(git_remote_urls, self.home, status)
+            except DbtError:
+                remote_urls = {}
             try:
                 host = await asyncio.to_thread(detect_pr_host_cli, self.home, status)
                 host_kind = host.kind if host is not None else ""
@@ -453,8 +484,11 @@ class GitStatusScreen(DbtDialog):
             notice = f"{notice} {error}".strip()
         if self._active():
             self._branches = branches
+            self._remote_urls = remote_urls
             self._host_kind = host_kind
             self._show_status(status)
+            if not notice and status is not None and any(c.xy in _CONFLICTS for c in status.changes):
+                notice = "Merge conflicts detected. Click Terminal… (`git status`) to resolve and complete the merge."
             self._message(notice)
             self._publish(status, error)
             if trigger_reconcile and status is not None and self._reconcile is not None:

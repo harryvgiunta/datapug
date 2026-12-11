@@ -210,6 +210,7 @@ def test_live_comparison_uses_recorded_targets_and_validates_key(tmp_path, postg
 
 
 def test_parse_comparison_keys_and_diff_row_payloads():
+    from decimal import Decimal
     from datapug.dbt_impact import diff_row_payloads, parse_comparison_keys
 
     assert parse_comparison_keys('id') == ('id',)
@@ -220,12 +221,25 @@ def test_parse_comparison_keys_and_diff_row_payloads():
             parse_comparison_keys(bad)
 
     diffs = diff_row_payloads(
-        {'id': 1, 'amount': 10, 'status': 'pending', 'removed_col': 'old'},
-        {'id': 1, 'amount': 25, 'status': 'pending', 'added_col': 'new'},
+        {
+            'id': 1,
+            'amount': Decimal('100000000000000001'),
+            'flag': True,
+            'status': 'pending',
+            'removed_col': 'old',
+        },
+        {
+            'id': 1,
+            'amount': Decimal('100000000000000002'),
+            'flag': 1,  # JSONB boolean true != number 1
+            'status': 'pending',
+            'added_col': 'new',
+        },
     )
     assert diffs == (
         ('added_col', '<missing>', 'new'),
-        ('amount', '10', '25'),
+        ('amount', '100000000000000001', '100000000000000002'),
+        ('flag', 'True', '1'),
         ('removed_col', 'old', '<missing>'),
     )
 
@@ -266,11 +280,14 @@ def test_composite_key_comparison_and_bounded_row_drilldown(tmp_path, monkeypatc
                 ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
                 ['base_schema', 'orders_base', 'line_no', 23, -1, 0],
             ]}
-        if 'jsonb_build_object' in query:
+        if 'pg_catalog.jsonb_each' in query:
+            # Single-snapshot combined query returns stats row (row_kind=0) + sampled diff rows (row_kind=1).
             return {'rows': [
-                ['changed', '{"order_id": 2, "line_no": 1}', '{"order_id": 2, "line_no": 1, "amount": 10}', '{"order_id": 2, "line_no": 1, "amount": 99}'],
-                ['added', '{"order_id": 3, "line_no": 2}', None, '{"order_id": 3, "line_no": 2, "amount": 50}'],
-                ['removed', '{"order_id": 4, "line_no": 1}', '{"order_id": 4, "line_no": 1, "amount": 5}', None],
+                [0, 0, 0, 1, 1, 1, 10, None, None, None],
+                [1, 1, None, None, None, None, None, 'changed', '{"order_id": "2", "line_no": "1"}',
+                 '[["amount", "100000000000000001", "100000000000000002"], ["flag", "true", "1"]]'],
+                [1, 2, None, None, None, None, None, 'added', '{"order_id": "3", "line_no": "2"}', None],
+                [1, 3, None, None, None, None, None, 'removed', '{"order_id": "4", "line_no": "1"}', None],
             ]}
         return {'rows': [[0, 1, 1, 1, 10]]}
 
@@ -284,14 +301,40 @@ def test_composite_key_comparison_and_bounded_row_drilldown(tmp_path, monkeypatc
     assert len(sample.rows) == 2
     assert sample.rows[0].status == 'changed'
     assert sample.rows[0].key_values == (('order_id', '2'), ('line_no', '1'))
-    assert sample.rows[0].changed_columns == (('amount', '10', '99'),)
+    assert sample.rows[0].changed_columns == (
+        ('amount', '100000000000000001', '100000000000000002'),
+        ('flag', 'true', '1'),
+    )
     assert sample.rows[1].status == 'added'
-    assert any('GROUP BY k0, k1' in q and 'k0 IS NULL OR k1 IS NULL' in q for q in executed_queries)
+
+    # Must execute ONLY ONE data comparison query (single MVCC snapshot), with server-side JSONB diffing & truncation!
+    data_queries = [q for q in executed_queries if 'both_rows' in q]
+    assert len(data_queries) == 1
+    q = data_queries[0]
+    assert 'GROUP BY k0, k1' in q and 'k0 IS NULL OR k1 IS NULL' in q
+    assert 'pg_catalog.jsonb_each' in q and 'IS DISTINCT FROM' in q
+    assert 'pg_catalog.left(' in q and 'LIMIT 20' in q
+    assert 'ORDER BY row_kind, ord' in q
 
     formatted = DbtImpactScreen._format_sample(sample)
-    assert '[CHANGED] order_id=2, line_no=1 | amount: 10 -> 99' in formatted
+    assert '[CHANGED] order_id=2, line_no=1 | amount: 100000000000000001 -> 100000000000000002; flag: true -> 1' in formatted
     assert '[ADDED] order_id=3, line_no=2' in formatted
     assert 'truncated to 25' in formatted
+
+    # Null/duplicate keys in the single-snapshot query withhold counts and samples.
+    def bad_key_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
+        if 'current_database()' in query:
+            return {'rows': [['analytics', 'tester', 'dev_schema', ['pg_catalog', 'dev_schema']]]}
+        if 'pg_attribute' in query:
+            return {'rows': [
+                ['dev_schema', 'orders_dev', 'order_id', 23, -1, 0],
+                ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
+            ]}
+        return {'rows': [[0, 0, 2, 0, 0, 0, 0, None, None, None]]}
+
+    monkeypatch.setattr(dbt_impact, 'execute_sql', bad_key_execute_sql)
+    with pytest.raises(DbtError, match='nulls or duplicates'):
+        sample_materialization_changes(result, source, conn, 'order_id', Event(), timeout=5, limit=2)
 
     # Type mismatch on second composite key column is refused before data read.
     def mismatched_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
