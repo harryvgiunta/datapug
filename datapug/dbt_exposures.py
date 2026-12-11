@@ -91,6 +91,8 @@ def dependency_expression(resource: DbtResource, project_package: str = "") -> s
     if resource.kind == "source":
         return f"source({resource.source!r}, {resource.name!r})"
     if resource.kind == "metric":
+        if resource.package and project_package and resource.package != project_package:
+            return f"metric({resource.package!r}, {resource.name!r})"
         return f"metric({resource.name!r})"
     if resource.package and project_package and resource.package != project_package:
         args = f"{resource.package!r}, {resource.name!r}"
@@ -355,9 +357,22 @@ def _entry_span(text: str, seq: yaml.SequenceNode, idx: int) -> tuple[int, int, 
                 break
         entry_end = starts[end_line]
     else:
-        end_line = item.end_mark.line
-        if end_line + 1 < len(starts):
-            entry_end = starts[end_line + 1]
+        # PyYAML sets end_mark to column 0 of the *next* line (e.g. a following `models:`
+        # top-level section) once a block mapping ends; never consume that following line.
+        if item.end_mark.column == 0:
+            end_line = item.end_mark.line
+        else:
+            end_line = item.end_mark.line + 1
+        while end_line > scan_line + 1 and end_line < len(starts):
+            prev_start = starts[end_line - 1]
+            prev_end = starts[end_line]
+            stripped = text[prev_start:prev_end].strip()
+            if not stripped or stripped.startswith("#"):
+                end_line -= 1
+            else:
+                break
+        if end_line < len(starts):
+            entry_end = starts[end_line]
         else:
             entry_end = len(text)
     return entry_start, entry_end, indent

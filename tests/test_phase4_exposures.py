@@ -357,3 +357,109 @@ def test_exposure_selector_references_detect_structured_yaml_without_comments(tm
     del_plan = plan_delete_exposure(files, index, exec_exp)
     del_notes = " ".join(del_plan.impact_notes)
     assert "selectors.yml:6" in del_notes and "selectors.yml:11" in del_notes and "selectors.yml:12" in del_notes
+
+
+def test_exposure_edit_append_and_delete_preserve_following_models_section(tmp_path):
+    from datapug.dbt_exposures import dependency_expression
+    from datapug.dbt_index import DbtResource
+
+    root = project(tmp_path)
+    put(root, "models/fct_orders.sql", "select 1 as order_id\n")
+    shared_yaml = (
+        "version: 2\n"
+        "exposures:\n"
+        "  - name: exec_dashboard\n"
+        "    type: dashboard\n"
+        "    owner:\n"
+        "      name: Alice\n"
+        "    depends_on:\n"
+        "      - ref('fct_orders')\n"
+        "models:\n"
+        "  - name: fct_orders\n"
+        "    description: Keep this models section intact\n"
+    )
+    put(root, "models/schema.yml", shared_yaml)
+    files = DbtFiles(root)
+    index = DbtIndex(files, {})
+    exp = next(iter(index.exposures.values()))
+
+    # 1. Edit final exposure's last field (depends_on) when `models:` follows immediately with zero blank lines.
+    edit_plan = plan_create_or_edit_exposure(
+        files,
+        index,
+        ExposureSpec(
+            name=exp.name,
+            type=exp.type,
+            owner_name="Alice",
+            description="Updated summary",
+            depends_on=("ref('fct_orders')",),
+        ),
+        existing=exp,
+    )
+    apply_exposure_plan(files, edit_plan)
+    after_edit = (root / "models/schema.yml").read_text(encoding="utf-8")
+    assert "\nmodels:\n  - name: fct_orders\n" in after_edit
+    assert "Keep this models section intact" in after_edit
+    assert "Updated summary" in after_edit
+
+    # 2. Append a second exposure before `models:`.
+    files2 = DbtFiles(root)
+    index2 = DbtIndex(files2, {})
+    add_plan = plan_create_or_edit_exposure(
+        files2,
+        index2,
+        ExposureSpec(
+            name="second_app",
+            type="application",
+            owner_name="Bob",
+            depends_on=("ref('fct_orders')",),
+        ),
+        path="models/schema.yml",
+    )
+    apply_exposure_plan(files2, add_plan)
+    after_add = (root / "models/schema.yml").read_text(encoding="utf-8")
+    assert "second_app" in after_add
+    assert "\nmodels:\n  - name: fct_orders\n" in after_add
+
+    # 3. Delete both exposures -> `models:` still survives cleanly!
+    for exp_name in ("second_app", "exec_dashboard"):
+        f_cur = DbtFiles(root)
+        i_cur = DbtIndex(f_cur, {})
+        target_exp = next(e for e in i_cur.exposures.values() if e.name == exp_name)
+        apply_exposure_plan(f_cur, plan_delete_exposure(f_cur, i_cur, target_exp))
+    after_del = (root / "models/schema.yml").read_text(encoding="utf-8")
+    assert "models:\n  - name: fct_orders\n" in after_del
+    assert "Keep this models section intact" in after_del
+
+    # 4. Cross-package metric dependency uses qualified metric('pkg', 'name').
+    cross_metric = DbtResource(
+        key="metric:ext:rev",
+        kind="metric",
+        name="revenue",
+        package="finance_pkg",
+        path="",
+    )
+    assert dependency_expression(cross_metric, "demo") == "metric('finance_pkg', 'revenue')"
+
+
+@async_test
+async def test_tui_exposure_refuses_dirty_target_yaml_draft(tmp_path):
+    root = _exposure_project(tmp_path)
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(root), "models/exposures.yml")
+        await app.workers.wait_for_complete()
+        # Simulate an unsaved editor draft on models/exposures.yml.
+        app._dbt_file["revision"] = "0" * 64
+
+        app.action_dbt_new_exposure()
+        await pilot.pause()
+        assert isinstance(app.screen, ExposureEditorScreen)
+        app.screen.query_one("#exp-name", Input).value = "blocked_exp"
+        app.screen.query_one("#exp-owner-name", Input).value = "Alice"
+        assert await pilot.click("#exp-preview")
+        await pilot.pause()
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "unsaved editor edits" in msg.lower()
+        assert app.screen._plan is None
+        await pilot.press("escape")

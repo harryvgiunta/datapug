@@ -217,6 +217,11 @@ class ExposureEditorScreen(DbtDialog):
             else "Review the YAML diff and click Apply to write."
         )
 
+    def _check_not_dirty(self, target_path: str) -> None:
+        dirty = self.ide._dbt_rename_dirty(self.home)
+        if target_path in dirty:
+            raise DbtError(f"{target_path} has unsaved editor edits. Save or reload it before modifying exposures.")
+
     @on(Button.Pressed, "#exp-preview")
     def _preview(self) -> None:
         if not self._same_site():
@@ -226,6 +231,7 @@ class ExposureEditorScreen(DbtDialog):
             spec = self._collect_spec()
             target_path = self.query_one("#exp-path", Input).value.strip() or "models/exposures.yml"
             plan = plan_create_or_edit_exposure(project, self.index, spec, path=target_path, existing=self.existing)
+            self._check_not_dirty(plan.path)
         except (DbtError, OSError) as exc:
             self._message(str(exc) if isinstance(exc, DbtError) else "Could not plan exposure YAML.")
             return
@@ -238,6 +244,7 @@ class ExposureEditorScreen(DbtDialog):
         try:
             project = DbtFiles(self.home)
             plan = plan_delete_exposure(project, self.index, self.existing)
+            self._check_not_dirty(plan.path)
         except (DbtError, OSError) as exc:
             self._message(str(exc) if isinstance(exc, DbtError) else "Could not plan exposure deletion.")
             return
@@ -255,6 +262,7 @@ class ExposureEditorScreen(DbtDialog):
         if plan is None or plan.has_errors or not self._same_site():
             return
         try:
+            self._check_not_dirty(plan.path)
             project = DbtFiles(self.home)
             with self.ide.session.guard_dbt_files(self.home, plan.path):
                 saved = apply_exposure_plan(project, plan)
