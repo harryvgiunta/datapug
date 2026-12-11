@@ -6199,6 +6199,14 @@ class DataPugApp(App):
         """Gate project-defined tasks behind trust, then run in non-interactive or interactive mode."""
         if self._closing:
             return
+        # Flush pending editor drafts before fingerprinting task definitions or launching processes,
+        # so an unsaved edit to a Makefile/task file cannot slip in after trust verification.
+        self._flush_workspace()
+        try:
+            self.ai_panel._flush_chat()
+        except Exception:
+            pass
+
         intent_spec = spec
         fingerprint_changed = False
         if spec.project_defined:
@@ -6233,13 +6241,6 @@ class DataPugApp(App):
 
             self.push_screen(TaskTrustScreen(spec), trust_decision)
             return
-
-        # Flush drafts and chats before launching external processes.
-        self._flush_workspace()
-        try:
-            self.ai_panel._flush_chat()
-        except Exception:
-            pass
 
         home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
         repo_root = self._enclosing_git_root(home) if home else None

@@ -630,3 +630,57 @@ def test_composite_key_comparison_and_bounded_row_drilldown(tmp_path, monkeypatc
     monkeypatch.setattr(dbt_impact, 'execute_sql', mismatched_execute_sql)
     with pytest.raises(DbtError, match='same named key'):
         compare_materializations(result, source, conn, 'order_id, line_no', Event(), timeout=5)
+
+    # Final publication guard rejects results when the deadline expires after SQL returns.
+    clock = [0.0]
+
+    def advancing_monotonic():
+        return clock[0]
+
+    def slow_post_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
+        if 'current_database()' in query:
+            return {'rows': [['analytics', 'tester', 'dev_schema', ['pg_catalog', 'dev_schema']]]}
+        if 'pg_attribute' in query:
+            return {'rows': [
+                ['dev_schema', 'orders_dev', 'order_id', 23, -1, 0],
+                ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
+            ]}
+        clock[0] = 99.0  # Simulate deadline expiring during/after the final read.
+        if 'pg_catalog.jsonb_each' in query:
+            return {'rows': [[0, 0, 0, 1, 0, 0, 0, None, None, None]]}
+        return {'rows': [[0, 1, 0, 0, 0]]}
+
+    monkeypatch.setattr(dbt_impact, 'monotonic', advancing_monotonic)
+    monkeypatch.setattr(dbt_impact, 'execute_sql', slow_post_execute_sql)
+    clock[0] = 0.0
+    with pytest.raises(DbtError, match='timed out'):
+        compare_materializations(result, source, conn, 'order_id', Event(), timeout=5)
+    clock[0] = 0.0
+    with pytest.raises(DbtError, match='timed out'):
+        sample_materialization_changes(result, source, conn, 'order_id', Event(), timeout=5, limit=2)
+
+    # Also cover deadline expiring specifically during final verify_comparison before publication.
+    real_verify = dbt_impact.verify_comparison
+    verify_calls = [0]
+
+    def slow_final_verify(imp, src, c):
+        real_verify(imp, src, c)
+        verify_calls[0] += 1
+        if verify_calls[0] == 2:
+            clock[0] = 99.0
+
+    def fast_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
+        if 'current_database()' in query:
+            return {'rows': [['analytics', 'tester', 'dev_schema', ['pg_catalog', 'dev_schema']]]}
+        if 'pg_attribute' in query:
+            return {'rows': [
+                ['dev_schema', 'orders_dev', 'order_id', 23, -1, 0],
+                ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
+            ]}
+        return {'rows': [[0, 0, 0, 1, 0, 0, 0, None, None, None]]}
+
+    monkeypatch.setattr(dbt_impact, 'execute_sql', fast_execute_sql)
+    monkeypatch.setattr(dbt_impact, 'verify_comparison', slow_final_verify)
+    clock[0] = 0.0
+    with pytest.raises(DbtError, match='timed out'):
+        sample_materialization_changes(result, source, conn, 'order_id', Event(), timeout=5, limit=2)

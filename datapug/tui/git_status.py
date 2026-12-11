@@ -431,7 +431,14 @@ class GitStatusScreen(DbtDialog):
             return False
         return True
 
-    def _start(self, message: str, job: Callable[[], Awaitable[None]], *, creating: bool = False) -> None:
+    def _start(
+        self,
+        message: str,
+        job: Callable[[], Awaitable[None]],
+        *,
+        creating: bool = False,
+        reconcile_on_error: bool = False,
+    ) -> None:
         if self._busy or not self._active():
             return
         self._busy, self._creating = True, creating
@@ -448,7 +455,12 @@ class GitStatusScreen(DbtDialog):
                     if self._host_kind and any(tok in msg.lower() for tok in ("auth", "login", "token", "logged in")):
                         self._suggested_terminal_cmd = f"{self._host_kind} auth login"
                         msg += f" (Click Terminal… for `{self._suggested_terminal_cmd}`.)"
-                    self._message(msg)
+                    if reconcile_on_error:
+                        await self._reload(msg, trigger_reconcile=True)
+                    else:
+                        self._message(msg)
+                elif reconcile_on_error and self._is_current() and self._reconcile is not None:
+                    self._reconcile(self._root, True)
             finally:
                 self._busy = self._creating = False
                 if self.is_mounted:
@@ -595,7 +607,7 @@ class GitStatusScreen(DbtDialog):
                 if self._active():
                     await self._reload(result.message, trigger_reconcile=result.ok)
 
-            self._start(f"Discarding {_display(change.path)}…", do_discard, creating=True)
+            self._start(f"Discarding {_display(change.path)}…", do_discard, creating=True, reconcile_on_error=True)
 
         self.app.push_screen(GitDiscardConfirmScreen(change.path), confirmed)
 
@@ -640,7 +652,7 @@ class GitStatusScreen(DbtDialog):
                 # pre-commit hooks frequently reformat staged/working-tree files before failing.
                 await self._reload(notice, trigger_reconcile=True)
 
-        self._start("Committing staged changes…", do_commit, creating=True)
+        self._start("Committing staged changes…", do_commit, creating=True, reconcile_on_error=True)
 
     @on(Button.Pressed, "#git-fetch")
     def _fetch(self) -> None:
@@ -680,9 +692,9 @@ class GitStatusScreen(DbtDialog):
                 elif result.needs_interactive:
                     self._suggested_terminal_cmd = "git pull"
                     notice += " (Click Terminal… to resolve interactively.)"
-                await self._reload(notice, trigger_reconcile=result.ok)
+                await self._reload(notice, trigger_reconcile=True)
 
-        self._start("Pulling (--ff-only)…", do_pull, creating=True)
+        self._start("Pulling (--ff-only)…", do_pull, creating=True, reconcile_on_error=True)
 
     @on(Button.Pressed, "#git-push")
     def _push(self) -> None:
@@ -707,9 +719,9 @@ class GitStatusScreen(DbtDialog):
                         else "git push"
                     )
                     notice += f" (Click Terminal… to run `{self._suggested_terminal_cmd}` interactively.)"
-                await self._reload(notice, trigger_reconcile=result.ok)
+                await self._reload(notice, trigger_reconcile=True)
 
-        self._start("Pushing branch…", do_push, creating=True)
+        self._start("Pushing branch…", do_push, creating=True, reconcile_on_error=True)
 
     @on(Button.Pressed, "#git-switch-branch")
     def _switch_branch(self) -> None:
@@ -725,9 +737,9 @@ class GitStatusScreen(DbtDialog):
         async def do_switch() -> None:
             result = await asyncio.to_thread(switch_git_branch, self.home, status, branch_name, track_remote=(kind == "remote"))
             if self._active():
-                await self._reload(result.message, trigger_reconcile=result.ok)
+                await self._reload(result.message, trigger_reconcile=True)
 
-        self._start(f"Switching to {_display(branch_name)}…", do_switch, creating=True)
+        self._start(f"Switching to {_display(branch_name)}…", do_switch, creating=True, reconcile_on_error=True)
 
     @on(Input.Submitted, "#git-branch-name")
     @on(Button.Pressed, "#git-create-branch")
@@ -749,7 +761,7 @@ class GitStatusScreen(DbtDialog):
                     field.value = ""
                 await self._reload(f"Created and switched to {_display(name)}.", trigger_reconcile=True)
 
-        self._start("Creating branch…", create, creating=True)
+        self._start("Creating branch…", create, creating=True, reconcile_on_error=True)
 
     @on(Button.Pressed, "#git-pr-create")
     def _create_pr(self) -> None:

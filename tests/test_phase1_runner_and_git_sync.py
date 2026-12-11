@@ -909,3 +909,273 @@ async def test_tui_git_dialog_shows_sanitized_remote_url_and_conflict_recovery_h
         assert "pw123" not in meta
         await pilot.press("escape")
 
+
+@pytest.mark.parametrize("mode", ["interactive", "non_interactive"])
+@async_test
+async def test_tui_task_unsaved_editor_edit_requires_renewed_trust_before_launch(tmp_path, mode):
+    from datapug.command_runner import refresh_command_spec_trust
+
+    root = project(tmp_path)
+    makefile = put(root, "Makefile", "check:\n\techo v1\n")
+    marker = tmp_path / f"launched_{mode}.log"
+    launches: list[str] = []
+
+    @contextmanager
+    def fake_suspend():
+        yield
+
+    def fake_runner(spec: CommandSpec) -> int:
+        launches.append(makefile.read_text(encoding="utf-8"))
+        return 0
+
+    if mode == "interactive":
+        task = next(t for t in discover_project_tasks(root) if t.name == "make check")
+        spec = CommandSpec(
+            argv=task.argv,
+            cwd=task.cwd,
+            mode="interactive",
+            label=task.name,
+            project_defined=True,
+            trust_fingerprint=task.trust_fingerprint,
+            source_file=task.source_file,
+        )
+    else:
+        script = (
+            f"import pathlib\n"
+            f"p = pathlib.Path({str(marker)!r})\n"
+            f"prev = p.read_text(encoding='utf-8') if p.exists() else ''\n"
+            f"p.write_text(prev + 'ran\\n', encoding='utf-8')\n"
+        )
+        spec = refresh_command_spec_trust(CommandSpec(
+            argv=(sys.executable, "-c", script),
+            cwd=root,
+            mode="non_interactive",
+            label="streamed check",
+            project_defined=True,
+            source_file="Makefile",
+        ))
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        # 1. Approve task for workspace and execute once.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+        run_id = app.runs.records[0].id
+
+        # 2. Modify Makefile in the editor WITHOUT saving to disk yet.
+        app.open_dbt_file(str(root), "Makefile")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        modified = "check:\n\techo edited_before_autosave\n"
+        app.editor.load_text(modified)
+        assert makefile.read_text(encoding="utf-8") == "check:\n\techo v1\n"
+
+        # 3. Immediately rerun before autosave -> must flush edit first and demand renewed trust BEFORE launch.
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert makefile.read_text(encoding="utf-8") == modified
+        assert not app.runs.busy
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+
+        # 4. Cancelling trust keeps launch count unchanged; approving once runs the updated task.
+        assert await pilot.click("#task-trust-cancel")
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 1
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-once")
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        if mode == "interactive":
+            assert len(launches) == 2 and launches[-1] == modified
+        else:
+            assert marker.read_text(encoding="utf-8").splitlines() == ["ran", "ran"]
+
+
+@async_test
+async def test_tui_cancelled_and_timed_out_commands_reconcile_partial_file_edits(tmp_path):
+    root = project(tmp_path)
+    orders = put(root, "models/orders.sql", "select 1 as id\n")
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.editor.text == "select 1 as id\n"
+
+        # 1. Cancelled streaming command mutates file before cancellation -> clean buffer must reconcile.
+        cancel_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 201 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_CANCEL', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", cancel_script),
+            cwd=root,
+            mode="non_interactive",
+            label="cancel-writer",
+        ))
+        async with asyncio.timeout(10):
+            while not (app.runs.records and any("WRITTEN_CANCEL" in m for m in app.runs.records[0].messages)):
+                await pilot.pause(0.02)
+        app.runs.cancel()
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        assert app.runs.records[0].status == "cancelled"
+        assert app.editor.text == "select 201 as id\n"
+
+        # 2. Timed-out streaming command mutates file before timeout -> clean buffer must reconcile.
+        timeout_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 302 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_TIMEOUT', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", timeout_script),
+            cwd=root,
+            mode="non_interactive",
+            label="timeout-writer",
+            timeout_seconds=0.8,
+        ))
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.05)
+        await pilot.pause()
+        assert app.runs.records[0].status == "failed"
+        assert any("timed out" in m.lower() for m in app.runs.records[0].messages)
+        assert app.editor.text == "select 302 as id\n"
+
+        # 3. Dirty buffer is preserved (never overwritten) when a timed-out command mutates disk.
+        app.editor.load_text("select 999 as dirty_draft\n")
+        dirty_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 404 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"time.sleep(30)\n"
+        )
+        # Prevent pre-launch autosave from saving dirty_draft by marking disk revision stale.
+        app._dbt_file["revision"] = "0" * 64
+        app.execute_command_spec(CommandSpec(
+            argv=(sys.executable, "-c", dirty_script),
+            cwd=root,
+            mode="non_interactive",
+            label="dirty-timeout-writer",
+            timeout_seconds=0.8,
+        ))
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.05)
+        await pilot.pause()
+        assert orders.read_text(encoding="utf-8") == "select 404 as id\n"
+        assert app.editor.text == "select 999 as dirty_draft\n"
+
+        # 4. Source/workspace guard: cancelling after switching workspace must NOT reconcile into the new scope.
+        reconciled_after_switch: list[object] = []
+        guard_script = (
+            f"import pathlib, time\n"
+            f"pathlib.Path({str(orders)!r}).write_text('select 505 as id\\n', encoding='utf-8', newline='\\n')\n"
+            f"print('WRITTEN_GUARD', flush=True)\n"
+            f"time.sleep(30)\n"
+        )
+        app.runs.start_command(
+            CommandSpec(argv=(sys.executable, "-c", guard_script), cwd=root, mode="non_interactive", label="guard-writer"),
+            trusted=True,
+            on_reconcile=reconciled_after_switch.append,
+        )
+        async with asyncio.timeout(10):
+            while not (app.runs.records and any("WRITTEN_GUARD" in m for m in app.runs.records[0].messages)):
+                await pilot.pause(0.02)
+        from datapug.engine import DataSource
+
+        app.session.sources[app.session.active_id] = DataSource(
+            app.session.active_id, "Replaced", "", "disconnected", "postgres"
+        )
+        app.runs.cancel()
+        async with asyncio.timeout(10):
+            while app.runs.busy:
+                await pilot.pause(0.02)
+        await pilot.pause()
+        assert not reconciled_after_switch
+
+
+@async_test
+async def test_tui_timed_out_git_commit_hook_reconciles_clean_buffer(tmp_path, monkeypatch):
+    from datapug import dbt_git
+    from datapug.tui.git_status import GitStatusScreen
+
+    _, work, dbt_root = _init_repo_with_remote(tmp_path)
+    orders = put(dbt_root, "models/orders.sql", "select 10 as staged\n")
+    rel_orders = orders.relative_to(work).as_posix()
+    _run_git(work, "add", rel_orders)
+
+    # Pre-commit hook reformats orders.sql, then hangs past the Git timeout.
+    hook = work / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(
+        f"#!/bin/sh\n"
+        f"printf 'select 777 as hook_formatted\\n' > '{rel_orders}'\n"
+        f"sleep 30\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    orig_init = dbt_git._UserGit.__init__
+
+    def fast_timeout_init(self, executable: str, *, timeout: float = 45.0) -> None:
+        orig_init(self, executable, timeout=min(timeout, 0.8))
+
+    monkeypatch.setattr(dbt_git._UserGit, "__init__", fast_timeout_init)
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=dbt_root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(dbt_root), "models/orders.sql")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.editor.text == "select 10 as staged\n"
+
+        await pilot.press("alt+g")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, GitStatusScreen)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        app.screen.query_one("#git-commit-message", Input).value = "trigger slow hook"
+        assert await pilot.click("#git-commit")
+        async with asyncio.timeout(15):
+            while app.screen._busy:
+                await pilot.pause(0.05)
+        await app.screen.workers.wait_for_complete()
+        await pilot.pause()
+
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "timed out" in msg.lower()
+        assert orders.read_text(encoding="utf-8") == "select 777 as hook_formatted\n"
+        assert app.editor.text == "select 777 as hook_formatted\n"
+        await pilot.press("escape")
+

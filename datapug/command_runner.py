@@ -53,6 +53,10 @@ _JUST_RECIPE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?:\s+[^:#\r\n]*)?
 class CommandRunnerError(DbtError):
     """Safe, user-displayable error from the managed command runner."""
 
+    def __init__(self, message: str, *, changes: FingerprintDiff | None = None) -> None:
+        super().__init__(message)
+        self.changes = changes
+
 
 @dataclass(frozen=True, slots=True)
 class ProjectTask:
@@ -913,6 +917,7 @@ async def run_command_streaming(
     spec: CommandSpec,
     *,
     on_output: Callable[[str], None] | None = None,
+    on_changes: Callable[[FingerprintDiff], None] | None = None,
     project_root: Path | None = None,
     repo_root: Path | None = None,
     trusted: bool = False,
@@ -925,6 +930,23 @@ async def run_command_streaming(
     argv = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
     before = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
     started = time()
+
+    async def _capture_changes() -> FingerprintDiff:
+        snap = asyncio.create_task(
+            asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+        )
+        after: WorkspaceFingerprint | None = None
+        while not snap.done():
+            try:
+                after = await asyncio.shield(snap)
+            except asyncio.CancelledError:
+                continue
+        if after is None:
+            after = snap.result()
+        diff = diff_fingerprints(before, after)
+        if on_changes is not None:
+            on_changes(diff)
+        return diff
 
     job = _WindowsJob() if os.name == "nt" else None
     spawn_argv = (
@@ -982,6 +1004,7 @@ async def run_command_streaming(
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 continue
+        await _capture_changes()
         status = "cancelled"
         raise
     except TimeoutError:
@@ -991,7 +1014,11 @@ async def run_command_streaming(
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 continue
-        raise CommandRunnerError(f"Command timed out after {int(spec.timeout_seconds)}s and was stopped.") from None
+        diff = await _capture_changes()
+        raise CommandRunnerError(
+            f"Command timed out after {int(spec.timeout_seconds)}s and was stopped.",
+            changes=diff,
+        ) from None
     except FileNotFoundError:
         cleanup = asyncio.create_task(_kill_and_reap(spawn, job))
         await asyncio.shield(cleanup)
@@ -1004,7 +1031,7 @@ async def run_command_streaming(
         if job is not None:
             job.close()
 
-    after = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
+    changes = await _capture_changes()
     return CommandResult(
         exit_code=exit_code,
         status=status,
@@ -1012,7 +1039,7 @@ async def run_command_streaming(
         truncated=truncated,
         started=started,
         finished=max(started, time()),
-        changes=diff_fingerprints(before, after),
+        changes=changes,
         label=spec.display_label,
         mode="non_interactive",
     )

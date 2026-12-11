@@ -1,6 +1,7 @@
 """First-class Exposure Create/Edit/Rename/Delete and Filter/Manage modals."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,29 @@ from .editing import DraftTextArea
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+
+def _same_project_path(root: Path, left: str, right: str) -> bool:
+    """Return True when two project-relative paths identify the same file on this OS/volume."""
+    if left == right:
+        return True
+    p_left = root / left
+    p_right = root / right
+    if os.path.normcase(os.path.normpath(str(p_left))) == os.path.normcase(os.path.normpath(str(p_right))):
+        return True
+    try:
+        if p_left.samefile(p_right):
+            return True
+    except OSError:
+        pass
+    # On case-insensitive POSIX volumes (e.g. default macOS APFS), non-existent drafts
+    # cannot be compared via samefile(); probe the project's dbt_project.yml instead.
+    if os.path.normpath(left).casefold() == os.path.normpath(right).casefold():
+        try:
+            return (root / "dbt_project.yml").samefile(root / "DBT_PROJECT.YML")
+        except OSError:
+            return False
+    return False
 
 
 class ExposureEditorScreen(DbtDialog):
@@ -218,9 +242,13 @@ class ExposureEditorScreen(DbtDialog):
         )
 
     def _check_not_dirty(self, target_path: str) -> None:
+        root = Path(self.home)
         dirty = self.ide._dbt_rename_dirty(self.home)
-        if target_path in dirty:
-            raise DbtError(f"{target_path} has unsaved editor edits. Save or reload it before modifying exposures.")
+        for dirty_path in sorted(dirty):
+            if _same_project_path(root, target_path, dirty_path):
+                raise DbtError(
+                    f"{dirty_path} has unsaved editor edits. Save or reload it before modifying exposures."
+                )
 
     @on(Button.Pressed, "#exp-preview")
     def _preview(self) -> None:

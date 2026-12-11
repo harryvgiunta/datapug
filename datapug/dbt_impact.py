@@ -488,6 +488,12 @@ def _compare_snapshot(
     keys = parse_comparison_keys(key)
     deadline = monotonic() + min(timeout, 10)
 
+    def check_active() -> None:
+        if stop.is_set():
+            raise DbtError('Read cancelled; no comparison published.')
+        if monotonic() >= deadline:
+            raise DbtError('Read timed out; no comparison published.')
+
     def read(query, limit):
         remaining = deadline - monotonic()
         if stop.is_set() or remaining <= 0:
@@ -529,8 +535,7 @@ def _compare_snapshot(
                      count(*) FILTER (WHERE nb=1 AND nd=1 AND variants>1),
                      count(*) FILTER (WHERE nb=1 AND nd=1 AND variants=1) FROM grain'''
             rows = read(counts_query, 1)
-            if stop.is_set():
-                raise DbtError('Read cancelled; no comparison published.')
+            check_active()
             if rows[0][0]:
                 raise DbtError('Comparison key contains nulls or duplicates; change counts withheld.')
             counts = DataChange(*rows[0][1:])
@@ -622,8 +627,7 @@ def _compare_snapshot(
             FROM sampled AS s
             ORDER BY row_kind, ord'''
             combined_rows = read(combined_query, capped + 2)
-            if stop.is_set():
-                raise DbtError('Read cancelled; no comparison published.')
+            check_active()
             if not combined_rows or combined_rows[0][0] != 0:
                 raise DbtError('Could not read comparison snapshot from PostgreSQL.')
             if combined_rows[0][2]:
@@ -657,8 +661,7 @@ def _compare_snapshot(
                 samples.append(RowDiffSample(str(status_str), key_vals, changed_cols))
 
         verify_comparison(impact, source, connection)
-        if stop.is_set():
-            raise DbtError('Read cancelled; no comparison published.')
+        check_active()
         return keys, counts, tuple(samples), truncated
 
 

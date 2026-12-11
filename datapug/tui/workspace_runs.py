@@ -289,6 +289,11 @@ class WorkspaceRuns:
         async def execute() -> None:
             self._started = True
             changes: FingerprintDiff | None = None
+
+            def capture_changes(diff: FingerprintDiff) -> None:
+                nonlocal changes
+                changes = diff
+
             try:
                 if self._cancelling:
                     raise asyncio.CancelledError
@@ -297,6 +302,7 @@ class WorkspaceRuns:
                 result = await run_command_streaming(
                     spec,
                     on_output=on_output,
+                    on_changes=capture_changes,
                     project_root=project_root,
                     repo_root=repo_root,
                     trusted=trusted,
@@ -311,6 +317,8 @@ class WorkspaceRuns:
                 on_output("Command cancelled.")
             except (CommandRunnerError, DbtError) as exc:
                 record.status = "failed"
+                if isinstance(exc, CommandRunnerError) and exc.changes is not None:
+                    changes = exc.changes
                 on_output(str(exc))
             except (OSError, ValueError):
                 record.status = "failed"

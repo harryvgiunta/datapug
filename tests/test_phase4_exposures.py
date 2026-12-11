@@ -463,3 +463,76 @@ async def test_tui_exposure_refuses_dirty_target_yaml_draft(tmp_path):
         assert "unsaved editor edits" in msg.lower()
         assert app.screen._plan is None
         await pilot.press("escape")
+
+
+def test_exposure_same_project_path_respects_filesystem_case_semantics(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from datapug.tui.dbt_exposures import _same_project_path
+
+    root = _exposure_project(tmp_path)
+    assert _same_project_path(root, "models/exposures.yml", "models/exposures.yml") is True
+
+    # Case-insensitive OS (Windows normcase behavior): matches even for differing case.
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    assert _same_project_path(root, "models/EXPOSURES.yml", "models/exposures.yml") is True
+    assert _same_project_path(root, "models/NEW_FILE.yml", "models/new_file.yml") is True
+
+    # Case-sensitive OS (POSIX ext4 behavior): distinct casing remains distinct.
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    monkeypatch.setattr(Path, "samefile", lambda self, other: False)
+    assert _same_project_path(root, "models/EXPOSURES.yml", "models/exposures.yml") is False
+
+    # Case-insensitive POSIX volume (e.g. default macOS APFS): samefile identifies same file.
+    monkeypatch.setattr(
+        Path,
+        "samefile",
+        lambda self, other: str(self).casefold() == str(other).casefold(),
+    )
+    assert _same_project_path(root, "models/EXPOSURES.yml", "models/exposures.yml") is True
+    assert _same_project_path(root, "models/NEW_FILE.yml", "models/new_file.yml") is True
+
+
+@async_test
+async def test_tui_exposure_refuses_dirty_lowercase_draft_when_targeting_uppercase_alias(tmp_path, monkeypatch):
+    import os
+
+    root = _exposure_project(tmp_path)
+    exp_file = root / "models/exposures.yml"
+    disk_before = exp_file.read_text(encoding="utf-8")
+    dirty_text = disk_before + "# unsaved editor edit\n"
+
+    # Exercise the real filesystem check on Windows/macOS; on case-sensitive Linux also verify
+    # the case-insensitive identity guard directly via normcase.
+    try:
+        naturally_case_insensitive = exp_file.samefile(root / "models/EXPOSURES.yml")
+    except OSError:
+        naturally_case_insensitive = False
+    if not naturally_case_insensitive:
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    async with app.run_test(size=(130, 44)) as pilot:
+        app.open_dbt_file(str(root), "models/exposures.yml")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        # Retain a dirty lowercase-path draft (stale revision prevents idle autosave from clearing it).
+        app._dbt_file["revision"] = "0" * 64
+        app.editor.load_text(dirty_text)
+        assert exp_file.read_text(encoding="utf-8") == disk_before
+
+        # Preview targeting the same file with different casing must refuse without mutating disk or editor.
+        app.action_dbt_new_exposure()
+        await pilot.pause()
+        assert isinstance(app.screen, ExposureEditorScreen)
+        app.screen.query_one("#exp-name", Input).value = "blocked_case_exp"
+        app.screen.query_one("#exp-owner-name", Input).value = "Alice"
+        app.screen.query_one("#exp-path", Input).value = "models/EXPOSURES.yml"
+        assert await pilot.click("#exp-preview")
+        await pilot.pause()
+        msg = str(app.screen.query_one("#dbt-message", Static).content)
+        assert "unsaved editor edits" in msg.lower()
+        assert app.screen._plan is None
+        assert exp_file.read_text(encoding="utf-8") == disk_before
+        assert app.editor.text == dirty_text
+        await pilot.press("escape")
