@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import ntpath
 import re
 from threading import Event
@@ -372,11 +373,107 @@ class DataChange:
     unchanged: int
 
 
-def compare_materializations(impact: Impact, source: DataSource, connection: object, key: str,
-                             stop: Event, *, timeout: float) -> DataChange:
-    """One PostgreSQL snapshot of both relations. Return counts, not key or row values."""
-    if not (_label(key, 63) and len(key.encode('utf-8')) <= 63):
-        raise DbtError('Enter one exact PostgreSQL key column name (at most 63 bytes).')
+@dataclass(frozen=True)
+class RowDiffSample:
+    status: str  # 'changed', 'added', or 'removed'
+    key_values: tuple[tuple[str, str], ...]
+    changed_columns: tuple[tuple[str, str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class DataDiffSample:
+    keys: tuple[str, ...]
+    counts: DataChange
+    rows: tuple[RowDiffSample, ...]
+    truncated: bool = False
+
+
+_MAX_KEY_COLUMNS = 8
+_MAX_SAMPLE_ROWS = 25
+_MAX_DIFF_COLS_PER_ROW = 20
+_MAX_CELL_PREVIEW = 120
+
+
+def parse_comparison_keys(key: str) -> tuple[str, ...]:
+    """Parse one or more comma-separated exact PostgreSQL key column names (up to 8, <= 63 bytes each)."""
+    raw_parts = [part.strip() for part in str(key).split(',')]
+    if not raw_parts or any(not part for part in raw_parts) or len(raw_parts) > _MAX_KEY_COLUMNS:
+        raise DbtError(
+            f'Enter 1 to {_MAX_KEY_COLUMNS} comma-separated PostgreSQL key column names (at most 63 bytes each).'
+        )
+    seen: set[str] = set()
+    keys: list[str] = []
+    for col in raw_parts:
+        if not (_label(col, 63) and len(col.encode('utf-8')) <= 63):
+            raise DbtError('Each PostgreSQL key column name must be a valid identifier (at most 63 bytes).')
+        if col in seen:
+            raise DbtError(f'Duplicate comparison key column: {col!r}.')
+        seen.add(col)
+        keys.append(col)
+    return tuple(keys)
+
+
+def _preview_value(value: object) -> str:
+    if value is None:
+        return 'NULL'
+    text = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+    text = text.replace('\r', ' ').replace('\n', ' ')
+    return text if len(text) <= _MAX_CELL_PREVIEW else text[:_MAX_CELL_PREVIEW - 1] + '…'
+
+
+def diff_row_payloads(base_row: object, dev_row: object) -> tuple[tuple[str, str, str], ...]:
+    """Return bounded (column, before_preview, after_preview) tuples for differing JSONB row fields."""
+    base_map = base_row if isinstance(base_row, dict) else {}
+    dev_map = dev_row if isinstance(dev_row, dict) else {}
+    diffs: list[tuple[str, str, str]] = []
+    for col in sorted(base_map.keys() | dev_map.keys()):
+        before_val = base_map.get(col)
+        after_val = dev_map.get(col)
+        if (col in base_map) != (col in dev_map) or before_val != after_val:
+            diffs.append((
+                str(col),
+                '<missing>' if col not in base_map else _preview_value(before_val),
+                '<missing>' if col not in dev_map else _preview_value(after_val),
+            ))
+            if len(diffs) >= _MAX_DIFF_COLS_PER_ROW:
+                break
+    return tuple(diffs)
+
+
+def _check_relation_keys(read, conn: Any, dev: tuple[str, str, str], base: tuple[str, str, str], keys: tuple[str, ...]) -> None:
+    def literal(value):
+        return pg.Literal(value).as_string(conn)
+
+    key_list = ', '.join(literal(k) for k in keys)
+    catalog = read(
+        'SELECT n.nspname, c.relname, a.attname, a.atttypid, a.atttypmod, a.attcollation '
+        'FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid=c.relnamespace '
+        'JOIN pg_catalog.pg_attribute AS a ON a.attrelid=c.oid '
+        "WHERE c.relkind IN ('r','p','m','v') AND a.attnum>0 AND NOT a.attisdropped "
+        f'AND a.attname IN ({key_list}) AND (n.nspname,c.relname) IN '
+        f'(({literal(dev[1])},{literal(dev[2])}),({literal(base[1])},{literal(base[2])}))',
+        len(keys) * 2 + 1,
+    )
+    by_rel: dict[tuple[str, str], dict[str, tuple[object, ...]]] = {}
+    for row in catalog:
+        by_rel.setdefault((row[0], row[1]), {})[row[2]] = tuple(row[3:])
+    dev_cols = by_rel.get((dev[1], dev[2]), {})
+    base_cols = by_rel.get((base[1], base[2]), {})
+    if any(k not in dev_cols or k not in base_cols or dev_cols[k] != base_cols[k] for k in keys):
+        raise DbtError('Both relations must expose the same named key with the same native type and collation.')
+
+
+def _compare_snapshot(
+    impact: Impact,
+    source: DataSource,
+    connection: object,
+    key: str,
+    stop: Event,
+    *,
+    timeout: float,
+    sample_limit: int = 0,
+) -> tuple[tuple[str, ...], DataChange, tuple[RowDiffSample, ...], bool]:
+    keys = parse_comparison_keys(key)
     deadline = monotonic() + min(timeout, 10)
 
     def read(query, limit):
@@ -396,32 +493,87 @@ def compare_materializations(impact: Impact, source: DataSource, connection: obj
                 or [s for s in identity[0][3] if not re.fullmatch(r'pg_temp_[0-9]+', s)] != ['pg_catalog', source.default_schema]):
             raise DbtError('The live PostgreSQL database, role or search path changed.')
         # Use exact names and key types, not a cast to text that could merge distinct keys.
-        def literal(value):
-            return pg.Literal(value).as_string(conn)
-        catalog = read('SELECT n.nspname, c.relname, a.atttypid, a.atttypmod, a.attcollation '
-                       'FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid=c.relnamespace '
-                       'JOIN pg_catalog.pg_attribute AS a ON a.attrelid=c.oid '
-                       "WHERE c.relkind IN ('r','p','m','v') AND a.attnum>0 AND NOT a.attisdropped "
-                       f'AND a.attname={literal(key)} AND (n.nspname,c.relname) IN '
-                       f'(({literal(dev[1])},{literal(dev[2])}),({literal(base[1])},{literal(base[2])}))', 2)
-        if len(catalog) != 2 or catalog[0][2:] != catalog[1][2:]:
-            raise DbtError('Both relations must expose the same named key with the same native type and collation.')
-        col = quote_identifier(key)
-        query = f'''WITH both_rows AS (
-            SELECT d.{col} AS k, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {relation_name(*dev[1:])} AS d
+        _check_relation_keys(read, conn, dev, base, keys)
+        quoted = tuple(quote_identifier(c) for c in keys)
+        d_keys = ', '.join(f'd.{c} AS k{i}' for i, c in enumerate(quoted))
+        b_keys = ', '.join(f'b.{c} AS k{i}' for i, c in enumerate(quoted))
+        k_refs = ', '.join(f'k{i}' for i in range(len(quoted)))
+        null_pred = ' OR '.join(f'k{i} IS NULL' for i in range(len(quoted)))
+        dev_rel = relation_name(*dev[1:])
+        base_rel = relation_name(*base[1:])
+        counts_query = f'''WITH both_rows AS (
+            SELECT {d_keys}, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {dev_rel} AS d
             UNION ALL
-            SELECT b.{col}, pg_catalog.to_jsonb(b.*), false FROM {relation_name(*base[1:])} AS b
+            SELECT {b_keys}, pg_catalog.to_jsonb(b.*), false FROM {base_rel} AS b
         ), grain AS (
-            SELECT k, count(*) FILTER (WHERE dev) AS nd, count(*) FILTER (WHERE NOT dev) AS nb,
-                   count(DISTINCT payload) AS variants FROM both_rows GROUP BY k
-        ) SELECT count(*) FILTER (WHERE k IS NULL OR nd>1 OR nb>1),
+            SELECT {k_refs}, count(*) FILTER (WHERE dev) AS nd, count(*) FILTER (WHERE NOT dev) AS nb,
+                   count(DISTINCT payload) AS variants FROM both_rows GROUP BY {k_refs}
+        ) SELECT count(*) FILTER (WHERE {null_pred} OR nd>1 OR nb>1),
                  count(*) FILTER (WHERE nb=0), count(*) FILTER (WHERE nd=0),
                  count(*) FILTER (WHERE nb=1 AND nd=1 AND variants>1),
                  count(*) FILTER (WHERE nb=1 AND nd=1 AND variants=1) FROM grain'''
-        rows = read(query, 1)
-        verify_comparison(impact, source, connection)
+        rows = read(counts_query, 1)
         if stop.is_set():
             raise DbtError('Read cancelled; no comparison published.')
         if rows[0][0]:
             raise DbtError('Comparison key contains nulls or duplicates; change counts withheld.')
-        return DataChange(*rows[0][1:])
+        counts = DataChange(*rows[0][1:])
+
+        samples: list[RowDiffSample] = []
+        truncated = False
+        capped = min(max(0, int(sample_limit)), _MAX_SAMPLE_ROWS)
+        if capped > 0 and (counts.added or counts.removed or counts.changed):
+            key_json_pairs = ', '.join(f'{pg.Literal(name).as_string(conn)}, k{i}' for i, name in enumerate(keys))
+            sample_query = f'''WITH both_rows AS (
+                SELECT {d_keys}, pg_catalog.to_jsonb(d.*) AS payload, true AS dev FROM {dev_rel} AS d
+                UNION ALL
+                SELECT {b_keys}, pg_catalog.to_jsonb(b.*), false FROM {base_rel} AS b
+            ), grain AS (
+                SELECT {k_refs},
+                       count(*) FILTER (WHERE dev) AS nd,
+                       count(*) FILTER (WHERE NOT dev) AS nb,
+                       count(DISTINCT payload) AS variants,
+                       max(payload::text) FILTER (WHERE NOT dev) AS base_payload,
+                       max(payload::text) FILTER (WHERE dev) AS dev_payload
+                FROM both_rows GROUP BY {k_refs}
+            ) SELECT CASE WHEN nb=1 AND nd=1 THEN 'changed' WHEN nb=0 THEN 'added' ELSE 'removed' END AS status,
+                     pg_catalog.jsonb_build_object({key_json_pairs})::text AS key_obj,
+                     base_payload, dev_payload
+              FROM grain
+              WHERE nb=0 OR nd=0 OR variants>1
+              ORDER BY CASE WHEN nb=1 AND nd=1 THEN 0 WHEN nb=0 THEN 1 ELSE 2 END, {k_refs}
+              LIMIT {capped + 1}'''
+            diff_rows = read(sample_query, capped + 1)
+            if len(diff_rows) > capped:
+                truncated = True
+                diff_rows = diff_rows[:capped]
+            for status_str, key_raw, base_raw, dev_raw in diff_rows:
+                key_obj = json.loads(key_raw) if isinstance(key_raw, str) else (key_raw if isinstance(key_raw, dict) else {})
+                key_vals = tuple((name, _preview_value(key_obj.get(name))) for name in keys)
+                changed_cols: tuple[tuple[str, str, str], ...] = ()
+                if status_str == 'changed':
+                    base_obj = json.loads(base_raw) if isinstance(base_raw, str) else base_raw
+                    dev_obj = json.loads(dev_raw) if isinstance(dev_raw, str) else dev_raw
+                    changed_cols = diff_row_payloads(base_obj, dev_obj)
+                samples.append(RowDiffSample(str(status_str), key_vals, changed_cols))
+
+        verify_comparison(impact, source, connection)
+        if stop.is_set():
+            raise DbtError('Read cancelled; no comparison published.')
+        return keys, counts, tuple(samples), truncated
+
+
+def compare_materializations(impact: Impact, source: DataSource, connection: object, key: str,
+                             stop: Event, *, timeout: float) -> DataChange:
+    """One PostgreSQL snapshot of both relations. Supports single or composite keys; returns counts only."""
+    _, counts, _, _ = _compare_snapshot(impact, source, connection, key, stop, timeout=timeout, sample_limit=0)
+    return counts
+
+
+def sample_materialization_changes(impact: Impact, source: DataSource, connection: object, key: str,
+                                   stop: Event, *, timeout: float, limit: int = _MAX_SAMPLE_ROWS) -> DataDiffSample:
+    """Explicitly opt-in bounded sample of changed/added/removed keys and differing columns (read-only)."""
+    keys, counts, rows, truncated = _compare_snapshot(
+        impact, source, connection, key, stop, timeout=timeout, sample_limit=max(1, min(limit, _MAX_SAMPLE_ROWS)),
+    )
+    return DataDiffSample(keys, counts, rows, truncated)

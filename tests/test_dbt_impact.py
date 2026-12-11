@@ -207,3 +207,105 @@ def test_live_comparison_uses_recorded_targets_and_validates_key(tmp_path, postg
         for target in created:
             execute_sql(source, f'DROP TABLE {target}')
         execute_sql(source, f'DROP SCHEMA {relation_name(base_schema)}')
+
+
+def test_parse_comparison_keys_and_diff_row_payloads():
+    from datapug.dbt_impact import diff_row_payloads, parse_comparison_keys
+
+    assert parse_comparison_keys('id') == ('id',)
+    assert parse_comparison_keys('order_id, line_no') == ('order_id', 'line_no')
+
+    for bad in ('', 'id, ', 'a, a', ','.join(f'c{i}' for i in range(9)), 'x' * 64):
+        with pytest.raises(DbtError):
+            parse_comparison_keys(bad)
+
+    diffs = diff_row_payloads(
+        {'id': 1, 'amount': 10, 'status': 'pending', 'removed_col': 'old'},
+        {'id': 1, 'amount': 25, 'status': 'pending', 'added_col': 'new'},
+    )
+    assert diffs == (
+        ('added_col', '<missing>', 'new'),
+        ('amount', '10', '25'),
+        ('removed_col', 'old', '<missing>'),
+    )
+
+
+def test_composite_key_comparison_and_bounded_row_drilldown(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import psycopg.sql as pg
+    from datapug import dbt_impact
+    from datapug.dbt_impact import DataDiffSample, sample_materialization_changes
+    from datapug.engine import DataSource
+
+    root = project(tmp_path, extra={'profile': 'demo'})
+    put(root, PATH, 'select 1 as order_id, 1 as line_no, 10 as amount')
+    params = {'host': 'localhost', 'port': 5432, 'database': 'analytics', 'user': 'tester', 'schema': 'dev_schema'}
+    settings = materializations(root, params, ('orders_dev', 'orders_base'), base_schema='base_schema')
+    result = inspect(root, settings=settings)
+    assert not result.unavailable, result.unavailable
+
+    class FakeConn:
+        closed = False
+        info = SimpleNamespace(host='localhost', port=5432, dbname='analytics', user='tester')
+
+    conn = FakeConn()
+    source = DataSource('pg', 'pg', '', 'postgres-live', 'postgres', con=conn, default_schema='dev_schema')
+
+    monkeypatch.setattr(pg.Literal, 'as_string', lambda self, _c: f"'{self._obj}'")
+    executed_queries: list[str] = []
+
+    def fake_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
+        assert readonly is True
+        executed_queries.append(query)
+        if 'current_database()' in query:
+            return {'rows': [['analytics', 'tester', 'dev_schema', ['pg_catalog', 'dev_schema']]]}
+        if 'pg_attribute' in query:
+            return {'rows': [
+                ['dev_schema', 'orders_dev', 'order_id', 23, -1, 0],
+                ['dev_schema', 'orders_dev', 'line_no', 23, -1, 0],
+                ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
+                ['base_schema', 'orders_base', 'line_no', 23, -1, 0],
+            ]}
+        if 'jsonb_build_object' in query:
+            return {'rows': [
+                ['changed', '{"order_id": 2, "line_no": 1}', '{"order_id": 2, "line_no": 1, "amount": 10}', '{"order_id": 2, "line_no": 1, "amount": 99}'],
+                ['added', '{"order_id": 3, "line_no": 2}', None, '{"order_id": 3, "line_no": 2, "amount": 50}'],
+                ['removed', '{"order_id": 4, "line_no": 1}', '{"order_id": 4, "line_no": 1, "amount": 5}', None],
+            ]}
+        return {'rows': [[0, 1, 1, 1, 10]]}
+
+    monkeypatch.setattr(dbt_impact, 'execute_sql', fake_execute_sql)
+
+    sample = sample_materialization_changes(result, source, conn, 'order_id, line_no', Event(), timeout=5, limit=2)
+    assert isinstance(sample, DataDiffSample)
+    assert sample.keys == ('order_id', 'line_no')
+    assert sample.counts == DataChange(1, 1, 1, 10)
+    assert sample.truncated is True
+    assert len(sample.rows) == 2
+    assert sample.rows[0].status == 'changed'
+    assert sample.rows[0].key_values == (('order_id', '2'), ('line_no', '1'))
+    assert sample.rows[0].changed_columns == (('amount', '10', '99'),)
+    assert sample.rows[1].status == 'added'
+    assert any('GROUP BY k0, k1' in q and 'k0 IS NULL OR k1 IS NULL' in q for q in executed_queries)
+
+    formatted = DbtImpactScreen._format_sample(sample)
+    assert '[CHANGED] order_id=2, line_no=1 | amount: 10 -> 99' in formatted
+    assert '[ADDED] order_id=3, line_no=2' in formatted
+    assert 'truncated to 25' in formatted
+
+    # Type mismatch on second composite key column is refused before data read.
+    def mismatched_execute_sql(_src, query, *, max_rows=100, readonly=False, timeout=10):
+        if 'current_database()' in query:
+            return {'rows': [['analytics', 'tester', 'dev_schema', ['pg_catalog', 'dev_schema']]]}
+        if 'pg_attribute' in query:
+            return {'rows': [
+                ['dev_schema', 'orders_dev', 'order_id', 23, -1, 0],
+                ['dev_schema', 'orders_dev', 'line_no', 20, -1, 0],
+                ['base_schema', 'orders_base', 'order_id', 23, -1, 0],
+                ['base_schema', 'orders_base', 'line_no', 23, -1, 0],
+            ]}
+        raise AssertionError('Should not query data after key type mismatch')
+
+    monkeypatch.setattr(dbt_impact, 'execute_sql', mismatched_execute_sql)
+    with pytest.raises(DbtError, match='same named key'):
+        compare_materializations(result, source, conn, 'order_id, line_no', Event(), timeout=5)
