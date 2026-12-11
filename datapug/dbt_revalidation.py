@@ -11,7 +11,7 @@ import stat
 from datapug.dbt import DbtError, _artifact_directory, _linked, _safe_root
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_investigation import failure_evidence
-from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route
+from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route, route_fingerprint
 from datapug.dbt_run import (
     _ARTIFACTS,
     DbtNodeResult,
@@ -41,6 +41,9 @@ class HistoricalRunInspection:
     def preferred_node_id(self, requested: str = "") -> str:
         if requested and requested in self.revalidated_evidence:
             return requested
+        if requested and requested.startswith(("test.", "unit_test.")):
+            # Never silently substitute a different test when the user highlighted a specific unavailable test.
+            return ""
         return next(iter(self.revalidated_evidence), "")
 
 
@@ -255,7 +258,19 @@ def inspect_historical_run(
             artifact_status="manifest.json and run_results.json belong to different invocations.",
             route_status=route_status,
         )
-    if record.invocation_id and art_inv != record.invocation_id:
+    if not record.invocation_id:
+        return HistoricalRunInspection(
+            record=record,
+            file_changes=tuple(changes),
+            artifact_dir=art_dir,
+            log_file=log_file,
+            artifact_status=(
+                "This legacy run record has no saved invocation ID, so local artifacts cannot be safely matched "
+                "to it. File drift and local logs remain viewable."
+            ),
+            route_status=route_status,
+        )
+    if art_inv != record.invocation_id:
         return HistoricalRunInspection(
             record=record,
             file_changes=tuple(changes),
@@ -292,8 +307,59 @@ def inspect_historical_run(
             route_status=route_status,
         )
 
-    # 4. Reconstruct FailureEvidence for failed tests (explicit user action still required before any DB read).
-    route = diagnose_postgres_route(target, active_env, source=source).route if target.adapter == "postgres" else None
+    # 4. Prove original PostgreSQL destination continuity before authorizing any DB investigation.
+    if target.adapter != "postgres":
+        return HistoricalRunInspection(
+            record=record,
+            file_changes=tuple(changes),
+            artifact_dir=art_dir,
+            log_file=log_file,
+            artifact_status=(
+                f"Matched local artifacts in {art_dir.relative_to(root).as_posix()} (invocation {art_inv[:8]}…), "
+                f"but row investigation requires a verified PostgreSQL target."
+            ),
+            route_status=route_status,
+        )
+    route = diagnose_postgres_route(target, active_env, source=source).route
+    if not record.route_digest:
+        return HistoricalRunInspection(
+            record=record,
+            file_changes=tuple(changes),
+            artifact_dir=art_dir,
+            log_file=log_file,
+            artifact_status=(
+                f"Matched local artifacts in {art_dir.relative_to(root).as_posix()} (invocation {art_inv[:8]}…), "
+                "but the original run did not record a verified destination fingerprint. Rerun dbt to investigate."
+            ),
+            route_status=route_status,
+        )
+    if route is None:
+        return HistoricalRunInspection(
+            record=record,
+            file_changes=tuple(changes),
+            artifact_dir=art_dir,
+            log_file=log_file,
+            artifact_status=(
+                f"Matched local artifacts in {art_dir.relative_to(root).as_posix()} (invocation {art_inv[:8]}…), "
+                "but the current PostgreSQL route could not be verified."
+            ),
+            route_status=route_status,
+        )
+    if route_fingerprint(target, route) != record.route_digest:
+        mismatch_note = (
+            "Destination changed since this run: the current PostgreSQL route for this profile/target "
+            "does not match the original run's verified destination fingerprint. Revalidation refused."
+        )
+        return HistoricalRunInspection(
+            record=record,
+            file_changes=tuple(changes),
+            artifact_dir=art_dir,
+            log_file=log_file,
+            artifact_status=(
+                f"Local artifacts match invocation {art_inv[:8]}…, but destination continuity could not be proved."
+            ),
+            route_status=f"{mismatch_note} ({route_status})",
+        )
     try:
         runtime = find_dbt_runtime(project.root, runtime_path, target=target)
     except (DbtError, OSError):

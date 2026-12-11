@@ -52,6 +52,7 @@ class RunRecord:
     invocation_id: str = ""
     artifact_dir: str = ""
     log_dir: str = ""
+    route_digest: str = ""
     kind: str = "dbt"  # In-memory only: "dbt" persists to dbt-runs.json, "command" stays session-only.
 
     def add_message(self, text: str) -> bool:
@@ -206,6 +207,10 @@ def _invocation_id(value: str) -> str:
     return value if isinstance(value, str) and _UUID.fullmatch(value) else ""
 
 
+def _route_digest(value: str) -> str:
+    return value if isinstance(value, str) and _HASH.fullmatch(value) else ""
+
+
 def _node(node: RunNode) -> dict | None:
     if (not isinstance(node.unique_id, str) or len(node.unique_id) > 512 or not _NODE_ID.fullmatch(node.unique_id)
             or node.status not in _NODE_STATES):
@@ -246,6 +251,7 @@ def _encode(record: RunRecord) -> dict:
             "invocation_id": _invocation_id(record.invocation_id),
             "artifact_dir": _rel_dir(record.artifact_dir),
             "log_dir": _rel_dir(record.log_dir),
+            "route_digest": _route_digest(record.route_digest),
             "messages": [s for s in _bounded_messages(record.messages) if _classified(s)], "nodes": nodes}
 
 
@@ -253,7 +259,7 @@ def _unpack(entry: dict, workspace: str, project: str) -> RunRecord:
     return RunRecord(entry["id"], workspace, project, entry["label"], entry["target"], entry["started"], entry["status"],
                      entry["finished"], entry["exit_code"], list(entry["messages"]),
                      {n["unique_id"]: RunNode(**n) for n in entry["nodes"]}, entry["file"], entry["reported_rows"],
-                     entry["invocation_id"], entry["artifact_dir"], entry["log_dir"])
+                     entry["invocation_id"], entry["artifact_dir"], entry["log_dir"], entry["route_digest"])
 
 
 def _document(value: object) -> dict:
@@ -270,8 +276,10 @@ def _document(value: object) -> dict:
             entry.setdefault("invocation_id", "")
             entry.setdefault("artifact_dir", "")
             entry.setdefault("log_dir", "")
+            entry.setdefault("route_digest", "")
         _record(entry, {"scope", "id", "started", "finished", "status", "exit_code", "label", "file", "target",
-                        "reported_rows", "invocation_id", "artifact_dir", "log_dir", "messages", "nodes"}, "historical run")
+                        "reported_rows", "invocation_id", "artifact_dir", "log_dir", "route_digest",
+                        "messages", "nodes"}, "historical run")
         scope, nodes, messages = entry["scope"], entry["nodes"], entry["messages"]
         try:
             if (not _HASH.fullmatch(scope) or not isinstance(nodes, list) or len(nodes) > MAX_NODES
@@ -280,7 +288,8 @@ def _document(value: object) -> dict:
                     or _path(entry["file"]) != entry["file"]
                     or (entry["invocation_id"] != "" and _invocation_id(entry["invocation_id"]) != entry["invocation_id"])
                     or (entry["artifact_dir"] != "" and _rel_dir(entry["artifact_dir"]) != entry["artifact_dir"])
-                    or (entry["log_dir"] != "" and _rel_dir(entry["log_dir"]) != entry["log_dir"])):
+                    or (entry["log_dir"] != "" and _rel_dir(entry["log_dir"]) != entry["log_dir"])
+                    or (entry["route_digest"] != "" and _route_digest(entry["route_digest"]) != entry["route_digest"])):
                 raise ValueError
             node_ids = set()
             for n in nodes:

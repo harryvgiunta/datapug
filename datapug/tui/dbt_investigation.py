@@ -324,6 +324,7 @@ class RunRevalidateScreen(ModalScreen):
     ) -> None:
         super().__init__()
         self.inspection = inspection
+        self._requested_node_id = requested_node_id
         self._node_id = inspection.preferred_node_id(requested_node_id)
         self.source, self.runner, self.current = source, runner, current
         self.settings, self.timeout = settings, timeout
@@ -345,6 +346,17 @@ class RunRevalidateScreen(ModalScreen):
             else "Files recorded in this run: none"
         )
         can_investigate = bool(insp.revalidated_run is not None and self._node_id in insp.revalidated_evidence)
+        if not can_investigate and self._requested_node_id.startswith(("test.", "unit_test.")) and insp.revalidated_evidence:
+            status_note = (
+                f"Selected test {self._requested_node_id} cannot be revalidated (missing or modified since run); "
+                "refusing to substitute another test."
+            )
+        elif can_investigate:
+            status_note = (
+                f"Offline inspection only — no queries run. Ready to investigate {self._node_id}."
+            )
+        else:
+            status_note = "Offline inspection only — no database queries or dbt commands have been run."
 
         with VerticalScroll(id="reval-body"):
             yield Static(
@@ -373,7 +385,7 @@ class RunRevalidateScreen(ModalScreen):
                 )
                 yield Button("Close", id="reval-close", compact=True)
             yield Static(
-                "Offline inspection only — no database queries or dbt commands have been run.",
+                status_note,
                 id="reval-status",
                 markup=False,
             )

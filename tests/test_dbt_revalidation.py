@@ -8,8 +8,9 @@ import pytest
 from textual.widgets import Button, Static, TextArea
 
 from datapug import dbt_run as dbt
+from datapug.dbt_profiles import route_fingerprint
 from datapug.dbt_revalidation import inspect_historical_run, read_local_dbt_log
-from datapug.run_history import RunHistory, RunRecord
+from datapug.run_history import RunHistory, RunNode, RunRecord
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt_investigation import InvestigationScreen, RunRevalidateScreen
 from datapug.tui.session import Session
@@ -61,6 +62,8 @@ def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching
     log_path.write_text("\x1b[31mERROR\x1b[0m failed relationship test\n", encoding="utf-8")
 
     # Build a RunRecord matching what WorkspaceRuns persists.
+    assert run.target is not None and result.invocation_route is not None
+    digest = route_fingerprint(run.target, result.invocation_route)
     record = RunRecord(
         "hist1",
         "ws",
@@ -72,10 +75,8 @@ def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching
         finished=105.0,
         exit_code=1,
         nodes={
-            n.unique_id: replace(
-                __import__("datapug.run_history", fromlist=["RunNode"]).RunNode(
-                    n.unique_id, n.status, n.reason, n.path, n.row, n.source_revision
-                )
+            n.unique_id: RunNode(
+                n.unique_id, n.status, n.reason, n.path, n.row, n.source_revision
             )
             for n in result.nodes
         },
@@ -83,6 +84,7 @@ def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching
         invocation_id=result.invocation_id,
         artifact_dir=run.artifact_dir.relative_to(run.root).as_posix(),
         log_dir=run.log_dir.relative_to(run.root).as_posix(),
+        route_digest=digest,
     )
 
     insp = inspect_historical_run(record, target_settings=settings)
@@ -92,6 +94,22 @@ def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching
     assert insp.revalidated_run is not None
     assert TEST_ID in insp.revalidated_evidence
     assert all(state == "unchanged" for _, state in insp.file_changes)
+    # Highlighting an unavailable specific test must NEVER silently substitute another test.
+    assert insp.preferred_node_id(TEST_ID) == TEST_ID
+    assert insp.preferred_node_id("test.demo.unavailable_other_test") == ""
+    assert insp.preferred_node_id("model.demo.orders") == TEST_ID
+
+    # Legacy records without invocation_id or route_digest stay inspectable (drift/log) but cannot revalidate DB reads.
+    legacy_no_inv = replace(record, invocation_id="")
+    insp_no_inv = inspect_historical_run(legacy_no_inv, target_settings=settings)
+    assert insp_no_inv.revalidated_run is None and not insp_no_inv.revalidated_evidence
+    assert "no saved invocation id" in insp_no_inv.artifact_status.lower()
+    assert insp_no_inv.log_file == log_path
+
+    legacy_no_digest = replace(record, route_digest="")
+    insp_no_digest = inspect_historical_run(legacy_no_digest, target_settings=settings)
+    assert insp_no_digest.revalidated_run is None and not insp_no_digest.revalidated_evidence
+    assert "destination fingerprint" in insp_no_digest.artifact_status.lower()
 
     # Modifying the test file on disk is flagged and blocks stale revalidation.
     (run.root / "models/schema.yml").write_text("# changed later\n", encoding="utf-8")
@@ -152,3 +170,82 @@ async def test_tui_restored_run_stays_non_executing_until_explicit_revalidation_
         assert restored.screen.sample is None
         await pilot.press("escape")
         await pilot.press("escape")
+
+
+def test_revalidation_refuses_destination_drift_under_same_profile_and_target_name(tmp_path):
+    """If the same profile/target now points to a different host or schema, destination continuity fails."""
+    import yaml
+
+    run, result, _, settings = report(tmp_path, stored=False)
+    assert run.target is not None and result.invocation_route is not None
+    digest = route_fingerprint(run.target, result.invocation_route)
+    record = RunRecord(
+        "hist-drift",
+        "ws",
+        str(run.root),
+        "Build",
+        "demo / dev",
+        100.0,
+        status="failed",
+        finished=105.0,
+        exit_code=1,
+        nodes={
+            n.unique_id: RunNode(n.unique_id, n.status, n.reason, n.path, n.row, n.source_revision)
+            for n in result.nodes
+        },
+        file=run.model_path,
+        invocation_id=result.invocation_id,
+        artifact_dir=run.artifact_dir.relative_to(run.root).as_posix(),
+        log_dir=run.log_dir.relative_to(run.root).as_posix(),
+        route_digest=digest,
+    )
+
+    # Confirm route_digest persists cleanly with zero host/user/db leakage, and rejects tampering.
+    store = RunHistory(tmp_path / "journal")
+    store.save(record)
+    raw = (tmp_path / "journal" / "dbt-runs.json").read_text(encoding="utf-8")
+    assert digest in raw
+    assert "localhost" not in raw and "warehouse" not in raw and "analyst" not in raw
+
+    # Same profile ("demo") and target ("dev"), but host now points to staging.internal!
+    profiles_path = run.root / "profiles.yml"
+    prof = yaml.safe_load(profiles_path.read_text(encoding="utf-8"))
+    prof["demo"]["outputs"]["dev"]["host"] = "staging.internal"
+    profiles_path.write_text(yaml.safe_dump(prof), encoding="utf-8")
+
+    insp = inspect_historical_run(record, target_settings=settings)
+    assert insp.revalidated_run is None
+    assert not insp.revalidated_evidence
+    assert "destination changed" in insp.route_status.lower()
+    assert "destination continuity" in insp.artifact_status.lower()
+
+
+def test_run_history_loads_legacy_journal_without_route_digest_and_rejects_tampered_digest(tmp_path):
+    store = RunHistory(tmp_path)
+    rec = RunRecord(
+        "r1",
+        "ws",
+        "C:/proj",
+        "Build",
+        "demo / dev",
+        10.0,
+        status="failed",
+        finished=12.0,
+        exit_code=1,
+        route_digest="a" * 64,
+    )
+    store.save(rec)
+    path = tmp_path / "dbt-runs.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    del doc["runs"][0]["route_digest"]
+    original = json.dumps(doc).encode("utf-8")
+    path.write_bytes(original)
+    loaded, = RunHistory(tmp_path).load("ws", "C:/proj")
+    assert loaded.route_digest == ""
+    assert path.read_bytes() == original  # No rewrite on load!
+
+    doc["runs"][0]["route_digest"] = "not-a-sha256"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        RunHistory(tmp_path).load("ws", "C:/proj")
+

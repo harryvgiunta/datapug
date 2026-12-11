@@ -12,6 +12,7 @@ from uuid import uuid4
 from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
+from datapug.dbt_profiles import route_fingerprint
 from datapug.dbt_run import DBT_STARTUP_MESSAGES, DbtNodeResult, DbtNodeUpdate, DbtRun
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
@@ -180,6 +181,8 @@ class WorkspaceRuns:
                     app.runs_panel.show_runs(self._records)
                 result = await plan.execute(message, node_progress=node_update)
                 record.invocation_id = result.invocation_id
+                if plan.target is not None and result.invocation_route is not None:
+                    record.route_digest = route_fingerprint(plan.target, result.invocation_route)
                 record.exit_code = result.exit_code
                 record.status = "success" if result.exit_code == 0 else "failed"
                 if result.nodes:
