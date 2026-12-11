@@ -29,6 +29,8 @@ A CTE preview leaves the draft alone. You can include the list comma in the high
 
 **Ctrl+K** previews SQL after expanding [saved functions](functions.md), without connecting or executing. It checks template expansion and statement boundaries, not database grammar, names or types. A semicolon inside a string, comment, routine body (`$$…$$` or `BEGIN ATOMIC`) or SQLite trigger body does not split the script.
 
+Place the caret on or immediately after a parenthesis, or select that single character, to highlight its matching pair. Nested pairs are matched across lines; parentheses inside SQL strings, quoted identifiers and comments are ignored.
+
 ## Protect writes and handle interruptions
 
 **A page size limits displayed rows, not changed rows.** Writes, including modifying CTEs and `RETURNING`, and locking statements run once, natively. PostgreSQL finishes a native read even if a view changes rows beyond the preview.

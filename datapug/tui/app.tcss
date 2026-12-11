@@ -1473,7 +1473,7 @@ App.-theme-datapug-dark {
         & .text-area--cursor { color: $background; background: $primary; text-style: none; }
         &.-read-only .text-area--cursor { color: $background; background: $warning; }
         & .text-area--selection { color: $foreground; background: $workbench-selection; }
-        & .text-area--matching-bracket { color: $primary; background: $workbench-edge; text-style: underline; }
+        & .text-area--matching-bracket { color: $primary; background: $workbench-edge; text-style: bold underline; }
     }
     QueryTextArea {
         & .query--keyword { color: $secondary; text-style: none; }
