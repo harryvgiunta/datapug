@@ -804,7 +804,8 @@ class DbtCreateScreen(DbtDialog):
 
     BINDINGS = [Binding("ctrl+s", "create", "Create", show=False)]
 
-    def __init__(self, ide: DataPugApp, home: str, *, model: bool, folder: ArtifactFolder | None) -> None:
+    def __init__(self, ide: DataPugApp, home: str, *, model: bool, folder: ArtifactFolder | None,
+                 initial_body: str = "") -> None:
         super().__init__()
         self.ide = ide
         self.home = home
@@ -812,7 +813,7 @@ class DbtCreateScreen(DbtDialog):
         self.folder = folder
         self.ai_kind: ArtifactKind | None = folder.ai_kind if folder is not None else None
         self.mode = "manual"
-        self._manual_body = ""
+        self._manual_body = initial_body
         self._generation = 0
         self._worker = None
         self._review: tuple[tuple[Any, ...], str, str, Any, DbtIndex] | None = None
@@ -833,7 +834,7 @@ class DbtCreateScreen(DbtDialog):
             if self.model:
                 yield Static("", id="dbt-create-model-dir", markup=False)
             yield Static("Contents (optional)", id="dbt-create-label")
-            yield DraftTextArea(show_line_numbers=True, id="dbt-create-body")
+            yield DraftTextArea(self._manual_body, show_line_numbers=True, id="dbt-create-body")
             if self.ai_kind is not None:
                 yield Select([], prompt="Attach a model or source (optional)", id="dbt-create-resource")
                 yield DraftTextArea(id="dbt-create-prompt")
@@ -2226,20 +2227,28 @@ class DbtRenameScreen(DbtDialog):
     DbtRenameScreen #dbt-rename-diff { height: 1fr; min-height: 8; margin-bottom: 1; }
     """
 
-    def __init__(self, ide: DataPugApp, home: str, path: str, *, column_offset: int | None = None) -> None:
+    def __init__(self, ide: DataPugApp, home: str, path: str, *,
+                 column_offset: int | None = None, column_name: str = "") -> None:
         super().__init__()
         self.ide, self.home, self.path = ide, home, path
         self.context = (ide._workspace_key, ide._document_identity, ide.editor.text)
         self.column_offset = column_offset
+        self.column_name = column_name.strip()
         self.dialect = ide.editor.dialect
         self.dirty = ide._dbt_rename_dirty(home)
         self.plan: DbtRenamePlan | None = None
         self.working = False
 
     def compose(self) -> ComposeResult:
-        symbol = 'column' if self.column_offset is not None else 'model'
+        is_column = self.column_offset is not None or bool(self.column_name)
+        symbol = 'column' if is_column else 'model'
+        heading = (
+            f"Rename dbt column '{self.column_name}' · {self.path}"
+            if self.column_name
+            else f"Rename dbt {symbol} · {self.path}"
+        )
         with Vertical(classes="dbt-dialog"):
-            yield Static(f"Rename dbt {symbol} · {self.path}", markup=False)
+            yield Static(heading, markup=False)
             yield Input(placeholder=f"New {symbol} name", id="dbt-rename-name")
             review = DraftTextArea(read_only=True, soft_wrap=False, id="dbt-rename-diff")
             review.display = False
@@ -2274,11 +2283,14 @@ class DbtRenameScreen(DbtDialog):
     async def _review_or_apply(self, name: str) -> None:
         def preview():
             project = DbtFiles(self.home)
-            if self.column_offset is None:
+            if self.column_offset is None and not self.column_name:
                 plan = plan_rename(project, self.path, name, dirty=self.dirty)
             else:
-                plan = plan_column_rename(project, self.path, self.column_offset, name, dialect=self.dialect,
-                                          dirty=self.dirty, revision=file_revision(self.context[2]))
+                rev = file_revision(self.context[2]) if self.column_offset is not None else None
+                plan = plan_column_rename(
+                    project, self.path, self.column_offset, name, dialect=self.dialect,
+                    dirty=self.dirty, revision=rev, column_name=self.column_name,
+                )
             diff = []
             for edit in plan.edits:
                 diff.append(f"\n{edit.path} → {edit.destination}\n" if edit.path != edit.destination else f"\n{edit.path}\n")

@@ -5475,9 +5475,18 @@ class DataPugApp(App):
         self.palette.close()
         self.push_screen(DbtRenameScreen(self, self._dbt_home, target_path))
 
-    def action_dbt_rename_column(self) -> None:
-        if (not self.session.dbt_enabled or self._modal_open() or self.function_mode or not self._dbt_file
-                or self.editor.file_format != 'sql' or self.refuse_busy('Rename column')):
+    def action_dbt_rename_column(self, *, path: str | None = None, column: str = "") -> None:
+        if not self.session.dbt_enabled or self._modal_open() or self.function_mode or self.refuse_busy('Rename column'):
+            return
+        if path and column:
+            if not (home := self._dbt_home or self.session.dbt_project_dir):
+                self._set_status("Open a dbt project home first.")
+                return
+            self._flush_workspace()
+            self.palette.close()
+            self.push_screen(DbtRenameScreen(self, home, path, column_name=column))
+            return
+        if not self._dbt_file or self.editor.file_format != 'sql':
             return
         views = self._active_page().get('dbt_views', {})
         if self.editor.text == views.get('sql') and views.get('sql') != views.get('jinja'):
@@ -5619,7 +5628,8 @@ class DataPugApp(App):
             explorer.file_created(folder, path)
         return path
 
-    def action_new_dbt_file(self, *, model: bool = False, folder: ArtifactFolder | None = None) -> None:
+    def action_new_dbt_file(self, *, model: bool = False, folder: ArtifactFolder | None = None,
+                            initial_body: str = "") -> None:
         if not self._dbt_action_allowed("Create dbt file") or not self._finish_yaml_edit():
             return
         if not (home := self.session.dbt_project_dir):
@@ -5644,10 +5654,12 @@ class DataPugApp(App):
             elif mode == "ai":
                 self.start_dbt_model_chat(folder)
             else:
-                self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
+                self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
 
         self.palette.close()
-        if model or (folder is not None and folder.kind == "model"):
+        if initial_body:
+            self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
+        elif model or (folder is not None and folder.kind == "model"):
             self.push_screen(DbtNewModelScreen(home, folder), choose)
         else:
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)

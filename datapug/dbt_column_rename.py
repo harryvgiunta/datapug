@@ -132,8 +132,9 @@ def _properties(index: DbtIndex, path: str, text: str, columns: dict[str, dict[s
     return _yaml_replace(text, nodes, shared, edits)
 
 
-def plan_column_rename(project: DbtFiles, path: str, offset: int, name: str, *, dialect: str = 'postgres',
-                       dirty: Collection[str] = (), revision: str | None = None) -> DbtRenamePlan:
+def plan_column_rename(project: DbtFiles, path: str, offset: int | None, name: str, *, dialect: str = 'postgres',
+                       dirty: Collection[str] = (), revision: str | None = None,
+                       column_name: str = '') -> DbtRenamePlan:
     """Rename an authored output at the caret, never a same-spelled input or alias."""
     if not isinstance(name, str) or not _NAME.fullmatch(name) or len(name) > 63:
         raise DbtError('Use 1–63 ASCII letters, digits or underscores, starting with a letter or underscore.')
@@ -180,9 +181,23 @@ def plan_column_rename(project: DbtFiles, path: str, offset: int, name: str, *, 
 
     origin = binding(path)
     authored = sources[path].text
-    selected = analyze_file(index, path, authored, dialect, SchemaContext()).output_at(offset)
-    if selected is None or selected.definition is None:
-        raise DbtError('Put the caret on an authored output column name, not a SELECT * or an input-only column.')
+    analysis = analyze_file(index, path, authored, dialect, SchemaContext())
+    if offset is not None:
+        selected = analysis.output_at(offset)
+        if selected is None or selected.definition is None:
+            raise DbtError('Put the caret on an authored output column name, not a SELECT * or an input-only column.')
+    else:
+        wanted = column_name.strip().casefold()
+        if not wanted:
+            raise DbtError('Select an output column to rename.')
+        matches = [f for f in analysis.columns if f.column.name.casefold() == wanted and f.definition is not None]
+        if not matches:
+            raise DbtError(f'Output column {column_name!r} has no directly editable definition in {path} (e.g. SELECT *).')
+        if len(matches) > 1:
+            raise DbtError(f'Output column {column_name!r} is ambiguous in {path}.')
+        selected = matches[0]
+        assert selected.definition is not None
+        offset = selected.definition.start
     old = selected.column.name
     replacements = {path: _patch(authored, column_rename_sql(
         index, path, authored, {}, target=(selected.definition, old, name))[1])}
