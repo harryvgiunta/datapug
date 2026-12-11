@@ -54,6 +54,32 @@ def _is_secret_env_name(name: str) -> bool:
     return upper.startswith("DBT_ENV_SECRET_") or any(tok in upper for tok in _SECRET_VAR_MARKERS)
 
 
+def _env_lookup(env: Mapping[str, str], name: str) -> tuple[str | None, bool]:
+    """Match dbt Core's env_var lookup: presence-based (empty string stays empty) and case-insensitive on Windows."""
+    if name in env:
+        return env[name], True
+    if os.name == "nt":
+        folded = name.upper()
+        for key, value in env.items():
+            if key.upper() == folded:
+                return value, True
+    return None, False
+
+
+def route_fingerprint(target: DbtTarget, route: PostgresRoute) -> str:
+    """Non-secret SHA-256 digest binding a verified PostgreSQL route to its target identity."""
+    payload = "\0".join((
+        target.protection_key,
+        route.host,
+        route.port,
+        route.database,
+        route.user,
+        route.schema,
+        route.sslmode,
+    ))
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
 def postgres_profile_output(project: str) -> dict:
     """Wizard-generated environment-based PostgreSQL profile output template."""
     return {"type": "postgres", "host": "{{ env_var('DBT_PG_HOST') }}",
@@ -137,7 +163,7 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
     """Resolve literal or strictly bounded non-secret env_var fields. Never render Jinja or read passwords."""
     if target.adapter != "postgres":
         return None, f"Adapter {target.adapter or 'unknown'!r} is not PostgreSQL.", ()
-    blocked_pg = [key for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE") if env.get(key)]
+    blocked_pg = [key for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE") if _env_lookup(env, key)[0]]
     if blocked_pg:
         return None, f"Environment override {', '.join(blocked_pg)} prevents strict destination verification.", ()
     path = target.profiles_dir / "profiles.yml"
@@ -182,6 +208,7 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
                     return None, f"Secret environment variable {var_name!r} is refused in routing field {key!r}.", ()
 
         missing_vars: list[str] = []
+        empty_vars: list[str] = []
 
         def resolve(key: str, default: str = "") -> str:
             raw = out.get(key, out.get("database") if key == "dbname" else default)
@@ -194,8 +221,14 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
                 var_name, expr_default = parsed
                 if _is_secret_env_name(var_name):
                     return ""
-                if var_name in env and env[var_name] != "":
-                    raw = env[var_name]
+                env_val, found = _env_lookup(env, var_name)
+                if found:
+                    assert env_val is not None
+                    if env_val == "":
+                        if var_name not in empty_vars:
+                            empty_vars.append(var_name)
+                        return ""
+                    raw = env_val
                 elif expr_default is not None:
                     raw = expr_default
                 else:
@@ -212,6 +245,13 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
         schema = resolve("schema") if "schema" in out else ""
         sslmode = resolve("sslmode") if "sslmode" in out else ""
 
+        if empty_vars:
+            return (
+                None,
+                f"Environment variable(s) set to empty string: {', '.join(empty_vars)} "
+                "(dbt keeps empty values rather than falling back to defaults).",
+                tuple(empty_vars),
+            )
         if missing_vars:
             return (
                 None,

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import yaml
 
-from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route, postgres_route
+from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route, postgres_route, route_fingerprint
 from datapug.engine import DataSource
 
 
@@ -178,3 +178,72 @@ def test_tui_dbt_screen_check_setup_diagnostics_and_run_debug_button(tmp_path, m
             await pilot.press("escape")
 
     asyncio.run(scenario())
+
+
+def test_empty_env_var_refuses_instead_of_falling_back_to_default(tmp_path):
+    output = {
+        "type": "postgres",
+        "host": "{{ env_var('TEAM_EMPTY_HOST', 'localhost') }}",
+        "port": "{{ env_var('TEAM_EMPTY_PORT', 5432) | int }}",
+        "user": "alice",
+        "password": "",
+        "dbname": "analytics",
+        "schema": "{{ env_var('TEAM_EMPTY_SCHEMA', 'dbt_dev') }}",
+        "sslmode": "{{ env_var('TEAM_EMPTY_SSL', 'require') }}",
+    }
+    target = _write_profile(tmp_path, output)
+
+    # Absent env vars cleanly use the declared defaults.
+    baseline = postgres_route(target, {})
+    assert baseline is not None
+    assert (baseline.host, baseline.port, baseline.schema, baseline.sslmode) == (
+        "localhost", "5432", "dbt_dev", "require",
+    )
+
+    # Present-but-empty env vars must NOT fall back to defaults (matching dbt Core).
+    for var in ("TEAM_EMPTY_HOST", "TEAM_EMPTY_PORT", "TEAM_EMPTY_SCHEMA", "TEAM_EMPTY_SSL"):
+        diag = diagnose_postgres_route(target, {var: ""})
+        assert diag.route is None
+        assert var in diag.missing_env_vars
+        assert "empty string" in diag.reason.lower()
+
+
+def test_windows_env_casing_matches_plain_dict_and_os_environ_and_route_fingerprint(tmp_path, monkeypatch):
+    import datapug.dbt_profiles as dbt_profiles
+
+    output = {
+        "type": "postgres",
+        "host": "{{ env_var('team_mixed_host', 'localhost') }}",
+        "port": 5432,
+        "user": "{{ env_var('Team_Mixed_User') }}",
+        "password": "",
+        "dbname": "analytics",
+        "schema": "dbt_dev",
+    }
+    target = _write_profile(tmp_path, output)
+
+    monkeypatch.setattr(dbt_profiles.os, "name", "nt")
+    # Plain dict with uppercased keys (like dict(os.environ) on Windows) must match lowercase env_var().
+    route_upper = postgres_route(target, {"TEAM_MIXED_HOST": "db.internal", "TEAM_MIXED_USER": "alice"})
+    route_exact = postgres_route(target, {"team_mixed_host": "db.internal", "Team_Mixed_User": "alice"})
+    assert route_upper is not None and route_exact is not None
+    assert route_upper == route_exact
+    assert (route_upper.host, route_upper.user) == ("db.internal", "alice")
+
+    # Blocked libpq overrides must also be caught case-insensitively on Windows.
+    blocked = diagnose_postgres_route(
+        target,
+        {"TEAM_MIXED_HOST": "db.internal", "TEAM_MIXED_USER": "alice", "pghostaddr": "10.0.0.5"},
+    )
+    assert blocked.route is None
+    assert "PGHOSTADDR" in blocked.reason
+
+    # route_fingerprint is deterministic, non-secret (64 hex chars), and changes when route changes.
+    fp1 = route_fingerprint(target, route_upper)
+    fp2 = route_fingerprint(target, route_exact)
+    assert fp1 == fp2 and len(fp1) == 64
+    assert "db.internal" not in fp1 and "alice" not in fp1
+    route_other = postgres_route(target, {"TEAM_MIXED_HOST": "prod.internal", "TEAM_MIXED_USER": "alice"})
+    assert route_other is not None
+    assert route_fingerprint(target, route_other) != fp1
+
