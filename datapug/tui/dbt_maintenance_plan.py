@@ -1,6 +1,7 @@
 """Project-wide review. Plans contain only changed authored files, never commands."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import os
@@ -17,6 +18,13 @@ from datapug.dbt_profiles import DbtTargetSettings, postgres_route
 from datapug.dbt_project_docs import Describe, DocCounts, DocManifest, DocProgress, DocTable, plan_project_docs
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog
 from datapug.formatting import FormattingProfile
+from datapug.repo_formatting import (
+    TOOL_LABELS as PROJECT_TOOLS,
+    RepoFormatConfig,
+    detect_repo_formatting,
+    is_sqlfluff_ignored,
+    is_sqlfmt_excluded,
+)
 from datapug.sql import SchemaContext, TableDef
 from .dbt_layout import DbtFormatError, dbt_layout_edits
 
@@ -57,7 +65,8 @@ class _ReviewFiles(DbtFiles):
         return current
 
 
-def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfile):
+def eligible_model_paths(project: DbtFiles) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return confined, non-ignored SQL model paths and skip notes for Python models."""
     ignored = DbtIgnore(project)
     # The most specific configured folder owns a file. A tie with a non-model
     # resource is ambiguous and must not authorize formatting a macro or test.
@@ -68,8 +77,8 @@ def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfi
         for root in project.directories(*setting):
             relative_root = root.relative_to(project.root)
             roots[relative_root] = roots.get(relative_root, True) and kind == "model"
-    drafts, notes = [], []
-    total = 0
+    sql_paths: list[str] = []
+    notes: list[str] = []
     for path in project.paths(ignore_directory=ignored.git_ignored):
         relative = Path(path)
         if (relative.suffix.lower() not in {".sql", ".py"} or not next(
@@ -78,11 +87,48 @@ def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfi
         if relative.suffix.lower() == ".py":
             notes.append(f"Skipped {path}: Python models are not SQL.")
             continue
+        sql_paths.append(path)
+    return tuple(sql_paths), tuple(notes)
+
+
+def _format(
+    project: DbtFiles,
+    read_file,
+    dialect: str,
+    profile: FormattingProfile,
+    *,
+    repo_config: RepoFormatConfig | None = None,
+):
+    sql_paths, py_notes = eligible_model_paths(project)
+    drafts: list[DbtDraft] = []
+    notes: list[str] = list(py_notes)
+    if repo_config is not None and repo_config.is_repo_managed:
+        tool_name = PROJECT_TOOLS.get(repo_config.tool, repo_config.tool)
+        reason = "not trusted yet" if repo_config.executable is not None else "not installed"
+        notes.insert(0, f"Using DataPug built-in formatter matched to {repo_config.summary} ({tool_name} CLI {reason}).")
+    total = 0
+    for path in sql_paths:
+        effective = profile
+        if repo_config is not None and repo_config.is_repo_managed:
+            file_cfg = detect_repo_formatting(
+                project.root,
+                repo_root=repo_config.root,
+                file_path=path,
+                mode=repo_config.mode,
+                user_profile=profile,
+            )
+            if file_cfg.tool == "sqlfmt" and is_sqlfmt_excluded(file_cfg, path):
+                notes.append(f"Skipped {path}: excluded by sqlfmt configuration.")
+                continue
+            if file_cfg.tool == "sqlfluff" and is_sqlfluff_ignored(project.root, file_cfg.root, path):
+                notes.append(f"Skipped {path}: ignored by .sqlfluffignore.")
+                continue
+            effective = file_cfg.profile
         try:
             before = read_file(path)
             text = before.text
             chunks, end = [], 0
-            for edit in dbt_layout_edits(text, dialect, 0, len(text), profile):
+            for edit in dbt_layout_edits(text, dialect, 0, len(text), effective):
                 chunks.extend((text[end:edit.start], edit.replacement))
                 end = edit.end
             if chunks:
@@ -98,12 +144,78 @@ def _format(project: DbtFiles, read_file, dialect: str, profile: FormattingProfi
     return tuple(drafts), tuple(notes)
 
 
+async def build_cli_format_plan(
+    home: str,
+    pages: tuple[LinkedInput, ...],
+    *,
+    dialect: str,
+    repo_config: RepoFormatConfig,
+) -> MaintenancePlan:
+    """Build a reviewed MaintenancePlan using the trusted repository CLI (sqlfmt / SQLFluff)."""
+    if not repo_config.is_repo_managed or repo_config.executable is None:
+        raise DbtError("No trusted repository formatter CLI is available.")
+
+    def _prepare_inputs():
+        project = _ReviewFiles(home)
+        if project.config_error:
+            raise DbtError(project.config_error)
+        dirty: set[str] = set()
+        for page in pages:
+            if not page.local or page.dirty_text is None:
+                continue
+            if page.path == "dbt_project.yml" or Path(page.path).name in {".gitignore", ".dbtignore"}:
+                raise DbtError(f"Save or discard the unsaved project settings in {page.path} before reviewing.")
+            dirty.add(page.path)
+        sql_paths, py_notes = eligible_model_paths(project)
+        return project, sql_paths, py_notes, frozenset(dirty)
+
+    project, sql_paths, py_notes, dirty = await asyncio.to_thread(_prepare_inputs)
+    if not sql_paths:
+        return MaintenancePlan((), py_notes, project.inputs, (repo_config.tool, repo_config.config_digest))
+
+    from datapug.project_tools import run_project_tool
+
+    report = await run_project_tool(
+        home,
+        repo_config.tool,
+        str(repo_config.executable),
+        None,
+        trusted=True,
+        fixes=True,
+        dialect=dialect,
+        blocked=dirty,
+        paths=sql_paths,
+        config_root=repo_config.root if repo_config.root != project.root else None,
+    )
+    inputs: dict[str, tuple[str, bool]] = dict(project.inputs)
+    notes: list[str] = list(py_notes)
+    for entry in report.files:
+        inputs[entry.path] = (entry.before.revision, entry.before.bom)
+        if entry.note and entry.draft is None and not entry.note.startswith("Clean"):
+            notes.append(f"{entry.path}: {entry.note}")
+    destinations = {Path(d.path.casefold()): d.path for d in report.drafts}
+    for page in pages:
+        destination = destinations.get(Path(page.path.casefold()))
+        if destination and (destination != page.path or page.dirty_text is not None or page.edited_preview):
+            raise DbtError(f"Save or discard the conflicting draft for {page.path} before applying project changes.")
+        if (destination or page.local) and page.path in inputs and inputs[page.path][0] != page.revision:
+            raise DbtError(f"{page.path} changed on disk. Review or reload its linked page first.")
+    controls_sig = tuple(sorted((k, v.hex() if v is not None else "") for k, v in report.controls.items()))
+    return MaintenancePlan(
+        report.drafts,
+        tuple(notes),
+        inputs,
+        (repo_config.tool, str(repo_config.executable), controls_sig),
+    )
+
+
 def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, document: bool, dialect: str,
                            formatting: FormattingProfile, settings: DbtTargetSettings, schema: SchemaContext,
                            postgres: tuple[str, str, str, str],
                            progress: Callable[[DocProgress], None] | None = None,
                            describe: Describe | None = None,
-                           project_only: bool = False) -> MaintenancePlan:
+                           project_only: bool = False,
+                           repo_config: RepoFormatConfig | None = None) -> MaintenancePlan:
     project = _ReviewFiles(home)
     if project.config_error:
         raise DbtError(project.config_error)
@@ -123,7 +235,7 @@ def build_maintenance_plan(home: str, pages: tuple[LinkedInput, ...], *, documen
     metadata = ()
     manifest = None
     if not document:
-        drafts, notes = _format(project, read_file, dialect, formatting)
+        drafts, notes = _format(project, read_file, dialect, formatting, repo_config=repo_config)
     else:
         manifest = DocManifest(progress)
         manifest.report('Indexing project models and source declarations')

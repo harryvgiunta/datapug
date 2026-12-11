@@ -116,3 +116,16 @@ class Completion:
     items: tuple[Suggestion, ...] = ()
     signature: Signature | None = None
     hint: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionStyle:
+    """Optional casing hints for completion proposals (never changes SQL scope)."""
+
+    keyword_case: str = "preserve"   # "preserve" | "lower" | "upper"
+    type_case: str = "preserve"      # "preserve" | "lower" | "upper"
+    function_case: str = "preserve"  # "preserve" | "lower" | "upper"
+    literal_case: str = "preserve"   # "preserve" | "lower" | "upper"
+
+
+DEFAULT_COMPLETION_STYLE = CompletionStyle()

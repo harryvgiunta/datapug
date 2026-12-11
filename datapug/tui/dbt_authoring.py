@@ -529,7 +529,8 @@ class DbtAuthoring:
                                 auto_cte_from=(self.ide.session.completion_auto_from
                                                and self.ide.session.completion_auto_cte_from),
                                 qualify_columns=self.ide.session.completion_qualify_columns,
-                                path=self.ide._dbt_file['path'] if self.ide._dbt_file else '')
+                                path=self.ide._dbt_file['path'] if self.ide._dbt_file else '',
+                                style=self.ide._completion_style())
 
     def compiled_counterpart(self) -> None:
         ide = self.ide

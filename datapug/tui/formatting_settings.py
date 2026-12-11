@@ -1,6 +1,8 @@
 """Grouped, draft-then-save controls shared by all three SQL formatting profiles."""
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from typing import Any, cast
 
 from textual import events, on
@@ -11,6 +13,7 @@ from textual.widgets import Button, Checkbox, Input, Select, Static
 from datapug.formatting import (
     DEFAULT_FORMATTING, FORMAT_GROUPS, FORMATTING_DIALECTS, FormattingProfile,
 )
+from datapug.repo_formatting import REPO_FORMATTER_MODES, TOOL_LABELS as PROJECT_TOOLS, RepoFormatterMode
 
 from .query_editor import QueryTextArea
 from .session import Session
@@ -72,11 +75,18 @@ class FormattingSettings(Vertical):
     #formatting-buttons Button { min-width: 0; margin-right: 1; }
     #formatting-status { height: auto; color: $text-muted; }
     #formatting-status.error { color: $error; }
+    #repo-format-box { height: auto; border-bottom: solid $border-blurred; padding-bottom: 1; margin-bottom: 1; }
+    #repo-format-summary { height: auto; color: $text-muted; }
+    #repo-format-controls { height: auto; margin-top: 0; }
+    #repo-format-controls Select { width: 28; margin-right: 1; }
+    #repo-format-controls Checkbox { width: auto; margin-right: 1; }
+    #repo-format-controls Button { min-width: 0; }
     """
 
-    def __init__(self, session: Session, dialect: str) -> None:
+    def __init__(self, session: Session, dialect: str, *, on_repo_change: Callable[[], None] | None = None) -> None:
         super().__init__(id="formatting-settings", classes="narrow")
         self.session = session
+        self._on_repo_change = on_repo_change
         self._active_dialect = dialect
         self._dialect = dialect if dialect in FORMATTING_DIALECTS else "postgres"
         self._fields: dict[str, Input | Select[str] | Checkbox] = {}
@@ -85,6 +95,25 @@ class FormattingSettings(Vertical):
 
     def compose(self) -> ComposeResult:
         profile = self.session.formatting_profile(self._dialect)
+        with Vertical(id="repo-format-box"):
+            yield Static("", id="repo-format-summary", markup=False)
+            with Horizontal(id="repo-format-controls"):
+                yield Select(
+                    list(REPO_FORMATTER_MODES),
+                    value=self.session.repo_formatter_mode,
+                    allow_blank=False,
+                    compact=True,
+                    id="repo-format-mode",
+                    tooltip="Choose whether dbt project files defer to .sqlfluff / sqlfmt or use DataPug's built-in profile",
+                )
+                yield Checkbox(
+                    "Auto-format on idle autosave",
+                    value=self.session.repo_format_on_autosave,
+                    compact=True,
+                    id="repo-format-autosave",
+                    tooltip="Run trusted sqlfmt / non-dbt SQLFluff automatically after a short typing pause",
+                )
+                yield Button("Revoke CLI trust", compact=True, id="repo-format-revoke")
         dialect = Select([(label, key) for key, label in FORMATTING_DIALECTS.items()], value=self._dialect,
                          allow_blank=False, compact=True, id="formatting-dialect", classes="format-choice")
         with Horizontal(id="formatting-profile", classes="format-row"):
@@ -118,6 +147,89 @@ class FormattingSettings(Vertical):
         with Horizontal(id="formatting-buttons"):
             yield Button("Save profile", compact=True, variant="primary", id="formatting-save")
             yield Button("Reset to defaults", compact=True, id="formatting-reset")
+
+    def on_mount(self) -> None:
+        self.refresh_repo_status()
+
+    def refresh_repo_status(self) -> None:
+        box = self.query_one("#repo-format-box", Vertical)
+        show = bool(self.session.dbt_enabled and self.session.dbt_project_dir)
+        box.display = show
+        if not show:
+            return
+        mode = self.session.repo_formatter_mode
+        cfg = self.session.cached_repo_formatting()
+        summary = self.query_one("#repo-format-summary", Static)
+        if mode == "native":
+            summary.update("Repository formatting: Built-in DataPug profile only (ignoring .sqlfluff / sqlfmt).")
+        elif cfg is None:
+            summary.update("Checking repository formatting configuration…")
+            self.run_worker(self._load_repo_status, group="settings-repo-format", exclusive=True, exit_on_error=False)
+        elif cfg.is_repo_managed:
+            tool = PROJECT_TOOLS.get(cfg.tool, cfg.tool)
+            if cfg.executable is not None and self.session.is_formatter_trusted(cfg.trust_fingerprint):
+                cli_note = "CLI trusted (explicit Ctrl+Shift+F/Ctrl+S only — dbt templater)" if cfg.uses_dbt_templater else "CLI trusted"
+            elif cfg.executable is not None:
+                cli_note = "CLI found · press Ctrl+S or Ctrl+Shift+F to trust"
+            else:
+                cli_note = f"{tool} CLI not installed · editor style matched offline"
+            summary.update(f"Active repo config: {cfg.summary} · {cli_note}")
+        else:
+            summary.update("No .sqlfluff, [tool.sqlfmt], or pre-commit SQL formatter detected — using built-in profile below.")
+        mode_select = self.query_one("#repo-format-mode", Select)
+        with mode_select.prevent(Select.Changed):
+            mode_select.value = mode
+        autosave_cb = self.query_one("#repo-format-autosave", Checkbox)
+        with autosave_cb.prevent(Checkbox.Changed):
+            autosave_cb.value = self.session.repo_format_on_autosave
+        autosave_cb.disabled = mode == "native" or bool(cfg is not None and cfg.uses_dbt_templater)
+        revoke_btn = self.query_one("#repo-format-revoke", Button)
+        revoke_btn.display = bool(self.session.trusted_formatter_fingerprints())
+
+    async def _load_repo_status(self) -> None:
+        home = self.session.dbt_project_dir
+        if not self.session.dbt_enabled or not home:
+            return
+        await asyncio.to_thread(self.session.refresh_repo_formatting, home)
+        if self.is_mounted:
+            self.refresh_repo_status()
+
+    @on(Select.Changed, "#repo-format-mode")
+    def _repo_mode_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str) and event.value == event.select.value:
+            try:
+                self.session.set_repo_formatter_settings(mode=cast(RepoFormatterMode, event.value))
+            except ValueError as exc:
+                self._status(str(exc), error=True)
+                return
+            if self._on_repo_change is not None:
+                self._on_repo_change()
+            self.refresh_repo_status()
+            self._status("Repository formatting mode saved")
+
+    @on(Checkbox.Changed, "#repo-format-autosave")
+    def _repo_autosave_changed(self, event: Checkbox.Changed) -> None:
+        try:
+            self.session.set_repo_formatter_settings(format_on_autosave=bool(event.value))
+        except ValueError as exc:
+            self._status(str(exc), error=True)
+            return
+        if self._on_repo_change is not None:
+            self._on_repo_change()
+        self.refresh_repo_status()
+        self._status("Repository autosave formatting preference saved")
+
+    @on(Button.Pressed, "#repo-format-revoke")
+    def _repo_revoke_trust(self) -> None:
+        try:
+            self.session.revoke_trusted_formatters()
+        except ValueError as exc:
+            self._status(str(exc), error=True)
+            return
+        if self._on_repo_change is not None:
+            self._on_repo_change()
+        self.refresh_repo_status()
+        self._status("Revoked trusted repository formatter CLIs for this workspace")
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < 86, "narrow")

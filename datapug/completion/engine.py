@@ -23,13 +23,32 @@ from .catalog import continuations_for, dialect_name, expressions_for, functions
 from .context import analyze
 from .index import completion_table, parts as _parts, routine_index, table_index
 from .matching import name_match
-from .models import Completion, Context, Field, Relation, Signature, Suggestion
+from .models import (
+    DEFAULT_COMPLETION_STYLE, Completion, CompletionStyle, Context, Field, Relation, Signature, Suggestion,
+)
 
 _LIMIT = 80
 _RELATION_CLAUSES = frozenset({"from", "join", "into", "update", "table", "relation", "insert"})
 _COLUMN_CLAUSES = frozenset({"insert_columns", "update_set", "set", "using", "identifier"})
 Usage = Mapping[tuple[str, str, str], int]
 Values = Callable[[str, str], tuple[list[object], bool] | None]
+
+
+def _styled(text: str, mode: str) -> str:
+    if mode == "lower":
+        return text.lower()
+    if mode == "upper":
+        return text.upper()
+    return text
+
+
+def _kw(text: str, style: CompletionStyle) -> str:
+    return _styled(text, style.keyword_case)
+
+
+def _lit(text: str, style: CompletionStyle) -> str:
+    mode = style.literal_case if style.literal_case != "preserve" else style.keyword_case
+    return _styled(text, mode)
 
 
 def _identifier(name: str, dialect: str, quote: str = "") -> str:
@@ -380,7 +399,8 @@ def _following_alias(document: str, end: int) -> tuple[str, int] | None:
     return None
 
 
-def _tables(document: str, context: Context, schema: SchemaContext, offers: _Offers, dialect: str) -> None:
+def _tables(document: str, context: Context, schema: SchemaContext, offers: _Offers, dialect: str,
+            style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     qualifier = _parts(context.qualifier, dialect) if context.qualifier else ()
     following_dot = _following(document, context.end).startswith(".")
     following_alias = _following_alias(document, context.end)
@@ -388,13 +408,15 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
     alias_allowed = ((fresh or context.clause in {"from", "join"})
                      and not _has_following_alias(document, context.end)
                      and not _following(document, context.end).startswith((".", "(")))
+    as_kw = _kw("AS", style)
+    on_kw = _kw("ON", style)
     for relation in context.ctes:
         if qualifier or following_dot:
             continue
         name = _parts(relation.name, dialect)[-1]
         insert = _identifier(name, dialect, context.quote)
         if alias_allowed:
-            insert += " AS " + _identifier(_alias(name, context), dialect)
+            insert += f" {as_kw} " + _identifier(_alias(name, context), dialect)
         offers.add(Suggestion(relation.name, insert, relation.doc or "common table expression", "cte"),
                    name=name, relevance=0)
     index = table_index(schema, dialect)
@@ -417,11 +439,12 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
         if fresh:
             insert = ".".join(_identifier(part, dialect, '"') for part in parts)
         if alias:
-            insert += " AS " + alias
+            insert += f" {as_kw} " + alias
         cursor_back = 0
         if fresh:
-            insert = "SELECT  FROM " + insert
-            cursor_back = len(insert) - len("SELECT ")
+            select_prefix = f"{_kw('SELECT', style)}  {_kw('FROM', style)} "
+            insert = select_prefix + insert
+            cursor_back = len(insert) - len(f"{_kw('SELECT', style)} ")
         offers.add(Suggestion(label, insert, table.doc or table.kind, "table", table.doc,
                               cursor_back=cursor_back,
                               start=context.statement_relation_start if fresh else None, table=table.name),
@@ -434,9 +457,9 @@ def _tables(document: str, context: Context, schema: SchemaContext, offers: _Off
                               tuple(Field(c.name, c.type, table.name, c.name) for c in table.columns), table.name)
             for left in context.join_left:
                 for source, other in ((left, target), (target, left)):
-                    for condition in _fk_conditions(source, other, schema, dialect):
+                    for condition in _fk_conditions(source, other, schema, dialect, style=style):
                         join_insert = insert + (document[context.end:join_end] if following_alias else "")
-                        offers.add(Suggestion(label + " ON " + condition, join_insert + " ON " + condition,
+                        offers.add(Suggestion(f"{label} {on_kw} {condition}", f"{join_insert} {on_kw} {condition}",
                                               "table and foreign-key join", "join", end=join_end, table=table.name),
                                    name=leaf, relevance=0)
     if not qualifier:
@@ -540,7 +563,8 @@ def _common_functions(dialect: str) -> frozenset[str]:
 
 
 def _functions(document: str, context: Context, schema: SchemaContext,
-               offers: _Offers, dialect: str, relation_only: bool) -> None:
+               offers: _Offers, dialect: str, relation_only: bool,
+               style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     explicit = bool(context.token or context.qualifier)
     if not explicit and (context.call or context.value_field):
         return  # Empty operand slots should not lead into recursive function chains.
@@ -583,10 +607,16 @@ def _functions(document: str, context: Context, schema: SchemaContext,
         implicit = (len(parts) > 1 and parts[0] in {"pg_catalog", schema.default_schema}
                     and leaf not in index.ambiguous)
         if qualifier or len(parts) == 1 or implicit:
-            insert = _identifier(leaf, dialect, context.quote)
+            styled_leaf = _styled(leaf, style.function_case) if not context.quote and leaf.isascii() else leaf
+            insert = _identifier(styled_leaf, dialect, context.quote) if context.quote else (
+                styled_leaf if _identifier(leaf, dialect, "") == leaf else _identifier(leaf, dialect, "")
+            )
+            label = styled_leaf if (qualifier or implicit) and not context.quote and _identifier(leaf, dialect, "") == leaf else (
+                leaf if qualifier or implicit else routine.name
+            )
         else:
             insert = _qualified(routine.name, dialect)
-        label = leaf if qualifier or implicit else routine.name
+            label = routine.name
         detail = routine.kind + " (" + ", ".join(routine.parameters) + ")"
         if routine.return_type:
             detail += " → " + routine.return_type
@@ -644,7 +674,8 @@ def _fk_fields(relation: Relation, dialect: str) -> dict[tuple[str, object | Non
 
 
 def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, dialect: str,
-                   *, individual: bool = False, casts: bool = False) -> Iterable[str]:
+                   *, individual: bool = False, casts: bool = False,
+                   style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> Iterable[str]:
     if not source.reference or not target.reference:
         return
     if source.table:
@@ -671,7 +702,7 @@ def _fk_conditions(source: Relation, target: Relation, schema: SchemaContext, di
                     if individual:
                         yield from pairs
                     else:
-                        yield " AND ".join(pairs)
+                        yield f" {_kw('AND', style)} ".join(pairs)
 
 
 def _comparison_cast(left: Field, right: Field, dialect: str) -> str:
@@ -749,7 +780,7 @@ def _inferred_conditions(lefts: tuple[Relation, ...], right: Relation, dialect: 
 
 
 def _joins(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
-           infer_keys: bool) -> None:
+           infer_keys: bool, style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     if context.join_target is None or context.join_condition_started or context.clause not in {"on", "after_join"}:
         return
     if context.value_field is not None or context.predicate_field is not None or context.join_equality is not None:
@@ -758,17 +789,18 @@ def _joins(document: str, context: Context, offers: _Offers, schema: SchemaConte
         return  # After `alias.` complete that alias's column, not a different whole predicate.
     conditions = ((condition, "foreign-key join") for left in context.join_left
                   for source, target in ((left, context.join_target), (context.join_target, left))
-                  for condition in _fk_conditions(source, target, schema, dialect, casts=infer_keys))
+                  for condition in _fk_conditions(source, target, schema, dialect, casts=infer_keys, style=style))
     first = next(conditions, None)
     if first is None and not infer_keys:
         return
     start = context.start
     after = context.clause == "after_join"
     prefix = _clause_separator(document, start) if after else ""
+    on_prefix = f"{_kw('ON', style)} " if after else ""
     candidates = (chain((first,), conditions) if first is not None else
                   _inferred_conditions(context.join_left, context.join_target, dialect))
     for rank, (condition, detail) in enumerate(candidates):
-        insert = ("ON " if after else "") + condition
+        insert = on_prefix + condition
         # Once ON is written, start with the active alias, not a whole equality.
         relevance = rank if infer_keys and not after else -1 if first else rank - 8
         offers.add(Suggestion(insert, prefix + insert, detail, "join",
@@ -947,11 +979,13 @@ def _clause_separator(document: str, start: int) -> str:
         document[start - 1].isspace() or document[start - 1] in "(,;") else ""
 
 
-def _group_edit(document: str, context: Context, offers: _Offers) -> None:
+def _group_edit(document: str, context: Context, offers: _Offers,
+                style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     if context.group_expressions:
         lead = "" if context.group_slot else _clause_separator(document, context.start)
-        prefix = context.group_prefix if context.group_slot else "GROUP BY "
-        offers.add(Suggestion("GROUP BY all nonaggregate SELECT expressions",
+        gb = _kw("GROUP BY", style)
+        prefix = context.group_prefix if context.group_slot else f"{gb} "
+        offers.add(Suggestion(f"{gb} all nonaggregate SELECT expressions",
                               lead + prefix + ", ".join(context.group_expressions),
                               "complete nonaggregate projection; known stars expanded", "snippet"),
                    force=True, relevance=-2)
@@ -974,8 +1008,9 @@ def _binding(name: str, dialect: str) -> tuple[str, ...]:
     return parts if dialect_name(dialect) == "postgres" else tuple(part.lower() for part in parts)
 
 
-def _source_projection(document: str, start: int, end: int, projection: str, source: str) -> tuple[str, int]:
-    tail = " FROM " + source
+def _source_projection(document: str, start: int, end: int, projection: str, source: str,
+                       style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> tuple[str, int]:
+    tail = f" {_kw('FROM', style)} " + source
     following = document[end:end + 1]
     if following and not following.isspace() and following not in ");,":
         tail += " "
@@ -983,7 +1018,8 @@ def _source_projection(document: str, start: int, end: int, projection: str, sou
 
 
 def _cte_projections(document: str, context: Context, offers: _Offers, dialect: str,
-                     *, auto_from: bool, qualify_columns: bool) -> bool:
+                     *, auto_from: bool, qualify_columns: bool,
+                     style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> bool:
     """Offer declared CTEs as prospective sources, not already-bound row aliases."""
     qualifier = _binding(context.qualifier, dialect) if context.qualifier else ()
     following_dot = _following(document, context.end).startswith(".")
@@ -1029,17 +1065,18 @@ def _cte_projections(document: str, context: Context, offers: _Offers, dialect: 
             insert = component if qualifier or not qualified else reference + "." + component
             back = 0
             if edit_start is not None:
-                source = relation.name + (" AS " + alias if qualified else "")
+                source = relation.name + (f" {_kw('AS', style)} " + alias if qualified else "")
                 projection = alias + "." + component if qualified else component
-                insert, back = _source_projection(document, edit_start, context.end, projection, source)
-                detail += " · FROM " + source
+                insert, back = _source_projection(document, edit_start, context.end, projection, source, style)
+                detail += f" · {_kw('FROM', style)} " + source
             offers.add(Suggestion(relation.reference + "." + label, insert, detail, kind, doc,
                                   cursor_back=back, start=edit_start), name=match_name, relevance=relevance)
     return qualified_cte
 
 
 def _pool_columns(document: str, context: Context, schema: SchemaContext, offers: _Offers, dialect: str,
-                  *, auto_from: bool, qualify_columns: bool) -> None:
+                  *, auto_from: bool, qualify_columns: bool,
+                  style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     """Keep one ranked physical origin per pool name, with that origin visible in the offer."""
     add_source = auto_from and context.projection_source_start is not None
     shadowed = {_binding(relation.name, dialect) for relation in context.ctes} if add_source else set()
@@ -1058,8 +1095,8 @@ def _pool_columns(document: str, context: Context, schema: SchemaContext, offers
             if qualify_columns:
                 alias = _identifier(_alias(_parts(table, dialect)[-1], context), dialect)
                 insert = alias + "." + insert
-                source += " AS " + alias
-            insert, back = _source_projection(document, context.start, context.end, insert, source)
+                source += f" {_kw('AS', style)} " + alias
+            insert, back = _source_projection(document, context.start, context.end, insert, source, style)
         elif table and qualify_columns:
             insert = _qualified(table, dialect) + "." + insert
         # Pool metadata describes the first origin, not another table with the
@@ -1109,7 +1146,7 @@ def _counterparts(context: Context, field: Field | None, schema: SchemaContext |
                 yield target, other, rank, order if infer_keys else 0
 
 def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaContext, dialect: str,
-               infer_keys: bool) -> None:
+               infer_keys: bool, style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     field = context.predicate_field
     if field is None:
         return
@@ -1128,23 +1165,26 @@ def _predicate(document: str, context: Context, offers: _Offers, schema: SchemaC
         ops.extend(["LIKE", "NOT LIKE", *(["ILIKE"] if dialect_name(dialect) != "sqlite" else [])])
     if family == "boolean" and context.join_target is None:
         if context.missing_group_by:
-            _group_edit(document, context, offers)
-            insert, end, back = _keyword_edit(document, context, "GROUP BY")
-            offers.add(Suggestion("GROUP BY", lead + insert, "native SQL continuation", "keyword",
+            _group_edit(document, context, offers, style)
+            gb = _kw("GROUP BY", style)
+            insert, end, back = _keyword_edit(document, context, gb)
+            offers.add(Suggestion(gb, lead + insert, "native SQL continuation", "keyword",
                                   cursor_back=back, end=end), relevance=-1)
         ops[:0] = ["AND", "OR"]  # A boolean field is already a complete predicate.
     for rank, phrase in enumerate(ops):
+        styled = _kw(phrase, style) if phrase[0].isalpha() else phrase
         if phrase == "IN":
-            insert, end, back = "IN ()", None, 1
+            insert, end, back = f"{styled} ()", None, 1
         elif phrase.endswith("NULL"):
-            insert, end, back = phrase, None, 0
+            insert, end, back = styled, None, 0
         else:
-            insert, end, back = _keyword_edit(document, context, phrase)
-        offers.add(Suggestion(phrase, lead + insert, "comparison operator", "keyword", cursor_back=back, end=end),
+            insert, end, back = _keyword_edit(document, context, styled)
+        offers.add(Suggestion(styled, lead + insert, "comparison operator", "keyword", cursor_back=back, end=end),
                    relevance=rank)
 
 
-def _operand(context: Context, offers: _Offers, dialect: str, expected: str) -> None:
+def _operand(context: Context, offers: _Offers, dialect: str, expected: str,
+             style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     if context.token or context.quote or context.qualifier:
         return
     family = _type_family(expected)
@@ -1156,15 +1196,18 @@ def _operand(context: Context, offers: _Offers, dialect: str, expected: str) -> 
         offers.add(Suggestion("0", "0", "numeric literal", "snippet"), relevance=1)
     elif family == "boolean":
         for word in ("TRUE", "FALSE"):
-            offers.add(Suggestion(word, word, "boolean literal", "keyword"), relevance=1)
+            styled = _lit(word, style)
+            offers.add(Suggestion(styled, styled, "boolean literal", "keyword"), relevance=1)
     elif family == "array" and dialect_name(dialect) != "sqlite":
-        insert = "ARRAY[]" if dialect_name(dialect) == "postgres" else "[]"
+        insert = f"{_kw('ARRAY', style)}[]" if dialect_name(dialect) == "postgres" else "[]"
         offers.add(Suggestion(insert, insert, "array literal", "snippet", cursor_back=1,
                               tab_stops=(len(insert) - 1,)), relevance=1)
-    offers.add(Suggestion("NULL", "NULL", "null literal", "keyword"), relevance=5)
+    null_word = _lit("NULL", style)
+    offers.add(Suggestion(null_word, null_word, "null literal", "keyword"), relevance=5)
 
 
-def _continuations(document: str, context: Context, phrases: tuple[str, ...], offers: _Offers) -> None:
+def _continuations(document: str, context: Context, phrases: tuple[str, ...], offers: _Offers,
+                   style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     if context.qualifier or context.quote:
         return
     token = context.token.upper()
@@ -1179,9 +1222,10 @@ def _continuations(document: str, context: Context, phrases: tuple[str, ...], of
             continue  # Don't insert AS before an existing AS, or WHERE before WHERE.
         if phrase == "AS (" and not token and suffix.startswith("("):
             continue  # The existing parentheses can be the CTE's output column list.
-        insert = "USING (" if phrase == "USING" else phrase
+        styled_phrase = _kw(phrase, style)
+        insert = f"{_kw('USING', style)} (" if phrase == "USING" else styled_phrase
         if phrase in {"IN", "NOT IN"} and not suffix.startswith("("):
-            offers.add(Suggestion(phrase, lead + phrase + " ()", "native SQL continuation", "keyword", cursor_back=1),
+            offers.add(Suggestion(styled_phrase, lead + styled_phrase + " ()", "native SQL continuation", "keyword", cursor_back=1),
                        relevance=rank)
             continue
         if insert.endswith("(") and suffix.startswith("("):
@@ -1190,12 +1234,12 @@ def _continuations(document: str, context: Context, phrases: tuple[str, ...], of
                 continue
         if suffix.startswith("(") and phrase in {"USING", "IN", "NOT IN"}:
             end = len(document) - len(suffix) + 1
-            offers.add(Suggestion(phrase, lead + phrase + document[context.end:end], "native SQL continuation", "keyword", end=end),
+            offers.add(Suggestion(styled_phrase, lead + styled_phrase + document[context.end:end], "native SQL continuation", "keyword", end=end),
                        relevance=rank)
             continue
         insert, end, back = _keyword_edit(document, context, insert)
         effective_rank = -1 if (phrase == "GROUP BY" and context.missing_group_by and context.clause == "after_where") else rank
-        offers.add(Suggestion(phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end),
+        offers.add(Suggestion(styled_phrase, lead + insert, "native SQL continuation", "keyword", cursor_back=back, end=end),
                    relevance=effective_rank)
 
 
@@ -1220,7 +1264,8 @@ _SNIPPETS = (
 )
 
 
-def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> None:
+def _syntax(document: str, context: Context, offers: _Offers, dialect: str,
+            style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     native = keywords_for(dialect)
     words = _CLAUSE_KEYWORDS.get(context.clause, "NOT NULL CASE").split()
     for rank, word in enumerate(words):
@@ -1229,7 +1274,8 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
                     context.at_select_start or (context.call is not None and context.call.argument == 0)):
                 continue
             statement = context.clause == "statement"
-            insert, end, back = _keyword_edit(document, context, word, space=_has_operand(word))
+            styled = _lit(word, style) if word in {"NULL", "TRUE", "FALSE"} else _kw(word, style)
+            insert, end, back = _keyword_edit(document, context, styled, space=_has_operand(word))
             if statement:
                 relevance = rank
             elif word == "DISTINCT" and context.at_select_start:
@@ -1238,10 +1284,10 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
                 relevance = 3
             else:
                 relevance = 4
-            offers.add(Suggestion(word, insert, "native SQL keyword", "keyword", cursor_back=back, end=end),
+            offers.add(Suggestion(styled, insert, "native SQL keyword", "keyword", cursor_back=back, end=end),
                        relevance=relevance, category="keyword", usage_name=word)
     if context.group_slot:
-        _group_edit(document, context, offers)
+        _group_edit(document, context, offers, style)
     if context.clause == "select" and not context.token:
         for relation in context.relations:
             if relation.outer or not relation.reference or not _addressable_fields(relation, dialect):
@@ -1256,7 +1302,12 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
             continue
         if snippet.label == "EXTRACT" and dialect_name(dialect) == "sqlite":
             continue
-        offers.add(snippet, name=snippet.label, relevance=5)
+        if snippet.label == "COUNT(*)":
+            fn_mode = style.function_case if style.function_case != "preserve" else style.keyword_case
+            styled_snippet = replace(snippet, label=_styled(snippet.label, fn_mode), insert=_styled(snippet.insert, fn_mode))
+        else:
+            styled_snippet = replace(snippet, label=_kw(snippet.label, style), insert=_kw(snippet.insert, style))
+        offers.add(styled_snippet, name=styled_snippet.label, relevance=5)
     if context.clause == "insert_columns" and not context.token:
         used = set(context.used_columns)
         fields = [field for relation in context.relations for field in relation.fields if field.name not in used]
@@ -1268,8 +1319,10 @@ def _syntax(document: str, context: Context, offers: _Offers, dialect: str) -> N
 def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str = "postgres",
              parameters: Iterable[str] = (), usage: Usage | None = None, values: Values | None = None,
              manual: bool = False, auto_from: bool = True, qualify_columns: bool = True,
-             auto_cte_from: bool | None = None, infer_join_keys: bool = False) -> Completion:
+             auto_cte_from: bool | None = None, infer_join_keys: bool = False,
+             style: CompletionStyle | None = None) -> Completion:
     """Propose native SQL edits from immutable scope and cached metadata only."""
+    effective_style = DEFAULT_COMPLETION_STYLE if style is None else style
     parameters = tuple(parameters)
     context = analyze(document, offset, schema, dialect=dialect, parameters=parameters, infer_join_keys=infer_join_keys)
     # Template editors disable physical pool source edits but may opt into CTE sources.
@@ -1306,7 +1359,7 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
                            name=field.name, relevance=rank - 1, source_order=order)
     phrases = continuations_for(context.clause, dialect)
     if context.predicate_field is not None:
-        _predicate(document, context, offers, schema, dialect, infer_join_keys)
+        _predicate(document, context, offers, schema, dialect, infer_join_keys, effective_style)
         return Completion(context, offers.result())
     if context.clause == "cte_first_name" and not context.token and not manual:
         return Completion(context)  # The user is naming the CTE, not choosing a catalog item.
@@ -1314,11 +1367,11 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         if context.clause == "after_join" and (re.match(r"(?:ON|USING)\b", _following(document, context.end), re.I)
                                                 or _has_following_alias(document, context.end)):
             return Completion(context)  # Predicates are mutually exclusive and belong after the alias.
-        _continuations(document, context, phrases, offers)
+        _continuations(document, context, phrases, offers, effective_style)
         if context.clause == "after_join":
-            _joins(document, context, offers, schema, dialect, infer_join_keys)
+            _joins(document, context, offers, schema, dialect, infer_join_keys, effective_style)
         if not context.quote and not context.qualifier:
-            _group_edit(document, context, offers)
+            _group_edit(document, context, offers, effective_style)
         return Completion(context, offers.result())
     call_routines = _call_routines(context, schema, dialect)
     signature, expected = _signature(context, call_routines)
@@ -1359,13 +1412,13 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
         return Completion(context, offers.result())
     if context.clause == "statement" and context.call is None:
         if not context.qualifier and not context.quote:
-            _syntax(document, context, offers, dialect)
+            _syntax(document, context, offers, dialect, effective_style)
         if (context.statement_relation_start is not None and (context.token or context.qualifier or context.quote)
                 and dialect_name(dialect) == "postgres"):
-            _tables(document, context, schema, offers, dialect)
+            _tables(document, context, schema, offers, dialect, effective_style)
         return Completion(context, offers.result(), signature)
     if context.call and expected == "relation":
-        _tables(document, replace(context, clause="relation", statement_relation_start=None), schema, offers, dialect)
+        _tables(document, replace(context, clause="relation", statement_relation_start=None), schema, offers, dialect, effective_style)
         return Completion(context, offers.result(), signature)
     if context.call and expected == "identifier":
         if not context.qualifier and not _following(document, context.end).startswith("."):
@@ -1374,7 +1427,8 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
     if context.clause in {"type", "cast", "cast_type"}:
         if not context.qualifier:
             for name in types_for(dialect):
-                offers.add(Suggestion(name, name, "native data type", "type"), relevance=0)
+                styled = _styled(name, effective_style.type_case)
+                offers.add(Suggestion(styled, styled, "native data type", "type"), relevance=0)
         if dialect_name(dialect) == "postgres":
             _catalog_names(document, context, schema, offers, {"composite", "domain"})
         return Completion(context, offers.result(), signature)
@@ -1382,41 +1436,42 @@ def complete(document: str, offset: int, schema: SchemaContext, *, dialect: str 
             and dialect_name(dialect) != "sqlite"):
         fields = "YEAR MONTH DAY HOUR MINUTE SECOND QUARTER WEEK DOW DOY EPOCH"
         for name in fields.split():
-            offers.add(Suggestion(name, name, "native date/time field", "keyword"), relevance=0)
+            styled = _kw(name, effective_style)
+            offers.add(Suggestion(styled, styled, "native date/time field", "keyword"), relevance=0)
         return Completion(context, offers.result(), signature)
     if context.projection_unbound and context.ctes:
         if _cte_projections(document, context, offers, dialect, auto_from=add_cte_source,
-                            qualify_columns=qualify_columns):
+                            qualify_columns=qualify_columns, style=effective_style):
             return Completion(context, offers.result(), signature)
     _star(document, context, offers, dialect)
     if context.token == "*":
         return Completion(context, offers.result(), signature)
     relation_only = context.clause in _RELATION_CLAUSES and context.call is None
     if relation_only:
-        _tables(document, context, schema, offers, dialect)
+        _tables(document, context, schema, offers, dialect, effective_style)
     elif context.clause != "call" or context.call is not None:
         following_dot = _following(document, context.end).startswith(".")
         _columns(context, offers, dialect, expected, following_dot, schema,
                  qualify_columns=qualify_columns, infer_keys=infer_join_keys)
         if not context.relations and not context.qualifier and not following_dot and context.clause == "select":
             _pool_columns(document, context, schema, offers, dialect,
-                          auto_from=auto_from, qualify_columns=qualify_columns)
+                          auto_from=auto_from, qualify_columns=qualify_columns, style=effective_style)
     if context.clause not in _COLUMN_CLAUSES:
         # A qualifier belonging to a relation resolves columns only, not global
         # functions. Unknown qualifiers can resolve a real native routine schema.
         relation_qualifier = context.qualifier and any(
             _same_name(relation.reference, context.qualifier, dialect) for relation in context.relations)
         if not relation_qualifier:
-            _functions(document, context, schema, offers, dialect, relation_only)
-    _joins(document, context, offers, schema, dialect, infer_join_keys)
+            _functions(document, context, schema, offers, dialect, relation_only, effective_style)
+    _joins(document, context, offers, schema, dialect, infer_join_keys, effective_style)
     _values(context, offers, dialect, values)
     if (context.call or context.value_field) and not context.token and not context.qualifier:
-        _operand(context, offers, dialect, expected)
+        _operand(context, offers, dialect, expected, effective_style)
         return Completion(context, offers.result(), signature)
     if not context.qualifier and not context.quote:
         syntax_context = (replace(context, clause="select")
                           if context.call and (context.clause in _RELATION_CLAUSES or context.clause == "call") else context)
-        _syntax(document, syntax_context, offers, dialect)
+        _syntax(document, syntax_context, offers, dialect, effective_style)
     hint = "Cached metadata only" if manual and not offers.rows else ""
     items = offers.result()
     if relation_only and context.start == context.end and context.start > 0 and document[context.start - 1:context.start].isalnum():

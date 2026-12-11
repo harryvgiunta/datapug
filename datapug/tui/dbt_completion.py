@@ -12,7 +12,7 @@ from datapug.completion.catalog import dialect_name, keywords_for
 from datapug.completion.context import _MAX_CHARS, _MAX_TOKENS, _Model, _scan, command_span
 from datapug.completion.engine import _following, complete
 from datapug.completion.index import _Identity
-from datapug.completion.models import Completion, Context
+from datapug.completion.models import Completion, CompletionStyle, Context
 from datapug.dbt import DbtError, _call, _JINJA_OPEN, _yaml
 from datapug.dbt_analysis import _Analysis
 from datapug.dbt_files import DbtFiles, DbtModel
@@ -215,7 +215,8 @@ def _empty_config(document: str, tag: _Tag) -> bool:
     return False
 
 
-def _join_relations(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext, dialect: str):
+def _join_relations(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext, dialect: str,
+                    *, style: CompletionStyle | None = None):
     slots, reserved = [], set()
     occupied = set(re.findall(r'_j([0-9a-f]+)_', document.casefold()))
     marker = next(f'_j{i:x}_' for i in count() if f'{i:x}' not in occupied)
@@ -236,7 +237,7 @@ def _join_relations(index: DbtIndex | None, document: str, offset: int, schema: 
         if any(marker in r.name for r in slot.context.ctes):
             return None  # A template-generated CTE name cannot be an authored candidate.
         slots.append(slot)
-    return relation_menu(index, document, schema, dialect, slots, reserved) if slots else None
+    return relation_menu(index, document, schema, dialect, slots, reserved, style=style) if slots else None
 
 
 @lru_cache(maxsize=32)
@@ -522,7 +523,8 @@ def _resource_table(index: DbtIndex, resource: DbtResource, schema: SchemaContex
 
 def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema: SchemaContext,
                      *, dialect: str, manual: bool, qualify_columns: bool = True,
-                     auto_cte_from: bool = False, path: str = "") -> Completion | None:
+                     auto_cte_from: bool = False, path: str = "",
+                     style: CompletionStyle | None = None) -> Completion | None:
     """Complete the SQL outside template tags using only the two supplied snapshots."""
     if not 0 <= offset <= len(document):
         return None
@@ -535,7 +537,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
     tagged = _JINJA_OPEN.search(document) is not None
     join_hint = JOIN_HINT.search(document, 0, offset) is not None
     if join_hint:
-        if (joined := _join_relations(index, document, offset, schema, dialect)) is not None:
+        if (joined := _join_relations(index, document, offset, schema, dialect, style=style)) is not None:
             if manual and index is None:
                 return replace(joined, hint='Open or refresh the dbt project to include refs and sources.')
             if manual and not joined.items:
@@ -597,7 +599,7 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
             agreed = None
             break
         proposal = _complete_shadow(document, path, projected, offset, schema, dialect, manual, qualify_columns,
-                                    auto_cte_from, join_hint, prefix, bindings, qualifiers)
+                                    auto_cte_from, join_hint, prefix, bindings, qualifiers, style=style)
         if agreed is None:
             agreed = proposal
         elif agreed.context != proposal.context:
@@ -621,14 +623,14 @@ def complete_dbt_sql(index: DbtIndex | None, document: str, offset: int, schema:
 def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple[int, int], ...]],
                      offset: int, schema: SchemaContext, dialect: str, manual: bool, qualify_columns: bool,
                      auto_cte_from: bool, join_hint: bool, prefix: str, bindings: dict[str, TableDef],
-                     qualifiers: dict[str, str]) -> Completion:
+                     qualifiers: dict[str, str], *, style: CompletionStyle | None = None) -> Completion:
     text, spans = projected
     blocked = Completion(Context(offset, offset, blocked=True))
     if any(a <= offset < b for a, b in spans):
         return blocked
     result = complete(text, offset, _BoundSchema(native=schema, bindings=bindings), dialect=dialect,
                       manual=manual, auto_from=False, auto_cte_from=auto_cte_from, qualify_columns=qualify_columns,
-                      infer_join_keys=True)
+                      infer_join_keys=True, style=style)
     context = result.context
     if join_hint and context.clause not in {'after_join', 'after_from'}:
         return blocked  # A filled or unproven JOIN is not a native table-name gap either.
@@ -669,7 +671,7 @@ def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple
         if any(start < b and a < end for a, b in spans) or path is not document and path[start:end] != document[start:end]:
             continue
         if item.kind == "expansion" or (context.group_expressions and item.kind == "snippet"
-                                         and item.label.startswith("GROUP BY all")):
+                                         and item.label.upper().startswith("GROUP BY ALL")):
             # A dbt properties column list is not an exhaustive projection.
             continue
         insert, detail = item.insert, item.detail
@@ -677,7 +679,7 @@ def _complete_shadow(document: str, path: str, projected: tuple[str, tuple[tuple
         if qualifiers and (item.kind == "join" or private_qualifier) and (prefix in insert or prefix in label):
             # A same-type RHS is a column edit; a cast is a join edit.
             insert, label = re.sub(qualifier_pattern, authored, insert), re.sub(qualifier_pattern, authored, label)
-        if start == offset and offset and document[offset - 1] == "}" and insert.startswith(("ON", "USING")):
+        if start == offset and offset and document[offset - 1] == "}" and insert.upper().startswith(("ON", "USING")):
             insert = " " + insert
         if item.kind == "column":
             if prefix not in item.label.casefold():

@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time as clock_time
 from decimal import Decimal
 from hashlib import sha256
@@ -32,6 +32,7 @@ from datapug.ai.client import AIConfig, AIUsage, UsageCallback
 from datapug.completion.catalog import keywords_for
 from datapug.completion.context import analyze
 from datapug.completion.lineage import projection_origins
+from datapug.completion.models import CompletionStyle
 from datapug.credentials import CredentialError
 from datapug.cte_selection import rendered_cte_query
 from datapug.dbt import DbtError, DbtProject, has_query_jinja
@@ -46,6 +47,14 @@ from datapug.engine import (
 )
 from datapug.engine.result_schema import wildcard_schema_drift
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
+from datapug.repo_formatting import (
+    REPO_FORMATTER_MODE_KEYS,
+    RepoFormatConfig,
+    RepoFormatterMode,
+    detect_repo_formatting,
+    native_repo_format_config,
+    repo_style_guidance,
+)
 from datapug.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from datapug.sql import (
     FnDef, PgVisibility, SQLDocument, SQLEdit, SchemaContext, SqlError, TableDef, copied_span, function_query,
@@ -478,6 +487,8 @@ class Session:
         # The disk writer may take the state lock, never the other way around.
         self._workspace_lock = RLock()
         self._workspace_write_lock = RLock()
+        self._repo_format_lock = RLock()
+        self._repo_format_cache: dict[tuple[str, str, str, str, str], RepoFormatConfig] = {}
         self._history_grant_revisions: dict[str, int] = {}
         self._workspace_revision = 0
         self._written_workspace_revision = -1
@@ -816,6 +827,246 @@ class Session:
             states[key] = updated
             self.stage_workspace(source_workspaces=states)
         self.flush_workspace()
+
+    @property
+    def repo_formatter_mode(self) -> RepoFormatterMode:
+        state = self.workspace["source_workspaces"].get(self.source_key(), {})
+        mode = state.get("repo_formatter_mode", "auto")
+        return mode if mode in REPO_FORMATTER_MODE_KEYS else "auto"
+
+    @property
+    def repo_formatter_executable(self) -> str:
+        state = self.workspace["source_workspaces"].get(self.source_key(), {})
+        value = state.get("repo_formatter_executable", "")
+        return value if isinstance(value, str) else ""
+
+    @property
+    def repo_format_on_autosave(self) -> bool:
+        state = self.workspace["source_workspaces"].get(self.source_key(), {})
+        value = state.get("repo_format_on_autosave", True)
+        return value if isinstance(value, bool) else True
+
+    def set_repo_formatter_settings(
+        self,
+        *,
+        mode: RepoFormatterMode | None = None,
+        executable: str | None = None,
+        format_on_autosave: bool | None = None,
+        source_key: str | None = None,
+    ) -> None:
+        if mode is not None and mode not in REPO_FORMATTER_MODE_KEYS:
+            raise ValueError("Invalid repository formatter mode.")
+        if executable is not None and not isinstance(executable, str):
+            raise ValueError("Invalid repository formatter executable.")
+        if format_on_autosave is not None and type(format_on_autosave) is not bool:
+            raise ValueError("Invalid format-on-autosave preference.")
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            previous_state = deepcopy(states.get(key))
+            state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
+            if mode is not None:
+                if mode == "auto":
+                    state.pop("repo_formatter_mode", None)
+                else:
+                    state["repo_formatter_mode"] = mode
+            if executable is not None:
+                cleaned = executable.strip()
+                if cleaned:
+                    state["repo_formatter_executable"] = cleaned
+                else:
+                    state.pop("repo_formatter_executable", None)
+            if format_on_autosave is not None:
+                if format_on_autosave:
+                    state.pop("repo_format_on_autosave", None)
+                else:
+                    state["repo_format_on_autosave"] = False
+            states[key] = state
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                if previous_state is None:
+                    states.pop(key, None)
+                else:
+                    states[key] = previous_state
+                self.stage_workspace(source_workspaces=states)
+            raise
+        self.invalidate_repo_formatting()
+
+    def trusted_formatter_fingerprints(self, source_key: str | None = None) -> frozenset[str]:
+        """Return workspace-scoped trusted repo formatter CLI SHA-256 fingerprints."""
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            state = self.workspace["source_workspaces"].get(key, {})
+            items = state.get("trusted_formatters", ())
+            return frozenset(item for item in items if isinstance(item, str))
+
+    def is_formatter_trusted(self, fingerprint: str, source_key: str | None = None) -> bool:
+        return bool(fingerprint) and fingerprint in self.trusted_formatter_fingerprints(source_key)
+
+    def trust_formatter(self, fingerprint: str, source_key: str | None = None) -> None:
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint):
+            raise ValueError("Invalid formatter trust fingerprint.")
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+            previous = list(state.get("trusted_formatters", []))
+            if fingerprint in previous:
+                return
+            updated = [*previous, fingerprint][-32:]
+            states[key] = {**state, "trusted_formatters": updated}
+            self.stage_workspace(source_workspaces=states)
+        try:
+            self.flush_workspace()
+        except ValueError:
+            with self._workspace_lock:
+                states = dict(self.workspace["source_workspaces"])
+                state = states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
+                if previous:
+                    states[key] = {**state, "trusted_formatters": previous}
+                else:
+                    restored = dict(state)
+                    restored.pop("trusted_formatters", None)
+                    states[key] = restored
+                self.stage_workspace(source_workspaces=states)
+            raise
+
+    def revoke_trusted_formatters(self, source_key: str | None = None) -> None:
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            states = dict(self.workspace["source_workspaces"])
+            state = states.get(key)
+            if not state or "trusted_formatters" not in state:
+                return
+            updated = dict(state)
+            updated.pop("trusted_formatters", None)
+            states[key] = updated
+            self.stage_workspace(source_workspaces=states)
+        self.flush_workspace()
+
+    def _repo_format_dir_key(self, file_path: str) -> str:
+        norm = file_path.replace("\\", "/").strip("/")
+        if not norm:
+            return ""
+        parent = Path(norm).parent.as_posix()
+        return "" if parent == "." else parent
+
+    def invalidate_repo_formatting(self, home: str = "") -> None:
+        with self._repo_format_lock:
+            if not home:
+                self._repo_format_cache.clear()
+            else:
+                self._repo_format_cache = {
+                    k: v for k, v in self._repo_format_cache.items() if k[1] != home
+                }
+
+    def cached_repo_formatting(self, home: str = "", *, file_path: str = "") -> RepoFormatConfig | None:
+        """Zero-I/O lookup of cached repo formatting config for the active dbt workspace."""
+        if not self.dbt_enabled:
+            return None
+        target_home = home or self.dbt_project_dir
+        if not target_home:
+            return None
+        key = self.source_key()
+        mode = self.repo_formatter_mode
+        exe = self.repo_formatter_executable
+        folder = self._repo_format_dir_key(file_path)
+        with self._repo_format_lock:
+            exact = self._repo_format_cache.get((key, target_home, folder, mode, exe))
+            if exact is not None:
+                return exact
+            if folder:
+                return self._repo_format_cache.get((key, target_home, "", mode, exe))
+            return None
+
+    def refresh_repo_formatting(
+        self,
+        home: str = "",
+        *,
+        file_path: str = "",
+        repo_root: Path | None = None,
+        source_key: str | None = None,
+    ) -> RepoFormatConfig | None:
+        """Read-only repo config scan (safe to call from a background thread)."""
+        key = self.source_key() if source_key is None else source_key
+        with self._workspace_lock:
+            state = self.workspace["source_workspaces"].get(key, {})
+            enabled = state.get("dbt_enabled", bool(state.get("dbt_project_dir")))
+            target_home = home or state.get("dbt_project_dir", "")
+            mode = state.get("repo_formatter_mode", "auto")
+            if mode not in REPO_FORMATTER_MODE_KEYS:
+                mode = "auto"
+            exe = state.get("repo_formatter_executable", "")
+            if not isinstance(exe, str):
+                exe = ""
+        if not enabled or not target_home:
+            return None
+        user_profile = self.formatting_profile(self.dialect)
+        try:
+            config = detect_repo_formatting(
+                target_home,
+                repo_root=repo_root,
+                file_path=file_path,
+                mode=mode,
+                executable_override=exe,
+                user_profile=user_profile,
+            )
+        except (DbtError, OSError, ValueError):
+            config = native_repo_format_config(Path(target_home), user_profile, mode=mode)
+        folder = self._repo_format_dir_key(file_path)
+        with self._repo_format_lock:
+            self._repo_format_cache[(key, target_home, folder, mode, exe)] = config
+            if not folder:
+                # Re-evaluating project root clears stale subfolder entries for the same project.
+                for cache_key in list(self._repo_format_cache):
+                    if cache_key[0] == key and cache_key[1] == target_home and cache_key[2]:
+                        self._repo_format_cache.pop(cache_key, None)
+        return config
+
+    def effective_formatting_profile(
+        self,
+        dialect: str,
+        *,
+        dbt_context: bool = False,
+        file_path: str = "",
+    ) -> FormattingProfile:
+        """Return repo-matched profile when editing in a configured dbt project, else dialect profile."""
+        user_profile = self.formatting_profile(dialect)
+        if not dbt_context or not self.dbt_enabled:
+            return user_profile
+        cached = self.cached_repo_formatting(file_path=file_path)
+        if cached is None or not cached.is_repo_managed:
+            return user_profile
+        return replace(cached.profile, format_as_you_type=user_profile.format_as_you_type)
+
+    def completion_style(
+        self,
+        dialect: str,
+        *,
+        dbt_context: bool = False,
+        file_path: str = "",
+    ) -> CompletionStyle:
+        """Return zero-I/O completion casing hints matching active formatting profile."""
+        profile = self.effective_formatting_profile(dialect, dbt_context=dbt_context, file_path=file_path)
+        cached = self.cached_repo_formatting(file_path=file_path) if (dbt_context and self.dbt_enabled) else None
+        hints = cached.hints if (cached is not None and cached.is_repo_managed) else None
+        return CompletionStyle(
+            keyword_case=profile.keyword_case,
+            type_case=profile.type_case,
+            function_case=hints.function_case if hints is not None else "preserve",
+            literal_case=hints.literal_case if hints is not None else "preserve",
+        )
+
+    def repo_style_note(self, *, home: str = "", file_path: str = "") -> str:
+        """Return sanitized fixed-vocabulary AI style guidance when repo formatting is active."""
+        if not self.dbt_enabled:
+            return ""
+        cached = self.cached_repo_formatting(home=home, file_path=file_path)
+        return repo_style_guidance(cached)
 
     @property
     def ai_allow_sample_data(self) -> bool:
