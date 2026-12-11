@@ -59,6 +59,7 @@ from datapug.command_runner import (
     FingerprintDiff,
     apply_dbt_runtime_to_spec,
     duckdb_handoff_guard,
+    refresh_command_spec_trust,
     resolve_dbt_command_context,
     run_command_interactive,
 )
@@ -6190,7 +6191,18 @@ class DataPugApp(App):
         """Gate project-defined tasks behind trust, then run in non-interactive or interactive mode."""
         if self._closing:
             return
-        is_trusted = trusted or not spec.project_defined or (
+        intent_spec = spec
+        fingerprint_changed = False
+        if spec.project_defined:
+            try:
+                refreshed = refresh_command_spec_trust(spec)
+                fingerprint_changed = bool(spec.trust_fingerprint and refreshed.trust_fingerprint != spec.trust_fingerprint)
+                spec = refreshed
+                intent_spec = spec
+            except CommandRunnerError as exc:
+                self._set_status(str(exc))
+                return
+        is_trusted = (trusted and not fingerprint_changed) or not spec.project_defined or (
             bool(spec.trust_fingerprint) and self.session.is_task_trusted(spec.trust_fingerprint)
         )
         if not is_trusted:
@@ -6230,7 +6242,20 @@ class DataPugApp(App):
                 runtime_override=self.session.dbt_runtime_path,
                 target_settings=settings,
             )
-            spec = apply_dbt_runtime_to_spec(spec, ctx)
+            try:
+                spec = apply_dbt_runtime_to_spec(spec, ctx)
+            except CommandRunnerError as exc:
+                self._set_status(str(exc))
+                return
+
+        def rerun_intent() -> None:
+            # Always re-verify project task fingerprints and current dbt runtime/target on rerun.
+            self.execute_command_spec(
+                intent_spec,
+                trusted=False,
+                suspend_factory=suspend_factory,
+                interactive_runner=interactive_runner,
+            )
 
         def on_reconcile(changes: FingerprintDiff) -> None:
             if changes.changed:
@@ -6247,7 +6272,7 @@ class DataPugApp(App):
                 )
 
         if spec.mode == "non_interactive":
-            self.runs.start_command(spec, trusted=True, on_reconcile=on_reconcile)
+            self.runs.start_command(spec, trusted=True, on_reconcile=on_reconcile, rerun=rerun_intent)
             return
 
         # Interactive mode: suspend TUI, hand over active terminal session, resume cleanly.
@@ -6268,16 +6293,7 @@ class DataPugApp(App):
             return
 
         self.show_runs()
-        self.runs.record_command_result(
-            spec,
-            result,
-            rerun=lambda: self.execute_command_spec(
-                spec,
-                trusted=True,
-                suspend_factory=suspend_factory,
-                interactive_runner=interactive_runner,
-            ),
-        )
+        self.runs.record_command_result(spec, result, rerun=rerun_intent)
         if result.changes.changed:
             on_reconcile(result.changes)
         else:

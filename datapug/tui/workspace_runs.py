@@ -249,6 +249,7 @@ class WorkspaceRuns:
         *,
         trusted: bool = False,
         on_reconcile: Callable[[FingerprintDiff], None] | None = None,
+        rerun: Callable[[], None] | None = None,
     ) -> str | None:
         """Run a non-interactive terminal command in the existing Runs surface with cancellation."""
         app = self.ide
@@ -273,10 +274,12 @@ class WorkspaceRuns:
             if self._here(record):
                 app.runs_panel.progress(record, message=line or " ")
 
-        def rerun() -> None:
+        def _default_rerun() -> None:
             self.start_command(spec, trusted=trusted, on_reconcile=on_reconcile)
 
-        self._actions[record.id] = _Actions(None, current, rerun, {})
+        rerun_fn = rerun if rerun is not None else _default_rerun
+
+        self._actions[record.id] = _Actions(None, current, rerun_fn, {})
         if len(self._actions) > 8:
             del self._actions[next(iter(self._actions))]
 

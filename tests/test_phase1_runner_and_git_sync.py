@@ -742,3 +742,105 @@ async def test_tui_git_status_stage_all_discard_remote_picker_draft_warning_and_
         assert isinstance(app.screen, CommandRunnerScreen)
         assert app.screen.query_one("#cmd-input", Input).value == "git pull --rebase"
         await pilot.press("escape")
+
+
+def test_command_runner_cwd_relative_exe_invalid_runtime_refusal_and_unique_nested_task_ids(tmp_path):
+    from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
+
+    # 1. Nested repo + nested dbt project both defining `make test` produce unique task IDs.
+    enclosing = tmp_path / "repo"
+    enclosing.mkdir()
+    put(enclosing, "Makefile", "test:\n\techo root\n")
+    nested = project(enclosing)
+    put(nested, "Makefile", "test:\n\techo nested\n")
+    tasks = discover_project_tasks(nested, enclosing)
+    ids = [t.id for t in tasks]
+    assert len(ids) == len(set(ids)) and len(tasks) == 2
+
+    # 2. Relative executable path resolves against spec.cwd, not process cwd!
+    helper = nested / "scripts" / "say_hi.py"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text("print('REL_OK')\n", encoding="utf-8")
+    if os.name == "nt":
+        rel_tool = nested / "scripts" / "run_hi.cmd"
+        rel_tool.write_text(f'@"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+        rel_arg = "./scripts/run_hi.cmd"
+    else:
+        rel_tool = nested / "scripts" / "run_hi.sh"
+        rel_tool.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+        rel_tool.chmod(0o755)
+        rel_arg = "./scripts/run_hi.sh"
+
+    lines: list[str] = []
+    res = asyncio.run(run_command_streaming(CommandSpec(argv=(rel_arg,), cwd=nested), on_output=lines.append, trusted=True))
+    assert res.status == "success" and any("REL_OK" in line for line in lines)
+
+    # 3. Invalid explicit dbt runtime override refuses bare `dbt` instead of falling back to PATH.
+    bad_ctx = resolve_dbt_command_context(nested, runtime_override=str(tmp_path / "does_not_exist"))
+    assert bad_ctx.runtime_error
+    with pytest.raises(CommandRunnerError, match="Invalid dbt runtime override"):
+        apply_dbt_runtime_to_spec(CommandSpec(argv=("dbt", "--version"), cwd=nested), bad_ctx)
+    # Unrelated commands (e.g. git status) still proceed without breaking.
+    git_spec = apply_dbt_runtime_to_spec(CommandSpec(argv=("git", "status"), cwd=nested), bad_ctx)
+    assert git_spec.argv == ("git", "status")
+
+
+@async_test
+async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_target(tmp_path):
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(
+        root,
+        "profiles.yml",
+        "demo:\n  target: dev\n  outputs:\n    dev:\n      type: postgres\n      dbname: a\n      schema: s1\n"
+        "    staging:\n      type: postgres\n      dbname: b\n      schema: s2\n",
+    )
+    makefile = put(root, "Makefile", "check:\n\techo v1\n")
+    task = next(t for t in discover_project_tasks(root) if t.name == "make check")
+
+    app = DataPugApp(Session(data_dir=tmp_path / "ws", dbt_root=root))
+    observed_targets: list[str] = []
+
+    @contextmanager
+    def fake_suspend():
+        yield
+
+    def fake_runner(spec: CommandSpec) -> int:
+        observed_targets.append((spec.env_overrides or {}).get("DBT_TARGET", ""))
+        return 0
+
+    async with app.run_test(size=(130, 44)) as pilot:
+        spec = CommandSpec(
+            argv=task.argv,
+            cwd=task.cwd,
+            mode="interactive",
+            label=task.name,
+            project_defined=True,
+            trust_fingerprint=task.trust_fingerprint,
+            source_file=task.source_file,
+        )
+        # First run: trust for workspace -> executes with target=dev.
+        app.execute_command_spec(spec, suspend_factory=fake_suspend, interactive_runner=fake_runner)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        await pilot.pause()
+        assert observed_targets == ["dev"]
+        run_id = app.runs.records[0].id
+
+        # Switch workspace target override to `staging` -> Rerun must pick up `staging` (not stale `dev`)!
+        app.set_dbt_project_dir(str(root), target_settings=DbtTargetSettings(str(root), "staging"))
+        await app.workers.wait_for_complete()
+        app.runs.rerun(run_id)
+        await pilot.pause()
+        assert observed_targets == ["dev", "staging"]
+
+        # Tamper with Makefile after approval -> Rerun MUST re-prompt TaskTrustScreen instead of silently running!
+        makefile.write_text("check:\n\techo tampered\n", encoding="utf-8")
+        app.runs.rerun(app.runs.records[0].id)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-cancel")
+        await pilot.pause()
+        assert len(observed_targets) == 2

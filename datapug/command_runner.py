@@ -421,13 +421,60 @@ def discover_project_tasks(project_root: Path | None, repo_root: Path | None = N
             roots.append(safe)
     tasks: list[ProjectTask] = []
     seen: set[str] = set()
-    for root in roots:
+    seen_ids: set[str] = set()
+    for root_idx, root in enumerate(roots):
+        before_len = len(tasks)
         _discover_datapug_toml_tasks(root, tasks, seen)
         _discover_pyproject_tasks(root, tasks, seen)
         _discover_makefile(root, tasks, seen)
         _discover_justfile(root, tasks, seen)
         _discover_pre_commit(root, tasks, seen)
+        for idx in range(before_len, len(tasks)):
+            task = tasks[idx]
+            if task.id in seen_ids:
+                unique_id = f"{task.id}@{root_idx}"
+                tasks[idx] = ProjectTask(
+                    id=unique_id,
+                    name=task.name,
+                    argv=task.argv,
+                    cwd=task.cwd,
+                    mode=task.mode,
+                    source_file=task.source_file,
+                    description=task.description,
+                    project_defined=task.project_defined,
+                    trust_fingerprint=task.trust_fingerprint,
+                )
+                seen_ids.add(unique_id)
+            else:
+                seen_ids.add(task.id)
     return tuple(tasks)
+
+
+def refresh_command_spec_trust(spec: CommandSpec) -> CommandSpec:
+    """Recompute the trust fingerprint from current source-file bytes before running or rerunning a task."""
+    if not spec.project_defined:
+        return spec
+    if not spec.source_file:
+        raise CommandRunnerError("Project-defined task has no verifiable source file.")
+    candidate = spec.cwd / spec.source_file
+    data = _read_bounded(candidate)
+    if data is None:
+        raise CommandRunnerError(f"Task definition file is missing or unreadable: {spec.source_file}")
+    fresh_fp = task_trust_fingerprint(spec.cwd, tuple(spec.argv), spec.source_file, data)
+    if fresh_fp == spec.trust_fingerprint:
+        return spec
+    return CommandSpec(
+        argv=spec.argv,
+        cwd=spec.cwd,
+        mode=spec.mode,
+        label=spec.label,
+        project_defined=spec.project_defined,
+        trust_fingerprint=fresh_fp,
+        source_file=spec.source_file,
+        pause_on_exit=spec.pause_on_exit,
+        timeout_seconds=spec.timeout_seconds,
+        env_overrides=spec.env_overrides,
+    )
 
 
 def _get_env_path(env: Mapping[str, str]) -> str:
@@ -466,6 +513,7 @@ class ResolvedCommandContext:
     target_name: str = ""
     env_overrides: tuple[tuple[str, str], ...] = ()
     warning: str = ""
+    runtime_error: str = ""
 
     def overrides_dict(self) -> dict[str, str]:
         return dict(self.env_overrides)
@@ -557,6 +605,7 @@ def resolve_dbt_command_context(
     runtime_label = ""
     runtime_argv: tuple[str, ...] = ()
     runtime_env_path = runtime_override.strip()
+    runtime_error = ""
 
     if project_root is not None and project_root.is_dir():
         project: DbtFiles | None = None
@@ -594,8 +643,22 @@ def resolve_dbt_command_context(
                 elif exe.is_file():
                     runtime_env_path = str(exe)
         except (DbtError, OSError) as exc:
+            runtime_error = str(exc)
+            runtime_env_path = ""
             if not warning:
-                warning = str(exc)
+                warning = runtime_error
+    elif runtime_override.strip():
+        try:
+            runtime = find_dbt_runtime(Path.cwd(), runtime_override)
+            runtime_label = runtime.label
+            runtime_argv = runtime.argv
+            if runtime.environment is not None:
+                runtime_env_path = str(runtime.environment)
+        except (DbtError, OSError) as exc:
+            runtime_error = str(exc)
+            runtime_env_path = ""
+            if not warning:
+                warning = runtime_error
 
     overrides = build_command_env(
         runtime_path=runtime_env_path,
@@ -611,6 +674,7 @@ def resolve_dbt_command_context(
         target_name=target_name,
         env_overrides=tuple(overrides.items()),
         warning=warning,
+        runtime_error=runtime_error,
     )
 
 
@@ -620,10 +684,18 @@ def apply_dbt_runtime_to_spec(spec: CommandSpec, ctx: ResolvedCommandContext) ->
     if spec.env_overrides:
         merged_overrides.update(spec.env_overrides)
     argv = tuple(spec.argv)
-    if argv and ctx.runtime_argv:
+    if argv:
         exe = argv[0]
-        if os.sep not in exe and (not os.altsep or os.altsep not in exe) and exe.casefold() in {"dbt", "dbt.exe"}:
-            argv = (*ctx.runtime_argv, *argv[1:])
+        is_bare_dbt = (
+            os.sep not in exe
+            and (not os.altsep or os.altsep not in exe)
+            and exe.casefold() in {"dbt", "dbt.exe"}
+        )
+        if is_bare_dbt:
+            if ctx.runtime_error:
+                raise CommandRunnerError(ctx.runtime_error)
+            if ctx.runtime_argv:
+                argv = (*ctx.runtime_argv, *argv[1:])
     if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}):
         return spec
     return CommandSpec(
@@ -808,13 +880,19 @@ def diff_fingerprints(before: WorkspaceFingerprint, after: WorkspaceFingerprint)
     )
 
 
-def _resolve_argv(argv: tuple[str, ...], *, env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+def _resolve_argv(
+    argv: tuple[str, ...],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[str, ...]:
     exe = argv[0]
     candidate = Path(exe)
     if candidate.is_absolute() or os.sep in exe or (os.altsep and os.altsep in exe):
-        if not candidate.exists():
+        resolved_path = candidate if candidate.is_absolute() or cwd is None else (cwd / candidate)
+        if not resolved_path.exists():
             raise CommandRunnerError(f"Executable not found: {exe}")
-        return (str(candidate), *argv[1:])
+        return (str(resolved_path), *argv[1:])
     search_path = _get_env_path(env) if env is not None else None
     found = shutil.which(exe, path=search_path)
     if found is None:
@@ -844,7 +922,7 @@ async def run_command_streaming(
     env = _merged_env(spec.env_overrides)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("NO_COLOR", "1")
-    argv = _resolve_argv(tuple(spec.argv), env=env)
+    argv = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
     before = await asyncio.to_thread(capture_workspace_fingerprint, project_root or spec.cwd, repo_root)
     started = time()
 
@@ -963,7 +1041,7 @@ def run_command_interactive(
                 exit_code = int(runner(spec))
             else:
                 env = _merged_env(spec.env_overrides)
-                resolved = _resolve_argv(tuple(spec.argv), env=env)
+                resolved = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
                 print(f"\n[DataPug] Running interactive command in {spec.cwd}: {spec.display_label}", flush=True)
                 completed = subprocess.run(list(resolved), cwd=spec.cwd, env=env)
                 exit_code = int(completed.returncode)
