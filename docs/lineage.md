@@ -26,6 +26,8 @@ notes stay in **Problems**, reachable from the inspector's Problems button.
 Choose **Open Graph**, press **G** in the inspector, or **Alt+L** in the workspace.
 The **Lineage** editor tab keeps SQL drafts intact. Click the SQL tab to return;
 closing the graph does not close the SQL file.
+If the current file has no lineage of its own, or no dbt file is open, **Open Graph**
+still shows the project's indexed resources. Check **Problems** for indexing warnings.
 Switching SQL tabs and returning to Lineage keeps your dragged card positions,
 pan, zoom, focused node, and column trace for the current project and source.
 Dragged cards keep their positions across filters and restarts for that project and

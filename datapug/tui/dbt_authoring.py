@@ -88,26 +88,31 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
     if site.trace and index is not None:
         roots = tuple(r for r in index.for_path(site.path) if site.linked
                       and r.kind in {'model', 'source', 'seed', 'snapshot', 'exposure', 'metric', 'semantic_model', 'analysis'})
-        if not roots and site.graph_focus in index.resources:
-            roots = (index.resources[site.graph_focus],)
         limited = len(roots) > _TRACE_SITES // 2
         roots = roots[:_TRACE_SITES // 2]
-        try:
-            authored = index.read(site.path)
-        except (DbtError, OSError):
-            authored = site.text
-        source_analysis = (analysis if authored == site.text else
-                           analyze_file(index, site.path, authored, site.dialect, schema))
-        related = {resource.key: source_analysis for resource in roots if resource.path == site.path}
-        starts = tuple(dict.fromkeys((*(r.key for r in roots),
-                                     *((site.graph_focus,) if site.graph_focus in index.resources else ()))))
-        # The focused card is first: large projects inspect columns lazily around it.
-        if site.graph_focus in starts:
-            starts = (site.graph_focus, *(key for key in starts if key != site.graph_focus))
+        root_keys = tuple(r.key for r in roots)
+        related: dict[str, DbtAnalysis] = {}
+        parsed: dict[str, DbtAnalysis] = {}
+        if roots:
+            try:
+                authored = index.read(site.path)
+            except (DbtError, OSError):
+                authored = site.text
+            source_analysis = (analysis if authored == site.text else
+                               analyze_file(index, site.path, authored, site.dialect, schema))
+            parsed[site.path] = source_analysis
+            related = {resource.key: source_analysis for resource in roots if resource.path == site.path}
+        # Focus guides bounded column analysis, not which resources belong to the open file.
+        starts = root_keys
+        if site.graph_focus in index.resources:
+            starts = (site.graph_focus, *(key for key in root_keys if key != site.graph_focus))
+        elif not starts:
+            # A project view has no file root. Seed the usual traversal from one local SQL model.
+            starts = tuple(islice((r.key for r in index.resources.values()
+                                   if r.kind == 'model' and r.path.lower().endswith('.sql')), 1))
         pending = deque((key, edges) for key in starts for edges in (index.upstream, index.downstream))
         remaining = _TRACE_SITES - len(pending)
         visited: set[tuple[str, bool]] = set()
-        parsed: dict[str, DbtAnalysis] = {site.path: source_analysis}
         while pending:
             key, edges = pending.popleft()
             direction = edges is index.upstream
@@ -133,8 +138,7 @@ def _analyze(index: DbtIndex | None, site: _Site, schema: SchemaContext) -> _Fee
             limited |= count < len(children)
             pending.extend((child, edges) for child in islice(children, count))
             remaining -= count
-        graph = LineageGraph(index, related, tuple(r.key for r in roots),
-                             dirty_paths=site.dirty_paths, limited=limited)
+        graph = LineageGraph(index, related, root_keys, dirty_paths=site.dirty_paths, limited=limited)
     return _Feedback(analysis, graph, limited, index.warning_notes if index is not None else ())
 
 

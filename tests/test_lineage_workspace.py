@@ -85,6 +85,68 @@ async def test_inspector_suppresses_fifteen_schema_tests_and_jumps_to_column(tmp
 
 
 @async_test
+async def test_project_graph_from_ai_locked_yaml_without_a_resource(tmp_path, d1_source, d1_harness):
+    root, _ = lineage_project(tmp_path)
+    path = 'models/marts/schema.yml'
+    put(root, path, 'version: 2\n')
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(145, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/staging/stg_orders.sql')
+        app.action_dbt_lineage()
+        await feedback_ready(app, pilot)
+        panel = app.query_one(DbtLineage)
+        assert panel.query_one('#lineage-sections').is_on_screen
+        requests = list(d1_harness.requests)
+
+        # A properties entry with no matching model leaves a diagnostic, not an empty project.
+        app.diff_controller.capture_before_ai(str(root), (path,))
+        text = 'version: 2\nmodels:\n  - name: not_created_yet\n'
+        put(root, path, text)
+        app.diff_controller.finish_ai_write(str(root), (path,))
+        app.open_dbt_file(str(root), path)
+        await feedback_ready(app, pilot)
+        manager = app.diff_controller.active_manager()
+        assert manager.is_locked(path)
+        assert panel.query_one('#lineage-problems').is_on_screen
+        assert not panel.query_one('#lineage-sections').display and not panel.key
+        assert await pilot.click('#lineage-open')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        assert canvas.is_on_screen and canvas.view.has_focus
+        assert {'stg_orders', 'fct_shutdown_scenarios', 'report'} <= {
+            canvas.graph.node(key).display_name for key in canvas.visible_keys}
+        assert canvas.graph.column_edges
+        await pilot.press('escape')
+        assert app._dbt_file['path'] == path and app.editor.text == text
+        assert manager.is_locked(path) and not app.session.history and d1_harness.requests == requests
+
+
+@async_test
+async def test_project_graph_shortcut_without_an_open_dbt_file(tmp_path, d1_source):
+    root = project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(145, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.action_dbt_lineage()
+        await feedback_ready(app, pilot)
+        button = app.query_one('#lineage-open', Button)
+        assert button.disabled and app._dbt_file is None
+        await pilot.press('g')
+        assert not app.lineage.visible
+
+        put(root, 'models/base.sql', 'select 1 as id')
+        app.dbt_authoring.invalidate()
+        await feedback_ready(app, pilot)
+        assert not button.disabled
+        await pilot.press('g')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        assert canvas.is_on_screen and canvas.graph.node(canvas.focused_key).display_name == 'base'
+        assert app._dbt_file is None and not app.session.history
+
+
+@async_test
 async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d1_source, d1_harness):
     root, sql = lineage_project(tmp_path)
     app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
