@@ -10,11 +10,13 @@ from time import monotonic
 
 import httpx
 import pytest
+from textual import events
 from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
 
 from datapug.ai import client
 from datapug.diff_state import DiffMode
 from datapug.shadow_git import ShadowGit
+from datapug.tui import connection
 from datapug.tui.app import DataPugApp
 from datapug.tui.diff_view import (
     BranchCompareScreen,
@@ -27,7 +29,8 @@ from datapug.tui.diff_view import (
 )
 from datapug.tui.session import Session
 from datapug.tui.settings import SettingsScreen
-from tests.omp_test_support import finish_chat, install_omp, script_steps
+from datapug.tui.splash import PugSplash
+from tests.omp_test_support import finish_chat, install_omp, script_steps, send_chat
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.toolbar_support import action_available, choose_action
 
@@ -201,6 +204,77 @@ def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
             assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
             assert app.editor.diff_lock_reason
             assert app._dbt_file["path"] == "models/staging/stg_orders.sql"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("opening", [True, False], ids=["splash", "direct"])
+def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, monkeypatch, opening):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = "models/staging/stg_orders.sql"
+    yaml = "models/staging/sources.yml"
+    updated = (repo / model).read_text().replace("  amount,", "  amount * 100 as amount_cents,")
+    original_yaml = (repo / yaml).read_text(encoding="utf-8", newline="")
+    proposed_yaml = original_yaml.replace("raw_orders", "raw_orders_v2")
+    monkeypatch.setattr(PugSplash, "DURATION", 60)
+
+    async def scenario():
+        saved = Session(sources)
+        saved.update_settings(entry_screen=opening, ai_auto_accept=False)
+        install_omp(saved, script_steps([
+            ("write_file", {"path": model, "content": updated}),
+            ("write_file", {"path": yaml, "content": proposed_yaml}),
+        ]))
+        previous = DataPugApp(saved)
+        async with previous.run_test(size=(158, 55)) as pilot:
+            assert previous.set_dbt_enabled(True)
+            assert previous.set_dbt_project_dir(str(repo))
+            previous.open_dbt_file(str(repo), model)
+            await send_chat(previous, pilot, "Update orders and its source")
+            assert await pilot.click("#apply-file")
+            await pilot.pause()
+            previous.open_dbt_file(str(repo), yaml)
+            await pilot.pause()
+            assert previous.editor.pending_patch and (repo / model).read_text() == updated
+
+        # Hold the real saved-source reconnect across the click. Its progress
+        # must not displace Resume or vanish when the dialog is dismissed.
+        release = asyncio.Event()
+        build_connection = connection.build_connection
+
+        async def delayed(build, *, timeout):
+            await release.wait()
+            return await build_connection(build, timeout=timeout)
+
+        monkeypatch.setattr(connection, "build_connection", delayed)
+        app = DataPugApp(Session(), show_opening=True)
+        async with app.run_test(size=(158, 55)) as pilot:
+            await pilot.pause()
+            if opening:
+                assert not isinstance(app.screen, OrphanedReviewScreen)
+                await pilot.press("escape")
+                await pilot.pause()
+            assert isinstance(app.screen, OrphanedReviewScreen)
+            assert not app.screen.query(connection.ConnectionProgress)
+            assert app._dbt_file["path"] == yaml and not app.session.source_connected()
+            # Pilot.click bypasses App.on_event, where opening gestures are consumed.
+            x, y = app.screen.query_one("#orphan-resume", Button).content_region.offset
+            for event in (events.MouseDown, events.MouseUp):
+                app.post_message(event(None, x + 1, y, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert not isinstance(app.screen, OrphanedReviewScreen)
+            assert app._dbt_file["path"] == model and app.editor.diff_lock_reason
+            assert app.query_one("#diff-accept-hunk", Button).is_on_screen
+            assert "amount_cents" in "\n".join(_rendered_lines(app.editor))
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.session.source_connected() and app.editor.diff_lock_reason
+            assert app.query_one("#diff-revert-hunk", Button).is_on_screen
+            app.open_dbt_file(str(repo), yaml)
+            await pilot.pause()
+            assert app.editor.pending_patch and app.editor.pending_patch.after == proposed_yaml
+            assert (repo / yaml).read_text(encoding="utf-8", newline="") == original_yaml and not app.session.history
 
     asyncio.run(scenario())
 

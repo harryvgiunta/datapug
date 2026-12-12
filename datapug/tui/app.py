@@ -233,6 +233,11 @@ class IdeScreen(Screen):
     def _ide(self) -> DataPugApp:
         return cast("DataPugApp", self.app)
 
+    def on_screen_resume(self) -> None:
+        # Setup and project settings can enable a workspace beneath a modal.
+        if self._ide._review_check_pending:
+            self._ide.call_after_refresh(self._ide._check_workspace_review)
+
     def action_noop(self) -> None:
         """The function form has fields; the query workspace never walks panes."""
         if self._in_header() or self._ide.function_mode:
@@ -594,6 +599,7 @@ class DataPugApp(App):
         self._connection_target: str | None = None
         self._after_connect: Callable[[DataSource | None], None] | None = None
         self._startup_connection_started = False
+        self._review_check_pending = False
         self._data_tabs: dict[str, dict] = {}
         self._data_tab_seq = 0
         self._results_closed = not any(self.session.pane_visibility[name] for name in self.TAB_PANES)
@@ -942,6 +948,10 @@ class DataPugApp(App):
         if self._guide_on_startup:
             self.action_setup_guide()
             return  # Explicit setup must not reconnect a saved target behind the guide.
+        # The opening consumes its dismissal gesture. Never put an actionable
+        # review dialog over it, or start reconnect inside that dialog.
+        if self._review_check_pending:
+            self.call_after_refresh(self._check_workspace_review)
         source_id = self.session.active_id
         if self.session.source_connected(source_id) or self.session.saved_source_profile(source_id) is None:
             return
@@ -3505,7 +3515,8 @@ class DataPugApp(App):
         generation = self._connection_generation
         source = self.session.source
         target_source = self.session.sources.get(source_id)
-        screen = self.screen
+        # Closing a transient screen must not unmount and cancel the worker.
+        screen = self.screen_stack[0]
 
         def valid() -> bool:
             return (not self._closing and generation == self._connection_generation
@@ -3844,10 +3855,18 @@ class DataPugApp(App):
         if self._workspace_ready and not self._workspace_key.startswith("dbt:"):
             self._refresh_tree()
         self._sync_dbt_controls()
-        if self.session.dbt_enabled and self._dbt_home:
-            self.call_after_refresh(self.diff_controller.check_orphaned_on_open, self._dbt_home)
+        self._review_check_pending = bool(self._dbt_home)
+        if self._review_check_pending and self._startup_connection_started:
+            self.call_after_refresh(self._check_workspace_review)
         self._refresh_repo_formatting(announce=True)
         self.workspace_layout.apply()
+
+    def _check_workspace_review(self) -> None:
+        if (not self._review_check_pending or not self._startup_connection_started
+                or self._closing or self._modal_open()):
+            return
+        self._review_check_pending = False
+        self.diff_controller.check_orphaned_on_open(self._dbt_home)
 
     @property
     def _sqlite_project(self) -> bool:

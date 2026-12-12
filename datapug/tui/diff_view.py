@@ -642,6 +642,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
 class OrphanedReviewScreen(ModalScreen[str]):
     """Prompt user on startup when a leftover ``refs/ide/ai-base`` is detected."""
 
+    AUTO_FOCUS = "#orphan-resume"
     BINDINGS = [Binding("escape", "resume", "Resume")]
     DEFAULT_CSS = """
     OrphanedReviewScreen { align: center middle; background: $background 60%; }
@@ -1362,11 +1363,20 @@ class DiffController:
                 mgr.discard_orphaned_review()
                 self.ide._set_status("Discarded orphaned AI Review shadow baseline.")
             else:
-                mgr.resume_orphaned_review()
+                diffs = mgr.resume_orphaned_review()
                 self._git_diff_dismissed.discard(key)
-                if orphan.paths:
-                    self.ide.open_dbt_file(home, orphan.paths[0])
-                self.ide._set_status(f"Resumed AI Review ({len(orphan.paths)} pending file(s)).")
+                # The project may have changed while the prompt was open. Show
+                # the first live review hunk, not an old page or an ordinary Git diff.
+                if mgr.mode != DiffMode.AI_REVIEW:
+                    self.ide._set_status("No pending AI Review changes remain.")
+                elif diffs:
+                    first = next(iter(diffs.values()))
+                    row = max(0, first.hunks[0].new_start - 1) if first.hunks else 0
+                    self.ide.open_dbt_file(home, first.path, row=row)
+                    if self.current_path() == first.path:
+                        self.ide._set_status(f"Resumed AI Review ({len(diffs)} pending file(s)).")
+                else:
+                    self.ide._set_status("AI Review is locked but the comparison could not be loaded.")
             self.sync_editor()
             self.refresh_lineage_impact()
 
