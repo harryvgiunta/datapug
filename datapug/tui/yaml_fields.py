@@ -1,6 +1,7 @@
 """An editor positioned over the active spreadsheet cell, never a second form."""
 from __future__ import annotations
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -9,8 +10,10 @@ from textual.coordinate import Coordinate
 from textual.message import Message
 from textual.suggester import SuggestFromList
 from textual.widgets import Input, OptionList, Select, Static, TextArea
+from textual.widgets.option_list import Option
 
-from datapug.yaml_test_cells import TEST_NAMES
+from datapug.dbt_generic_tests import GenericTest
+from datapug.yaml_test_cells import raw_test_name, test_choices
 
 from .editing import DraftTextArea
 from .yaml_sheet import YamlSheet
@@ -27,6 +30,9 @@ class YamlFields(Vertical):
             self.move = move
 
     class Cancelled(Message):
+        pass
+
+    class RefreshTests(Message):
         pass
 
     BINDINGS = [
@@ -47,7 +53,8 @@ class YamlFields(Vertical):
                           background: $panel-lighten-1; color: $text; border: none; }
         Input:focus, TextArea:focus { border: none; background: $primary 26%; }
         #yaml-kind { width: 100%; height: 1; }
-        #yaml-choices { height: auto; max-height: 5; border: none; padding: 0; }
+        #yaml-choices { height: auto; border: none; padding: 0; }
+        #yaml-arguments { height: auto; max-height: 3; padding: 0 1; color: $text-muted; }
         #yaml-error { height: auto; max-height: 3; overflow-y: auto; padding: 0 1; color: $text-warning; }
     }
     """
@@ -62,6 +69,9 @@ class YamlFields(Vertical):
         self._table = False
         self._adding = False
         self._choices: tuple[str, ...] = ()
+        self.tests: dict[str, GenericTest] = {}
+        self._column = False
+        self._test_names: tuple[str, ...] = ()
 
     def compose(self) -> ComposeResult:
         self._name_input = Input(id='yaml-key', compact=True, select_on_focus=False)
@@ -70,12 +80,14 @@ class YamlFields(Vertical):
                                       tab_behavior='focus', compact=True, id='yaml-table-details')
         self._kind_input = Select(_KINDS, value='text', allow_blank=False, compact=True, id='yaml-kind')
         self._options = OptionList(id='yaml-choices', compact=True, markup=False)
+        self._arguments = Static(id='yaml-arguments', markup=False)
         self._error = Static(id='yaml-error', markup=False)
         yield self._name_input
         yield self._scalar
         yield self._details
         yield self._kind_input
         yield self._options
+        yield self._arguments
         yield self._error
 
     def on_mount(self) -> None:
@@ -90,13 +102,23 @@ class YamlFields(Vertical):
         area = self.sheet.scrollable_content_region
         if not cell.width or not area.width:
             return
-        extra = 3 if self._error.display else len(self._choices) if self._options.display else 0
-        width = min(area.width, max(cell.width, 36 if self._error.display or self._part == 'details' else 12))
+        extra = 0
+        width = cell.width
+        if self._options.display:
+            extra = min(6, len(self._choices), max(1, area.height // 2 - 1))
+            self._options.styles.height = extra
+            if self._resource == 'Test':
+                width = max(width, 44)
+        elif self._error.display or self._arguments.display:
+            width = max(width, 64)
+            extra = 3
+        width = min(area.width, max(width, 36 if self._part == 'details' else 12))
         x = max(area.x, min(cell.x, area.right - width))
         y = max(area.y + 1, min(cell.y, area.bottom - 1))
         above = y + extra >= area.bottom and y - extra > area.y
         self._options.styles.dock = 'top' if above else 'bottom'
         self._error.styles.dock = 'top' if above else 'bottom'
+        self._arguments.styles.dock = 'top' if above else 'bottom'
         if above:
             y -= extra
         self.styles.width = width
@@ -104,14 +126,59 @@ class YamlFields(Vertical):
         self.styles.height = min(4, lines) + extra
         self.styles.offset = x - self.parent.content_region.x, y - self.parent.content_region.y
 
+    def set_tests(self, tests: dict[str, GenericTest]) -> None:
+        if tests == self.tests:
+            return
+        self.tests = tests
+        if self._resource == 'Test' and self._initial is not None:
+            self._setup_tests()
+            if self._part == 'key':
+                self._filter_tests(refresh=True)
+            else:
+                self._show_arguments()
+            self._place()
+
+    def _setup_tests(self) -> None:
+        self._test_names = test_choices(self.tests, self._column)
+        self._name_input.suggester = SuggestFromList(self._test_names, case_sensitive=False)
+
+    def _filter_tests(self, *, all_names: bool = False, refresh: bool = False) -> None:
+        value = self._name_input.value
+        if self._initial and value == self._initial[0]:
+            all_names = True
+        query = value.strip().casefold().replace('_', ' ')
+        previous = self._options.highlighted_option if refresh else None
+        self._choices = self._test_names if all_names or not query else tuple(
+            label for label in self._test_names if query in label.casefold().replace('_', ' '))
+
+        def option(label: str) -> Option:
+            test = self.tests.get(raw_test_name(label))
+            group = 'Package' if '.' in label else 'Project' if test else 'Built-in'
+            return Option(Text.assemble(label, ('  · ' + group, 'dim'), no_wrap=True, overflow='ellipsis'), id=label)
+
+        self._options.set_options(option(label) for label in self._choices)
+        self._options.highlighted = (self._choices.index(previous.id)
+                                     if previous and previous.id is not None and previous.id in self._choices else None)
+        self._options.display = bool(self._choices) and not self._error.display
+
+    def _show_arguments(self) -> None:
+        test = self.tests.get(raw_test_name(self._name_input.value))
+        hint = test.hint if test else ''
+        self._arguments.update(hint)
+        self._arguments.display = bool(hint) and not self._error.display
+
     def begin(self, *, key: str | None, kind: str, value: str, part: str,
               has_children: bool, adding: bool, resource: str | None = None,
-              seed: str | None = None) -> None:
+              seed: str | None = None, column: bool = False) -> None:
         self._initial = (key, kind, '' if kind in _NO_VALUE else value)
         self._adding = adding
         self._resource = resource
         self._table = adding and resource == 'Table'
-        self._name_input.suggester = SuggestFromList(TEST_NAMES, case_sensitive=False) if resource == 'Test' else None
+        self._column = column
+        if resource == 'Test':
+            self._setup_tests()
+        else:
+            self._name_input.suggester = None
         self._name_input.placeholder = 'Test name' if resource == 'Test' else 'Setting'
         self._name_input.value = key or ''
         self._kind_input.expanded = False
@@ -137,6 +204,7 @@ class YamlFields(Vertical):
                 part = 'kind'
         self._part = part
         self._options.display = False
+        self._arguments.display = False
         self._name_input.display = part == 'key'
         self._scalar.display = part == 'value'
         self._details.display = part == 'details'
@@ -151,15 +219,12 @@ class YamlFields(Vertical):
         self._coordinate = Coordinate(self.sheet.cursor_row, column)
         self.sheet.move_cursor(column=column)
         self._choices = ()
-        if test and part == 'key':
-            self._choices = TEST_NAMES
-        elif part == 'value' and self._kind_input.value == 'boolean':
+        if part == 'value' and self._kind_input.value == 'boolean':
             self._choices = ('true', 'false')
         elif part == 'value' and key in ('+materialized', 'materialized'):
             self._choices = ('view', 'table', 'incremental', 'ephemeral', 'materialized_view')
         if self._choices:
             self._options.set_options(self._choices)
-            self._options.styles.height = len(self._choices)
             self._options.highlighted = None
             self._options.display = seed is None
         self._place()
@@ -173,11 +238,17 @@ class YamlFields(Vertical):
             else:
                 self._name_input.value = seed
                 self._name_input.cursor_position = len(seed)
+            if test:
+                self._filter_tests()
+                self._place()
         else:
             name = self._name_input.value.lower().replace('_', ' ')
             self._scalar.placeholder = ('paid, void' if test and name == 'accepted values' else
                                         'customers.id' if test and name == 'relationships' else
                                         'Optional details' if test else f'{self._resource} name' if self._resource else 'Value')
+            if test:
+                self._show_arguments()
+                self._place()
             target = self._details if part == 'details' else self._scalar
             self.screen.set_focus(target, scroll_visible=False)
             if seed is None:
@@ -208,11 +279,16 @@ class YamlFields(Vertical):
             self._initial = None
             self._kind_input.expanded = False
             self._name_input.value = ''
+            self._name_input.suggester = None
+            self._test_names = ()
+            self._choices = ()
+            self._options.clear_options()
             self._scalar.load_text('')
             self._details.load_text('')
 
     def show_error(self, message: str) -> None:
         self._options.display = False
+        self._arguments.display = False
         self._error.update(message)
         self._error.display = bool(message)
         self._place()
@@ -226,8 +302,12 @@ class YamlFields(Vertical):
 
     @on(Input.Changed, '#yaml-key')
     def _typing_name(self) -> None:
-        if self._initial and self._part == 'key' and self._name_input.value != self._initial[0]:
-            self._options.display = False
+        if self._initial and self._part == 'key':
+            if self._resource == 'Test':
+                self._filter_tests()
+            elif self._name_input.value != self._initial[0]:
+                self._options.display = False
+            self._place()
 
     @on(TextArea.Changed)
     def _resize_scalar(self, event: TextArea.Changed) -> None:
@@ -243,13 +323,23 @@ class YamlFields(Vertical):
         if action == 'choice':
             return self._options.display
         if action == 'choices':
-            return bool(self._choices) or not self._kind_input.disabled
+            return (self._resource == 'Test' and self._part == 'key') or bool(self._choices) or not self._kind_input.disabled
         return super().check_action(action, parameters)
 
     def action_choices(self) -> None:
-        if self._choices:
+        if self._resource == 'Test' and self._part == 'key':
+            if self._options.display:
+                self._options.display = False
+            else:
+                self._error.display = False
+                self._filter_tests(all_names=True)
+                self._options.highlighted = None
+                self.post_message(self.RefreshTests())
+            self._place()
+        elif self._choices:
             self._options.display = not self._options.display
             self._options.highlighted = None
+            self._place()
         else:
             self.focus_part('kind')
 
@@ -260,15 +350,21 @@ class YamlFields(Vertical):
     @on(OptionList.OptionSelected, '#yaml-choices')
     def _pick(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if self._options.display and event.option_index < len(self._choices):
+        if (self._options.display and event.option_index < len(self._choices)
+                and event.option is self._options.get_option_at_index(event.option_index)):
             self._choose(event.option_index)
+
+    def _needs_details(self) -> bool:
+        name = raw_test_name(self._name_input.value)
+        test = self.tests.get(name)
+        return name in ('accepted_values', 'relationships') or bool(test and test.required)
 
     def _choose(self, index: int) -> None:
         choice = self._choices[index]
         self._options.display = False
         if self._part == 'key':
             self._name_input.value = choice
-            if choice in ('Accepted values', 'Relationships'):
+            if self._needs_details():
                 self.focus_part('value')
                 return
         else:
@@ -292,9 +388,7 @@ class YamlFields(Vertical):
     def action_submit_text(self) -> None:
         if self._options.display and self._options.highlighted is not None:
             self._choose(self._options.highlighted)
-        elif self._part == 'key' and self._resource == 'Test' and not self._scalar.text and (
-            self._name_input.value.casefold().replace('_', ' ') in ('accepted values', 'relationships')
-        ):
+        elif self._part == 'key' and self._resource == 'Test' and not self._scalar.text and self._needs_details():
             self.focus_part('value')
         elif self._part == 'key' and self._adding and self._resource != 'Test':
             self.focus_part('value')

@@ -1,7 +1,7 @@
 """Inline field editing over the workspace's current YAML draft."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,11 +11,17 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Button, DataTable, Static
+from textual.worker import Worker
 
+from datapug.dbt_generic_tests import GenericTest
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath
 from datapug.yaml_test_cells import display_test, edit_test, table_details
 from .yaml_fields import YamlFields
 from .yaml_sheet import YamlSheet
+
+
+def _column(owner: YamlPath) -> bool:
+    return len(owner) >= 2 and owner[-2] == 'columns'
 
 
 def _resource(collection: YamlPath) -> str | None:
@@ -95,9 +101,12 @@ class YamlForm(Vertical):
     }
     """
 
-    def __init__(self, apply_edit: Callable[[str, str], bool], **kwargs) -> None:
+    def __init__(self, apply_edit: Callable[[str, str], bool], *,
+                 load_tests: Callable[[], Awaitable[dict[str, GenericTest] | None]], **kwargs) -> None:
         super().__init__(**kwargs)
         self._apply_edit = apply_edit
+        self._load_tests = load_tests
+        self._test_worker: Worker | None = None
         self._document: YamlFormDocument | None = None
         self._filename = ""
         self._pending: _FieldEdit | None = None
@@ -130,6 +139,27 @@ class YamlForm(Vertical):
         doc = YamlFormDocument(text)
         self._filename = filename
         self._show_document(doc, selection=doc.path_at_line(row))
+        self._reset_tests()
+        if self.sheet.has_tests_sheet:
+            self._refresh_tests()
+
+    def _reset_tests(self) -> None:
+        if self._test_worker is not None:
+            self._test_worker.cancel()
+            self._test_worker = None
+        self.fields.set_tests({})
+
+    @on(YamlFields.RefreshTests)
+    def _refresh_tests(self) -> None:
+        if not self.sheet.has_tests_sheet or (self._test_worker and not self._test_worker.is_finished):
+            return
+
+        async def refresh() -> None:
+            tests = await self._load_tests()
+            if tests is not None:
+                self.fields.set_tests(tests)
+
+        self._test_worker = self.run_worker(refresh(), group='yaml-tests', exclusive=True)
 
     def select_test_model(self, name: str, version: str) -> bool:
         """Match the exact owner in the open draft: several entries can share a YAML line."""
@@ -160,6 +190,7 @@ class YamlForm(Vertical):
     def clear_document(self) -> None:
         self._filename = ""
         self._show_document(None)
+        self._reset_tests()
 
     def _show_document(self, doc: YamlFormDocument | None, *, selection: YamlPath = (),
                        keep_location: bool = False) -> None:
@@ -334,14 +365,16 @@ class YamlForm(Vertical):
                     if path == owner:
                         keys = working.children(owner)
                         group = 'tests' if (*owner, 'tests') in keys and (*owner, 'data_tests') not in keys else 'data_tests'
-                        after, _ = working.put_test((*owner, group), *edit_test(name, detail))
+                        pair = edit_test(name, detail, tests=self.fields.tests, column=_column(owner))
+                        after, _ = working.put_test((*owner, group), *pair)
                     else:
                         original = working.test_values(path)
                         if not original or not isinstance(path[-1], int):
                             raise YamlFormError('Edit this test in Fields.')
                         if not sep:
                             detail = display_test(*original)[1]
-                        after, _ = working.put_test(path[:-1], *edit_test(name, detail, original), index=path[-1])
+                        pair = edit_test(name, detail, original, tests=self.fields.tests, column=_column(owner))
+                        after, _ = working.put_test(path[:-1], *pair, index=path[-1])
                 else:
                     kind = working.kind(owner)
                     if '\t' in line or kind in {'mapping', 'list'}:
@@ -419,8 +452,11 @@ class YamlForm(Vertical):
             key = path[-1] if edit.operation == "edit" and path and isinstance(path[-1], str) else None
             kind, value = doc.kind(path), doc.value(path)
         self._pending = edit
+        if resource == 'Test' and part == 'key' and seed is None:
+            self._refresh_tests()
         self.fields.begin(key=key, kind=kind, value=value, part=part, seed=seed,
-                          has_children=not adding and bool(doc.children(path)), adding=adding, resource=resource)
+                          has_children=not adding and bool(doc.children(path)), adding=adding, resource=resource,
+                          column=_column(self.sheet.current_field or ()))
         self._sync_tools()
 
     def action_remove_field(self) -> None:
@@ -503,10 +539,11 @@ class YamlForm(Vertical):
                     assert key is not None
                     if op == "edit_test":
                         assert isinstance(path[-1], int)
-                        pair = edit_test(key, value, working.test_values(path))
+                        pair = edit_test(key, value, working.test_values(path), tests=fields.tests, column=_column(path[:-2]))
                         after, selected = working.put_test(path[:-1], *pair, index=path[-1])
                     else:
-                        after, selected = working.put_test(path, *edit_test(key, value))
+                        pair = edit_test(key, value, tests=fields.tests, column=_column(path[:-1]))
+                        after, selected = working.put_test(path, *pair)
                 elif op == "rename":
                     if not value.strip() or value.splitlines() != [value]:
                         raise YamlFormError("Enter a nonempty, single-line name.")

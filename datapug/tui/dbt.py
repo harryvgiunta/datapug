@@ -33,7 +33,7 @@ from datapug.ai.host_tools import HostToolBroker
 from datapug.ai.overlay import WorkspaceOverlay
 from datapug.ai.sandbox import SandboxRunner
 from datapug.ai.tasks import TaskEnvelope
-from datapug.dbt import DbtError
+from datapug.dbt import DbtError, _yaml
 from datapug.dbt_artifact_checks import artifact_attachment, check_artifact_references
 from datapug.dbt_index import template_declarations
 from datapug.dbt_column_rename import plan_column_rename
@@ -47,6 +47,7 @@ from datapug.dbt_delete import (
 from datapug.dbt_docs import DbtDocs
 from datapug.dbt_edits import DbtDraft, add_column_test, model_ref, save_dbt_drafts, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
+from datapug.dbt_generic_tests import GenericTest, discover_generic_tests
 from datapug.dbt_git import git_diff
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, reserved_test_directory
@@ -60,6 +61,8 @@ from datapug.dbt_run import (
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 from datapug.keybindings import key_label
+from datapug.yaml_form import YamlFormError
+from datapug.yaml_test_cells import edit_test, raw_test_name, test_choices
 from .dbt_authoring import DbtProblems
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
@@ -2142,7 +2145,7 @@ class DbtTestScreen(DbtDialog):
 
 
 class DbtColumnTestScreen(DbtDialog):
-    """Reviewed generic YAML column test addition (not_null, unique, accepted_values, relationships)."""
+    """Reviewed generic YAML column test addition, using the sheet's project signatures."""
 
     DEFAULT_CSS = """
     DbtColumnTestScreen .dbt-dialog { width: 80; max-width: 92%; height: auto; max-height: 90%; }
@@ -2157,7 +2160,13 @@ class DbtColumnTestScreen(DbtDialog):
         self.initial_column = initial_column
         self.source = ide.session.source
         self.workspace = ide._workspace_key
+        self._tests: dict[str, GenericTest] = {}
         self._draft: DbtDraft | None = None
+
+    def _test_options(self) -> list[tuple[str, str]]:
+        labels = {'accepted_values': 'accepted_values (comma-separated values)',
+                  'relationships': 'relationships (target model & field)'}
+        return [(labels.get(key, key), key) for key in map(raw_test_name, test_choices(self._tests, True))]
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
@@ -2169,16 +2178,12 @@ class DbtColumnTestScreen(DbtDialog):
             yield col_input
             yield Static("Test type")
             yield Select(
-                [
-                    ("not_null", "not_null"),
-                    ("unique", "unique"),
-                    ("accepted_values (comma-separated values)", "accepted_values"),
-                    ("relationships (target model & field)", "relationships"),
-                ],
+                self._test_options(),
                 value="not_null",
                 allow_blank=False,
                 id="dbt-coltest-type",
             )
+            yield Static(id='dbt-coltest-hint', markup=False)
             yield Input(placeholder="Values (e.g. pending,paid) or ref('model'):column", id="dbt-coltest-arg")
             diff_view = DraftTextArea(read_only=True, soft_wrap=False, id="dbt-coltest-diff")
             diff_view.display = False
@@ -2196,31 +2201,76 @@ class DbtColumnTestScreen(DbtDialog):
             self.query_one("#dbt-coltest-type", Select).focus()
         else:
             self.query_one("#dbt-coltest-column", Input).focus()
+        self.run_worker(self._load_tests(), group='column-tests')
+
+    async def _load_tests(self) -> None:
+        ide = self.ide
+        if not ide.session.dbt_enabled or ide._dbt_home != self.home:
+            return
+        tests = await asyncio.to_thread(discover_generic_tests, self.home, ide._dbt_project_drafts(self.home))
+        if (not tests or not self.is_mounted or ide._closing or not ide.session.dbt_enabled
+                or ide.session.source is not self.source or ide._workspace_key != self.workspace
+                or ide._dbt_home != self.home):
+            return
+        self._tests = tests
+        selector = self.query_one('#dbt-coltest-type', Select)
+        selected = selector.value
+        options = self._test_options()
+        with selector.prevent(Select.Changed):
+            selector.set_options(options)
+            if any(key == selected for _, key in options):
+                selector.value = selected
+        if selected != selector.value or selected in self._tests:
+            self._clear_preview()
+        self._sync_arg_hint()
 
     def _sync_arg_hint(self) -> None:
         kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
         arg = self.query_one("#dbt-coltest-arg", Input)
+        test = self._tests.get(kind)
+        hint = self.query_one('#dbt-coltest-hint', Static)
+        hint.display = bool(test and (test.required or test.optional))
+        if test:
+            hint.update(test.hint)
         if kind == "accepted_values":
             arg.display = True
             arg.placeholder = "Comma-separated values (e.g. open, closed, pending)"
         elif kind == "relationships":
             arg.display = True
-            arg.placeholder = "target_model:target_column (e.g. stg_users:id)"
+            arg.placeholder = 'customers.id' if test else 'target_model:target_column (e.g. stg_users:id)'
+        elif test:
+            arg.display = True
+            arg.placeholder = test.hint or 'Optional details (e.g. config.severity=warn)'
         else:
             arg.display = False
 
     @on(Select.Changed, "#dbt-coltest-type")
     def _type_changed(self, event: Select.Changed) -> None:
         event.stop()
-        self._draft = None
-        self.query_one("#dbt-coltest-apply", Button).disabled = True
+        self._clear_preview()
+        self.query_one('#dbt-coltest-arg', Input).value = ''
         self._sync_arg_hint()
+
+    @on(Input.Changed, '#dbt-coltest-column')
+    @on(Input.Changed, '#dbt-coltest-arg')
+    def _clear_preview(self) -> None:
+        if self._draft is not None:
+            self._draft = None
+            self.query_one('#dbt-coltest-apply', Button).disabled = True
+            self.query_one('#dbt-coltest-diff', DraftTextArea).display = False
+            self._message('Preview the updated YAML before applying.')
 
     def _build_test_entry(self) -> str | dict:
         kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
+        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
+        if kind in self._tests:
+            try:
+                name, options = edit_test(kind, raw, tests=self._tests)
+            except YamlFormError as exc:
+                raise DbtError(str(exc)) from exc
+            return {name: _yaml(options, Path(self.model.properties))} if options else name
         if kind in {"not_null", "unique"}:
             return kind
-        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
         if kind == "accepted_values":
             vals = [v.strip() for v in raw.split(",") if v.strip()]
             if not vals:

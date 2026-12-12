@@ -71,6 +71,7 @@ from datapug.dbt_create import ArtifactFolder, create_project_file
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from datapug.dbt_exposures import exposure_upstream_selector
 from datapug.dbt_files import DbtFile, DbtFiles, file_revision, is_ai_candidate_path, reference_at
+from datapug.dbt_generic_tests import GenericTest, discover_generic_tests
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
@@ -773,7 +774,7 @@ class DataPugApp(App):
                                                          template_completion=self.dbt_authoring.complete,
                                                          completion_style=self._completion_style,
                                                          repo_style_note=self._repo_style_note)
-                                yield YamlForm(self._apply_yaml_form, id="yaml-form")
+                                yield YamlForm(self._apply_yaml_form, load_tests=self._yaml_tests, id="yaml-form")
                                 with Vertical(id="dbt-compiled-pane"):
                                     yield Static("", id="dbt-compiled-status", markup=False)
                                     yield TextArea("", read_only=True, soft_wrap=True, id="dbt-compiled-sql")
@@ -4497,6 +4498,21 @@ class DataPugApp(App):
             except YamlFormError as exc:
                 self.focus_raw_editor()
                 self._set_status(str(exc))
+
+    async def _yaml_tests(self) -> dict[str, GenericTest] | None:
+        link = self._dbt_file
+        if not self._can_edit_yaml() or link is None:
+            return None
+        home, path = link['project_dir'], link['path']
+        source, workspace, page = self.session.source, self._workspace_key, self._document_identity
+        revision = self.editor._syntax_revision
+        tests = await asyncio.to_thread(discover_generic_tests, home, self._dbt_project_drafts(home))
+        if (self._closing or not self._can_edit_yaml() or self.session.source is not source
+                or self._workspace_key != workspace or self._document_identity != page or self._yaml_form_page != page
+                or self._dbt_home != home or not self._dbt_file or self._dbt_file['path'] != path
+                or self.editor._syntax_revision != revision):
+            return None
+        return tests
 
     def _apply_yaml_form(self, before: str, after: str) -> bool:
         # The raw editor owns undo, Pages and revision-checked autosave in both modes.

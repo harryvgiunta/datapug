@@ -8,10 +8,13 @@ quote. Edits overlay the original settings, never implicitly deleting keys.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Any
 
 from datapug.yaml_form import YamlFormDocument, YamlFormError, _string, _typed
+
+if TYPE_CHECKING:
+    from datapug.dbt_generic_tests import GenericTest
 
 _LABELS = {"not_null": "Not null", "unique": "Unique", "accepted_values": "Accepted values",
            "relationships": "Relationships"}
@@ -181,24 +184,50 @@ def _parse(text: str, primary: bool = False) -> Iterator[tuple[str, list[tuple[s
             return
 
 
-def edit_test(name: str, options: str, original: tuple[str, str] | None = None) -> tuple[str, str]:
-    """Return put_test() arguments. An unchanged cell must keep the exact flow text."""
+def raw_test_name(name: str) -> str:
     name = name.strip()
-    raw = next((key for key, label in _LABELS.items() if label.casefold() == name.casefold()), name)
-    if original and name == _LABELS.get(original[0], original[0]):
+    return next((key for key, label in _LABELS.items() if label.casefold() == name.casefold()), name)
+
+
+def test_choices(tests: Mapping[str, GenericTest], column: bool) -> tuple[str, ...]:
+    """Use a project's signature for a built-in override, never a second menu entry."""
+    names = [label for key, label in _LABELS.items()
+             if (tests[key].applies_to(column) if key in tests else column)]
+    names.extend(key for key, test in tests.items()
+                 if key not in _LABELS and test.applies_to(column) and raw_test_name(key) == key)
+    return tuple(names)
+
+
+def edit_test(name: str, options: str, original: tuple[str, str] | None = None, *,
+              tests: Mapping[str, GenericTest] | None = None, column: bool = True) -> tuple[str, str]:
+    """Return put_test() arguments. An unchanged cell must keep the exact flow text."""
+    raw = raw_test_name(name)
+    if original and name.strip() == _LABELS.get(original[0], original[0]):
         raw = original[0]
     if not _KEY.fullmatch(raw):
         raise YamlFormError("Choose a test or enter a name like package.test_name.")
+    test = tests.get(raw) if tests else None
     data = _read(original[1]) if original else {}
+
+    def checked(flow: str) -> tuple[str, str]:
+        if test and (raw, flow) != original:
+            if not test.applies_to(column):
+                raise YamlFormError('Choose a column test.' if column else 'Choose a model-level test.')
+            args = _arguments(raw, data)
+            missing = [f'arguments.{key}' for key in test.required if key not in args]
+            if missing:
+                raise YamlFormError('Required in Details: ' + ', '.join(missing))
+        return raw, flow
+
     if original:
         try:
             before = _display(original[0], data)
         except YamlFormError:
             if options != _unsupported(data):
                 raise YamlFormError("Edit these complex test options in Fields.") from None
-            return raw, original[1]
+            return checked(original[1])
         if options == before:
-            return raw, original[1]
+            return checked(original[1])
         if data and _PRIMARY.get(raw) != _PRIMARY.get(original[0]):
             raise YamlFormError("Rename the test separately, or edit its settings in Fields.")
     if not options.strip():
@@ -206,11 +235,14 @@ def edit_test(name: str, options: str, original: tuple[str, str] | None = None) 
             raise YamlFormError("Enter comma-separated values." if raw == "accepted_values" else "Enter model.column.")
         if data:
             raise YamlFormError("Remove existing settings in Fields.")
-        return raw, ""
+        return checked("")
 
     if raw in _PRIMARY and not data:
         data["arguments"] = {}
     args = _arguments(raw, data)
+    declared = (*test.required, *test.optional) if test else ()
+    legacy = args is data and any(key in data for key in declared)
+    assigned = set()
     for key, values in _parse(options, raw in _PRIMARY):
         if not key:
             if raw == "accepted_values":
@@ -234,9 +266,15 @@ def edit_test(name: str, options: str, original: tuple[str, str] | None = None) 
             raise YamlFormError("Enter the main test value only once, before its settings.")
         if group == "arguments" and raw in _PRIMARY and args is data:
             raise YamlFormError("This test uses top-level arguments. Omit the arguments. prefix.")
+        if field in declared and group != 'config':
+            if not group and not legacy:
+                group = 'arguments'
+            if field in assigned or (legacy and group == 'arguments'):
+                raise YamlFormError('Enter each argument once, using the existing argument style.')
+            assigned.add(field)
         owner = data.setdefault(group, {}) if group else data
         old = owner.get(field)
-        if isinstance(old, list):
+        if isinstance(old, list) or (old is None and group == 'arguments' and field in declared and len(values) > 1):
             owner[field] = values
         elif len(values) != 1:
             raise YamlFormError("Enter one value per setting. Double-quote text containing commas.")
@@ -244,7 +282,7 @@ def edit_test(name: str, options: str, original: tuple[str, str] | None = None) 
             raise YamlFormError(f"Keep {key} as {old[0]}, or change its type in Fields.")
         else:
             owner[field] = values[0]
-    return raw, _flow(data)
+    return checked(_flow(data))
 
 
 def table_details(value: str) -> str:
