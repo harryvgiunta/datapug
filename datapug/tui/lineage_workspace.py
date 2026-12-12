@@ -912,7 +912,7 @@ class LineageWorkspace:
 
     def sync_pending_files(self) -> None:
         if self.visible:
-            self.canvas.query_one('#lineage-apply-ai').display = bool(self.ide.pending_edits.lineage_paths())
+            self.canvas.set_pending_files(self.ide.pending_edits.lineage_paths())
 
     def review_pending_file(self, path: str = '') -> None:
         ide = self.ide
@@ -943,19 +943,10 @@ class LineageWorkspace:
         self.canvas.focus_view()
 
     def ai_file_diff(self, key: str) -> FileDiff | None:
-        """Only a direct AI edit can authorize acceptance, never a downstream or path fallback."""
-        report = self.impact_report
-        if not self.visible or not self.graph or not report or report.mode != DiffMode.AI_REVIEW:
+        if not self.visible or not self.graph or not self.impact_report:
             return None
-        impact = report.impact_for(key)
-        if not impact or impact.status not in {NodeDiffStatus.ADDED, NodeDiffStatus.MODIFIED}:
-            return None
-        file = impact.file_diff
         node = self.graph.nodes.get(key) or self.graph.test_nodes.get(key)
-        if (node is None or not file or file.path != node.path or file.externally_modified
-                or file.binary or not file.hunks):
-            return None
-        return file
+        return self.impact_report.ai_file_diff(key, node.path) if node else None
 
     def inspect_node_diff(self, key: str = '') -> None:
         """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""

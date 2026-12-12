@@ -596,6 +596,16 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         assert not app.ai_panel.display and app.lineage.visible and canvas.view.has_focus
 
 
+def _card_apply_all(canvas, key):
+    view = canvas.view
+    left, top, width, height = view._screen_box(canvas.graph_layout.boxes[key])
+    for row in range(top, top + height):
+        col = view.render_line(row).text.find('Apply All', left, left + width)
+        if col >= 0:
+            return col, row
+    return None
+
+
 @async_test
 async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path):
     from datapug.tui.pending_edits import NewFileReview
@@ -619,6 +629,18 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         assert chat is not None and chat.proposal, chat.status_text if chat else ''
         await pilot.press('escape', 'alt+l')
         await feedback_ready(app, pilot)
+        # A card opens the exact file, even with another proposal and expanded columns.
+        canvas = app.lineage.canvas
+        report = next(k for k, node in canvas.graph.nodes.items() if node.path == companion)
+        canvas.focus_node(report)
+        await pilot.press('c')
+        assert report in canvas.effective_expanded
+        button = _card_apply_all(canvas, report)
+        assert button is not None and await pilot.click('#lineage-dag', offset=button)
+        assert isinstance(app.screen, NewFileReview) and app.screen.path == companion
+        await pilot.press('escape')
+        assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
+
         assert await pilot.click('#lineage-apply-ai')
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index(path)
@@ -663,9 +685,17 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         menu.highlighted = menu.get_option_index('apply-ai-file')
         await pilot.press('enter')
         assert 'invoices' in app.export_screenshot(simplify=True)
+        await pilot.press('escape')
+        canvas = app.lineage.canvas
+        canvas.focus_node(key)
+        await pilot.pause()
+        button = _card_apply_all(canvas, key)
+        assert button is not None and await pilot.click('#lineage-dag', offset=button)
+        assert app.lineage.diff_popup.node_key == key and manager.is_locked(path)
         assert await pilot.click('#lineage-diff-apply')
         await pilot.pause()
         assert not manager.is_locked(path) and manager.is_locked(model)
+        assert _card_apply_all(canvas, key) is None
         assert app.lineage.visible and app.lineage.canvas.view.has_focus
         assert app._dbt_file['path'] == model and not app.session.history
         assert (root / path).read_text() == source

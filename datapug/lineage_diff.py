@@ -240,6 +240,18 @@ class LineageImpactReport:
     def impact_for(self, key: str) -> NodeImpact | None:
         return self.node_impacts.get(key)
 
+    def ai_file_diff(self, key: str, node_path: str) -> FileDiff | None:
+        """Only a direct AI edit to the node's own file is reviewable from its card."""
+        if self.mode != DiffMode.AI_REVIEW or not node_path:
+            return None
+        impact = self.impact_for(key)
+        if not impact or impact.status not in {NodeDiffStatus.ADDED, NodeDiffStatus.MODIFIED}:
+            return None
+        file = impact.file_diff
+        if not file or file.path != node_path or file.externally_modified or file.binary or not file.hunks:
+            return None
+        return file
+
 
 def _safe_yaml_dict(text: str | None) -> dict[str, Any]:
     if not text or not text.strip():

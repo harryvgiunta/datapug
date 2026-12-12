@@ -254,11 +254,12 @@ class _HopBar(Widget, can_focus=True):
 
 class DagView(ScrollView, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
+    _APPLY_ALL = '[Apply All]'
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
                          'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
                          'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted',
-                         'dag-run-fail', 'dag-ai-pending', 'dag-branch-diff',
+                         'dag-run-fail', 'dag-ai-pending', 'dag-apply-all', 'dag-branch-diff',
                          'dag-multi-select', 'dag-scope-selected', 'dag-scope-excluded', 'dag-scope-indirect'}
     DEFAULT_CSS = """
     DagView {
@@ -287,6 +288,7 @@ class DagView(ScrollView, can_focus=True):
     DagView .dag-diff-impacted { color: #c084fc; text-style: bold; }
     DagView .dag-run-fail { color: #ef4444; text-style: bold; }
     DagView .dag-ai-pending { color: #38bdf8; text-style: bold; }
+    DagView .dag-apply-all { color: $text-success; background: $success 20%; text-style: bold; }
     DagView .dag-branch-diff { color: #a78bfa; text-style: bold; }
     DagView .dag-multi-select { color: #38bdf8; text-style: bold; }
     DagView .dag-scope-selected { color: #22c55e; text-style: bold; }
@@ -334,6 +336,7 @@ class DagView(ScrollView, can_focus=True):
         self._drag_node = ''
         self._dragged = False
         self._click_node = ''
+        self._apply_hits: dict[str, tuple[int, int]] = {}
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
 
@@ -555,30 +558,34 @@ class DagView(ScrollView, can_focus=True):
         row = top if key in self.canvas.effective_expanded else self._port_row(box, 1.5)
         return left + width - 3, row
 
-    def _hit_detail(self, x: float, y: float) -> tuple[str, str, bool]:
+    def _hit_detail(self, x: float, y: float) -> tuple[str, str, str]:
+        """Return the topmost node, column and card action at a viewport cell."""
         layout, graph = self.canvas.graph_layout, self.canvas.graph
         if not layout or not graph:
-            return '', '', False
+            return '', '', ''
         for key in reversed(self.rendered_nodes):
             box = layout.boxes[key]
             left, top, width, height = self._screen_box(box)
             if left <= x < left + width and top <= y < top + height:
+                button = self._apply_hits.get(key)
+                if button and y == button[1] and button[0] <= x < button[0] + len(self._APPLY_ALL):
+                    return key, '', 'apply-ai-file'
                 if height < 3:
                     if width >= 8 and y == top and left + width - 2 <= x < left + width:
-                        return key, '', True
-                    return key, '', False
+                        return key, '', 'menu'
+                    return key, '', ''
                 expanded = key in self.canvas.effective_expanded
                 menu_row = top if expanded else self._port_row(box, 1.5)
                 if width >= 10 and y == menu_row and left + width - 4 <= x < left + width - 1:
-                    return key, '', True
+                    return key, '', 'menu'
                 columns = graph.node(key).columns
                 if expanded and self.zoom >= 0.8 and top < y < top + height - 1:
                     for position in reversed(range(len(columns))):
                         row = self._port_row(box, position + 1.5)
                         if row == y:
-                            return key, columns[position].name, False
-                return key, '', False
-        return '', '', False
+                            return key, columns[position].name, ''
+                return key, '', ''
+        return '', '', ''
 
     def _hit(self, x: float, y: float) -> tuple[str, str]:
         key, column, _ = self._hit_detail(x, y)
@@ -599,8 +606,8 @@ class DagView(ScrollView, can_focus=True):
                 self._dragged = False
                 event.stop()
                 return
-            key, _, menu_hit = self._hit_detail(event.x, event.y)
-            if menu_hit:
+            key, _, action = self._hit_detail(event.x, event.y)
+            if action:
                 self._drag = None
                 self._drag_node = ''
                 self._dragged = False
@@ -626,10 +633,13 @@ class DagView(ScrollView, can_focus=True):
                 self._drag = event.screen_x, event.screen_y
             event.stop()
             return
-        key, column, menu_hit = self._hit_detail(event.x, event.y)
+        key, column, action = self._hit_detail(event.x, event.y)
         if key and self.canvas.graph:
             node = self.canvas.graph.node(key)
-            if menu_hit:
+            if action == 'apply-ai-file':
+                self.tooltip = Content(f'Review and apply all AI edits to {node.path} only')
+                return
+            if action == 'menu':
                 self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
                 return
             detail = node.full_name
@@ -711,21 +721,23 @@ class DagView(ScrollView, can_focus=True):
             self._click_node = ''
             event.stop()
             return
-        key, column, menu_hit = self._hit_detail(event.x, event.y)
+        key, column, action = self._hit_detail(event.x, event.y)
         plain_click = event.button == 1 and not (event.ctrl or event.shift or event.meta)
         show = plain_click and event.chain == 2
         # The first column click can expand/recenter the graph before the second.
         if show and self._click_node in self.canvas.visible_keys:
-            key, column, menu_hit = self._click_node, '', False
-        self._click_node = key if plain_click and not menu_hit else ''
+            key, column, action = self._click_node, '', ''
+        self._click_node = key if plain_click and not action else ''
         if key:
             self.canvas.focus_node(key, center=False)
-            if event.button == 3 or (event.button == 1 and menu_hit and not event.ctrl):
+            if event.button == 3 or (event.button == 1 and action == 'menu' and not event.ctrl):
                 self.action_menu((event.screen_x, event.screen_y))
             elif event.button == 1 and event.ctrl:
                 self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
             elif event.button == 1 and event.shift:
                 self.canvas.toggle_multi_select(key)
+            elif plain_click and action == 'apply-ai-file':
+                self.canvas.post_message(LineageCanvas.ActionRequested(key, action))
             elif show:
                 self.canvas.post_message(LineageCanvas.ActionRequested(key, 'show'))
             elif event.button == 1 and column:
@@ -777,6 +789,7 @@ class DagView(ScrollView, can_focus=True):
         styles = [[base] * width for _ in range(height)]
         layout, graph = self.canvas.graph_layout, self.canvas.graph
         self.rendered_nodes, self.rendered_edges = (), 0
+        self._apply_hits.clear()
         if not layout or not graph or not width or not height:
             return [Strip.blank(width, base) for _ in range(height)]
 
@@ -919,6 +932,10 @@ class DagView(ScrollView, can_focus=True):
         bottom = self.camera_y + height / self.zoom
         end = bisect_right(self.canvas._node_tops, bottom)
         traced_keys = {key for key, _ in trace.columns} if active_trace and trace else set()
+        report = self.canvas.impact_report
+        report_mode = report.mode.value if report else ''
+        show_deleted = report is not None and bool(report.deleted_nodes) and height >= 4 and width >= 24
+        button_width = len(self._APPLY_ALL)
         for key in islice(self.canvas._node_order, end):
             box = layout.boxes[key]
             x, y, w, h = self._screen_box(box)
@@ -930,8 +947,7 @@ class DagView(ScrollView, can_focus=True):
             style = self.get_component_rich_style('dag-muted') if muted else base
             layer = node.layer.lower()
             accent = self.get_component_rich_style('dag-' + layer if 'dag-' + layer in self.COMPONENT_CLASSES else 'dag-staging')
-            impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
-            report_mode = self.canvas.impact_report.mode.value if self.canvas.impact_report is not None else ''
+            impact = report.impact_for(key) if report else None
             node_badges = self.canvas.model_badges.for_node(
                 key, node_path=node.path, kind=node.kind, name=node.display_name,
             )
@@ -1033,6 +1049,16 @@ class DagView(ScrollView, can_focus=True):
             marks = (f' [{len(node.tests)}T]' if node.tests else '') + (' ●' if node.dirty else '') + col_warn
             display_head = impact_prefix + node.display_name
             label = display_head + marks
+            # The bottom border (or spare second row at low zoom) never hosts a column or menu.
+            footer = y + h - 1
+            if h >= 3:
+                text(x, footer, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
+            if (h >= 2 and w >= button_width + 2 and 0 <= footer < height - int(show_deleted)
+                    and (node.path in self.canvas.pending_files or (report and report.ai_file_diff(key, node.path)))):
+                left = x + (w - button_width) // 2
+                if 0 <= left and left + button_width <= width:
+                    text(left, footer, self._APPLY_ALL, self.get_component_rich_style('dag-apply-all'), button_width)
+                    self._apply_hits[key] = left, footer
             if h < 3:
                 head_style = fail_accent or diff_accent or ai_accent or accent
                 if w >= 8:
@@ -1123,7 +1149,6 @@ class DagView(ScrollView, can_focus=True):
                     text(cursor_x, y, ' ' + '─' * fill + '╮', accent, fill + 2)
                 else:
                     text(x, y, '╭' + '─' * max(0, w - 2) + '╮', accent, w)
-            text(x, y + h - 1, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
             for row in range(max(0, y + 1), min(height, y + h - 1)):
                 text(x, row, '│', accent, 1)
                 text(x + w - 1, row, '│', accent, 1)
@@ -1177,14 +1202,13 @@ class DagView(ScrollView, can_focus=True):
                     text(x + 2, y + 1, _ellipsis('(no columns)', available), muted_style, available)
         self.rendered_nodes = tuple(rendered)
         # Render historical deleted nodes from active diff overlay as muted red banners at bottom strip.
-        if (self.canvas.impact_report is not None and self.canvas.impact_report.deleted_nodes
-                and height >= 4 and width >= 24):
+        if show_deleted and report is not None:
             del_style = self.get_component_rich_style('dag-diff-deleted')
             del_names = ', '.join(
                 f"{dn.name} ({'manifest' if dn.baseline_source == 'manifest' else 'raw SQL'})"
-                for dn in self.canvas.impact_report.deleted_nodes[:4]
+                for dn in report.deleted_nodes[:4]
             )
-            extra = len(self.canvas.impact_report.deleted_nodes) - 4
+            extra = len(report.deleted_nodes) - 4
             if extra > 0:
                 del_names += f' (+{extra} more)'
             banner = _ellipsis(f' [DEL · historical] {del_names} ', width)
@@ -1289,6 +1313,7 @@ class LineageCanvas(Vertical):
         self._selector_matches: list[_ProjectMatch] = []
         self._selector_navigated = False
         self.impact_report: LineageImpactReport | None = None
+        self.pending_files: tuple[str, ...] = ()
         self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
         self._badges_revision = 0
         self.multi_selected: set[str] = set()
@@ -1361,6 +1386,12 @@ class LineageCanvas(Vertical):
         self.query_one('#lineage-hop-controls').display = self.trace is not None
         self._sync_diff_badge()
         self.update_status()
+
+    def set_pending_files(self, paths: tuple[str, ...]) -> None:
+        if paths != self.pending_files:
+            self.pending_files = paths
+            self.query_one('#lineage-apply-ai').display = bool(paths)
+            self.view.invalidate()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:
         self.impact_report = report

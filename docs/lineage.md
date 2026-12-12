@@ -60,9 +60,9 @@ before the floating editor does. Your draft stays intact.
 
 ## Apply AI changes without leaving Lineage
 
-Choose **Apply AI…** on the graph toolbar to review a proposed dbt file from the selected conversation. This also works for a new source that has no card yet. Choose the file if prompted, review the additions and removals, then choose **Apply All** for that file. **Back** leaves it pending.
+Click **Apply All** on a node to review all pending AI edits to its file. Choose **Apply All** in the review to write that file, or **Back** to leave it pending. For a new source without a card, use **Apply AI…** on the graph toolbar and choose the file if prompted.
 
-If the assistant has already written a source and it is locked for **AI Review**, open the source card's **Actions → Apply AI file…**. Check the diff and choose **Apply file** to accept and unlock just that file. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
+If the assistant has already written the file and it is locked for **AI Review**, the card’s **Apply All** button opens the diff. Choose **Apply file** to accept and unlock it. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
 
 ## Follow a column
 
