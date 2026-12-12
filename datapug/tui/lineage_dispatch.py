@@ -129,6 +129,9 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
             enabled=can_run_test and not busy and not runs_busy,
             separator_before=True,
         ))
+        if has_file and (node.path.lower().endswith('.sql') or node.kind == 'unit_test'):
+            items.append(GraphActionItem('delete-test-file', 'Delete Test File…',
+                                         enabled=not busy and not runs_busy))
 
     if is_source:
         items.append(GraphActionItem(
@@ -311,6 +314,11 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         return True
     if action_id == 'run-test-node':
         workspace.run_test_node(key)
+        return True
+    if action_id == 'delete-test-file':
+        if node.kind not in {'test', 'unit_test'} or not node.path:
+            return False
+        ide.action_dbt_delete_test_file(path=node.path)
         return True
     if action_id == 'source-freshness':
         res = target.resource

@@ -11,7 +11,7 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.workspace_runs import RunNode, RunRecord
 from datapug.tui.dbt import (
     DbtColumnTestScreen,
-    DbtDeleteModelScreen,
+    DbtDeleteFileScreen,
     DbtMoveScreen,
     DbtRenameScreen,
 )
@@ -170,7 +170,7 @@ async def test_phase5_graph_actions_rename_move_delete_yaml_coltest_unittest_and
         for action_id, expected_screen in (
             ("rename-model", DbtRenameScreen),
             ("move-model", DbtMoveScreen),
-            ("delete-model", DbtDeleteModelScreen),
+            ("delete-model", DbtDeleteFileScreen),
             ("create-unit-test", UnitTestEditor),
         ):
             app.lineage.perform(fct_key, action_id)

@@ -41,8 +41,8 @@ from datapug.dbt_create import (
     ARTIFACT_ROOTS, ArtifactFolder, ArtifactKind, project_file_destination, singular_test_destination,
 )
 from datapug.dbt_delete import (
-    DbtFolderDelete, DbtModelDelete, apply_folder_delete, apply_model_delete, deletable_folders, deletable_models,
-    plan_folder_delete, plan_model_delete,
+    DbtFolderDelete, DbtFileDelete, apply_folder_delete, apply_file_delete, deletable_folders, deletable_files,
+    DeleteFileKind, plan_folder_delete, plan_file_delete,
 )
 from datapug.dbt_docs import DbtDocs
 from datapug.dbt_edits import DbtDraft, add_column_test, model_ref, save_dbt_drafts, singular_test
@@ -1817,27 +1817,29 @@ class DbtModelScreen(DbtDialog):
         self.dismiss(event.option_id)
 
 
-class DbtDeleteModelScreen(DbtDialog):
+class DbtDeleteFileScreen(DbtDialog):
     AUTO_FOCUS = "#dbt-close"
-    DEFAULT_CSS = "DbtDeleteModelScreen OptionList { height: auto; max-height: 16; }"
+    DEFAULT_CSS = "DbtDeleteFileScreen OptionList { height: auto; max-height: 16; }"
 
-    def __init__(self, ide: DataPugApp, home: str, path: str | None) -> None:
+    def __init__(self, ide: DataPugApp, home: str, path: str | None, *, kind: DeleteFileKind = "model") -> None:
         super().__init__()
         self.ide, self.home, self.path = ide, home, path
+        self.kind = kind
+        self.delete_label = "Delete Model" if kind == "model" else "Delete Test File"
         self.source = ide.session.source
         self.origin = ide._workspace_key, ide._document_identity
-        self.plan: DbtModelDelete | None = None
+        self.plan: DbtFileDelete | None = None
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
-            yield Static("Delete Model")
+            yield Static(self.delete_label)
             yield Static(self.home, id="dbt-delete-path", markup=False)
             if self.path is None:
-                yield OptionList(id="dbt-models", markup=False)
-            yield Static("Loading models…" if self.path is None else "", id="dbt-message", markup=False)
+                yield OptionList(id="dbt-delete-files", markup=False)
+            yield Static(f"Loading {self.kind} files…" if self.path is None else "", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
                 yield Button("Cancel", id="dbt-close")
-                yield Button("Delete Model", id="dbt-delete-confirm", variant="error", disabled=True)
+                yield Button(self.delete_label, id="dbt-delete-confirm", variant="error", disabled=True)
 
     def _check_workspace(self) -> None:
         ide = self.ide
@@ -1845,9 +1847,9 @@ class DbtDeleteModelScreen(DbtDialog):
                 or ide.session.dbt_project_dir != self.home or ide._dbt_home != self.home
                 or self.origin != (ide._workspace_key, ide._document_identity)
                 or ide._workspace_key != ide.session.source_key() or ide.function_mode):
-            raise DbtError("The workspace changed. Reopen Delete Model in the intended project.")
+            raise DbtError(f"The workspace changed. Reopen {self.delete_label} in the intended project.")
         if ide.session.busy or ide.runs.busy:
-            raise DbtError("Wait for the current operation to finish, then reopen Delete Model.")
+            raise DbtError(f"Wait for the current operation to finish, then reopen {self.delete_label}.")
 
     async def on_mount(self) -> None:
         if self.path is not None:
@@ -1855,7 +1857,7 @@ class DbtDeleteModelScreen(DbtDialog):
             return
         try:
             self._check_workspace()
-            paths = await asyncio.to_thread(lambda: deletable_models(DbtFiles(self.home)))
+            paths = await asyncio.to_thread(lambda: deletable_files(DbtFiles(self.home), kind=self.kind))
             self._check_workspace()
         except (DbtError, OSError) as exc:
             self._message(str(exc))
@@ -1863,28 +1865,36 @@ class DbtDeleteModelScreen(DbtDialog):
         picker = self.query_one(OptionList)
         picker.add_options(Option(Text(path), id=path) for path in paths)
         if paths:
-            self._message("Select a model to review.")
+            self._message(f"Select a {self.kind} file to review.")
             picker.focus()
         else:
-            self._message("No SQL or Python models found under the configured model paths.")
+            self._message("No SQL or Python models found under the configured model paths." if self.kind == "model" else
+                          "No SQL test files or standalone unit-test YAML files found in the configured project paths.")
 
-    @on(OptionList.OptionSelected, "#dbt-models")
-    def _select_model(self, event: OptionList.OptionSelected) -> None:
+    @on(OptionList.OptionSelected, "#dbt-delete-files")
+    def _select_file(self, event: OptionList.OptionSelected) -> None:
         if event.option_id is not None and event.option_list.display:
             self._review(event.option_id)
 
     def _review(self, path: str) -> None:
+        self.plan = None
+        self.query_one("#dbt-delete-confirm", Button).disabled = True
         self.query_one("#dbt-delete-path", Static).update(str(Path(self.home) / path))
         try:
             self._check_workspace()
-            self.plan = plan_model_delete(DbtFiles(self.home), path, dirty=self.ide._dbt_rename_dirty(self.home))
+            self.plan = plan_file_delete(DbtFiles(self.home), path, kind=self.kind,
+                                         dirty=self.ide._dbt_rename_dirty(self.home))
         except (DbtError, OSError) as exc:
             self._message(str(exc))
             return
         if self.path is None:
             self.query_one(OptionList).display = False
         self._message("Permanently delete this local model file? Linked Pages are kept as unlinked drafts. "
-                      "Properties, tests and downstream references are not updated. No database objects are dropped.")
+                      "Properties, tests and downstream references are not updated. No database objects are dropped."
+                      if self.kind == "model" else
+                      "Permanently delete this entire local test file, including every test defined in it? "
+                      "Linked Pages are kept as unlinked drafts. Other files and references are not updated. "
+                      "No tests are run and no database objects are changed.")
         self.query_one("#dbt-delete-confirm", Button).disabled = False
         self.query_one("#dbt-close", Button).focus()
 
@@ -1898,7 +1908,7 @@ class DbtDeleteModelScreen(DbtDialog):
         try:
             self._check_workspace()
             with ide.session.guard_dbt_files(self.home, plan.path):
-                apply_model_delete(DbtFiles(self.home), plan, dirty=ide._dbt_rename_dirty(self.home))
+                apply_file_delete(DbtFiles(self.home), plan, dirty=ide._dbt_rename_dirty(self.home))
                 ide._finish_dbt_paths(self.home, {Path(plan.path): (None, plan.before)},
                                       f"Deleted {plan.path} · no database objects changed")
         except (DbtError, OSError) as exc:
@@ -2505,6 +2515,7 @@ class DbtExplorer(Vertical):
     _PROJECT_ACTIONS = (
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
         ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
+        ("dbt-delete-test-file", "Delete Test File"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("exposures", "Exposures…"), ("new-exposure", "New Exposure…"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
@@ -2528,7 +2539,7 @@ class DbtExplorer(Vertical):
             return
         for key, label in self._PROJECT_ACTIONS:
             enabled = ide.runs.available if key == "results" else not ide.session.busy
-            if key in {"dbt-delete-model", "dbt-delete-folder"}:
+            if key in {"dbt-delete-model", "dbt-delete-test-file", "dbt-delete-folder"}:
                 enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
         if not ide.diff_controller.is_real_git_project(self.home):
@@ -2842,6 +2853,8 @@ class DbtExplorer(Vertical):
             self.ide._dispatch_command(value)
         elif value == "dbt-delete-model":
             self.ide.action_dbt_delete_model()
+        elif value == "dbt-delete-test-file":
+            self.ide.action_dbt_delete_test_file()
         elif value == "dbt-delete-folder":
             self.ide.action_dbt_delete_folder()
         elif value == "rename":

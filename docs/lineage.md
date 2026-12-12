@@ -75,6 +75,13 @@ draft; it does not execute it. Builds use the existing guarded dbt runner and
 require saved selected drafts. F5 and SQL-run shortcuts do not execute the SQL
 hidden behind a full graph tab.
 
+For a SQL test or standalone unit-test YAML file, choose **Delete Test File…** from
+the test node's **Actions** menu or the open file's **Actions** menu. **Project Actions →
+Delete Test File** lets you select a file without opening it. Review the full path,
+then confirm: deletion removes the entire file, including all tests it defines.
+Linked Pages remain as unlinked drafts. Shared schema YAML and fixture files are
+protected; edit their entries instead. Deletion never runs tests or changes database objects.
+
 ## Multi-select, execution scope, diffs, and row influence
 
 - **Multi-select & authoritative scope:** Press **Space** or **Shift+click** nodes to select several resources, then open **Execution Scope (`dbt ls`)** to preview the exact nodes (including indirect tests and `--exclude` rules) that dbt itself will execute before running.

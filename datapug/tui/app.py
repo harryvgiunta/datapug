@@ -96,7 +96,7 @@ from .command_runner import CommandRunnerScreen, TaskTrustScreen
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen, DbtDeleteModelScreen, DbtDepsScreen,
+from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen, DbtDeleteFileScreen, DbtDepsScreen,
                   DbtColumnTestScreen, DbtExplorer, DbtFullRefreshConfirmScreen, DbtModelScreen, DbtMoveScreen, DbtNewModelScreen,
                   DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice, DbtRunOperationScreen, DbtRunOptions,
                   DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
@@ -4049,6 +4049,14 @@ class DataPugApp(App):
                 yield "dbt-home", "Project Home…", not busy, explorer._home
         if link and self._opened_singular_test():
             yield "dbt-test-query", "Preview test query", not busy and not self.runs.busy, self.action_preview_test_query
+            yield "dbt-delete-test-file", "Delete Test File…", not busy and not self.runs.busy, (
+                lambda: self.action_dbt_delete_test_file(link["path"]))
+        elif link and self.editor.file_format == "yaml":
+            index = self.dbt_authoring._index
+            if (index is not None and str(index.project.root) == self._dbt_home
+                    and any(resource.kind == "unit_test" for resource in index.for_path(link["path"]))):
+                yield "dbt-delete-test-file", "Delete Test File…", not busy and not self.runs.busy, (
+                    lambda: self.action_dbt_delete_test_file(link["path"]))
         if self._document_identity and sql and (not project_only or self._sqlite_project) and (not self._dbt_file or link):
             label = "Preview SQLite statement at caret" if self._sqlite_project else "Run native statement at caret"
             yield "run-statement", label, not busy, self.action_run_statement
@@ -5958,7 +5966,17 @@ class DataPugApp(App):
             self._set_status("Open this workspace's dbt project first.")
             return
         self.palette.close()
-        self.push_screen(DbtDeleteModelScreen(self, home, path))
+        self.push_screen(DbtDeleteFileScreen(self, home, path))
+
+    def action_dbt_delete_test_file(self, path: str | None = None) -> None:
+        if not self._dbt_action_allowed("Delete test file") or not self._finish_yaml_edit():
+            return
+        home = self.session.dbt_project_dir
+        if not home or self._dbt_home != home:
+            self._set_status("Open this workspace's dbt project first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtDeleteFileScreen(self, home, path, kind="test"))
 
     def action_dbt_delete_folder(self, path: str | None = None) -> None:
         if not self._dbt_action_allowed("Delete folder") or not self._finish_yaml_edit():

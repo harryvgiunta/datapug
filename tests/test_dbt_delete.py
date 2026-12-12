@@ -7,8 +7,8 @@ import pytest
 
 from datapug.dbt import DbtError
 from datapug.dbt_delete import (
-    apply_folder_delete, apply_model_delete, deletable_folders, deletable_models,
-    plan_folder_delete, plan_model_delete,
+    apply_folder_delete, apply_file_delete, deletable_folders, deletable_files,
+    plan_folder_delete, plan_file_delete,
 )
 from datapug.dbt_files import DbtFiles
 from tests.test_dbt_exchange import project, put
@@ -27,10 +27,10 @@ def test_delete_only_reviewed_model(tmp_path, name):
     }.items()}
     siblings['dbt_project.yml'] = (root / 'dbt_project.yml').read_bytes()
     files = DbtFiles(root)
-    plan = plan_model_delete(files, path, dirty=('transforms/core/consumer.sql',))
+    plan = plan_file_delete(files, path, dirty=('transforms/core/consumer.sql',))
     assert (plan.root, plan.path, plan.before.text, plan.before.bom) == (root, path, '# model\r\n', True)
     assert source.exists()
-    apply_model_delete(files, plan, dirty=('other/.gitignore', 'transforms/core/consumer.sql'))
+    apply_file_delete(files, plan, dirty=('other/.gitignore', 'transforms/core/consumer.sql'))
     assert not source.exists()
     assert all((root / p).read_bytes() == data for p, data in siblings.items())
     assert not list(root.rglob('.datapug-*'))
@@ -48,10 +48,10 @@ def test_picker_and_review_share_ownership_and_ignore_boundaries(tmp_path):
     for path in (*eligible, *excluded):
         put(root, path, 'example\n')
     files = DbtFiles(root)
-    assert deletable_models(files) == eligible
+    assert deletable_files(files) == eligible
     for path in excluded:
         with pytest.raises(DbtError):
-            plan_model_delete(files, path)
+            plan_file_delete(files, path)
         assert (root / path).is_file()
 
 
@@ -63,7 +63,7 @@ def test_reject_noncanonical_or_nonfile_selection(tmp_path, path):
     source = put(root, 'models/base.sql', 'select 1')
     (root / 'models/directory.sql').mkdir()
     with pytest.raises(DbtError):
-        plan_model_delete(DbtFiles(root), path)
+        plan_file_delete(DbtFiles(root), path)
     assert source.read_text() == 'select 1'
 
 
@@ -75,10 +75,10 @@ def test_dirty_or_stale_pages_block_review_and_apply(tmp_path, page):
     source = put(root, path, 'select 1')
     files = DbtFiles(root)
     with pytest.raises(DbtError, match='Save or discard'):
-        plan_model_delete(files, path, dirty=(page,))
-    plan = plan_model_delete(files, path)
+        plan_file_delete(files, path, dirty=(page,))
+    plan = plan_file_delete(files, path)
     with pytest.raises(DbtError, match='Save or discard'):
-        apply_model_delete(files, plan, dirty=(page,))
+        apply_file_delete(files, plan, dirty=(page,))
     assert source.read_text() == 'select 1'
 
 
@@ -87,7 +87,7 @@ def test_review_binds_identity_and_bytes_even_with_same_size_and_mtime(tmp_path,
     root = project(tmp_path)
     source = put(root, 'models/base.sql', 'select 1')
     files = DbtFiles(root)
-    plan = plan_model_delete(files, 'models/base.sql')
+    plan = plan_file_delete(files, 'models/base.sql')
     info = source.stat()
     if replacement:
         put(root, 'replacement', 'select 1').replace(source)
@@ -95,7 +95,7 @@ def test_review_binds_identity_and_bytes_even_with_same_size_and_mtime(tmp_path,
         source.write_bytes(b'select 2')
     os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
     with pytest.raises(DbtError):
-        apply_model_delete(files, plan)
+        apply_file_delete(files, plan)
     assert source.read_bytes() == (b'select 1' if replacement else b'select 2')
 
 
@@ -107,9 +107,9 @@ def test_review_not_transferable_to_project_with_same_content(tmp_path):
     path = 'models/base.sql'
     for root in (left, right):
         put(root, path, 'select 1')
-    plan = plan_model_delete(DbtFiles(left), path)
+    plan = plan_file_delete(DbtFiles(left), path)
     with pytest.raises(DbtError, match='another dbt project'):
-        apply_model_delete(DbtFiles(right), plan)
+        apply_file_delete(DbtFiles(right), plan)
     assert all((root / path).is_file() for root in (left, right))
 
 
@@ -121,7 +121,7 @@ def test_policy_changed_since_review_preserves_both_files(tmp_path, monkeypatch,
     root = project(tmp_path)
     source = put(root, 'models/base.sql', '\ufeffselect 1\r\n')
     files = DbtFiles(root)
-    plan = plan_model_delete(files, 'models/base.sql')
+    plan = plan_file_delete(files, 'models/base.sql')
     if late:
         publish = DbtFiles._publish
 
@@ -134,7 +134,7 @@ def test_policy_changed_since_review_preserves_both_files(tmp_path, monkeypatch,
     else:
         put(root, control, text)
     with pytest.raises(DbtError):
-        apply_model_delete(files, plan)
+        apply_file_delete(files, plan)
     assert source.read_bytes() == b'\xef\xbb\xbfselect 1\r\n'
     assert (root / control).read_text() == text
     assert not list(root.rglob('.datapug-*'))
@@ -144,7 +144,7 @@ def test_recreated_public_entry_is_never_removed_on_rollback(tmp_path, monkeypat
     root = project(tmp_path)
     source = put(root, 'models/base.sql', 'original')
     files = DbtFiles(root)
-    plan = plan_model_delete(files, 'models/base.sql')
+    plan = plan_file_delete(files, 'models/base.sql')
     publish = DbtFiles._publish
 
     def capture_then_recreate(*args, **kwargs):
@@ -154,7 +154,7 @@ def test_recreated_public_entry_is_never_removed_on_rollback(tmp_path, monkeypat
 
     monkeypatch.setattr(DbtFiles, '_publish', capture_then_recreate)
     with pytest.raises(DbtError) as error:
-        apply_model_delete(files, plan)
+        apply_file_delete(files, plan)
     assert source.read_bytes() == b'external save'
     retained, = root.rglob('captured')
     assert retained.relative_to(root).as_posix() in str(error.value)
@@ -166,7 +166,7 @@ def test_linked_parent_swap_after_review_never_deletes_external_model(tmp_path):
     files = DbtFiles(root)
     path = 'models/sub/base.sql'
     put(root, path, 'original')
-    plan = plan_model_delete(files, path)
+    plan = plan_file_delete(files, path)
     parent = root / 'models/sub'
     outside = tmp_path / 'outside'
     parent.rename(outside)  # The reviewed inode and bytes now live outside the project.
@@ -174,9 +174,9 @@ def test_linked_parent_swap_after_review_never_deletes_external_model(tmp_path):
         subprocess.run(['cmd', '/c', 'mklink', '/J', str(parent), str(outside)], check=True, capture_output=True)
     else:
         parent.symlink_to(outside, target_is_directory=True)
-    assert path not in deletable_models(files)
+    assert path not in deletable_files(files)
     with pytest.raises(DbtError):
-        apply_model_delete(files, plan)
+        apply_file_delete(files, plan)
     assert (outside / 'base.sql').read_bytes() == b'original'
 
 
@@ -187,11 +187,11 @@ def test_unrelated_tree_and_late_siblings_do_not_block_known_path(tmp_path, monk
         put(root, f'unrelated/note{i}.md', '# note')
     monkeypatch.setattr('datapug.dbt_files._TREE_LIMIT', 5)
     files = DbtFiles(root)
-    assert deletable_models(files) == ('models/base.sql',)
-    plan = plan_model_delete(files, 'models/base.sql')
+    assert deletable_files(files) == ('models/base.sql',)
+    plan = plan_file_delete(files, 'models/base.sql')
     for i in range(8):
         put(root, f'models/other{i}.sql', 'select 2')
-    apply_model_delete(files, plan)
+    apply_file_delete(files, plan)
     assert not source.exists()
     assert (root / 'models/other7.sql').read_bytes() == b'select 2'
 
@@ -202,7 +202,7 @@ def test_same_text_replacement_at_capture_is_restored(tmp_path, monkeypatch):
     replacement = put(root, 'replacement', 'select 1')
     identity = replacement.stat()
     files = DbtFiles(root)
-    plan = plan_model_delete(files, 'models/base.sql')
+    plan = plan_file_delete(files, 'models/base.sql')
     rename = Path.rename
 
     def swap_before_capture(path, destination):
@@ -212,7 +212,7 @@ def test_same_text_replacement_at_capture_is_restored(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, 'rename', swap_before_capture)
     with pytest.raises(DbtError):
-        apply_model_delete(files, plan)
+        apply_file_delete(files, plan)
     assert os.path.samestat(identity, source.stat())
     assert source.read_bytes() == b'select 1'
     assert not list(root.rglob('.datapug-*'))
