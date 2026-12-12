@@ -74,9 +74,7 @@ class WorkspaceLayout:
         app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
                                                          and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
-        # Even 80x24 fits the editor and Results. Reserve one-surface editing for
-        # shorter terminals without changing the user's saved pane preferences.
-        split = not compact or (not app.function_mode and app.size.height >= 20)
+        split = not compact or self._fits_split_output()
         output.display = available and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
@@ -174,8 +172,12 @@ class WorkspaceLayout:
             if target is not None:
                 target.focus(scroll_visible=False)
 
+    def _fits_split_output(self) -> bool:
+        # Leave room for the editor, context row, handle and a usable grid.
+        return not self.app.function_mode and self.app.size.height >= 18
+
     def can_split_output(self) -> bool:
-        return bool(self.compact and self._output and not self.app.function_mode and self.app.size.height >= 20)
+        return self.compact and self._output and self._fits_split_output()
 
     def reveal_editor_for_resize(self) -> bool:
         if not self.can_split_output():
@@ -399,14 +401,21 @@ class PaneSplitter(Widget, can_focus=True):
             return True
         return getattr(self.pane.outer_size, self.dimension) != current
 
+    @property
+    def can_drag(self) -> bool:
+        return self.pane.display or self._can_reveal()
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         # A toolbar button embedded in the handle owns its click, not a resize.
-        was_hidden = not self.pane.display
-        if (event.button != 1 or (was_hidden and not self._can_reveal())
-                or self.screen.get_focusable_widget_at(*event.screen_offset) is not self):
+        if event.button != 1:
+            return
+        if self.app.mouse_captured is not self and (
+            not self.can_drag or self.screen.get_focusable_widget_at(*event.screen_offset) is not self
+        ):
             return
         event.stop()
         self.focus()
+        was_hidden = not self.pane.display
         start_size = 0 if was_hidden else getattr(self.pane.outer_size, self.dimension)
         self._drag = (self._coordinate(event), start_size, self.preferred_size, was_hidden)
         self.capture_mouse()

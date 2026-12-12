@@ -7,11 +7,12 @@ from typing import TYPE_CHECKING, Self
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from datapug.diff_state import DiffMode
 from datapug.line_patch import LineHunk, LinePatch
 from .query_editor import QueryTextArea
 
@@ -69,24 +70,42 @@ class FileReviewBar(Horizontal):
 
 
 class NewFileReview(ModalScreen[bool]):
-    """A not-yet-created file has no Page or disk identity until Apply succeeds."""
+    """Review a staged file without opening a Page or changing the authored draft."""
 
     BINDINGS = [Binding("escape", "back", "Back")]
     DEFAULT_CSS = """
     NewFileReview { background: $surface; }
+    NewFileReview.in-lineage { background: transparent; align: center middle; }
+    NewFileReview.in-lineage > Vertical {
+        width: 85%; height: 85%; background: $surface; border: round $primary;
+    }
     NewFileReview QueryTextArea { height: 1fr; }
-    NewFileReview > Button { height: 1; width: auto; }
+    NewFileReview Button { height: 1; width: auto; }
     """
 
     def __init__(self, review: PendingEdits, chat: AIChat, path: str) -> None:
         super().__init__()
         self.review, self.chat, self.path = review, chat, path
+        self.proposal = chat.proposal
+        self.lineage_context = review.ide.lineage.context() if review.ide.lineage.visible else None
+        self.set_class(self.lineage_context is not None, "in-lineage")
 
     def compose(self) -> ComposeResult:
-        yield FileReviewBar()
-        yield QueryTextArea(read_only=True, show_line_numbers=True, dialect=self.review.ide.session.dialect)
-        yield Static("", id="review-status", markup=False)
-        yield Button("Back", id="review-back", compact=True)
+        with Vertical():
+            yield FileReviewBar()
+            yield QueryTextArea(read_only=True, show_line_numbers=True, dialect=self.review.ide.session.dialect)
+            yield Static("", id="review-status", markup=False)
+            yield Button("Back", id="review-back", compact=True)
+
+    def current_patch(self) -> LinePatch | None:
+        if self.proposal is not self.chat.proposal or not self.review._available(self.chat):
+            return None
+        if self.lineage_context is not None:
+            ide = self.review.ide
+            if (ide.lineage.context() != self.lineage_context or ide.ai_panel.chat is not self.chat
+                    or self.path not in self.review.lineage_paths()):
+                return None
+        return self.chat.file_patches().get(self.path)
 
     def on_mount(self) -> None:
         self.call_after_refresh(self.review.sync)
@@ -111,6 +130,18 @@ class PendingEdits:
                     and ide.ai_chats._provider_current(chat) and not chat.context.replacement_guard(chat.proposal)
                     and (target == ide.ai_panel._target_for(chat) or ide._chat_page_current(target)
                          or ide.ai_chats._run_fix_current(chat, ide.ai_panel._target_for(chat))))
+
+    def lineage_paths(self) -> tuple[str, ...]:
+        """Include new dbt files which do not have graph nodes until publication."""
+        ide = self.ide
+        chat = ide.ai_panel.chat
+        if (not ide.lineage.visible or not chat or not chat.target or not chat.proposal
+                or chat.target.dbt_home != ide._dbt_home or not self._available(chat)):
+            return ()
+        manager = ide.diff_controller.cached_manager()
+        if manager is not None and manager.mode == DiffMode.BRANCH_COMPARE:
+            return ()
+        return tuple(path for path, patch in chat.file_patches().items() if path and patch.hunks)
 
     def _open_file(self) -> tuple[AIChat, str | None, LinePatch] | None:
         ide = self.ide
@@ -138,12 +169,17 @@ class PendingEdits:
         ide = self.ide
         if not ide._workspace_ready or ide._closing:
             return
+        if ide.lineage.visible:
+            ide.lineage.sync_pending_files()
         screen = ide.screen
         if isinstance(screen, NewFileReview) and screen.is_mounted:
-            chat, path = screen.chat, screen.path
-            patch = chat.file_patches().get(path) if self._available(chat) else None
-            screen.query_one(QueryTextArea).set_pending_patch(patch)
-            screen.query_one(FileReviewBar).show_patch(patch, path)
+            patch = screen.current_patch()
+            viewer = screen.query_one(QueryTextArea)
+            if patch is not None and viewer.pending_patch is not patch:
+                viewer.file_format = "yaml" if screen.path.lower().endswith((".yml", ".yaml")) else "sql"
+                viewer.load_text(patch.before)
+            viewer.set_pending_patch(patch)
+            screen.query_one(FileReviewBar).show_patch(patch, screen.path)
         current = self._open_file()
         editor = ide.editor
         patch = current[2] if current else None
@@ -159,7 +195,8 @@ class PendingEdits:
             return False
         screen = ide.screen
         if isinstance(screen, NewFileReview):
-            return (screen.chat is chat and screen.path == path and screen.query_one(QueryTextArea).pending_patch is patch
+            return (screen.chat is chat and screen.path == path and screen.current_patch() is patch
+                    and screen.query_one(QueryTextArea).pending_patch is patch
                     and screen.query_one(FileReviewBar).is_on_screen)
         return (not ide._modal_open() and ide.editor.is_on_screen and ide.editor.pending_patch is patch
                 and self.current == (chat, path, patch) and self._open_file() == self.current)
@@ -196,6 +233,10 @@ class PendingEdits:
                 ide.open_page(target.identity[1])
             ide._focus_editor()
         else:
+            if ide.lineage.visible:
+                if chat is ide.ai_panel.chat and path in self.lineage_paths():
+                    ide.push_screen(NewFileReview(self, chat, path), ide.lineage.finish_file_review)
+                return
             draft = next(d for d in proposal.dbt_drafts if d.path == path)
             if not draft.before.revision and ide._dbt_page(target.dbt_home, path) is None:
                 ide.push_screen(NewFileReview(self, chat, path),

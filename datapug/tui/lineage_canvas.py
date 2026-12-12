@@ -1209,6 +1209,7 @@ class LineageCanvas(Vertical):
     LineageCanvas { height: 1fr; min-width: 0; }
     #lineage-toolbar { height: 3; overflow-x: auto; }
     #lineage-selector { width: 18; min-width: 14; }
+    #lineage-apply-ai { display: none; }
     #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
     #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
     #lineage-selector-results { height: auto; max-height: 8; }
@@ -1299,6 +1300,8 @@ class LineageCanvas(Vertical):
     def compose(self) -> ComposeResult:
         with HorizontalScroll(id='lineage-toolbar'):
             yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
+            yield Button('Apply AI…', id='lineage-apply-ai', variant='success', compact=True,
+                         tooltip='Review and apply a proposed dbt file, including new sources')
             for name, label in [('tests', 'Tests'), ('sources', 'Sources✓'),
                                 ('exposures', 'Exposures✓'), ('columns', 'Columns'),
                                 ('fit', 'Fit View'), ('actions', 'Actions'),
@@ -1350,7 +1353,7 @@ class LineageCanvas(Vertical):
         inf_btn = self.query_one('#lineage-influence', Button)
         inf_btn.label = 'Influence✓' if self.influence_mode else 'Influence'
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
-            if control.id in {'lineage-close', 'lineage-compare'}:
+            if control.id in {'lineage-close', 'lineage-compare', 'lineage-apply-ai'}:
                 control.disabled = False
             else:
                 control.disabled = self.graph is None
@@ -1896,7 +1899,7 @@ class LineageCanvas(Vertical):
             event.stop()
             self.action_close()
             return
-        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git', 'scope'}:
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git', 'scope', 'apply-ai'}:
             event.stop()
             action = 'compare' if name == 'compare-switch' else 'execution-scope' if name == 'scope' else name
             self.post_message(self.ActionRequested(self.focused_key, action))

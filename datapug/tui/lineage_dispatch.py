@@ -113,6 +113,8 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
         GraphActionItem('edit', 'Edit', enabled=has_file),
         GraphActionItem('show', 'Show', enabled=has_file),
         GraphActionItem('ai-prompt', 'AI: New Prompt', enabled=True),
+        *([GraphActionItem('apply-ai-file', 'Apply AI file…', enabled=not busy and not runs_busy)]
+          if has_file and (node.path in ide.pending_edits.lineage_paths() or ide.lineage.ai_file_diff(target.key)) else []),
         GraphActionItem('inspect-diff', 'Inspect Diff / Impact', enabled=target.has_diff),
         GraphActionItem('explain-evidence', 'Explain Evidence / Gap', enabled=True),
     ]
@@ -298,6 +300,16 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         return True
     if action_id == 'ai-prompt':
         workspace.ai_prompt(key)
+        return True
+    if action_id == 'apply-ai-file':
+        if not node.path or ide.session.busy or ide.runs.busy:
+            return False
+        if node.path in ide.pending_edits.lineage_paths():
+            workspace.review_pending_file(node.path)
+        elif workspace.ai_file_diff(key) is not None:
+            workspace.inspect_node_diff(key)
+        else:
+            return False
         return True
     if action_id == 'inspect-diff':
         workspace.inspect_node_diff(key)

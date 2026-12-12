@@ -58,6 +58,12 @@ impact comparison when a diff is available. Escape from that comparison returns
 to Show; Escape again returns to the graph. Menus, completion, and Find close
 before the floating editor does. Your draft stays intact.
 
+## Apply AI changes without leaving Lineage
+
+Choose **Apply AI…** on the graph toolbar to review a proposed dbt file from the selected conversation. This also works for a new source that has no card yet. Choose the file if prompted, review the additions and removals, then choose **Apply All** for that file. **Back** leaves it pending.
+
+If the assistant has already written a source and it is locked for **AI Review**, open the source card's **Actions → Apply AI file…**. Check the diff and choose **Apply file** to accept and unlock just that file. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
+
 ## Follow a column
 
 Click a card's column, or expand it with **C**, select a column, and press **T**.

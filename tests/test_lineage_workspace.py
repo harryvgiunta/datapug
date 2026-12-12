@@ -597,6 +597,81 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
 
 
 @async_test
+async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path):
+    from datapug.tui.pending_edits import NewFileReview
+    from tests.omp_test_support import project_app, script_steps, send_chat
+
+    root, sql = lineage_project(tmp_path)
+    path = 'models/new_sources.yml'
+    source = 'version: 2\nsources:\n  - name: landing\n    tables:\n      - name: invoices\n'
+    companion = 'models/report.sql'
+    before = (root / companion).read_text()
+    turn = script_steps([
+        ('write_file', {'path': path, 'content': source, 'create_only': True}),
+        ('write_file', {'path': companion, 'content': before + '\n-- pending\n'}),
+    ])
+    app = project_app(tmp_path, root, turn, auto_accept=False)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        page = app._document_identity
+        await send_chat(app, pilot, 'Add a source and annotate the report')
+        chat = app.ai_panel.chat
+        assert chat is not None and chat.proposal, chat.status_text if chat else ''
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        assert await pilot.click('#lineage-apply-ai')
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index(path)
+        await pilot.press('enter')
+        assert isinstance(app.screen, NewFileReview) and not (root / path).exists()
+        assert 'invoices' in app.export_screenshot(simplify=True)
+        assert await pilot.click(app.screen.query_one('#apply-file', Button))
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == source, chat.status_text
+        assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+        assert any(r.source == 'landing' and r.name == 'invoices' for r in app.lineage.graph.index.resources.values())
+        assert app._document_identity == page and app.editor.text == sql and not app.session.history
+
+
+@async_test
+async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(tmp_path):
+    from datapug.diff_state import DiffMode
+    from tests.omp_test_support import project_app, script_steps, send_chat
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path = 'models/staging/sources.yml'
+    source = (root / path).read_text() + '      - name: invoices\n'
+    model = 'models/staging/stg_orders.sql'
+    turn = script_steps([
+        ('write_file', {'path': path, 'content': source}),
+        ('write_file', {'path': model, 'content': (root / model).read_text() + '-- pending\n'}),
+    ])
+    app = project_app(tmp_path, root, turn)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), model)
+        await send_chat(app, pilot, 'Add raw invoices and annotate staging')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        manager = app.diff_controller.active_manager()
+        assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(path) and manager.is_locked(model)
+        key = next(k for k, r in app.lineage.graph.index.resources.items() if r.source == 'raw' and r.name == 'invoices')
+        app.lineage.menu(key)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('apply-ai-file')
+        await pilot.press('enter')
+        assert 'invoices' in app.export_screenshot(simplify=True)
+        assert await pilot.click('#lineage-diff-apply')
+        await pilot.pause()
+        assert not manager.is_locked(path) and manager.is_locked(model)
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+        assert app._dbt_file['path'] == model and not app.session.history
+        assert (root / path).read_text() == source
+
+
+@async_test
 async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_path, d1_source, d1_harness):
     from math import floor
 

@@ -551,6 +551,7 @@ LineageCodePopup, LineageDiffPopup {
     border: round $accent;
     background: $surface;
 }
+#lineage-diff-mode { max-width: 30%; text-wrap: nowrap; text-overflow: ellipsis; }
 #lineage-diff-tabs {
     height: 1fr;
 }
@@ -762,7 +763,7 @@ CommandPalette.open {
     background: transparent;
 }
 
-#output-controls.has-grip .pane-title {
+#output-controls .pane-title {
     width: auto;
     padding: 0 1;
 }

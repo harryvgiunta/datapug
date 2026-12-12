@@ -29,6 +29,7 @@ from datapug.dbt_run import (
 )
 from datapug.diff_state import DiffMode, file_diff_to_inline_changes
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
+from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
 from .ai import ComposerArea
 from .diff_view import LineageDiffPopup
@@ -41,6 +42,7 @@ from .lineage_dispatch import (
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
 from .query_editor import QueryTextArea
+from .query_toolbar import QueryActions
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -696,6 +698,7 @@ class LineageWorkspace:
             return
         try:
             self.canvas.set_impact_report(report)
+            self.sync_pending_files()
             if report is None and self.diff_popup.display:
                 self.diff_popup.close_popup()
         except Exception:
@@ -768,6 +771,7 @@ class LineageWorkspace:
             self.reset()
         in_graph_edit = self.visible and self.graph_edit and not self.ide.function_mode
         self.canvas.display = self.visible and not self.ide.function_mode
+        self.sync_pending_files()
         split = self.ide.query_one('#dbt-compile-split')
         split.set_class(self.visible and not self.editor_visible, 'lineage-full')
         window = self.ide.query_one('#editor-window')
@@ -906,6 +910,53 @@ class LineageWorkspace:
                 else:
                     self.canvas.focus_view()
 
+    def sync_pending_files(self) -> None:
+        if self.visible:
+            self.canvas.query_one('#lineage-apply-ai').display = bool(self.ide.pending_edits.lineage_paths())
+
+    def review_pending_file(self, path: str = '') -> None:
+        ide = self.ide
+        chat = ide.ai_panel.chat
+        paths = ide.pending_edits.lineage_paths()
+        if not paths or chat is None or ide._modal_open():
+            return
+        proposal = chat.proposal
+
+        def review(selected: str | None) -> None:
+            if (selected in paths and self.visible and self._context == self.context()
+                    and chat is ide.ai_panel.chat and chat.proposal is proposal):
+                ide.pending_edits.open(chat, selected)
+
+        if path or len(paths) == 1:
+            review(path or paths[0])
+        else:
+            anchor = self.canvas.query_one('#lineage-apply-ai', Button)
+            ide.push_screen(QueryActions([Option(Text(p), id=p) for p in paths], anchor), review)
+
+    def finish_file_review(self, saved: bool | None) -> None:
+        if not self.visible:
+            return
+        if saved:
+            self.close_diff_popup()
+            self.close_show()
+        self.sync_pending_files()
+        self.canvas.focus_view()
+
+    def ai_file_diff(self, key: str) -> FileDiff | None:
+        """Only a direct AI edit can authorize acceptance, never a downstream or path fallback."""
+        report = self.impact_report
+        if not self.visible or not self.graph or not report or report.mode != DiffMode.AI_REVIEW:
+            return None
+        impact = report.impact_for(key)
+        if not impact or impact.status not in {NodeDiffStatus.ADDED, NodeDiffStatus.MODIFIED}:
+            return None
+        file = impact.file_diff
+        node = self.graph.nodes.get(key) or self.graph.test_nodes.get(key)
+        if (node is None or not file or file.path != node.path or file.externally_modified
+                or file.binary or not file.hunks):
+            return None
+        return file
+
     def inspect_node_diff(self, key: str = '') -> None:
         """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""
         report = self.impact_report or self.ide.diff_controller.refresh_lineage_impact()
@@ -927,6 +978,7 @@ class LineageWorkspace:
             self.ide._sync_layout()
         popup = self.diff_popup
         popup.show_impact(report, impact)
+        popup.query_one('#lineage-diff-apply').display = self.ai_file_diff(key) is not None
         self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
         popup.focus()
         target_name = impact.name if impact else report.label
@@ -1210,6 +1262,9 @@ class LineageWorkspace:
         return f'ref({args})'
 
     def perform(self, key: str, action: str) -> None:
+        if action == 'apply-ai':
+            self.review_pending_file()
+            return
         if action == 'compare':
             self.ide.diff_controller.open_branch_compare()
             return

@@ -299,12 +299,11 @@ class OutputControls(Horizontal):
             for button in actions.query(Button):
                 if button.display:
                     buttons += len(str(button.label)) + 1
-        title_width = 23 if title._started is not None else len(str(title.content)) + 2
-        show = self.size.width >= buttons + title_width + 3
-        self.set_class(show, "has-grip")
-        grip.display = show
-        if show:
-            title.refresh(layout=True)
+        # Keep a drag target even when both sidebars leave only a few cells.
+        available = self.size.width - buttons
+        grip.display = available > 1
+        title.display = available >= 8
+        title.styles.max_width = max(0, available - 4)  # three grip cells and its margin
 
 
 class OutputSlot(Vertical):
@@ -649,6 +648,13 @@ class DataPugApp(App):
                 self.screen.suppress_click()
                 if self._workspace_ready and not self._closing:
                     self.active_sql_editor().dismiss_feedback_hover()
+            elif event.button == 1:
+                # A terminal can deliver the entire drag in one read. Capture before
+                # Textual queues MouseDown on the title/grip, or the move and release
+                # will already have been routed to the editor or grid underneath.
+                target = self.screen.get_focusable_widget_at(*event.screen_offset)
+                if isinstance(target, PaneSplitter) and target.can_drag:
+                    target.capture_mouse()
         await super().on_event(event)
 
     # -- layout -------------------------------------------------------------
@@ -778,7 +784,7 @@ class DataPugApp(App):
                     yield Static("", id="dbt-destination", markup=False)
                     yield Static("", id="alias-origin", markup=False)
                     yield CursorPosition("", id="cursor-position", markup=False)
-                with PaneSplitter("#editor-slot", "height", "editor", min_size=8,
+                with PaneSplitter("#editor-slot", "height", "editor", min_size=6,
                                   min_remaining=5,
                                   can_reveal_pane=self.workspace_layout.can_split_output,
                                   reveal_pane=self.workspace_layout.reveal_editor_for_resize,
@@ -786,7 +792,9 @@ class DataPugApp(App):
                                   id="editor-splitter"):
                     with OutputControls(id="output-controls", classes="pane-controls"):
                         yield ActivityOutput("Output", classes="pane-title")
-                        yield Static("", id="output-splitter-grip", classes="splitter-grip")
+                        grip = Static("", id="output-splitter-grip", classes="splitter-grip")
+                        grip.tooltip = "Drag up or down to resize results"
+                        yield grip
                         with Horizontal(id="results-actions"):
                             yield Button("Copy", id="results-copy", compact=True,
                                          tooltip=binding_tooltip(ResultsTable.BINDINGS, "copy_selection", context="Results table focused"))

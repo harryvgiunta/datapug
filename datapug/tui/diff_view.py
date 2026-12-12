@@ -827,6 +827,8 @@ class LineageDiffPopup(Vertical, can_focus=True):
 
         with FloatingHeader("#lineage-diff-popup", id="lineage-diff-header", classes="lineage-floating-header"):
             yield Static("", id="lineage-diff-title", classes="lineage-floating-title", markup=False)
+            yield Button("Apply file", id="lineage-diff-apply", variant="success", compact=True,
+                         tooltip="Accept all AI edits in this file only and unlock it for editing")
             yield Static("", id="lineage-diff-mode", classes="lineage-floating-badge", markup=False)
             yield Button("dbt Build", id="lineage-diff-build", variant="primary", compact=True,
                          tooltip="Generate dbt build --select command")
@@ -961,6 +963,22 @@ class LineageDiffPopup(Vertical, can_focus=True):
         tabs = self.query_one("#lineage-diff-tabs", TabbedContent)
         tabs.active = focus_tab
         self.display = True
+
+    @on(Button.Pressed, "#lineage-diff-apply")
+    def _apply_file(self, event: Button.Pressed) -> None:
+        event.stop()
+        ide = cast("DataPugApp", self.app)
+        renderer = self.query_one(UnifiedDiffRenderer)
+        reviewed = renderer.file_diff
+        if (not event.button.is_on_screen or ide._modal_open() or not ide.lineage.current
+                or renderer.mode != DiffMode.AI_REVIEW or reviewed is None
+                or ide.lineage.ai_file_diff(self.node_key) != reviewed):
+            ide._set_status("AI review changed. Reopen the file diff in Lineage.")
+            return
+        if ide.session.busy or ide.runs.busy:
+            ide._set_status("Wait for the current operation to finish before applying AI edits.")
+            return
+        ide.diff_controller.handle_bar_action("accept-file", reviewed=reviewed)
 
     @staticmethod
     def _add_column_row(table: DataTable, label: str, col: ColumnDiff) -> None:
@@ -1714,10 +1732,10 @@ class DiffController:
             ide.dbt_authoring.invalidate()
             ide.git_badge.request_status()
 
-    def handle_bar_action(self, action: str) -> None:
+    def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
-        path = self.current_path()
+        path = reviewed.path if reviewed else self.current_path()
         if mgr is None or not home:
             return
         fdiff = mgr.file_diff(path) if path else None
@@ -1734,6 +1752,15 @@ class DiffController:
             if action == "accept-hunk" and path:
                 tr = mgr.accept_hunk(path, idx)
                 self._git_diff_dismissed.discard(str(mgr.workspace))
+                self.ide._set_status(tr.message)
+            elif action == "accept-file" and reviewed is not None:
+                if (mgr.mode != DiffMode.AI_REVIEW or fdiff != reviewed
+                        or mgr.shadow.diff_ai_review(path) != [reviewed]):
+                    raise ShadowGitError("AI review changed on disk. Refresh before accepting this file.")
+                tr = mgr.accept_file(path)
+                self._git_diff_dismissed.discard(str(mgr.workspace))
+                self.ide.lineage.close_diff_popup()
+                self.ide.lineage.close_show()
                 self.ide._set_status(tr.message)
             elif action == "accept-all":
                 tr = mgr.accept_all()

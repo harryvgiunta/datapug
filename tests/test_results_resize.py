@@ -75,6 +75,53 @@ async def test_small_data_results_window_resizes_by_grip_drag_and_keyboard(parqu
 
 
 @async_test
+async def test_terminal_batched_drag_keeps_release_and_selection(parquet_source, tmp_path):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
+    async with app.run_test(size=(135, 43)) as pilot:
+        app.editor.load_text("SELECT id FROM data ORDER BY id")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        table = app.query_one(ResultsTable)
+        table.focus()
+        await pilot.press("shift+space", "shift+down")
+        assert table.selected_rows == {0, 1}
+        output = app.query_one("#output-slot")
+        initial = output.region.height
+        for selector, delta in (("#output-splitter-grip", -4), ("#output-controls .pane-title", 4)):
+            x, y = app.query_one(selector).region.center
+            # Unlike Pilot.mouse_down, terminal input need not yield between events.
+            for kind, dy in ((events.MouseDown, 0), (events.MouseMove, delta), (events.MouseUp, delta)):
+                app.post_message(kind(None, x, y + dy, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            initial -= delta
+            assert output.region.height == initial
+            assert app.mouse_captured is None
+            assert app.session.pane_sizes["editor"] == app.query_one("#editor-slot").region.height
+        assert table.selected_rows == {0, 1}
+
+
+@pytest.mark.parametrize("width", [80, 120])
+@async_test
+async def test_short_terminal_can_still_adjust_results(parquet_source, tmp_path, width):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
+    async with app.run_test(size=(width, 18)) as pilot:
+        app.editor.load_text("SELECT 123 AS tiny")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        table = app.query_one(ResultsTable)
+        table.focus()
+        await pilot.pause()
+        output = app.query_one("#output-slot")
+        if not app.query_one("#editor-slot").display:
+            await pilot.press("alt+down")
+        await pilot.press("alt+shift+down")
+        before = output.region.height
+        await pilot.press("alt+up")
+        assert output.region.height == before + 1
+        assert app.editor.is_on_screen and "123" in app.export_screenshot(simplify=True)
+
+
+@async_test
 async def test_pinned_and_auxiliary_result_tabs_resize_with_small_data(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
     app = DataPugApp(session)
