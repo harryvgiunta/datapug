@@ -10,6 +10,7 @@ Computes four independent, non-blocking status signals purely from cached in-mem
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,15 +21,18 @@ from datapug.dbt_files import file_revision
 from datapug.diff_state import DiffMode
 from datapug.lineage_diff import NodeDiffStatus
 from datapug.sql import relation_parts
+from datapug.yaml_review import EntryKey, changed_entries
 
 if TYPE_CHECKING:
     from datapug.dbt_index import DbtIndex, DbtResource
+    from datapug.line_patch import LinePatch
     from .app import DataPugApp
 
 _PASSED_NODE_STATUSES = frozenset({"success", "pass", "warn", "partial success"})
 _MODEL_RESOURCE_KINDS = frozenset({"model", "seed", "snapshot"})
 _SCHEMA_RESOURCE_KINDS = frozenset({"model", "seed", "snapshot", "source"})
 _MODEL_FILE_SUFFIXES = frozenset({".sql", ".py", ".csv"})
+_YAML_SUFFIXES = (".yml", ".yaml")
 
 _STATUS_SYMBOLS = {
     "added": "+",
@@ -71,6 +75,12 @@ _FRESHNESS_TOKENS = {
 
 def _norm_path(path: str) -> str:
     return path.replace("\\", "/").lstrip("./").strip()
+
+
+@lru_cache(maxsize=32)
+def staged_yaml_entries(patch: LinePatch) -> frozenset[EntryKey]:
+    """A partial apply replaces the immutable patch, invalidating this identity lookup."""
+    return changed_entries(patch.before, patch.after)
 
 
 def _resolved_str(path: str) -> str:
@@ -441,7 +451,10 @@ class WorkspaceModelBadges:
             run_status = "fail"
         elif not run_status and upstream_failed:
             run_status = "upstream_fail"
-        ai_pending = key in self.ai_node_keys or (bool(norm) and norm in self.ai_paths)
+        # A pending YAML file need not contain any reviewable edit to this node.
+        ai_pending = key in self.ai_node_keys or (
+            bool(norm) and norm in self.ai_paths and not norm.lower().endswith(_YAML_SUFFIXES)
+        )
         git_status = self.git_node_status.get(key, "") or (self.git_path_status.get(norm, "") if norm else "")
         branch_status = self.branch_node_status.get(key, "") or (self.branch_path_status.get(norm, "") if norm else "")
         freshness_status, freshness_reason = "", ""
@@ -687,6 +700,21 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
     # 2. Pending AI review edits: pre-Apply chat proposals + post-Apply shadow-git AI_REVIEW locks.
     ai_paths: set[str] = set()
     ai_node_keys: set[str] = set()
+
+    def mark_yaml_entries(path: str, entries: frozenset[EntryKey]) -> None:
+        # for_path includes models documented in this YAML as well as YAML-native nodes.
+        if index is not None and entries:
+            ai_node_keys.update(
+                res.key for res in index.for_path(path) if (res.kind, res.source, res.name) in entries
+            )
+
+    def mark_patch(path: str, patch: LinePatch) -> None:
+        if patch.hunks:
+            rel = _norm_path(path)
+            ai_paths.add(rel)
+            if index is not None and rel.lower().endswith(_YAML_SUFFIXES):
+                mark_yaml_entries(rel, staged_yaml_entries(patch))
+
     for chat in ide.ai_chats.chats.values():
         if (
             chat.closed
@@ -707,17 +735,20 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         # The proposal is the immutable original turn. A file can already be
         # published and accepted while its companions still await Apply.
         if proposal.dbt_drafts:
-            ai_paths.update(_norm_path(path) for path, patch in chat.file_patches().items() if path and patch.hunks)
+            for path, patch in chat.file_patches().items():
+                if path:
+                    mark_patch(path, patch)
         if proposal.dbt_move is not None:
             for moved_path in (proposal.dbt_move.source, proposal.dbt_move.destination):
                 if moved_path:
                     ai_paths.add(_norm_path(moved_path))
-        if chat.target is not None and chat.target.dbt_file and (
-            proposal.queries or (proposal.dbt_document is not None and None in chat.file_patches())
-        ):
+        if chat.target is not None and chat.target.dbt_file and (proposal.queries or proposal.dbt_document is not None):
             link_home, link_path, _ = chat.target.dbt_file
             if _resolved_str(link_home) == resolved_home and link_path:
-                ai_paths.add(_norm_path(link_path))
+                if proposal.queries:
+                    ai_paths.add(_norm_path(link_path))
+                elif (page_patch := chat.file_patches().get(None)) is not None:
+                    mark_patch(link_path, page_patch)
 
     mgr = ide.diff_controller.cached_manager(home)
     report = ide.diff_controller.impact_report
@@ -725,7 +756,13 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         for locked in mgr.locked_ai_paths():
             ai_paths.add(_norm_path(locked))
     if mgr is not None and mgr.mode == DiffMode.AI_REVIEW and report is not None and report.mode == DiffMode.AI_REVIEW:
+        for path, entries in report.ai_yaml_entries.items():
+            mark_yaml_entries(_norm_path(path), entries)
         for key, impact in report.node_impacts.items():
+            # Keep direct SQL and properties-only model impacts, but not shared
+            # YAML impacts (e.g. a source-level edit affecting all its tables).
+            if impact.path.lower().endswith(_YAML_SUFFIXES):
+                continue
             if impact.status in {NodeDiffStatus.ADDED, NodeDiffStatus.MODIFIED, NodeDiffStatus.DELETED}:
                 ai_node_keys.add(key)
                 if impact.path:

@@ -95,6 +95,39 @@ def test_shadow_git_never_touches_real_git_state(tmp_path):
     assert sg.ai_base_commit() is None
 
 
+@pytest.mark.parametrize('new_file', [True, False])
+def test_accept_yaml_entry_inside_one_hunk_and_revert_the_rest(tmp_path, new_file):
+    repo = _init_repo(tmp_path / 'repo')
+    _run_git(repo, 'commit', '--allow-empty', '-m', 'initial')
+    path = 'sources.yml'
+    header = '\ufeffversion: 2\r\nsources:\r\n  - name: raw\r\n    tables:\r\n'
+    if not new_file:
+        header += '      - name: existing  # human edit\r\n'
+        (repo / path).write_bytes(header.encode())
+    state = DiffStateManager(repo, cache_dir=tmp_path / 'cache')
+    state.begin_ai_turn([path])
+    t1, t2 = '      - name: t1\r\n', '      - name: t2\r\n'
+    target = (header + t1 + t2).encode()
+    (repo / path).write_bytes(target)
+    reviewed = state.finish_ai_turn([path])[path]
+    assert len(reviewed.hunks) == 1
+    real = _snapshot_real_git(repo)
+    change = state.accept_file(path, reviewed=reviewed, entry=('source', 'raw', 't2'))
+    assert not change.unlocked and state.is_locked(path) and state.mode == DiffMode.AI_REVIEW
+    assert (repo / path).read_bytes() == target and _snapshot_real_git(repo) == real
+    assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    with pytest.raises(ShadowGitError):
+        state.accept_file(path, reviewed=reviewed, entry=('source', 'raw', 't1'))
+    remaining = state.file_diff(path)
+    (repo / path).write_bytes(target + b'# external edit\r\n')
+    with pytest.raises(ShadowGitError):
+        state.accept_file(path, reviewed=remaining, entry=('source', 'raw', 't1'))
+    assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    (repo / path).write_bytes(target)
+    state.revert_all()
+    assert (repo / path).read_bytes() == (header + t2).encode()
+
+
 def test_accept_and_revert_individual_hunks_and_new_deleted_files(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     cache = tmp_path / "cache"

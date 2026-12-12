@@ -56,6 +56,7 @@ from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run_status import RunFixRequest, run_fix_prompt, run_fix_title
 from datapug.line_patch import LineHunk, LinePatch, editor_replacement
 from datapug.sql import FnDef, format_parameters
+from datapug.yaml_review import EntryKey, apply_entry
 from .chat_dbt_action import ChatDbtAction
 from .editing import DraftTextArea
 from .pending_edits import PendingEdits, ReviewButton
@@ -1974,6 +1975,7 @@ class AIChats:
         patch: LinePatch | None = None,
         hunk: LineHunk | None = None,
         lineage_key: str | None = None,
+        entry: EntryKey | None = None,
     ) -> bool:
         if (
             self.closing
@@ -1989,6 +1991,8 @@ class AIChats:
             return False
         self._sync_reconnected_source(chat)
         proposal, target, context = chat.proposal, chat.target, chat.context
+        if entry is not None and (lineage_key is None or not path or not path.lower().endswith(('.yaml', '.yml'))):
+            return False
         if patch is None:
             if hunk is not None or path is not None or lineage_key is not None:
                 return False
@@ -2010,7 +2014,7 @@ class AIChats:
             return False
         if patch is not None:
             if (chat.source_key != self.session.source_key()
-                    or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key)):
+                    or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key, entry=entry)):
                 return False
         elif not self._foreground(chat, panel):
             return False
@@ -2038,7 +2042,16 @@ class AIChats:
         saves_function = chat.saves_function
         source_key = chat.source_key or self.session.source_key(chat.target.source_id)
         dbt = proposal.kind == "dbt"
-        remaining = patch.accept(hunk) if patch is not None and hunk is not None else None
+        if entry is not None:
+            assert patch is not None
+            try:
+                selected = apply_entry(patch.before, patch.after, entry)
+            except DbtError as exc:
+                chat.status_text = str(exc)
+                return False
+            remaining = LinePatch.between(selected, patch.after)
+        else:
+            remaining = patch.accept(hunk) if patch is not None and hunk is not None else None
         text = remaining.before if remaining is not None else patch.after if patch is not None else None
         publication = proposal
         if dbt and patch is not None:
@@ -3105,9 +3118,9 @@ class AIPanel(Vertical):
             self.review.open(self.chat, event.option.id)
 
     def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch, *,
-                              lineage_key: str | None = None) -> bool:
+                              lineage_key: str | None = None, entry: EntryKey | None = None) -> bool:
         if lineage_key is not None:
-            return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch))
+            return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch, entry))
         return self.review is not None and self.review.displayed(chat, path, patch)
 
     def apply_file(self, proposal: AIProposal, target: AITarget):

@@ -33,9 +33,10 @@ from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 from datapug.lineage_positions import LineagePositions
 from datapug.shadow_git import FileDiff
+from datapug.yaml_review import EntryKey
 from .lineage_details import GraphInspector
 from .lineage_explore import FILTERS, Neighborhood, matching_nodes
-from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
+from .model_badges import EMPTY_BADGES, WorkspaceModelBadges, staged_yaml_entries
 from .pending_edits import ReviewButton
 
 
@@ -650,10 +651,10 @@ class DagView(ScrollView, can_focus=True):
             key, _, action = self._hit_detail(event.x, event.y)
             if action:
                 if action == 'apply' and self.canvas.graph:
-                    path = self.canvas.graph.node(key).path
-                    review = self.canvas.file_review(key, path)
-                    if review is not None:
-                        self._pressed_apply = LineageCanvas.ApplyRequested({path: review}, key)
+                    target = self.canvas.file_review(key, self.canvas.graph.node(key).path)
+                    if target is not None:
+                        path, review, entry = target
+                        self._pressed_apply = LineageCanvas.ApplyRequested({path: review}, key, entry)
                 self._drag = None
                 self._drag_node = ''
                 self._dragged = False
@@ -687,7 +688,12 @@ class DagView(ScrollView, can_focus=True):
                 self.tooltip = Content(f'{verb} direct {action} dependencies of {node.display_name}')
                 return
             if action == 'apply':
-                self.tooltip = Content(f'Apply AI changes to {node.path} only · Double-click the card to review')
+                target = self.canvas.file_review(key, node.path)
+                if target is not None:
+                    path, _, entry = target
+                    label = '.'.join(filter(None, entry[1:])) if entry else path
+                    detail = path if entry else 'Double-click the card to review'
+                    self.tooltip = Content(f'Apply AI changes to {label} only · {detail}')
                 return
             if action == 'menu':
                 self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
@@ -1364,9 +1370,10 @@ class LineageCanvas(Vertical):
     class ApplyRequested(Message):
         """Bind a card press or toolbar choice to the exact edits offered."""
 
-        def __init__(self, files: Mapping[str, LinePatch | FileDiff], key: str = '') -> None:
+        def __init__(self, files: Mapping[str, LinePatch | FileDiff], key: str = '',
+                     entry: EntryKey | None = None) -> None:
             super().__init__()
-            self.files, self.key = files, key
+            self.files, self.key, self.entry = files, key, entry
 
     class ActionRequested(Message):
         def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None) -> None:
@@ -1406,6 +1413,7 @@ class LineageCanvas(Vertical):
         self._selector_navigated = False
         self.impact_report: LineageImpactReport | None = None
         self.apply_ai = _ApplyAIButton('Apply AI…', id='lineage-apply-ai', variant='success', compact=True)
+        self.yaml_entries: dict[str, frozenset[EntryKey]] = {}
         self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
         self._badges_revision = 0
         self.multi_selected: set[str] = set()
@@ -1534,10 +1542,30 @@ class LineageCanvas(Vertical):
             self.view.invalidate()
         self._sync_controls()
 
-    def file_review(self, key: str, path: str) -> LinePatch | FileDiff | None:
-        if self.apply_ai.patch and path in self.apply_ai.patch:
-            return self.apply_ai.patch[path]
-        return self.impact_report.ai_file_diff(key, path) if self.impact_report else None
+    def file_review(self, key: str, path: str) -> tuple[str, LinePatch | FileDiff, EntryKey | None] | None:
+        """A card owns its authored file or a specific YAML declaration, never a sibling's edits."""
+        patches, report = self.apply_ai.patch, self.impact_report
+        if not path or not (patches or report):
+            return None
+        yaml_file = path.lower().endswith(('.yml', '.yaml'))
+        if not yaml_file:
+            if patches and path in patches:
+                return path, patches[path], None
+            if report and (diff := report.ai_file_diff(key, path)):
+                return path, diff, None
+            if not self.yaml_entries and not (report and report.ai_yaml_entries):
+                return None
+        resource = self.graph.index.resources.get(key) if self.graph else None
+        if not resource:
+            return None
+        if not yaml_file:
+            path = resource.properties_path
+        entry = (resource.kind, resource.source, resource.name)
+        if patches and entry in self.yaml_entries.get(path, ()):
+            return path, patches[path], entry
+        if report and entry in report.ai_yaml_entries.get(path, ()):
+            return path, report.file_diffs[path], entry
+        return None
 
     def has_file_review(self, key: str, path: str) -> bool:
         return self.file_review(key, path) is not None
@@ -1546,8 +1574,13 @@ class LineageCanvas(Vertical):
         if files != self.apply_ai.patch:
             self.apply_ai.patch = files
             self.apply_ai.display = bool(files)
-            self.apply_ai.tooltip = (f'Apply AI changes to {next(iter(files))}' if len(files) == 1 else
-                                     'Choose a proposed dbt file to apply')
+            self.yaml_entries = {p: staged_yaml_entries(patch) for p, patch in files.items()
+                                 if p.lower().endswith(('.yml', '.yaml'))}
+            single = next(iter(files)) if len(files) == 1 else ''
+            entries = self.yaml_entries.get(single)
+            self.apply_ai.label = 'Apply File' if single and not entries else 'Apply AI…'
+            self.apply_ai.tooltip = (f'Apply the entire file: {single}' if single and not entries else
+                                     'Apply a proposed dbt file or a single YAML entry')
             self._statuses_changed()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:
@@ -1781,7 +1814,7 @@ class LineageCanvas(Vertical):
             if selected is None:
                 selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
             selected = matching_nodes(self.graph, selected, self.filters, self.model_badges,
-                                      self.impact_report, self.apply_ai.patch or ())
+                                      self.impact_report, self.has_file_review)
         traced = {key for key, _ in self.trace.columns} if self.trace else set()
         self.visible_keys = frozenset(selected | self._revealed | traced)
         if self.focused_key not in self.visible_keys:

@@ -935,6 +935,96 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         assert app._document_identity == page and app.editor.text == sql and not app.session.history
 
 
+@pytest.mark.parametrize('published', [False, True])
+@async_test
+async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
+    from datapug.shadow_git import AI_BASE_REF
+    from tests.omp_test_support import project_app, script_steps, send_chat
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path, model = 'models/staging/sources.yml', 'models/staging/stg_orders.sql'
+    header = (root / path).read_text()
+    first, second = '      - name: t1\n', '      - name: t2\n'
+    put(root, path, header if published else header + first + second)
+    t1 = first if published else first + '        description: First table\n'
+    t2 = second if published else second + '        description: Second table\n'
+    target = header + t1 + t2
+    turn = script_steps([('write_file', {'path': path, 'content': target})])
+    app = project_app(tmp_path, root, turn, auto_accept=published)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), model)
+        await send_chat(app, pilot, 'Update both source tables')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+
+        def raw_keys():
+            return {r.name: k for k, r in canvas.graph.index.resources.items() if r.source == 'raw'}
+
+        keys = raw_keys()
+        manager = app.diff_controller.active_manager()
+        if published:
+            assert len(manager.file_diff(path).hunks) == 1
+        assert not canvas.has_file_review(keys['orders'], path)
+        for name in ('t1', 't2'):
+            key = keys[name]
+            canvas.focus_node(key)
+            if key not in canvas.effective_expanded:
+                await pilot.press('c')
+            await pilot.pause()
+            button = _card_label(canvas, key, '[Apply]')
+            assert button is not None and await pilot.click('#lineage-dag', offset=button)
+            await feedback_ready(app, pilot)
+            # Publishing t1's description moves t2 down a row, changing its indexed graph key.
+            keys = raw_keys()
+            key = keys[name]
+            assert not app.lineage.code_popup.display and not app._modal_open() and canvas.view.has_focus
+            assert not canvas.has_file_review(key, path) and not canvas.model_badges.for_node(key).ai_pending
+            if name == 't1':
+                assert canvas.has_file_review(keys['t2'], path) and canvas.model_badges.for_node(keys['t2']).ai_pending
+                canvas.toggle_filter('ai')
+                assert canvas.visible_keys.intersection(keys.values()) == {keys['t2']}
+                canvas.toggle_filter('clear')
+                if published:
+                    assert manager.is_locked(path) and (root / path).read_text() == target
+                    assert manager.shadow.show_ref_file(AI_BASE_REF, path) == header + t1
+                else:
+                    remaining = app.ai_panel.chat.file_patches()[path]
+                    assert remaining.before == (root / path).read_text() == header + t1 + second
+                    assert remaining.after == target
+        assert not manager.is_locked(path) and (root / path).read_text() == target
+        assert app._dbt_file['path'] == model and not app.session.history
+
+
+@async_test
+async def test_unpublished_yaml_tables_can_be_chosen_individually_without_cards(tmp_path):
+    from tests.omp_test_support import project_app, script_steps, send_chat
+
+    root, _ = lineage_project(tmp_path)
+    path = 'models/new_sources.yml'
+    header = 'version: 2\nsources:\n  - name: landing\n    tables:\n'
+    t1, t2 = '      - name: t1\n', '      - name: t2\n'
+    turn = script_steps([('write_file', {'path': path, 'content': header + t1 + t2, 'create_only': True})])
+    app = project_app(tmp_path, root, turn, auto_accept=False)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), 'models/report.sql')
+        await send_chat(app, pilot, 'Add t1 and t2')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        assert await pilot.click('#lineage-apply-ai')
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = next(i for i, option in enumerate(menu.options) if 'landing.t2' in str(option.prompt))
+        await pilot.press('enter')
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == header + t2
+        assert app.ai_panel.chat.file_patches()[path].after == header + t1 + t2
+        assert await pilot.click('#lineage-apply-ai')
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == header + t1 + t2 and not app.ai_panel.chat.file_patches()
+        assert not app.lineage.code_popup.display and not app._modal_open()
+
+
 @async_test
 async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(tmp_path):
     from datapug.diff_state import DiffMode

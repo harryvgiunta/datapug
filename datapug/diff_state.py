@@ -22,6 +22,7 @@ from datapug.shadow_git import (
     _normalize_rel_path,
     build_text_file_diff,
 )
+from datapug.yaml_review import EntryKey, apply_entry
 
 
 class DiffMode(str, Enum):
@@ -565,14 +566,21 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def accept_file(self, path: str) -> DiffTransition:
+    def accept_file(self, path: str, *, reviewed: FileDiff | None = None, entry: EntryKey | None = None) -> DiffTransition:
         with self._op_lock:
             with self._lock:
                 if self.mode != DiffMode.AI_REVIEW:
                     raise ShadowGitError("Accept File is only available during AI Review.")
             norm = _normalize_rel_path(path)
-            self.shadow.accept_file(norm)
-            self._publish_ai_partial_unlock(norm)
+            if entry is not None:
+                if (reviewed is None or reviewed.path != norm or self.file_diff(norm) != reviewed
+                        or not norm.lower().endswith(('.yml', '.yaml'))):
+                    raise ShadowGitError('The selected YAML review is no longer current.')
+                unlocked = self.shadow.accept_partial(reviewed, lambda old, new: apply_entry(old, new, entry))
+            else:
+                unlocked = self.shadow.accept_file(norm)
+            if unlocked:
+                self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
                 self._publish_git_diff_ownership()
@@ -584,11 +592,13 @@ class DiffStateManager:
                 f"Accepted {norm} — AI Review complete, now showing Git Diff."
                 if transitioned
                 else f"Accepted {norm} — file unlocked for editing."
+                if unlocked or entry is None
+                else f"Accepted {entry[2]} in {norm} — other edits still await review."
             )
             return DiffTransition(
                 mode=new_mode,
                 path=norm,
-                unlocked=True,
+                unlocked=unlocked or transitioned,
                 transitioned_to_git_diff=transitioned,
                 file_diff=current_diff,
                 message=self._with_overlay_note(msg, overlay_error),

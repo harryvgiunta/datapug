@@ -91,9 +91,11 @@ Menus, completion, and Find close before the floating editor does. Your draft st
 
 ## Apply AI changes without leaving Lineage
 
-Cards with pending AI edits show **[AI]** when collapsed and **[Apply]** when their columns are expanded. Click **[Apply]** to apply the edits to that file immediately. For a new source without a card, use **Apply AI…** on the graph toolbar. If several files are pending, choosing one applies it.
+Cards with pending AI edits show **[AI]** when collapsed and **[Apply]** when expanded. Click **[Apply]** to apply just that resource. In a shared YAML file, applying `raw.t1` leaves `raw.t2` pending even when the two tables were added together. Changes to a model's own SQL take priority over its YAML documentation.
 
-To preview first, double-click the card or choose **Show**. From there, choose **Apply** to proceed or **Escape** to leave the edits pending. Applying writes the proposed edits or, if the assistant already wrote the file, accepts the changes and unlocks it. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
+For proposed tables without cards, use **Apply AI…** on the graph toolbar and choose the entry. **Apply File** explicitly applies all remaining edits in that file. Use it for shared settings or YAML that cannot be separated safely.
+
+Double-click a card or choose **Show** to preview the file. **Escape** leaves the edits pending. Applying a proposal writes the selected changes. If the assistant already wrote the file, applying accepts those changes without rewriting it. The file stays locked while other written edits await review. Other files and your current editor page stay in place.
 
 ## Follow a column
 

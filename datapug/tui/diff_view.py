@@ -45,6 +45,7 @@ from datapug.shadow_git import (
     ShadowGitError,
     initialize_git_repository,
 )
+from datapug.yaml_review import EntryKey
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -1730,7 +1731,8 @@ class DiffController:
             ide.dbt_authoring.invalidate()
             ide.git_badge.request_status()
 
-    def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None) -> None:
+    def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None,
+                          entry: EntryKey | None = None) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
         path = reviewed.path if reviewed else self.current_path()
@@ -1753,9 +1755,9 @@ class DiffController:
                 self.ide._set_status(tr.message)
             elif action == "accept-file" and reviewed is not None:
                 if (mgr.mode != DiffMode.AI_REVIEW or fdiff != reviewed
-                        or mgr.shadow.diff_ai_review(path) != [reviewed]):
+                        or (entry is None and mgr.shadow.diff_ai_review(path) != [reviewed])):
                     raise ShadowGitError("AI review changed on disk. Refresh before accepting this file.")
-                tr = mgr.accept_file(path)
+                tr = mgr.accept_file(path, reviewed=reviewed, entry=entry)
                 self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide.lineage.close_diff_popup()
                 self.ide.lineage.close_show()

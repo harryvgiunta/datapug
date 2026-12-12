@@ -34,6 +34,7 @@ from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
 from datapug.lineage_positions import LineagePositions
 from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
+from datapug.yaml_review import EntryKey
 from .ai import ComposerArea
 from .diff_view import LineageDiffPopup
 from .editing import DraftTextArea
@@ -202,6 +203,7 @@ class LineageCodePopup(Vertical):
             self.viewer.load_text(patch.before)
         self.viewer.set_pending_patch(patch)
         self.apply_button.patch = review
+        self.apply_button.label = 'Apply File' if self.viewer.file_format == 'yaml' else 'Apply'
         self.apply_button.display = review is not None
         self.apply_button.tooltip = ('Write the proposed edits to this file only' if patch else
                                      'Accept the AI edits in this file only and unlock it for editing')
@@ -989,30 +991,57 @@ class LineageWorkspace:
     def apply_pending_file(self, request: LineageCanvas.ApplyRequested) -> None:
         ide, files, key = self.ide, request.files, request.key
 
-        def apply(path: str | None) -> None:
-            if path is None or path not in files:
+        def apply(path: str, entry: EntryKey | None) -> None:
+            if path not in files:
                 return
             review = files[path]
             if isinstance(review, FileDiff):
-                if self.can_apply_direct(key, path, review):
-                    ide.diff_controller.handle_bar_action('accept-file', reviewed=review)
+                if self.can_apply_direct(key, path, review, entry):
+                    ide.diff_controller.handle_bar_action('accept-file', reviewed=review, entry=entry)
                 return
             chat = ide.ai_panel.chat
             if not chat or chat.file_patches().get(path) is not review:
                 return
             prior_status = chat.status_text
-            ok = ide.ai_chats.apply(chat, ide.ai_panel, path=path, patch=review, lineage_key=key)
+            ok = ide.ai_chats.apply(chat, ide.ai_panel, path=path, patch=review, lineage_key=key, entry=entry)
             ide.pending_edits.sync()
             if ok:
+                # Publication starts AI Review. A card already approved this entry, not the entire file.
+                if entry is not None:
+                    mgr = ide.diff_controller.cached_manager()
+                    if mgr and mgr.mode == DiffMode.AI_REVIEW and (written := mgr.file_diff(path)):
+                        ide.diff_controller.handle_bar_action('accept-file', reviewed=written, entry=entry)
                 self.close_show()
                 self.canvas.focus_view()
             elif chat.status_text != prior_status:
                 ide._set_status(chat.status_text)
 
-        if len(files) == 1:
-            apply(next(iter(files)))
-        elif self._can_apply(key) and files is self.canvas.apply_ai.patch:
-            ide.push_screen(QueryActions([Option(Text(p), id=p) for p in files], self.canvas.apply_ai), apply)
+        if key:
+            apply(next(iter(files)), request.entry)
+            return
+        if not self._can_apply(key) or not files or files is not self.canvas.apply_ai.patch:
+            return
+        # New source tables have no cards until publication. Offer the same isolation here.
+        options: list[Option] = []
+        choices: dict[str, tuple[str, EntryKey | None]] = {}
+        for path in files:
+            entries = self.canvas.yaml_entries.get(path, ())
+            if len(files) == 1 and len(entries) <= 1:
+                apply(path, next(iter(entries), None))
+                return
+            for entry in sorted(entries):
+                token = f':entry:{len(choices)}'
+                label = '.'.join(filter(None, entry[1:]))
+                options.append(Option(Text(f'{entry[0]} {label} · {path}'), id=token))
+                choices[token] = (path, entry)
+            options.append(Option(Text(f'Apply File · {path}'), id=path))
+            choices[path] = (path, None)
+
+        def selected(token: str | None) -> None:
+            if token is not None and token in choices and files is self.canvas.apply_ai.patch:
+                apply(*choices[token])
+
+        ide.push_screen(QueryActions(options, self.canvas.apply_ai), selected)
 
     def _can_apply(self, key: str) -> bool:
         ide = self.ide
@@ -1024,21 +1053,24 @@ class LineageWorkspace:
             return False
         return True
 
-    def can_apply_direct(self, key: str, path: str, review: LinePatch | FileDiff) -> bool:
+    def can_apply_direct(self, key: str, path: str, review: LinePatch | FileDiff, entry: EntryKey | None) -> bool:
         if not self._can_apply(key):
             return False
         canvas = self.canvas
         if key:
             if (canvas.graph is not self.graph or not canvas.view.is_on_screen or key not in canvas.visible_keys
-                    or key not in canvas.effective_expanded or not self.graph or self.graph.node(key).path != path):
+                    or key not in canvas.effective_expanded or not self.graph):
                 return False
-        elif not canvas.apply_ai.is_on_screen:
-            return False
-        if canvas.file_review(key, path) is not review:
+            target = canvas.file_review(key, self.graph.node(key).path)
+            if not target or target[0] != path or target[1] is not review or target[2] != entry:
+                return False
+        elif (not canvas.apply_ai.is_on_screen or not canvas.apply_ai.patch
+              or canvas.apply_ai.patch.get(path) is not review
+              or (entry is not None and entry not in canvas.yaml_entries.get(path, ()))):
             return False
         if self.graph_edit and not self.ide._finish_yaml_edit():
             return False
-        current = self._file_for_review(path, key)
+        current = self._file_for_review(path, key, published=review if isinstance(review, FileDiff) else None)
         if current is None:
             return False
         if current[2] != review:
@@ -1063,6 +1095,9 @@ class LineageWorkspace:
         if not self.visible or not self.graph or not self.impact_report:
             return None
         node = self.graph.nodes.get(key) or self.graph.test_nodes.get(key)
+        if node and node.path in self.impact_report.ai_yaml_entries:
+            # Show is a file preview; its explicitly labelled Apply File also handles shared configuration.
+            return self.impact_report.file_diffs.get(node.path)
         return self.impact_report.ai_file_diff(key, node.path) if node else None
 
     def inspect_node_diff(self, key: str = '') -> None:
@@ -1312,16 +1347,19 @@ class LineageWorkspace:
             return
         self.show_file(node.path, key=key)
 
-    def _file_for_review(self, path: str, key: str) -> tuple[str, FileDiff | None, LinePatch | FileDiff | None] | None:
+    def _file_for_review(
+        self, path: str, key: str, *, published: FileDiff | None = None,
+    ) -> tuple[str, FileDiff | None, LinePatch | FileDiff | None] | None:
         """Show and direct Apply must agree on the authored baseline and the eligible edit."""
-        patch = self.ide.pending_edits.lineage_patches().get(path)
+        patch = None if published else self.ide.pending_edits.lineage_patches().get(path)
         if not key and not patch:
             return None
         home = self.ide._dbt_home
         mgr = self.ide.diff_controller.active_manager()
         fdiff = mgr.file_diff(path) if mgr is not None else None
         review: LinePatch | FileDiff | None = patch
-        if patch is None and fdiff and mgr and mgr.mode == DiffMode.AI_REVIEW and fdiff == self.ai_file_diff(key):
+        if (patch is None and fdiff and mgr and mgr.mode == DiffMode.AI_REVIEW
+                and fdiff == (published or self.ai_file_diff(key))):
             review = fdiff
         text: str | None = None
         for _, link, draft in self.ide._dbt_page_drafts(home):

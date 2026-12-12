@@ -7,6 +7,7 @@ branch, commit history, and Git hooks are never modified or invoked.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import unified_diff
 from functools import wraps
@@ -975,25 +976,26 @@ class ShadowGit:
             st = disk_path.lstat()
             if not stat.S_ISREG(st.st_mode):
                 return False
-            data = disk_path.read_bytes()
-            code, out, err = self._exec("hash-object", "-w", "--stdin", stdin_bytes=data, index_file=index_file)
-            if code != 0:
-                raise ShadowGitError(f"Could not hash {repo_path}: {err.decode('utf-8', errors='replace').strip()}")
-            oid = out.decode("ascii").strip()
-            mode = "100755" if (os.name != "nt" and bool(st.st_mode & 0o111)) else "100644"
-            code, _, err = self._exec(
-                "update-index", "--add", "--cacheinfo", f"{mode},{oid},{repo_path}",
-                index_file=index_file,
-            )
-            if code != 0:
-                raise ShadowGitError(
-                    f"Could not update shadow index for {repo_path}: {err.decode('utf-8', errors='replace').strip()}"
-                )
+            mode = '100755' if os.name != 'nt' and st.st_mode & 0o111 else '100644'
+            self._store_blob(repo_path, index_file, mode, disk_path.read_bytes())
             return True
         # File does not exist before AI creates it: ensure it is absent in baseline tree.
         if already_tracked:
             self._exec("update-index", "--force-remove", "--", repo_path, index_file=index_file)
         return True
+
+    def _store_blob(self, repo_path: str, index_file: Path, mode: str, data: bytes) -> None:
+        code, out, err = self._exec('hash-object', '-w', '--stdin', stdin_bytes=data, index_file=index_file)
+        if code != 0:
+            raise ShadowGitError(f"Could not hash {repo_path}: {err.decode('utf-8', errors='replace').strip()}")
+        oid = out.decode('ascii').strip()
+        code, _, err = self._exec(
+            'update-index', '--add', '--cacheinfo', f'{mode},{oid},{repo_path}', index_file=index_file,
+        )
+        if code != 0:
+            raise ShadowGitError(
+                f"Could not update shadow index for {repo_path}: {err.decode('utf-8', errors='replace').strip()}"
+            )
 
     def _commit_index_as_ai_base(self) -> str:
         code, tree_out, err = self._exec("write-tree", index_file=self.temp_index)
@@ -1359,6 +1361,40 @@ class ShadowGit:
         self._commit_index_as_ai_base()
         if not self.diff_ai_review(ws_rel):
             self._prune_resolved_ai_path(ws_rel)
+            return True
+        return False
+
+    @_synchronized
+    def accept_partial(self, reviewed: FileDiff, select: Callable[[str, str], str]) -> bool:
+        """Advance the shadow blob to a reviewed intermediate text, never the worktree or real index."""
+        path = _normalize_rel_path(reviewed.path)
+        base, meta = self._review_state()
+        if (not base or reviewed.status not in {'added', 'modified'} or reviewed.binary
+                or reviewed.externally_modified or not reviewed.hunks or self.diff_ai_review(path) != [reviewed]):
+            raise ShadowGitError('AI review changed on disk. Refresh before accepting this edit.')
+        repo_path = self._to_repo_path(path)
+        blob = self._read_ref_blob(base, repo_path)
+        disk = _safe_read_disk_bytes(self._repo_file(repo_path))
+        recorded = meta.get('tracked', {}).get(path, {}).get('post_ai')
+        if (disk is None or not recorded or recorded.get('sha256') != sha256(disk).hexdigest()
+                or (blob is None) != (reviewed.status == 'added')):
+            raise ShadowGitError('Cannot verify the AI review baseline. Refresh before accepting this edit.')
+        mode, original = blob if blob is not None else ('100644', b'')
+        before, after = _decode_utf8_text(original), _decode_utf8_text(disk)
+        if before is None or after is None or mode not in {'100644', '100755'}:
+            raise ShadowGitError('Partial review requires a regular UTF-8 file.')
+        selected = select(before.removeprefix('\ufeff'), after.removeprefix('\ufeff'))
+        bom = (before if blob is not None else after).startswith('\ufeff')
+        data = selected.encode('utf-8-sig' if bom else 'utf-8')
+        if data == original or len(data) > _MAX_BLOB_BYTES:
+            raise ShadowGitError('Cannot isolate the selected edit. Review the file instead.')
+        code, _, _ = self._exec('read-tree', base, index_file=self.temp_index)
+        if code != 0:
+            raise ShadowGitError('Cannot load the shadow review baseline.')
+        self._store_blob(repo_path, self.temp_index, mode, data)
+        self._commit_index_as_ai_base()
+        if data == disk:
+            self._prune_resolved_ai_path(path)
             return True
         return False
 

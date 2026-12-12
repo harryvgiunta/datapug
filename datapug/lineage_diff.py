@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import json
 from pathlib import Path
@@ -27,6 +27,7 @@ from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.diff_state import DiffMode, DiffStateManager
 from datapug.shadow_git import FileDiff, ShadowGit
 from datapug.sql import SchemaContext, lex_sql
+from datapug.yaml_review import EntryKey, changed_entries
 
 _JINJA_CONFIG = re.compile(r"\{\{[-+]?\s*config\s*\([\s\S]*?\)\s*[-+]?\}\}", re.IGNORECASE)
 _JINJA_REF = re.compile(r"\{\{[-+]?\s*ref\s*\(([\s\S]*?)\)\s*[-+]?\}\}", re.IGNORECASE)
@@ -195,6 +196,7 @@ class LineageImpactReport:
     edge_diffs: tuple[EdgeDiff, ...] = ()
     baseline_incomplete: bool = False
     baseline_notes: tuple[str, ...] = ()
+    ai_yaml_entries: dict[str, frozenset[EntryKey]] = field(default_factory=dict)
 
     @property
     def added_count(self) -> int:
@@ -637,7 +639,7 @@ def diff_sources_yaml(path: str, old_text: str | None, new_text: str | None) -> 
                 if ov != nv:
                     field_changes.append((field, ov, nv))
             col_diffs = diff_columns(ot["columns"], nt["columns"])
-            if field_changes or col_diffs or src_level:
+            if field_changes or col_diffs or src_level or ot['_raw_table'] != nt['_raw_table']:
                 diffs.append(
                     SourceDiff(
                         source_name=sname,
@@ -914,7 +916,7 @@ def analyze_lineage_diff(
             if drafts and path in drafts:
                 return drafts[path]
             fp = state.workspace / path
-            return fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+            return fp.read_text(encoding='utf-8-sig', errors='replace', newline='') if fp.is_file() else None
     else:
         head = state.effective_base_commit()
         label = state.working_baseline_label()
@@ -960,6 +962,7 @@ def analyze_lineage_diff(
     source_diffs: list[SourceDiff] = []
     macro_changes: list[MacroChange] = []
     yaml_changed_entries: dict[str, tuple[tuple[str, str, str], ...]] = {}
+    ai_yaml_entries: dict[str, frozenset[EntryKey]] = {}
     config_files_changed: list[str] = []
     deleted_model_names: set[str] = set()
 
@@ -1006,8 +1009,13 @@ def analyze_lineage_diff(
         if fdiff.status == "deleted" and classified == "model":
             deleted_model_names.add(Path(path).stem)
         elif classified == "yaml":
-            old_t = read_base(fdiff.old_path if fdiff.status == "renamed" else path)
-            new_t = read_target(path)
+            if fdiff.status == 'renamed':
+                yaml_prop_cache[path] = (read_base(fdiff.old_path), read_target(path))
+            old_t, new_t = _prop_texts(path)
+            if (mode == DiffMode.AI_REVIEW and fdiff.status in {'added', 'modified'} and fdiff.hunks
+                    and not fdiff.binary and not fdiff.externally_modified and new_t is not None
+                    and (fdiff.status == 'added' or old_t is not None)):
+                ai_yaml_entries[path] = changed_entries((old_t or '').removeprefix('\ufeff'), new_t)
             for grp, ename, _ in diff_yaml_schema_blocks(old_t, new_t):
                 yaml_prop_by_entry[(grp, ename)] = path
 
@@ -1027,8 +1035,7 @@ def analyze_lineage_diff(
             continue
 
         if kind == "yaml":
-            old_text = read_base(fdiff.old_path if fdiff.status == "renamed" else path)
-            new_text = read_target(path)
+            old_text, new_text = _prop_texts(path)
             # 1) Source diffs inside this YAML file.
             sdiffs = diff_sources_yaml(path, old_text, new_text)
             for sdiff in sdiffs:
@@ -1408,6 +1415,7 @@ def analyze_lineage_diff(
         source_diffs=tuple(source_diffs),
         macro_changes=tuple(macro_changes),
         file_diffs=dict(file_diffs),
+        ai_yaml_entries=ai_yaml_entries,
         yaml_changed_entries=yaml_changed_entries,
         config_files_changed=tuple(config_files_changed),
         edge_diffs=tuple(edge_diffs),
