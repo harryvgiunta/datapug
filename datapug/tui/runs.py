@@ -557,7 +557,7 @@ class RunsPanel(Vertical):
             self._hide_error_detail()
             return
         getter = getattr(self.ide.runs, 'node_error_detail', None)
-        raw = getter(record.id, node.unique_id) if callable(getter) else node.reason
+        raw = str(getter(record.id, node.unique_id) or '') if callable(getter) else node.reason
         lines: list[str] = []
         if location := _location(node):
             lines.append(f'Location: {location}')
@@ -588,7 +588,7 @@ class RunsPanel(Vertical):
         if record is None or record.status == 'running':
             return
         getter = getattr(self.ide.runs, 'run_error_detail', None)
-        detail = getter(record.id) if callable(getter) else '\n'.join(
+        detail = str(getter(record.id) or '') if callable(getter) else '\n'.join(
             m for m in record.messages if m not in DBT_STARTUP_MESSAGES
         )
         if detail and (record.status == 'failed' or record.exit_code not in (None, 0)):

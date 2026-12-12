@@ -168,8 +168,10 @@ def _extract_generic_details(
         if isinstance(raw_opts, dict):
             options = raw_opts
 
-    raw_config = options.get("config") if isinstance(options.get("config"), dict) else {}
-    raw_args = options.get("arguments") if isinstance(options.get("arguments"), dict) else {}
+    raw_config_val = options.get("config")
+    raw_config: dict[str, Any] = raw_config_val if isinstance(raw_config_val, dict) else {}
+    raw_args_val = options.get("arguments")
+    raw_args: dict[str, Any] = raw_args_val if isinstance(raw_args_val, dict) else {}
 
     config: dict[str, Any] = {}
     for k in _CONFIG_KEYS:
