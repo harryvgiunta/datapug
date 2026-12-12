@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import yaml
 
 from datapug.ai.client import AIConfig
 from datapug.ai.host_tools import HostToolBroker
@@ -15,6 +18,8 @@ from datapug.ai.runtime import OmpSessionRuntime, RuntimeEvent
 from datapug.ai.sandbox import SandboxRunner
 from datapug.ai.tasks import BUNDLED_SKILLS, TaskEnvelope, build_system_prompt, list_skills, load_skill
 from datapug.engine import DataSource
+from datapug.tui.session import Session
+from tests.omp_test_support import ScriptedOmpTransport
 
 
 class _ScriptedTransport:
@@ -156,5 +161,107 @@ def test_runtime_per_chat_concurrency_and_delete(tmp_path: Path) -> None:
         await rt.delete_chat("pg1", "chat-1")
         assert not rt.overlay_checkpoint_path("pg1", "chat-1").exists()
         await rt.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_live_chat_routes_same_model_to_current_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+
+    monkeypatch.setattr(
+        "datapug.ai.proxy.create_client",
+        lambda cfg: httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
+    )
+
+    async def scenario() -> None:
+        session = Session(data_dir=tmp_path)
+        envelope = TaskEnvelope(action_id="chat", source_key=session.source_key())
+        overlay = WorkspaceOverlay(project_root=None, dbt_enabled=False)
+        broker = HostToolBroker(
+            session=session, source=session.source, source_key=envelope.source_key, overlay=overlay,
+            sandbox=SandboxRunner("overlay", overlay), generation_check=lambda: True,
+        )
+        transports: list[ScriptedOmpTransport] = []
+        nonces: list[str] = []
+        diagnostics: list[str] = []
+        secrets = ("sk-first-provider", "sk-second-provider", "tenant-first", "tenant-second")
+
+        def factory(cmd: list[str], env: dict[str, str], cwd: Path) -> ScriptedOmpTransport:
+            # Like a real worker, bind to the loopback credentials present at startup.
+            models = (Path(env["PI_CODING_AGENT_DIR"]) / "models.yml").read_text(encoding="utf-8")
+            for secret in secrets:
+                assert secret not in models and secret not in str(cmd) and secret not in str(env)
+            provider = yaml.safe_load(models)["providers"]["datapug-proxy"]
+            assert provider["baseUrl"].startswith("http://127.0.0.1:")
+            nonces.append(provider["apiKey"])
+
+            async def prompt(t: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+                response = await http.post(
+                    provider["baseUrl"] + "/chat/completions",
+                    headers={"Authorization": "Bearer " + provider["apiKey"]},
+                    json={"messages": [{"role": "user", "content": frame["message"]}], "stream": True},
+                )
+                response.raise_for_status()
+                await t.finish_turn(frame["id"])
+
+            transport = ScriptedOmpTransport(prompt)
+            transports.append(transport)
+            return transport
+
+        runtime = OmpSessionRuntime(tmp_path, transport_factory=factory)
+        events: list[RuntimeEvent] = []
+
+        async def turn(config: AIConfig) -> None:
+            outcome = await runtime.run_turn(
+                chat_id="one-chat", envelope=envelope, prompt="Continue", config=config, effort=config.effort,
+                broker=broker, on_event=events.append, on_diagnostic=lambda label, detail: diagnostics.append(detail),
+            )
+            assert outcome.status == "completed"
+            request = requests[-1]
+            assert str(request.url) == config.base_url + "/chat/completions"
+            assert request.headers["authorization"] == f"Bearer {config.api_key}"
+            assert request.headers["x-tenant"] == config.headers.split(": ")[1]
+            payload = json.loads(request.content)
+            assert payload["model"] == config.model
+            assert payload.get("max_tokens") == config.max_output_tokens
+            assert payload.get("stream_options", {}).get("include_usage", False) == config.request_usage
+
+        first = AIConfig(
+            base_url="https://first.invalid/v1", model="shared-model", api_key=secrets[0],
+            headers=f"X-Tenant: {secrets[2]}", effort="low",
+        )
+        second = replace(first, base_url="https://second.invalid/gateway/v1", api_key=secrets[1],
+                         headers=f"X-Tenant: {secrets[3]}")
+        async with httpx.AsyncClient(trust_env=False) as http:
+            try:
+                await turn(first)
+                await turn(replace(first, effort="high"))
+                assert len(transports) == 1
+                assert any(f["type"] == "set_thinking_level" and f["level"] == "high" for f in transports[0].sent)
+                await turn(second)
+                assert transports[0].closed
+                revoked = await http.get(runtime._proxy.base_url + "/models", headers={"Authorization": f"Bearer {nonces[0]}"})
+                assert revoked.status_code == 401
+
+                # Each change alone must take effect even when the model ID stays fixed.
+                rotated = replace(second, api_key=secrets[0])
+                await turn(rotated)
+                tenant = replace(rotated, headers=first.headers)
+                await turn(tenant)
+                await turn(first)
+                await turn(replace(first, max_output_tokens=512))
+                await turn(replace(first, max_output_tokens=512, request_usage=True))
+                await runtime.cancel_chat("one-chat")
+                assert transports[-1].aborted and transports[-1].closed
+                revoked = await http.get(runtime._proxy.base_url + "/models", headers={"Authorization": f"Bearer {nonces[-1]}"})
+                assert revoked.status_code == 401
+                for secret in secrets:
+                    assert secret not in str(events) and secret not in str(diagnostics)
+            finally:
+                await runtime.shutdown()
 
     asyncio.run(scenario())

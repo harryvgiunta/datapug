@@ -10,6 +10,7 @@ from datapug.dbt_docs import DbtDocs
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtCreateScreen, DbtDepsScreen, DbtPortScreen, DbtRunOptionsForm
 from datapug.tui.session import Session
+from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
@@ -176,6 +177,112 @@ async def test_selection_preview_copy_approve_and_rerun(tmp_path, monkeypatch):
         assert args[args.index("--select") + 1] == "+tag:daily" and "--selector" not in args
         assert not app.runs_panel.query(DbtRunOptionsForm)
         assert len(calls) == 5 and len(app.runs.records) == 2 and not app.session.history
+
+
+@async_test
+async def test_changed_named_selector_blocks_preview_approval_and_rerun(tmp_path, monkeypatch):
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(root, "profiles.yml", "demo: {target: dev, outputs: {dev: {type: postgres, dbname: analytics, schema: stage}}}\n")
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(root))
+    selectors = put(root, "selectors.yml", "selectors: [{name: nightly, definition: 'tag:first'}]\n")
+    calls = []
+
+    async def execute(run, args, events):
+        calls.append(events.verb)
+        _event(events, "MainReportVersion", "A001")
+        if events.verb == "list":
+            _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": "model.demo.sales"}))
+        return 0
+
+    monkeypatch.setattr(dbt_run, "_execute", execute)
+    app = DataPugApp(workspace(tmp_path))
+    async with app.run_test(size=(134, 54)) as pilot:
+        await open_home(app, pilot, root)
+
+        async def preview():
+            app.action_dbt_selection()
+            await pilot.pause()
+            form = app.runs_panel.query_one(DbtRunOptionsForm)
+            form.query_one("#dbt-run-options-selector", Input).value = "nightly"
+            assert await pilot.click("#dbt-run-options-preview")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not form.query_one("#dbt-run-options-run", Button).disabled
+
+        await preview()
+        selectors.write_text("selectors: [{name: nightly, definition: 'tag:other'}]\n")
+        assert await pilot.click("#dbt-run-options-run")
+        await app.workers.wait_for_complete()
+        assert calls == ["list"] and app.runs.records[0].status == "failed"
+
+        await preview()
+        assert await pilot.click("#dbt-run-options-run")
+        await app.workers.wait_for_complete()
+        assert calls == ["list", "list", "build"] and app.runs.records[0].status == "success"
+        selectors.write_text("selectors: [{name: nightly, definition: 'tag:third'}]\n")
+        assert await pilot.click("#runs-rerun")
+        await app.workers.wait_for_complete()
+        assert calls == ["list", "list", "build"] and app.runs.records[0].status == "failed"
+
+
+@async_test
+async def test_lineage_scope_beyond_display_limit_highlights_and_blocks_late_dirty_model(tmp_path, monkeypatch):
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(root, "profiles.yml", "demo: {target: dev, outputs: {dev: {type: postgres, dbname: analytics, schema: stage}}}\n")
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(root))
+    put(root, "models/late.sql", "select 1 as id\n")
+    put(root, "models/omitted.sql", "select * from {{ ref('late') }}\n")
+    put(root, "tests/indirect.sql", "select * from {{ ref('late') }} where id is null\n")
+    direct = tuple(f"model.demo.m{i}" for i in range(500)) + ("model.demo.late", "test.demo.direct")
+    indirect = "test.demo.indirect"
+    omitted = "model.demo.omitted"
+    calls = []
+
+    async def execute(run, args, events):
+        calls.append(events.verb)
+        _event(events, "MainReportVersion", "A001")
+        if events.verb == "list":
+            ids = direct if run.indirect_selection == "empty" else (*direct, indirect)
+            if not run.exclude:
+                ids = (*ids, omitted)
+            for uid in ids:
+                _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": uid}))
+        return 0
+
+    monkeypatch.setattr(dbt_run, "_execute", execute)
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / "data"))
+    async with app.run_test(size=(160, 54)) as pilot:
+        app.open_dbt_file(str(root), "models/late.sql")
+        await pilot.pause()
+        # Force a real disk conflict so the idle save cannot clear this draft during dbt ls.
+        late = put(root, "models/late.sql", "select 3 as id\n")
+        app.editor.load_text("select 2 as id\n")
+        await pilot.press("alt+l")
+        await feedback_ready(app, pilot)
+        graph = app.lineage.graph
+        assert graph is not None
+        late_key = next(k for k, n in graph.nodes.items() if n.path == "models/late.sql")
+        app.lineage.canvas.focus_node(late_key)
+        app.lineage.open_execution_scope()
+        await pilot.pause()
+        app.screen.query_one("#scope-exclude", Input).value = "omitted"
+        await pilot.pause()
+        assert await pilot.click("#scope-resolve")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "model.demo.late" not in app.screen.query_one("#scope-preview", TextArea).text.split("Selected (")[-1]
+        assert app.editor.text == "select 2 as id\n" and late.read_text() == "select 3 as id\n"
+        assert await pilot.click("#scope-run")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        scope = app.lineage.canvas.execution_scope
+        assert scope is not None and scope.selected_unique_ids == (*direct, indirect)
+        assert scope.total_selected == len(scope.selected_unique_ids) and late_key in scope.selected_keys
+        assert scope.excluded_unique_ids == (omitted,) and scope.indirect_test_ids == (indirect,)
+        assert {graph.node(k).path for k in scope.excluded_keys} == {"models/omitted.sql"}
+        assert {graph.node(k).path for k in scope.indirect_test_keys} == {"tests/indirect.sql"}
+        assert calls == ["list", "list", "list"] and not app.runs.records
+        assert "Save modified drafts" in str(app.query_one("#status", Static).content)
 
 
 @async_test

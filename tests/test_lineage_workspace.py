@@ -231,6 +231,155 @@ async def test_graph_revokes_on_project_disable_and_preview_opens_native_query(t
 
 
 @async_test
+async def test_old_page_graph_cannot_retarget_project_actions(tmp_path, d1_source, d1_harness):
+    from textual.widgets import Select
+    from datapug.tui.dbt import DbtMoveScreen
+
+    old, sql = lineage_project(tmp_path)
+    other = tmp_path / 'other'
+    other.mkdir()
+    configured, _ = lineage_project(other)
+    path = 'models/marts/fct_shutdown_scenarios.sql'
+    put(configured, path, 'select 99 as configured_only')
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 55)) as pilot:
+        await open_home(app, pilot, old)
+        app.open_dbt_file(str(old), path)
+        assert app.set_dbt_project_dir(str(configured))
+        await feedback_ready(app, pilot)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        workspace = app.lineage
+        graph = workspace.graph
+        assert workspace.current and graph.index.read(path) == sql
+        assert app._dbt_home == str(old) and app.session.dbt_project_dir == str(configured)
+        model = next(k for k, n in graph.nodes.items() if n.path == path)
+        source = next(k for k, n in graph.nodes.items() if n.kind == 'source')
+        exposure = next(k for k, n in graph.nodes.items() if n.kind == 'exposure')
+        test = next(k for k, n in graph.test_nodes.items() if n.path == 'tests/check_refunds.sql')
+        requests = list(d1_harness.requests)
+
+        workspace.menu(model)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        assert not menu.get_option('show').disabled
+        for group, commands in (
+            ('group-manage', ('move-model', 'delete-model', 'rename-model')),
+            ('group-create', ('create-unit-test', 'create-downstream-model', 'create-exposure')),
+            ('group-build', ('build', 'execution-scope')),
+        ):
+            menu.highlighted = menu.get_option_index(group)
+            await pilot.press('enter')
+            for command in commands:
+                option = menu.get_option(command)
+                assert option.disabled and 'project' in str(option.prompt)
+            await pilot.press('left')
+        await pilot.press('escape')
+
+        # The action may also arrive directly, without passing through a menu.
+        for key, commands in (
+            (model, ('move-model', 'rename-model', 'delete-model', 'create-downstream-model', 'create-exposure',
+                     'create-unit-test', 'create-data-test', 'add-column-test', 'compile-preview-draft',
+                     'build', 'execution-scope', 'build-selector', 'ai-prompt')),
+            (source, ('source-freshness',)),
+            (exposure, ('edit-exposure', 'build-exposure-upstream', 'test-exposure-upstream')),
+            (test, ('delete-test-file', 'run-test-node')),
+        ):
+            for command in commands:
+                app._set_status('')
+                workspace.perform(key, command)
+                assert 'project' in str(app.query_one('#status', Static).content), command
+                assert not app._modal_open() and not app.runs.busy and workspace.visible
+        await choose_lineage_action(app, pilot, model, 'show')
+        assert workspace.code_popup.viewer.text == sql
+        await pilot.press('escape')
+        assert (configured / path).read_text() == 'select 99 as configured_only'
+        assert not app.session.history and d1_harness.requests == requests
+
+        # Reopen the same relative path in the configured project. Navigation
+        # and the selected model in Move must now both belong to that project.
+        workspace.close()
+        app.open_dbt_file(str(configured), path)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        await choose_lineage_action(app, pilot, model, 'group-manage', 'move-model')
+        assert isinstance(app.screen, DbtMoveScreen) and app.screen.home == str(configured)
+        assert app.screen.query_one('#dbt-move-model', Select).value == path
+        await pilot.press('escape')
+        await choose_lineage_action(app, pilot, model, 'group-open', 'open')
+        assert app._dbt_home == str(configured) and app.editor.text == 'select 99 as configured_only'
+
+
+@async_test
+async def test_node_diff_keeps_show_and_distinguishes_file_impact_and_overview(tmp_path):
+    from textual.widgets import DataTable, TabbedContent
+    from datapug.tui.diff_view import UnifiedDiffRenderer
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path = 'models/staging/stg_orders.sql'
+    sources = 'models/staging/sources.yml'
+    put(root, path, (root / path).read_text().replace(',\n  legacy_flag', ''))
+    put(root, sources, (root / sources).read_text().replace('raw_payments', 'new_payments'))
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(165, 55)) as pilot:
+        app.open_dbt_file(str(root), path)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        workspace = app.lineage
+        graph = workspace.graph
+        report = app.diff_controller.refresh_lineage_impact()
+        assert report and path in report.file_diffs and sources in report.file_diffs
+        keys = {node.display_name: key for key, node in graph.nodes.items()}
+        unchanged, changed, impacted = keys['stg_legacy'], keys['stg_orders'], keys['fct_revenue']
+        orders = next(k for k, r in graph.index.resources.items() if r.source == 'raw' and r.name == 'orders')
+        show, diff = workspace.code_popup, workspace.diff_popup
+        renderer = diff.query_one(UnifiedDiffRenderer)
+
+        workspace.canvas.focus_node(changed)
+        workspace.show_node(unchanged)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert not diff.display and show.display and show.node_key == unchanged
+        status = str(app.query_one('#status', Static).content)
+        assert 'No changes' in status and 'stg_legacy' in status
+        await pilot.press('escape')
+        assert workspace.visible and not show.display and workspace.canvas.view.has_focus
+
+        workspace.show_node(changed)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert diff.display and diff.node_key == changed and renderer.file_diff.path == path
+        assert 'legacy_flag' in str(diff.query_one('#unified-diff-content', Static).content)
+        columns = diff.query_one('#lineage-diff-columns-table', DataTable)
+        assert any(str(columns.get_row_at(i)[0]) == 'legacy_flag' for i in range(columns.row_count))
+        await pilot.press('escape')
+        assert not diff.display and show.viewer.has_focus and show.node_key == changed
+        await pilot.press('escape')
+
+        # Only payments changed in this shared YAML. Show the file, not a
+        # payments card, and do not borrow the unrelated SQL diff or columns.
+        workspace.show_node(orders)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert diff.display and diff.node_key == orders and renderer.file_diff.path == sources
+        assert 'new_payments' in str(diff.query_one('#unified-diff-content', Static).content)
+        assert columns.row_count == 0
+        await pilot.press('escape', 'escape')
+
+        await choose_lineage_action(app, pilot, impacted, 'group-inspect', 'inspect-diff')
+        assert diff.display and diff.node_key == impacted and renderer.file_diff is None
+        assert diff.query_one(TabbedContent).active == 'lineage-diff-tab-impact'
+        assert 'stg_orders' in str(diff.query_one('#lineage-diff-impact-body', Static).content)
+        await pilot.press('escape')
+        await choose_lineage_action(app, pilot, unchanged, 'group-inspect', 'inspect-overview')
+        assert diff.display and not diff.node_key and columns.row_count > 0
+        assert 'Overview' in str(diff.query_one('#lineage-diff-title', Static).content)
+        await pilot.press('escape')
+        assert workspace.visible and workspace.canvas.view.has_focus
+
+
+@async_test
 async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tmp_path, monkeypatch):
     from datapug import dbt_run
     from tests.test_dbt_run import _event

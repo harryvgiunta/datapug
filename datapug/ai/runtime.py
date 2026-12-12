@@ -56,7 +56,6 @@ class _ChatWorker:
     agent_dir: Path
     scratch_cwd: Path
     session_dir: Path
-    model_id: str
     effort: str = ""
     busy: bool = False
     settled: bool = True
@@ -168,7 +167,7 @@ class OmpSessionRuntime:
                 and not existing.client.is_closed
                 and existing.source_key == envelope.source_key
                 and existing.provider_revision == self._provider_revision
-                and existing.model_id == config.model.strip()
+                and self._proxy.matches_config(existing.grant.nonce, config)
             ):
                 return existing
             if existing is not None:
@@ -230,7 +229,6 @@ class OmpSessionRuntime:
                 agent_dir=agent_dir,
                 scratch_cwd=scratch_cwd,
                 session_dir=session_dir,
-                model_id=grant.model_id,
                 effort=omp_thinking,
                 provider_revision=self._provider_revision,
             )
@@ -409,7 +407,8 @@ class OmpSessionRuntime:
             worker.busy = False
 
     async def cancel_chat(self, chat_id: str) -> None:
-        w = self._workers.get(chat_id)
+        # Detach before awaiting abort so a replacement turn keeps its own binding.
+        w = self._workers.pop(chat_id, None)
         if w is None:
             return
         self._proxy.revoke(w.grant.nonce)
@@ -418,7 +417,6 @@ class OmpSessionRuntime:
         except OmpRpcError:
             pass
         await w.client.close(force=True)
-        self._workers.pop(chat_id, None)
 
     async def delete_chat(self, source_key: str, chat_id: str) -> None:
         await self.cancel_chat(chat_id)

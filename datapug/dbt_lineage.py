@@ -5,10 +5,11 @@ selection and column tracing deliberately use separate directional graphs.
 """
 from __future__ import annotations
 
+import asyncio
 from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain, islice
 import re
 from types import MappingProxyType
@@ -817,15 +818,29 @@ def build_selection_expressions(
 def match_unique_ids_to_graph_keys(graph: LineageGraph, unique_ids: Iterable[str]) -> frozenset[str]:
     """Map dbt CLI ``unique_id`` strings back to cached graph node/test keys."""
     matched: set[str] = set()
-    all_keys = graph.nodes.keys() | graph.test_nodes.keys()
-    # Index test nodes by (owner_name, test_type, column) for local YAML test matching.
-    local_test_lookup: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    all_keys = graph._node_keys
+    # Index local test names once rather than scanning every test per listed ID.
+    local_tests: dict[str, list[str]] = defaultdict(list)
+    column_tests: dict[str, list[str]] = defaultdict(list)
+    column_lengths: set[int] = set()
     for owner_key, owner_tests in graph.index.tests.items():
         owner = graph.index.resources.get(owner_key)
         owner_name = owner.name.casefold() if owner else ''
         for t in owner_tests:
             tname = t.type.rsplit('.', 1)[-1].casefold()
-            local_test_lookup[(owner_name, tname, t.column.casefold())].append(t.key)
+            if t.key not in all_keys:
+                continue
+            name = f'{tname}_{owner_name}'
+            if t.column:
+                name += '_' + t.column.casefold()
+                column_tests[name].append(t.key)
+                column_lengths.add(len(name))
+            else:
+                local_tests[name].append(t.key)
+    unit_tests: dict[str, list[str]] = defaultdict(list)
+    for key, node in graph.test_nodes.items():
+        if node.kind == 'unit_test':
+            unit_tests[graph.index.resources[key].name].append(key)
 
     for uid in unique_ids:
         if uid in all_keys:
@@ -851,16 +866,12 @@ def match_unique_ids_to_graph_keys(graph: LineageGraph, unique_ids: Iterable[str
                     matched.update(cand_aliases)
             # Also match local YAML generic tests whose dbt name is <test_type>_<owner>_<col> (or <test_type>_<owner>).
             folded = raw_name.casefold()
-            for (owner_name, tname, col), tkeys in local_test_lookup.items():
-                expected = f'{tname}_{owner_name}_{col}' if col else f'{tname}_{owner_name}'
-                if folded == expected or (col and folded.startswith(f'{tname}_{owner_name}_{col}')):
-                    matched.update(k for k in tkeys if k in all_keys)
+            matched.update(local_tests.get(folded, ()))
+            for length in column_lengths:
+                if length <= len(folded):
+                    matched.update(column_tests.get(folded[:length], ()))
         elif kind == 'unit_test' and len(rest) >= 2:
-            unit_name = rest[-1]
-            for cand_key in graph.test_nodes:
-                res = graph.index.resources.get(cand_key)
-                if res and res.kind == 'unit_test' and res.name == unit_name:
-                    matched.add(cand_key)
+            matched.update(unit_tests.get(rest[-1], ()))
         else:
             # Try kind.package.name (with optional version) or bare name.
             name = '.'.join(rest)
@@ -900,7 +911,9 @@ async def resolve_execution_scope_via_dbt_ls(
         graph, spec, changed_keys=changed_keys, failed_keys=failed_keys,
     )
     named = spec.named_selector.strip()
-    if not named and not select_expr and verb not in {'seed', 'snapshot'}:
+    # An empty Changed/Failed filter or stale graph pick must never turn into
+    # an unqualified seed/snapshot command (which dbt interprets as all).
+    if not named and not select_expr:
         raise DbtError('Select at least one graph node, filter (changed/failed), or named selector before resolving scope.')
 
     indirect: IndirectSelection | None = (
@@ -908,44 +921,31 @@ async def resolve_execution_scope_via_dbt_ls(
         if spec.indirect_selection in {'eager', 'cautious', 'buildable', 'empty'} and verb in {'test', 'build'}
         else None
     )
-    run = prepare_dbt_run(
-        home, '', '', settings, verb,
-        runtime_path=runtime_path,
-        named_selector=named,
-        select=select_expr,
-        exclude=exclude_expr,
-        vars_override=vars_override,
-        indirect_selection=indirect,
-    )
-    selected_ids, total_selected = await run.list_nodes()
-    selected_set = set(selected_ids)
 
-    excluded_ids: tuple[str, ...] = ()
-    if exclude_expr:
-        base_run = prepare_dbt_run(
-            home, '', '', settings, verb,
-            runtime_path=runtime_path,
-            named_selector=named,
-            select=select_expr,
-            exclude='',
-            vars_override=vars_override,
-            indirect_selection=indirect,
-        )
-        base_ids, _ = await base_run.list_nodes()
-        excluded_ids = tuple(uid for uid in base_ids if uid not in selected_set)
-
-    indirect_test_ids: tuple[str, ...] = ()
-    if verb in {'test', 'build'} and indirect != 'empty' and selected_ids:
-        direct_run = prepare_dbt_run(
+    def prepare() -> DbtRun:
+        return prepare_dbt_run(
             home, '', '', settings, verb,
             runtime_path=runtime_path,
             named_selector=named,
             select=select_expr,
             exclude=exclude_expr,
             vars_override=vars_override,
-            indirect_selection='empty',
-        )
-        direct_ids, _ = await direct_run.list_nodes()
+            indirect_selection=indirect,
+        ).with_review_inputs()
+
+    # Keep one review snapshot across all comparisons and the eventual launch.
+    run = await asyncio.to_thread(prepare)
+    selected_ids, total_selected = await run.list_nodes(complete=True)
+
+    excluded_ids: tuple[str, ...] = ()
+    if exclude_expr:
+        base_ids, _ = await replace(run, exclude=()).list_nodes(complete=True)
+        selected_set = set(selected_ids)
+        excluded_ids = tuple(uid for uid in base_ids if uid not in selected_set)
+
+    indirect_test_ids: tuple[str, ...] = ()
+    if verb in {'test', 'build'} and indirect != 'empty' and selected_ids:
+        direct_ids, _ = await replace(run, indirect_selection='empty').list_nodes(complete=True)
         direct_set = set(direct_ids)
         indirect_test_ids = tuple(
             uid for uid in selected_ids

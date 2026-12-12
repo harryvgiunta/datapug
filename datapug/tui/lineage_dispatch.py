@@ -1,7 +1,7 @@
 """Shared Graph-to-Action Dispatch for lineage menus, inspector actions, and Phase 4/5 workflows."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import TYPE_CHECKING
 
@@ -15,10 +15,23 @@ from datapug.sql import quote_identifier
 
 _CTE_KEYWORDS = frozenset(KEYWORDS)
 _SAFE_UNQUOTED_CTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_RELATION_KINDS = frozenset({'model', 'source', 'seed', 'snapshot'})
+# Navigation uses the captured graph or opens a file with its explicit home.
+# Other commands may resolve paths, selectors or settings in the configured project.
+_GRAPH_LOCAL = frozenset({
+    'show', 'edit', 'open', 'split', 'copy', 'toggle-select', 'explain-evidence',
+    'inspect-diff', 'inspect-overview',
+})
 
 if TYPE_CHECKING:
     from .app import DataPugApp
     from .lineage_workspace import LineageWorkspace
+
+
+def graph_project_error(ide: DataPugApp, home: str) -> str:
+    if not home or home != ide.session.dbt_project_dir:
+        return 'Open the configured dbt project first.'
+    return ''
 
 
 def valid_source_selector(resource: DbtResource | None) -> bool:
@@ -42,6 +55,12 @@ class GraphActionTarget:
     failed_run: tuple[str, str, bool] | None = None  # (run_id, unique_id, can_investigate_live)
     has_diff: bool = False
     can_edit_exposure: bool = False
+    hidden_selected: int = 0
+
+    @property
+    def creation_keys(self) -> tuple[str, ...]:
+        """An unrelated selection belongs to the canvas, not to this node's Create menu."""
+        return self.selected_keys if self.key in self.selected_keys else (self.key,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +84,11 @@ def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key:
         return None
     node = graph.node(key)
     resource = graph.index.resources.get(key)
-    selected_keys = tuple(sorted(k for k in workspace.canvas.multi_selected if k in graph.nodes or k in graph.test_nodes))
-    col = workspace.canvas.selected_column if workspace.canvas.focused_key == key else ''
+    canvas = workspace.canvas
+    selected_keys = tuple(sorted(k for k in canvas.multi_selected if k in graph.nodes or k in graph.test_nodes))
+    col = canvas.selected_column if canvas.focused_key == key else ''
     attached_test_keys = tuple(t.key for t in graph.index.tests.get(key, ()))
-    failed_run = ide.runs.find_failed_node(
+    failed_run = None if graph_project_error(ide, ide._dbt_home) else ide.runs.find_failed_node(
         key,
         node_path=node.path,
         kind=node.kind,
@@ -84,6 +104,7 @@ def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key:
         home=ide._dbt_home,
         context=context,
         selected_keys=selected_keys,
+        hidden_selected=sum(k not in canvas.visible_keys for k in selected_keys),
         column=col,
         failed_run=failed_run,
         has_diff=workspace.impact_report is not None,
@@ -97,7 +118,7 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
     has_file = bool(node.path)
     is_model = node.kind == 'model' and has_file
     is_sql_model = is_model and node.path.lower().endswith('.sql')
-    is_relation = node.kind in {'model', 'seed', 'snapshot', 'source'}
+    is_relation = node.kind in _RELATION_KINDS
     is_source = node.kind == 'source'
     is_exposure = node.kind == 'exposure' and target.key in graph.index.exposures
     is_yaml = node.path.lower().endswith(('.yml', '.yaml'))
@@ -177,6 +198,7 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
 
     inspect = [
         GraphActionItem('inspect-diff', 'Inspect Diff / Impact', '' if target.has_diff else 'no active diff'),
+        GraphActionItem('inspect-overview', 'Project Diff Overview', '' if target.has_diff else 'no active diff'),
         GraphActionItem('explain-evidence', 'Explain Evidence / Gap'),
     ]
     if has_yaml:
@@ -200,7 +222,12 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
             GraphActionItem('move-model', 'Move Model…', run_busy),
             GraphActionItem('delete-model', 'Delete Model…', run_busy),
         ))
-    suffix = f' from Selection ({count})' if count > 1 else ''
+    suffix = ''
+    if len(target.creation_keys) > 1:
+        hidden = f', {target.hidden_selected} hidden' if target.hidden_selected else ''
+        suffix = f' from Selection ({count} selected{hidden})'
+    elif count and target.key not in target.selected_keys:
+        suffix = ' from This Node Only'
     if is_relation:
         create.append(GraphActionItem('create-downstream-model', f'Create Downstream Model{suffix}…', busy))
     if is_relation or node.kind == 'metric':
@@ -209,16 +236,23 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
         items.append(GraphActionItem('group-create', 'Create', children=tuple(create)))
     if manage:
         items.append(GraphActionItem('group-manage', 'Manage', children=tuple(manage)))
+    reason = graph_project_error(ide, target.home)
+    if reason:
+        def restrict(item: GraphActionItem) -> GraphActionItem:
+            if item.children:
+                return replace(item, children=tuple(map(restrict, item.children)))
+            return item if item.id in _GRAPH_LOCAL else replace(item, disabled_reason=reason)
+
+        return tuple(map(restrict, items))
     return tuple(items)
 
 
 def _exposure_deps_for_target(graph: LineageGraph, target: GraphActionTarget) -> tuple[str, ...]:
-    keys = target.selected_keys if target.selected_keys else (target.key,)
     deps: list[str] = []
     seen: set[str] = set()
-    for k in keys:
+    for k in target.creation_keys:
         res = graph.index.resources.get(k)
-        if res is None:
+        if res is None or (res.kind not in _RELATION_KINDS and res.kind != 'metric'):
             continue
         expr = dependency_expression(res, graph.index.package)
         if expr and expr not in seen:
@@ -235,14 +269,12 @@ def _format_cte_alias(name: str) -> str:
 
 def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str:
     """Build starter SQL referencing the exact selected upstream model/source/seed/snapshot resources."""
-    candidate_keys = [k for k in target.selected_keys if k in graph.index.resources]
-    keys = tuple(candidate_keys) if candidate_keys else (target.key,)
     ctes: list[tuple[str, str]] = []
     seen_exprs: set[str] = set()
     used_names: set[str] = set()
-    for k in keys:
+    for k in target.creation_keys:
         res = graph.index.resources.get(k)
-        if res is None or res.kind not in {'model', 'source', 'seed', 'snapshot'}:
+        if res is None or res.kind not in _RELATION_KINDS:
             continue
         expr = dependency_expression(res, graph.index.package)
         if not expr or expr in seen_exprs:
@@ -271,7 +303,11 @@ def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str
 def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
                           target: GraphActionTarget, action_id: str) -> bool:
     """Execute one graph action with full stale-context revocation."""
-    if not workspace.current or workspace.context() != target.context or workspace.graph is None:
+    if (not workspace.current or workspace.context() != target.context or workspace.graph is None
+            or target.home != ide._dbt_home):
+        return False
+    if action_id not in _GRAPH_LOCAL and (reason := graph_project_error(ide, target.home)):
+        ide._set_status(reason)
         return False
     graph = workspace.graph
     key = target.key
@@ -286,8 +322,8 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
     if action_id == 'ai-prompt':
         workspace.ai_prompt(key)
         return True
-    if action_id == 'inspect-diff':
-        workspace.inspect_node_diff(key)
+    if action_id in {'inspect-diff', 'inspect-overview'}:
+        workspace.inspect_node_diff(key if action_id == 'inspect-diff' else '')
         return True
     if action_id == 'explain-evidence':
         workspace.explain_evidence(key)

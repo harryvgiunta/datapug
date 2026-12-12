@@ -13,7 +13,7 @@ import hmac
 import json
 import secrets
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -41,14 +41,14 @@ _MAX_INBOUND_HEADERS = 65_536
 @dataclass(frozen=True)
 class ProxyGrant:
     base_url: str
-    nonce: str
+    nonce: str = field(repr=False)
     model_id: str
 
 
 @dataclass
 class _Route:
     config: AIConfig
-    secrets: tuple[str, ...]
+    secrets: tuple[str, ...] = field(repr=False)
     on_diagnostic: DiagnosticCallback | None = None
     on_usage: UsageCallback | None = None
 
@@ -134,6 +134,16 @@ class LoopbackProviderProxy:
             on_usage=on_usage,
         )
         return ProxyGrant(base_url=self.base_url, nonce=nonce, model_id=config.model.strip())
+
+    def matches_config(self, nonce: str, config: AIConfig) -> bool:
+        """Compare the live route in process, without copying credentials to the worker."""
+        route = self._routes.get(nonce)
+        if route is None:
+            return False
+        # Effort is switched independently via OMP's set_thinking_level RPC.
+        if config.effort != route.config.effort:
+            config = replace(config, effort=route.config.effort)
+        return route.config == config
 
     def set_callbacks(
         self,

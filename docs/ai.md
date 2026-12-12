@@ -60,7 +60,7 @@ When the assistant needs clarification or permission (for example, saving a loca
 | Permission (**Settings → AI: Data & Execution Permissions**) | Scope and boundary |
 | --- | --- |
 | **Share schema metadata** | Exposes cached/refreshed table names, columns, types, FKs, and indexes (no row values). Disabling omits schema from chat, inline completion, and Document Project. |
-| **Allow Query History in Chat** | Per-workspace opt-in (off by default); exposes up to 10 recent workspace SQL entries to chat only. Never sent to inline completion. |
+| **Allow Query History in Chat** | Per-workspace opt-in (off by default). Chat can read or search only the 10 newest SQL entries in this workspace. Filters cannot reveal older entries. History is never sent to inline completion. |
 | **Allow Sample Data** | Opt-in (off by default); controls bounded unordered table samples/profiles and row output in read-only SQL checks. |
 | **Validate proposed SQL** | Enables offline lexical/Jinja checks plus PostgreSQL `EXPLAIN (FORMAT JSON, ANALYZE FALSE)` and plan-only server preparation. |
 | **Allow read-only SQL execution** | Enables bounded read-only `test_query` execution (PostgreSQL/DuckDB read-only transaction; Cloudflare D1 `EXPLAIN` write-guard + bounded `SELECT`). Refused inside user transactions. |
@@ -94,4 +94,6 @@ Small single-shot utilities bypass OMP and use DataPug's minimal stateless HTTP 
 
 ## Per-chat model, effort, and usage
 
-Use **Model** and **Effort** in the chat bar to override the provider/model or unified reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) for subsequent turns in that conversation. Closing a tab keeps its draft and transcript; permanently deleting a chat removes its persisted transcript, OMP session artifacts, and overlay checkpoints. Startup restores interrupted tasks as interrupted and never auto-resumes provider or SQL requests.
+Use **Model** and **Effort** in the chat bar to override the provider/model or unified reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) for subsequent turns in that conversation. Switching providers uses the selected provider’s endpoint and credentials even when both providers offer the same model ID.
+
+Closing a tab keeps its draft and transcript; permanently deleting a chat removes its persisted transcript, OMP session artifacts, and overlay checkpoints. Startup restores interrupted tasks as interrupted and never auto-resumes provider or SQL requests.

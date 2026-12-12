@@ -416,6 +416,76 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
 
 
 @async_test
+async def test_create_uses_clicked_node_or_its_explicit_selection_including_hidden(tmp_path):
+    from textual.widgets import TextArea
+    from datapug.tui.dbt import DbtCreateScreen
+
+    root = _continuity_project(tmp_path)
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'data'))
+    async with app.run_test(size=(160, 54)) as pilot:
+        app.open_dbt_file(str(root), 'models/marts/fct_orders.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        graph = canvas.graph
+        fact = next(k for k, n in graph.nodes.items() if n.display_name == 'fct_orders')
+        staging = next(k for k, n in graph.nodes.items() if n.display_name == 'stg_orders')
+        source = next(k for k, r in graph.index.resources.items() if r.source == 'raw' and r.name == 'orders')
+        canvas.focus_node(staging)
+        await pilot.press('space')
+        assert canvas.apply_selector('fct_orders')
+        assert staging not in canvas.visible_keys and fact in canvas.visible_keys
+        canvas.focus_node(fact)
+        await feedback_ready(app, pilot)
+
+        async def check_create(expected, hidden=0):
+            before = canvas.multi_selected.copy()
+            for command in ('create-downstream-model', 'create-exposure'):
+                canvas.focus_view()
+                await pilot.press('m')
+                assert isinstance(app.screen, LineageActions)
+                menu = app.screen.query_one(OptionList)
+                menu.highlighted = menu.get_option_index('group-create')
+                await pilot.press('enter')
+                label = str(menu.get_option(command).prompt)
+                if len(expected) > 1:
+                    assert f'{len(expected)} selected' in label
+                    if hidden:
+                        assert f'{hidden} hidden' in label
+                    else:
+                        assert 'hidden' not in label
+                else:
+                    assert 'Selection' not in label
+                menu.highlighted = menu.get_option_index(command)
+                await pilot.press('enter')
+                await pilot.pause()
+                if command == 'create-downstream-model':
+                    assert isinstance(app.screen, DbtCreateScreen)
+                    body = app.screen.query_one('#dbt-create-body', TextArea).text
+                    assert body.count('{{') == len(expected)
+                    assert all('{{ ' + expr + ' }}' in body for expr in expected)
+                else:
+                    assert isinstance(app.screen, ExposureEditorScreen)
+                    assert sorted(app.screen._deps) == sorted(expected)
+                await pilot.press('escape')
+                assert canvas.multi_selected == before and canvas.focused_key == fact
+
+        # One hidden node, then multiple unrelated nodes, must not hijack Create.
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(source)
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(fact)
+        deps = ["ref('fct_orders')", "ref('stg_orders')", "source('raw', 'orders')"]
+        await check_create(deps, hidden=2)
+        assert canvas.apply_selector('All')
+        await check_create(deps)
+        canvas.clear_multi_select()
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(fact)
+        await check_create(["ref('fct_orders')"])
+
+
+@async_test
 async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_downstream_model(tmp_path, monkeypatch):
     from textual.widgets import TextArea
     from datapug.tui.dbt import DbtCreateScreen

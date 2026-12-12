@@ -1,6 +1,11 @@
 """User gestures crossing the boundaries between saved drafts, tools and live SQL."""
+import asyncio
+from threading import Event
+
+import pytest
 from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, TabbedContent, TextArea
 
+from datapug.engine import close_source
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
@@ -168,6 +173,65 @@ async def test_function_invalid_save_then_delete_only_selected_function(parquet_
         assert not session.history
     restored = Session(sources, data_dir=tmp_path)
     assert {k: f.body for k, f in restored.functions_for(parquet_source.id).items()} == {"kept": "SELECT 8"}
+
+
+@pytest.mark.parametrize("leave", ["#fn-back", "#fn-close", None])
+@async_test
+async def test_function_target_reconnect_preserves_current_view(parquet_source, tmp_path, monkeypatch, leave):
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    sql = "SELECT id FROM data WHERE id = 2\n"
+    target = session.source_key()
+    session.save_workspace(document=sql, source=target, dialect="duckdb", cursor=[1, 0])
+    started, release = Event(), Event()
+    build = session.build_parquet_source
+
+    def delayed_build(*args):
+        started.set()
+        if not release.wait(10):
+            raise RuntimeError("Test connection was not released")
+        return build(*args)
+
+    monkeypatch.setattr(session, "build_parquet_source", delayed_build)
+    app = DataPugApp(session)
+    try:
+        async with app.run_test(size=(150, 48)) as pilot:
+            await pilot.pause()
+            close_source(parquet_source)  # Lose the saved target after startup.
+            await command(app, pilot, "Query to function")
+            form = app.function_editor
+            form.query_one("#fn-name", Input).value = "one_row"
+            assert await pilot.click("#fn-reconnect")
+            assert await asyncio.to_thread(started.wait, 5)
+            if leave:
+                assert await pilot.click(leave)
+                assert not app.function_mode and app.editor.has_focus
+            else:
+                form.query_one("#fn-body", TextArea).focus()
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert session.source_connected() and session.source_key() == target
+            assert form.source_id == session.active_id and not form.query_one("#fn-reconnect").display
+            assert app.editor.text == sql and form.query_one("#fn-body", TextArea).text == sql
+            assert not session.history and not session.functions_for()
+            if leave:
+                assert not app.function_mode and app.editor.has_focus and not form.is_on_screen
+                assert session.workspace["active_view"] == "workspace"
+            else:
+                assert app.function_mode and form.query_one("#fn-body", TextArea).has_focus
+                assert await pilot.click("#fn-preview")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert [str(cell) for cell in form.preview_grid.get_row_at(0)] == ["2"]
+    finally:
+        release.set()
+        close_source(session.source)
+
+    restored = Session(data_dir=tmp_path).workspace
+    assert restored["active_view"] == ("workspace" if leave else "function")
+    assert restored["function_draft"]["name"] == "one_row"
+    assert restored["function_draft"]["body"] == sql
 
 
 @async_test

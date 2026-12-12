@@ -22,6 +22,8 @@ For an AI-drafted singular test or macro, enter a filename, choose **Add with AI
 
 SQL models, data tests, and project YAML autosave after a short pause or when you switch pages. **Pages** remembers open files and unsaved drafts. Removing a page doesn't delete the file. Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
 
+Press **Ctrl+S** to write the current draft, including a newly generated properties file you haven't edited yet. If the disk version changed, DataPug keeps your draft in Pages and reports the conflict instead of overwriting the file.
+
 Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file. **Apply** accepts one change; **Apply All** accepts only that file. Both leave Git staging untouched.
 
 | From the editor | Action |
@@ -39,6 +41,8 @@ Choose **Sheet** or press **Alt+Y** in a `.yml` or `.yaml` file. Use the arrows 
 - **Tests:** In **dbt → Files → tests → Add new test**, select a model. The sheet finds its row in shared properties or opens a draft beside the model. A dash means there is no column or test. Type a test into an empty cell, or press **Insert** for another test. Choose **Not null**, **Unique**, **Accepted values** or **Relationships** with the arrows, or type a custom test name. For details use **Tab** and enter values like `paid, void` or `customers.id`. **Alt+C** adds a column. **Alt+T** switches between tests and fields.
 - **Source tables:** Select a source and press **Alt+C** to add a table. Type its name and press **Enter**, or **Tab** to enter a physical name or `identifier=raw_orders; description=Orders` first. **Esc** ends repeated entry. Select a table and use **Alt+C** to add columns.
 - **Paste:** Copy a column of values from a spreadsheet and paste into **Value**, or paste **Test** and **Details** together. A block must fit existing rows. If a value is invalid, none of the block is applied.
+
+Finish or cancel a new table before starting project search and replace. If a Git update changes the file while you're entering a table, the sheet keeps your unfinished entry.
 
 Switching views without editing doesn't change the YAML. Incomplete YAML, anchors, aliases, custom tags, and other constructs the form can't preserve stay in raw text. Private `profiles.yml` files and generated directories are excluded from the explorer.
 

@@ -43,7 +43,11 @@ Use **Terminal command…** (`\run-command`) to stay in one terminal without los
 - **Non-interactive (stream in Runs):** runs a command with sanitized streamed output and cancellation in the **Runs** panel.
 - **Interactive (suspend TUI):** suspends DataPug, hands the active terminal session to a command or interactive shell, then resumes and automatically reconciles modified files, Git state, and dbt metadata while preserving dirty drafts.
 
-Before launch, the dialog displays the active dbt runtime, target, and profiles directory. Commands inherit the resolved dbt runtime environment (`PATH`, `VIRTUAL_ENV`, `DBT_PROFILES_DIR`, `DBT_TARGET`), and bare `dbt` invocations route to the active dbt runtime. Project-defined tasks discovered from `.datapug.toml`, `pyproject.toml`, `Makefile`, `justfile`, or `.pre-commit-config.yaml` require explicit trust bound to the file's SHA-256 fingerprint.
+Before launch, the dialog displays the active dbt runtime, target, and profiles directory. Commands inherit the resolved dbt environment (`PATH`, `VIRTUAL_ENV`, `DBT_PROFILES_DIR`, `DBT_TARGET`). Project-defined tasks discovered from `.datapug.toml`, `pyproject.toml`, `Makefile`, `justfile`, or `.pre-commit-config.yaml` require explicit trust bound to the file's SHA-256 fingerprint.
+
+In a dbt project, a command starting with `dbt` or `dbt.exe` uses the active runtime. In **both modes**, DataPug checks the selected profile output before starting a warehouse command, including on **Rerun** and for trusted tasks. For example, `dbt run --target prod` checks `prod` even if the dialog shows `dev`. If DataPug cannot verify the destination, check the working directory, profile and target. Supply each routing option once, immediately after the subcommand, with a literal value.
+
+This check does **not** cover commands you type inside an interactive shell, scripts or wrappers such as `make`, or an executable invoked by path. Use restricted database credentials for those commands too.
 
 ## Protect a destination
 

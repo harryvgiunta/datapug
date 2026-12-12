@@ -4,7 +4,7 @@ import codecs
 import json
 
 import pytest
-from textual.widgets import Button, OptionList
+from textual.widgets import Button, OptionList, TextArea
 
 from datapug.ai import client
 from datapug.line_patch import LinePatch
@@ -12,7 +12,8 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.diff_view import OrphanedReviewScreen
 from datapug.tui.pending_edits import FileReviewBar, NewFileReview
 from datapug.tui.session import Session
-from tests.omp_test_support import install_omp, project_app, script_steps, send_chat as send
+from tests.omp_test_support import finish_chat, install_omp, project_app, script_steps, send_chat as send
+from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_pending_editor import cell, frame
 
@@ -77,6 +78,8 @@ def test_dbt_hunks_rebase_file_only_header_and_companion_navigation(tmp_path, mo
         async with app.run_test(size=(158, 64)) as pilot:
             app.open_dbt_file(str(home), path)
             await send(app, pilot, 'Update the orders model and its description')
+            # The first diagnostic pass can move the hunk row between pointer down and up.
+            await feedback_ready(app, pilot)
             editor, chat = app.editor, app.ai_panel.chat
             header = app.query_one(FileReviewBar)
             assert chat is not None
@@ -112,6 +115,77 @@ def test_dbt_hunks_rebase_file_only_header_and_companion_navigation(tmp_path, mo
             assert app.session.ai_usage()['chat']['accepts'] == 1
             assert chat.proposal is None and not header.display and not editor.pending_patch
             assert not app.session.history
+    asyncio.run(scenario())
+
+
+def test_workspace_and_new_model_reviews_never_share_clicks_or_publication_baselines(tmp_path):
+    home = project(tmp_path)
+    context = 'models/context.sql'
+    put(home, context, 'select 0 as n\n')
+    path = 'models/orders.sql'
+    before, first, second = (f'select {n} as n\n' for n in (1, 10, 20))
+    model = put(home, path, before)
+    turns = iter((first, second))
+
+    async def turn(transport, frame):
+        await script_steps([('write_file', {'path': path, 'content': next(turns)})])(transport, frame)
+
+    async def scenario():
+        app = project_app(tmp_path, home, turn, auto_accept=False)
+        async with app.run_test(size=(158, 64)) as pilot:
+            app.open_dbt_file(str(home), context)
+            await send(app, pilot, 'Update orders from the workspace')
+            workspace = app.ai_panel.chat
+            assert workspace is not None and workspace.proposal
+            await open_review_path(app, pilot, path)
+            old = workspace.file_patches()[path]
+            assert app.editor.pending_patch is old and old.after == first
+
+            app.start_dbt_model_chat(None)
+            await pilot.pause()
+            assert not app.editor.pending_patch and not app.query_one(FileReviewBar).display
+            app.ai_panel.query_one('#ai-input', TextArea).load_text('Update orders for the new model')
+            app.ai_panel.action_send()
+            await finish_chat(app, pilot)
+            new_model = app.ai_panel.chat
+            assert new_model is not None and new_model.model_folder == '' and new_model.proposal
+            assert workspace.selected and new_model.selected
+            fresh = new_model.file_patches()[path]
+            assert app.editor.pending_patch is fresh and fresh.after == second
+            assert not app.ai_chats.apply(workspace, app.ai_panel, path=path, patch=old)
+            app.pending_edits.apply(old, old.hunks[0])
+            assert model.read_text() == before
+
+            # A file change is not a chat switch. Review returns with this file.
+            app.open_dbt_file(str(home), context)
+            assert not app.editor.pending_patch
+            app.open_dbt_file(str(home), path)
+            await pilot.pause()
+            assert app.editor.pending_patch is fresh
+
+            # Queue both kinds of Apply, then switch chats before either dispatches.
+            app.query_one('#apply-file', Button).press()
+            app.query_one('#ai-apply', Button).press()
+            app.open_ai_chat(workspace.id)
+            await pilot.pause()
+            assert model.read_text() == before and app.editor.pending_patch is old
+            assert await pilot.click('#apply-file')
+            await pilot.pause()
+            assert model.read_text() == first and workspace.proposal is None
+            assert new_model.context is not None
+            draft = new_model.proposal.dbt_drafts[0]
+            assert new_model.context.publication_draft(draft).before.text == before
+
+            # The model chat still targets the project, not this page. Only its
+            # independent disk baseline prevents overwriting the workspace edit.
+            app.open_ai_chat(new_model.id)
+            await pilot.pause()
+            assert not app.editor.pending_patch
+            assert await pilot.click('#ai-apply')
+            await pilot.pause()
+            assert new_model.validation_error and model.read_text() == first
+            assert app.session.ai_usage()['chat']['accepts'] == 1 and not app.session.history
+
     asyncio.run(scenario())
 
 

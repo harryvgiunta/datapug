@@ -58,7 +58,10 @@ _ARTIFACTS = ("manifest.json", "run_results.json")
 _EVENT_LIMIT = 1024 * 1024
 _PREVIEW_MAX = 100
 _CELL_MAX = 4096
-_LIST_LIMIT = 500
+_LIST_PREVIEW_LIMIT = 500
+# Match the project inventory ceiling. With 512-byte ASCII IDs this bounds
+# each complete scope listing to under 10 MiB of ID text.
+_LIST_LIMIT = 20_000
 _LIVE_NODE_LIMIT = 2_000
 _SELECTION_TOKEN = re.compile(r"[A-Za-z0-9_*?@+.:/\[\],][A-Za-z0-9_*?@+.:/\[\],=-]{0,511}")
 _LIST_TYPES = {
@@ -279,6 +282,15 @@ class DbtRun:
     indirect_selection: IndirectSelection | None = None
     macro_name: str = ""
     macro_args: str = field(default="", repr=False)
+    selector_revision: str | None = field(default=None, repr=False)
+
+    def with_review_inputs(self) -> DbtRun:
+        """Bind a selection to the saved project, including additions and selector definitions."""
+        project = DbtFiles(self.root)
+        # A selector can change meaning without changing its name, size or timestamps.
+        # Bind even the absence of selectors.yml: adding a default can change dbt ls.
+        return replace(self, project_inputs=dbt_project_inputs(project),
+                       selector_revision=project.read("selectors.yml", missing=True).revision)
 
     @property
     def _needs_graph(self) -> bool:
@@ -377,13 +389,16 @@ class DbtRun:
             return "& " + " ".join("'" + re.sub("['\u2018\u2019\u201a\u201b]", lambda m: m[0] * 2, arg) + "'" for arg in args)
         return shlex.join(args)
 
-    async def list_nodes(self) -> tuple[tuple[str, ...], int]:
+    async def list_nodes(self, *, complete: bool = False) -> tuple[tuple[str, ...], int]:
+        """Return display IDs and total, or every ID for scope comparisons and dirty guards."""
         if self.verb not in _LIST_TYPES or self._needs_graph:
             raise DbtError("Choose a dbt selection before previewing nodes.")
         await asyncio.to_thread(_check_state, self.root, self.artifact_dir,
                                 str(self.state_path) if self.state_path else "", self.defer)
         events = _Events("list", self.limit, None)
         events.resource_types = _LIST_TYPES[self.verb]
+        if not complete:
+            events.list_limit = _LIST_PREVIEW_LIMIT
         with tempfile.TemporaryDirectory(prefix="datapug-dbt-list-") as directory:
             temp = Path(directory)
             if self.state_path:
@@ -391,8 +406,13 @@ class DbtRun:
             code = await _execute(self, self._args(temp / "target", temp / "logs", list_nodes=True), events)
         if code:
             raise DbtError(events.failure())
-        if not events.invocation or events.conflict or events.invalid_list:
+        if events.list_count > _LIST_LIMIT:
+            raise DbtError(f"dbt ls exceeds the {_LIST_LIMIT:,}-node review limit. Narrow the selection and preview again.")
+        if (not events.invocation or events.conflict or events.invalid_list
+                or complete and len(events.listed) != events.list_count):
             raise DbtError("dbt did not return verifiable node IDs. No command was approved.")
+        if self.selector_revision is not None:
+            await asyncio.to_thread(_check_execution_project, self)
         return tuple(events.listed), events.list_count
 
     def _env(self) -> dict[str, str]:
@@ -1054,6 +1074,7 @@ class _Events:
         self.last_progress = ""
         self.listed: list[str] = []
         self.list_count = 0
+        self.list_limit = _LIST_LIMIT
         self.resource_types: set[str] | None = None  # Manual list previews filter to the proposed command's types.
         self.invalid_list = False
         self.no_packages = False
@@ -1179,7 +1200,7 @@ class _Events:
             else:
                 if self.resource_types is None or node.partition(".")[0] in self.resource_types:
                     self.list_count += 1
-                    if len(self.listed) < _LIST_LIMIT:
+                    if len(self.listed) < self.list_limit:
                         self.listed.append(node)
         elif self.verb == "show" and key == _SHOW_EVENT and data.get("is_inline") is True:
             # Second matching preview event makes the result ambiguous, even if
@@ -1423,6 +1444,9 @@ def _check_execution_project(run: DbtRun) -> None:
             _check_test_file(project, run.model_path, run.source_revision)
     for path, revision in run.model_inputs:
         _check_source(project, path, revision)
+    if (run.selector_revision is not None
+            and project.read("selectors.yml", missing=True).revision != run.selector_revision):
+        raise DbtError("The reviewed selectors.yml changed. Preview the selection again.")
     if run.project_inputs and dbt_project_inputs(project) != run.project_inputs:
         raise DbtError("The saved dbt project inputs changed. Review the files before validating again.")
 
@@ -1640,7 +1664,7 @@ def _before_run(run: DbtRun) -> _Before:
         raise DbtError("Cannot verify the dbt inputs. Check the project and profile paths and permissions.")
     if run.model_path:
         _check_source(project, run.model_path, run.source_revision)
-    if run.model_inputs:
+    if run.model_inputs or run.selector_revision is not None:
         _check_execution_project(run)
     _check_state(run.root, run.artifact_dir, str(run.state_path) if run.state_path else "", run.defer)
     _check_output_files(*(run.artifact_dir / name for name in _ARTIFACTS), run.artifact_dir / "sources.json", run.log_dir / "dbt.log")

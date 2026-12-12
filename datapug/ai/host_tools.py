@@ -41,6 +41,7 @@ from .sandbox import SandboxRunner
 SCHEMA_PAGE_LIMIT = 262_144
 MAX_RESULT_CHARS = 1_048_576
 MAX_QUERY_CHARS = 524_288
+CHAT_HISTORY_LIMIT = 10
 
 DbtRunnerCallback = Callable[[str, str, str], Awaitable[dict[str, Any]]]
 SaveFunctionApprover = Callable[[StagedFunctionDraft], Awaitable[tuple[bool, str]]]
@@ -352,7 +353,8 @@ class HostToolBroker:
                 ),
                 HostToolSpec(
                     "read_query_history",
-                    "Read up to 50 recent queries from this source workspace (requires per-workspace Allow Query History permission).",
+                    f"Read or filter only the {CHAT_HISTORY_LIMIT} newest SQL entries in this workspace "
+                    "(requires Allow Query History in Chat).",
                     {
                         "type": "object",
                         "properties": {"query": {"type": "string"}},
@@ -607,10 +609,13 @@ class HostToolBroker:
             if self._history_grant is None or self.session.chat_history_grant(self.source_key) != self._history_grant:
                 return {"error": "Allow Query History in Chat is off or was revoked for this workspace."}
             q = str(args.get("query") or "").casefold()
-            matches = (e for e in self.session.history_for(self.source_key) if q in e.doc.casefold())
+            recent = islice(self.session.history_for(self.source_key), CHAT_HISTORY_LIMIT)
             return {
                 "source": self.source.id,
-                "history": [{"document": e.doc[:24_000], "rows": e.rows, "at": e.at} for e in islice(matches, 50)],
+                "history": [
+                    {"document": e.doc[:24_000], "rows": e.rows, "at": e.at}
+                    for e in recent if not q or q in e.doc.casefold()
+                ],
             }
         if name == "run_dbt":
             assert self._dbt_runner is not None

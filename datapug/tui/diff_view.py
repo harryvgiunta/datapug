@@ -860,6 +860,8 @@ class LineageDiffPopup(Vertical, can_focus=True):
             if impact
             else f"Impact Overview · {report.summary_text()}"
         )
+        if impact and impact.status == NodeDiffStatus.UNCHANGED and impact.file_diff:
+            title_text = f"File diff · {impact.path}"
         self.query_one("#lineage-diff-title", Static).update(title_text)
         mode_text = f"{report.mode.value}: {report.label}"
         self.query_one("#lineage-diff-mode", Static).update(mode_text)
@@ -2087,6 +2089,10 @@ class DiffController:
         )
 
     def open_dbt_build_selector(self) -> None:
+        # Both the graph toolbar and the floating comparison can launch a build.
+        lineage = self.ide.lineage
+        if lineage.visible and not lineage.project_action_allowed():
+            return
         mgr = self.active_manager()
         home = self.ide._dbt_home
         if mgr is None or not home:
@@ -2112,6 +2118,9 @@ class DiffController:
 
         def run_selected(plan: DbtBuildPlan | None) -> None:
             if plan is None or plan.empty:
+                return
+            if home != self.ide._dbt_home or home != self.ide.session.dbt_project_dir:
+                self.ide._set_status("Open the configured dbt project and review the build selection again.")
                 return
             if not self.ide._dbt_action_allowed("Run diff-driven dbt build"):
                 return

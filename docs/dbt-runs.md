@@ -76,6 +76,8 @@ Completed, failed, and cancelled runs keep their classified output across restar
 3. For state selection or deferral, supply a separate state directory containing `manifest.json`. Deferral uses that same manifest. A selector such as `source_status:fresher+` also needs the previous state's `sources.json` and current freshness results for the reviewed target; preview does not produce them.
 4. Choose **Preview nodes** to have the selected dbt runtime list the selection without building it. Review the target and nodes, then choose **Run selection** to execute, or **Copy CLI** to copy the command. The copy omits `--vars` values; supply them privately to reproduce an overridden run.
 
+If a selector definition or saved project inputs change after preview, preview the selection again before running. The sidebar lists at most 500 nodes. Lineage checks the complete selection, including nodes beyond that display limit, and asks you to narrow scopes over 20,000 nodes.
+
 ## Set project variables or override one run
 
 1. Open **dbt → Files → Actions → Edit Project Variables** (`\dbt-vars`). The editor identifies which file owns `vars:`: `dbt_project.yml` or the project-root `vars.yml`. If both define variables, consolidate them in **Files** first.

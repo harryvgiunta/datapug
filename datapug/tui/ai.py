@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from uuid import uuid4
 
 from rich.text import Text
@@ -58,7 +58,7 @@ from datapug.line_patch import LineHunk, LinePatch, editor_replacement
 from datapug.sql import FnDef, format_parameters
 from .chat_dbt_action import ChatDbtAction
 from .editing import DraftTextArea
-from .pending_edits import PendingEdits
+from .pending_edits import PendingEdits, ReviewButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -1977,6 +1977,8 @@ class AIChats:
         if (
             self.closing
             or self.chats.get(chat.id) is not chat
+            or panel.chat is not chat
+            or chat.closed
             or chat.worker is not None
             or chat.validation_error is not None
             or chat.proposal is None
@@ -2009,7 +2011,7 @@ class AIChats:
                 return False
         elif not self._foreground(chat, panel):
             return False
-        live = panel._target_for(chat) if patch is not None else panel.snapshot()
+        live = panel.snapshot()
         if not self.target_applicable(chat, live, path=path):
             chat.status_text = "Target changed. History is preserved, but this proposal cannot be applied."
             self.changed(chat)
@@ -2665,6 +2667,20 @@ class AIUsageScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class ApplyProposalButton(ReviewButton[AIProposal]):
+    """Keep a queued Apply bound to the proposal that was actually shown."""
+
+    class Requested(Message):
+        def __init__(self, proposal: AIProposal) -> None:
+            super().__init__()
+            self.proposal = proposal
+
+    def press(self) -> Self:
+        if self.patch is not None and not self.disabled and self.is_on_screen:
+            self.post_message(self.Requested(self.patch))
+        return self
+
+
 class AIPanel(Vertical):
     """A view of one selectable chat. Hiding/unmounting never owns cancellation."""
 
@@ -2700,7 +2716,7 @@ class AIPanel(Vertical):
         self.return_focus = return_focus
         self.reveal = reveal
         self.review = review
-        self._review_paths: tuple[str | None, ...] = ()
+        self._review_files: tuple[tuple[str | None, LinePatch], ...] = ()
         self.chat_id: str | None = None
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
@@ -2781,7 +2797,7 @@ class AIPanel(Vertical):
                 tooltip=binding_tooltip([b for b in self.BINDINGS if isinstance(b, Binding)], "send", context="AI pane focused"),
             )
             yield Button("Cancel", id="ai-cancel", disabled=True, compact=True)
-            yield Button("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
+            yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         with Horizontal(classes="ai-buttons"):
             yield Button("New chat", id="ai-clear", compact=True)
             yield Button(
@@ -3067,13 +3083,13 @@ class AIPanel(Vertical):
             (proposal.kind == "document" and has_page)
             or (proposal.kind == "dbt" and proposal.dbt_move is None and (bool(proposal.dbt_drafts) or has_page))
         )
-        paths = tuple(chat.file_patches()) if inline and chat and not chat.worker else ()
+        files = tuple(chat.file_patches().items()) if inline and chat and not chat.worker else ()
         listing = self.query_one("#ai-review-files", OptionList)
-        if self._review_paths != paths:
-            self._review_paths = paths
-            listing.clear_options().add_options(Option(Text(path or "Current query"), id=path) for path in paths)
-            listing.styles.height = min(5, len(paths))
-        listing.display = bool(paths)
+        if self._review_files != files:
+            self._review_files = files
+            listing.clear_options().add_options(Option(Text(path or "Current query"), id=path) for path, _ in files)
+            listing.styles.height = min(5, len(files))
+        listing.display = bool(files)
         if self.review is not None:
             self.review.sync()
         return inline
@@ -3081,7 +3097,8 @@ class AIPanel(Vertical):
     @on(OptionList.OptionSelected, "#ai-review-files")
     def _open_review_file(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if self.chat is not None and self.review is not None:
+        if (self.chat is not None and self.review is not None
+                and any(option is event.option for option in event.option_list.options)):
             self.review.open(self.chat, event.option.id)
 
     def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch) -> bool:
@@ -3097,6 +3114,8 @@ class AIPanel(Vertical):
         current = self.snapshot()
         self._draw_target(chat, current)
         inline = self._draw_review_files(chat)
+        apply = self.query_one(ApplyProposalButton)
+        apply.patch = chat.proposal if chat else None
         status_view = self.query_one(ChatStatus)
         evidence_button = self.query_one("#ai-evidence", Button)
         attached = chat.attachment if chat else None
@@ -3120,8 +3139,8 @@ class AIPanel(Vertical):
             status_view.set_status(unavailable or "Send a message or choose New chat to start a conversation.")
             self.query_one("#ai-send", Button).disabled = self.manager.closing or bool(unavailable)
             self.query_one("#ai-cancel", Button).disabled = True
-            self.query_one("#ai-apply", Button).disabled = True
-            self.query_one("#ai-apply", Button).label = "Apply"
+            apply.disabled = True
+            apply.label = "Apply"
             self.query_one("#ai-input", TextArea).border_subtitle = "Shift+Enter: newline · Enter: send"
             self.query_one("#ai-question").display = False
             self.query_one("#ai-question-other", Input).value = ""
@@ -3174,7 +3193,6 @@ class AIPanel(Vertical):
             "Enter: interrupt & steer · Shift+Enter: newline" if self.busy else "Shift+Enter: newline · Enter: send"
         )
         self.query_one("#ai-cancel", Button).disabled = not self.busy
-        apply = self.query_one("#ai-apply", Button)
         apply.label = (
             "Apply anyway"
             if chat.proposal is not None and chat.query_warning
@@ -3416,7 +3434,6 @@ class AIPanel(Vertical):
         actions = {
             "ai-send": self.action_send,
             "ai-cancel": self.action_cancel,
-            "ai-apply": self.action_apply,
             "ai-clear": self.action_clear,
             "ai-settings": self.action_settings,
             "ai-evidence": self.action_evidence,
@@ -3604,6 +3621,12 @@ class AIPanel(Vertical):
             target = self.snapshot()
         if self.manager.start(self.chat, target, prompt):
             self._set_input("")
+
+    @on(ApplyProposalButton.Requested)
+    def _apply_reviewed(self, event: ApplyProposalButton.Requested) -> None:
+        event.stop()
+        if self.chat is not None and event.proposal is self.chat.proposal:
+            self.action_apply()
 
     def action_apply(self) -> None:
         if self.chat is not None:

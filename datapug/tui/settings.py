@@ -145,6 +145,60 @@ class BindingEntry:
     scope: str
     group: str
     editable: bool
+    app_binding: bool = False
+
+
+_WORKSPACE_MENUS = {
+    "Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
+    "Page / Conversation lists", "dbt Files",
+}
+
+
+def _app_overlaps(command: BindingEntry, other: BindingEntry) -> bool:
+    """Mirror DataPugApp.check_action gates, independent of the Settings section."""
+    if other.app_binding:
+        return True  # Textual replaces colliding keys on the same binding map.
+    if command.binding.id in {"app_close_output", "app_close_result_tab"}:
+        return other.group == "Results"
+    if other.scope == "menus" and other.group not in _WORKSPACE_MENUS:
+        return False  # A modal owns the keyboard.
+    if command.scope == "global":
+        return other.scope != "menus" or command.binding.priority
+    if other.scope == "query_intellisense_closed":
+        return True
+    if not command.binding.priority:
+        return False
+    if other.scope == "query_intellisense_open" or other.group == "Lineage editor":
+        return True
+
+    # These editor commands dispatch from the app *before* the focused pane.
+    # Include transient states (e.g. Cancel while busy), not just current focus.
+    action = command.binding.action.partition("(")[0]
+    if action == "cancel_operation":
+        return True
+    if action in {"run", "run_default", "run_selected", "run_or_chat", "compile"}:
+        if other.group in {"AI", "Sidebar"}:
+            return action in {"run_or_chat", "compile"}
+        return other.group not in {"Lineage canvas", "Lineage code preview"}
+    if other.group == "Find / Replace":
+        return action in {"find_sql", "save_file", "format_sql", "query_sections"}
+    return other.group == "Results" and action == "find_sql"
+
+
+def _bindings_overlap(left: BindingEntry, right: BindingEntry) -> bool:
+    if left.app_binding:
+        return _app_overlaps(left, right)
+    if right.app_binding:
+        return _app_overlaps(right, left)
+    if left.scope == right.scope:
+        return left.group == right.group
+    # Non-priority editing keys (including Tab to indent) remain fallbacks when
+    # IntelliSense doesn't consume the key.
+    if left.scope == "query_intellisense_open":
+        return right.scope == "query_intellisense_closed" and right.binding.priority
+    if right.scope == "query_intellisense_open":
+        return left.scope == "query_intellisense_closed" and left.binding.priority
+    return False
 
 
 def binding_catalog() -> list[BindingEntry]:
@@ -222,19 +276,23 @@ def binding_catalog() -> list[BindingEntry]:
     entries: list[BindingEntry] = []
     seen_ids: set[str] = set()
     for scope, group, raw in sources:
-        for binding in Binding.make_bindings(raw):
+        app_binding = scope == "global" or raw is editor_app_bindings
+        for spec in raw:
+            # make_bindings splits aliases; deduplicating by ID afterwards would
+            # silently drop all but the first key from conflict checks and Default.
+            binding = spec if isinstance(spec, Binding) else Binding(*spec)
             if not binding.description:
                 continue
             if binding.id is not None:
                 if binding.id in seen_ids:
                     continue
                 seen_ids.add(binding.id)
-                entries.append(BindingEntry(binding, scope, group, True))
+                entries.append(BindingEntry(binding, scope, group, True, app_binding))
             else:
                 # Multi-key aliases (`ctrl+c,super+c`) without an ID are framework defaults.
                 if "," in str(binding.key):
                     continue
-                entries.append(BindingEntry(binding, scope, group, False))
+                entries.append(BindingEntry(binding, scope, group, False, app_binding))
     return entries
 
 
@@ -975,8 +1033,7 @@ class CompletionKeyScreen(ModalScreen[None]):
             validate_binding_key(key, action=self.binding_id, scope=self.scope, allow_multiple=allow_multiple)
             conflict = self._conflicting_action(key)
             if conflict:
-                scope_name = SCOPE_LABELS.get(self.scope, self.entry.group)
-                raise ValueError(f"{label} is already used for {conflict} in {scope_name}.")
+                raise ValueError(f"{label} is already used for {conflict}.")
         except ValueError as exc:
             error.update(str(exc))
             save.disabled = True
@@ -988,68 +1045,30 @@ class CompletionKeyScreen(ModalScreen[None]):
         save.focus()
 
     def _conflicting_action(self, key: str) -> str:
-        """Check overlapping actions within the active pane-state scope."""
-        identities = set(key_identities(key))
+        """Compare effective shortcuts wherever the two actions can dispatch."""
+        keys = key_identities(key)
+        identities = set(keys)
+        restoring = keys == key_identities(self.binding.key)
         effective = self.ide.session.keymap
-        catalog = binding_catalog()
-        pane_gated_global = {"app_close_output", "app_close_result_tab"}
-        non_modal_menu_groups = {"Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
-                                 "Page / Conversation lists", "dbt Files"}
-
-        def overlaps(other: BindingEntry) -> bool:
-            if other.binding.id == self.binding_id:
-                return False
-            if self.scope == "query_intellisense_open":
-                if other.scope == "query_intellisense_open":
-                    return True
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                if other.scope == "query_intellisense_closed":
-                    if self.binding_id == "completion_accept" and other.binding.id == "indent_sql":
-                        return False  # Indent is the fallback when Tab cannot accept a suggestion.
-                    return other.binding.priority
-                return False
-            if self.scope == "query_intellisense_closed":
-                if other.scope == "query_intellisense_closed":
-                    return True
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                return False
-            if self.scope == "lineage":
-                if other.scope == "lineage":
-                    return other.group == self.entry.group
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                return False
-            if self.scope == "menus":
-                if other.scope == "menus":
-                    return other.group == self.entry.group
-                if other.scope == "global" and self.entry.group in non_modal_menu_groups:
-                    return other.binding.priority and other.binding.id not in pane_gated_global
-                return False
-            # Global scope overlaps with global, query-editing, and lineage bindings
-            # unless this binding itself is pane-gated (Escape output / Ctrl+W result tab).
-            if self.binding_id in pane_gated_global:
-                return other.scope == "global" and other.binding.id in pane_gated_global
-            if other.scope == "global":
-                return other.binding.id not in pane_gated_global
-            return other.scope in {"query_intellisense_closed", "query_intellisense_open", "lineage"}
-
-        for other in catalog:
-            if not overlaps(other):
+        for other in binding_catalog():
+            if other.binding.id == self.binding_id or not _bindings_overlap(self.entry, other):
                 continue
             active_key = effective.get(other.binding.id, other.binding.key) if other.binding.id else other.binding.key
-            if identities & set(key_identities(active_key)):
-                return other.binding.description or "an application command"
+            # Preserve intentional defaults (Ctrl+F delegates to Results Find,
+            # Ctrl+Enter to AI Send), but never ignore a conflicting override.
+            if restoring and active_key == other.binding.key:
+                continue
+            if not identities.isdisjoint(key_identities(active_key)):
+                return f"{other.binding.description} ({other.group})"
 
-        if self.scope == "query_intellisense_closed":
+        if self.scope == "query_intellisense_closed" and not restoring:
             # Prevent remapping closed-editor actions onto built-in TextArea editing/navigation keys.
             for built_in in Binding.make_bindings((*TextArea.BINDINGS, *DraftTextArea.BINDINGS)):
-                if identities & set(key_identities(built_in.key)):
+                if not identities.isdisjoint(key_identities(built_in.key)):
                     return built_in.description or f"editor {built_in.action}"
 
         if (self.ide.ENABLE_COMMAND_PALETTE
-                and self.scope != "menus"
+                and (self.scope != "menus" or self.entry.group in _WORKSPACE_MENUS)
                 and key_identity(self.ide.COMMAND_PALETTE_BINDING) in identities):
             return "the command palette"
         return ""

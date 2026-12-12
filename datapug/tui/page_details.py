@@ -430,8 +430,9 @@ class PageDetails(Vertical):
                     self.query_one("#page-details-cancel", Button).display = False
                     self.sync_doc_button()
 
-    def generate_background(self, page_id: str | None = None, *, automatic: bool = False) -> bool:
+    def generate_background(self, page_id: str | None = None, *, submitted_document: str | None = None) -> bool:
         """Document a query page in the background without blocking editing or page switches."""
+        automatic = submitted_document is not None
         if self.ide._closing or not self.is_mounted:
             return False
         target_id = page_id or self.ide._document_identity
@@ -473,7 +474,7 @@ class PageDetails(Vertical):
         details = (self.values() if target_id == self.page_id
                    else {"title": page.get("title", ""), "description": page.get("description", "")})
         if automatic:
-            if details["title"].strip() or details["description"].strip():
+            if document != submitted_document or details["title"].strip() or details["description"].strip():
                 return False
             attempt_key = (target_id, document)
             if attempt_key in self._auto_attempted:

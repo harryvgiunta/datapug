@@ -1,7 +1,6 @@
 """Present guarded chat edits on the authored file, never in its document text."""
 from __future__ import annotations
 
-from itertools import chain
 from typing import TYPE_CHECKING, Self
 
 from textual import events, on
@@ -22,14 +21,11 @@ if TYPE_CHECKING:
     from .app import DataPugApp
 
 
-class ApplyFileButton(Button):
-    class Requested(Message):
-        def __init__(self, patch: LinePatch | FileDiff) -> None:
-            super().__init__()
-            self.patch = patch
+class ReviewButton[T](Button):
+    """A mouse press must end on the same review item it started on."""
 
-    patch: LinePatch | FileDiff | None = None
-    _mouse_patch: LinePatch | FileDiff | None = None
+    patch: T | None = None
+    _mouse_patch: T | None = None
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         self._mouse_patch = self.patch if event.button == 1 else None
@@ -40,6 +36,13 @@ class ApplyFileButton(Button):
         pressed, self._mouse_patch = self._mouse_patch, None
         if pressed is not None and pressed is self.patch:
             self.press()
+
+
+class ApplyFileButton(ReviewButton["LinePatch | FileDiff"]):
+    class Requested(Message):
+        def __init__(self, patch: LinePatch | FileDiff) -> None:
+            super().__init__()
+            self.patch = patch
 
     def press(self) -> Self:
         if self.patch is not None and not self.disabled and self.is_on_screen:
@@ -110,16 +113,18 @@ class PendingEdits:
     def __init__(self, ide: DataPugApp) -> None:
         self.ide = ide
         self.current: tuple[AIChat, str | None, LinePatch] | None = None
-        self._chosen: str | None = None
 
     def _available(self, chat: AIChat) -> bool:
         ide, target = self.ide, chat.target
-        return bool(target and not target.unavailable and chat.proposal and chat.context and not chat.worker
+        # Selection is per scope (workspace, new-model folder, ...). Only the
+        # panel's current chat owns the review, even with the sidebar hidden.
+        return bool(chat is ide.ai_panel.chat and target and not target.unavailable
+                    and chat.proposal and chat.context and not chat.worker
                     and not chat.closed and chat.selected and not chat.validation_error
                     and chat.source_key == ide._workspace_key == ide.session.source_key()
                     and ide.ai_chats._provider_current(chat) and not chat.context.replacement_guard(chat.proposal)
-                    and (target == ide.ai_panel._target_for(chat) or ide._chat_page_current(target)
-                         or ide.ai_chats._run_fix_current(chat, ide.ai_panel._target_for(chat))))
+                    and (target == ide.ai_panel.snapshot() or ide._chat_page_current(target)
+                         or ide.ai_chats._run_fix_current(chat, ide.ai_panel.snapshot())))
 
     def lineage_paths(self) -> tuple[str, ...]:
         """Include new dbt files which do not have graph nodes until publication."""
@@ -141,18 +146,16 @@ class PendingEdits:
         if link and ide._inline_git_target() is None:
             return None
         path = link['path'] if link else None
-        chats = ide.ai_chats.chats
-        preferred = chats.get(self._chosen) if self._chosen else None
-        for chat in chain((preferred, ide.ai_panel.chat), reversed(chats.values())):
-            if chat is None or (target := chat.target) is None or not self._available(chat):
-                continue
-            if path is None and (target.model_folder is not None or target.identity[1] != ide._document_identity):
-                continue
-            if link and target.dbt_home != link['project_dir']:
-                continue
-            patch = chat.file_patches().get(path)
-            if patch and patch.hunks and patch.before == ide._page_document(ide.editor.text):
-                return chat, path, patch
+        chat = ide.ai_panel.chat
+        if chat is None or (target := chat.target) is None or not self._available(chat):
+            return None
+        if path is None and (target.model_folder is not None or target.identity[1] != ide._document_identity):
+            return None
+        if link and target.dbt_home != link['project_dir']:
+            return None
+        patch = chat.file_patches().get(path)
+        if patch and patch.hunks and patch.before == ide._page_document(ide.editor.text):
+            return chat, path, patch
         return None
 
     def sync(self) -> None:
@@ -232,7 +235,6 @@ class PendingEdits:
         target, proposal = chat.target, chat.proposal
         if not target or not proposal or not self._available(chat) or path not in chat.file_patches():
             return
-        self._chosen = chat.id
         if path is None:
             if target.identity[1] != ide._document_identity:
                 ide.open_page(target.identity[1])

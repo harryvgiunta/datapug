@@ -391,6 +391,62 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
 
 
 @async_test
+async def test_lineage_accept_clears_only_published_model_with_companion_still_staged(tmp_path):
+    repo = _make_sqlite_dbt_repo(tmp_path / "shop")
+    app = _app_for_repo(tmp_path, repo)
+    orders = "models/staging/stg_orders.sql"
+    revenue = "models/marts/fct_revenue.sql"
+    original = (repo / revenue).read_text()
+    updated = (repo / orders).read_text() + "-- reviewed\n"
+    install_omp(app.session, script_steps([
+        ("write_file", {"path": orders, "content": updated}),
+        ("write_file", {"path": revenue, "content": original + "-- staged\n"}),
+    ]), config=None)
+
+    async with app.run_test(size=(160, 56)) as pilot:
+        await settle_catalog(app, pilot)
+        app.open_dbt_file(str(repo), orders)
+        app.action_ai()
+        await pilot.pause()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging and revenue")
+        app.ai_panel.action_send()
+        await finish(app, pilot)
+        chat = app.ai_panel.chat
+        assert chat is not None and set(chat.file_patches()) == {orders, revenue}
+        assert await pilot.click("#apply-file")
+        await pilot.pause()
+        assert set(chat.file_patches()) == {revenue} and (repo / orders).read_text() == updated
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+        assert not mgr.is_locked(revenue)
+
+        app.ai_panel.action_close()
+        app.lineage.open_graph()
+        await _wait_for_condition(pilot, lambda: app.lineage.current and app.lineage.graph is not None)
+        keys = {node.path: key for key, node in app.lineage.graph.nodes.items()}
+        await _wait_for_condition(pilot, lambda: app.lineage.ai_file_diff(keys[orders]) is not None)
+        canvas = app.lineage.canvas
+        for path in (orders, revenue):
+            assert canvas.model_badges.for_node(keys[path]).ai_pending
+            assert "[AI]" in _dbt_file_label(app, path)
+            assert "[AI]" in _schema_label(app, Path(path).stem)
+
+        app.lineage.show_node(keys[orders])
+        await pilot.pause()
+        assert await pilot.click("#lineage-show-apply")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert not mgr.is_locked(orders) and app.pending_edits.lineage_paths() == (revenue,)
+        assert not canvas.model_badges.for_node(keys[orders]).ai_pending
+        assert "[AI]" not in _dbt_file_label(app, orders)
+        assert "[AI]" not in _schema_label(app, "stg_orders")
+        assert canvas.model_badges.for_node(keys[revenue]).ai_pending
+        assert "[AI]" in _dbt_file_label(app, revenue)
+        assert "[AI]" in _schema_label(app, "fct_revenue")
+        assert (repo / revenue).read_text() == original and not app.session.history
+
+
+@async_test
 async def test_git_diff_custom_baseline_and_branch_compare_badges_and_ui_management(tmp_path):
     repo = _make_sqlite_dbt_repo(tmp_path / "shop")
     # Create feature branch with committed edit to stg_orders.sql (clean working tree vs HEAD!).

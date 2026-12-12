@@ -54,6 +54,12 @@ restores the selector. Exploring a branch can temporarily reveal extra context.
 Filtering does not change your dbt multi-selection. Check the hidden selection count
 or use **Clear selection** before resolving a new execution scope.
 
+**Create Downstream Model** and **Create Exposure** use the card you opened
+the menu on. If that card is part of a multi-selection, the menu shows the
+selection size and how many cards are hidden. Eligible hidden resources are
+included in the starter SQL or exposure dependencies. Opening Create on a
+different card uses only that card and keeps your selection intact.
+
 | Key | Action |
 | --- | --- |
 | **H / Left**, **L / Right** | Focus a connected upstream/downstream node |
@@ -76,10 +82,12 @@ than mounting a widget for every card.
 
 Double-click a model or source card to **Show** its authored SQL or YAML in a
 read-only floating window without replacing your editor page. **Edit** opens the
-full editor inside Lineage; **Show diffs** opens the node's code, column, and
-impact comparison when a diff is available. Escape from that comparison returns
-to Show; Escape again returns to the graph. Menus, completion, and Find close
-before the floating editor does. Your draft stays intact.
+full editor inside Lineage. **Show diffs** shows the card's file, column changes,
+or downstream impact. If nothing changed, you stay in Show with a status message.
+For shared YAML, a file diff can include changes to other entries in that file.
+Choose **Project Diff Overview** in the card's evidence menu for the whole comparison.
+Escape from a comparison returns to Show; Escape again returns to the graph.
+Menus, completion, and Find close before the floating editor does. Your draft stays intact.
 
 ## Apply AI changes without leaving Lineage
 
@@ -104,6 +112,11 @@ the real editor alongside the graph. Preview opens a native `SELECT * … LIMIT 
 draft; it does not execute it. Builds use the existing guarded dbt runner and
 require saved selected drafts. F5 and SQL-run shortcuts do not execute the SQL
 hidden behind a full graph tab.
+
+If you change the workspace's dbt project while a page from the previous project
+is open, its graph still follows that page. You can inspect and navigate its
+files, but project actions such as Move, Create and Build are unavailable. Open
+a file from the configured project or switch the project back before using them.
 
 For a SQL test or standalone unit-test YAML file, choose **Delete Test File…** from
 the test node's **Actions** menu or the open file's **Actions** menu. **Project Actions →

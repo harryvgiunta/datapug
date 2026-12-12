@@ -347,3 +347,48 @@ async def test_query_snapshot_follows_autosave_but_rejects_later_source_edits(
             assert [run.verb for run in sqlite_dispatch] == ["show"]
         assert app.editor.text == "select 42 as answer" and not app.runs.records
         assert not app.session.history and not app.session.source_connected()
+
+
+@async_test
+async def test_full_lineage_does_not_dispatch_hidden_query_actions(tmp_path, d1_source, d1_harness):
+    from tests.test_dbt_analysis import feedback_ready
+
+    root = project(tmp_path)
+    put(root, 'models/orders.sql', 'select 1 as id')
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(145, 50)) as pilot:
+        assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
+        app.editor.load_text('SELECT 43 AS hidden')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        requests = list(d1_harness.requests)
+        await pilot.press('f10', 'f5', 'ctrl+enter')
+        assert not app._modal_open() and app.lineage.canvas.view.has_focus
+        assert not app.session.history and d1_harness.requests == requests
+        await pilot.press('escape')
+        await choose_action(app, pilot, 'run-statement')
+        await rows_shown(app, pilot, ((43,),))
+
+
+@async_test
+async def test_sqlite_rejects_rendered_view_after_source_remap(sqlite_project, sqlite_dispatch):
+    sources = 'sources: [{name: raw, schema: main, tables: [{name: entries, identifier: orders}]}]'
+    put(sqlite_project, 'models/sources.yml', sources)
+    model = 'models/entries.sql'
+    template = "select orders from {{ source('raw', 'entries') }}"
+    put(sqlite_project, model, template)
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(140, 50)) as pilot:
+        app.open_dbt_file(str(sqlite_project), model)
+        await settle(app, pilot)
+        app.action_dbt(False)
+        await pilot.pause()
+        assert 'source(' not in app.editor.text and 'orders' in app.editor.text
+        await pilot.press('ctrl+enter')
+        await rows_shown(app, pilot, ((12,),))
+        put(sqlite_project, 'models/sources.yml', sources.replace('identifier: orders', 'identifier: newer'))
+        await pilot.press('ctrl+enter')
+        await settle(app, pilot)
+        assert len(sqlite_dispatch) == 1 and 'stale' in app._main_outcome.error.lower()
+        app.action_dbt(True)
+        assert app.editor.text == template

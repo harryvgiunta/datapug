@@ -46,6 +46,8 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | **Ctrl+Right** / **Ctrl+Left** | Fetch the next / previous page in a result grid. |
 | **F9** / **F12** | Inspect a field or relation / jump to a known relation definition. |
 
+While the full Lineage graph is in front, **F10** cannot run a statement from the hidden editor. Use **M** for graph actions or return to SQL first.
+
 ### Edit, find and fold
 
 | Keys | Action |

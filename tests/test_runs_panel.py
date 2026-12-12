@@ -209,6 +209,32 @@ def test_active_cancel_and_replacing_or_closing_inline_configuration():
     asyncio.run(scenario())
 
 
+def test_explicit_history_actions_leave_custom_selection(tmp_path):
+    from tests.test_integration_command_effects import command
+    from tests.toolbar_support import choose_action
+
+    app = DataPugApp(Session(dbt_root=project(tmp_path)))
+
+    async def scenario():
+        async with app.run_test(size=(160, 52)) as pilot:
+            await pilot.pause()
+            for route in ('alt+3', 'menu', 'dbt-report', 'dbt-results'):
+                app.action_dbt_selection()
+                await pilot.pause()
+                assert app.query_one('#runs-config').display and not app.query_one('#runs-view').display
+                if route == 'alt+3':
+                    await pilot.press(route)
+                elif route == 'menu':
+                    await choose_action(app, pilot, 'dbt-report')
+                else:
+                    await command(app, pilot, route)
+                await pilot.pause()
+                assert app.query_one('#runs-view').is_on_screen and not app.query_one('#runs-config').display
+            assert not app.runs.records
+
+    asyncio.run(scenario())
+
+
 def test_startup_stays_above_scrolling_output_and_verified_metrics_survive_restart(tmp_path, parquet_source, monkeypatch):
     root = project(tmp_path, extra={'profile': 'demo'})
     put(root, 'profiles.yml', 'demo: {target: dev, outputs: {dev: {type: postgres, schema: scratch}}}')

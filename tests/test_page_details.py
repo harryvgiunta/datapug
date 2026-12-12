@@ -281,3 +281,42 @@ def test_auto_document_page_details_setting_runs_after_successful_query_only(par
 
     asyncio.run(scenario())
     assert Session({parquet_source.id: parquet_source}, data_dir=tmp_path).ai_auto_document_pages is True
+
+
+@pytest.mark.parametrize('switch_page', [False, True])
+def test_auto_document_never_sends_a_replacement_draft(tmp_path, d1_source, d1_harness, monkeypatch, switch_page):
+    from tests.test_query_grid_contracts import SqlGate
+
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        return stream_response(completed(json.dumps({'title': 'Original', 'description': 'The original query.'})))
+
+    monkeypatch.setattr(client, 'create_client', lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    session = Session({d1_source.id: d1_source}, data_dir=tmp_path)
+    session.save_ai_provider('Test AI', CONFIG, remember=False)
+    app = DataPugApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(150, 48)) as pilot:
+            app.editor.load_text('SELECT 1')
+            await pilot.press('ctrl+n')
+            assert app.update_settings(ai_auto_document_pages=True)
+            original = 'SELECT query_gate(23)'
+            app.editor.load_text(original)
+            await pilot.pause()
+            owner = app._document_identity
+            with SqlGate(d1_harness) as gate:
+                await pilot.press('ctrl+shift+f5')
+                await gate.wait()
+                app.editor.load_text('SELECT 99 AS unsubmitted')
+                if switch_page:
+                    await pilot.press('ctrl+pageup')
+                    assert app._document_identity != owner
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert session.history[0].doc == original and not app._main_outcome.error
+            assert not calls
+
+    asyncio.run(scenario())

@@ -124,7 +124,7 @@ class CommandRunnerScreen(DbtDialog):
                 argv=shell_argv,
                 cwd=default_cwd,
                 mode="interactive",
-                description="Suspend DataPug and hand over the active terminal session",
+                description="Commands entered inside the shell are not checked by DataPug's dbt execution protection.",
                 project_defined=False,
             ),
             ProjectTask(

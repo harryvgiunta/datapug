@@ -2240,6 +2240,11 @@ class DbtColumnTestScreen(DbtDialog):
         if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
                 or ide._workspace_key != self.workspace or ide.session.dbt_project_dir != self.home):
             raise DbtError("The dbt workspace changed. Reopen Add Column Test.")
+        # Applying the edit refreshes linked Pages in every source workspace.
+        target = Path(self.model.properties)
+        if any(draft.dirty and Path(link["path"]) == target
+               for _, link, draft in ide._dbt_page_drafts(self.home, all_sources=True)):
+            raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
 
     @on(Button.Pressed, "#dbt-coltest-preview")
     @on(Input.Submitted, "#dbt-coltest-column")
@@ -2252,8 +2257,6 @@ class DbtColumnTestScreen(DbtDialog):
                 raise DbtError("Enter a column name first.")
             test_entry = self._build_test_entry()
             project = DbtFiles(self.home)
-            if self.model.properties in self.ide._dbt_project_drafts(self.home):
-                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
             before = project.read(self.model.properties, missing=True)
             after_text = add_column_test(self.model, before, column, test_entry)
             self._draft = DbtDraft(self.model.properties, before, after_text)
@@ -2279,8 +2282,6 @@ class DbtColumnTestScreen(DbtDialog):
             return
         try:
             self._check_current()
-            if self.model.properties in self.ide._dbt_project_drafts(self.home):
-                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} first.")
             with self.ide.session.guard_dbt_files(self.home, self._draft.path):
                 saved = save_dbt_drafts(DbtFiles(self.home), (self._draft,))
                 updates = {Path(self._draft.path): (self._draft.path, saved[self._draft.path])}

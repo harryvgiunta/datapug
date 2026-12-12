@@ -75,6 +75,35 @@ async def test_host_broker_schema_sample_history_and_permission_boundaries(parqu
 
 
 @run_async
+async def test_chat_history_filters_only_newest_ten_and_rechecks_grant(parquet_source, tmp_path):
+    sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "broker-history")
+    assert sess.run("SELECT 'older private label'").ok
+    assert sess.run("SELECT 'eleventh private label'").ok
+    recent = ["SELECT label FROM data", *(f"SELECT {i}" for i in range(9))]
+    for sql in recent:
+        assert sess.run(sql).ok
+
+    sess.set_chat_history_access(True)
+    overlay = WorkspaceOverlay(project_root=None, dbt_enabled=False)
+    broker = HostToolBroker(
+        session=sess, source=parquet_source, source_key=sess.source_key(), overlay=overlay,
+        sandbox=SandboxRunner("overlay", overlay), generation_check=lambda: True,
+    )
+    result = await broker.execute("all", "read_query_history", {})
+    assert [e["document"] for e in json.loads(result.text)["history"]] == recent[::-1]
+    matching = await broker.execute("filtered", "read_query_history", {"query": "LABEL"})
+    assert [e["document"] for e in json.loads(matching.text)["history"]] == [recent[0]]
+    older = await broker.execute("older", "read_query_history", {"query": "private"})
+    assert json.loads(older.text)["history"] == []
+
+    # Re-enabling access must not restore an earlier task's revoked grant.
+    for enabled in (False, True):
+        sess.set_chat_history_access(enabled)
+        denied = await broker.execute("stale", "read_query_history", {})
+        assert denied.is_error and "history" not in json.loads(denied.text)
+
+
+@run_async
 async def test_host_broker_validate_and_test_query_respect_readonly_and_sample_flags(parquet_source, tmp_path):
     sess = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "broker-sql")
     sess.update_settings(ai_test_queries=True, ai_allow_query_execution=False, ai_allow_sample_data=False)

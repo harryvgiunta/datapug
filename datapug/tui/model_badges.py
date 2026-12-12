@@ -704,14 +704,17 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
             chat_home = str(yaml_ctx.home)
         if not chat_home or _resolved_str(chat_home) != resolved_home:
             continue
-        for draft in proposal.dbt_drafts:
-            if draft.path:
-                ai_paths.add(_norm_path(draft.path))
+        # The proposal is the immutable original turn. A file can already be
+        # published and accepted while its companions still await Apply.
+        if proposal.dbt_drafts:
+            ai_paths.update(_norm_path(path) for path, patch in chat.file_patches().items() if path and patch.hunks)
         if proposal.dbt_move is not None:
             for moved_path in (proposal.dbt_move.source, proposal.dbt_move.destination):
                 if moved_path:
                     ai_paths.add(_norm_path(moved_path))
-        if chat.target is not None and chat.target.dbt_file and (proposal.dbt_document is not None or proposal.queries):
+        if chat.target is not None and chat.target.dbt_file and (
+            proposal.queries or (proposal.dbt_document is not None and None in chat.file_patches())
+        ):
             link_home, link_path, _ = chat.target.dbt_file
             if _resolved_str(link_home) == resolved_home and link_path:
                 ai_paths.add(_norm_path(link_path))

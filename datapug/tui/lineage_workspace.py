@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -29,7 +30,7 @@ from datapug.dbt_run import (
 )
 from datapug.diff_state import DiffMode, file_diff_to_inline_changes
 from datapug.line_patch import LinePatch
-from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
+from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
 from datapug.lineage_positions import LineagePositions
 from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
@@ -38,8 +39,8 @@ from .diff_view import LineageDiffPopup
 from .editing import DraftTextArea
 from .lineage_canvas import LineageCanvas
 from .lineage_dispatch import (
-    GraphActionItem, GraphActionTarget, available_graph_actions,
-    build_graph_action_target, dispatch_graph_action,
+    GraphActionItem, available_graph_actions, build_graph_action_target,
+    dispatch_graph_action, graph_project_error,
 )
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
@@ -712,7 +713,14 @@ class LineageWorkspace:
         if not ide.session.dbt_enabled or ide.function_mode:
             return None
         home = ide._dbt_home
-        return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home), ide.session.dialect)
+        return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home),
+                ide.session.dialect, ide.session.dbt_project_dir)
+
+    def project_action_allowed(self) -> bool:
+        if reason := graph_project_error(self.ide, self.ide._dbt_home):
+            self.ide._set_status(reason)
+            return False
+        return self._context == self.context() and self._context is not None
 
     @property
     def current(self) -> bool:
@@ -768,6 +776,8 @@ class LineageWorkspace:
         self.root = self.requested_focus = ''
         self.is_open = self.visible = self.split = self.graph_edit = False
         self.graph_edit_key = self.graph_show_key = ''
+        self.impact_report = None
+        self.canvas.set_impact_report(None)
         self.canvas.clear()
         if self.ide.is_mounted:
             self.code_popup.close_popup()
@@ -1002,6 +1012,8 @@ class LineageWorkspace:
                 or (popup.node_key and not self.current) or not popup.viewer.is_on_screen
                 or not popup.apply_button.is_on_screen or popup.apply_button.patch is not review):
             return False
+        if not self.project_action_allowed():
+            return False
         if ide.session.busy or ide.runs.busy:
             ide._set_status('Wait for the current operation to finish before applying AI edits.')
             return False
@@ -1022,18 +1034,46 @@ class LineageWorkspace:
         return self.impact_report.ai_file_diff(key, node.path) if node else None
 
     def inspect_node_diff(self, key: str = '') -> None:
-        """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""
+        """Only an explicit keyless request may show the project overview."""
+        if key and not self.current:
+            self.ide._set_status('Lineage changed. Reopen the node after the graph refreshes.')
+            return
         report = self.impact_report or self.ide.diff_controller.refresh_lineage_impact()
         if report is None:
             self.ide._set_status('No active Git diff or Branch Compare overlay. Click Compare first.')
             return
         impact = report.impact_for(key) if key else None
-        if impact is None and key and self.graph and key in self.graph.nodes:
-            node = self.graph.node(key)
-            for candidate in (*report.node_impacts.values(), *report.deleted_nodes):
-                if candidate.path and candidate.path == node.path:
-                    impact = candidate
-                    break
+        if key:
+            graph = self.graph
+            assert graph is not None
+            node = graph.nodes.get(key) or graph.test_nodes.get(key)
+            if node is None:
+                self.close_diff_popup()
+                self.ide._set_status('This node is no longer in the graph.')
+                return
+            if impact is None and node.path:
+                # A branch-only or deleted resource can have a synthetic key. A
+                # shared YAML path alone does not identify a source or test.
+                resource = graph.index.resources.get(key)
+                name = resource.name if resource else node.display_name
+                source = resource.source if resource else ''
+                impact = next((item for item in chain(report.node_impacts.values(), report.deleted_nodes)
+                               if item.path == node.path and item.kind == node.kind and item.name == name
+                               and item.source_name == source), None)
+            if node.path and (impact is None or impact.file_diff is None):
+                if file_diff := report.file_diffs.get(node.path):
+                    # Show this file without attributing a sibling's changes to the card.
+                    impact = replace(impact, file_diff=file_diff) if impact else NodeImpact(
+                        key, node.display_name, node.kind, node.path, NodeDiffStatus.UNCHANGED, file_diff=file_diff,
+                    )
+            if impact is None or (impact.status == NodeDiffStatus.UNCHANGED and not (
+                impact.file_diff or impact.column_diffs or impact.source_diff or impact.impacted_by
+            )):
+                self.close_diff_popup()
+                self.ide._set_status(f'No changes for {node.display_name} in the active comparison.')
+                if self.code_popup.display:
+                    self.code_popup.viewer.focus()
+                return
         if self.graph_edit:
             if not self.ide._finish_yaml_edit():
                 return
@@ -1041,7 +1081,10 @@ class LineageWorkspace:
             self.graph_edit_key = ''
             self.ide._sync_layout()
         popup = self.diff_popup
-        popup.show_impact(report, impact)
+        tab = 'lineage-diff-tab-code'
+        if impact is not None and impact.file_diff is None:
+            tab = 'lineage-diff-tab-columns' if impact.column_diffs else 'lineage-diff-tab-impact'
+        popup.show_impact(report, impact, focus_tab=tab)
         self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
         popup.focus()
         target_name = impact.name if impact else report.label
@@ -1290,7 +1333,7 @@ class LineageWorkspace:
 
     def ai_prompt(self, key: str) -> None:
         """Open a compact prompt box, load the node into AI context, and launch the assistant on Enter."""
-        if not self.current or self.ide._modal_open():
+        if not self.current or self.ide._modal_open() or not self.project_action_allowed():
             return
         graph, context = self.graph, self._context
         assert graph is not None
@@ -1350,6 +1393,8 @@ class LineageWorkspace:
         return f'ref({args})'
 
     def perform(self, key: str, action: str) -> None:
+        if action in {'apply-ai', 'compare', 'init-git', 'build-selector'} and not self.project_action_allowed():
+            return
         if action == 'apply-ai':
             self.review_pending_file()
             return
@@ -1386,7 +1431,8 @@ class LineageWorkspace:
     def run_test_node(self, key: str) -> None:
         """Execute a single selected test or unit_test node directly."""
         ide, graph = self.ide, self.graph
-        if not self.current or graph is None or (key not in graph.test_nodes and key not in graph.nodes):
+        if (not self.current or graph is None or (key not in graph.test_nodes and key not in graph.nodes)
+                or not self.project_action_allowed()):
             return
         node = graph.node(key)
         if node.kind not in {'test', 'unit_test'}:
@@ -1452,7 +1498,7 @@ class LineageWorkspace:
 
     def open_execution_scope(self) -> None:
         """Open the coherent graph selection & authoritative dbt ls resolution dialog."""
-        if not self.current or self.ide._modal_open() or self.graph is None:
+        if not self.current or self.ide._modal_open() or self.graph is None or not self.project_action_allowed():
             return
         ide, graph, context = self.ide, self.graph, self._context
         assert context is not None
@@ -1514,7 +1560,8 @@ class LineageWorkspace:
 
     def preview(self, key: str) -> None:
         ide, graph = self.ide, self.graph
-        if not self.current or ide._navigation_busy('Open table query') or not ide._finish_yaml_edit():
+        if (not self.current or not self.project_action_allowed() or ide._navigation_busy('Open table query')
+                or not ide._finish_yaml_edit()):
             return
         assert graph is not None
         node = graph.node(key)
@@ -1537,7 +1584,8 @@ class LineageWorkspace:
     def run_dbt(self, key: str, verb: Literal['run', 'test', 'build'], *,
                 upstream: bool, downstream: bool) -> None:
         ide, graph = self.ide, self.graph
-        if not self.current or not ide._dbt_action_allowed(f'{verb.title()} lineage selection'):
+        if (not self.current or not self.project_action_allowed()
+                or not ide._dbt_action_allowed(f'{verb.title()} lineage selection')):
             return
         assert graph is not None
         node = graph.node(key)

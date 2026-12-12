@@ -166,6 +166,95 @@ def test_explorer_links_edit_real_yaml_and_restore_historical_drafts(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("conflict", [False, True], ids=["create", "external-create"])
+def test_ctrl_s_saves_untouched_generated_model_properties(tmp_path, conflict):
+    root = project(tmp_path)
+    put(root, "models/orders.sql", "select 1 as id\n")
+    path = "models/orders.yml"
+    file = root / path
+    external = "version: 2\n# created elsewhere\n"
+
+    async def scenario():
+        app = DataPugApp(workspace(tmp_path))
+        async with app.run_test(size=(145, 55)) as pilot:
+            files = await open_home(app, pilot, root)
+            await select(files, pilot, ("file", "models/orders.sql"))
+            await choose_action(app, pilot, "page-details-toggle")
+            assert app._dbt_file["path"] == path and not file.exists()
+            generated = app.editor.text
+            assert yaml.safe_load(generated)["models"][0]["name"] == "orders"
+            if conflict:
+                put(root, path, external)
+
+            await pilot.press("ctrl+s")
+            state = app.query_one("#dbt-file-state", Static)
+            assert app.editor.text == generated
+            if conflict:
+                assert file.read_bytes() == external.encode()
+                assert not state.has_class("saved") and not app._dbt_file["revision"]
+                status = str(app.query_one("#status", Static).content)
+                assert path in status and "changed on disk" in status
+            else:
+                assert file.read_bytes() == generated.encode()
+                assert state.has_class("saved")
+                assert app._dbt_file["revision"] == DbtFiles(root).read(path).revision
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["preview", "apply"])
+def test_column_test_preserves_another_sources_persisted_yaml_draft(tmp_path, parquet_source, d1_source, stage):
+    root = project(tmp_path)
+    put(root, "models/orders.sql", "select 1 as id\n")
+    path = "models/schema.yml"
+    original = "version: 2\nmodels:\n  - name: orders\n"
+    draft = original + "    description: Pending work\n"
+    file = put(root, path, original)
+    sources = {src.id: src for src in (parquet_source, d1_source)}
+
+    async def scenario():
+        app = DataPugApp(Session(sources, data_dir=tmp_path / "workspace"))
+        async with app.run_test(size=(145, 55)) as pilot:
+            files = await open_home(app, pilot, root)
+            await select(files, pilot, ("file", path))
+            page_id = app._document_identity
+            link = dict(app._dbt_file)
+            if stage == "preview":
+                # An external edit leaves source A's autosave conflicted on the switch.
+                put(root, path, original + "# external change\n")
+                app.editor.load_text(draft)
+            assert app.select_source(d1_source.id)
+            await pilot.pause()
+            assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
+            app.open_dbt_file(str(root), path)
+            disk = file.read_bytes()
+            assert app.editor.text == disk.decode() and app._document_identity != page_id
+            app.action_add_column_test("models/orders.sql", column="id")
+            await pilot.pause()
+            dialog = app.screen
+            assert await pilot.click("#dbt-coltest-preview")
+            apply = dialog.query_one("#dbt-coltest-apply", Button)
+            if stage == "preview":
+                assert apply.disabled
+            else:
+                assert not apply.disabled
+                # Persist A's edit after review in the same workspace snapshot B will publish.
+                app.session.save_workspace(pages=[
+                    {**p, "document": draft} if p["id"] == page_id else p for p in app.session.workspace["pages"]
+                ])
+                assert await pilot.click(apply)
+            assert app.screen is dialog
+            message = str(dialog.query_one("#dbt-message", Static).content)
+            assert path in message and "unsaved" in message
+            assert file.read_bytes() == disk and app.editor.text == disk.decode()
+            await pilot.press("escape")
+        restored = workspace(tmp_path)
+        page = next(p for p in restored.workspace["pages"] if p["id"] == page_id)
+        assert page["document"] == draft and page["dbt_file"] == link
+
+    asyncio.run(scenario())
+
+
 def test_close_models_returns_to_open_files_then_stops(tmp_path):
     root = project(tmp_path)
     first = put(root, "models/first.sql", "select 1 as first\n")
@@ -356,6 +445,11 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
             assert app.query_one("#yaml-form").is_on_screen and name.text == "events"
             assert details.has_focus and details.text == 'identifier='
             details.load_text('incoming_events')
+            screen = app.screen
+            await select(files, pilot, ("action", "project-search"))
+            assert app.screen is screen and app.query_one("#yaml-error").is_on_screen
+            assert name.text == 'events' and details.text == 'incoming_events'
+            assert app.editor.text == original
             await choose_action(app, pilot, "dbt-close-file")  # A valid draft isn't confirmation, either.
             assert app.query_one("#yaml-form").is_on_screen and details.has_focus
             assert details.text == 'incoming_events' and app.editor.text == original
@@ -369,6 +463,52 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
                 {"name": "landing", "tables": [{"name": "events", "identifier": "incoming_events"}]}]
             await pilot.press("alt+y", "ctrl+z")  # A blank next entry doesn't block RAW or add a row.
             assert app.editor.has_focus and app.editor.text == original
+            await select(files, pilot, ("action", "project-search"))
+            assert app.screen.query_one("#psearch-query", Input).is_on_screen
+            await pilot.press("escape")
+
+    asyncio.run(scenario())
+
+
+def test_git_reconcile_preserves_pending_yaml_table_and_its_revision(tmp_path, repo):
+    directory, git = repo
+    root = project(directory)
+    path = "models/sources.yml"
+    original = "sources:\n  - name: landing\n"
+    file = put(root, path, original)
+    git("add", ".")
+    git("commit", "-qm", "original sources")
+    git("checkout", "-qb", "other")
+    external = original.replace("landing", "upstream")
+    put(root, path, external)
+    git("commit", "-qam", "change source")
+    git("checkout", "-q", "trunk")
+
+    async def scenario():
+        app = DataPugApp(workspace(tmp_path))
+        async with app.run_test(size=(120, 40)) as pilot:
+            files = await open_home(app, pilot, root)
+            await select(files, pilot, ("file", path))
+            link = dict(app._dbt_file)
+            await pilot.press("alt+y")
+            app.query_one(YamlSheet).select_path(('sources', 0))
+            await pilot.press('alt+c', *'events', 'tab')
+            details = app.query_one("#yaml-table-details", TextArea)
+            details.load_text('incoming_events')
+            assert app.editor.text == original
+
+            git("checkout", "-q", "other")
+            report = app.reconcile_workspace(str(root), git_changed=True)
+            await pilot.pause()
+            assert path in report.conflicting_dirty_pages and path not in report.reloaded_pages
+            assert app._dbt_file == link and app.editor.text == original
+            assert app.query_one("#yaml-value", TextArea).text == "events"
+            assert details.has_focus and details.text == 'incoming_events'
+            await pilot.press('enter')
+            assert yaml.safe_load(app.editor.text)["sources"] == [
+                {"name": "landing", "tables": [{"name": "events", "identifier": "incoming_events"}]}]
+            await pilot.press("alt+y", "ctrl+s")
+            assert file.read_bytes() == external.encode() and app._dbt_file == link
 
     asyncio.run(scenario())
 
