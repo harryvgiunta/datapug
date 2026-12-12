@@ -1040,10 +1040,8 @@ class ShadowGit:
         turns: list[dict[str, object]] = list(meta.get("turns", []))
 
         if existing_base is None:
-            meta = {"workspace": str(self.workspace)}
+            meta["workspace"] = str(self.workspace)
             self._seed_temp_index()
-            tracked = {}
-            turns = []
         else:
             # Ensure temp_index matches the current refs/ide/ai-base tree.
             self._exec("read-tree", existing_base, index_file=self.temp_index)

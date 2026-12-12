@@ -205,7 +205,7 @@ def test_host_tool_broker_permissions_and_dbt_decoupling(tmp_path: Path) -> None
         def chat_history_grant(self, key: str) -> int | None:
             return self._hist_grant
 
-        def fns_for(self, sid: str) -> dict[str, Any]:
+        def functions_for(self, sid: str) -> dict[str, Any]:
             return {}
 
         def history_for(self, key: str) -> list[Any]:

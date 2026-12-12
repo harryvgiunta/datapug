@@ -419,6 +419,8 @@ class HostToolBroker:
             self._on_receipt(rec)
 
     def _encode_result(self, tool: str, payload: dict[str, Any], *, is_error: bool = False) -> HostToolResult:
+        if is_error and tool == "explain_query":
+            payload["explained"] = False
         try:
             reject_credentials(payload, self._credentials)
         except CredentialEcho:
@@ -510,8 +512,7 @@ class HostToolBroker:
             title = str(args.get("title") or "")
             desc = str(args.get("description") or "")
             # Check offline lexical validity before staging (warnings kept transparent)
-            fns = {**self._current_functions()}
-            doc = parse_sql(sql, fns, dialect=self.source.dialect)
+            doc = parse_sql(sql, self._current_functions(), dialect=self.source.dialect)
             staged_q = self.overlay.stage_sql_page(sql, title=title, description=desc)
             return {
                 "staged": True,
@@ -642,11 +643,8 @@ class HostToolBroker:
         return {"error": f"Unknown host tool: {name}"}
 
     def _current_functions(self) -> dict[str, FnDef]:
-        base: dict[str, FnDef] = {}
-        if hasattr(self.session, "fns_for"):
-            base.update(self.session.fns_for(self.source.id))
-        base.update(self.saved_functions)
-        return base
+        functions = self.session.functions_for(self.source.id)
+        return functions | self.saved_functions if self.saved_functions else functions
 
     def _inspect_schema(self, args: dict[str, Any]) -> dict[str, Any]:
         table_name = args.get("table")
@@ -739,10 +737,8 @@ class HostToolBroker:
     async def _run_db_shielded(self, fn: Callable[[], Any]) -> Any:
         task = asyncio.create_task(asyncio.to_thread(fn))
         self.in_flight_db_tasks.add(task)
-        try:
-            return await asyncio.shield(task)
-        finally:
-            task.add_done_callback(self.in_flight_db_tasks.discard)
+        task.add_done_callback(self.in_flight_db_tasks.discard)
+        return await asyncio.shield(task)
 
     async def _check_query(self, sql: str, *, execute: bool) -> dict[str, Any]:
         if not sql.strip() or len(sql) > MAX_QUERY_CHARS:

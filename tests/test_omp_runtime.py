@@ -130,7 +130,7 @@ def test_runtime_per_chat_concurrency_and_delete(tmp_path: Path) -> None:
             "ai_allow_query_execution": False,
             "ai_config": AIConfig(base_url="https://mock.invalid/v1", model="mock-m"),
             "chat_history_grant": lambda self, k: None,
-            "fns_for": lambda self, sid: {},
+            "functions_for": lambda self, sid: {},
             "source_connected": lambda self, sid: False,
             "schema_cache_info": lambda self, sid: "",
         })()
