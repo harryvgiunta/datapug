@@ -27,7 +27,7 @@ For **connections and Parquet bookmarks only**, add `--connections-only` to both
 | --- | --- |
 | PostgreSQL, D1, and Parquet | Imports connections and bookmarks. Remembered passwords and tokens are copied to **new OS keyring entries**. Enter session-only or deleted credentials again. |
 | dbt workspaces | Imports project homes, enabled state, profiles path, target and runtime overrides, default sources YAML, and model preferences. Project-only bookmarks, PostgreSQL links, and protected targets are included. |
-| AI providers | Imports profiles, remembered keys, and custom headers. A provider with a missing referenced secret is skipped. DataPug keeps its existing permissions and selected provider. |
+| AI providers | Imports PGTUI v3 profiles, remembered keys, and custom headers cleanly into DataPug's v4 settings format. A provider with a missing referenced secret is skipped. DataPug keeps its existing permissions, selected provider, and safe defaults (never auto-authorizing dbt hooks or broad warehouse writes from legacy SQL check toggles). |
 | Drafts, history, functions, chats | Stay in PGTUI. Project files and `profiles.yml` are neither opened nor copied. |
 
 **Already imported connections?** You can rerun the command for dbt settings. A workspace with only defaults takes the old configuration; an already configured workspace keeps its settings. Existing target protections are preserved.

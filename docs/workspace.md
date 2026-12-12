@@ -25,7 +25,7 @@ Results starts open below the editor, including at 80×24. Closing output keeps 
 
 Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
 
-To adjust the editor height, drag the **Output** heading up or down, or focus it and press **Up** or **Down**. Hold **Shift** with an arrow key to resize by five rows. Click a schema row to browse it.
+Drag the **Output** heading or the line beside it up to grow results, down to shrink them. You can also press **Up/Down** on the divider or **Alt+Up/Down** in results. Hold **Shift** to move five rows. When results are maximized, drag down or press **Alt+Down** to bring the editor back if both panes fit.
 
 Backslash commands are editor actions, not SQL clauses. You can use one mid-query: only the command is removed. Text inside SQL strings and comments is left alone.
 
@@ -45,6 +45,8 @@ Backslash commands are editor actions, not SQL clauses. You can use one mid-quer
 | **F8** / **Shift+F8** | Cancel a connection or running query / revisit the latest query error in an unchanged draft. |
 | **Ctrl+Right** / **Ctrl+Left** | Fetch the next / previous page in a result grid. |
 | **F9** / **F12** | Inspect a field or relation / jump to a known relation definition. |
+
+While the full Lineage graph is in front, **F10** cannot run a statement from the hidden editor. Use **M** for graph actions or return to SQL first.
 
 ### Edit, find and fold
 

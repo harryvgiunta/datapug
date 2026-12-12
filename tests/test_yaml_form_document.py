@@ -142,6 +142,44 @@ def test_validation_is_transactional_and_does_not_leak_input_values():
     assert doc.text == source and doc.value(("name",)) == "secret"
 
 
+def test_sheet_renames_a_configured_test_without_reformatting_options_or_its_neighbors():
+    source = ("# config\r\nmodels:\r\n- name: orders\r\n  tests:\r\n  - relationships: # important\r\n"
+              "      arguments: {to: \"{{ ref('other') }}\", field: 'id'}\r\n      config: {severity: warn}\r\n"
+              "  - unique\r\n  description: 'Keep'\r\n")
+    doc = YamlFormDocument(source)
+    tests = ("models", 0, "tests")
+    path = tests + (0,)
+    name, options = doc.test_values(path)
+    assert name == "relationships" and "ref('other')" in options
+    assert doc.put_test(tests, name, options, index=0) == (source, path)
+    changed, selected = doc.put_test(tests, "pkg.relationships", options, index=0)
+    assert selected == path and changed == source.replace("relationships:", "pkg.relationships:")
+    added, _ = doc.put_test(tests, "accepted_values", "arguments: {values: [1, 'off', false]}")
+    assert added == source.replace("  description:", '  - accepted_values: {arguments: {values: [1, "off", false]}}\r\n  description:')
+
+
+@pytest.mark.parametrize("field", ["", ", data_tests: null", ", data_tests: []"])
+def test_sheet_can_add_the_first_test_to_a_flow_column_without_rewriting_the_model(field):
+    doc = YamlFormDocument("models: [{name: orders, columns: [{name: state" + field + "}]}] # keep")
+    tests = ("models", 0, "columns", 0, "data_tests")
+    text, path = doc.put_test(tests, "accepted_values", "{arguments: {values: [a, b]}}")
+    assert text == ("models: [{name: orders, columns: [{name: state, data_tests: "
+                    "[{accepted_values: {arguments: {values: [a, b]}}}]}]}] # keep")
+    assert path == (*tests, 0)
+    assert YamlFormDocument(text).put_test(tests, "unique", index=0)[0].endswith("data_tests: [unique]}]}] # keep")
+
+
+@pytest.mark.parametrize(("name", "options"), [("", ""), ("a: b", ""), ("unique", ""),
+                                                 ("custom", "[]"), ("custom", "{a: 1, a: 2}"), ("custom", "x: *alias")])
+def test_sheet_refuses_invalid_or_duplicate_tests_without_modifying_the_draft(name, options):
+    doc = YamlFormDocument("tests: [unique] # keep")
+    with pytest.raises(YamlFormError):
+        doc.put_test(("tests",), name, options)
+    assert doc.text == "tests: [unique] # keep"
+    with pytest.raises(YamlFormError):
+        YamlFormDocument("tests: malformed").put_test(("tests",), "not_null")
+
+
 def test_append_nested_named_rows_in_block_preserves_neighbors_and_actual_paths():
     source = ("# authored\r\nsources:\r\n- name: raw\r\n  tables:\r\n  - name: 'orders' # old table\r\n"
               "# other resources\r\nversion: 02")

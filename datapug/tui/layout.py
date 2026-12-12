@@ -74,9 +74,7 @@ class WorkspaceLayout:
         app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
                                                          and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
-        # Even 80x24 fits the editor and Results. Reserve one-surface editing for
-        # shorter terminals without changing the user's saved pane preferences.
-        split = not compact or (not app.function_mode and app.size.height >= 20)
+        split = not compact or self._fits_split_output()
         output.display = available and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
@@ -89,6 +87,50 @@ class WorkspaceLayout:
         header.set_class(app.size.width < 62, "narrow")
         if not output.display:
             editor.styles.height = "1fr"
+        self.sync_tab_alignment()
+        app.call_after_refresh(self.sync_tab_alignment)
+
+    def sync_tab_alignment(self) -> None:
+        """Align the tab strip with the left edge of the query editor window."""
+        app = self.app
+        if not app.is_mounted:
+            return
+        header = app.query_one("#document-header")
+        explorer = app.query_one("#explorer-slot")
+        splitter = app.query_one("#explorer-splitter")
+        bench = app.query_one("#work-bench")
+        pin_bar = app.query_one("#page-pin-bar")
+        fn_heading = app.query_one("#function-heading")
+        if not self.compact and explorer.display and bench.display:
+            target_x = bench.region.x
+            if target_x == 0:
+                width = explorer.styles.width
+                exp_w = int(width.value) if width is not None and width.is_cells else 36
+                target_x = exp_w + (1 if splitter.display else 0)
+            brand_mark = app.query_one("#brand-mark")
+            brand_tools = app.query_one("#brand-tools")
+            if header.has_class("narrow"):
+                tools_w = ((brand_tools.outer_size.width + brand_tools.styles.margin.width)
+                           if brand_tools.display and brand_tools.outer_size.width else 0)
+                natural_x = header.styles.padding.left + tools_w
+            else:
+                laid_out = ((brand_mark.outer_size.width if brand_mark.display else 0)
+                            + (brand_tools.outer_size.width if brand_tools.display else 0))
+                if laid_out == 0:
+                    brand_w = 11 if not header.has_class("single-line") else 3
+                else:
+                    mark_w = (brand_mark.outer_size.width + brand_mark.styles.margin.width) if brand_mark.display else 0
+                    tools_w = (brand_tools.outer_size.width + brand_tools.styles.margin.width) if brand_tools.display else 0
+                    brand_w = mark_w + tools_w
+                natural_x = header.styles.padding.left + brand_w
+            offset = max(0, target_x - natural_x)
+        else:
+            offset = 0
+        margin = (0, 0, 0, offset)
+        if pin_bar.styles.margin != margin:
+            pin_bar.styles.margin = margin
+        if fn_heading.styles.margin != margin:
+            fn_heading.styles.margin = margin
 
     def set_drawer(self, visible: bool) -> None:
         if self.compact:
@@ -130,8 +172,12 @@ class WorkspaceLayout:
             if target is not None:
                 target.focus(scroll_visible=False)
 
+    def _fits_split_output(self) -> bool:
+        # Leave room for the editor, context row, handle and a usable grid.
+        return not self.app.function_mode and self.app.size.height >= 18
+
     def can_split_output(self) -> bool:
-        return bool(self.compact and self._output and not self.app.function_mode and self.app.size.height >= 20)
+        return self.compact and self._output and self._fits_split_output()
 
     def reveal_editor_for_resize(self) -> bool:
         if not self.can_split_output():
@@ -306,6 +352,10 @@ class PaneSplitter(Widget, can_focus=True):
                          for size, minimum in zip(sizes, minimums)]
         for handle, size in zip(handles, sizes):
             setattr(handle.pane.styles, handle.dimension, size)
+        if self.dimension == "width" and self.pane_selector == "#explorer-slot":
+            layout = getattr(self.app, "workspace_layout", None)
+            if layout is not None:
+                self.call_after_refresh(layout.sync_tab_alignment)
 
     def render(self) -> str:
         return ""
@@ -351,14 +401,21 @@ class PaneSplitter(Widget, can_focus=True):
             return True
         return getattr(self.pane.outer_size, self.dimension) != current
 
+    @property
+    def can_drag(self) -> bool:
+        return self.pane.display or self._can_reveal()
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         # A toolbar button embedded in the handle owns its click, not a resize.
-        was_hidden = not self.pane.display
-        if (event.button != 1 or (was_hidden and not self._can_reveal())
-                or self.screen.get_focusable_widget_at(*event.screen_offset) is not self):
+        if event.button != 1:
+            return
+        if self.app.mouse_captured is not self and (
+            not self.can_drag or self.screen.get_focusable_widget_at(*event.screen_offset) is not self
+        ):
             return
         event.stop()
         self.focus()
+        was_hidden = not self.pane.display
         start_size = 0 if was_hidden else getattr(self.pane.outer_size, self.dimension)
         self._drag = (self._coordinate(event), start_size, self.preferred_size, was_hidden)
         self.capture_mouse()

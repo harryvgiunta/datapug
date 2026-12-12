@@ -50,7 +50,7 @@ Run `datapug` without a directory in an interactive terminal. After the opening 
    A previously saved theme stays selected. For the same typeface, choose
    [Geist Mono](https://github.com/vercel/geist-font/releases) in your terminal emulator’s font settings.
    Pages, drafts, history, and dbt configuration belong to the selected source.
-3. **dbt:** Leave it off, link a folder containing `dbt_project.yml`, or [create a project](docs/dbt-projects.md#create-a-starter-project). Only **Create** writes the new project.
+3. **dbt:** Leave it off, link a folder containing `dbt_project.yml`, or [create an empty project](docs/dbt-projects.md#create-an-empty-project). A connection is optional.
 4. **Controls:** Practice shortcuts or open the full key list.
 5. **AI and privacy:** Skip this step or choose a provider. Opening the step does not contact a provider or grant it permission to read data.
 6. **Review:** Check your choices and finish. Setup itself never runs SQL or dbt.

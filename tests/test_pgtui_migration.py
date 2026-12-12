@@ -207,7 +207,7 @@ def test_default_import_rekeys_provider_key_and_headers_without_changing_sharing
                                 "ai_auto_accept": True, "ai_allow_sample_data": True})
     existing = provider("Existing")
     new.mkdir()
-    write_json(new, "settings", {"version": 3, "ai_providers": [existing], "ai_active_provider": existing["id"]})
+    write_json(new, "settings", {"version": 4, "ai_providers": [existing], "ai_active_provider": existing["id"]})
     main(["--migrate-from-pgtui", "--apply"])
     output = capsys.readouterr().out
     current = SettingsStore(new).document

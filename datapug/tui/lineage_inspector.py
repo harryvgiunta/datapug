@@ -97,7 +97,7 @@ class LineageRow(Horizontal, can_focus=True):
             rows[(rows.index(self) + direction) % len(rows)].focus()
 
 
-class DbtLineage(Vertical):
+class DbtLineage(Vertical, can_focus=True):
     BINDINGS = [Binding('g', 'open_graph', 'Open Graph', id='lineage_inspector_open')]
     DEFAULT_CSS = """
     DbtLineage { height: 1fr; min-width: 0; }
@@ -147,18 +147,27 @@ class DbtLineage(Vertical):
 
     def focus_view(self) -> None:
         row = next((r for r in self.query(LineageRow) if r.is_on_screen), None)
-        (row or self.query_one('#lineage-open')).focus()
+        button = self.query_one('#lineage-open', Button)
+        # Keep G scoped to the inspector while the project is still indexing.
+        (row or (self if button.disabled else button)).focus()
 
-    def clear(self, label: str) -> None:
+    def clear(self, label: str, *, project: LineageGraph | None = None) -> None:
         self._generation += 1
-        self.graph = None
-        self.query_one('#lineage-title', Static).update(label)
+        self.graph = project
+        self.key = self.path = ''
+        title = self.query_one('#lineage-title', Static)
+        title.update(label)
+        title.tooltip = None
         self.query_one('#lineage-layer', Static).update('')
-        self.query_one('#lineage-open', Button).disabled = True
+        self.query_one('#lineage-open', Button).disabled = project is None
         self.query_one('#lineage-sections').display = False
         self.query_one('#lineage-resource').display = False
         self.query_one('#lineage-explain-evidence').display = False
-        self.query_one('#lineage-summary', Static).update('')
+        summary = ''
+        if project is not None:
+            count = len(project.nodes)
+            summary = f'{count} indexed resource{"s" if count != 1 else ""} · Offline'
+        self.query_one('#lineage-summary', Static).update(summary)
 
     async def show(self, index: DbtIndex | None, path: str, feedback: _Feedback) -> None:
         graph = feedback.graph
@@ -166,8 +175,14 @@ class DbtLineage(Vertical):
         button = self.query_one('#lineage-problems', Button)
         button.display = bool(problems)
         button.label = f'Problems ({problems})'
-        if graph is None or not graph.roots or not path:
-            self.clear('No lineage for the open file' if path else 'Open a dbt resource')
+        if graph is None:
+            self.clear('Project index unavailable' if feedback.index_notes else 'Open a dbt project')
+            return
+        if not graph.nodes:
+            self.clear('No lineage resources indexed')
+            return
+        if not graph.roots or not path:
+            self.clear('Project lineage', project=graph)
             return
         self.graph = graph
         if path != self.path:
@@ -289,8 +304,9 @@ class DbtLineage(Vertical):
 
     @on(Button.Pressed, '#lineage-open')
     def action_open_graph(self) -> None:
-        if self.graph and self.ide.dbt_authoring.current:
-            self.ide.lineage.open_graph(self.key)
+        workspace = self.ide.lineage
+        if self.graph is workspace.graph and workspace.current:
+            workspace.open_graph(self.key)
 
     @on(Button.Pressed, '#lineage-problems')
     def _problems(self) -> None:
@@ -304,7 +320,7 @@ class DbtLineage(Vertical):
     @on(LineageRow.Chosen)
     def _choose(self, event: LineageRow.Chosen) -> None:
         event.stop()
-        if not self.graph or not self.ide.dbt_authoring.current:
+        if not self.key or not self.ide.dbt_authoring.current:
             return
         row = event.row
         if row.kind == 'column':

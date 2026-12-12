@@ -785,6 +785,118 @@ def test_command_runner_cwd_relative_exe_invalid_runtime_refusal_and_unique_nest
     assert git_spec.argv == ("git", "status")
 
 
+@pytest.mark.parametrize("mode", ["interactive", "non_interactive"])
+@async_test
+async def test_tui_terminal_dbt_protection_on_launch_and_rerun(tmp_path, monkeypatch, mode):
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    for key in ("DBT_PROJECT_DIR", "DBT_PROFILE", "DBT_PROFILES_DIR", "DBT_TARGET"):
+        monkeypatch.delenv(key, raising=False)
+    root = project(tmp_path, extra={"profile": "demo"})
+    put(root, "profiles.yml", "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres}\n    prod: {type: postgres}\n")
+    profile = DbtTargetSettings(str(root)).profile(root, {"profile": "demo"})
+    assert profile is not None
+    dev, prod = profile.select("dev"), profile.select("prod")
+    # Use Python as the configured executable: `dbt run` executes this local script, never dbt.
+    marker = tmp_path / "launches"
+    put(root, "run", f"import os\nwith open({str(marker)!r}, 'a') as f:\n    print(os.environ['DBT_TARGET'], file=f)\n")
+    put(root, ".datapug.toml", '[tasks]\nrun = ["dbt", "run"]\n')
+    task = next(t for t in discover_project_tasks(root) if t.argv == ("dbt", "run"))
+    spec = CommandSpec(task.argv, root, mode, project_defined=True, source_file=task.source_file,
+                       trust_fingerprint=task.trust_fingerprint)
+    session = Session(data_dir=tmp_path / "ws", dbt_root=root)
+    app = DataPugApp(session)
+    handoffs = []
+
+    @contextmanager
+    def suspend():
+        handoffs.append(mode)
+        yield
+
+    def run_in_terminal(command: CommandSpec) -> int:
+        # Headless Textual has no inheritable console handles on Windows. Give the real
+        # child its own standard streams while keeping the routed argv and environment.
+        env = {**os.environ, **(command.env_overrides or {})}
+        return subprocess.run(command.argv, cwd=command.cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=15, check=True).returncode
+
+    async with app.run_test(size=(130, 44)) as pilot:
+        # Let the initial destination lookup finish before replacing the runtime.
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert app.set_dbt_project_dir(str(root), runtime_path=sys.executable)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        session.save_workspace(protected_dbt_outputs={prod.protection_key: True})
+        # The CLI-selected output is protected, even though the workspace default is not.
+        app.execute_command_spec(CommandSpec(("DBT.exe", "run", "--target", "prod"), root, mode),
+                                 suspend_factory=suspend, interactive_runner=run_in_terminal)
+        assert "PROTECTED" in str(app.query_one("#status", Static).content)
+        assert not app.runs.records and not handoffs and not marker.exists()
+
+        app.execute_command_spec(spec, suspend_factory=suspend, interactive_runner=run_in_terminal)
+        await pilot.pause()
+        assert isinstance(app.screen, TaskTrustScreen)
+        assert await pilot.click("#task-trust-workspace")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        record, = app.runs.records
+        assert record.status == "success" and marker.read_text().splitlines() == ["dev"]
+        assert session.is_task_trusted(task.trust_fingerprint)
+
+        session.save_workspace(protected_dbt_outputs={dev.protection_key: True})
+        app.runs.rerun(record.id)
+        assert "PROTECTED" in str(app.query_one("#status", Static).content)
+        assert [r.id for r in app.runs.records] == [record.id] and not app.runs.busy
+        assert handoffs == ([mode] if mode == "interactive" else [])
+        assert marker.read_text().splitlines() == ["dev"]
+
+        # An unrelated executable still inherits the environment, even with a protected default.
+        app.execute_command_spec(CommandSpec((sys.executable, "run"), root, mode),
+                                 suspend_factory=suspend, interactive_runner=run_in_terminal)
+        await app.workers.wait_for_complete()
+        assert marker.read_text().splitlines() == ["dev", "dev"]
+
+
+def test_terminal_dbt_protection_resolves_output_identity_and_overrides(tmp_path, monkeypatch):
+    from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    monkeypatch.delenv("DBT_PROFILE", raising=False)
+    monkeypatch.delenv("DBT_PROJECT_DIR", raising=False)
+    root = project(tmp_path, extra={"profile": "demo"})
+    profiles = "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres}\n    prod: {type: postgres}\n"
+    put(root, "profiles.yml", profiles)
+    put(root, "other/profiles.yml", profiles.replace("demo:", "private:"))
+    put(root, "other/dbt_project.yml", "name: other\nprofile: private\n")
+    ctx = resolve_dbt_command_context(root, target_settings=DbtTargetSettings(str(root)))
+    target = DbtTargetSettings("other", "prod").resolve(root, {"profile": "private"})
+    assert target is not None
+    session = Session(data_dir=tmp_path / "ws", dbt_root=root)
+    session.save_workspace(protected_dbt_outputs={target.protection_key: True})
+    for argv, env in (
+        (("dbt", "run", "--project-dir", "other", "--profiles-dir=other", "-tprod"), {}),
+        (("dbt", "-t", "prod", "run", "--profile=private"), {"DBT_PROFILES_DIR": "other"}),
+        (("dbt", "run"), {"DBT_PROFILE": "private", "DBT_PROFILES_DIR": "other", "DBT_TARGET": "prod"}),
+    ):
+        spec = CommandSpec(argv, root, env_overrides=env)
+        with pytest.raises(CommandRunnerError, match="PROTECTED"):
+            apply_dbt_runtime_to_spec(spec, ctx, guard=session.check_dbt_dispatch)
+    # The same target name under another profile and directory isn't protected.
+    spec = CommandSpec(("dbt", "run", "--target=prod"), root, env_overrides={"DBT_PROFILE": "demo"})
+    routed = apply_dbt_runtime_to_spec(spec, ctx, guard=session.check_dbt_dispatch)
+    assert routed.argv == (*ctx.runtime_argv, "run", "--target=prod")
+    for flags in (("-t", "prod", "--target=dev"), ("--log-path", "--target=dev"), ("--target=missing",)):
+        with pytest.raises(CommandRunnerError):
+            apply_dbt_runtime_to_spec(CommandSpec(("dbt", "run", *flags), root), ctx, guard=session.check_dbt_dispatch)
+    if os.name == "nt":
+        spec = CommandSpec(("dbt", "run"), root, env_overrides={
+            "DBT_PROFILE": "private", "dbt_profiles_dir": "other", "dbt_target": "prod",
+        })
+        with pytest.raises(CommandRunnerError, match="PROTECTED"):
+            apply_dbt_runtime_to_spec(spec, ctx, guard=session.check_dbt_dispatch)
+
+
 @async_test
 async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_target(tmp_path):
     from datapug.dbt_profiles import DbtTargetSettings

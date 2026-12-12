@@ -416,8 +416,10 @@ def test_compact_guide_keyboard_toggle_review_and_finish(tmp_path):
             await pilot.press("down")
             assert guide.query_one("#guide-dbt-new").has_focus  # Skip the disabled project settings.
             await pilot.press("up", "space", "down")
-            assert session.dbt_enabled and guide.query_one("#guide-dbt-home").has_focus
-            await pilot.press("down", "down", "down", "enter")
+            assert session.dbt_enabled and guide.query_one("#guide-dbt-new").has_focus
+            await pilot.press("down")
+            assert guide.query_one("#guide-dbt-home").has_focus
+            await pilot.press("down", "down", "enter")
             assert guide.query_one(KeyRehearsal).has_focus
             await pilot.press("down", "down", "down", "enter")
             assert guide.step == 4

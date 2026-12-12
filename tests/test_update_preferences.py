@@ -14,12 +14,12 @@ def test_notify_default_does_not_write_new_or_legacy_settings(tmp_path):
     assert session.update_mode == "notify"
     assert not session.settings_path.exists()
 
-    legacy = b'{"version":3,"ai_providers":[],"entry_screen":false}\n'
-    session.settings_path.write_bytes(legacy)
+    minimal = b'{"version":4,"ai_providers":[],"entry_screen":false}\n'
+    session.settings_path.write_bytes(minimal)
     restored = Session(data_dir=tmp_path)
     assert not restored.memory_error and not restored.entry_screen
     assert restored.update_mode == "notify"
-    assert restored.settings_path.read_bytes() == legacy
+    assert restored.settings_path.read_bytes() == minimal
 
 
 @pytest.mark.parametrize("invalid", ["always", True, None, []])
@@ -33,8 +33,8 @@ def test_invalid_mode_cannot_replace_saved_preference(tmp_path, invalid):
 
 
 @pytest.mark.parametrize("contents", [
-    b'{"version":3,"ai_providers":[],"update_mode":"sometimes"}',
-    b'{"version":3,"ai_providers":[],"update_mode":"auto","entry_screen":"invalid"}',
+    b'{"version":4,"ai_providers":[],"update_mode":"sometimes"}',
+    b'{"version":4,"ai_providers":[],"update_mode":"auto","entry_screen":"invalid"}',
     b'{"update_mode":"auto",',
 ])
 def test_unreadable_settings_disable_checks_and_preserve_original(tmp_path, contents):

@@ -9,11 +9,14 @@ import subprocess
 from time import monotonic
 
 import httpx
+import pytest
+from textual import events
 from textual.widgets import Button, Checkbox, DataTable, Input, Static, TabbedContent, TextArea
 
 from datapug.ai import client
 from datapug.diff_state import DiffMode
 from datapug.shadow_git import ShadowGit
+from datapug.tui import connection
 from datapug.tui.app import DataPugApp
 from datapug.tui.diff_view import (
     BranchCompareScreen,
@@ -25,19 +28,11 @@ from datapug.tui.diff_view import (
     UnifiedDiffRenderer,
 )
 from datapug.tui.session import Session
-from tests.test_ai_client import completed, delta, event, stream_response, tool_call
+from datapug.tui.settings import SettingsScreen
+from datapug.tui.splash import PugSplash
+from tests.omp_test_support import finish_chat, install_omp, script_steps, send_chat
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.toolbar_support import action_available, choose_action
-
-
-def _provider(monkeypatch, respond):
-    def handler(request):
-        if request.method == "GET":
-            return httpx.Response(404)
-        body = json.loads(request.content)
-        return respond(body["messages"], {tool["function"]["name"] for tool in body.get("tools", ())})
-
-    monkeypatch.setattr(client, "create_client", lambda _: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 def _app_for_project(tmp_path: Path, home: Path, *, auto_accept: bool = True) -> DataPugApp:
@@ -54,7 +49,7 @@ def _rendered_lines(editor) -> list[str]:
     return [editor.render_line(y).text for y in range(editor.wrapped_document.height)]
 
 
-def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path, monkeypatch):
+def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path):
     repo = _make_dbt_repo(tmp_path / "shop")
     stg_path = repo / "models" / "staging" / "stg_orders.sql"
     # Make a prior uncommitted human edit before AI runs.
@@ -69,13 +64,16 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
     stg_path.write_text(human_sql, encoding="utf-8", newline="\n")
     ai_sql = human_sql.replace("  amount,\n", "  amount * 100 as amount_cents,\n")
 
-    def respond(messages, tools):
-        return stream_response(completed(f"```sql\n{ai_sql}```"))
-
-    _provider(monkeypatch, respond)
-
     async def scenario():
         app = _app_for_project(tmp_path, repo, auto_accept=True)
+        install_omp(
+            app.session,
+            script_steps(
+                [("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})],
+                reply="Updated amount to amount_cents.",
+            ),
+            config=None,
+        )
         async with app.run_test(size=(155, 55)) as pilot:
             app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
             await pilot.pause()
@@ -83,8 +81,7 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             composer = app.query_one("#ai-input", TextArea)
             composer.load_text("Convert amount to cents")
             await pilot.click("#ai-send")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await finish_chat(app, pilot)
 
             # 1) AI edit entered AI_REVIEW, locked the editor, and rendered previous vs new lines!
             mgr = app.diff_controller.active_manager()
@@ -207,6 +204,158 @@ def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
             assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
             assert app.editor.diff_lock_reason
             assert app._dbt_file["path"] == "models/staging/stg_orders.sql"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("delete", ["model", "folder", "outside"])
+def test_deleting_ai_edited_model_restores_git_diff_and_stays_deleted(tmp_path, delete):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = "models/staging/stg_orders.sql"
+    neighbor = "models/marts/dim_rollup.sql"
+    (repo / neighbor).write_bytes(b"select 45 as human_change\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), neighbor)
+            await pilot.pause()
+            app.diff_controller.capture_before_ai(str(repo), [model])
+            (repo / model).write_bytes(b"select 2 as ai_edit\n")
+            app.diff_controller.finish_ai_write(str(repo), [model])
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_locked(model)
+            if delete == "outside":
+                return
+            if delete == "model":
+                app.open_dbt_file(str(repo), model)
+                await pilot.pause()
+                assert app.editor.diff_lock_reason
+                await choose_action(app, pilot, "dbt-delete-model")
+                await pilot.press("escape")
+                assert (repo / model).exists() and mgr.is_locked(model)
+                await choose_action(app, pilot, "dbt-delete-model")
+            else:
+                # Folder deletion also covers reviewed paths without open Pages.
+                app.action_dbt_delete_folder("models/staging")
+                await pilot.pause()
+            assert await pilot.click("#dbt-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (repo / model).exists() and not mgr.locked_ai_paths()
+            assert mgr.mode == DiffMode.GIT_DIFF and not app.editor.diff_lock_reason
+            assert app._dbt_file["path"] == neighbor
+            assert app.query_one("#diff-revert-git-hunk", Button).is_on_screen
+
+    async def restart():
+        await scenario()
+        if delete == "outside":
+            (repo / model).unlink()
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(155, 55)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, OrphanedReviewScreen)
+            assert app._dbt_file["path"] == neighbor and not (repo / model).exists()
+            assert app.query_one("#diff-revert-git-hunk", Button).is_on_screen
+            assert app.editor._inline_diff and 0 in app.editor._inline_diff.added
+
+    asyncio.run(restart())
+
+
+def test_resume_actual_ai_deletion_shows_removed_lines_and_reverts(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    name = "models/staging/stg_legacy.sql"
+    path = repo / name
+    original = path.read_bytes()
+    shadow = ShadowGit(repo, cache_dir=tmp_path / "workspace" / "cache")
+    shadow.snapshot_before_ai([name])
+    path.unlink()
+    shadow.record_after_ai([name])
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(150, 50)) as pilot:
+            await pilot.pause()
+            assert await pilot.click("#orphan-resume")
+            await pilot.pause()
+            assert not path.exists() and app.editor.diff_lock_reason and not app.editor.text
+            assert "old_id" in "\n".join(_rendered_lines(app.editor))
+            assert await pilot.click("#diff-revert-hunk")
+            await pilot.pause()
+            assert path.read_bytes() == original and not app.editor.diff_lock_reason
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("opening", [True, False], ids=["splash", "direct"])
+def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, monkeypatch, opening):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = "models/staging/stg_orders.sql"
+    yaml = "models/staging/sources.yml"
+    updated = (repo / model).read_text().replace("  amount,", "  amount * 100 as amount_cents,")
+    original_yaml = (repo / yaml).read_text(encoding="utf-8", newline="")
+    proposed_yaml = original_yaml.replace("raw_orders", "raw_orders_v2")
+    monkeypatch.setattr(PugSplash, "DURATION", 60)
+
+    async def scenario():
+        saved = Session(sources)
+        saved.update_settings(entry_screen=opening, ai_auto_accept=False)
+        install_omp(saved, script_steps([
+            ("write_file", {"path": model, "content": updated}),
+            ("write_file", {"path": yaml, "content": proposed_yaml}),
+        ]))
+        previous = DataPugApp(saved)
+        async with previous.run_test(size=(158, 55)) as pilot:
+            assert previous.set_dbt_enabled(True)
+            assert previous.set_dbt_project_dir(str(repo))
+            previous.open_dbt_file(str(repo), model)
+            await send_chat(previous, pilot, "Update orders and its source")
+            assert await pilot.click("#apply-file")
+            await pilot.pause()
+            previous.open_dbt_file(str(repo), yaml)
+            await pilot.pause()
+            assert previous.editor.pending_patch and (repo / model).read_text() == updated
+
+        # Hold the real saved-source reconnect across the click. Its progress
+        # must not displace Resume or vanish when the dialog is dismissed.
+        release = asyncio.Event()
+        build_connection = connection.build_connection
+
+        async def delayed(build, *, timeout):
+            await release.wait()
+            return await build_connection(build, timeout=timeout)
+
+        monkeypatch.setattr(connection, "build_connection", delayed)
+        app = DataPugApp(Session(), show_opening=True)
+        async with app.run_test(size=(158, 55)) as pilot:
+            await pilot.pause()
+            if opening:
+                assert not isinstance(app.screen, OrphanedReviewScreen)
+                await pilot.press("escape")
+                await pilot.pause()
+            assert isinstance(app.screen, OrphanedReviewScreen)
+            assert not app.screen.query(connection.ConnectionProgress)
+            assert app._dbt_file["path"] == yaml and not app.session.source_connected()
+            # Pilot.click bypasses App.on_event, where opening gestures are consumed.
+            x, y = app.screen.query_one("#orphan-resume", Button).content_region.offset
+            for event in (events.MouseDown, events.MouseUp):
+                app.post_message(event(None, x + 1, y, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert not isinstance(app.screen, OrphanedReviewScreen)
+            assert app._dbt_file["path"] == model and app.editor.diff_lock_reason
+            assert app.query_one("#diff-accept-hunk", Button).is_on_screen
+            assert "amount_cents" in "\n".join(_rendered_lines(app.editor))
+            release.set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.session.source_connected() and app.editor.diff_lock_reason
+            assert app.query_one("#diff-revert-hunk", Button).is_on_screen
+            app.open_dbt_file(str(repo), yaml)
+            await pilot.pause()
+            assert app.editor.pending_patch and app.editor.pending_patch.after == proposed_yaml
+            assert (repo / yaml).read_text(encoding="utf-8", newline="") == original_yaml and not app.session.history
 
     asyncio.run(scenario())
 
@@ -892,6 +1041,68 @@ def test_editing_below_multiline_diff_ghosts_does_not_jump_viewport(tmp_path):
             after_screen_row = after_cy - after_sy
             assert after_screen_row == before_screen_row + 1
             assert after_sy <= after_cy < after_sy + ed.scrollable_content_region.height
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("completion", ["enabled", "muted", "disabled"])
+def test_backslash_commands_with_git_diff_leave_no_command_in_draft_or_file(tmp_path, completion):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = repo / "models/staging/stg_orders.sql"
+    draft = model.read_text(encoding="utf-8").replace("legacy_flag", "new_flag")
+    model.write_text(draft, encoding="utf-8", newline="\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        app.session.update_settings(intellisense=completion != "disabled")
+        async with app.run_test(size=(130, 35)) as pilot:
+            app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
+            editor = app.editor
+
+            async def diff_ready():
+                async with asyncio.timeout(5):
+                    while editor._inline_diff is None:
+                        await pilot.pause(0.05)
+                await pilot.pause()
+
+            await diff_ready()
+            assert app.query_one("#git-diff-on", Button).has_class("selected")
+            assert "legacy_flag" in "\n".join(_rendered_lines(editor))
+            editor.focus()
+            if completion == "muted":
+                await pilot.press("escape")
+
+            for command in ("ai", "settings"):
+                editor.focus()
+                # No separating space: remove only the command, not the following FROM.
+                editor.move_cursor((4, 0))
+                await pilot.press("backslash", *command)
+                await diff_ready()
+                assert app.palette.suggestions_visible
+                assert app.palette.view.entries[app.palette.highlighted].action == command
+                app._flush_workspace(background=True)
+                await app.workers.wait_for_complete()
+                assert model.read_text(encoding="utf-8") == draft
+
+                await pilot.press(app.session.completion_keys["completion_accept"])
+                await pilot.pause()
+                assert editor.text == draft
+                assert editor.cursor_location == (4, 0)
+                if command == "ai":
+                    assert app.ai_panel.display and app.ai_panel.has_focus_within
+                    assert all(chat.status != "working" for chat in app.ai_chats.chats.values())
+                    app.ai_panel.action_close()
+                else:
+                    assert isinstance(app.screen, SettingsScreen)
+                    await pilot.press("escape")
+
+                await diff_ready()
+                app._flush_workspace(background=True)
+                await app.workers.wait_for_complete()
+                assert editor.text == model.read_text(encoding="utf-8") == draft
+                assert "\\" + command not in "\n".join(_rendered_lines(editor))
+                assert app.query_one(UnifiedDiffBar).display
+                assert not app.session.history
 
     asyncio.run(scenario())
 

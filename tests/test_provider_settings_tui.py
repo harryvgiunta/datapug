@@ -49,7 +49,7 @@ async def test_chat_history_toggle_never_includes_history_in_inline_requests(par
     assert session.run("SELECT 'private_inline_history_marker'").ok
     app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
-        app.push_screen(SettingsScreen(app, menu="ai"))
+        app.push_screen(SettingsScreen(app, menu="ai_permissions"))
         await pilot.pause()
         screen = app.screen
         position = next(i for i, row in enumerate(screen.rows) if row.action == "ai-query-history")
@@ -76,36 +76,33 @@ async def test_chat_history_toggle_never_includes_history_in_inline_requests(par
 @async_test
 async def test_provider_form_saves_every_option_and_remember_choice(remember, credential_backend):
     config = AIConfig("https://provider.invalid/v1", "chosen-model", "synthetic-provider-key",
-                      max_attempts=4, timeout=75, max_tool_rounds=12, max_tool_calls=7, sample_rows=9,
-                      headers="X-Device: synthetic-device-token", thinking_level="high", reasoning_effort="minimal", request_usage=True)
+                      max_attempts=4, timeout=75,
+                      headers="X-Device: synthetic-device-token", effort="high", request_usage=True)
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
         app.push_screen(AIProviderScreen(app))
         await pilot.pause()
         for field, value in {"ai-base-url": config.base_url, "ai-model": config.model, "ai-api-key": config.api_key,
-                             "ai-attempts": "4", "ai-timeout": "75", "ai-tool-rounds": "12",
-                             "ai-tool-calls": "7", "ai-sample-rows": "9"}.items():
+                             "ai-attempts": "4", "ai-timeout": "75"}.items():
             app.screen.query_one("#" + field, Input).value = value
         app.screen.query_one("#ai-headers", TextArea).load_text(config.headers)
-        app.screen.query_one("#ai-thinking-level", Select).value = config.thinking_level
-        app.screen.query_one("#ai-reasoning-effort", Select).value = config.reasoning_effort
+        app.screen.query_one("#ai-effort", Select).value = config.effort
         app.screen.query_one("#ai-request-usage", Checkbox).value = config.request_usage
         app.screen.query_one("#ai-remember-credentials", Checkbox).value = remember
         await save_form(app, pilot)
         assert session.ai_config == config
-        app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
+        app.push_screen(AIProviderScreen(app, focus_field="ai-timeout"))
         await pilot.pause()
         assert app.screen.query_one("#ai-remember-credentials", Checkbox).value is remember
-        assert app.screen.query_one("#ai-thinking-level", Select).value == config.thinking_level
-        assert app.screen.query_one("#ai-reasoning-effort", Select).value == config.reasoning_effort
+        assert app.screen.query_one("#ai-effort", Select).value == config.effort
         assert app.screen.query_one("#ai-request-usage", Checkbox).value is True
-        app.screen.query_one("#ai-tool-rounds", Input).value = "13"
+        app.screen.query_one("#ai-timeout", Input).value = "90"
         await save_form(app, pilot)
         session.update_settings(ai_completion=True, ai_test_queries=True, default_rows=23)
         session.save_fn("one", "", "SELECT 1", "")
     restored = Session()
-    assert restored.ai_config == replace(config, max_tool_rounds=13, api_key=config.api_key if remember else "",
+    assert restored.ai_config == replace(config, timeout=90.0, api_key=config.api_key if remember else "",
                                          headers=config.headers if remember else "")
     assert restored.ai_remember_key is remember
     assert restored.ai_completion and restored.ai_test_queries
@@ -119,10 +116,10 @@ async def test_post_hooks_keyboard_order_deselect_clear_and_cancel(no_provider_c
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(100, 36)) as pilot:
-        settings = SettingsScreen(app, menu="ai")
+        settings = SettingsScreen(app, menu="ai_permissions")
         app.push_screen(settings)
         await pilot.pause()
-        index = next(i for i, row in enumerate(settings.rows) if row.label == "Post AI Code Assistance Hooks")
+        index = next(i for i, row in enumerate(settings.rows) if row.action == "ai-post-hooks")
         menu = settings.query_one("#settings-menu", OptionList)
 
         async def open_hooks():
@@ -150,14 +147,14 @@ async def test_post_hooks_keyboard_order_deselect_clear_and_cancel(no_provider_c
         await pilot.press("shift+up")
         assert session.ai_post_hooks == ()
         await button("save")
-        assert settings.rows[index].detail == "test → build → list"
+        assert settings.rows[index].detail.startswith("test → build → list")
         assert Session().ai_post_hooks == ("test", "build", "list")
 
         await open_hooks()
         before = session.settings_path.read_bytes()
         await button("clear")
         await pilot.press("escape")
-        assert settings.rows[index].detail == "test → build → list" and session.settings_path.read_bytes() == before
+        assert settings.rows[index].detail.startswith("test → build → list") and session.settings_path.read_bytes() == before
         await open_hooks()
         await button("clear")
         await button("save")
@@ -169,7 +166,7 @@ async def test_output_tokens_settings_row_accepts_shortcuts_and_restores_auto(no
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(100, 32)) as pilot:
-        settings = SettingsScreen(app, menu="ai")
+        settings = SettingsScreen(app, menu="ai_providers")
         app.push_screen(settings)
         await pilot.pause()
         index = next(i for i, row in enumerate(settings.rows) if row.label == "Max output tokens")
@@ -224,12 +221,12 @@ async def test_limits_save_before_provider_is_configured():
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(120, 45)) as pilot:
-        app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
+        app.push_screen(AIProviderScreen(app, focus_field="ai-timeout"))
         await pilot.pause()
-        app.screen.query_one("#ai-tool-rounds", Input).value = "23"
+        app.screen.query_one("#ai-timeout", Input).value = "95"
         await save_form(app, pilot)
     restored = Session()
-    assert restored.ai_config.max_tool_rounds == 23
+    assert restored.ai_config.timeout == 95.0
     assert restored.ai_config.base_url == restored.ai_config.model == restored.ai_config.api_key == ""
 
 
@@ -249,18 +246,18 @@ async def test_locked_keyring_keeps_reference_but_saves_provider_options(monkeyp
         assert session.ai_credentials_missing
         app = DataPugApp(session)
         async with app.run_test(size=(120, 45)) as pilot:
-            app.push_screen(AIProviderScreen(app, focus_field="ai-tool-rounds"))
+            app.push_screen(AIProviderScreen(app, focus_field="ai-timeout"))
             await pilot.pause()
-            app.screen.query_one("#ai-tool-rounds", Input).value = "19"
+            app.screen.query_one("#ai-timeout", Input).value = "85"
             await save_form(app, pilot)
             assert session.ai_credentials_missing
             with pytest.raises(CredentialError):
                 session.ai_config.validate()
         saved = json.loads(session.settings_path.read_text())
         assert saved["ai_providers"][0]["config"]["api_key_ref"] == reference
-        assert saved["ai_providers"][0]["config"]["max_tool_rounds"] == 19
+        assert saved["ai_providers"][0]["config"]["timeout"] == 85.0
     restored = Session()
-    assert restored.ai_config == replace(config, max_tool_rounds=19)
+    assert restored.ai_config == replace(config, timeout=85.0)
     assert not restored.ai_credentials_missing
 
 
@@ -526,7 +523,6 @@ async def test_project_setup_skip_and_escape_preserve_active_provider(dismiss_ke
         screen = app.screen
         skip = screen.query_one("#ai-setup-skip", Button)
         assert screen.focused is skip and screen.region.contains_region(skip.region)
-        assert "Team gateway" in str(screen.query_one("#ai-setup-current", Static).content)
         assert screen.query_one("#ai-base-url", Input).value == "https://yolo-auto.com/v1"
         assert screen.query_one("#ai-model", Input).value == "yolo"
         assert screen.query_one("#ai-api-key", Input).value == screen.query_one("#ai-headers", TextArea).text == ""

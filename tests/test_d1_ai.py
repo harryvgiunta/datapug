@@ -1,90 +1,93 @@
-"""D1 AI behavior through the native HTTP adapter and real SQLite execution."""
-import asyncio
-import json
-from copy import deepcopy
+"""Cloudflare D1 AI authoring, SQLite EXPLAIN write-guard, and token secrecy."""
+from __future__ import annotations
 
-from datapug.ai.context import AIContext
+import asyncio
+from functools import wraps
+import json
+
+from datapug.ai.tasks import TaskEnvelope, build_system_prompt
+from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.d1_support import API_TOKEN
+from tests.omp_test_support import broker_call, install_omp, script_steps, send_chat
 
 
-def test_d1_context_uses_actual_sqlite_version_without_credentials(d1_source):
-    session = Session({d1_source.id: d1_source})
-    context = AIContext(session, d1_source.id, "SELECT id FROM records")
-    snapshot = json.loads(context.system_prompt().split("Editor snapshot (JSON data):\n", 1)[1])
-    assert snapshot["dialect"] == "sqlite"
-    assert snapshot["source_kind"] == "d1-live"
-    assert snapshot["server_version"] == d1_source.server_version
-    assert API_TOKEN not in context.system_prompt()
-    proposal = context.read_proposal("```sql\nSELECT [id], `label` FROM records\n```")
-    assert context.validate_replacement(proposal) is None
-    assert session.history == []
+def run_async(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
-def test_d1_ai_checks_expand_templates_and_keep_samples_opt_in(d1_source, d1_harness):
-    session = Session({d1_source.id: d1_source})
-    session.save_fn("by_id", "minimum", "SELECT [id], `label` FROM records WHERE id >= @minimum ORDER BY id", "")
-    disabled = AIContext(session, d1_source.id, "SELECT * FROM records")
-    before = len(d1_harness.requests)
-    async def scenario():
-        result = json.loads(await disabled.call_tool("test_query", {"text": "SELECT * FROM by_id(2)"}))
-        assert not result["executed"]
-        assert len(d1_harness.requests) == before
-        prepared = await disabled.check_query("SELECT * FROM by_id(2)", execute=False)
-        assert prepared == {"prepared": True, "executed": False}
-        requests = [json.loads(r.content)["sql"] for r in d1_harness.requests[before:]]
-        assert len(requests) == 1 and requests[0].startswith("EXPLAIN ")
-        session.update_settings(ai_allow_query_execution=True)
-        context = AIContext(session, d1_source.id, "SELECT * FROM records")
-        workspace = deepcopy(session.workspace)
-        history = list(session.history)
-        evidence = json.loads(await context.call_tool("test_query", {"text": "SELECT * FROM by_id(2)"}))
-        assert evidence["executed"] and evidence["row_count"] == 2
-        assert "rows" not in evidence
-        session.update_settings(ai_allow_sample_data=True)
-        evidence = json.loads(await context.call_tool("test_query", {"text": "SELECT * FROM by_id(2)"}))
-        assert evidence["rows"] == [[2, "beta"], [3, None]]
-        assert session.history == history
-        # Preference changes do not rewrite editor documents or result history.
-        assert session.workspace["document"] == workspace["document"]
-        assert session.workspace["history"] == workspace["history"]
-        blocked = json.loads(await context.call_tool("test_query", {"text": "DELETE FROM records"}))
-        assert not blocked["executed"]
-        assert d1_harness.connection.execute("SELECT count(*) FROM records").fetchone() == (3,)
-    asyncio.run(scenario())
+@run_async
+async def test_d1_prompt_and_host_broker_enforce_sqlite_explain_write_guard(d1_source, d1_harness, tmp_path):
+    sess = Session({d1_source.id: d1_source}, data_dir=tmp_path / "d1-ai")
+    sess.update_settings(
+        ai_allow_schema_refreshes=True,
+        ai_test_queries=True,
+        ai_allow_query_execution=True,
+        ai_allow_sample_data=True,
+    )
+
+    prompt = build_system_prompt(
+        TaskEnvelope(
+            action_id="chat",
+            skill="sql-authoring",
+            source_key=sess.source_key(),
+            dialect=d1_source.dialect,
+            server_version=d1_source.server_version,
+            connected=True,
+        )
+    )
+    assert "Cloudflare D1 SQLite" in prompt
+    assert "LATERAL" in prompt
+    assert API_TOKEN not in prompt
+
+    # Schema inspection works and hides token
+    table_key = next(iter(d1_source.datasets))
+    schema = await broker_call(sess, "inspect_schema", {"table": table_key})
+    assert schema["dialect"] == "sqlite"
+    assert [c["name"] for c in schema["tables"][0]["columns"]] == ["id", "label"]
+    assert API_TOKEN not in json.dumps(schema)
+
+    # Read-only CTE/ORDER BY query passes D1 EXPLAIN guard and returns bounded rows
+    read_res = await broker_call(
+        sess,
+        "test_query",
+        {"sql": "WITH r AS (SELECT id, label FROM records) SELECT * FROM r ORDER BY id"},
+    )
+    assert read_res["executed"] is True and read_res["row_count"] == 3
+
+    # Persistent writes, transactions, temp tables, and ATTACH are strictly rejected!
+    for forbidden in (
+        "DELETE FROM records",
+        "INSERT INTO records(id, label) VALUES (99, 'x')",
+        "BEGIN",
+        "CREATE TEMP TABLE t(x INT)",
+        "ATTACH DATABASE ':memory:' AS extra",
+    ):
+        res = await broker_call(sess, "test_query", {"sql": forbidden})
+        assert res["executed"] is False, f"{forbidden} should have been rejected: {res}"
+
+    # Original 3 rows untouched
+    assert d1_harness.connection.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 3
 
 
-def test_d1_ai_sample_projection_and_source_replacement_are_guarded(d1_source):
-    session = Session({d1_source.id: d1_source})
-    session.update_settings(ai_allow_sample_data=True)
-    context = AIContext(session, d1_source.id, "")
-    table = session.schema.table_by_name("records", dialect="sqlite").name
-    async def scenario():
-        sampled = json.loads(await context.call_tool("sample_rows", {"table": table, "columns": ["label"], "limit": 1}))
-        assert sampled["columns"] == ["label"] and sampled["rows"] == [["alpha"]]
-        session.update_settings(ai_allow_sample_data=False)
-        assert "error" in json.loads(await context.call_tool("sample_rows", {"table": table}))
-        session.sources.pop(d1_source.id)
-        assert context.validate_proposal("SELECT * FROM records") is not None
-    asyncio.run(scenario())
-
-
-def test_d1_authorized_function_save_stays_offline_and_native(d1_source, d1_harness):
-    session = Session({d1_source.id: d1_source})
-    context = AIContext(session, d1_source.id, "SELECT * FROM records", save_guard=lambda: None,
-                        user_request="Save function by_label")
-    before = len(d1_harness.requests)
-    args = {"name": "by_label", "original_name": None, "description": "", "parameters": ["needle"],
-            "body": "SELECT `id`, [label] FROM records WHERE label = @needle"}
-    async def scenario():
-        saved = json.loads(await context.call_tool("save_function", args))
-        assert saved["saved"]
-        assert len(d1_harness.requests) == before
-        assert not session.history
-        session.save_fn("by_label", "needle", "SELECT id FROM records WHERE label = @needle", "manual edit")
-        denied = json.loads(await context.call_tool("save_function", {**args, "original_name": "by_label"}))
-        assert not denied["saved"]
-    asyncio.run(scenario())
-    outcome = session.fn_preview("by_label", "'beta'")
-    assert outcome.ok and outcome.rows == [[2]]
-    assert not session.history
+@run_async
+async def test_d1_chat_stages_sqlite_query_and_never_leaks_d1_token(d1_source, tmp_path):
+    sess = Session({d1_source.id: d1_source}, data_dir=tmp_path / "d1-chat")
+    sess.update_settings(ai_auto_accept=False)
+    transports = install_omp(
+        sess,
+        script_steps([("stage_sql_page", {"sql": "SELECT id, label FROM records ORDER BY id LIMIT 2"})], reply="Staged D1 query."),
+    )
+    app = DataPugApp(sess)
+    async with app.run_test(size=(140, 50)) as pilot:
+        await send_chat(app, pilot, "List first two records")
+        chat = app.ai_panel.chat
+        assert chat is not None and chat.proposal is not None
+        assert "records" in chat.proposal.body
+        # Verify D1 token never entered OMP child env or sent RPC frames
+        assert all(API_TOKEN not in json.dumps(t.env) for t in transports)
+        assert all(API_TOKEN not in json.dumps(t.sent) for t in transports)

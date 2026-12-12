@@ -1,4 +1,4 @@
-"""Plan and publish credential-free dbt projects for native sources and examples."""
+"""Plan and publish empty dbt projects and the optional Pagila examples."""
 from __future__ import annotations
 
 import ntpath
@@ -10,77 +10,22 @@ from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
 
 import yaml
 
-from datapug.dbt import DbtError, _linked, _literal, _relative
+from datapug.dbt import DbtError, _linked, _relative
 from datapug.dbt_profiles import postgres_profile_output
-from datapug.engine import DataSource
 from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE, SQLITE_UV_ARGS
-from datapug.sql import quote_identifier, relation_parts
-
-
-@dataclass(frozen=True)
-class SetupTarget:
-    label: str
-    source_kind: str
-    profile_help: str
 
 
 TARGETS = {
-    "postgres": SetupTarget("PostgreSQL", "postgres-live",
-                            "External dbt uses dbt-postgres and an environment-based profile template. "
-                            "Choose a development schema for dbt outputs, separate from upstream tables."),
-    "duckdb": SetupTarget("DuckDB · local Parquet", "parquet",
-                          "External dbt uses dbt-duckdb with a local Parquet source and an in-memory profile. "
-                          "The Parquet file will not be copied or changed."),
-    "d1": SetupTarget("Cloudflare D1 · SQLite SQL", "d1-live",
-                      "DataPug connects to the remote D1 database. No external profile is generated: "
-                      "a D1-capable dbt adapter is required. dbt-sqlite does not connect to Cloudflare D1."),
+    "postgres": "PostgreSQL",
+    "duckdb": "DuckDB · local Parquet",
+    "d1": "Cloudflare D1 · SQLite SQL",
 }
 PAGILA_PROJECT = "pagila_analytics"
 _PAGILA_DB = "pagila.sqlite3"
-MATERIALIZATIONS = {"view": "Views · read current source data", "table": "Tables · rebuild to refresh the snapshot"}
-CHECKS = {"summary": "Check that the summary returns one valid count",
-          "nonempty": "Also require the input to contain rows"}
-
-
-@dataclass(frozen=True)
-class SetupInput:
-    schema: str
-    identifier: str
-    columns: tuple[str, ...] = ()
-    parquet: Path | None = None
-
-
-def _identifier(value: str) -> bool:
-    return _literal(value) and all(char.isprintable() for char in value)
-
-
-def setup_inputs(source: DataSource) -> dict[str, SetupInput]:
-    """Use catalog metadata only; never copy connection settings or sample rows."""
-    if source.kind == "parquet":
-        entry = source.datasets.get("data", {})
-        return {"data": SetupInput("main", "data", tuple(
-            col.name for col in entry.get("columns", ()) if _identifier(col.name)), Path(source.connection_key))}
-    selections = {}
-    for name, entry in source.datasets.items():
-        if entry.get("temp"):
-            continue
-        parts = relation_parts(name, dialect=source.dialect)
-        if not parts or not all(map(_identifier, parts)):
-            continue
-        if source.kind == "postgres-live" and len(parts) == 2:
-            schema, identifier = parts
-        elif source.kind == "d1-live" and len(parts) == 1:
-            schema, identifier = "main", parts[0]
-        else:
-            continue
-        selections[name] = SetupInput(schema, identifier, tuple(
-            col.name for col in entry.get("columns", ()) if _identifier(col.name)))
-    return selections
-
+_IGNORED = "/target/\n/logs/\n/dbt_packages/\nprofiles.yml\nprofiles.yaml\n"
 
 _FileID = tuple[int, int]
 
@@ -156,6 +101,7 @@ class DbtScaffold:
     directory: SetupDirectory
     files: tuple[tuple[str, str], ...]
     binaries: tuple[ScaffoldBinary, ...] = ()
+    directories: tuple[str, ...] = ()
 
 
 def _yaml_text(data: dict) -> str:
@@ -175,8 +121,8 @@ def _profile(target: str, project: str) -> str:
 
 def _verification(target: str, project: str) -> str:
     if target == "d1":
-        setup = f"""This project targets **remote Cloudflare D1** using SQLite SQL. DataPug links it
-to your D1 source and can browse and edit the files without a dbt adapter.
+        setup = f"""This project targets **remote Cloudflare D1** using SQLite SQL. You can
+browse and edit the files in DataPug without a dbt adapter.
 No D1 adapter or executable profile is provided. A local SQLite file and
 `dbt-sqlite` are not substitutes for Cloudflare D1.
 
@@ -203,14 +149,13 @@ Set `DBT_PG_HOST`, `DBT_PG_USER`, `DBT_PG_DATABASE` and `DBT_PG_SSLMODE` to matc
 the PostgreSQL connection. `DBT_PG_PORT` defaults to 5432. Supply
 `DBT_ENV_SECRET_PG_PASSWORD` through your external secret manager or private
 process environment, not a file or chat. Use a dedicated development schema
-(`DBT_PG_SCHEMA`, default `dbt_{project}`) and a role that can read the
-upstream relation and create models in that schema.
+(`DBT_PG_SCHEMA`, default `dbt_{project}`) and a role that can create models in
+that schema and read any sources you add.
 """
         else:
             setup += """
-`models/sources.yml` points at the selected local Parquet file. Update its
-external location if the file moves. Use `dbt build` in one invocation:
-this profile's in-memory models do not persist across invocations.
+Add your Parquet sources under `models/` before referencing them in a model.
+Use `dbt build` in one invocation: in-memory models do not persist across invocations.
 """
     return f"""# {project}
 
@@ -230,8 +175,7 @@ dbt parse --profiles-dir "<profiles-directory>" --profile {project} --target dev
 dbt build --profiles-dir "<profiles-directory>" --profile {project} --target dev --target-path target/dev --write-json
 ```
 
-Project setup writes local files and links a DataPug source. It does not run dbt
-or execute the starter SQL.
+Project setup writes local files. It does not run dbt or execute SQL.
 """
 
 
@@ -280,71 +224,53 @@ The full [upstream license and copyright notice](PAGILA-LICENSE.txt) accompanies
 """
 
 
-def _plan_pagila(folder: str, target: str, upstream: SetupInput) -> DbtScaffold:
-    return _plan_scaffold(folder, PAGILA_PROJECT, target, upstream, model="stg_film",
-                          materialization="view", check="summary", key="film_id")
+def _project_files(project: str, target: str, *, example: bool = False) -> list[tuple[str, str]]:
+    config = {"name": project, "version": "1.0.0", "config-version": 2, "profile": project,
+              "model-paths": ["models"], "test-paths": ["tests"], "clean-targets": ["target", "dbt_packages"]}
+    if example:
+        config["models"] = {project: {"+materialized": "view"}}
+    ignored = _IGNORED
+    if target == "sqlite":
+        ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
+    files = [("dbt_project.yml", _yaml_text(config)), (".gitignore", ignored)]
+    if target == "sqlite":
+        files.extend([("profiles.yml", _profile(target, project)), ("README.md", _sqlite_readme())])
+    else:
+        if target != "d1":
+            files.append(("profiles.yml.example", _profile(target, project)))
+        files.append(("README.md", _verification(target, project)))
+    return files
 
 
-def plan_pagila_postgres(folder: str, upstream: SetupInput) -> DbtScaffold:
-    return _plan_pagila(folder, "postgres", upstream)
+def plan_scaffold(folder: str, project: str, target: str) -> DbtScaffold:
+    """An empty project needs neither a live connection nor a catalog."""
+    if target not in TARGETS:
+        raise DbtError("Choose a supported native target.")
+    name = setup_name(project, "Project name")
+    return DbtScaffold(setup_directory(folder), tuple(_project_files(name, target)), directories=("models", "tests"))
+
+
+def plan_pagila_postgres(folder: str) -> DbtScaffold:
+    return _plan_pagila(folder, "postgres")
 
 
 def plan_pagila_sqlite(folder: str) -> DbtScaffold:
-    return _plan_pagila(folder, "sqlite", SetupInput("main", "film", ("film_id",)))
+    return _plan_pagila(folder, "sqlite")
 
 
-def plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, *,
-                  model: str, materialization: str, check: str, key: str = "") -> DbtScaffold:
-    if target not in TARGETS:
-        raise DbtError("Choose a supported native target.")
-    return _plan_scaffold(folder, project, target, upstream, model=model, materialization=materialization,
-                          check=check, key=key)
-
-
-def _plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput, *,
-                   model: str, materialization: str, check: str, key: str) -> DbtScaffold:
-    project = setup_name(project, "Project name")
-    model = _setup_identifier(model, "Staging model name")
-    if materialization not in MATERIALIZATIONS or check not in CHECKS:
-        raise DbtError("Choose a supported target, model materialization and starter check.")
-    summary = f"{project}_row_count"
-    if len({model, summary, upstream.identifier.casefold()}) < 3:
-        raise DbtError("Use distinct names for the staging model, row count model and upstream relation.")
-    if not all(map(_identifier, (upstream.schema, upstream.identifier))) or (
-        key and (not _identifier(key) or key not in upstream.columns)
-    ):
-        raise DbtError("Choose a supported relation and key column from the source.")
-    if target == "d1" and upstream.schema != "main":
-        raise DbtError("A Cloudflare D1 input must belong to the linked database's main namespace.")
-    table: dict[str, Any] = {"name": "records", "identifier": upstream.identifier}
-    if target == "duckdb":
-        path = upstream.parquet
-        if ((upstream.schema, upstream.identifier) != ("main", "data")
-                or path is None or not path.is_absolute() or not path.is_file()
-                or path.suffix.lower() not in {".parquet", ".pq"} or not _identifier(path.as_posix())
-                or path.as_posix().startswith("//") or any(char in path.as_posix() for char in "*?[]")
-                or _linked(path)):
-            raise DbtError("Choose an existing local Parquet file without glob or Jinja markers in its path.")
-        # String.Template protects literal braces; SQL quoting and $$ escape the path.
-        literal = path.as_posix().replace("'", "''").replace("$", "$$")
-        table["config"] = {"external_location": f"read_parquet('{literal}')", "formatter": "template"}
-
-    config = {"name": project, "version": "1.0.0", "config-version": 2, "profile": project,
-              "model-paths": ["models"], "test-paths": ["tests"], "clean-targets": ["target", "dbt_packages"],
-              "models": {project: {"+materialized": materialization}}}
-    sources = {"version": 2, "sources": [{"name": "raw_input", "schema": upstream.schema,
+def _plan_pagila(folder: str, target: str) -> DbtScaffold:
+    model, summary = "stg_film", f"{PAGILA_PROJECT}_row_count"
+    schema = "main" if target == "sqlite" else "public"
+    table = {"name": "records", "identifier": "film"}
+    sources = {"version": 2, "sources": [{"name": "raw_input", "schema": schema,
                 "quoting": {"schema": True, "identifier": True}, "tables": [table]}]}
     properties = {"version": 2, "models": [
         {"name": model, "description": "Starter staging model over the selected input."},
         {"name": summary, "description": "One row with the number of staged input rows.",
          "columns": [{"name": "row_count", "description": "Number of rows in the staging model."}]},
     ]}
-    ignored = "/target/\n/logs/\n/dbt_packages/\nprofiles.yml\nprofiles.yaml\n"
-    if target == "sqlite":
-        ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
     files = [
-        ("dbt_project.yml", _yaml_text(config)),
-        (".gitignore", ignored),
+        *_project_files(PAGILA_PROJECT, target, example=True),
         ("models/sources.yml", _yaml_text(sources)),
         (f"models/{model}.sql", "select *\nfrom {{ source('raw_input', 'records') }}\n"),
         (f"models/{summary}.sql", f"select count(*) as row_count\nfrom {{{{ ref('{model}') }}}}\n"),
@@ -353,23 +279,17 @@ def _plan_scaffold(folder: str, project: str, target: str, upstream: SetupInput,
             f"select count(*) as failing_count\nfrom {{{{ ref('{summary}') }}}}\n"
             "having count(*) <> 1 or count(row_count) <> 1 or min(row_count) < 0\n"
         )),
+        ("tests/valid_input_key.sql", (
+            'select staged."film_id" as failing_key\n'
+            f"from {{{{ ref('{model}') }}}} as staged\n"
+            'group by staged."film_id"\nhaving staged."film_id" is null or count(*) > 1\n'
+        )),
     ]
-    if check == "nonempty":
-        files.append(("tests/nonempty_input.sql", f"select row_count\nfrom {{{{ ref('{summary}') }}}}\nwhere row_count = 0\n"))
-    if key:
-        column = "staged." + quote_identifier(key)
-        files.append(("tests/valid_input_key.sql", f"select {column} as failing_key\n"
-                      f"from {{{{ ref('{model}') }}}} as staged\ngroup by {column}\n"
-                      f"having {column} is null or count(*) > 1\n"))
     if target == "sqlite":
         license_text = Path(__file__).with_name("PAGILA-LICENSE.txt").read_text(encoding="utf-8")
-        files.extend([("profiles.yml", _profile(target, project)), ("README.md", _sqlite_readme()),
-                      ("PAGILA-LICENSE.txt", license_text)])
+        files.append(("PAGILA-LICENSE.txt", license_text))
         database = ScaffoldBinary(_PAGILA_DB, PAGILA_SQLITE_SIZE, PAGILA_SQLITE_SHA256)
         return DbtScaffold(setup_directory(folder), tuple(files), (database,))
-    if target != "d1":
-        files.append(("profiles.yml.example", _profile(target, project)))
-    files.append(("README.md", _verification(target, project)))
     return DbtScaffold(setup_directory(folder), tuple(files))
 
 
@@ -428,6 +348,11 @@ def write_scaffold(plan: DbtScaffold, *, binary_sources: Mapping[str, Path | byt
         else:
             directories[root] = plan.directory.existing_id
         check_dir(root)
+        for name in plan.directories:
+            directory = _relative(name)
+            if len(directory.parts) != 1:
+                raise DbtError("Choose a top-level project directory.")
+            make_dir(root / directory)
         with TemporaryDirectory(dir=root, prefix=".datapug-setup-") as temp:
             staged = []
             for index, (name, text) in enumerate(plan.files):

@@ -13,7 +13,7 @@ from datapug.dbt_index import DbtIndex
 from datapug.dbt_vars import read_project_vars, save_project_vars
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtVarsScreen
-from tests.test_dbt_ai_create import offline_manifest
+from tests.omp_test_support import offline_manifest
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, workspace
 

@@ -183,15 +183,19 @@ def test_nested_call_in_membership_does_not_borrow_outer_value_pool(schema):
     assert result.context.call.name == "concat"
 
 
-@pytest.mark.parametrize("command,action", [("AI", "ai"), ("aI", "ai"), ("FUNCTIONS", "fn"), ("functions", "fn"), ("dbt", "dbt")])
+@pytest.mark.parametrize("command,action", [
+    ("AI", "ai"), ("aI", "ai"), ("FUNCTIONS", "fn"), ("functions", "fn"),
+    ("SQL", "toggle-sql"), ("results", "toggle-results"), ("schema", "toggle-schema"),
+    ("dbt", "dbt"), ("dbt-run", "dbt-run"),
+])
 def test_inline_commands_replace_only_the_command_span(command, action):
     document = "SELECT ds.id, \\" + command + " FROM public.dataset_symbol ds"
     offset = document.index(command) + len(command)
     session = Session()
-    session.workspace["source_workspaces"][session.source_key()]["dbt_enabled"] = action == "dbt"
+    session.workspace["source_workspaces"][session.source_key()]["dbt_enabled"] = action.startswith("dbt")
     view = view_for(session, document, document, offset)
     assert view.phase == "command"
-    assert any(item.action == action for item in view.entries)
+    assert view.entries[0].action == action
     assert document[:view.start] + document[view.end:] == "SELECT ds.id,  FROM public.dataset_symbol ds"
     assert view.start == len("SELECT ds.id, ")
 

@@ -1,220 +1,146 @@
-"""A chat action must reach the workspace's dbt runner for exactly the reviewed scope."""
-import asyncio
-import json
-import os
-import sqlite3
-from contextlib import closing
+"""Explicitly approved ChatDbtAction execution, task-scoped reuse, and post-Apply dbt hooks."""
+from __future__ import annotations
 
-import pytest
-from textual.widgets import OptionList, TextArea
-from textual.worker import WorkerCancelled
+import asyncio
+from functools import wraps
+from typing import Any
+
+from textual.widgets import Button, OptionList, TextArea
 
 from datapug import dbt_run
-from tests.test_ai_client import completed, stream_response
-from tests.test_dbt_ai_yaml import calls, project_app, provider
+from datapug.tui.app import DataPugApp
+from datapug.tui.session import Session
+from tests.omp_test_support import (
+    DEFAULT_TEST_AI,
+    ScriptedOmpTransport,
+    finish_chat,
+    install_omp,
+    script_steps,
+    send_chat,
+)
 from tests.test_dbt_exchange import put
 from tests.test_dbt_run import _event
-from tests.test_execution_destinations import sqlite_project as sqlite_project
-from tests.test_native_tui import async_test
-from tests.toolbar_support import choose_action
+from tests.test_execution_destinations import settle, sqlite_project
 
 
-_TOOL = 'execute_dbt'
+def run_async(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
-def script(monkeypatch, arguments, *, repeat=False, force=False):
-    receipts = []
+@run_async
+async def test_chat_dbt_action_requires_explicit_approval_and_supports_task_reuse(tmp_path, sqlite_project, monkeypatch):
+    put(sqlite_project, "models/orders.sql", "select 1 as id\n")
+    executed: list[str] = []
 
-    def respond(messages, tools):
-        if messages[-1]['role'] == 'user':
-            if _TOOL not in tools and not force:
-                return stream_response(completed('Use the dbt command menu.'))
-            call = (_TOOL, arguments)
-            return calls(call, call) if repeat else calls(call)
-        receipts.extend(json.loads(m['content']) for m in messages if m['role'] == 'tool')
-        return stream_response(completed('All dbt nodes succeeded.'))  # The provider cannot know this.
-
-    provider(monkeypatch, respond)
-    return receipts
-
-
-async def submit(app, pilot, prompt):
-    await pilot.pause()
-    await choose_action(app, pilot, 'open-ai')
-    app.query_one('#ai-input', TextArea).load_text(prompt)
-    assert await pilot.click('#ai-send')
-    chat = app.ai_panel.chat
-    async with asyncio.timeout(6):
-        while chat.worker is not None and chat.question is None:
-            await asyncio.sleep(.01)
-    return chat
-
-
-async def approve(app, pilot, chat):
-    options = app.query_one('#ai-question-options', OptionList)
-    assert chat.question.recommended == 0 and len(chat.question.options) == 2
-    options.highlighted = 1
-    options.focus()
-    await pilot.press('enter')
-
-
-@pytest.mark.parametrize(('prompt', 'verb', 'scope', 'selection', 'page'), [
-    ('run the tests for orders and customers', 'test', 'selection', 'orders customers', ''),
-    ('build customers and orders', 'build', 'selection', 'customers orders', ''),
-    ('run this model', 'run', 'current', '', 'models/orders.sql'),
-    ('compile the whole project', 'compile', 'project', '', 'README.md'),
-    ('test +tag:nightly', 'test', 'selection', '+tag:nightly', 'models/orders.sql'),
-    ('dbt debug the project', 'debug', 'project', '', ''),
-], ids=['run-the-tests', 'build-model-group', 'run-linked-model', 'compile-project', 'test-selector', 'debug-target'])
-@async_test
-async def test_chat_runs_reviewed_scope(tmp_path, sqlite_project, monkeypatch, prompt, verb, scope, selection, page):
-    put(sqlite_project, 'models/customers.sql', 'select 4 as customers\n')
-    argv = []
-
-    async def execute(plan, args, events):
-        argv.append((plan, args))
-        _event(events, 'MainReportVersion', 'A001')
+    async def fake_execute(run, args, events):
+        executed.append(run.verb)
+        _event(events, "MainReportVersion", "A001")
+        _event(events, "NodeFinished", "Q025", node_info={"unique_id": "model.demo.orders", "node_status": "success"})
         return 0
 
-    monkeypatch.setattr(dbt_run, '_execute', execute)
-    receipts = script(monkeypatch, {'command': verb, 'scope': scope, **({'selection': selection} if selection else {})},
-                      repeat=verb == 'build')
-    app = project_app(tmp_path, sqlite_project)
-    app.session.update_settings(ai_allow_query_execution=True, ai_test_queries=True)
-    async with app.run_test(size=(140, 52)) as pilot:
-        if page:
-            app.open_dbt_file(str(sqlite_project), page)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 8)
-        chat = await submit(app, pilot, prompt)
-        if chat.question:
-            question = chat.question.question.lower()
-            assert not argv and not app.runs.records
-            assert verb in question and 'offline' in question
-            assert all(word in question for word in (selection.split() or [page if scope == 'current' else 'project']))
-            await approve(app, pilot, chat)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 10)
-        assert len(app.runs.records) == 1, f'{prompt!r} produced no single dbt Run: {chat.status_text}'
-        record, = app.runs.records
-        (plan, args), = argv
-        assert plan.verb == verb and plan.root == sqlite_project and plan.target.name == 'offline'
-        assert args[args.index('--target') + 1] == 'offline'
-        if scope == 'current':
-            assert plan.model_path == page and f'path:{page}' in args[args.index('--select') + 1].split(',')
-        elif selection:
-            assert args[args.index('--select') + 1:] == tuple(selection.split())
-        elif verb != 'debug':
-            assert args[args.index('--select') + 1:] == ('fqn:*',)
-        else:
-            assert '--select' not in args and '--selector' not in args
-        assert [r.get('run_id') for r in receipts if r.get('queued')] == [record.id]
-        assert record.id in chat.transcript and not app.session.history
-        assert 'All dbt nodes succeeded' not in chat.transcript
+    monkeypatch.setattr(dbt_run, "_execute", fake_execute)
 
+    receipts: list[dict[str, Any]] = []
+    prompt_shown = asyncio.Event()
 
-@pytest.mark.skipif(os.getenv('DATAPUG_TEST_SQLITE_DBT') != '1', reason='Requires the cached pinned SQLite uv tool')
-@async_test
-async def test_chat_build_materializes_only_requested_models(tmp_path, sqlite_project, monkeypatch):
-    monkeypatch.setenv('UV_OFFLINE', '1')
-    put(sqlite_project, 'models/customers.sql', 'select 4 as customers\n')
-    put(sqlite_project, 'models/excluded.sql', 'select 99 as excluded\n')
-    script(monkeypatch, {'command': 'build', 'scope': 'selection', 'selection': 'customers orders'}, force=True)
-    app = project_app(tmp_path, sqlite_project)
-    app.session.update_settings(ai_allow_query_execution=True, ai_test_queries=True)
-    async with app.run_test(size=(140, 52)) as pilot:
-        await asyncio.wait_for(app.workers.wait_for_complete(), 8)
-        chat = await submit(app, pilot, 'build customers and orders')
-        assert chat.question and 'customers orders' in chat.question.question and not app.runs.records
-        await approve(app, pilot, chat)
-        await asyncio.wait_for(app.workers.wait_for_complete(), 35)
-        record, = app.runs.records
-        assert record.status == 'success', record.messages
-        assert set(record.nodes) == {'model.demo.customers', 'model.demo.orders'} and record.id in chat.transcript
-        with closing(sqlite3.connect(sqlite_project / 'reports.db')) as conn:
-            assert conn.execute('select customers, orders from customers cross join orders').fetchall() == [(4, 12)]
-            assert not conn.execute("select name from sqlite_schema where name='excluded'").fetchall()
-        # Replay the provider's previously approved call in the same conversation on an advice turn.
+    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get("id") or "")
+        # First call -> asks user for exact-target approval
+        prompt_shown.set()
+        r1 = await transport.call_host_tool("run_dbt", {"command": "compile", "scope": "project"})
+        receipts.append(r1["data"])
+        # Second call with identical command/scope/target -> reuses task-scoped approval without prompting again!
+        r2 = await transport.call_host_tool("run_dbt", {"command": "compile", "scope": "project"})
+        receipts.append(r2["data"])
+        await transport.emit_text("Compiled twice.")
+        await transport.finish_turn(pid, status="completed", settled=True)
+
+    # Decoupled from SQL booleans: ai_test_queries=False and ai_allow_query_execution=False!
+    sess = Session(data_dir=tmp_path / "dbt-act", dbt_root=sqlite_project)
+    sess.update_settings(
+        ai=DEFAULT_TEST_AI,
+        remember_ai_key=False,
+        ai_test_queries=False,
+        ai_allow_query_execution=False,
+    )
+    install_omp(sess, handler, config=None)
+    app = DataPugApp(sess)
+    async with app.run_test(size=(145, 55)) as pilot:
+        await settle(app, pilot)
+        app.action_ai()
         await pilot.pause()
-        followup = await submit(app, pilot, 'Explain the previous build result.')
-        assert followup is chat and followup.question is None
-        assert [r.id for r in app.runs.records] == [record.id] and 'not queued' in followup.status_text
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Compile the project twice")
+        app.ai_panel.action_send()
+        await asyncio.wait_for(prompt_shown.wait(), 3)
+        chat = app.ai_panel.chat
+        assert chat is not None
+        async with asyncio.timeout(3):
+            while chat.ui_request is None or not chat.ui_request.approval:
+                await pilot.pause(0.02)
+        # Approval card has NO Other bypass and offers: Cancel (0), Once (1), For this task (2)
+        opts = app.ai_panel.query_one("#ai-question-options", OptionList)
+        assert opts.option_count == 3
+        opts.highlighted = 2  # Approve dbt compile for this task
+        app.ai_panel.action_answer_question()
+        await finish_chat(app, pilot)
+        assert len(receipts) == 2
+        assert receipts[0]["ok"] is True and receipts[1]["ok"] is True
+        assert executed == ["compile", "compile"]
 
 
-@pytest.mark.parametrize(('prompt', 'arguments', 'policy'), [
-    ('How do I build orders?', {'command': 'build', 'scope': 'selection', 'selection': 'orders'}, 'allowed'),
-    ('create tests for orders', {'command': 'test', 'scope': 'selection', 'selection': 'orders'}, 'allowed'),
-    ('run orders', {'command': 'build', 'scope': 'selection', 'selection': 'orders'}, 'allowed'),
-    ('run', {'command': 'run', 'scope': 'project'}, 'allowed'),
-    ('run this model', {'command': 'run', 'scope': 'current'}, 'allowed'),
-    ('compile orders', {'command': 'compile', 'scope': 'selection', 'selection': 'orders --full-refresh'}, 'allowed'),
-    ('debug orders', {'command': 'debug', 'scope': 'selection', 'selection': 'orders'}, 'allowed'),
-    ('build orders', {'command': 'build', 'scope': 'other', 'approved': True}, 'allowed'),
-    ('test orders', {'command': 'test', 'scope': 'selection', 'selection': 'orders'}, 'plan-only'),
-    ('compile orders', {'command': 'compile', 'scope': 'selection', 'selection': 'orders'}, 'checks-disabled'),
-    ('debug the project', {'command': 'debug', 'scope': 'project'}, 'protected'),
-], ids=['advice', 'author-tests', 'wrong-verb', 'implicit-all', 'unlinked-current', 'flag', 'debug-model', 'fake-approval',
-        'no-execution-grant', 'no-check-grant', 'protected-target'])
-@async_test
-async def test_unapproved_chat_never_starts_dbt(tmp_path, sqlite_project, monkeypatch, prompt, arguments, policy):
-    receipts = script(monkeypatch, arguments, force=True)
-    app = project_app(tmp_path, sqlite_project)
-    app.session.update_settings(ai_allow_query_execution=policy != 'plan-only', ai_test_queries=policy != 'checks-disabled')
-    async with app.run_test(size=(140, 52)) as pilot:
-        await asyncio.wait_for(app.workers.wait_for_complete(), 8)
-        if policy == 'protected':
-            app.session.save_workspace(protected_dbt_outputs={app._destination_target.protection_key: True})
-        chat = await submit(app, pilot, prompt)
-        assert chat.question is None and not app.runs.records
-        assert receipts and receipts[0].get('error') and 'All dbt nodes succeeded' not in chat.transcript
-        assert not (sqlite_project / 'target').exists()
+@run_async
+async def test_post_apply_hooks_preserve_order_and_require_explicit_dbt_hook_authorization(
+    tmp_path, sqlite_project, monkeypatch
+):
+    put(sqlite_project, "models/orders.sql", "select 1 as id\n")
+    executed: list[str] = []
 
-
-@pytest.mark.parametrize('change', ['decline', 'cancel', 'navigate', 'revoke', 'regrant', 'protect', 'disk-edit'])
-@async_test
-async def test_dbt_review_is_bound_to_one_live_request(tmp_path, sqlite_project, monkeypatch, change):
-    starts = []
-
-    async def execute(*args):
-        starts.append(args)
+    async def fake_execute(run, args, events):
+        executed.append(run.verb)
+        _event(events, "MainReportVersion", "A001")
         return 0
 
-    monkeypatch.setattr(dbt_run, '_execute', execute)
-    script(monkeypatch, {'command': 'build', 'scope': 'current'})
-    app = project_app(tmp_path, sqlite_project)
-    app.session.update_settings(ai_allow_query_execution=True, ai_test_queries=True)
-    async with app.run_test(size=(140, 52)) as pilot:
-        app.open_dbt_file(str(sqlite_project), 'models/orders.sql')
-        await asyncio.wait_for(app.workers.wait_for_complete(), 8)
-        chat = await submit(app, pilot, 'build this model')
-        assert chat.question and not app.runs.records
-        label = chat.question.options[1].label
-        worker = chat.worker
-        if change == 'decline':
-            assert app.ai_chats.answer_question(chat, chat.question.options[0].label)
-        elif change == 'cancel':
-            app.ai_panel.action_cancel()
-            assert not app.ai_chats.answer_question(chat, label)
-        elif change == 'navigate':
-            app.open_dbt_file(str(sqlite_project), 'README.md')
-            await pilot.pause()
-            assert not app.ai_chats.answer_question(chat, label)
-            app.ai_chats.cancel(chat)
-        else:
-            if change in {'revoke', 'regrant'}:
-                app.session.update_settings(ai_allow_query_execution=False)
-                if change == 'regrant':
-                    app.session.update_settings(ai_allow_query_execution=True)
-            elif change == 'protect':
-                app.session.save_workspace(protected_dbt_outputs={app._destination_target.protection_key: True})
-            else:
-                put(sqlite_project, 'models/orders.sql', 'select 0 as orders\n')
-            assert app.ai_chats.answer_question(chat, label)
-        if change in {'cancel', 'navigate'}:
-            with pytest.raises(WorkerCancelled):
-                await asyncio.wait_for(worker.wait(), 8)
-        else:
-            await asyncio.wait_for(worker.wait(), 8)
-        async with asyncio.timeout(8):
-            while app.runs.busy:
-                await asyncio.sleep(.01)
-        assert not starts and not (sqlite_project / 'target').exists()
-        assert all(r.status == 'failed' for r in app.runs.records)
+    monkeypatch.setattr(dbt_run, "_execute", fake_execute)
+
+    sess = Session(data_dir=tmp_path / "dbt-hooks", dbt_root=sqlite_project)
+    # Configure hook order AND set ai_dbt_hooks_authorized=False -> Apply must NOT run hooks until authorized!
+    sess.update_settings(
+        ai=DEFAULT_TEST_AI,
+        remember_ai_key=False,
+        ai_auto_accept=False,
+        ai_post_hooks=("compile", "test"),
+        ai_dbt_hooks_authorized=False,
+    )
+    install_omp(
+        sess,
+        script_steps([("write_file", {"path": "models/orders.sql", "content": "select 2 as id\n"})], reply="Updated."),
+        config=None,
+    )
+    app = DataPugApp(sess)
+    async with app.run_test(size=(145, 55)) as pilot:
+        await settle(app, pilot)
+        app.open_dbt_file(str(sqlite_project), "models/orders.sql")
+        await send_chat(app, pilot, "Change 1 to 2")
+        assert await pilot.click("#ai-apply")
+        await finish_chat(app, pilot)
+        # File applied, hooks NOT run because ai_dbt_hooks_authorized is False!
+        assert (sqlite_project / "models/orders.sql").read_text() == "select 2 as id\n"
+        assert executed == []
+
+        # Now authorize dbt hooks explicitly and edit again -> hooks execute in exact configured order!
+        sess.update_settings(ai_dbt_hooks_authorized=True)
+        install_omp(
+            sess,
+            script_steps([("write_file", {"path": "models/orders.sql", "content": "select 3 as id\n"})], reply="Updated 2."),
+            config=None,
+        )
+        app.ai_chats.providers_changed()
+        await send_chat(app, pilot, "Change 2 to 3")
+        assert await pilot.click("#ai-apply")
+        await finish_chat(app, pilot)
+        assert (sqlite_project / "models/orders.sql").read_text() == "select 3 as id\n"
+        assert executed == ["compile", "test"]

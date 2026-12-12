@@ -13,7 +13,7 @@ from datapug.dbt import DbtError
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run import prepare_dbt_run
 from datapug.dbt_setup import (
-    DbtScaffold, ScaffoldBinary, SetupInput, plan_pagila_postgres, plan_pagila_sqlite,
+    DbtScaffold, ScaffoldBinary, plan_pagila_postgres, plan_pagila_sqlite,
     setup_directory, write_scaffold,
 )
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
@@ -25,7 +25,7 @@ REPLICA = Path(__file__).resolve().parents[1] / "examples/pagila-sqlite/pagila.s
 def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp_path, monkeypatch):
     root = tmp_path / "SQLite Pagila with spaces"
     plan = plan_pagila_sqlite(str(root))
-    postgres = dict(plan_pagila_postgres(str(tmp_path / "postgres"), SetupInput("public", "film", ("film_id",))).files)
+    postgres = dict(plan_pagila_postgres(str(tmp_path / "postgres")).files)
     files = dict(plan.files)
     shared = {"dbt_project.yml", "models/stg_film.sql", "models/pagila_analytics_row_count.sql",
               "models/properties.yml", "tests/valid_row_count.sql", "tests/valid_input_key.sql"}

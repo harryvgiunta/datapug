@@ -59,6 +59,8 @@ class Insight:
     catalog_name: str = ""  # Exact TableDef.name, never an inferred project path.
     column_reference_start: int | None = None  # Full authored reference; start/end identify the field token.
     missing_source: MissingSource | None = None
+    alias_definition: tuple[int, int] | None = None  # Half-open authored span of the alias declaration token.
+    alias_relation: tuple[int, int] | None = None  # Half-open authored span of the aliased relation clause.
 
 
 @dataclass(frozen=True)
@@ -1300,7 +1302,7 @@ class _Analysis:
             if dml and original and present:
                 for start, end, message in dml_binding_problems(statement, self.dialect, self.schema):
                     problems.append(_problem(text, *shadow.span(start, end), message, 'SQL'))
-            if not isinstance(statement, exp.Query) and not (dml and cte_ends):
+            if not isinstance(statement, exp.Query) and not (dml and (cte_ends or present)):
                 continue
             feedback = present and not (dml or wrapped or invalid_sql)
             if warnings is not None and not self.native and original and not dml:
@@ -1715,15 +1717,15 @@ class _Projection:
         statement = statement.unnest() if isinstance(statement, exp.Subquery) else statement
         scopes = traverse_scope(statement)
         if len(scopes) > _MAX_SCOPES:
-            self.binding_hovers(ctes, [])
+            self.binding_hovers(ctes, [], statement=statement)
             return self.unsupported()
         if recursive:
-            self.binding_hovers(ctes, scopes)
+            self.binding_hovers(ctes, scopes, statement=statement)
             if field_query is not None and field_query.binding_problems is not None:
                 _SelectBindings(field_query, field_query.binding_problems).check(scopes, {})
             return _Shape()  # Do not use recursive output guesses for lineage, lint or star edits.
         self.project_scopes(scopes)
-        self.binding_hovers(ctes, scopes)
+        self.binding_hovers(ctes, scopes, statement=statement)
         if field_query is not None:
             field_query.original_names = self.original_names
             try:
@@ -1760,7 +1762,7 @@ class _Projection:
             if self.rewrite is not None:
                 self.rewrite.check_output(self.outputs[id(expr)], self.analysis.dialect)
 
-    def binding_hovers(self, ctes: list[exp.CTE], scopes: list[Scope]) -> None:
+    def binding_hovers(self, ctes: list[exp.CTE], scopes: list[Scope], *, statement: exp.Expr | None = None) -> None:
         if self.hovers is None:
             return
         by_body: dict[int, Insight] = {}
@@ -1815,12 +1817,12 @@ class _Projection:
                 if (span := _span(table.this)) is not None:
                     start, end = self.shadow.span(*span)
                     sites[start, end] = replace(insight, start=start, end=end)
-        self.alias_hovers(scopes, by_body, sites)
+        self.alias_hovers(scopes, by_body, sites, statement=statement)
         if sites:
             self.hovers[:] = [hover for hover in self.hovers if (hover.start, hover.end) not in sites]
             self.hovers.extend(islice(sites.values(), _MAX_TOKENS - len(self.hovers)))
 
-    def alias_target(self, relation: exp.Expr, scope: Scope, ctes: dict[int, Insight]) -> Insight | None:
+    def alias_target(self, relation: exp.Expr, scope: Scope | None, ctes: dict[int, Insight]) -> Insight | None:
         alias = relation.args.get('alias')
         if not isinstance(alias, exp.TableAlias) or not isinstance(alias.this, exp.Identifier):
             return None
@@ -1831,6 +1833,7 @@ class _Projection:
         spelling = self.shadow.original[start:end]
         label, note, resource_key, catalog_name = 'Unresolved relation', '', '', ''
         definition = None
+        alias_relation: tuple[int, int] | None = (start, end)
         missing_source = None
         fields: tuple[ColumnDef, ...] = ()
         complete = limited = False
@@ -1839,6 +1842,7 @@ class _Projection:
             label = 'Derived query'
             if (bounds := self.derived_spans.get(span[0])) is not None:
                 definition = self.shadow.span(*bounds)
+                alias_relation = (definition[0], end)
             shape = self.outputs.get(id(body.unnest()), _Shape())
             fields = tuple(field.column for field in shape.fields)
             complete, limited = shape.complete, shape.limited
@@ -1846,9 +1850,13 @@ class _Projection:
             isinstance(p, exp.Identifier) for p in relation.parts
         ):
             first, last = _span(relation.parts[0]), _span(relation.parts[-1])
-            authored = (self.shadow.original[slice(*self.shadow.span(first[0], last[1]))]
-                        if first and last else relation.name)
-            cte = scope.cte_sources.get(relation.name) if len(relation.parts) == 1 else None
+            if first and last:
+                rel_start, rel_end = self.shadow.span(first[0], last[1])
+                authored = self.shadow.original[rel_start:rel_end]
+                alias_relation = (rel_start, end)
+            else:
+                authored = relation.name
+            cte = scope.cte_sources.get(relation.name) if scope is not None and len(relation.parts) == 1 else None
             forward = None
             if cte is None and len(relation.parts) == 1 and self.cte_ends:
                 # SQLGlot's scope map walks declarations in order. A recursive
@@ -1873,6 +1881,7 @@ class _Projection:
                     complete = not note
             elif len(relation.parts) == 1 and relation.name in self.shadow.refs:
                 resource, call = self.shadow.refs[relation.name]
+                alias_relation = (call.start, end)
                 if resource is None:
                     label = f'Unresolved dbt {self.shadow.original[call.start:call.end]}'
                 else:
@@ -1891,6 +1900,15 @@ class _Projection:
                     label, catalog_name = f'{table.kind.capitalize()} {table.name}', table.name
                     fields, complete = table.columns, self.analysis.schema.has_complete_columns(table)
                     missing_source = self.analysis.missing_physical_source(table, parts)
+        else:
+            body_span = _span(body) or _span(relation)
+            if body_span is not None:
+                rel_start, rel_end = self.shadow.span(*body_span)
+                if 0 <= rel_start < end:
+                    alias_relation = (rel_start, end)
+                    expr_text = ' '.join(self.shadow.original[rel_start:min(rel_end, start)].split())
+                    if expr_text:
+                        label = expr_text[:60] + ('…' if len(expr_text) > 60 else '')
         if alias.columns and all(isinstance(p, exp.Identifier) for p in alias.columns):
             names = [self.name(p) for p in alias.columns]
             if complete and len(names) <= len(fields):
@@ -1907,10 +1925,54 @@ class _Projection:
         if availability and availability not in note:
             note = f'{note}\n{availability}'.strip()
         preview = _relation_insight(start, end, f'{spelling} → {label}', fields[:_MAX_FIELDS], resource_key, note)
-        return replace(preview, alias=spelling, definition=definition, catalog_name=catalog_name, missing_source=missing_source)
+        return replace(preview, alias=spelling, definition=definition, catalog_name=catalog_name,
+                       missing_source=missing_source, alias_definition=(start, end), alias_relation=alias_relation)
+
+    def _dml_alias_hovers(self, statement: exp.Expr, ctes: dict[int, Insight],
+                          sites: dict[tuple[int, int], Insight]) -> None:
+        relations: list[exp.Expr] = []
+        if isinstance(statement, (exp.Update, exp.Delete, exp.Merge)):
+            if isinstance(statement.this, exp.Expr):
+                relations.append(statement.this)
+            from_ = statement.args.get('from_')
+            if isinstance(from_, exp.From) and isinstance(from_.this, exp.Expr):
+                relations.append(from_.this)
+            elif isinstance(from_, exp.Expr):
+                relations.append(from_)
+            for key in ('tables', 'using', 'joins'):
+                val = statement.args.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        relations.append(item.this if isinstance(item, exp.Join) else item)
+                elif isinstance(val, exp.Expr):
+                    relations.append(val)
+        if not relations:
+            return
+        bindings: dict[str, Insight | None] = {}
+        for relation in relations:
+            if not isinstance(relation, exp.Expr):
+                continue
+            target = self.alias_target(relation, None, ctes)
+            if target is not None:
+                sites[target.start, target.end] = target
+            name = relation.alias_or_name
+            if name:
+                bindings[name] = None if name in bindings else target
+        if not any(bindings.values()):
+            return
+        for node in statement.walk(prune=lambda n: isinstance(n, exp.Query) and n is not statement):
+            if not isinstance(node, exp.Column) or node.db or node.catalog:
+                continue
+            qualifier = node.args.get('table')
+            if isinstance(qualifier, exp.Identifier) and (span := _span(qualifier)) is not None:
+                if (target := bindings.get(qualifier.name)) is not None:
+                    start, end = self.shadow.span(*span)
+                    sites[start, end] = replace(target, start=start, end=end)
 
     def alias_hovers(self, scopes: list[Scope], ctes: dict[int, Insight],
-                     sites: dict[tuple[int, int], Insight]) -> None:
+                     sites: dict[tuple[int, int], Insight], *, statement: exp.Expr | None = None) -> None:
+        if isinstance(statement, (exp.Update, exp.Delete, exp.Merge)):
+            self._dml_alias_hovers(statement, ctes, sites)
         # Set the namespace at query and JOIN boundaries, outer scopes first. An
         # unaliased table (or duplicate alias) masks an outer alias of the same name.
         contexts: dict[int, dict[str, Insight | None]] = {}
@@ -2739,7 +2801,8 @@ class _FieldProjection(_Projection):
             return None
         return self.shadow.span(*span)
 
-    def publish(self, node: exp.Expr, field: ColumnLineage | None, detail: str) -> None:
+    def publish(self, node: exp.Expr, field: ColumnLineage | None, detail: str,
+                *, alias_definition: tuple[int, int] | None = None) -> None:
         if self.insights is None or len(self.insights) >= _MAX_TOKENS:
             return
         identifier = node.this if isinstance(node, exp.Column) else node
@@ -2768,7 +2831,8 @@ class _FieldProjection(_Projection):
             if field.column.doc:
                 lines.append(field.column.doc[:1024])
         note = '\n'.join(lines)
-        self.insights.append(Insight(*span, title + '\n' + note, title, note=note, column_reference_start=first[0]))
+        self.insights.append(Insight(*span, title + '\n' + note, title, note=note,
+                                     column_reference_start=first[0], alias_definition=alias_definition))
 
     def views(self, select: exp.Select, relations: tuple[_Relation, ...]
               ) -> dict[int, tuple[tuple[_Relation, ...], bool] | None]:
@@ -2889,7 +2953,10 @@ class _FieldProjection(_Projection):
                      and node.parent.parent is select.args.get('order'))
             key = self.analysis.key(node.name)
             field = outputs.get(key) if shape.complete and order else None
-            self.publish(node, field, 'Output alias' if field is not None else 'Output alias or input field: binding unverified.')
+            alias_def = ((field.definition.start, field.definition.end)
+                         if field is not None and field.definition is not None else None)
+            self.publish(node, field, 'Output alias' if field is not None else 'Output alias or input field: binding unverified.',
+                         alias_definition=alias_def)
         if self.insights is not None:
             definitions = {(f.definition.start, f.definition.end): f for f in shape.fields if f.definition is not None}
             for p in select.expressions:

@@ -11,8 +11,8 @@ from typing import Any
 
 import yaml
 
-from datapug.ai.dbt_documentation import (DocumentationColumn, DocumentationRequest, DocumentationResult,
-                                          documentation_identifier, documentation_relation, documentation_type)
+from datapug.dbt_doc_types import (DocumentationColumn, DocumentationRequest, DocumentationResult,
+                                   documentation_identifier, documentation_relation, documentation_type)
 from datapug._dbt_doc_manifest import DocColumn, DocCounts, DocManifest, DocProgress, DocTable, FileInventory
 from datapug._dbt_doc_discovery import discover_sources
 from datapug._dbt_properties import nested_owner, properties_name

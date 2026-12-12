@@ -247,10 +247,19 @@ class YamlFormDocument:
     def children(self, path: YamlPath) -> tuple[YamlPath, ...]:
         return self._node(path).children
 
-    def first_line(self, path: YamlPath, limit: int) -> str:
-        """A bounded excerpt of the authored syntax for an otherwise unnamed group."""
-        node = self._node(path)
-        return self._source[node.start:min(node.end, node.start + limit)].partition("\n")[0]
+    def path_at_line(self, row: int) -> YamlPath:
+        """Find the entry at the raw caret, including dbt properties jumps."""
+        if row <= 0:
+            return ()
+        start = 0
+        for _ in range(row):
+            start = self._source.find("\n", start) + 1
+            if not start:
+                return ()
+        while start < len(self._source) and self._source[start] in " \t":
+            start += 1
+        return max((p for p, n in self._nodes.items() if n.entry <= start),
+                   key=lambda p: self._nodes[p].entry, default=())
 
     def _model(self, path: YamlPath = ()) -> Any:
         """Detached, order- and type-sensitive semantics for the post-edit check."""
@@ -333,9 +342,9 @@ class YamlFormDocument:
                 replacement = "\n"  # Keep the outer dash and next sibling on separate lines.
         return self._rewrite(start, end, replacement)
 
-    def _first_named_row(self, parent, key, node, entry):
+    def _first_list_row(self, parent, key, node, entry, flow_item):
         """Insert the field with its first row, or fill an existing placeholder."""
-        flow = "[{" + entry + "}]"
+        flow = "[" + flow_item + "]"
         block_row = " " * (parent.column + 2) + "- " + entry
         if node is None:
             field = _string(key) + ":" + ("\n" + block_row if parent.block else " " + flow)
@@ -395,8 +404,87 @@ class YamlFormDocument:
             expected, owner = self._edit_model(collection[:-1])
             owner[key] = [item]
             index = 0
-            patch = self._first_named_row(parent, key, node, entry)
+            patch = self._first_list_row(parent, key, node, entry, "{" + entry + "}")
 
+        return self._checked(expected, [patch]).text, collection + (index,)
+
+    def _flow(self, path: YamlPath) -> str:
+        """Single-line, typed options for the sheet, never a rewrite of the file."""
+        node = self._nodes[path]
+        if node.kind == "mapping":
+            return "{" + ", ".join(f"{_string(str(p[-1]))}: {self._flow(p)}" for p in node.children) + "}"
+        if node.kind == "list":
+            return "[" + ", ".join(self._flow(p) for p in node.children) + "]"
+        return _typed(node.kind, node.value)[1]
+
+    def test_values(self, path: YamlPath) -> tuple[str, str] | None:
+        """Return the test name and options; leave nonstandard rows to the fields grid."""
+        node = self._node(path)
+        if node.kind == "text":
+            return node.value, ""
+        if node.kind == "mapping" and len(node.children) == 1:
+            child, = node.children
+            kind = self._nodes[child].kind
+            if kind in {"mapping", "null"}:
+                return str(child[-1]), self._flow(child) if kind == "mapping" else ""
+        return None
+
+    def put_test(self, collection: YamlPath, name: str, options: str = "", *,
+                 index: int | None = None) -> tuple[str, YamlPath]:
+        """Append or replace one dbt test. Only publish a checked, complete entry."""
+        parent = self._node(collection[:-1])
+        if not collection or collection[-1] not in ("data_tests", "tests") or parent.kind != "mapping":
+            raise YamlFormError("Select a model or column for the test.")
+        name = name.strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", name):
+            raise YamlFormError("Enter a test name such as not_null or package.test_name.")
+        node = self._nodes.get(collection)
+        if node is not None and node.kind not in {"list", "null"}:
+            raise YamlFormError("Tests must be a list. Correct the field in Fields or RAW.")
+        original = self.test_values(collection + (index,)) if index is not None else None
+        if index is not None and original is None:
+            raise YamlFormError("Edit this test in Fields or RAW.")
+
+        expected, owner = self._edit_model(collection[:-1])
+        key = collection[-1]
+        if node is None or node.kind == "null":
+            owner[key] = []
+        tests = owner[key]
+        spelling = _string(name)
+        entry = flow_item = spelling
+        item = ("text", name)
+        keep_options = original is not None and original[1] == options
+        if index is not None and keep_options and isinstance(tests[index], OrderedDict):
+            item = OrderedDict([(name, next(iter(tests[index].values())))])
+        elif options.strip():
+            fragment = YamlFormDocument(options)
+            if fragment.kind(()) != "mapping" or fragment._comments:
+                raise YamlFormError("Use a mapping without comments, e.g. {arguments: {values: [a, b]}}.")
+            item = OrderedDict([(name, fragment._model())])
+            entry = f"{spelling}: {fragment._flow(())}"
+            flow_item = "{" + entry + "}"
+        if any(test == item for i, test in enumerate(tests) if i != index):
+            raise YamlFormError("This test is already present on this row.")
+
+        if index is None:
+            index = len(tests)
+            tests.append(item)
+            if node is None or node.kind == "null":
+                patch = self._first_list_row(parent, key, node, entry, flow_item)
+            else:
+                patch = self._append(node, "- " + entry if node.block else flow_item)
+        else:
+            assert node is not None
+            path = collection + (index,)
+            old = self._nodes[path]
+            if tests[index] == item:
+                return self.text, path
+            # A name edit must not re-emit nested options, quotes, comments or Jinja.
+            if old.kind == "mapping" and keep_options:
+                child, = old.children
+                return self.change("edit", child, key=name, kind=self.kind(child)), path
+            tests[index] = item
+            patch = self._rewrite(old.start, old.end, entry if node.block else flow_item)
         return self._checked(expected, [patch]).text, collection + (index,)
 
     def append_table(self, collection: YamlPath, name: str, details: str) -> tuple[str, YamlPath]:

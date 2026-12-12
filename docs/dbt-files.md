@@ -14,13 +14,15 @@ Open or create a model, edit its YAML, and review local changes without running 
 
 From any page in the active dbt project, including `README.md`, open **Actions → Project Actions** to create a file, edit variables, open Project Home, or use the project tools listed under **dbt → Files → Actions**. You don't need to switch to a SQL page or type a backslash command. Opening the menu doesn't run anything.
 
-Use **New File** (`\dbt-new-file`) for a project-relative filename. To create a file in a specific folder, expand it and choose **Add new model**, **Add new test**, or **Add new macro**. These create `.sql` files and accept subfolders. Existing analysis, snapshot, and seed folders also offer manual creation.
+Use **New File** (`\dbt-new-file`) for a project-relative filename. **Add new model** and **Add new macro** create `.sql` files in the chosen folder and accept subfolders. For a standalone SQL test in a test folder, choose **Add new test → New SQL test…**. Existing analysis, snapshot, and seed folders also offer manual creation.
 
 For an AI-drafted singular test or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**. See [AI assistance](ai.md) for chat-based model creation.
 
 ## Save, close, and follow references
 
 SQL models, data tests, and project YAML autosave after a short pause or when you switch pages. **Pages** remembers open files and unsaved drafts. Removing a page doesn't delete the file. Applying a dbt draft in chat updates the affected files without switching explorer tabs or opening another page.
+
+Press **Ctrl+S** to write the current draft, including a newly generated properties file you haven't edited yet. If the disk version changed, DataPug keeps your draft in Pages and reports the conflict instead of overwriting the file.
 
 Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file. **Apply** accepts one change; **Apply All** accepts only that file. Both leave Git staging untouched.
 
@@ -31,12 +33,20 @@ Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file.
 | A reference or model output column | **Shift+F12** (`\dbt-references`) finds statically resolved uses of a `ref()`, `source()`, macro, `doc()` block, or column. On an output column it follows downstream uses. **Enter** opens the selected usage. Dynamic or unresolved calls do not count as references to the enclosing model. |
 | Any linked project file, including `README.md` | Click **[x]** beside the filename, choose **Actions → Close File**, or press **Alt+W** in the editor. Close returns to the most recently used query or file still open in this workspace. If none remain, the editor shows **No files open**. Reopen the draft from **Pages** or the file from **dbt → Files**. |
 
-## Edit YAML and add source tables
+## Edit YAML and add tests
 
-1. Open `sources.yml` or another project `.yml` or `.yaml` file in **dbt → Files**. Choose **View → Raw** or **Form** on the editor toolbar, press **Alt+Y**, or switch via **Actions**. Groups start expanded; list rows show their contents, such as `- name: orders`.
-2. Click a row's name or value to edit it. **Enter** applies, **Esc** cancels, and **Shift+Enter** inserts a line break in a value. Selecting another field or returning to raw text also applies valid edits. Use the disclosure arrow or **Space** to fold a group, **A** to add an entry, or **Delete** to request removal.
-3. To add a source table, select the source and choose **Add Table** (**C**), or select its `tables` list and press **A**. Enter a name and press **Enter** for a name-only table.
-4. For more than a name, tab to **Optional table details** and enter a YAML mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On an existing table, **A** adds a field and **C** adds a named column.
+Choose **Sheet** or press **Alt+Y** in a `.yml` or `.yaml` file. Use the arrows or **Tab** to move. Type to replace a cell, or use **Enter**, **F2** or a double-click to edit. **Enter** commits, **Esc** cancels, and **Ctrl+Z** undoes a change. **Delete**, then **Y**, removes the selected row.
+
+- **Project settings:** `dbt_project.yml` shows folders, project values and model settings. Edit the **Value** column. Use **Insert** to add a sibling setting or another folder. **Tests** (**Alt+T**) opens the model picker here, not a list of project settings.
+- **Tests:** In **dbt → Files → tests → Add new test**, select a model. The sheet finds its row in shared properties or opens a draft beside the model. A dash means there is no column or test. Type a test into an empty cell, or press **Insert** for another test. Use the arrows and **Enter** to choose a test. For details use **Tab** and enter values like `paid, void` or `customers.id`. **Alt+C** adds a column. **Alt+T** switches between tests and fields.
+- **Source tables:** Select a source and press **Alt+C** to add a table. Type its name and press **Enter**, or **Tab** to enter a physical name or `identifier=raw_orders; description=Orders` first. **Esc** ends repeated entry. Select a table and use **Alt+C** to add columns.
+- **Paste:** Copy a column of values from a spreadsheet and paste into **Value**, or paste **Test** and **Details** together. A block must fit existing rows. If a value is invalid, none of the block is applied.
+
+The **Test** menu includes the four built-in column tests, [custom generic tests](https://docs.getdbt.com/best-practices/writing-custom-generic-tests) from `tests/generic/` and `macros/`, and installed tests like `dbt_utils.unique_combination_of_columns`. DataPug respects configured test, macro and package paths. Use the model row for table-level tests and a column row for tests that take `column_name`. Type to filter, **Ctrl+Space** to reopen choices, or enter a name manually. Opening the picker refreshes definitions without running dbt. **Add Column Test** offers the same column tests with a YAML preview.
+
+For example, select `exclude_ceo_not_null` on `manager_id` **instead of** an unconditional `not_null`. If its SQL reads `var('ceo_employee_id')` directly, leave **Details** blank. For a test that takes extra arguments, enter them in **Details**, for example `arguments.exclude_column=employee_id; arguments.exclude_value="{{ var('ceo_employee_id') }}"`. Double-quote values containing punctuation. Omit optional arguments to use their dbt defaults. **Alt+T** opens **Fields** for more complex settings.
+
+Finish or cancel a new table before starting project search and replace. If a Git update changes the file while you're entering a table, the sheet keeps your unfinished entry.
 
 Switching views without editing doesn't change the YAML. Incomplete YAML, anchors, aliases, custom tags, and other constructs the form can't preserve stay in raw text. Private `profiles.yml` files and generated directories are excluded from the explorer.
 
@@ -60,6 +70,8 @@ The filename and contents stay the same. Check folder-specific dbt settings and 
 Open a SQL or Python model and choose **Actions → Delete Model**. To choose a model without opening it, use **dbt → Files → Actions → Delete Model**. Check the path, then choose **Delete Model** to confirm.
 
 Only the local model file is deleted. Its linked Pages remain as unlinked drafts; editing them won't recreate the file. Unsaved or stale edits to the model block deletion. Review any `ref()` calls, tests, or properties YAML that still name it. DataPug doesn't run dbt or drop a table or view.
+
+You can delete a file while its AI edits await review. Deleting it in DataPug or removing it on disk after the AI write ends review for that file only. **Revert All** won’t recreate it. If the AI itself deleted a file, that deletion stays in review so you can accept or revert it.
 
 ## Delete a folder
 

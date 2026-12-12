@@ -33,7 +33,8 @@ class AddSourceModal(ModalScreen):
     CONNECTION_TIMEOUT = CONNECTION_TIMEOUT
 
     def __init__(self, session, *, profile: dict | None = None, backend: str | None = None,
-                 templates: dict[str, dict] | None = None, edit: bool = False, pagila: bool = False,
+                 initial_backend: str | None = None, templates: dict[str, dict] | None = None,
+                 edit: bool = False, pagila: bool = False,
                  fixed_target: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.session = session
@@ -47,6 +48,7 @@ class AddSourceModal(ModalScreen):
                 raise ValueError("A saved connection is required.")
             backend = self._backend_for(profile)
         self._backend = "postgres" if pagila else backend
+        self._initial_backend = initial_backend
         self._templates = templates or {}
         self._edit = edit
         if edit and not self._templates:
@@ -101,7 +103,7 @@ class AddSourceModal(ModalScreen):
                              value=self._template_key, allow_blank=False, id="source-template")
             yield Label("Source type", classes="field-label")
             initial = self._templates.get(self._template_key) or self._initial_profile or {}
-            backend = self._backend or self._backend_for(initial)
+            backend = self._backend or self._initial_backend or self._backend_for(initial)
             yield Select([("PostgreSQL", "postgres"), ("Local Parquet · DuckDB", "parquet"),
                           ("Cloudflare D1", "d1")], value=backend,
                          allow_blank=False, disabled=self._backend is not None or bool(self._templates), id="source-backend")

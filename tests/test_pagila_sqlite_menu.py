@@ -102,7 +102,8 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
                 app.screen.query_one("#ai-model", Input).value = "project-model"
                 app.screen.query_one("#ai-settings-save", Button).focus()
             elif provider_action == "yolo":
-                await pilot.press("tab", "enter")
+                app.screen.query_one("#ai-setup-yolo", Button).focus()
+                await pilot.press("enter")
                 assert isinstance(app.screen, YoloAccountScreen) and not opened
                 await pilot.press("enter", "down", "down", "down", "enter")
                 assert opened == ["https://yolo-auto.com/app"] and isinstance(app.screen, AIProviderScreen)
@@ -228,7 +229,12 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
         assert ide._document_identity == page and ide._dbt_file is None
         assert await pilot.click(nodes, offset=offset, control=True)
         await pilot.pause()
-        assert ide._document_identity != page and ide._dbt_file["project_dir"] == str(home)
+        assert ide._document_identity != page and ide._dbt_file is None
+        assert failing_sql in ide.editor.text
+        nodes.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert ide._dbt_file["project_dir"] == str(home)
         assert ide._dbt_file["path"] == path and ide.editor.text == failing_sql
 
     async def scenario():

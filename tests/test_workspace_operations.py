@@ -131,7 +131,7 @@ async def test_open_model_and_query_tabs_switch_horizontally_and_restore(parquet
 
 
 @async_test
-async def test_selecting_middle_or_last_file_expands_only_its_slot(tmp_path):
+async def test_selecting_middle_or_last_file_keeps_uniform_tab_slots(tmp_path):
     root = project(tmp_path)
     paths = ("models/first.sql", "tests/middle.sql", "tests/last.sql")
     for path in paths:
@@ -149,23 +149,24 @@ async def test_selecting_middle_or_last_file_expands_only_its_slot(tmp_path):
             assert selected not in tabs
             tabs[selected] = current
             assert tuple(sorted(tabs, key=lambda path: tabs[path].region.x)) == paths
-            assert all(tabs[path].region.width < current.region.width for path in tabs if path != selected)
+            assert all(tabs[path].region.width == current.region.width for path in tabs)
             assert all(app.screen.get_widget_at(*tab.region.center)[0] in (tab, *tab.walk_children()) for tab in tabs.values())
+            return {path: tabs[path].region.x for path in paths}
 
-        check_order(paths[2])
+        positions = check_order(paths[2])
         middle = next(button for button in app.query(".pinned-page") if str(button.tooltip) == paths[1])
         assert await pilot.click(middle)
-        check_order(paths[1])
+        assert check_order(paths[1]) == positions
         await pilot.press("ctrl+pageup")
-        check_order(paths[0])
+        assert check_order(paths[0]) == positions
         await pilot.press("ctrl+pageup")  # Wrap from first to last without reordering.
-        check_order(paths[2])
+        assert check_order(paths[2]) == positions
         await pilot.press("ctrl+n")
         pins = list(app.query(".pinned-page"))
         assert tuple(str(button.tooltip) for button in sorted(pins, key=lambda b: b.region.x)) == paths
         assert pins[-1].parent.region.right <= current.region.x
         assert await pilot.click("#dbt-close-file")
-        check_order(paths[2])
+        assert check_order(paths[2]) == positions
 
 
 @async_test

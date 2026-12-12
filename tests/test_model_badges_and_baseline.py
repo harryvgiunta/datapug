@@ -28,7 +28,7 @@ from tests.test_dbt_run import _artifacts, _event
 from tests.test_dbt_workspace import tree_node
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.test_native_tui import async_test
-from tests.test_problem_ai_fix import finish, transport
+from tests.omp_test_support import finish_chat as finish, install_omp, script_steps
 from tests.test_shadow_git import _snapshot_real_git
 from tests.test_sqlite_project_schema import settle_catalog
 
@@ -323,10 +323,11 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         "from {{ source('raw', 'orders') }}\n"
     )
 
-    async def respond(body):
-        return stream_response(completed(f"```sql\n{ai_sql}```"))
-
-    transport(monkeypatch, respond)
+    install_omp(
+        app.session,
+        script_steps([("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})], reply="Updated stg_orders."),
+        config=None,
+    )
     async with app.run_test(size=(155, 50)) as pilot:
         await settle_catalog(app, pilot)
         app.open_dbt_file(str(repo), "models/staging/stg_orders.sql")
@@ -387,6 +388,62 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         assert "[AI]" not in dbt_stg and "[GIT~]" in dbt_stg
         assert not app.lineage.canvas.model_badges.for_node(stg_key).ai_pending
         assert app.lineage.canvas.model_badges.for_node(stg_key).git_status == "modified"
+
+
+@async_test
+async def test_lineage_accept_clears_only_published_model_with_companion_still_staged(tmp_path):
+    repo = _make_sqlite_dbt_repo(tmp_path / "shop")
+    app = _app_for_repo(tmp_path, repo)
+    orders = "models/staging/stg_orders.sql"
+    revenue = "models/marts/fct_revenue.sql"
+    original = (repo / revenue).read_text()
+    updated = (repo / orders).read_text() + "-- reviewed\n"
+    install_omp(app.session, script_steps([
+        ("write_file", {"path": orders, "content": updated}),
+        ("write_file", {"path": revenue, "content": original + "-- staged\n"}),
+    ]), config=None)
+
+    async with app.run_test(size=(160, 56)) as pilot:
+        await settle_catalog(app, pilot)
+        app.open_dbt_file(str(repo), orders)
+        app.action_ai()
+        await pilot.pause()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging and revenue")
+        app.ai_panel.action_send()
+        await finish(app, pilot)
+        chat = app.ai_panel.chat
+        assert chat is not None and set(chat.file_patches()) == {orders, revenue}
+        assert await pilot.click("#apply-file")
+        await pilot.pause()
+        assert set(chat.file_patches()) == {revenue} and (repo / orders).read_text() == updated
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+        assert not mgr.is_locked(revenue)
+
+        app.ai_panel.action_close()
+        app.lineage.open_graph()
+        await _wait_for_condition(pilot, lambda: app.lineage.current and app.lineage.graph is not None)
+        keys = {node.path: key for key, node in app.lineage.graph.nodes.items()}
+        await _wait_for_condition(pilot, lambda: app.lineage.ai_file_diff(keys[orders]) is not None)
+        canvas = app.lineage.canvas
+        for path in (orders, revenue):
+            assert canvas.model_badges.for_node(keys[path]).ai_pending
+            assert "[AI]" in _dbt_file_label(app, path)
+            assert "[AI]" in _schema_label(app, Path(path).stem)
+
+        app.lineage.show_node(keys[orders])
+        await pilot.pause()
+        assert await pilot.click("#lineage-show-apply")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert not mgr.is_locked(orders) and set(app.pending_edits.lineage_patches()) == {revenue}
+        assert not canvas.model_badges.for_node(keys[orders]).ai_pending
+        assert "[AI]" not in _dbt_file_label(app, orders)
+        assert "[AI]" not in _schema_label(app, "stg_orders")
+        assert canvas.model_badges.for_node(keys[revenue]).ai_pending
+        assert "[AI]" in _dbt_file_label(app, revenue)
+        assert "[AI]" in _schema_label(app, "fct_revenue")
+        assert (repo / revenue).read_text() == original and not app.session.history
 
 
 @async_test

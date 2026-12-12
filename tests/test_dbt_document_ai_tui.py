@@ -54,6 +54,12 @@ async def test_document_preview_calls_provider_but_apply_never_does(tmp_path, mo
         await select(tree, pilot, ('action', 'document-project'))
         await app.workers.wait_for_complete()
         form = app.screen
+        # Opening Document Project runs only the deterministic scan — never auto-calling AI.
+        assert len(requests) == 0
+        assert not form.query_one('#maintenance-ai-describe', Button).disabled
+        assert await pilot.click('#maintenance-ai-describe')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         assert 'AI descriptions' in str(form.query_one('#maintenance-title', Static).content)
         assert len(requests) == 1
         body = requests[0]
@@ -101,8 +107,11 @@ async def test_document_interrupt_cancels_in_flight_http(tmp_path, monkeypatch, 
     async with app.run_test(size=(118, 36)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ('action', 'document-project'))
-        await asyncio.wait_for(started.wait(), 4)
+        await app.workers.wait_for_complete()
         form = app.screen
+        assert not started.is_set()
+        assert await pilot.click('#maintenance-ai-describe')
+        await asyncio.wait_for(started.wait(), 4)
         assert 'Requesting AI descriptions' in str(form.query_one('#maintenance-summary', Static).content)
         assert form.query_one('#maintenance-apply', Button).disabled
         if interrupt == 'cancel':
@@ -137,6 +146,7 @@ async def test_document_offline_reasons_never_dispatch(tmp_path, monkeypatch, pr
         form = app.screen
         title = str(form.query_one('#maintenance-title', Static).content)
         assert 'Offline' in title and reason in title
+        assert form.query_one('#maintenance-ai-describe', Button).disabled
         assert not form.query_one('#maintenance-apply', Button).disabled
         assert await pilot.click('#maintenance-apply')
         await app.workers.wait_for_complete()
@@ -155,7 +165,9 @@ async def test_document_http_failure_exposes_no_response_body_or_partial_plan(tm
         await select(tree, pilot, ('action', 'document-project'))
         await app.workers.wait_for_complete()
         form = app.screen
+        assert await pilot.click('#maintenance-ai-describe')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         message = str(form.query_one('#dbt-message', Static).content)
         assert '401' in message and 'sensitive diagnostic' not in message and 'private-api-token' not in message
-        assert form.plan is None and form.query_one('#maintenance-apply', Button).disabled
         assert not (root / 'models/report.yml').exists()

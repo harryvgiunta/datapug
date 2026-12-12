@@ -510,6 +510,33 @@ async def test_sql_function_save_and_preview(parquet_source):
 
 
 @async_test
+async def test_function_draft_survives_partial_header_teardown(parquet_source, monkeypatch):
+    sources = {parquet_source.id: parquet_source}
+    app = DataPugApp(Session(sources))
+    close_all = app._close_all
+
+    async def close_header_first():
+        # Force a late draft flush after the title disappears but before the explorer does.
+        try:
+            await app.query_one("#page-title").remove()
+            app.function_editor.flush_draft()
+        finally:
+            await close_all()
+
+    async with app.run_test(size=(140, 45)) as pilot:
+        app.action_query_to_fn()
+        await pilot.pause()
+        app.function_editor.query_one("#fn-name", Input).value = "unfinished"
+        app.function_editor.query_one("#fn-body", TextArea).load_text("SELECT id FROM data")
+        monkeypatch.setattr(app, "_close_all", close_header_first)
+
+    restored = Session(sources)
+    draft = restored.workspace["function_draft"]
+    assert draft["name"] == "unfinished" and draft["body"] == "SELECT id FROM data"
+    assert "unfinished" not in restored.fns and not restored.history
+
+
+@async_test
 async def test_postgres_form_remember_and_cancel_are_local(credential_backend):
     from textual.widgets import Checkbox
 

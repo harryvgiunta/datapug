@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from datapug.dbt import DbtError, _linked, _safe_root
 from datapug.dbt_files import DbtFiles
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, _env_lookup
 from datapug.dbt_run import (
     _WINDOWS_GATE,
     _WindowsJob,
@@ -27,6 +27,7 @@ from datapug.dbt_run import (
     _environment_of,
     _kill_and_reap,
     _stop_process_tree,
+    discover_dbt_project,
     find_dbt_runtime,
 )
 
@@ -518,6 +519,8 @@ class ResolvedCommandContext:
     env_overrides: tuple[tuple[str, str], ...] = ()
     warning: str = ""
     runtime_error: str = ""
+    project_root: Path | None = None
+    target: DbtTarget | None = None
 
     def overrides_dict(self) -> dict[str, str]:
         return dict(self.env_overrides)
@@ -679,14 +682,88 @@ def resolve_dbt_command_context(
         env_overrides=tuple(overrides.items()),
         warning=warning,
         runtime_error=runtime_error,
+        project_root=project_root,
+        target=target,
     )
 
 
-def apply_dbt_runtime_to_spec(spec: CommandSpec, ctx: ResolvedCommandContext) -> CommandSpec:
-    """Apply resolved dbt environment overrides and route bare `dbt` invocations to the active dbt runtime."""
+def _terminal_dbt_target(spec: CommandSpec, ctx: ResolvedCommandContext, overrides: Mapping[str, str]) -> DbtTarget | None:
+    """Resolve the output dbt will use, not just the workspace default shown in the dialog."""
+    args = spec.argv[1:]
+    if not args or args[0] in {"--version", "-v", "-V", "--help", "-h", "deps", "clean", "init"}:
+        return None
+
+    # Global flags can precede or follow the subcommand. Don't guess which occurrence
+    # wins if different dbt versions could interpret a repeated routing flag differently.
+    options: dict[str, str] = {}
+    # A flag-shaped value (e.g. --log-path --target=dev) isn't necessarily a
+    # routing flag. Require unambiguous positioning rather than approving a decoy.
+    switches = {"--debug", "--quiet", "--full-refresh", "--fail-fast", "--no-use-colors", "--defer",
+                "--no-partial-parse", "--store-failures", "--empty", "--no-write-json", "--favor-state"}
+    possible_value = False
+    positional = False
+    tokens = iter(args)
+    for token in tokens:
+        option, equals, value = token.partition("=")
+        if short := re.fullmatch(r"-[dqxf]*t(.*)", token):
+            option, value = "--target", short[1]
+        elif option not in {"--project-dir", "--profiles-dir", "--profile", "--target"}:
+            positional |= token == "--"
+            possible_value = (token.startswith("-") and not equals and token not in switches
+                              and not re.fullmatch(r"-[dqxf]+", token))
+            continue
+        if positional or possible_value:
+            raise CommandRunnerError(f"Move {option} immediately after the dbt subcommand to verify the destination.")
+        possible_value = False
+        if not value and not equals:
+            value = next(tokens, "")
+        if option in options or not value or value.startswith("-"):
+            raise CommandRunnerError(f"Specify {option} once with a literal value to verify the dbt destination.")
+        options[option] = value
+
+    def route(option: str, variable: str) -> str:
+        if option in options:
+            return options[option]
+        value, present = _env_lookup(overrides, variable)
+        return (value or "") if present else os.environ.get(variable, "")
+
+    project_dir = route("--project-dir", "DBT_PROJECT_DIR")
+    profiles_dir = route("--profiles-dir", "DBT_PROFILES_DIR")
+    profile = route("--profile", "DBT_PROFILE")
+    name = route("--target", "DBT_TARGET")
+    if (ctx.target is not None and ctx.project_root == spec.cwd and not project_dir and not profile
+            and profiles_dir == str(ctx.target.profiles_dir) and name == ctx.target.name):
+        return ctx.target
+
+    # Relative CLI paths and the fallback profiles.yml search are based on the
+    # command's cwd, which can be the enclosing repository rather than Project Home.
+    try:
+        if profile:
+            config = {"profile": profile}
+        else:
+            root = spec.cwd / project_dir if project_dir else discover_dbt_project(spec.cwd)
+            config = DbtFiles(root).config
+        if not profiles_dir:
+            profiles_dir = str(spec.cwd if (spec.cwd / "profiles.yml").exists() else Path.home() / ".dbt")
+        settings = DbtTargetSettings(str(spec.cwd / profiles_dir), name)
+        target = settings.resolve(spec.cwd, config)
+    except (OSError, RuntimeError, ValueError):
+        raise CommandRunnerError("Cannot verify the terminal dbt destination. Check the project, profile and target.") from None
+    return target
+
+
+def apply_dbt_runtime_to_spec(
+    spec: CommandSpec, ctx: ResolvedCommandContext, *, guard: Callable[[DbtTarget | None], None] | None = None,
+) -> CommandSpec:
+    """Apply the runtime and check managed bare dbt commands before either terminal handoff."""
     merged_overrides = ctx.overrides_dict()
     if spec.env_overrides:
-        merged_overrides.update(spec.env_overrides)
+        # Match the child's case-insensitive environment on Windows, including
+        # when a task overrides DBT_TARGET with a differently cased key.
+        if os.name == "nt":
+            merged_overrides = _merged_env(spec.env_overrides, base_env=merged_overrides)
+        else:
+            merged_overrides.update(spec.env_overrides)
     argv = tuple(spec.argv)
     if argv:
         exe = argv[0]
@@ -698,6 +775,12 @@ def apply_dbt_runtime_to_spec(spec: CommandSpec, ctx: ResolvedCommandContext) ->
         if is_bare_dbt:
             if ctx.runtime_error:
                 raise CommandRunnerError(ctx.runtime_error)
+            if guard is not None:
+                target = _terminal_dbt_target(spec, ctx, merged_overrides)
+                try:
+                    guard(target)
+                except DbtError as exc:
+                    raise CommandRunnerError(str(exc)) from None
             if ctx.runtime_argv:
                 argv = (*ctx.runtime_argv, *argv[1:])
     if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}):

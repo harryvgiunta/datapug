@@ -76,6 +76,12 @@ async def test_document_generated_pagila_uses_current_database(tmp_path, monkeyp
             assert any('restoration_year' in col.label.plain for col in node.children)
         assert source_file.read_bytes() == before
         assert not form.query_one('#maintenance-apply', Button).disabled
+        if use_provider:
+            assert not calls
+            assert await pilot.click('#maintenance-ai-describe')
+            async with asyncio.timeout(10):
+                await app.workers.wait_for_complete()
+                await pilot.pause()
         preview_calls = len(calls)
         assert await pilot.click('#maintenance-apply')
         async with asyncio.timeout(10):

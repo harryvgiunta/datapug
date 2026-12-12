@@ -1,4 +1,4 @@
-"""Review and delete one local dbt model source or subfolder, without editing references."""
+"""Review and delete one local dbt model, test file or subfolder, without editing references."""
 from __future__ import annotations
 
 import os
@@ -7,6 +7,7 @@ import tempfile
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from datapug.dbt import DbtError, _linked, _safe_root
 from datapug.dbt_create import ARTIFACT_ROOTS, _MODEL_SUFFIXES
@@ -14,6 +15,7 @@ from datapug.dbt_files import (
     _CONTROL_FILES, _EDITABLE, _EXCLUDED, _TREE_LIMIT, DbtFile, DbtFiles, _RecoveryError, _same_entry,
 )
 from datapug.dbt_ignore import DbtIgnore
+from datapug.dbt_index import _yaml_document
 from datapug.dbt_move import _canonical, _check_spelling
 
 _FOLDER_ENTRY_LIMIT = 1_000
@@ -22,14 +24,17 @@ _FOLDER_MAX_DEPTH = 128
 _FIXED_PROJECT_FILES = frozenset({'dbt_project.yml', 'packages.yml', 'dependencies.yml', 'package-lock.yml', 'selectors.yml'})
 _OPTIONAL_PATH_LISTS = ('docs-paths', 'asset-paths', 'function-paths')
 _EXCLUDED_PATH_KEYS = ('target-path', 'log-path', 'packages-install-path')
+_TEST_YAML_CHAR_LIMIT = 16 * 1024 * 1024
+DeleteFileKind = Literal['model', 'test']
 
 
 @dataclass(frozen=True)
-class DbtModelDelete:
+class DbtFileDelete:
     path: str
     root: Path
     before: DbtFile
     _identity: os.stat_result
+    kind: DeleteFileKind
 
 
 @dataclass(frozen=True)
@@ -75,43 +80,69 @@ def _nested(directory: Path) -> bool:
 def _fresh(project: DbtFiles) -> DbtFiles:
     if (_reparse(project.root) or any(_reparse(p) for p in project.root.parents)
             or _reparse(project.root / 'dbt_project.yml')):
-        raise DbtError('Reparse points are not supported for model deletion.')
+        raise DbtError('Reparse points are not supported for file deletion.')
     return DbtFiles(project.root)
 
 
-def _policy(project: DbtFiles, relative: Path, dirty: Collection[str]) -> None:
+def _source_roots(project: DbtFiles, kind: DeleteFileKind) -> dict[str, tuple[Path, ...]]:
+    models = project.directories('model-paths', 'models')
+    if kind == 'model':
+        return {suffix: models for suffix in _MODEL_SUFFIXES}
+    tests = project.directories('test-paths', 'tests')
+    return {'.sql': tests, '.yml': models + tests, '.yaml': models + tests}
+
+
+def _source_path(project: DbtFiles, relative: Path, kind: DeleteFileKind,
+                 roots: dict[str, tuple[Path, ...]]) -> bool:
+    target = project.root / relative
+    parents = roots.get(relative.suffix.lower(), ())
+    return (any(root in target.parents for root in parents)
+            and not (kind == 'test' and any(target.is_relative_to(root / 'fixtures')
+                                           for root in roots['.sql'])))
+
+
+def _unit_test_file(file: DbtFile, path: str) -> bool:
+    data, _ = _yaml_document(file.text, path)
+    tests = data.get('unit_tests')
+    return (not data.keys() - {'version', 'unit_tests'} and isinstance(tests, list)
+            and bool(tests) and all(isinstance(test, dict) for test in tests))
+
+
+def _policy(project: DbtFiles, relative: Path, dirty: Collection[str], kind: DeleteFileKind) -> None:
     path = relative.as_posix()
     target = project.editable_path(path)
-    roots = project.directories('model-paths', 'models')
-    if relative.suffix.lower() not in _MODEL_SUFFIXES or not any(root in target.parents for root in roots):
-        raise DbtError('Select a SQL or Python model under a configured model-path.')
+    if not _source_path(project, relative, kind, _source_roots(project, kind)):
+        raise DbtError('Select a SQL or Python model under a configured model-path.' if kind == 'model' else
+                       'Select a SQL test under a configured test-path, or a standalone unit-test YAML file. '
+                       'Fixture files cannot be deleted as tests.')
     _check_spelling(project.root, relative)
     controls = {Path('dbt_project.yml'), Path('.dbtignore')}
     for parent in relative.parents:
         directory = project.root / parent
         if _reparse(directory) or parent.parts and _nested(directory):
-            raise DbtError(f'Cannot delete a model through a reparse point or inside a nested project: {path}.')
+            raise DbtError(f'Cannot delete a file through a reparse point or inside a nested project: {path}.')
         controls.add(parent / '.gitignore')
         if parent.parts:
             controls.add(parent / 'dbt_project.yml')  # May exist only as a new editor page.
     watched = {p.as_posix().casefold() for p in controls} | {path.casefold()}
     for page in dirty:
         if page.casefold() in watched:
-            raise DbtError(f'Save or discard the unsaved or stale dbt page {page} before deleting the model.')
+            raise DbtError(f'Save or discard the unsaved or stale dbt page {page} before deleting the file.')
     if _reparse(target) or any(_reparse(project.root / p) for p in controls):
-        raise DbtError(f'Reparse points are not supported for model deletion: {path}.')
+        raise DbtError(f'Reparse points are not supported for file deletion: {path}.')
     if DbtIgnore(project).match_file(path):
         raise DbtError(f'Project ignore rules exclude {path}.')
 
 
-def deletable_models(project: DbtFiles) -> tuple[str, ...]:
-    """List model source paths in one bounded explorer walk, without reading model contents."""
+def deletable_files(project: DbtFiles, *, kind: DeleteFileKind = 'model') -> tuple[str, ...]:
+    """List owned source files in a bounded walk; inspect YAML only to exclude shared properties."""
     try:
         project = _fresh(project)
-        roots = {p.relative_to(project.root) for p in project.directories('model-paths', 'models')}
+        by_suffix = _source_roots(project, kind)
+        roots = {p.relative_to(project.root) for paths in by_suffix.values() for p in paths}
         ancestors = {parent for root in roots for parent in root.parents}
         if _reparse(project.root / '.gitignore') or _reparse(project.root / '.dbtignore'):
-            raise DbtError('Reparse points are not supported for model deletion.')
+            raise DbtError('Reparse points are not supported for file deletion.')
         ignored = DbtIgnore(project)
 
         def skip(relative: str) -> bool:
@@ -121,38 +152,61 @@ def deletable_models(project: DbtFiles) -> tuple[str, ...]:
                     or _reparse(directory) or _nested(directory) or _reparse(directory / '.gitignore')
                     or ignored.git_ignored(relative))
 
-        return tuple(p for p in project.paths(ignore_directory=skip)
-                     if (path := Path(p)).suffix.lower() in _MODEL_SUFFIXES and not roots.isdisjoint(path.parents)
-                     and not _reparse(project.root / path) and not ignored.match_file(p))
+        result = []
+        yaml_chars = 0
+        for p in project.paths(ignore_directory=skip):
+            path = Path(p)
+            if (not _source_path(project, path, kind, by_suffix)
+                    or _reparse(project.root / path) or ignored.match_file(p)):
+                continue
+            if kind == 'test' and path.suffix.lower() in {'.yml', '.yaml'}:
+                try:
+                    file = project.read(p)
+                except DbtError:
+                    continue
+                yaml_chars += len(file.text)
+                if yaml_chars > _TEST_YAML_CHAR_LIMIT:
+                    raise DbtError('Test YAML exceeds the deletion-picker size limit. Open the test file directly.')
+                try:
+                    if not _unit_test_file(file, p):
+                        continue
+                except DbtError:
+                    continue
+            result.append(p)
+        return tuple(result)
     except OSError as exc:
-        raise DbtError(f'Cannot list models for deletion: {exc}') from exc
+        raise DbtError(f'Cannot list {kind} files for deletion: {exc}') from exc
 
 
-def plan_model_delete(project: DbtFiles, path: str, *, dirty: Collection[str] = ()) -> DbtModelDelete:
+def plan_file_delete(project: DbtFiles, path: str, *, kind: DeleteFileKind = 'model',
+                     dirty: Collection[str] = ()) -> DbtFileDelete:
     """Review an exact source path and bind its bytes and filesystem identity to the plan."""
     relative = _canonical(path)
     try:
         project = _fresh(project)
-        _policy(project, relative, dirty)
+        _policy(project, relative, dirty, kind)
         identity = project._identity(path)
         if identity is None or not stat.S_ISREG(identity.st_mode):
-            raise DbtError(f'Select an existing regular model file: {path}.')
+            raise DbtError(f'Select an existing regular {kind} file: {path}.')
         before = project.read(path)
+        if kind == 'test' and relative.suffix.lower() in {'.yml', '.yaml'} and not _unit_test_file(before, path):
+            raise DbtError('This YAML is not a standalone unit-test file. Edit its test entries instead; '
+                           'shared properties files cannot be deleted as tests.')
         if not _same_entry(project.editable_path(path), identity):
             raise DbtError(f'{path} changed while reviewing deletion.')
-        return DbtModelDelete(path, project.root, before, identity)
+        return DbtFileDelete(path, project.root, before, identity, kind)
     except OSError as exc:
         raise DbtError(f'Cannot review {path} for deletion: {exc}') from exc
 
 
-def apply_model_delete(project: DbtFiles, plan: DbtModelDelete, *, dirty: Collection[str] = ()) -> None:
+def apply_file_delete(project: DbtFiles, plan: DbtFileDelete, *, dirty: Collection[str] = ()) -> None:
     """Capture only the reviewed entry and keep it recoverable until the final checks pass."""
     if project.root != plan.root:
         raise DbtError('This deletion belongs to another dbt project.')
     relative = _canonical(plan.path)
     try:
         project = _fresh(project)
-        _policy(project, relative, dirty)
+        _policy(project, relative, dirty, plan.kind)
         path = project.editable_path(plan.path)
         if not _same_entry(path, plan._identity) or project.read(plan.path) != plan.before:
             raise DbtError(f'{plan.path} changed on disk. Review a new deletion before applying.')
@@ -161,7 +215,7 @@ def apply_model_delete(project: DbtFiles, plan: DbtModelDelete, *, dirty: Collec
         raise DbtError(f'Cannot delete {plan.path}: {exc}') from exc
     try:
         # Ownership and ignore rules can change while the entry is being captured.
-        _policy(_fresh(project), relative, dirty)
+        _policy(_fresh(project), relative, dirty, plan.kind)
         if (change.original is None or not _same_entry(change.original, plan._identity)
                 or project._read_file(change.original, plan.path) != plan.before):
             raise DbtError(f'{plan.path} changed on disk during deletion.')

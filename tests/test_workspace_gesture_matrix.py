@@ -259,7 +259,7 @@ async def test_document_view_arrows_move_focus_without_changing_file(tmp_path):
         await pilot.press('left')
         assert raw.has_focus and raw.has_class('selected') and app.editor.text == doc
         await pilot.press('right', 'enter')
-        assert app.query_one('#yaml-tree').is_on_screen and form.has_class('selected')
+        assert app.query_one('#yaml-sheet').has_focus and form.has_class('selected')
         assert model.read_text() == doc and not app.session.history
 
 

@@ -107,11 +107,10 @@ def test_receipt_requires_exact_executed_unit(node_id, status, expected):
 @async_test
 async def test_plan_preview_does_not_send_and_chat_cannot_include_history_or_tools(session, monkeypatch):
     calls = []
-    async def turn(config, messages, tools, call_tool, **kwargs):
-        calls.append((json.dumps(messages), tools))
-        messages.append({'role': 'assistant', 'content': 'Evidence only.'})
-        yield client.AIEvent('text', 'Evidence only.')
-    monkeypatch.setattr(client, 'run_turn', turn)
+    async def complete(config, messages, **kwargs):
+        calls.append(json.dumps(messages))
+        return 'Evidence only.'
+    monkeypatch.setattr(client, 'complete_once', complete)
     app = ConversationHost(session)
     valid = True
     async with app.run_test(size=(100, 42)) as pilot:
@@ -128,8 +127,8 @@ async def test_plan_preview_does_not_send_and_chat_cannot_include_history_or_too
         app.panel.query_one('#ai-input', TextArea).load_text('What is known?')
         app.panel.action_send()
         await app.workers.wait_for_complete()
-        payload, tools = calls[0]
-        assert not tools and 'What is known?' in payload and 'Seq Scan' in payload and '24' in payload
+        payload = calls[0]
+        assert 'What is known?' in payload and 'Seq Scan' in payload and '24' in payload
         assert all(marker not in payload for marker in ('private-old-chat', 'SELECT 1', 'private-expression', 'Plan Rows'))
         assert not app.applied and chat.messages[0]['content'] == 'private-old-chat'
         valid = False
@@ -144,20 +143,17 @@ async def test_pilot_apply_and_approval_are_separate_exact_revision_receipts(tmp
     model, = fixture_models(run, node)
     proposals, commands = [], []
     dispatched, executed = asyncio.Event(), asyncio.Event()
-    async def turn(config, messages, tools, call_tool, **kwargs):
+    async def complete(config, messages, **kwargs):
         proposals.append(json.loads(messages[-1]['content']))
         dispatched.set()
-        assert not tools
         reply = example()
         reply['given'] = []  # The generated model has no ref/source input.
-        answer = json.dumps(reply)
-        messages.append({'role': 'assistant', 'content': answer})
-        yield client.AIEvent('text', answer)
+        return json.dumps(reply)
     async def execute(plan, progress):
         commands.append(plan)
         executed.set()
         return DbtRunResult(0, (DbtNodeResult(model.unit_id, 'pass', '', model.path),), invocation_id='validation')
-    monkeypatch.setattr(client, 'run_turn', turn)
+    monkeypatch.setattr(client, 'complete_once', complete)
     monkeypatch.setattr(DbtRun, 'execute', execute)
     state = Session(data_dir=tmp_path / 'state')
     state.update_settings(ai=client.AIConfig('https://provider.invalid/v1', 'fixture-only'), ai_auto_accept=True)

@@ -1,6 +1,7 @@
 """Lineage editor-tab behavior on a real native source, without executing SQL."""
 from __future__ import annotations
 
+import pytest
 import yaml
 
 from textual.widgets import Button, Collapsible, OptionList, Static
@@ -14,6 +15,22 @@ from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
 from tests.test_native_tui import async_test
+
+
+async def choose_lineage_action(app, pilot, key, *path):
+    """Follow the visible menu path, including each parent, with Enter."""
+    app.lineage.menu(key)
+    await pilot.pause()
+    screen = app.screen
+    assert isinstance(screen, LineageActions)
+    menu = screen.query_one(OptionList)
+    for option_id in path:
+        assert app.screen is screen and menu.has_focus
+        assert not menu.get_option(option_id).disabled
+        menu.highlighted = menu.get_option_index(option_id)
+        await pilot.press('enter')
+    await pilot.pause()
+    assert app.screen is not screen
 
 
 def lineage_project(tmp_path):
@@ -69,6 +86,68 @@ async def test_inspector_suppresses_fifteen_schema_tests_and_jumps_to_column(tmp
 
 
 @async_test
+async def test_project_graph_from_ai_locked_yaml_without_a_resource(tmp_path, d1_source, d1_harness):
+    root, _ = lineage_project(tmp_path)
+    path = 'models/marts/schema.yml'
+    put(root, path, 'version: 2\n')
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(145, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.open_dbt_file(str(root), 'models/staging/stg_orders.sql')
+        app.action_dbt_lineage()
+        await feedback_ready(app, pilot)
+        panel = app.query_one(DbtLineage)
+        assert panel.query_one('#lineage-sections').is_on_screen
+        requests = list(d1_harness.requests)
+
+        # A properties entry with no matching model leaves a diagnostic, not an empty project.
+        app.diff_controller.capture_before_ai(str(root), (path,))
+        text = 'version: 2\nmodels:\n  - name: not_created_yet\n'
+        put(root, path, text)
+        app.diff_controller.finish_ai_write(str(root), (path,))
+        app.open_dbt_file(str(root), path)
+        await feedback_ready(app, pilot)
+        manager = app.diff_controller.active_manager()
+        assert manager.is_locked(path)
+        assert panel.query_one('#lineage-problems').is_on_screen
+        assert not panel.query_one('#lineage-sections').display and not panel.key
+        assert await pilot.click('#lineage-open')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        assert canvas.is_on_screen and canvas.view.has_focus
+        assert {'stg_orders', 'fct_shutdown_scenarios', 'report'} <= {
+            canvas.graph.node(key).display_name for key in canvas.visible_keys}
+        assert canvas.graph.column_edges
+        await pilot.press('escape')
+        assert app._dbt_file['path'] == path and app.editor.text == text
+        assert manager.is_locked(path) and not app.session.history and d1_harness.requests == requests
+
+
+@async_test
+async def test_project_graph_shortcut_without_an_open_dbt_file(tmp_path, d1_source):
+    root = project(tmp_path)
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(145, 52)) as pilot:
+        await open_home(app, pilot, root)
+        app.action_dbt_lineage()
+        await feedback_ready(app, pilot)
+        button = app.query_one('#lineage-open', Button)
+        assert button.disabled and app._dbt_file is None
+        await pilot.press('g')
+        assert not app.lineage.visible
+
+        put(root, 'models/base.sql', 'select 1 as id')
+        app.dbt_authoring.invalidate()
+        await feedback_ready(app, pilot)
+        assert not button.disabled
+        await pilot.press('g')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        assert canvas.is_on_screen and canvas.graph.node(canvas.focused_key).display_name == 'base'
+        assert app._dbt_file is None and not app.session.history
+
+
+@async_test
 async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d1_source, d1_harness):
     root, sql = lineage_project(tmp_path)
     app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
@@ -81,6 +160,8 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         canvas = app.query_one(LineageCanvas)
         assert canvas.is_on_screen and canvas.has_focus_within
         assert app.query_one('#lineage-tab').is_on_screen and not app.editor.is_on_screen
+        assert canvas.view.horizontal_scrollbar.is_on_screen
+        assert canvas.view.vertical_scrollbar.is_on_screen
         assert app.editor.text == sql
         await pilot.press('f5', 'ctrl+enter', 'ctrl+k')
         assert not app.session.history and d1_harness.requests == requests
@@ -103,14 +184,13 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
         assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-open')
+        await pilot.press('right')
+        assert menu.has_focus and not menu.get_option('copy').disabled
         menu.highlighted = menu.get_option_index('copy')
         await pilot.press('enter')
         assert app.clipboard == "ref('fct_shutdown_scenarios')"
-        app.lineage.menu(key)
-        await pilot.pause()
-        menu = app.screen.query_one(OptionList)
-        menu.highlighted = menu.get_option_index('split')
-        await pilot.press('enter')
+        await choose_lineage_action(app, pilot, key, 'group-open', 'split')
         await feedback_ready(app, pilot)
         assert canvas.is_on_screen and app.editor.is_on_screen and app.lineage.split
         assert app.editor.text == sql
@@ -152,6 +232,155 @@ async def test_graph_revokes_on_project_disable_and_preview_opens_native_query(t
 
 
 @async_test
+async def test_old_page_graph_cannot_retarget_project_actions(tmp_path, d1_source, d1_harness):
+    from textual.widgets import Select
+    from datapug.tui.dbt import DbtMoveScreen
+
+    old, sql = lineage_project(tmp_path)
+    other = tmp_path / 'other'
+    other.mkdir()
+    configured, _ = lineage_project(other)
+    path = 'models/marts/fct_shutdown_scenarios.sql'
+    put(configured, path, 'select 99 as configured_only')
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 55)) as pilot:
+        await open_home(app, pilot, old)
+        app.open_dbt_file(str(old), path)
+        assert app.set_dbt_project_dir(str(configured))
+        await feedback_ready(app, pilot)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        workspace = app.lineage
+        graph = workspace.graph
+        assert workspace.current and graph.index.read(path) == sql
+        assert app._dbt_home == str(old) and app.session.dbt_project_dir == str(configured)
+        model = next(k for k, n in graph.nodes.items() if n.path == path)
+        source = next(k for k, n in graph.nodes.items() if n.kind == 'source')
+        exposure = next(k for k, n in graph.nodes.items() if n.kind == 'exposure')
+        test = next(k for k, n in graph.test_nodes.items() if n.path == 'tests/check_refunds.sql')
+        requests = list(d1_harness.requests)
+
+        workspace.menu(model)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        assert not menu.get_option('show').disabled
+        for group, commands in (
+            ('group-manage', ('move-model', 'delete-model', 'rename-model')),
+            ('group-create', ('create-unit-test', 'create-downstream-model', 'create-exposure')),
+            ('group-build', ('build', 'execution-scope')),
+        ):
+            menu.highlighted = menu.get_option_index(group)
+            await pilot.press('enter')
+            for command in commands:
+                option = menu.get_option(command)
+                assert option.disabled and 'project' in str(option.prompt)
+            await pilot.press('left')
+        await pilot.press('escape')
+
+        # The action may also arrive directly, without passing through a menu.
+        for key, commands in (
+            (model, ('move-model', 'rename-model', 'delete-model', 'create-downstream-model', 'create-exposure',
+                     'create-unit-test', 'create-data-test', 'add-column-test', 'compile-preview-draft',
+                     'build', 'execution-scope', 'build-selector', 'ai-prompt')),
+            (source, ('source-freshness',)),
+            (exposure, ('edit-exposure', 'build-exposure-upstream', 'test-exposure-upstream')),
+            (test, ('delete-test-file', 'run-test-node')),
+        ):
+            for command in commands:
+                app._set_status('')
+                workspace.perform(key, command)
+                assert 'project' in str(app.query_one('#status', Static).content), command
+                assert not app._modal_open() and not app.runs.busy and workspace.visible
+        await choose_lineage_action(app, pilot, model, 'show')
+        assert workspace.code_popup.viewer.text == sql
+        await pilot.press('escape')
+        assert (configured / path).read_text() == 'select 99 as configured_only'
+        assert not app.session.history and d1_harness.requests == requests
+
+        # Reopen the same relative path in the configured project. Navigation
+        # and the selected model in Move must now both belong to that project.
+        workspace.close()
+        app.open_dbt_file(str(configured), path)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        await choose_lineage_action(app, pilot, model, 'group-manage', 'move-model')
+        assert isinstance(app.screen, DbtMoveScreen) and app.screen.home == str(configured)
+        assert app.screen.query_one('#dbt-move-model', Select).value == path
+        await pilot.press('escape')
+        await choose_lineage_action(app, pilot, model, 'group-open', 'open')
+        assert app._dbt_home == str(configured) and app.editor.text == 'select 99 as configured_only'
+
+
+@async_test
+async def test_node_diff_keeps_show_and_distinguishes_file_impact_and_overview(tmp_path):
+    from textual.widgets import DataTable, TabbedContent
+    from datapug.tui.diff_view import UnifiedDiffRenderer
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path = 'models/staging/stg_orders.sql'
+    sources = 'models/staging/sources.yml'
+    put(root, path, (root / path).read_text().replace(',\n  legacy_flag', ''))
+    put(root, sources, (root / sources).read_text().replace('raw_payments', 'new_payments'))
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(165, 55)) as pilot:
+        app.open_dbt_file(str(root), path)
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        workspace = app.lineage
+        graph = workspace.graph
+        report = app.diff_controller.refresh_lineage_impact()
+        assert report and path in report.file_diffs and sources in report.file_diffs
+        keys = {node.display_name: key for key, node in graph.nodes.items()}
+        unchanged, changed, impacted = keys['stg_legacy'], keys['stg_orders'], keys['fct_revenue']
+        orders = next(k for k, r in graph.index.resources.items() if r.source == 'raw' and r.name == 'orders')
+        show, diff = workspace.code_popup, workspace.diff_popup
+        renderer = diff.query_one(UnifiedDiffRenderer)
+
+        workspace.canvas.focus_node(changed)
+        workspace.show_node(unchanged)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert not diff.display and show.display and show.node_key == unchanged
+        status = str(app.query_one('#status', Static).content)
+        assert 'No changes' in status and 'stg_legacy' in status
+        await pilot.press('escape')
+        assert workspace.visible and not show.display and workspace.canvas.view.has_focus
+
+        workspace.show_node(changed)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert diff.display and diff.node_key == changed and renderer.file_diff.path == path
+        assert 'legacy_flag' in str(diff.query_one('#unified-diff-content', Static).content)
+        columns = diff.query_one('#lineage-diff-columns-table', DataTable)
+        assert any(str(columns.get_row_at(i)[0]) == 'legacy_flag' for i in range(columns.row_count))
+        await pilot.press('escape')
+        assert not diff.display and show.viewer.has_focus and show.node_key == changed
+        await pilot.press('escape')
+
+        # Only payments changed in this shared YAML. Show the file, not a
+        # payments card, and do not borrow the unrelated SQL diff or columns.
+        workspace.show_node(orders)
+        await pilot.pause()
+        assert await pilot.click('#lineage-show-diffs')
+        assert diff.display and diff.node_key == orders and renderer.file_diff.path == sources
+        assert 'new_payments' in str(diff.query_one('#unified-diff-content', Static).content)
+        assert columns.row_count == 0
+        await pilot.press('escape', 'escape')
+
+        await choose_lineage_action(app, pilot, impacted, 'group-inspect', 'inspect-diff')
+        assert diff.display and diff.node_key == impacted and renderer.file_diff is None
+        assert diff.query_one(TabbedContent).active == 'lineage-diff-tab-impact'
+        assert 'stg_orders' in str(diff.query_one('#lineage-diff-impact-body', Static).content)
+        await pilot.press('escape')
+        await choose_lineage_action(app, pilot, unchanged, 'group-inspect', 'inspect-overview')
+        assert diff.display and not diff.node_key and columns.row_count > 0
+        assert 'Overview' in str(diff.query_one('#lineage-diff-title', Static).content)
+        await pilot.press('escape')
+        assert workspace.visible and workspace.canvas.view.has_focus
+
+
+@async_test
 async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tmp_path, monkeypatch):
     from datapug import dbt_run
     from tests.test_dbt_run import _event
@@ -179,12 +408,8 @@ async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tm
                                  ('build-up', '+path:models/fct_target.sql'),
                                  ('build-down', 'path:models/fct_target.sql+'),
                                  ('build-both', '+path:models/fct_target.sql+')]:
-            app.lineage.menu(key)
-            await pilot.pause()
-            menu = app.screen.query_one(OptionList)
-            menu.highlighted = menu.get_option_index(action)
             before = len(calls)
-            await pilot.press('enter')
+            await choose_lineage_action(app, pilot, key, 'group-build', action)
             await app.workers.wait_for_complete()
             await pilot.pause()
             build_calls = [args for verb, args in calls[before:] if verb == 'build']
@@ -199,8 +424,7 @@ async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tm
         await pilot.press('alt+l')
         await feedback_ready(app, pilot)
         before = len(calls)
-        app.lineage.perform(key, 'build-both')
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, key, 'group-build', 'build-both')
         assert len(calls) == before
         assert 'Save the selected model drafts' in str(app.query_one('#status', Static).content)
 
@@ -446,11 +670,35 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
         assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
-        option_ids = [menu.get_option_at_index(i).id for i in range(menu.option_count)]
-        assert option_ids[:3] == ['edit', 'show', 'ai-prompt']
-        for prefix in ('run', 'test', 'build'):
-            for suffix in ('', '-up', '-down', '-both'):
-                assert f'{prefix}{suffix}' in option_ids
+        root_ids = {option.id for option in menu.options}
+        assert {'edit', 'show', 'ai-prompt', 'preview', 'compile-preview-draft'} <= root_ids
+        assert 'apply-ai-file' not in root_ids and 'delete-model' not in root_ids
+        assert menu.highlighted_option.id == 'show'
+        origin = menu.region.offset
+        assert app.screen.region.contains_region(menu.region)
+        for verb, enter, back in (('run', 'click', 'click'), ('test', 'right', 'left'), ('build', 'enter', 'escape')):
+            group = f'group-{verb}'
+            commands = {verb + suffix for suffix in ('', '-up', '-down', '-both')}
+            assert not commands & root_ids
+            index = menu.get_option_index(group)
+            if enter == 'click':
+                assert await pilot.click(menu, offset=(menu.gutter.left, menu.gutter.top + index))
+            else:
+                menu.highlighted = index
+                await pilot.press(enter)
+            assert menu.has_focus and menu.region.offset == origin
+            assert app.screen.region.contains_region(menu.region)
+            assert {option.id for option in menu.options} == commands | {'back', 'execution-scope'}
+            assert all(not option.disabled for option in menu.options)
+            assert 'Back' in str(menu.get_option('back').prompt)
+            await pilot.press('right')  # Right on a command must not execute it.
+            assert not app.runs.records and menu.has_focus
+            if back == 'click':
+                assert await pilot.click(menu, offset=(menu.gutter.left, menu.gutter.top))
+            else:
+                await pilot.press(back)
+            assert menu.has_focus and menu.highlighted_option.id == group
+            assert menu.region.offset == origin and {option.id for option in menu.options} == root_ids
 
         # "Show" opens read-only code in the graph without replacing the open editor page.
         menu.highlighted = menu.get_option_index('show')
@@ -460,6 +708,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert popup.display and popup.is_on_screen
         viewer = popup.query_one('#lineage-show-code')
         assert viewer.read_only and "source('raw', 'orders')" in viewer.text
+        assert not popup.query_one('#lineage-show-apply').is_on_screen
         assert app._dbt_file['path'] == 'models/marts/fct_shutdown_scenarios.sql'
         await pilot.click('#lineage-show-copy')
         assert "source('raw', 'orders')" in app.clipboard
@@ -468,7 +717,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert not popup.display and canvas.view.has_focus
 
         # "Edit" spawns the full query window inside the graph with Intellisense and Run support.
-        app.lineage.perform(stg_key, 'edit')
+        await choose_lineage_action(app, pilot, stg_key, 'edit')
         await feedback_ready(app, pilot)
         window = app.query_one('#editor-window')
         assert app.lineage.visible and app.lineage.graph_edit and canvas.is_on_screen
@@ -546,18 +795,19 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
     from datapug.ai import client
     from datapug.tui.lineage_workspace import LineageAIPromptScreen
 
+    from tests.omp_test_support import finish_chat, install_omp
+
     root, _ = lineage_project(tmp_path)
-    sent: list[dict] = []
+    sent: list[str] = []
 
-    async def fake_run_turn(config, messages, tools, call_tool, **kwargs):
-        sent.append({'messages': list(messages)})
-        reply = 'Looked at stg_orders.'
-        yield client.TextDelta(reply)
-        messages.append({'role': 'assistant', 'content': reply})
+    async def turn(transport, frame):
+        sent.append(str(frame.get("message") or ""))
+        await transport.emit_text("Looked at stg_orders.")
+        await transport.finish_turn(str(frame.get("id") or ""), status="completed", settled=True)
 
-    monkeypatch.setattr(client, 'run_turn', fake_run_turn)
     session = Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace')
     session.update_settings(ai=client.AIConfig(base_url='http://localhost:11434/v1', model='test-model'))
+    install_omp(session, turn, config=None)
     app = DataPugApp(session)
     async with app.run_test(size=(160, 52)) as pilot:
         await open_home(app, pilot, root)
@@ -568,22 +818,20 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         stg_key = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
 
         # Choose "AI: New Prompt" from the node menu -> small prompt box appears.
-        app.lineage.perform(stg_key, 'ai-prompt')
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, stg_key, 'ai-prompt')
         assert isinstance(app.screen, LineageAIPromptScreen)
         prompt_box = app.screen.query_one('#lineage-ai-prompt-input')
         assert prompt_box.has_focus
         prompt_box.insert('Explain the grain of stg_orders')
         await pilot.press('enter')
-        await app.workers.wait_for_complete()
-        await pilot.pause()
+        await finish_chat(app, pilot)
 
         # Prompt box dismissed, stg_orders loaded into AI context, AI assistant popped up & sent!
         assert not isinstance(app.screen, LineageAIPromptScreen)
         assert app._dbt_file['path'] == 'models/staging/stg_orders.sql'
         assert app.ai_panel.display and app.query_one('#assistant-slot').display
         assert app.lineage.visible and canvas.is_on_screen
-        assert sent and sent[-1]['messages'][-1]['content'] == 'Explain the grain of stg_orders'
+        assert sent and 'Explain the grain of stg_orders' in sent[-1]
         assert app.ai_panel.chat is not None and app.ai_panel.chat.target is not None
         assert app.ai_panel.chat.target.dbt_file[1] == 'models/staging/stg_orders.sql'
 
@@ -592,6 +840,239 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         await pilot.press('escape')
         await pilot.pause()
         assert not app.ai_panel.display and app.lineage.visible and canvas.view.has_focus
+
+
+def _card_label(canvas, key, label):
+    view = canvas.view
+    left, top, width, height = view._screen_box(canvas.graph_layout.boxes[key])
+    for row in range(top, top + height):
+        col = view.render_line(row).text.find(label, max(0, left), left + width)
+        if col >= 0:
+            return col, row
+    return None
+
+
+@pytest.mark.parametrize('card_first', [True, False])
+@async_test
+async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path, card_first):
+    from tests.omp_test_support import project_app, script_steps, send_chat
+
+    root, sql = lineage_project(tmp_path)
+    path = 'models/new_sources.yml'
+    source = 'version: 2\nsources:\n  - name: landing\n    tables:\n      - name: invoices\n'
+    companion = 'models/report.sql'
+    before = (root / companion).read_text()
+    turn = script_steps([
+        ('write_file', {'path': path, 'content': source, 'create_only': True}),
+        ('write_file', {'path': companion, 'content': before + '\n-- pending\n'}),
+    ])
+    app = project_app(tmp_path, root, turn, auto_accept=False)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        page = app._document_identity
+        await send_chat(app, pilot, 'Add a source and annotate the report')
+        chat = app.ai_panel.chat
+        assert chat is not None and chat.proposal, chat.status_text if chat else ''
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        # Show is still a preview; only an explicit Apply writes the file.
+        canvas = app.lineage.canvas
+        report = next(k for k, node in canvas.graph.nodes.items() if node.path == companion)
+        canvas.focus_node(report)
+        await pilot.pause()
+        assert _card_label(canvas, report, '[AI]') is not None
+        assert _card_label(canvas, report, 'Apply') is None
+        await pilot.press('c')
+        assert report in canvas.effective_expanded
+        assert _card_label(canvas, report, '[AI]') is None
+        popup = app.lineage.code_popup
+        await choose_lineage_action(app, pilot, report, 'show')
+        assert popup.is_on_screen and popup.node_key == report and not app._modal_open()
+        assert popup.viewer.pending_patch is chat.file_patches()[companion]
+        assert popup.query_one('#lineage-show-apply').is_on_screen
+        assert any('-- pending' in popup.viewer.render_line(y).text for y in range(popup.viewer.size.height))
+        await pilot.press('escape')
+        assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
+
+        app.pending_edits.open(chat, path)
+        await pilot.pause()
+        assert popup.is_on_screen and not app._modal_open() and not (root / path).exists()
+        assert popup.viewer.pending_patch is chat.file_patches()[path]
+        assert not popup.query_one('#lineage-show-edit').is_on_screen
+        assert 'invoices' in app.export_screenshot(simplify=True)
+        assert await pilot.click('#lineage-show-copy')
+        assert app.clipboard == source and not (root / path).exists()
+        await pilot.press('escape')
+        if card_first:
+            # The card targets only its own file, even with another proposal waiting.
+            button = _card_label(canvas, report, '[Apply]')
+            assert button is not None and await pilot.click('#lineage-dag', offset=button)
+            await feedback_ready(app, pilot)
+            assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
+            assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
+            assert not (root / path).exists() and set(chat.file_patches()) == {path}
+
+        assert await pilot.click('#lineage-apply-ai')
+        if not card_first:
+            menu = app.screen.query_one(OptionList)
+            menu.highlighted = menu.get_option_index(path)
+            await pilot.press('enter')
+        assert not popup.display and not app._modal_open()
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == source, chat.status_text
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+        assert any(r.source == 'landing' and r.name == 'invoices' for r in app.lineage.graph.index.resources.values())
+        assert app._document_identity == page and app.editor.text == sql and not app.session.history
+
+        if not card_first:
+            assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
+            await choose_lineage_action(app, pilot, report, 'show')
+            assert await pilot.click('#lineage-show-apply')
+            await feedback_ready(app, pilot)
+        assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
+        assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
+        assert app.lineage.visible and canvas.view.has_focus and not chat.file_patches()
+        assert app._document_identity == page and app.editor.text == sql and not app.session.history
+
+
+@pytest.mark.parametrize('published', [False, True])
+@async_test
+async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
+    from datapug.shadow_git import AI_BASE_REF
+    from tests.omp_test_support import project_app, script_steps, send_chat
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path, model = 'models/staging/sources.yml', 'models/staging/stg_orders.sql'
+    header = (root / path).read_text()
+    first, second = '      - name: t1\n', '      - name: t2\n'
+    put(root, path, header if published else header + first + second)
+    t1 = first if published else first + '        description: First table\n'
+    t2 = second if published else second + '        description: Second table\n'
+    target = header + t1 + t2
+    turn = script_steps([('write_file', {'path': path, 'content': target})])
+    app = project_app(tmp_path, root, turn, auto_accept=published)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), model)
+        await send_chat(app, pilot, 'Update both source tables')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+
+        def raw_keys():
+            return {r.name: k for k, r in canvas.graph.index.resources.items() if r.source == 'raw'}
+
+        keys = raw_keys()
+        manager = app.diff_controller.active_manager()
+        if published:
+            assert len(manager.file_diff(path).hunks) == 1
+        assert not canvas.has_file_review(keys['orders'], path)
+        for name in ('t1', 't2'):
+            key = keys[name]
+            canvas.focus_node(key)
+            if key not in canvas.effective_expanded:
+                await pilot.press('c')
+            await pilot.pause()
+            button = _card_label(canvas, key, '[Apply]')
+            assert button is not None and await pilot.click('#lineage-dag', offset=button)
+            await feedback_ready(app, pilot)
+            # Publishing t1's description moves t2 down a row, changing its indexed graph key.
+            keys = raw_keys()
+            key = keys[name]
+            assert not app.lineage.code_popup.display and not app._modal_open() and canvas.view.has_focus
+            assert not canvas.has_file_review(key, path) and not canvas.model_badges.for_node(key).ai_pending
+            if name == 't1':
+                assert canvas.has_file_review(keys['t2'], path) and canvas.model_badges.for_node(keys['t2']).ai_pending
+                canvas.toggle_filter('ai')
+                assert canvas.visible_keys.intersection(keys.values()) == {keys['t2']}
+                canvas.toggle_filter('clear')
+                if published:
+                    assert manager.is_locked(path) and (root / path).read_text() == target
+                    assert manager.shadow.show_ref_file(AI_BASE_REF, path) == header + t1
+                else:
+                    remaining = app.ai_panel.chat.file_patches()[path]
+                    assert remaining.before == (root / path).read_text() == header + t1 + second
+                    assert remaining.after == target
+        assert not manager.is_locked(path) and (root / path).read_text() == target
+        assert app._dbt_file['path'] == model and not app.session.history
+
+
+@async_test
+async def test_unpublished_yaml_tables_can_be_chosen_individually_without_cards(tmp_path):
+    from tests.omp_test_support import project_app, script_steps, send_chat
+
+    root, _ = lineage_project(tmp_path)
+    path = 'models/new_sources.yml'
+    header = 'version: 2\nsources:\n  - name: landing\n    tables:\n'
+    t1, t2 = '      - name: t1\n', '      - name: t2\n'
+    turn = script_steps([('write_file', {'path': path, 'content': header + t1 + t2, 'create_only': True})])
+    app = project_app(tmp_path, root, turn, auto_accept=False)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), 'models/report.sql')
+        await send_chat(app, pilot, 'Add t1 and t2')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        assert await pilot.click('#lineage-apply-ai')
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = next(i for i, option in enumerate(menu.options) if 'landing.t2' in str(option.prompt))
+        await pilot.press('enter')
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == header + t2
+        assert app.ai_panel.chat.file_patches()[path].after == header + t1 + t2
+        assert await pilot.click('#lineage-apply-ai')
+        await feedback_ready(app, pilot)
+        assert (root / path).read_text() == header + t1 + t2 and not app.ai_panel.chat.file_patches()
+        assert not app.lineage.code_popup.display and not app._modal_open()
+
+
+@async_test
+async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(tmp_path):
+    from datapug.diff_state import DiffMode
+    from tests.omp_test_support import project_app, script_steps, send_chat
+    from tests.test_lineage_diff_and_selector import _make_dbt_repo
+
+    root = _make_dbt_repo(tmp_path / 'shop')
+    path = 'models/staging/sources.yml'
+    source = (root / path).read_text() + '      - name: invoices\n'
+    model = 'models/staging/stg_orders.sql'
+    turn = script_steps([
+        ('write_file', {'path': path, 'content': source}),
+        ('write_file', {'path': model, 'content': (root / model).read_text() + '-- pending\n'}),
+    ])
+    app = project_app(tmp_path, root, turn)
+    async with app.run_test(size=(160, 52)) as pilot:
+        app.open_dbt_file(str(root), model)
+        await send_chat(app, pilot, 'Add raw invoices and annotate staging')
+        await pilot.press('escape', 'alt+l')
+        await feedback_ready(app, pilot)
+        manager = app.diff_controller.active_manager()
+        assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(path) and manager.is_locked(model)
+        key = next(k for k, r in app.lineage.graph.index.resources.items() if r.source == 'raw' and r.name == 'invoices')
+        await choose_lineage_action(app, pilot, key, 'show')
+        popup = app.lineage.code_popup
+        assert popup.node_key == key and popup.query_one('#lineage-show-apply').is_on_screen
+        assert 'invoices' in app.export_screenshot(simplify=True)
+        # An Apply queued against the source must not follow Show to a different file.
+        popup.apply_button.press()
+        model_key = next(k for k, n in app.lineage.graph.nodes.items() if n.path == model)
+        app.lineage.show_node(model_key)
+        await pilot.pause()
+        assert popup.node_key == model_key and manager.is_locked(path) and manager.is_locked(model)
+        await pilot.press('escape')
+        canvas = app.lineage.canvas
+        canvas.focus_node(key)
+        await pilot.pause()
+        assert _card_label(canvas, key, '[AI]') is not None and _card_label(canvas, key, 'Apply') is None
+        await pilot.press('c')
+        button = _card_label(canvas, key, '[Apply]')
+        assert button is not None and await pilot.click('#lineage-dag', offset=button)
+        assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
+        await pilot.pause()
+        assert not manager.is_locked(path) and manager.is_locked(model)
+        assert _card_label(canvas, key, 'Apply') is None and not popup.display
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+        assert app._dbt_file['path'] == model and not app.session.history
+        assert (root / path).read_text() == source
 
 
 @async_test
@@ -648,6 +1129,13 @@ async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_p
         canvas.focus_node(model)
         await pilot.press('m')
         assert isinstance(app.screen, LineageActions)
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-inspect')
+        await pilot.press('enter')
+        diff = menu.get_option('inspect-diff')
+        assert diff.disabled and 'no active diff' in str(diff.prompt)
+        await pilot.press('escape')
+        assert menu.has_focus and menu.highlighted_option.id == 'group-inspect'
         await pilot.press('escape')
         assert app.lineage.visible and canvas.view.has_focus
         app.lineage.perform(model, 'ai-prompt')
@@ -695,7 +1183,7 @@ async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monke
                 action = f'{verb}{suffix}'
                 expected_sel = f'{before_op}path:models/fct_target.sql{after_op}'
                 before_len = len(calls)
-                app.lineage.perform(model_key, action)
+                await choose_lineage_action(app, pilot, model_key, f'group-{verb}', action)
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 verb_calls = [args for v, args in calls[before_len:] if v == verb]
@@ -703,23 +1191,55 @@ async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monke
                 assert verb_calls[0][verb_calls[0].index('--select') + 1] == expected_sel
                 await feedback_ready(app, pilot)
 
-        # Source nodes support test (only/+down) and run/build (+down), while upstream options stay disabled.
+        # Only source-compatible scopes are shown, even at the lower-right edge.
+        app.lineage.menu(source_key, anchor=(144, 51))
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        assert app.screen.region.contains_region(menu.region)
+        root_ids = {option.id for option in menu.options}
+        assert {'source-freshness', 'preview'} <= root_ids
+        assert not {'group-manage', 'compile-preview-draft'} & root_ids
+        for verb in ('run', 'test', 'build'):
+            group = f'group-{verb}'
+            menu.highlighted = menu.get_option_index(group)
+            await pilot.press('right')
+            expected = {'back', f'{verb}-down', 'execution-scope'}
+            if verb == 'test':
+                expected.add('test')
+                assert 'source only' in str(menu.get_option('test').prompt)
+            assert {option.id for option in menu.options} == expected
+            assert all(not option.disabled for option in menu.options)
+            assert app.screen.region.contains_region(menu.region)
+            await pilot.press('escape')
+            assert menu.has_focus and menu.highlighted_option.id == group
+        await pilot.press('escape')
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+
+        for verb, suffix in (('test', ''), ('test', '-down'), ('run', '-down'), ('build', '-down')):
+            before_len = len(calls)
+            await choose_lineage_action(app, pilot, source_key, f'group-{verb}', verb + suffix)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            verb_calls = [args for v, args in calls[before_len:] if v == verb]
+            assert len(verb_calls) == 1
+            expected_sel = 'source:raw.orders+' if suffix else 'source:raw.orders'
+            assert verb_calls[0][verb_calls[0].index('--select') + 1] == expected_sel
+            await feedback_ready(app, pilot)
+
+        # A busy session keeps relevant actions discoverable but inert.
+        before_len = len(calls)
+        monkeypatch.setattr(app.session, 'busy', 'Query running')
         app.lineage.menu(source_key)
         await pilot.pause()
         menu = app.screen.query_one(OptionList)
-        assert not menu.get_option('test').disabled
-        assert not menu.get_option('test-down').disabled
-        assert not menu.get_option('run-down').disabled
-        assert not menu.get_option('build-down').disabled
-        assert menu.get_option('run-up').disabled
-        assert menu.get_option('build-up').disabled
-        await pilot.press('escape')
-        await pilot.pause()
-
-        before_len = len(calls)
-        app.lineage.perform(source_key, 'test-down')
-        await app.workers.wait_for_complete()
-        await pilot.pause()
-        test_calls = [args for v, args in calls[before_len:] if v == 'test']
-        assert len(test_calls) == 1
-        assert test_calls[0][test_calls[0].index('--select') + 1] == 'source:raw.orders+'
+        assert menu.get_option('source-freshness').disabled
+        menu.highlighted = menu.get_option_index('group-test')
+        await pilot.press('enter')
+        for action in ('test', 'test-down', 'execution-scope'):
+            option = menu.get_option(action)
+            assert option.disabled and 'Query running' in str(option.prompt)
+        menu.highlighted = menu.get_option_index('test-down')
+        await pilot.press('enter')
+        assert menu.has_focus and len(calls) == before_len
+        await pilot.press('left', 'escape')
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus

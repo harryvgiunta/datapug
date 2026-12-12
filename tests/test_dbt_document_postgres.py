@@ -8,7 +8,7 @@ from datapug.dbt_profiles import postgres_profile_output
 from datapug.engine import refresh_source_schema
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from tests.test_dbt_ai_create import offline_manifest
+from tests.omp_test_support import offline_manifest
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_project_maintenance import review
 from tests.test_dbt_workspace import open_home

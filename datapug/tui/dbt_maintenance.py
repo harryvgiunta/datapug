@@ -139,7 +139,11 @@ class ProjectMaintenanceScreen(DbtDialog):
         self.ide, self.home, self.document_project = ide, home, document
         self.label = "Document Project" if document else "Format Project"
         self.site = self._capture_site()
-        self._use_ai, self._mode = self.site.documentation.mode() if self.site.documentation else (False, '')
+        self._can_ai, self._ai_mode = self.site.documentation.mode() if self.site.documentation else (False, '')
+        self._use_ai = False
+        self._mode = (
+            'Deterministic metadata scan (no AI yet)' if self._can_ai else self._ai_mode
+        ) if self.document_project else ''
         self._responses: dict[DocumentationRequest, DocumentationResult] = {}
         self._request_task: asyncio.Task | None = None
         self.plan: MaintenancePlan | None = None
@@ -217,6 +221,8 @@ class ProjectMaintenanceScreen(DbtDialog):
             with Horizontal(classes="dbt-buttons"):
                 if self.document_project:
                     yield Button('File review', id='maintenance-view', compact=True, disabled=True)
+                    yield Button('Write missing descriptions', id='maintenance-ai-describe', compact=True, disabled=True,
+                                 tooltip=self._ai_mode or 'Request AI descriptions for missing table/column docs')
                 yield Button("Previous", id="maintenance-prev", compact=True, disabled=True)
                 yield Button("Next", id="maintenance-next", compact=True, disabled=True)
                 yield Button("Apply", id="maintenance-apply", variant="primary", compact=True, disabled=True)
@@ -438,8 +444,16 @@ class ProjectMaintenanceScreen(DbtDialog):
             self.sections = (count + notes + _GROUP - 1) // _GROUP + count
             if self.document_project:
                 self.query_one('#maintenance-view', Button).disabled = not self.sections
+                ai_btn = self.query_one('#maintenance-ai-describe', Button)
+                ai_btn.disabled = not self._can_ai or self._use_ai
             self._show()
-            self._message('Apply writes the reviewed files. No dbt commands run.' if count else 'No changes to apply.')
+            note = 'Apply writes the reviewed files. No dbt commands run.' if count else 'No changes to apply.'
+            if self.document_project and not self._use_ai:
+                if self._can_ai:
+                    note += ' Click Write missing descriptions to draft descriptions with AI.'
+                elif self._ai_mode:
+                    note += f' ({self._ai_mode}.)'
+            self._message(note)
             self.query_one('#maintenance-apply', Button).disabled = not count
         except _ReviewCancelled:
             return
@@ -448,6 +462,11 @@ class ProjectMaintenanceScreen(DbtDialog):
             self._cancel_request()
             raise
         except (AIError, ValueError, OSError, RecursionError) as exc:
+            if self.document_project and not apply and self._use_ai:
+                self._use_ai = False
+                self._responses.clear()
+                if self.is_mounted:
+                    self.query_one('#maintenance-ai-describe', Button).disabled = not self._can_ai
             if self.is_mounted and self in self.ide.screen_stack:
                 self.query_one('#maintenance-summary', Static).update("Review stopped")
                 self._message(str(exc))
@@ -466,6 +485,19 @@ class ProjectMaintenanceScreen(DbtDialog):
     @on(Button.Pressed, '#maintenance-view')
     def _toggle_manifest(self) -> None:
         self._show_manifest(not self.query_one('#maintenance-manifest').display)
+
+    @on(Button.Pressed, '#maintenance-ai-describe')
+    def _start_ai_descriptions(self) -> None:
+        if not self.document_project or self.applying or not self._can_ai or self._use_ai:
+            return
+        self._use_ai = True
+        self._mode = self._ai_mode
+        self.query_one('#maintenance-title', Static).update(self._format_title())
+        self.query_one('#maintenance-ai-describe', Button).disabled = True
+        self.query_one('#maintenance-apply', Button).disabled = True
+        self.query_one('#dbt-close', Button).label = 'Cancel'
+        self._message('Requesting AI descriptions for missing documentation…')
+        self.run_worker(self._review(apply=False), group="project-maintenance")
 
     def _show(self, *, last: bool = False) -> None:
         plan = self.plan

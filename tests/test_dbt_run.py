@@ -15,6 +15,8 @@ from jinja2 import Environment
 from datapug import dbt_run as runtime
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles, file_revision
+from datapug.dbt_index import DbtIndex
+from datapug.dbt_lineage import GraphSelectionSpec, LineageGraph, resolve_execution_scope_via_dbt_ls
 from datapug.dbt_profiles import DbtTargetSettings
 
 
@@ -608,6 +610,74 @@ def test_named_selector_and_state_are_separate_argv(project):
         _plan(project, "build", model=False, named_selector="daily", state_path=str(run.artifact_dir), defer=True)
 
 
+@pytest.mark.parametrize("change", ["definition", "addition", "move", "package"])
+def test_reviewed_selection_rejects_changed_saved_inputs_even_for_cached_launch(project, monkeypatch, change):
+    selectors = project / "selectors.yml"
+    selectors.write_text("selectors: [{name: daily, definition: 'tag:daily'}]\n", encoding="utf-8")
+
+    def prepare():
+        return _plan(project, "build", model=False, named_selector="daily").with_review_inputs()
+
+    reviewed = prepare()
+    assert reviewed == prepare()
+    if change == "definition":
+        before = selectors.stat()
+        selectors.write_text("selectors: [{name: daily, definition: 'tag:other'}]\n", encoding="utf-8")
+        os.utime(selectors, ns=(before.st_atime_ns, before.st_mtime_ns))
+    elif change == "addition":
+        (project / "models/added.sql").write_text("{{ config(tags=['daily']) }} select 2")
+    elif change == "move":
+        (project / _MODEL).rename(project / "models/moved.sql")
+    else:
+        package = project / "dbt_packages/other/macros"
+        package.mkdir(parents=True)
+        (package / "generate.sql").write_text("{% macro generate() %}select 1{% endmacro %}")
+    current = prepare()
+    assert reviewed.args == current.args and reviewed != current
+    monkeypatch.setattr(runtime, "_execute", lambda *_: pytest.fail("dispatched a stale selection"))
+    with pytest.raises(DbtError, match="changed"):
+        asyncio.run(reviewed.execute())
+
+
+def test_lineage_named_selection_rejects_changes_during_resolution_and_before_launch(project, monkeypatch):
+    selectors = project / "selectors.yml"
+    selectors.write_text("selectors: [{name: daily, definition: 'tag:daily'}]\n")
+    graph = LineageGraph(DbtIndex(DbtFiles(project), {}), {})
+    spec = GraphSelectionSpec(named_selector="daily")
+
+    def resolve():
+        return asyncio.run(resolve_execution_scope_via_dbt_ls(str(project), DbtTargetSettings(), spec, graph, verb="run"))
+
+    async def execute(run, args, events):
+        assert events.verb == "list"
+        _event(events, "MainReportVersion", "A001")
+        _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": "model.demo.report"}))
+        if change_during_list:
+            selectors.write_text("selectors: [{name: daily, definition: 'tag:third'}]\n")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    change_during_list = False
+    scope, run = resolve()
+    assert scope.selected_unique_ids == ("model.demo.report",)
+    selectors.write_text("selectors: [{name: daily, definition: 'tag:other'}]\n")
+    with pytest.raises(DbtError, match="changed"):
+        asyncio.run(run.execute())
+    change_during_list = True
+    with pytest.raises(DbtError, match="changed"):
+        resolve()
+
+
+@pytest.mark.parametrize("verb", ["seed", "snapshot"])
+@pytest.mark.parametrize("spec", [GraphSelectionSpec(include_changed=True), GraphSelectionSpec(include_failed=True),
+                                  GraphSelectionSpec(selected_keys=("missing",))])
+def test_empty_graph_filter_never_lists_every_resource(project, monkeypatch, verb, spec):
+    graph = LineageGraph(DbtIndex(DbtFiles(project), {}), {})
+    monkeypatch.setattr(runtime, "_execute", lambda *_: pytest.fail("unqualified dbt ls"))
+    with pytest.raises(DbtError, match="Select at least one"):
+        asyncio.run(resolve_execution_scope_via_dbt_ls(str(project), DbtTargetSettings(), spec, graph, verb=verb))
+
+
 def test_reviewed_state_reaches_actual_child_process(project, monkeypatch):
     state = project / "reviewed"
     state.mkdir()
@@ -1082,6 +1152,25 @@ def test_adhoc_preview_preserves_state_and_redacts_cli(project, monkeypatch):
         assert shlex.split(command) == [*plan.runtime.argv, *replace(plan, vars_override="").args]
     with pytest.raises(DbtError, match="either a named"):
         _plan(project, "build", model=False, named_selector="daily", exclude="tag:slow")
+
+
+def test_selection_preview_is_bounded_and_oversized_scope_is_refused(project, monkeypatch):
+    ids = tuple(f"model.demo.m{i}" for i in range(501))
+    plan = _plan(project, "run", model=False, select="tag:daily").with_review_inputs()
+
+    async def execute(run, args, events):
+        _event(events, "MainReportVersion", "A001")
+        for uid in ids:
+            _event(events, "PrintEvent", "Z052", msg=json.dumps({"unique_id": uid}))
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    assert asyncio.run(plan.list_nodes()) == (ids[:500], 501)
+    assert asyncio.run(plan.list_nodes(complete=True)) == (ids, 501)
+    monkeypatch.setattr(runtime, "_LIST_LIMIT", 500)
+    for complete in (False, True):
+        with pytest.raises(DbtError, match="review limit"):
+            asyncio.run(plan.list_nodes(complete=complete))
 
 
 def test_adhoc_real_dbt_list_without_warehouse(project):
