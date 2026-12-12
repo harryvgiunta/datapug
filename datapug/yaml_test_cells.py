@@ -251,13 +251,13 @@ def edit_test(name: str, options: str, original: tuple[str, str] | None = None, 
                 target = values[0][1]
                 if len(values) != 1 or not re.fullmatch(rf"{_NAME}\.{_NAME}", target):
                     raise YamlFormError("Enter model.column, for example customers.id.")
-                model, column = target.split(".")
+                model, target_column = target.split(".")
                 to = f"ref('{model}')"
                 if "to" in args:
                     match = _relationship(args)
                     start, end = match.span("model")
                     to = match.string[:start] + model + match.string[end:]
-                args.update(to=("text", to), field=("text", column))
+                args.update(to=("text", to), field=("text", target_column))
             continue
         group, _, field = key.rpartition(".")
         if group not in ("", "config", "arguments") or (not group and field in ("config", "arguments")):

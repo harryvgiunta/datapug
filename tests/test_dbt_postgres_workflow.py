@@ -26,7 +26,7 @@ from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_investigation import click_run_node, completed_run
-from tests.test_dbt_workspace import select
+from tests.test_dbt_workspace import select, tree_node
 from tests.test_intellisense_typing import Trace
 from tests.test_native_tui import async_test
 
@@ -175,8 +175,11 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
         assert "env_var('DBT_PG_HOST')" in output["host"]
         shutil.copyfile(template, profiles / "profiles.yml")
         assert not (root / "profiles.yml").exists()
-        await app.workers.wait_for_complete()
         tree = app.query_one("#dbt-tree", Tree)
+        # Each file creation supersedes the preceding exclusive explorer refresh.
+        async with asyncio.timeout(5):
+            while tree_node(tree.root, ("file", MODEL)) is None:
+                await pilot.pause(.01)
         await select(tree, pilot, ("file", MODEL))
         await feedback_ready(app, pilot)
         editor = app.editor

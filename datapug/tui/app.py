@@ -6067,8 +6067,10 @@ class DataPugApp(App):
     def action_dbt_move_model(self, path: str | None = None) -> None:
         if not self._dbt_action_allowed("Move model") or not self._finish_yaml_edit():
             return
-        home = self.session.dbt_project_dir
-        if not home or home != self._dbt_home:
+        if not (home := self.session.dbt_project_dir):
+            self._set_status("Open a dbt project home first.")
+            return
+        if home != self._dbt_home:
             self._set_status("Open this workspace's dbt project before moving a model.")
             return
         self.palette.close()

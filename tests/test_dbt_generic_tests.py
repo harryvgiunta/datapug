@@ -118,6 +118,16 @@ def test_details_validate_actual_arguments_and_preserve_legacy_entries(tmp_path)
     assert edit_test('other.manual', '', tests=tests) == ('other.manual', '')
 
 
+def test_relationship_target_does_not_override_column_scope(tmp_path):
+    root = project(tmp_path)
+    put(root, 'macros/relationships.sql', '{% test relationships(model, column_name, to, field) %}x{% endtest %}')
+    tests = discover_generic_tests(root, {})
+    pair = edit_test('Relationships', 'employees.employee_id', tests=tests)
+    assert display_test(*pair) == ('Relationships', 'employees.employee_id')
+    with pytest.raises(YamlFormError, match='model-level'):
+        edit_test('Relationships', 'employees.employee_id', tests=tests, column=False)
+
+
 def _choices(app):
     return [option.id for option in app.query_one('#yaml-choices', OptionList).options]
 

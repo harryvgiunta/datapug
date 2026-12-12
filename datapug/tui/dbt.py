@@ -1839,7 +1839,7 @@ class DbtDeleteFileScreen(DbtDialog):
     def __init__(self, ide: DataPugApp, home: str, path: str | None, *, kind: DeleteFileKind = "model") -> None:
         super().__init__()
         self.ide, self.home, self.path = ide, home, path
-        self.kind = kind
+        self.kind: DeleteFileKind = kind
         self.delete_label = "Delete Model" if kind == "model" else "Delete Test File"
         self.source = ide.session.source
         self.origin = ide._workspace_key, ide._document_identity
