@@ -208,6 +208,87 @@ def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("delete", ["model", "folder", "outside"])
+def test_deleting_ai_edited_model_restores_git_diff_and_stays_deleted(tmp_path, delete):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    model = "models/staging/stg_orders.sql"
+    neighbor = "models/marts/dim_rollup.sql"
+    (repo / neighbor).write_bytes(b"select 45 as human_change\n")
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(155, 55)) as pilot:
+            app.open_dbt_file(str(repo), neighbor)
+            await pilot.pause()
+            app.diff_controller.capture_before_ai(str(repo), [model])
+            (repo / model).write_bytes(b"select 2 as ai_edit\n")
+            app.diff_controller.finish_ai_write(str(repo), [model])
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.is_locked(model)
+            if delete == "outside":
+                return
+            if delete == "model":
+                app.open_dbt_file(str(repo), model)
+                await pilot.pause()
+                assert app.editor.diff_lock_reason
+                await choose_action(app, pilot, "dbt-delete-model")
+                await pilot.press("escape")
+                assert (repo / model).exists() and mgr.is_locked(model)
+                await choose_action(app, pilot, "dbt-delete-model")
+            else:
+                # Folder deletion also covers reviewed paths without open Pages.
+                app.action_dbt_delete_folder("models/staging")
+                await pilot.pause()
+            assert await pilot.click("#dbt-delete-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not (repo / model).exists() and not mgr.locked_ai_paths()
+            assert mgr.mode == DiffMode.GIT_DIFF and not app.editor.diff_lock_reason
+            assert app._dbt_file["path"] == neighbor
+            assert app.query_one("#diff-revert-git-hunk", Button).is_on_screen
+
+    async def restart():
+        await scenario()
+        if delete == "outside":
+            (repo / model).unlink()
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(155, 55)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, OrphanedReviewScreen)
+            assert app._dbt_file["path"] == neighbor and not (repo / model).exists()
+            assert app.query_one("#diff-revert-git-hunk", Button).is_on_screen
+            assert app.editor._inline_diff and 0 in app.editor._inline_diff.added
+
+    asyncio.run(restart())
+
+
+def test_resume_actual_ai_deletion_shows_removed_lines_and_reverts(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    name = "models/staging/stg_legacy.sql"
+    path = repo / name
+    original = path.read_bytes()
+    shadow = ShadowGit(repo, cache_dir=tmp_path / "workspace" / "cache")
+    shadow.snapshot_before_ai([name])
+    path.unlink()
+    shadow.record_after_ai([name])
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(150, 50)) as pilot:
+            await pilot.pause()
+            assert await pilot.click("#orphan-resume")
+            await pilot.pause()
+            assert not path.exists() and app.editor.diff_lock_reason and not app.editor.text
+            assert "old_id" in "\n".join(_rendered_lines(app.editor))
+            assert await pilot.click("#diff-revert-hunk")
+            await pilot.pause()
+            assert path.read_bytes() == original and not app.editor.diff_lock_reason
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("opening", [True, False], ids=["splash", "direct"])
 def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, monkeypatch, opening):
     repo = _make_dbt_repo(tmp_path / "shop")

@@ -5910,7 +5910,12 @@ class DataPugApp(App):
         page = self._dbt_page(home, path)
         if page is None:
             try:
-                contents = DbtFiles(home).read(path) if draft is None else draft.before
+                # A deletion made by AI has a reviewable empty working side,
+                # even when no page for the original file was open at shutdown.
+                mgr = self.diff_controller.cached_manager(home)
+                review = mgr.file_diff(path) if mgr and mgr.mode == DiffMode.AI_REVIEW else None
+                contents = (DbtFiles(home).read(path, missing=bool(review and review.status == "deleted"))
+                            if draft is None else draft.before)
             except (DbtError, OSError) as exc:
                 self._set_status(str(exc))
                 return
@@ -6104,6 +6109,11 @@ class DataPugApp(App):
                 self._close_page_tab(self._document_identity)
         self._capture_workspace()
         stored = self.save_workspace(pages=pages, **self._workspace_snapshot)
+        if any(destination != path.as_posix() for path, (destination, _) in updates.items()):
+            # Confirmed file/folder deletions and moves also retire old review
+            # paths that never had a linked Page. Don't wait for a Git poll.
+            self.diff_controller.reconcile_external(home)
+            self.git_badge.request_status()
         self.ai_panel.target_changed()
         self._sync_dbt_controls()
         self.query_one(DbtExplorer).refresh_project(force=True)

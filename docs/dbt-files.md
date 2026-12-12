@@ -61,6 +61,8 @@ Open a SQL or Python model and choose **Actions → Delete Model**. To choose a 
 
 Only the local model file is deleted. Its linked Pages remain as unlinked drafts; editing them won't recreate the file. Unsaved or stale edits to the model block deletion. Review any `ref()` calls, tests, or properties YAML that still name it. DataPug doesn't run dbt or drop a table or view.
 
+You can delete a file while its AI edits await review. Deleting it in DataPug or removing it on disk after the AI write ends review for that file only. **Revert All** won’t recreate it. If the AI itself deleted a file, that deletion stays in review so you can accept or revert it.
+
 ## Delete a folder
 
 Highlight a subfolder in **dbt → Files** and press **Delete**, or choose **Delete Folder** from **dbt → Files → Actions** or **Actions → Project Actions**. Review the folder path and any listed files or subfolders inside it, then choose **Delete Folder** to confirm.

@@ -1699,9 +1699,13 @@ class DiffController:
                     or ide._closing
                     or ide._dbt_home != home
                     or impact_epoch != self._impact_epoch
-                    or mgr.mode != expected_mode
                     or (report is not None and report.mode != mgr.mode)
                 ):
+                    continue
+                if mgr.mode != expected_mode:
+                    # Refresh can retire the last deleted AI edit. Recompute
+                    # against the new mode before repainting badges and editor.
+                    self._impact_pending = True
                     continue
                 self.impact_report = report
                 ide.lineage.set_impact_report(report)

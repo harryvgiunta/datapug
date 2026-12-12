@@ -1033,12 +1033,12 @@ class ShadowGit:
         self._ensure_shadow_repo()
         if not self.is_real_git:
             self.ensure_work_base()
-        existing_base = self.ai_base_commit()
-        meta = self._read_meta()
+        existing_base, meta = self._review_state()
         tracked: dict[str, dict[str, object]] = dict(meta.get("tracked", {}))
         turns: list[dict[str, object]] = list(meta.get("turns", []))
 
         if existing_base is None:
+            meta = {"workspace": str(self.workspace)}
             self._seed_temp_index()
             tracked = {}
             turns = []
@@ -1053,7 +1053,9 @@ class ShadowGit:
             ws_rel = _normalize_rel_path(raw_path)
             repo_rel = self._to_repo_path(ws_rel)
             if ws_rel in tracked:
-                # Follow-up turn: keep original pre-AI baseline fixed!
+                # Preserve the original baseline, but don't mistake a follow-up
+                # write's temporary absence (or AI deletion) for a user deletion.
+                tracked[ws_rel]["post_ai"] = None
                 continue
             if not self._hash_file_into_index(repo_rel, self.temp_index, respect_gitignore=respect_gitignore):
                 continue
@@ -1104,13 +1106,52 @@ class ShadowGit:
         meta["tracked"] = tracked
         self._write_meta(meta)
 
-    def has_active_ai_review(self) -> bool:
-        return self.ai_base_commit() is not None
-
-    def tracked_ai_paths(self) -> tuple[str, ...]:
-        if not self.has_active_ai_review():
-            return ()
+    def _review_state(self) -> tuple[str | None, dict[str, Any]]:
+        """Read under _lock; a later user deletion supersedes that file's AI edits."""
+        base = self.ai_base_commit()
+        if base is None:
+            return None, {}
         meta = self._read_meta()
+        tracked = meta.get("tracked")
+        if not isinstance(tracked, dict) or not tracked:
+            return base, meta  # Keep the metadata-free crash recovery path.
+
+        removed = []
+        for path, entry in tracked.items():
+            post = entry.get("post_ai") if isinstance(entry, dict) else None
+            if not isinstance(post, dict) or post.get("exists") is not True:
+                continue  # AI deleted the file, or its write was never confirmed.
+            try:
+                (self.workspace / _normalize_rel_path(path)).lstat()
+            except FileNotFoundError:
+                removed.append(path)
+            except OSError as exc:
+                raise ShadowGitError(f"Cannot inspect AI review file {path}.") from exc
+
+        if removed:
+            if len(removed) == len(tracked):
+                self._clear_ai_review(base)
+                return None, {}
+            for path in removed:
+                del tracked[path]
+            # Persist the reduced set so a later Revert All (even after a
+            # restart or a recreation at the same name) cannot restore the file.
+            try:
+                self._write_meta(meta)
+            except OSError as exc:
+                raise ShadowGitError("Could not update the remaining AI review files.") from exc
+        return base, meta
+
+    @_synchronized
+    def has_active_ai_review(self) -> bool:
+        base, _ = self._review_state()
+        return base is not None
+
+    @_synchronized
+    def tracked_ai_paths(self) -> tuple[str, ...]:
+        base, meta = self._review_state()
+        if base is None:
+            return ()
         tracked = meta.get("tracked", {})
         if isinstance(tracked, dict) and tracked:
             return tuple(sorted(tracked.keys()))
@@ -1209,10 +1250,9 @@ class ShadowGit:
     @_synchronized
     def diff_ai_review(self, path: str | None = None) -> list[FileDiff]:
         """Return ``refs/ide/ai-base`` -> working tree diffs for tracked AI files."""
-        base = self.ai_base_commit()
+        base, meta = self._review_state()
         if base is None:
             return []
-        meta = self._read_meta()
         tracked = meta.get("tracked", {})
         if not isinstance(tracked, dict) or not tracked:
             discovered = self._discover_ai_review_without_meta()
@@ -1326,8 +1366,8 @@ class ShadowGit:
     def accept_file(self, path: str) -> bool:
         """Accept all pending AI edits for ``path`` and advance its shadow baseline."""
         ws_rel = _normalize_rel_path(path)
-        base = self.ai_base_commit()
-        if base is None:
+        base, meta = self._review_state()
+        if base is None or (meta.get("tracked") and ws_rel not in meta["tracked"]):
             return True
         repo_rel = self._to_repo_path(ws_rel)
         self._exec("read-tree", base, index_file=self.temp_index)
@@ -1339,8 +1379,13 @@ class ShadowGit:
     @_synchronized
     def accept_all(self) -> None:
         """Accept every pending AI change: delete ``refs/ide/ai-base`` and temp index."""
-        if self.ai_base_commit() is not None:
-            self._exec("update-ref", "-d", AI_BASE_REF, index_file=self.temp_index)
+        self._clear_ai_review(self.ai_base_commit())
+
+    def _clear_ai_review(self, base: str | None) -> None:
+        if base is not None:
+            code, _, _ = self._exec("update-ref", "-d", AI_BASE_REF, base, index_file=self.temp_index)
+            if code:
+                raise ShadowGitError("Could not clear the AI review baseline. Refresh before retrying.")
         self.temp_index.unlink(missing_ok=True)
         self.meta_path.unlink(missing_ok=True)
 
@@ -1380,8 +1425,8 @@ class ShadowGit:
     def revert_file(self, path: str) -> bool:
         """Revert a single file back to its exact ``refs/ide/ai-base`` state."""
         ws_rel = _normalize_rel_path(path)
-        base = self.ai_base_commit()
-        if base is None:
+        base, meta = self._review_state()
+        if base is None or (meta.get("tracked") and ws_rel not in meta["tracked"]):
             return True
         repo_rel = self._to_repo_path(ws_rel)
         disk_path = self._repo_file(repo_rel)
@@ -1655,16 +1700,15 @@ class ShadowGit:
     @_synchronized
     def detect_orphaned_review(self) -> OrphanedReview | None:
         """Detect a leftover ``refs/ide/ai-base`` from a prior session/crash."""
-        commit = self.ai_base_commit()
+        commit, meta = self._review_state()
         if commit is None:
             return None
         diffs = self.diff_ai_review()
         paths = tuple(d.path for d in diffs)
         if not paths:
             # Stale empty shadow ref with zero diffs: clean up quietly.
-            self.accept_all()
+            self._clear_ai_review(commit)
             return None
-        meta = self._read_meta()
         turns = meta.get("turns", [])
         prompt = str(turns[-1].get("prompt", "")) if isinstance(turns, list) and turns else ""
         timestamp = float(turns[-1].get("timestamp", 0.0) or 0.0) if isinstance(turns, list) and turns else 0.0

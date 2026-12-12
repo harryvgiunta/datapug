@@ -296,15 +296,6 @@ class DiffStateManager:
                 continue
         return frozenset(normalized)
 
-    def _discover_shared_ai_locks(self) -> frozenset[str]:
-        """Reconcile shared ``refs/ide/ai-base`` locks outside the UI state lock."""
-        if not self.shadow.has_active_ai_review():
-            return frozenset()
-        tracked = self.shadow.tracked_ai_paths()
-        if tracked:
-            return frozenset(tracked)
-        return frozenset(d.path for d in self.shadow.diff_ai_review())
-
     def _publish_git_diff_ownership(self, *, clear_orphaned: bool = False) -> None:
         with self._lock:
             if clear_orphaned:
@@ -475,17 +466,14 @@ class DiffStateManager:
                     self._external_warnings = new_warnings
                     self._diffs = new_diffs
                     if not new_diffs and not has_active:
-                        self._ai_locked_paths = frozenset()
-                        self.mode = DiffMode.GIT_DIFF
-                        self._mode_epoch += 1
-                        self._path_epochs.clear()
+                        self._publish_git_diff_ownership(clear_orphaned=True)
                         continue
                     self._ai_locked_paths = frozenset(new_diffs.keys())
                     return dict(self._diffs)
 
             base_oid = self.effective_base_commit()
             items = self.shadow.diff_working_tree_with_drafts(drafts=drafts, base_commit=base_oid)
-            ai_locked = self._discover_shared_ai_locks()
+            ai_locked = frozenset(self.shadow.tracked_ai_paths())
             new_diffs = {item.path: item for item in items}
             with self._lock:
                 if (
@@ -814,8 +802,7 @@ class DiffStateManager:
         orphan = self.shadow.detect_orphaned_review()
         with self._lock:
             self._orphaned = orphan
-            if orphan is not None:
-                self._ai_locked_paths = frozenset(orphan.paths)
+            self._ai_locked_paths = frozenset(orphan.paths) if orphan else frozenset()
         return orphan
 
     def resume_orphaned_review(self) -> dict[str, FileDiff]:
@@ -842,10 +829,7 @@ class DiffStateManager:
                     self.comparison = None
                     self.mode = DiffMode.GIT_DIFF
                 if delta.ai_review_reset or (self.mode == DiffMode.AI_REVIEW and not delta.ai_review_active):
-                    self.mode = DiffMode.GIT_DIFF
-                    self._ai_locked_paths = frozenset()
-                    self._external_warnings.clear()
-                    self._orphaned_review = None
+                    self._publish_git_diff_ownership(clear_orphaned=True)
             self.refresh(drafts=drafts)
             return delta
 
