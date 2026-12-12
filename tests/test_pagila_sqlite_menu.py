@@ -102,7 +102,8 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
                 app.screen.query_one("#ai-model", Input).value = "project-model"
                 app.screen.query_one("#ai-settings-save", Button).focus()
             elif provider_action == "yolo":
-                await pilot.press("tab", "enter")
+                app.screen.query_one("#ai-setup-yolo", Button).focus()
+                await pilot.press("enter")
                 assert isinstance(app.screen, YoloAccountScreen) and not opened
                 await pilot.press("enter", "down", "down", "down", "enter")
                 assert opened == ["https://yolo-auto.com/app"] and isinstance(app.screen, AIProviderScreen)

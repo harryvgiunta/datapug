@@ -375,7 +375,7 @@ class SettingsScreen(ModalScreen[None]):
                       "Only Ctrl+Space or explorer inspection can fetch missing values. "
                       "Values never go to disk and are cleared at exit. Changing these settings clears cached values.",
             "sources": "Connect PostgreSQL, Cloudflare D1 or a local Parquet file. SQL dialect and engine version follow the selected source.",
-            "workspace": "Create a dbt project with the setup assistant, or enable dbt for this data source to open an existing project. Disabling dbt suspends project files and tooling without deleting drafts or settings.",
+            "workspace": "Create an empty dbt project, or enable dbt to open an existing project. Disabling dbt keeps your drafts and settings.",
             "dbt-preferences": f"Model sections for dbt chat in {self.session.source.display}. Changes apply to new drafts only.",
             "autocomplete": "SQL completion preferences apply to all source dialects.",
             "ai_providers": (
@@ -532,7 +532,7 @@ class SettingsScreen(ModalScreen[None]):
                         f"{len(trusted_fmts)} trusted workspace fingerprint(s)",
                         "revoke-formatters",
                     ))
-            return [*existing, Row("New dbt Project with AI", "create and open a new project", "dbt-setup")]
+            return [Row("New dbt project", "create an empty project and open a query", "dbt-setup"), *existing]
         if self.menu == "ai_providers":
             config = self.session.ai_config
             rows = [
@@ -1441,25 +1441,23 @@ class AIProviderScreen(ModalScreen[None]):
             name = active_name or "Default"
         with VerticalScroll(id="ai-settings"):
             if self.project_setup:
-                yield Static("Optional AI setup")
-                yield Button("Skip to workspace", id="ai-setup-skip", tooltip="Keep current provider settings")
-                yield Static(f"Current provider: {active_name or 'none'}", id="ai-setup-current", markup=False)
+                yield Button("Skip to workspace", id="ai-setup-skip", compact=True, tooltip="Keep current provider settings")
             else:
                 yield Static("AI providers · OpenAI chat completions")
-            yield Button("yolo-auto (recommended)" if self.project_setup else "yolo-auto account & billing",
-                         id="ai-setup-yolo", tooltip="Sign in, view plans or get a yolo-auto API key")
-            if self.project_setup:
-                yield Button("Custom endpoint", id="ai-provider-new")
-                yield Static("Use yolo-auto or any OpenAI-compatible endpoint and model.", markup=False)
-            yield Static(
-                "Save & use activates this provider in DataPug; Cancel discards the draft. "
-                "Only Populate models contacts the endpoint from this form, sending no SQL. "
-                "Remember stores API keys and header text in your system keyring; otherwise both stay session-only. "
-                "Header values are visible while editing. Use HTTPS for remote providers.", markup=False,
-            )
-            yield Static("Saved providers")
-            yield Select(self._provider_options(), value=self._profile_id or Select.NULL,
-                         prompt="New provider", id="ai-provider")
+                yield Button("yolo-auto account & billing", id="ai-setup-yolo",
+                             tooltip="Sign in, view plans or get a yolo-auto API key")
+                yield Static(
+                    "Save & use activates this provider in DataPug; Cancel discards the draft. "
+                    "Only Populate models contacts the endpoint from this form, sending no SQL. "
+                    "Remember stores API keys and header text in your system keyring; otherwise both stay session-only. "
+                    "Header values are visible while editing. Use HTTPS for remote providers.", markup=False,
+                )
+            options = self._provider_options()
+            if options or not self.project_setup:
+                yield Static("Saved providers")
+            providers = Select(options, value=self._profile_id or Select.NULL, prompt="New provider", id="ai-provider")
+            providers.display = bool(options) or not self.project_setup
+            yield providers
             if not self.project_setup:
                 with Horizontal(id="ai-profile-buttons"):
                     yield Button("New provider", id="ai-provider-new")
@@ -1475,6 +1473,9 @@ class AIProviderScreen(ModalScreen[None]):
             yield Checkbox("Remember API key and headers in system keyring", value=self.ide.session.ai_remember_key,
                            id="ai-remember-credentials")
             yield Static(self.ide.session.credential_warning, markup=False)
+            if self.project_setup:
+                yield Static("Use HTTPS for remote providers. Header values are visible while editing. "
+                             "Only Populate models contacts the endpoint. Esc skips setup.")
             actions = Vertical if self.project_setup else Horizontal
             with actions(id="ai-model-buttons"):
                 yield Button("Populate models", id="ai-models-populate")
@@ -1505,6 +1506,9 @@ class AIProviderScreen(ModalScreen[None]):
             with actions(id="ai-settings-buttons"):
                 yield Button("Save & use", id="ai-settings-save", variant="primary")
                 yield Button("Import yolo key", id="ai-settings-import")
+                if self.project_setup:
+                    yield Button("yolo-auto account & billing", id="ai-setup-yolo")
+                    yield Button("Custom endpoint", id="ai-provider-new")
                 yield Button("Cancel", id="ai-settings-cancel", tooltip=binding_tooltip(self.BINDINGS, "cancel"))
 
     def on_mount(self) -> None:

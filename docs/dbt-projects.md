@@ -1,6 +1,6 @@
 # Open and configure a dbt project
 
-Open a checkout or create a starter project, choose where dbt runs, and review project-wide changes before applying them.
+Open a checkout or create an empty project, choose where dbt runs, and review project-wide changes before applying them.
 
 [User guide](../GUIDE.md)
 
@@ -12,16 +12,15 @@ Open a checkout or create a starter project, choose where dbt runs, and review p
 
 **Starting in a data-source workspace instead?** In **Settings → Workspace Settings**, turn on **Enable dbt**. Choose **Open & Save Project Home**, enter the directory containing `dbt_project.yml`, and save. **Project Home** in the dbt explorer reopens these settings. Turning dbt off hides its tools and stops project-file autosave without removing drafts from **Pages**.
 
-## Create a starter project
+## Create an empty project
 
-1. Choose **Settings → Workspace Settings → New dbt Project with AI**. You don't need to enable dbt first. Pick PostgreSQL, DuckDB for local Parquet, or remote Cloudflare D1 for SQLite SQL.
-2. Enter a project name and an empty directory, or a new directory under an existing parent. Pick an existing data source for the target, or choose **Add a new data source**. If the source is disconnected, choose **Connect selected source** and confirm its prefilled connection form. Then select the upstream table, view, or Parquet input. **Remember** stores credentials in your OS keyring.
-3. Choose what the models should prioritize and whether the input should always have rows. The configured AI provider receives only those two choices and the target type, not names, paths, connection details, or data. Accept its suggestions for views, tables, and starter tests, or choose your own settings without AI.
-4. Choose **Create** to write starter models, tests, and setup guidance, link the workspace, and open the project's `README.md`. This does not overwrite files or run dbt.
+1. Choose **Settings → Workspace Settings → New dbt project**. You don't need to enable dbt first.
+2. Use the current connection, choose a saved connection, or select **Add target…** in the target list. To start offline, choose PostgreSQL, DuckDB for local Parquet, or Cloudflare D1. No table or input is required.
+3. Enter an empty directory or a new directory under an existing parent, then enter the project name. Press **Enter** in the name field or choose **Create**.
 
-PostgreSQL and DuckDB projects include a credential-free profile template and instructions for running `dbt debug`, `dbt parse`, and `dbt build` externally. D1 projects include verification instructions but no profile. You need an adapter that explicitly supports **remote Cloudflare D1**; local SQLite and `dbt-sqlite` are not substitutes.
+DataPug opens a blank query with dbt enabled. The project has empty `models/` and `tests/` folders, a `dbt_project.yml`, a `.gitignore`, and a `README.md` with setup instructions. PostgreSQL and DuckDB projects include a credential-free `profiles.yml.example`. D1 requires an adapter that explicitly supports remote Cloudflare D1, not `dbt-sqlite`. Creation never overwrites existing files or runs dbt.
 
-Provider setup at the end is optional. Choose a saved provider or **Custom endpoint** for your own OpenAI-compatible URL and model. For **yolo-auto**, use its [signup](https://yolo-auto.com/signup), [plans](https://yolo-auto.com/pricing), or [sign-in and billing dashboard](https://yolo-auto.com/app); billing happens on the provider site. Back in DataPug, choose **Enter API key**, then **Save & use**. **Skip to workspace** or **Esc** keeps your current settings.
+If no AI provider is active, enter the provider details and choose **Save & use**, or press **Esc** or **Skip to workspace** to start writing SQL. An active provider skips this form. Creating the project does not contact a provider.
 
 ## Choose the dbt profile, target, and runtime
 

@@ -41,8 +41,8 @@ _STEPS = (
     ("Workspace", (("page-name", "Name current query page"), ("rows", "Result page size"),
                    ("panes", "Show or hide panes"), ("theme", "Choose theme"))),
     ("dbt project", (
+        ("dbt-new", "New dbt project"),
         ("dbt-home", "Open existing project settings"),
-        ("dbt-new", "Create a dbt project"),
     )),
     ("Controls", (("keys", "All shortcuts and IntelliSense keys"),)),
     ("Optional AI and privacy", (("provider", "Configure provider"), ("ai-permissions", "Review AI permissions"))),

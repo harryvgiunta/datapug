@@ -1,4 +1,4 @@
-"""Author, build, investigate, and fix a wizard-generated project against native PostgreSQL."""
+"""Author, build, investigate, and fix a new project against native PostgreSQL."""
 from __future__ import annotations
 
 import asyncio
@@ -14,11 +14,10 @@ import psycopg
 import pytest
 import yaml
 from psycopg import sql
-from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, Tree
+from textual.widgets import Button, DataTable, Input, OptionList, Static, Tree
 from textual.widgets.text_area import Selection
 
 from datapug.engine import add_postgres_source, close_source
-from datapug.sql import relation_name
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtRunOptionsForm
 from datapug.tui.dbt_investigation import InvestigationScreen
@@ -87,7 +86,7 @@ def developer_database(tmp_path, monkeypatch):
                     FROM pg_catalog.pg_roles WHERE rolname = current_user
                 """, (upstream, dev, table.as_string(control), table.as_string(control))).fetchone() == (
                     role, dev, False, False, False, False, False, False, False, True, True, False)
-                yield source, relation_name(upstream, "events"), profiles
+                yield source, upstream, profiles
             finally:
                 close_source(source)
         finally:
@@ -98,30 +97,33 @@ def developer_database(tmp_path, monkeypatch):
                 control.execute(sql.SQL("DROP ROLE {}").format(user))
 
 
-async def create_project(app, pilot, root, relation):
+async def create_project(app, pilot, root, upstream):
     app.action_new_dbt_project()
     await pilot.pause()
     wizard = app.screen
     assert isinstance(wizard, DbtSetupScreen)
     wizard.query_one("#dbt-setup-directory", Input).value = str(root)
     wizard.query_one("#dbt-setup-name", Input).value = "workflow"
-    next_button = wizard.query_one("#dbt-setup-next", Button)
-    for stage in (2, 3):
-        async with asyncio.timeout(3):
-            while next_button.has_class("-active"):
-                await pilot.pause(.03)
-        assert await pilot.click(next_button)
-        assert wizard.stage == stage, wizard.query_one("#dbt-setup-message", Static).content
-        if stage == 2:
-            assert wizard.query_one("#dbt-setup-source", Select).value == app.session.active_id
-            wizard.query_one("#dbt-setup-relation", Select).value = relation
     assert not root.exists()
     assert await pilot.click("#dbt-setup-create")
     await pilot.pause()
     assert isinstance(app.screen, AIProviderScreen)
     await pilot.press("escape")
-    assert app.screen is app.screen_stack[0] and app.editor.text == (root / "README.md").read_text("utf-8")
+    assert app.screen is app.screen_stack[0] and app.editor.has_focus and not app.editor.text
     assert app.session.dbt_enabled and app.session.dbt_project_dir == str(root)
+    assert app._dbt_file is None and not list(root.rglob("*.sql"))
+    # Author the workflow's fixtures explicitly: new projects contain no models or tests.
+    for path, text in (
+        ("models/sources.yml", yaml.safe_dump({"version": 2, "sources": [
+            {"name": "raw_input", "schema": upstream, "tables": [{"name": "events"}]},
+        ]})),
+        ("models/stg_records.sql", "select * from {{ source('raw_input', 'events') }}\n"),
+        (MODEL, "select count(*) as row_count from {{ ref('stg_records') }}\n"),
+        ("tests/valid_row_count.sql", "select count(*) as failing_count from {{ ref('workflow_row_count') }} "
+         "having count(*) <> 1 or count(row_count) <> 1 or min(row_count) < 0\n"),
+    ):
+        app.create_dbt_file(str(root), path, text, model=path.startswith("models/") and path.endswith(".sql"),
+                            folder=None, reviewed_path=None)
 
 
 async def build_project(app, pilot, root, expected_status):
@@ -162,12 +164,12 @@ async def build_project(app, pilot, root, expected_status):
 @pytest.mark.postgres
 @async_test
 async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, developer_database):
-    source, relation, profiles = developer_database
+    source, upstream, profiles = developer_database
     root = tmp_path / "warehouse"
     session = Session({source.id: source}, data_dir=tmp_path / "workspace")
     app = DataPugApp(session)
     async with app.run_test(size=(138, 48)) as pilot:
-        await create_project(app, pilot, root, relation)
+        await create_project(app, pilot, root, upstream)
         template = root / "profiles.yml.example"
         output = yaml.safe_load(template.read_bytes())["workflow"]["outputs"]["dev"]
         assert "env_var('DBT_PG_HOST')" in output["host"]

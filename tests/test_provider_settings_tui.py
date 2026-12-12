@@ -523,7 +523,6 @@ async def test_project_setup_skip_and_escape_preserve_active_provider(dismiss_ke
         screen = app.screen
         skip = screen.query_one("#ai-setup-skip", Button)
         assert screen.focused is skip and screen.region.contains_region(skip.region)
-        assert "Team gateway" in str(screen.query_one("#ai-setup-current", Static).content)
         assert screen.query_one("#ai-base-url", Input).value == "https://yolo-auto.com/v1"
         assert screen.query_one("#ai-model", Input).value == "yolo"
         assert screen.query_one("#ai-api-key", Input).value == screen.query_one("#ai-headers", TextArea).text == ""

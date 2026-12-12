@@ -513,7 +513,7 @@ async def complete_once(
     """Stateless, single-attempt, tool-free OpenAI-compatible completion request.
 
     Used exclusively by bounded utility features (inline SQL completion, page
-    metadata, dbt setup recommendations, dbt documentation descriptions,
+    metadata, dbt documentation descriptions,
     reviewed evidence explanations, synthetic regressions, Dreams explanations).
     Never enters an agent loop, never exposes tools, never follows redirects,
     and screens both request and response against configured credentials.

@@ -12,7 +12,7 @@ AI controls are grouped into five focused sections under **Settings**:
 | **AI: Runtime & Sandbox** | Optional OMP binary location and **Check runtime**, workspace **Execution mode** (`Confined overlay` / `Container sandbox` / `Trusted host`), container backend status, resource/timeout limits, **Recreate sandbox**, and task active-elapsed ceiling. |
 | **AI: Data & Execution Permissions** | Schema metadata sharing, per-workspace query history, sample data and sample-row cap, SQL validation (`EXPLAIN` / read-only execution), isolated validation target, additional project roots, and **Post AI Code Assistance Hooks** (requiring explicit dbt hook authorization). |
 | **AI: Assistance & Skills** | Inline AI completion while typing, auto-apply for eligible visible edits, auto-document new pages, and bundled **Skills** preview. |
-| **AI: Usage** | Locally saved workspace totals across **Chat**, **Completion**, and **Utilities** (including Page details, Setup recommendations, Document Project, Evidence, and Dreams). |
+| **AI: Usage** | Locally saved workspace totals across **Chat**, **Completion**, and **Utilities** (including Page details, Document Project, Evidence, and Dreams). |
 
 ## Connect a provider
 
@@ -34,7 +34,7 @@ Choose **Settings → AI: Runtime & Sandbox → Workspace execution mode** per w
 | **Container sandbox** | Opt-in | Adds isolated shell/script execution inside a Docker/Podman container worker over the staged overlay (default-deny network, CPU/RAM/timeout bounds). Missing Docker never silently falls back to host execution. |
 | **Trusted host** | Explicit opt-in | Runs host commands directly with local account rights (provider API keys stay scrubbed via the loopback forwarder). Clearly badged as uncontained; may modify files outside Apply. |
 
-Missing or incompatible `omp` disables OMP agent chat only—native SQL, dbt runs, IntelliSense, and stateless OpenAI-compatible utilities (inline completion, page metadata, setup advice, Document Project descriptions, evidence explanation, Dreams) remain fully usable.
+Missing or incompatible `omp` disables OMP agent chat only—native SQL, dbt runs, IntelliSense, and stateless OpenAI-compatible utilities (inline completion, page metadata, Document Project descriptions, evidence explanation, Dreams) remain fully usable.
 
 ## Ask about a page, dbt project, or local function
 
@@ -85,7 +85,6 @@ DataPug bundles nine transparent skills used by chat and workspace launchers (pr
 Small single-shot utilities bypass OMP and use DataPug's minimal stateless HTTP transport (one attempt, no tools, bounded timeout/bytes, `CredentialEcho`-screened):
 
 - **Page details** — manual or background title/description generation with a visible **Cancel** button for both paths; never edits or executes SQL.
-- **dbt Setup recommendations** — click **Get AI recommendations** explicitly on Step 3 (advancing from Step 2 never makes an implicit AI request).
 - **Document Project** — opens with a deterministic offline metadata scan first; click **Write missing descriptions** explicitly to request batched AI descriptions for missing items.
 - **Attach object / Plan node / Regression / Dreams** — sends only the exact reviewed attachment and current question, with no chat history or tools; usage is recorded under workspace **Utilities**.
 

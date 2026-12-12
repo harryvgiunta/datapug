@@ -108,7 +108,7 @@ from .lineage_canvas import LineageCanvas
 from .lineage_workspace import (FloatingHeader, LineageAIPromptScreen, LineageActions, LineageCodePopup,
                                 LineageEditorWindow, LineageWorkspace)
 from .dbt_maintenance import ProjectMaintenanceScreen
-from .dbt_setup import DbtSetupScreen
+from .dbt_setup import CreatedProject, DbtSetupScreen
 from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
@@ -3645,7 +3645,7 @@ class DataPugApp(App):
         self.push_screen(SetupGuide(self), closed)
 
     def use_setup_source(self, source_id: str, use: Callable[[DataSource], None]) -> None:
-        """Reuse an open handle or confirm a reconnect before changing the wizard's source."""
+        """Reuse an open handle or confirm a reconnect before selecting a target."""
         if self._closing or self.refuse_busy("Use existing data source"):
             return
         if self.session.source_connected(source_id):
@@ -3678,7 +3678,7 @@ class DataPugApp(App):
             if not self._closing and self.screen is guide:
                 refresh()
 
-        def created(result: tuple[str, str] | None) -> None:
+        def created(result: CreatedProject | None) -> None:
             if result is None:
                 resumed()
             elif not self._closing and self.screen is guide:
@@ -3757,19 +3757,21 @@ class DataPugApp(App):
         self.palette.close()
         self.push_screen(DbtSetupScreen(self), self._dbt_setup_completed)
 
-    def _dbt_setup_completed(self, result: tuple[str, str] | None) -> None:
+    def _dbt_setup_completed(self, result: CreatedProject | None) -> None:
         if result is None or self._closing:
             return
-        source_id, home = result
-        if not self.select_source(source_id):
-            self.notify("Project linked. Select its source to open it; see the project README.md for verification.")
+        if not self.select_source(result.source_id):
+            self.notify("Project linked. Select its workspace to open it.")
             return
         if isinstance(self.screen, SetupGuide):
             self.screen.dismiss("completed")
         self._sync_dbt_availability()
         self.dbt_authoring.invalidate()
         self.show_dbt_explorer("dbt-panel-files")
-        self.open_dbt_file(home, "README.md")
+        if result.example:
+            self.open_dbt_file(result.home, "README.md")
+        else:
+            self.action_new_query()
         self._set_status("dbt project created · nothing executed")
         if not self.session.active_ai_provider:
             self.push_screen(AIProviderScreen(self, project_setup=True))
@@ -3881,12 +3883,13 @@ class DataPugApp(App):
                 self.dreams.revoke()
             return
         settings = self.session.dbt_target_settings(home)
+        project_dialect = self.session.workspace["source_workspaces"].get(workspace, {}).get("dbt_dialect")
 
         def resolve():
             project = DbtFiles(home)
             target = settings.resolve(project.root, project.config)
             link_postgres = (target.adapter == "postgres" if target else
-                             not project.config_error and "profile" not in project.config)
+                             not project.config_error and ("profile" not in project.config or project_dialect == "postgres"))
             catalog = None
             note = "No native schema. Link a native connection or select a local SQLite dbt target."
             if project_only and target is not None and target.adapter == "sqlite":
@@ -5486,6 +5489,7 @@ class DataPugApp(App):
         state = workspaces.setdefault(source_key, {
             "document_id": self._document_identity if source_key == active_key else "",
             "function_draft": None, "active_view": "workspace",
+            "open_pages": self._open_pages if source_key == active_key else [],
         })
         state.update(changes)
         updates = {"source_workspaces": workspaces}
@@ -5539,19 +5543,22 @@ class DataPugApp(App):
         self.ai_panel.target_changed()
         return saved
 
-    def link_new_dbt_project(self, source: DataSource | None, path: str) -> str | None:
+    def link_new_dbt_project(self, source: DataSource | None, path: str, *, target: str) -> str | None:
         """Save a native link or a separate project bookmark without retargeting current drafts."""
         self._capture_workspace()
+        settings = {}
         if source is None:
             bookmark = project_bookmark(Path(path))
             source_id = bookmark["id"]
+            settings["dbt_dialect"] = "sqlite" if target == "d1" else target
         else:
             bookmark = None
             source_id = source.id
         saved = self._dbt_workspace_settings(source_key=self.session.source_key(source_id), bookmark=bookmark,
                                              dbt_project_dir=path, dbt_enabled=True,
-                                             dbt_profiles_path=path if bookmark else "", dbt_target_override="",
-                                             dbt_runtime_path=SQLITE_UV_RUNTIME if bookmark else "", dbt_sources_path="")
+                                             dbt_profiles_path=path if target == "sqlite" else "", dbt_target_override="",
+                                             dbt_runtime_path=SQLITE_UV_RUNTIME if target == "sqlite" else "",
+                                             dbt_sources_path="", **settings)
         return source_id if saved else None
 
     def show_dbt_explorer(self, panel: str | None = None) -> None:

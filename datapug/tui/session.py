@@ -1824,10 +1824,13 @@ class Session:
                 target = _profile_target(profile)
             if self._memory.error and not is_parquet:
                 target = ""  # A possibly retargeted network profile could not be loaded.
+            dialect = "sqlite" if is_d1 else "duckdb" if is_parquet else "postgres"
+            if key.startswith("dbt:"):
+                dialect = self.workspace["source_workspaces"].get(key, {}).get("dbt_dialect", dialect)
             source_id = key
             self.sources[key] = DataSource(
                 id=key, display=f"{label} · disconnected", doc="Reconnect explicitly to use this target.",
-                kind="disconnected", dialect="sqlite" if is_d1 else "duckdb" if is_parquet else "postgres",
+                kind="disconnected", dialect=dialect,
                 connection_key=target, workspace_key=key,
             )
         self._hydrate_cached_schema(self.sources[source_id])
@@ -2103,6 +2106,8 @@ class Session:
             kind = saved["kind"]
             if kind in {"parquet", "d1-live"} or key.startswith("dbt:") or split_workspace_key(key)[1]:
                 dialect = "duckdb" if kind == "parquet" else "sqlite" if kind == "d1-live" else "postgres"
+                if key.startswith("dbt:"):
+                    dialect = self.workspace["source_workspaces"].get(key, {}).get("dbt_dialect", dialect)
                 choices.append((f"{saved['display']} · disconnected", key, dialect))
         return choices
 

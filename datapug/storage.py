@@ -982,6 +982,10 @@ def _workspace_document(value: object) -> dict:
             workspace.setdefault("dbt_target_override", "")
             workspace.setdefault("dbt_runtime_path", "")
             workspace.setdefault("dbt_sources_path", "")
+            if "dbt_dialect" in workspace:
+                workspace_fields.add("dbt_dialect")
+                if not key.startswith("dbt:") or workspace["dbt_dialect"] not in ("postgres", "duckdb", "sqlite"):
+                    raise ValueError("invalid project-only dbt dialect")
             if "open_pages" in workspace:
                 workspace_fields.add("open_pages")
                 opened = workspace["open_pages"]

@@ -137,7 +137,7 @@ def test_schema_read_cannot_publish_into_another_project_or_disabled_workspace(t
         async with app.run_test(size=(110, 36)) as pilot:
             try:
                 assert await asyncio.to_thread(entered.wait, 5)
-                key = app.link_new_dbt_project(None, str(second))
+                key = app.link_new_dbt_project(None, str(second), target="sqlite")
                 assert key and app.select_source(key)
             finally:
                 release.set()
