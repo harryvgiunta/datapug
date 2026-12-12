@@ -228,7 +228,12 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
         assert ide._document_identity == page and ide._dbt_file is None
         assert await pilot.click(nodes, offset=offset, control=True)
         await pilot.pause()
-        assert ide._document_identity != page and ide._dbt_file["project_dir"] == str(home)
+        assert ide._document_identity != page and ide._dbt_file is None
+        assert failing_sql in ide.editor.text
+        nodes.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert ide._dbt_file["project_dir"] == str(home)
         assert ide._dbt_file["path"] == path and ide.editor.text == failing_sql
 
     async def scenario():

@@ -61,14 +61,11 @@ class _CompactPageTab(Horizontal):
             close_button.active_effect_duration = 0
             children.append(close_button)
         super().__init__(*children, name=page_id, classes="pinned-tab")
-        self._idle_width = caption.cell_length + 2 + (3 if pinned else 0)
-        self.styles.width = self._idle_width
 
     def set_activity(self, started: float | None) -> None:
         busy = started is not None
         if self._orbit.display != busy:
             self._orbit.display = busy
-            self.styles.width = self._idle_width + (2 if busy else 0)
         self._orbit.set_activity(started)
 
     @on(events.Click, ".tab-orbit")
@@ -149,7 +146,7 @@ class PinnedPageTabs(HorizontalScroll):
 
     def _reveal_current(self) -> None:
         current = self.query_one(CurrentPageTab)
-        if current.display:
+        if current.display and not self.content_region.contains_region(current.region):
             self.scroll_to_widget(current, animate=False, immediate=True)
 
     def watch_max_scroll_x(self) -> None:

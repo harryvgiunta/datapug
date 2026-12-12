@@ -251,9 +251,9 @@ Tabs Tab:disabled {
 #document-header.narrow { layout: vertical; }
 #document-header.narrow #brand-tools { dock: left; align-vertical: bottom; }
 #document-header.narrow #brand-mark, #document-header.narrow #workspace-brand { display: none; }
-#document-header.narrow #page-pin-bar { width: 100%; }
-#document-header.narrow #active-page-tab { max-width: 90%; }
-#document-header.narrow #pinned-pages > .pinned-tab { max-width: 100%; }
+#document-header.narrow #page-pin-bar { width: 1fr; }
+#document-header.narrow #active-page-tab { width: 24; min-width: 24; max-width: 24; }
+#document-header.narrow #pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.context-only #tab-new, #document-header.context-only #dbt-close-file { visibility: hidden; }
 #document-header.single-line, #document-header.single-line #brand-tools,
 #document-header.single-line #page-pin-bar { height: 1; }
@@ -323,6 +323,16 @@ Tabs Tab:disabled {
     text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted;
 }
 #dbt-destination.guarded-destination { background: $warning 12%; }
+#alias-origin {
+    display: none;
+    width: auto;
+    max-width: 50%;
+    height: 1;
+    padding: 0 1;
+    color: $text-accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
 
 #body.medium-explorer #explorer-slot { max-width: 30%; }
 #body.wide-compare #explorer-slot { max-width: 24; }
@@ -563,8 +573,9 @@ LineageCodePopup, LineageDiffPopup {
     border: none;
     background: $surface;
 }
-#lineage-tab { display: none; width: auto; height: 2; min-width: 0; }
-#lineage-tab Button { height: 1; min-width: 0; padding: 0 1; }
+#lineage-tab { display: none; width: 24; min-width: 24; max-width: 24; height: 2; padding: 0 0 0 1; }
+#lineage-tab Button { height: 1; min-width: 0; padding: 0; }
+#lineage-tab-open { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
 #lineage-tab.active-lineage-tab { border-bottom: solid $primary; }
 #page-pin-bar #active-page-tab.inactive-document-tab { border-bottom: solid $foreground 20%; }
 #lineage-tab-close { width: 3; color: $text-muted; }
@@ -598,18 +609,18 @@ LineageCodePopup, LineageDiffPopup {
     height: 100%; padding: 0 1; background: $surface; color: $foreground;
     border: none; border-bottom: solid $foreground 20%;
 }
-#page-pin-bar #active-page-tab { max-width: 70%; border-bottom: solid $primary; }
+#page-pin-bar #active-page-tab { width: 24; min-width: 24; max-width: 24; padding: 0 0 0 1; border-bottom: solid $primary; }
 #page-title { width: 1fr; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
 #dbt-file-bar { width: 1fr; height: 1; }
 #pinned-pages { width: 1fr; min-width: 0; height: 100%; scrollbar-size-horizontal: 0; }
-#pinned-pages > .pinned-tab { max-width: 26; height: 100%; }
+#pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; height: 100%; }
 #pinned-pages .pinned-page { width: 1fr; line-pad: initial; text-wrap: nowrap; text-overflow: ellipsis; }
 #pinned-pages .pinned-page-close { width: 3; padding: 0; line-pad: initial; color: $text-muted; }
 #pinned-pages .pinned-page-close:hover { color: $text-error; }
 #file-mark { width: 2; height: 1; color: $primary; }
 #dbt-file-path { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
 #dbt-file-state {
-    width: auto; max-width: 50%; height: 1; margin-left: 1;
+    width: auto; max-width: 45%; height: 1; margin-left: 1;
     color: $text-warning; text-wrap: nowrap; text-overflow: ellipsis;
 }
 #dbt-file-state.saved { color: $text-success; }

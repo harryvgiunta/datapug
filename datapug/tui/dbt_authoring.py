@@ -320,6 +320,7 @@ class DbtAuthoring:
             editor = self.ide.active_sql_editor()
             editor.set_dbt_feedback(feedback.analysis.diagnostics, feedback.analysis.hovers,
                                     can_open=self._can_open, navigate=self._navigate_hover, add_source=self._add_missing_source)
+            self.ide._refresh_alias_origin()
             self.ide.query_one(DbtProblems).show(site, feedback)
             if site.trace:
                 self.ide.lineage.publish(site, feedback.graph)
@@ -351,14 +352,15 @@ class DbtAuthoring:
         if not self._running:
             self._launch()
 
-    def open_definition(self, offset: int | None = None) -> bool:
+    def open_definition(self, offset: int | None = None, *, prefer_alias_definition: bool = False) -> bool:
         """Return False only when an unlinked native project relation may need conversion."""
         site = self._site()
         if site is None or not site.path or self.ide._modal_open():
             return True
         editor = self.ide.active_sql_editor()
         if self._published != site:
-            self._defer_navigation(site, lambda: self.ide.action_dbt_definition(offset))
+            self._defer_navigation(
+                site, lambda: self.ide.action_dbt_definition(offset, prefer_alias_definition=prefer_alias_definition))
             return True
         index = self._index
         if index is not None and not site.native and (offset is not None or editor.selection.is_empty):
@@ -372,6 +374,28 @@ class DbtAuthoring:
                 self._open_resource(site, index, local.path, local.row, index.symbol_columns[local.key])
                 return True
         insight = editor.relation_insight(offset)
+        if prefer_alias_definition and insight is not None and insight.alias_definition is not None:
+            a_start, a_end = insight.alias_definition
+            if 0 <= a_start < a_end <= len(site.text):
+                at_declaration = (insight.start, insight.end) == (a_start, a_end)
+                if not at_declaration:
+                    # A derived subquery's inline body (SELECT ...) sits right at the FROM clause.
+                    if (insight.definition is not None and insight.alias_relation is not None
+                            and insight.definition[0] == insight.alias_relation[0]):
+                        target_span = insight.definition
+                    else:
+                        target_span = insight.alias_definition
+                    editor.dismiss_feedback_hover()
+                    editor.reveal_relation_definition(target_span)
+                    line_no = _doc(editor).get_location_from_index(target_span[0])[0] + 1
+                    label = insight.alias or site.text[a_start:a_end]
+                    self.ide._set_status(f"Jumped to alias {label} definition (Ln {line_no}).")
+                    return True
+                if not self._can_open(insight):
+                    editor.dismiss_feedback_hover()
+                    label = insight.alias or site.text[a_start:a_end]
+                    self.ide._set_status(f"Already at alias {label} definition.")
+                    return True
         if insight is not None and self._can_open(insight):
             editor.dismiss_feedback_hover()
             self._navigate_hover(insight)

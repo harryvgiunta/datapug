@@ -21,6 +21,7 @@ from textual.widgets import Button, OptionList, Select, Static
 from textual.widgets.option_list import Option, OptionDoesNotExist
 
 from datapug.dbt_run import DBT_STARTUP_MESSAGES
+from datapug.dbt_run_status import is_failed_node_status
 from datapug.run_history import RunNode, RunRecord
 
 if TYPE_CHECKING:
@@ -70,6 +71,15 @@ def _node_stats(node: RunNode) -> str:
     return f'Rows: {rows} · Time: {duration}'
 
 
+def _is_failed_test(node: RunNode) -> bool:
+    return node.unique_id.startswith(('test.', 'unit_test.')) and is_failed_node_status(node.status)
+
+
+def _is_problem_node(node: RunNode) -> bool:
+    word = node.status.casefold()
+    return is_failed_node_status(word) or word in {'warn', 'warning'}
+
+
 class _Row(Option):
     stamps = count(1)
 
@@ -86,10 +96,19 @@ class _Nodes(OptionList):
     FIX_STYLE = Style(bold=True, underline=True, meta={'run_fix': True})
     BINDINGS = [Binding('shift+f', 'request_fix', 'AI fix')]
 
-    def __init__(self, activate: Callable[[RunNode], None], fix: Callable[[RunNode], None]) -> None:
+    def __init__(
+        self,
+        activate: Callable[[RunNode], None],
+        fix: Callable[[RunNode], None],
+        *,
+        ctrl_activate: Callable[[RunNode], None] | None = None,
+        inspect_problem: Callable[[RunNode], None] | None = None,
+    ) -> None:
         super().__init__(id='runs-nodes', markup=False, compact=True)
         self._activate = activate
         self._fix = fix
+        self._ctrl_activate = ctrl_activate
+        self._inspect_problem = inspect_problem
         self._pressed_stamp: int | None = None
         self._pressed_fix = False
 
@@ -137,7 +156,12 @@ class _Nodes(OptionList):
             if self._pressed_fix and row.fixable and event.style.meta.get('run_fix'):
                 self._fix(row.node)
             elif event.ctrl:
-                self.action_select()
+                if self._ctrl_activate is not None:
+                    self._ctrl_activate(row.node)
+                else:
+                    self.action_select()
+            elif self._inspect_problem is not None:
+                self._inspect_problem(row.node)
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         row = self._hit(event)
@@ -153,8 +177,15 @@ class _Nodes(OptionList):
             details.append(location)
         if node.reason:
             details.append(node.reason)
-        if location and node.revision:
-            details.append('Ctrl+click or Enter to open')
+        if _is_failed_test(node):
+            details.append('Click to view error · Ctrl+click to open test query')
+            if location and node.revision:
+                details.append('Enter to open definition')
+        else:
+            if _is_problem_node(node):
+                details.append('Click to view error')
+            if location and node.revision:
+                details.append('Ctrl+click or Enter to open')
         if row.fixable:
             details.append('Click [FIX] or press Shift+F for AI fix')
         tip = Content('\n'.join(details))
@@ -184,6 +215,23 @@ class RunsPanel(Vertical):
     RunsPanel #runs-nodes > .option-list--option { padding: 0 1; }
     RunsPanel #runs-nodes > .option-list--option-highlighted { background: $primary 16%; color: $text; }
     RunsPanel #runs-nodes:focus > .option-list--option-highlighted { background: $primary 32%; }
+    RunsPanel #runs-error-detail {
+        display: none; height: auto; max-height: 7;
+        border-top: solid $error; background: $background; padding: 0 1;
+    }
+    RunsPanel #runs-error-detail.warn-detail { border-top: solid $warning; }
+    RunsPanel #runs-error-header { height: 1; }
+    RunsPanel #runs-error-title {
+        width: 1fr; text-style: bold; color: $error;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
+    RunsPanel #runs-error-detail.warn-detail #runs-error-title { color: $warning; }
+    RunsPanel #runs-error-header Button {
+        width: auto; min-width: 3; height: 1; padding: 0 1; margin-left: 1; border: none;
+    }
+    RunsPanel #runs-error-close { width: 3; padding: 0; color: $text-muted; }
+    RunsPanel #runs-error-scroll { height: auto; max-height: 5; scrollbar-size-vertical: 1; }
+    RunsPanel #runs-error-text { height: auto; color: $text; }
     RunsPanel #runs-footer { dock: bottom; height: auto; background: $panel; }
     RunsPanel #runs-fix-all { height: 1; width: 1fr; min-width: 1; padding: 0 1; border: none; display: none; }
     RunsPanel #runs-actions { height: 1; background: $panel; }
@@ -206,6 +254,8 @@ class RunsPanel(Vertical):
         self._history_entries: tuple[tuple[str, str], ...] = ()
         self._config: Widget | None = None
         self._config_pending = False
+        self._error_node: RunNode | None = None
+        self._error_raw = ''
 
     def compose(self) -> ComposeResult:
         with Vertical(id='runs-view'):
@@ -215,7 +265,20 @@ class RunsPanel(Vertical):
             yield Static('', id='runs-startup', markup=False)
             with VerticalScroll(id='runs-messages'):
                 yield Static('', id='runs-message-text', markup=False)
-            yield _Nodes(self._activate, self._fix_node)
+            yield _Nodes(
+                self._activate,
+                self._fix_node,
+                ctrl_activate=self._ctrl_activate,
+                inspect_problem=self._inspect_problem,
+            )
+            with Vertical(id='runs-error-detail'):
+                with Horizontal(id='runs-error-header'):
+                    yield Static('', id='runs-error-title', markup=False)
+                    yield Button('Query', id='runs-error-query', compact=True, tooltip='Open the SQL query this test ran')
+                    yield Button('Copy', id='runs-error-copy', compact=True, tooltip='Copy error details')
+                    yield Button('×', id='runs-error-close', compact=True, tooltip='Hide error details')
+                with VerticalScroll(id='runs-error-scroll'):
+                    yield Static('', id='runs-error-text', markup=False)
             with Vertical(id='runs-footer'):
                 yield Button('FIX ALL FAILURES', id='runs-fix-all', variant='error', compact=True,
                              tooltip='Ask AI to fix all failures in this run')
@@ -355,6 +418,7 @@ class RunsPanel(Vertical):
         if changed:
             listing.clear_options()
             listing.tooltip = None
+            self._hide_error_detail()
         metrics.display = record is not None
         interval = 1.0 if record and record.finished is None else None
         if self.auto_refresh != interval:
@@ -450,6 +514,109 @@ class RunsPanel(Vertical):
         record = self._records.get(self._selected or '')
         if record and record.nodes.get(node.unique_id) == node and node.revision and _location(node):
             self.ide._open_run_node(record, node)
+
+    def _ctrl_activate(self, node: RunNode) -> None:
+        record = self._records.get(self._selected or '')
+        if record is None or record.nodes.get(node.unique_id) != node:
+            return
+        if _is_failed_test(node):
+            open_query = getattr(self.ide, '_open_failed_test_query', None)
+            if callable(open_query):
+                open_query(record, node)
+                return
+        self._activate(node)
+
+    def _hide_error_detail(self) -> None:
+        self._error_node = None
+        self._error_raw = ''
+        if self.is_mounted:
+            self.query_one('#runs-error-detail', Vertical).display = False
+
+    def _show_error_detail(
+        self,
+        title: str,
+        body: str,
+        *,
+        warn: bool = False,
+        node: RunNode | None = None,
+        show_query: bool = False,
+    ) -> None:
+        box = self.query_one('#runs-error-detail', Vertical)
+        box.set_class(warn, 'warn-detail')
+        self.query_one('#runs-error-title', Static).update(title)
+        self.query_one('#runs-error-text', Static).update(body)
+        self.query_one('#runs-error-query', Button).display = show_query
+        self._error_node = node
+        self._error_raw = body
+        box.display = True
+        self.query_one('#runs-error-scroll', VerticalScroll).scroll_home(animate=False)
+
+    def _inspect_problem(self, node: RunNode) -> None:
+        record = self._records.get(self._selected or '')
+        if record is None or record.nodes.get(node.unique_id) != node or not _is_problem_node(node):
+            self._hide_error_detail()
+            return
+        getter = getattr(self.ide.runs, 'node_error_detail', None)
+        raw = getter(record.id, node.unique_id) if callable(getter) else node.reason
+        lines: list[str] = []
+        if location := _location(node):
+            lines.append(f'Location: {location}')
+        if raw:
+            lines.append(raw)
+        if node.reason and node.reason.strip() != (raw or '').strip():
+            lines.append(f'Summary: {node.reason}')
+        if not lines:
+            lines.append(f'{node.status.capitalize()}: {node.unique_id}')
+        failed_test = _is_failed_test(node)
+        if failed_test:
+            lines.append('Ctrl+click to open executed test query · Enter to open definition')
+        warn = node.status.casefold() in {'warn', 'warning'}
+        self._show_error_detail(
+            f'{node.status.capitalize()} · {_name(node.unique_id)}',
+            '\n'.join(lines),
+            warn=warn,
+            node=node,
+            show_query=failed_test and callable(getattr(self.ide, '_open_failed_test_query', None)),
+        )
+
+    @on(events.Click, '#runs-message-text')
+    @on(events.Click, '#runs-messages')
+    def _inspect_run_message(self, event: events.Click) -> None:
+        if event.button != 1 or event.ctrl:
+            return
+        record = self._records.get(self._selected or '')
+        if record is None or record.status == 'running':
+            return
+        getter = getattr(self.ide.runs, 'run_error_detail', None)
+        detail = getter(record.id) if callable(getter) else '\n'.join(
+            m for m in record.messages if m not in DBT_STARTUP_MESSAGES
+        )
+        if detail and (record.status == 'failed' or record.exit_code not in (None, 0)):
+            event.stop()
+            self._show_error_detail(f'Run error · {record.label}', detail, warn=False, node=None, show_query=False)
+
+    @on(Button.Pressed, '#runs-error-close')
+    def _close_error_detail(self, event: Button.Pressed) -> None:
+        event.stop()
+        self._hide_error_detail()
+
+    @on(Button.Pressed, '#runs-error-copy')
+    def _copy_error_detail(self, event: Button.Pressed) -> None:
+        event.stop()
+        if self._error_raw:
+            self.app.copy_to_clipboard(self._error_raw)
+            set_status = getattr(self.ide, '_set_status', None)
+            if callable(set_status):
+                set_status('Copied dbt run error to clipboard.')
+
+    @on(Button.Pressed, '#runs-error-query')
+    def _open_error_query(self, event: Button.Pressed) -> None:
+        event.stop()
+        record = self._records.get(self._selected or '')
+        if record is not None and self._error_node is not None:
+            open_query = getattr(self.ide, '_open_failed_test_query', None)
+            if callable(open_query):
+                open_query(record, self._error_node)
 
     def _fix_node(self, node: RunNode) -> None:
         record = self._records.get(self._selected or '')

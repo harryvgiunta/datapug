@@ -173,7 +173,29 @@ class RelationHover(VerticalScroll):
         else:
             return False
         body = Text()
+        if insight is not None and insight.alias and insight.alias_definition is not None:
+            document = self.editor._doc()
+            a_start, a_end = insight.alias_definition
+            if 0 <= a_start < a_end <= len(self.editor.text):
+                alias_row = document.get_location_from_index(a_start)[0] + 1
+                rel_start, rel_end = insight.alias_relation or insight.alias_definition
+                if 0 <= rel_start < rel_end <= len(self.editor.text):
+                    snippet = ' '.join(document.get_text_range(
+                        document.get_location_from_index(rel_start),
+                        document.get_location_from_index(min(rel_end, rel_start + 160)),
+                    ).split())
+                    if len(snippet) > 100:
+                        snippet = snippet[:99] + '…'
+                else:
+                    snippet = insight.alias
+                heading = 'Alias' if insight.definition is not None else 'From'
+                body.append(f'{heading} (line {alias_row})', style='bold')
+                body.append(f'\n{snippet}')
+                if (insight.start, insight.end) != insight.alias_definition:
+                    body.append('\nCtrl+click to jump to alias definition', style='dim')
         if insight is not None and insight.definition is not None:
+            if body:
+                body.append('\n\n')
             start, end = insight.definition
             document = self.editor._doc()
             sql = document.get_text_range(document.get_location_from_index(start),
@@ -304,6 +326,7 @@ class QueryTextArea(DraftTextArea):
         self.selection_revision = 0
         self._syntax_revision = 0
         self._highlighted_parentheses: tuple[Location, Location] | None = None
+        self._highlighted_alias_spans: tuple[tuple[int, int, int], ...] = ()
         self._defer_cursor_scroll = False
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
@@ -863,7 +886,12 @@ class QueryTextArea(DraftTextArea):
             field_end = stop
             if end[1] and self.document[end[0]][end[1] - 1] in ',;':
                 field_end -= 1
-            return self._insight_at(offset, stop, field_end=field_end)
+            insight = self._insight_at(offset, stop, field_end=field_end)
+            if insight is None and stop - offset > 1 and end[1] and self.document[end[0]][end[1] - 1] == '.':
+                candidate = self._insight_at(offset, stop - 1, field_end=stop - 1)
+                if candidate is not None and candidate.alias:
+                    return candidate
+            return insight
         for point in self._caret_points(offset):
             if (insight := self._insight_at(point, point)) is not None:
                 return insight
@@ -957,6 +985,46 @@ class QueryTextArea(DraftTextArea):
         partner = self._parenthesis_pairs.get(location)
         return (min(location, partner), max(location, partner)) if partner is not None else None
 
+    def alias_origin_summary(self) -> str:
+        """Compact one-line origin readout for an alias at the selection or caret."""
+        if self.file_format != "sql" or self._dbt_feedback_revision != self._syntax_revision or not self._dbt_insights:
+            return ""
+        insight = self.relation_insight()
+        if insight is None or insight.alias_definition is None:
+            return ""
+        a_start, a_end = insight.alias_definition
+        if not (0 <= a_start < a_end <= len(self.text)):
+            return ""
+        alias_row = self._doc().get_location_from_index(a_start)[0] + 1
+        if insight.alias:
+            return f"{insight.title} (Ln {alias_row})"
+        if insight.column_reference_start is not None:
+            return f"{insight.title} ← Output alias (Ln {alias_row})"
+        return ""
+
+    def _selected_alias_spans(self) -> tuple[tuple[int, int, int], ...]:
+        if (self.file_format != "sql" or not self._has_cursor
+                or self._dbt_feedback_revision != self._syntax_revision or not self._dbt_insights):
+            return ()
+        insight = self.relation_insight()
+        if insight is None or not insight.alias or insight.alias_definition is None:
+            return ()
+        target = insight.alias_definition
+        spans: list[tuple[int, int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for item in self._dbt_insights:
+            if item.alias_definition != target:
+                continue
+            key = (item.start, item.end)
+            if key in seen:
+                continue
+            seen.add(key)
+            s_row, s_col = self.dbt_diagnostic_location(item.start)
+            e_row, e_col = self.dbt_diagnostic_location(item.end)
+            if s_row == e_row and s_col < e_col:
+                spans.append((s_row, s_col, e_col))
+        return tuple(spans) if len(spans) >= 2 else ()
+
     def _vertical_target(self, target: Location, delta: int) -> Location:
         wrapped = self._folded
         if not wrapped.folded or all(not row < target[0] < self._sections()[row].stop for row in self._collapsed):
@@ -981,9 +1049,11 @@ class QueryTextArea(DraftTextArea):
 
     def render_line(self, y: int) -> Strip:
         pair = self._selected_parentheses()
-        if pair != self._highlighted_parentheses:
+        aliases = self._selected_alias_spans()
+        if pair != self._highlighted_parentheses or aliases != self._highlighted_alias_spans:
             self._highlighted_parentheses = pair
-            self._line_cache.clear()  # The partner may be on another wrapped or folded row.
+            self._highlighted_alias_spans = aliases
+            self._line_cache.clear()  # Partners may be on another wrapped or folded row.
         # TextArea's empty-document placeholder otherwise masks projected rows.
         if ((self._pending_patch or self._inline_diff) and self.placeholder
                 and self.document.line_count == 1 and not self.document[0]):
@@ -1221,7 +1291,7 @@ class QueryTextArea(DraftTextArea):
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
         "query--table", "query--error", "query--warning", "query--datatype", "query--added", "query--removed",
-        "query--run-error", "query--failed-statement",
+        "query--run-error", "query--failed-statement", "query--alias-match",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -1244,6 +1314,7 @@ class QueryTextArea(DraftTextArea):
         & .query--warning { background: $warning-muted; color: $text-warning; text-style: underline; }
         & .text-area--selection { color: auto; }
         & .text-area--matching-bracket { color: $text-accent; background: $accent 20%; text-style: bold underline; }
+        & .query--alias-match { background: $primary 18%; text-style: underline; }
         & .query--added { color: $success; }
         & .query--removed { color: $text-error; }
     }
@@ -1318,6 +1389,11 @@ class QueryTextArea(DraftTextArea):
             for row, column in pair:
                 if row == line_index:
                     line.stylize(style, column, column + 1)
+        if self._highlighted_alias_spans:
+            style = self.get_component_rich_style("query--alias-match", partial=True)
+            for row, start_col, end_col in self._highlighted_alias_spans:
+                if row == line_index:
+                    line.stylize(style, start_col, end_col)
         return line
 
     def _ensure_sql_syntax(self) -> None:

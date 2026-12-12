@@ -218,6 +218,11 @@ async def test_postgres_wizard_ref_failure_investigation_and_rebuild(tmp_path, d
         await pilot.press("escape")
         assert app.screen is app.screen_stack[0] and app.runs_panel.is_on_screen
         await click_run_node(app, pilot, TEST_ID, control=True)
+        await pilot.pause()
+        assert app._dbt_file is None and "workflow_row_count" in editor.text
+        await click_run_node(app, pilot, TEST_ID)
+        app.runs_panel.query_one("#runs-nodes").focus()
+        await pilot.press("enter")
         assert editor.text == (root / "tests/valid_row_count.sql").read_text("utf-8")
 
         await select(tree, pilot, ("file", MODEL))
