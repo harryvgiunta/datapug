@@ -1194,12 +1194,11 @@ class DataPugApp(App):
         return Text("\n").join((first, second))
 
     def _refresh_pages(self) -> None:
-        try:
-            listing = self.query_one("#pages-list", OptionList)
-        except NoMatches:
-            # A teardown flush (a function draft saved from `on_unmount`) can
-            # reach the explorer after its widgets were already pruned.
+        # Textual stops the app before pruning widgets, but draft timers and
+        # unmount handlers can still save while only part of the header exists.
+        if not self.is_running or not self._workspace_ready:
             return
+        listing = self.query_one("#pages-list", OptionList)
         self.query_one("#page-details", PageDetails).sync()
         search = self.query_one("#page-search", Input).value.casefold().strip()
         pages = [page for page in self.session.workspace["pages"] if page["source"] == self._workspace_key]
