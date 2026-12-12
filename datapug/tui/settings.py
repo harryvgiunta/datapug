@@ -280,7 +280,12 @@ def binding_catalog() -> list[BindingEntry]:
         for spec in raw:
             # make_bindings splits aliases; deduplicating by ID afterwards would
             # silently drop all but the first key from conflict checks and Default.
-            binding = spec if isinstance(spec, Binding) else Binding(*spec)
+            if isinstance(spec, Binding):
+                binding = spec
+            elif len(spec) == 3:
+                binding = Binding(*spec)
+            else:
+                continue  # Two-item bindings have no description.
             if not binding.description:
                 continue
             if binding.id is not None:
