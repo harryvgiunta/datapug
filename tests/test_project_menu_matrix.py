@@ -4,6 +4,7 @@ from textual.widgets import Button, OptionList, Static, TabbedContent, TextArea,
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
+from datapug.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_commands_tui import choose_project_item
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import tree_node
@@ -36,7 +37,7 @@ async def test_project_menu_disables_workspace_commands_but_reads_runs_during_qu
 
 
 @async_test
-async def test_yaml_tree_removal_refuses_root_and_requires_explicit_commit(tmp_path):
+async def test_yaml_sheet_removal_refuses_root_and_requires_explicit_commit(tmp_path):
     root = project(tmp_path)
     original = "# preserve header\nkeep: retained\nremove_me:\n  - first\n  - second\n"
     path = "models/metadata.yml"
@@ -45,16 +46,16 @@ async def test_yaml_tree_removal_refuses_root_and_requires_explicit_commit(tmp_p
     async with app.run_test(size=(140, 50)) as pilot:
         app.open_dbt_file(str(root), path)
         await choose_action(app, pilot, "yaml-toggle")
-        tree = app.query_one("#yaml-tree", Tree)
-        tree.move_cursor(tree.root)
-        tree.focus()
+        sheet = app.query_one(YamlSheet)
+        sheet.select_path(())
+        sheet.focus()
         await pilot.press("delete")
         assert app.query_one("#yaml-remove", Button).disabled and not app.query_one("#yaml-removal").display
-        tree.move_cursor(tree_node(tree.root, ("remove_me",)))
+        sheet.select_path(("remove_me",))
         await pilot.press("delete")
         assert app.query_one("#yaml-keep", Button).has_focus
         await pilot.press("escape")
-        assert tree.has_focus and app.editor.text == file.read_text() == original
+        assert sheet.has_focus and app.editor.text == file.read_text() == original
         await pilot.press("delete")
         assert await pilot.click("#yaml-confirm")
         await choose_action(app, pilot, "yaml-toggle")

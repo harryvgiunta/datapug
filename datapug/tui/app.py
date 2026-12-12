@@ -1568,7 +1568,7 @@ class DataPugApp(App):
         if not self.function_mode and not self._document_identity:
             self.query_one("#tab-new", Button).focus()
         elif self._yaml_form_page is not None and not self.function_mode:
-            self.query_one("#yaml-tree", Tree).focus()
+            self.query_one("#yaml-sheet").focus()
         else:
             self.active_sql_editor().focus()
 
@@ -4439,7 +4439,8 @@ class DataPugApp(App):
         self._yaml_form_page = None
         if opening:
             try:
-                self.query_one(YamlForm).open_document(self.editor.text, Path(link["path"]).name)
+                self.query_one(YamlForm).open_document(self.editor.text, Path(link["path"]).name,
+                                                       row=self.editor.cursor_location[0])
             except YamlFormError as exc:
                 self._set_status(str(exc))
             else:

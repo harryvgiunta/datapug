@@ -25,6 +25,7 @@ from datapug.sql import SchemaContext
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtExplorer, DbtRunScreen
 from datapug.tui.session import Session
+from datapug.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.toolbar_support import assert_empty_editor, choose_action
 
@@ -202,6 +203,66 @@ def test_close_models_returns_to_open_files_then_stops(tmp_path):
     asyncio.run(scenario())
 
 
+def test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard(tmp_path):
+    root = project(tmp_path)
+    path = "models/schema.yml"
+    original = ("# keep\nversion: 2\nmodels:\n- name: other\n  tests: [existing]\n"
+                "- name: orders\n  columns:\n  - name: id\n    tests: [unique]  # legacy\n"
+                "  - name: state\n    data_tests:\n    - accepted_values:\n"
+                "        arguments: {values: [paid, void]}\n  - name: notes\n")
+    put(root, path, original)
+
+    async def scenario():
+        app = DataPugApp(Session(dbt_root=root))
+        async with app.run_test(size=(130, 41)) as pilot:
+            app.open_dbt_file(str(root), path, row=5)
+            await pilot.press("alt+y")
+            sheet = app.query_one(YamlSheet)
+            assert sheet.has_focus and sheet.cursor_row == 1
+            assert [[str(cell) for cell in sheet.get_row_at(i)] for i in range(sheet.row_count)] == [
+                ["other", "—", "existing", ""], ["orders", "—", "—", ""],
+                ["orders", "id", "unique", ""],
+                ["orders", "state", "accepted_values", "{arguments: {values: [paid, void]}}"],
+                ["orders", "notes", "—", ""],
+            ]
+            assert app.editor.text == original
+            await pilot.press("enter", *"non_empty", "enter")
+            assert sheet.has_focus and sheet.test_path == ("models", 1, "data_tests", 0)
+            model_added = app.editor.text
+            assert yaml.safe_load(model_added)["models"][1]["data_tests"] == ["non_empty"]
+            await pilot.press("down", "t", *"not_null", "enter")
+            assert sheet.test_path == ("models", 1, "columns", 0, "tests", 1)
+            assert app.editor.text == model_added.replace("[unique]", "[unique, not_null]")
+            await pilot.press("t", *"unique", "enter")
+            assert app.query_one("#yaml-error").display and app.query_one("#yaml-key").has_focus
+            await pilot.press("escape", "enter", *"another", "enter")
+            assert app.editor.text == model_added.replace("[unique]", "[unique, another]")
+            await pilot.press("delete", "escape")
+            assert "another" in app.editor.text
+            await pilot.press("delete", "y")
+            assert yaml.safe_load(app.editor.text)["models"][1]["columns"][0]["tests"] == ["unique"]
+            await pilot.press("down", "tab", "enter")
+            options = app.query_one("#yaml-value", TextArea)
+            assert options.has_focus and "[paid, void]" in options.text
+            options.load_text("arguments: {values: [returned]}")
+            await pilot.press("enter", "f")
+            assert not sheet.tests and sheet.has_focus
+            await pilot.press("f")
+            assert sheet.tests and sheet.test_path == ("models", 1, "columns", 1, "data_tests", 0)
+            before = app.editor.text
+            assert yaml.safe_load(before)["models"][1]["columns"][1]["data_tests"] == [
+                {"accepted_values": {"arguments": {"values": ["returned"]}}}]
+            await pilot.press("c", *"sku", "enter", "t", *"unique", "enter")
+            after = yaml.safe_load(app.editor.text)
+            assert after["models"][0] == {"name": "other", "tests": ["existing"]}
+            assert after["models"][1]["columns"][-1] == {"name": "sku", "data_tests": ["unique"]}
+            await pilot.press("alt+y", "ctrl+z")
+            assert app.editor.has_focus and yaml.safe_load(app.editor.text)["models"][1]["columns"][-1] == {"name": "sku"}
+            assert not app.session.history
+
+    asyncio.run(scenario())
+
+
 def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(tmp_path):
     root = project(tmp_path)
     original = "# Catalog\r\nsources:\r\n  - name: landing  # keep this\r\n    tables:\r\n      - name: orders\r\n"
@@ -216,7 +277,7 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             page = app._document_identity
             form = app.query_one("#yaml-form")
             assert app.query_one("#view-raw").has_class("selected") and await pilot.click("#view-form")
-            assert form.is_on_screen and app.query_one("#yaml-tree", Tree).has_focus
+            assert form.is_on_screen and app.query_one(YamlSheet).has_focus
             assert app.query_one("#view-form").has_class("selected") and await pilot.click("#view-raw")
             assert not form.is_on_screen and app.editor.has_focus
             assert app.editor.text == original and file.read_bytes() == original.encode()
@@ -225,27 +286,27 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             file.write_bytes(external.encode())
             app.editor.load_text(original.replace("landing", "pending"))
             await pilot.press("alt+y")
-            tree = app.query_one("#yaml-tree", Tree)
-            assert tree.has_focus
+            sheet = app.query_one(YamlSheet)
+            assert sheet.has_focus
 
             tables = ("sources", 0, "tables")
-            tree.move_cursor(tree_node(tree.root, tables))
+            sheet.select_path(tables)
             await pilot.pause()
             await pilot.click("#yaml-add")
             name = app.query_one("#yaml-value", TextArea)
             details = app.query_one("#yaml-table-details", TextArea)
             assert name.has_focus
             await pilot.press(*"customers", "enter")
-            assert name.has_focus and not name.text and tree.cursor_node.data == tables
+            assert name.has_focus and not name.text and sheet.current_path == tables
             await pilot.press(*"returns: US", "tab")
             assert details.has_focus
             details.load_text("description: Refunds\nidentifier: raw_returns\n"
                               "columns: [{name: id, data_type: bigint, data_tests: [unique]}]\n"
                               "config: {tags: [daily]}\ndata_tests: [non_empty]")
             await pilot.press("ctrl+s")
-            assert name.has_focus and not name.text and not details.text and tree.cursor_node.data == tables
+            assert name.has_focus and not name.text and not details.text and sheet.current_path == tables
             await pilot.press(*"discard_me", "escape")
-            assert tree.has_focus and tree.cursor_node.data == tables
+            assert sheet.has_focus and sheet.current_path == tables
             await choose_action(app, pilot, "dbt-close-file")
             assert_empty_editor(app)
             edited = next(p["document"] for p in app.session.workspace["pages"] if p["id"] == page)
@@ -281,9 +342,9 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
             files = await open_home(app, pilot, root)
             await select(files, pilot, ("file", "models/sources.yml"))
             await pilot.press("alt+y")
-            tree = app.query_one("#yaml-tree", Tree)
+            sheet = app.query_one(YamlSheet)
             source = ("sources", 1)
-            tree.move_cursor(tree_node(tree.root, source))
+            sheet.select_path(source)
             await pilot.press("c", *"events", "tab")
             name = app.query_one("#yaml-value", TextArea)
             details = app.query_one("#yaml-table-details", TextArea)
@@ -301,7 +362,7 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
             assert file.read_bytes() == original.encode()
 
             await pilot.click("#yaml-apply")
-            assert tree.cursor_node.data == (*source, "tables") and name.has_focus
+            assert sheet.current_path == (*source, "tables") and name.has_focus
             assert yaml.safe_load(app.editor.text)["sources"] == [
                 {"name": "elsewhere", "tables": [{"name": "events"}]},
                 {"name": "landing", "tables": [{"name": "events", "identifier": "incoming_events"}]}]
@@ -322,13 +383,13 @@ def test_adding_a_column_to_a_legacy_text_table_preserves_its_name_and_undo(tmp_
             files = await open_home(app, pilot, home)
             await select(files, pilot, ("file", "models/sources.yml"))
             await pilot.press("alt+y")
-            tree = app.query_one("#yaml-tree", Tree)
+            sheet = app.query_one(YamlSheet)
             table = ("sources", 0, "tables", 1)
-            tree.move_cursor(tree_node(tree.root, table))
+            sheet.select_path(table)
             await pilot.press("c", *"ignored", "escape")
             assert app.editor.text == original  # Opening or cancelling must not convert anything.
             await pilot.press("c", *"order_id", "enter")
-            assert tree.has_focus and tree.cursor_node.data == (*table, "columns", 0)
+            assert sheet.has_focus and sheet.current_path == (*table, "columns", 0)
             assert yaml.safe_load(app.editor.text)["sources"][0]["tables"] == [
                 "staging", {"name": "orders", "columns": [{"name": "order_id"}]}]
             assert "# warehouse table" in app.editor.text
@@ -350,38 +411,29 @@ def test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace(tmp_p
             files = await open_home(app, pilot, root)
             await select(files, pilot, ("file", "models/sources.yml"))
             await choose_action(app, pilot, "yaml-toggle")
-            tree = app.query_one("#yaml-tree", Tree)
+            sheet = app.query_one(YamlSheet)
             workspace_screen = app.screen
 
-            async def click_node(node, part):
-                region = tree.content_region
-                y = region.y + node.line - tree.scroll_offset.y
-                x = next(x for x in reversed(range(region.x, region.right))
-                         if (meta := app.screen.get_style_at(x, y).meta).get("node") == node.id
-                         and (meta.get("toggle") if part == "arrow" else meta.get("yaml_part") == part))
+            async def click_cell(column):
+                region = sheet.content_region
+                y = region.y + sheet.cursor_row + 1 - sheet.scroll_offset.y
+                x = next(x for x in range(region.x, region.right)
+                         if app.screen.get_style_at(x, y).meta.get("column") == column)
                 await pilot.click(offset=(x, y))
 
-            metadata, sources = tree.root.children
-            assert tree.root.label.plain == "sources.yml" and sources.label.plain == "sources:"
-            assert metadata.is_expanded and sources.is_expanded and sources.children[0].is_expanded
-            await click_node(metadata, "arrow")
-            assert not metadata.is_expanded and tree.has_focus and tree.cursor_node is metadata
-            name = sources.children[0]
-            assert name.label.plain == "- name: landing"
-            schema, tags = name.children  # No duplicate name row beneath the item.
-            assert schema.label.plain == "schema: raw"
-            assert [item.label.plain for item in tags.children] == ["- nightly", "- core"]
-            await click_node(name, "key")
+            sheet.select_path(("sources", 0))
+            await pilot.pause()
+            assert [str(cell) for cell in sheet.get_row_at(sheet.cursor_row)][1:3] == ["name", "landing"]
+            await click_cell(1)
             key = app.query_one("#yaml-key", Input)
             assert app.screen is workspace_screen and key.has_focus and key.value == "name"
             await pilot.press("a", "l", "i", "a", "s")
-            await click_node(name, "value")
+            await click_cell(2)
             value = app.query_one("#yaml-value", TextArea)
             assert value.has_focus and value.text == "landing" and key.value == "alias"
             await pilot.press("r", "a", "w", "enter")
-            assert not tree.root.children[0].is_expanded  # Editing another branch respects this fold.
-            alias = tree_node(tree.root, ("sources", 0, "alias"))
-            await click_node(alias, "value")
+            assert sheet.current_field == ("sources", 0, "alias")
+            await click_cell(2)
             await pilot.press("s", "r", "c")
             await choose_action(app, pilot, "yaml-toggle")  # No Apply click or dialog to dismiss.
             assert app.editor.has_focus and app.editor.text == original.replace("name: landing", "alias: src", 1)

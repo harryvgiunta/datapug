@@ -49,6 +49,7 @@ class YamlFields(Vertical):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._initial: tuple[str | None, str, str] | None = None
+        self._test = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(classes="field-inputs"):
@@ -61,7 +62,7 @@ class YamlFields(Vertical):
             yield self._kind_input
             yield self._scalar
         self._details_label = Static("Optional table details (YAML mapping)", markup=False)
-        self._details = DraftTextArea(placeholder="identifier: raw_orders\ncolumns: [{name: id, data_type: bigint}]",
+        self._details = DraftTextArea(placeholder="{identifier: raw_orders, columns: [{name: id, data_type: bigint}]}",
                                       tab_behavior="focus", compact=True, id="yaml-table-details",
                                       tooltip="Enter inserts a line break; Ctrl+S adds the table; Escape cancels")
         yield self._details_label
@@ -75,19 +76,21 @@ class YamlFields(Vertical):
               has_children: bool, adding: bool, resource: str | None = None) -> None:
         """Show a field and route the very next keystroke to the requested control."""
         self._initial = (key, kind, "" if kind in _NO_VALUE else value)
+        self._test = resource == "Test"
+        self._name_input.placeholder = "Test name" if self._test else "Field name"
         self._name_input.value = key if key is not None else ""
         self._name_input.display = key is not None
         self._kind_input.expanded = False
         self._kind_input.value = kind
         self._kind_input.display = resource is None
         self._kind_input.disabled = has_children or resource is not None
-        self._scalar.placeholder = f"{resource} name" if resource else "Value"
-        self._details.display = self._details_label.display = resource == "Table"
+        self._scalar.placeholder = "Options (optional)" if self._test else f"{resource} name" if resource else "Value"
+        self._details.display = self._details_label.display = adding and resource == "Table"
         self._details.load_text("")
         self._scalar.load_text(self._initial[2])
         self._scalar.display = kind not in _NO_VALUE
         self._resize_scalar()
-        self.query_one("#yaml-apply", Button).label = f"Add {resource}" if resource else "Add" if adding else "Apply"
+        self.query_one("#yaml-apply", Button).label = (f"Add {resource}" if resource else "Add") if adding else "Apply"
         self.show_error("")
         self.display = True
         self.focus_part(part)
@@ -155,8 +158,8 @@ class YamlFields(Vertical):
         self._scalar.styles.height = min(4, self._scalar.document.line_count)
 
     def check_consume_key(self, key: str, character: str | None = None) -> bool:
-        # Keep ancestor tree shortcuts out of the whole row, including its buttons.
-        return key in {"a", "c", "delete", "enter", "shift+enter", "ctrl+s", "escape"}
+        # Keep sheet shortcuts out of the whole edit row, including its buttons.
+        return key in {"a", "c", "t", "f", "delete", "enter", "shift+enter", "ctrl+s", "escape"}
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "submit_text":
@@ -169,6 +172,9 @@ class YamlFields(Vertical):
         return super().check_action(action, parameters)
 
     def action_move_field(self, step: int) -> None:
+        if self._test:
+            self.focus_part("value" if self._name_input.has_focus else "key")
+            return
         if self._details.display:
             # The workspace suppresses pane traversal. Keep Tab inside this pending table.
             fields = (self._scalar, self._details, self.query_one("#yaml-apply", Button),

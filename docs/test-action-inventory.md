@@ -181,8 +181,9 @@ Keys below are defaults, not global promises. A comma within a key expression se
 | [GuidePageName](../datapug/tui/setup_guide.py#L57) | `escape` → `cancel` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
 | [ExampleProject](../datapug/tui/setup_guide.py#L94) | `down,right` → `app.focus_next`; `up,left` → `app.focus_previous`; `escape` → `cancel` | [test_example_picker_cancels_without_changing_workspace](../tests/test_setup_guide_tui.py#L253) |
 | [SetupGuide](../datapug/tui/setup_guide.py#L134) | `down,right` → `app.focus_next`; `up,left` → `app.focus_previous`; `escape` → `skip`; `ctrl+q` → `exit_app` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
-| [YamlFields](../datapug/tui/yaml_fields.py#L27) | `ctrl+s` → `apply`; `enter` → `submit_text`; `shift+enter` → `line_break`; `escape` → `cancel`; `tab` → `move_field(1)`; `shift+tab` → `move_field(-1)` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L340) |
-| [YamlForm](../datapug/tui/yaml_form.py#L53) | `a` → `add_field`; `c` → `add_child`; `delete` → `remove_field`; `escape` → `keep_field` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L340) |
+| [YamlFields](../datapug/tui/yaml_fields.py#L27) | `ctrl+s` → `apply`; `enter` → `submit_text`; `shift+enter` → `line_break`; `escape` → `cancel`; `tab` → `move_field(1)`; `shift+tab` → `move_field(-1)` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L402) |
+| [YamlForm](../datapug/tui/yaml_form.py) | `a` → `add_field`; `t` → `add_test`; `c` → `add_child`; `f` → `switch_sheet`; `delete` → `remove_field`; `y` → `confirm_remove`; `escape` → `keep_field` | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
+| [YamlSheet](../datapug/tui/yaml_sheet.py) | `tab` / `shift+tab` → next / previous cell | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
 
 ## Other keyboard and mouse routes
 
@@ -217,7 +218,7 @@ Selections with data-dependent membership are listed by factory. Highlighting an
 | Settings: workspace | New dbt project, Open & Save Project Home, Path to dbt Profiles, Workspace Default Target Override, dbt Runtime Override, Default sources YAML |
 | Settings: ai | Providers, Endpoint, Model, Default thinking level, Default reasoning effort, Request streaming token usage, API key, Request headers, AI turns/tool rounds, Tool calls per round, Sample records per read, Maximum attempts, Request timeout, Allow Sample Data, Allow Query History in Chat, Allow Schema Refreshes, Test AI Queries, Run read-only test queries, Automatically Apply AI Edits, AI completion while typing, AI usage storage |
 | Settings: general, formatting, keys | General: Default rows returned, Entry screen, Setup guide, Max query timeout, Max query timeout; formatting is the separate profile editor above. Keybindings show effective app/widget keys and record the four editable completion shortcuts. |
-| Live/generated families | Schema/catalog object, column, sampled/distinct value, parameterized function, database relation/alias and history rows; active/archived chats, provider/model choices, diagnostic rows/quick fixes, plan nodes/comparisons, YAML key/value/tree forms, dbt artifact/file/model/test pickers, document pins, result tabs, pagination and run-report nodes. Membership depends on enabled features, source identity, artifacts, permissions and selection; arbitrary row names are not static commands. |
+| Live/generated families | Schema/catalog object, column, sampled/distinct value, parameterized function, database relation/alias and history rows; active/archived chats, provider/model choices, diagnostic rows/quick fixes, plan nodes/comparisons, YAML test and field sheets, dbt artifact/file/model/test pickers, document pins, result tabs, pagination and run-report nodes. Membership depends on enabled features, source identity, artifacts, permissions and selection; arbitrary row names are not static commands. |
 
 ## Buttons, forms, tabs and lists
 
@@ -296,8 +297,8 @@ The following catalog groups control constructors by owning widget. Identifiers 
 | [GuidePageName](../datapug/tui/setup_guide.py#L56) | **Input:** `guide-name-input`; **Button:** `guide-name-save`, `guide-name-cancel` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
 | [ExampleProject](../datapug/tui/setup_guide.py#L90) | **Button:** `example-back`, `example-postgres`, `example-sqlite`; **Checkbox:** `example-dbt` | [test_example_picker_cancels_without_changing_workspace](../tests/test_setup_guide_tui.py#L253) |
 | [SetupGuide](../datapug/tui/setup_guide.py#L131) | **Button:** `guide-exit`, `guide-back`, `guide-next`, `guide-skip`, `f'guide-{action}'`; **Switch:** `guide-dbt-enable` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
-| [YamlFields](../datapug/tui/yaml_fields.py#L18) | **DraftTextArea:** `yaml-table-details`, `yaml-value`; **Input:** `yaml-key`; **Select:** `yaml-kind`; **Button:** `yaml-apply`, `yaml-cancel` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L340) |
-| [YamlForm](../datapug/tui/yaml_form.py#L50) | **YamlFieldTree:** `yaml-tree`; **Button:** `yaml-add`, `yaml-add-child`, `yaml-remove`, `yaml-confirm`, `yaml-keep` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L340) |
+| [YamlFields](../datapug/tui/yaml_fields.py#L18) | **DraftTextArea:** `yaml-table-details`, `yaml-value`; **Input:** `yaml-key`; **Select:** `yaml-kind`; **Button:** `yaml-apply`, `yaml-cancel` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L402) |
+| [YamlForm](../datapug/tui/yaml_form.py) | **YamlSheet:** `yaml-sheet`; **Button:** `yaml-add`, `yaml-add-child`, `yaml-remove`, `yaml-switch`, `yaml-confirm`, `yaml-keep` | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
 
 ## CLI
 

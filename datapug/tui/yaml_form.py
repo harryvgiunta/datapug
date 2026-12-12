@@ -9,11 +9,11 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Button, Static, Tree
+from textual.widgets import Button, DataTable, Static
 
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath
 from .yaml_fields import YamlFields
-from .yaml_tree import YamlFieldTree
+from .yaml_sheet import YamlSheet
 
 
 def _resource(collection: YamlPath) -> str | None:
@@ -22,7 +22,15 @@ def _resource(collection: YamlPath) -> str | None:
             return "Source"
         case ("sources", int(), "tables"):
             return "Table"
-        case ("sources", int(), "tables", int(), "columns"):
+        case ("models",):
+            return "Model"
+        case ("seeds",):
+            return "Seed"
+        case ("snapshots",):
+            return "Snapshot"
+        case ("sources", int(), "tables", int(), "columns") | ("models" | "seeds" | "snapshots", int(), "columns"):
+            return "Column"
+        case ("models", int(), "versions", int(), "columns"):
             return "Column"
     return None
 
@@ -36,6 +44,10 @@ class _FieldEdit:
 
     @property
     def resource(self) -> str | None:
+        if self.operation in {"add_test", "edit_test"}:
+            return "Test"
+        if self.operation == "rename":
+            return _resource(self.path[:-2])
         return _resource(self.path) if self.operation == "append_named" else None
 
     @property
@@ -51,16 +63,21 @@ class YamlForm(Vertical):
     """Browse, edit, and confirm removals without leaving the workspace screen."""
 
     BINDINGS = [Binding("a", "add_field", "Add field or item", show=False),
+                Binding("t", "add_test", "Add test", show=False),
                 Binding("c", "add_child", "Add named resource", show=False),
+                Binding("f", "switch_sheet", "Tests / Fields", show=False),
                 Binding("delete", "remove_field", "Remove field or item", show=False),
+                Binding("y", "confirm_remove", "Confirm removal", show=False),
                 Binding("escape", "keep_field", "Keep field", show=False)]
     DEFAULT_CSS = """
     YamlForm {
         display: none; height: 1fr;
-        #yaml-tree { height: 1fr; }
+        #yaml-sheet { height: 1fr; }
         .yaml-tools { height: 1; }
-        #yaml-tools.narrow { layout: vertical; height: auto; }
-        .yaml-tools Button { width: auto; min-width: 5; margin-right: 1; }
+        .yaml-tools Button { width: auto; min-width: 0; margin-right: 1; padding: 0 1; }
+        #yaml-hint { width: auto; margin-right: 1; color: $text-muted; }
+        #yaml-tools.narrow Button { padding: 0; }
+        #yaml-tools.narrow #yaml-hint { display: none; }
         #yaml-removal { display: none; }
         #yaml-remove-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
     }
@@ -72,6 +89,7 @@ class YamlForm(Vertical):
         self._document: YamlFormDocument | None = None
         self._filename = ""
         self._pending: _FieldEdit | None = None
+        self.sheet = YamlSheet()
 
     @property
     def text(self) -> str:
@@ -82,25 +100,27 @@ class YamlForm(Vertical):
         return self._pending is not None and self._pending.operation != "remove" and self.query_one(YamlFields).dirty
 
     def compose(self) -> ComposeResult:
-        yield YamlFieldTree("Document", id="yaml-tree")
+        yield self.sheet
         yield YamlFields(id="yaml-fields")
         with Horizontal(id="yaml-tools", classes="yaml-tools"):
-            yield Button("Add Field (A)", id="yaml-add", compact=True)
+            yield Button(id="yaml-add", compact=True)
             yield Button(id="yaml-add-child", compact=True)
             yield Button("Remove (Del)", id="yaml-remove", compact=True)
+            yield Button(id="yaml-switch", compact=True)
+            yield Static("Enter edits", id="yaml-hint")
         with Horizontal(id="yaml-removal", classes="yaml-tools"):
             yield Static(id="yaml-remove-label", markup=False)
-            yield Button("Remove", id="yaml-confirm", variant="error", compact=True)
+            yield Button("Remove (Y)", id="yaml-confirm", variant="error", compact=True)
             yield Button("Keep", id="yaml-keep", compact=True)
 
     def on_mount(self) -> None:
-        self.query_one(YamlFieldTree).show_document(self._document, self._filename)
+        self.sheet.show_document(self._document, self._filename)
         self._sync_tools()
 
-    def open_document(self, text: str, filename: str) -> None:
+    def open_document(self, text: str, filename: str, *, row: int = 0) -> None:
         doc = YamlFormDocument(text)
         self._filename = filename
-        self._show_document(doc)
+        self._show_document(doc, selection=doc.path_at_line(row))
 
     def refresh_document(self, text: str) -> None:
         self._show_document(YamlFormDocument(text), keep_location=True)
@@ -109,13 +129,16 @@ class YamlForm(Vertical):
         self._filename = ""
         self._show_document(None)
 
-    def _show_document(self, doc: YamlFormDocument | None, *, keep_location: bool = False) -> None:
+    def _show_document(self, doc: YamlFormDocument | None, *, selection: YamlPath = (),
+                       keep_location: bool = False) -> None:
         self._document = doc
         if self.is_mounted:
             self._close_fields()
-            tree = self.query_one(YamlFieldTree)
-            selection = tree.current_path if keep_location else None
-            tree.show_document(doc, self._filename, selection or (), keep_folds=keep_location)
+            if keep_location:
+                self.sheet.show_document(doc, self._filename, self.sheet.current_path or (),
+                                         tests=self.sheet.tests, column=self.sheet.cursor_column)
+            else:
+                self.sheet.show_document(doc, self._filename, selection)
             self._sync_tools()
 
     def _close_fields(self) -> None:
@@ -125,23 +148,33 @@ class YamlForm(Vertical):
         self.query_one("#yaml-tools").display = True
 
     def on_resize(self, event: events.Resize) -> None:
-        # Stack short, single-line buttons rather than clipping the contextual action.
-        self.query_one("#yaml-tools").set_class(event.size.width < 52, "narrow")
+        self.query_one("#yaml-tools").set_class(event.size.width < 73, "narrow")
 
     def _add_targets(self, path: YamlPath | None) -> tuple[_FieldEdit | None, _FieldEdit | None]:
         """Resolve both toolbar actions from the same row and document snapshot."""
         doc = self._document
         if doc is None or path is None:
             return None, None
+        if self.sheet.tests:
+            owner = self.sheet.current_field
+            assert owner is not None
+            model = owner[:-2] if owner[-2] == "columns" else owner
+            if owner != path:
+                collection = path[:len(owner) + 1]
+            else:
+                keys = doc.children(owner)
+                key = "tests" if (*owner, "tests") in keys and (*owner, "data_tests") not in keys else "data_tests"
+                collection = (*owner, key)
+            return _FieldEdit(doc, collection, "add_test"), _FieldEdit(doc, (*model, "columns"), "append_named")
         kind = doc.kind(path)
         ordinary = _FieldEdit(doc, path, "add") if kind in {"mapping", "list"} else None
-        stem = Path(self._filename).stem.casefold()
-        if stem in {"dbt_project", "profiles", "packages", "dependencies", "package-lock", "selectors"}:
+        if not self.sheet.properties:
             return ordinary, None
         if not path and kind == "mapping":
             keys = doc.children(())
-            if ("sources",) in keys or (not keys and stem == "sources"):
-                return ordinary, _FieldEdit(doc, ("sources",), "append_named")
+            group = "sources" if ("sources",) in keys or Path(self._filename).stem.casefold() == "sources" else "models"
+            if (group,) in keys or not keys:
+                return ordinary, _FieldEdit(doc, (group,), "append_named")
         if _resource(path):
             return _FieldEdit(doc, path, "append_named"), None
 
@@ -160,24 +193,27 @@ class YamlForm(Vertical):
         child = (*owner, "tables" if resource == "Source" else "columns")
         return add_field, _FieldEdit(doc, child, "append_named", promote)
 
-    @on(Tree.NodeHighlighted, "#yaml-tree")
+    @on(DataTable.CellHighlighted, "#yaml-sheet")
     def _sync_tools(self) -> None:
-        path = self.query_one(YamlFieldTree).current_path
+        path = self.sheet.current_path
         primary, contextual = self._add_targets(path)
         add = self.query_one("#yaml-add", Button)
         add.disabled = primary is None
-        add.label = f"Add {primary.subject} (A)" if primary else "Add (A)"
+        add.label = "Add test (T)" if self.sheet.tests else f"Add {primary.subject} (A)" if primary else "Add (A)"
         child = self.query_one("#yaml-add-child", Button)
         child.display = contextual is not None
         if contextual is not None:
             child.label = f"Add {contextual.subject} (C)"
-        self.query_one("#yaml-remove", Button).disabled = not path
+        switch = self.query_one("#yaml-switch", Button)
+        switch.display = self.sheet.has_tests_sheet
+        switch.label = "Fields (F)" if self.sheet.tests else "Tests (F)"
+        self.query_one("#yaml-remove", Button).disabled = not (self.sheet.test_path if self.sheet.tests else path)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "keep_field":
+        if action in {"keep_field", "confirm_remove"}:
             return self._pending is not None and self._pending.operation == "remove"
-        if action in {"add_field", "add_child", "remove_field"}:
-            return self.query_one(YamlFieldTree).has_focus or self.query_one("#yaml-tools").has_focus_within
+        if action in {"add_field", "add_child", "remove_field", "add_test", "switch_sheet"}:
+            return self.sheet.has_focus or self.query_one("#yaml-tools").has_focus_within
         return super().check_action(action, parameters)
 
     def _settle_for(self, path: YamlPath | None) -> YamlPath | None:
@@ -191,16 +227,54 @@ class YamlForm(Vertical):
                 path = (*pending.path[:-1], key, *path[len(pending.path):])
         return path if self.finish_edit(next_selection=path) else None
 
-    @on(YamlFieldTree.Activated)
-    def _activate(self, event: YamlFieldTree.Activated) -> None:
-        if self._document is not event.document:
+    @on(Button.Pressed, "#yaml-switch")
+    def action_switch_sheet(self) -> None:
+        if self.sheet.has_tests_sheet and self.finish_edit():
+            self.sheet.show_document(self._document, self._filename, self.sheet.current_path or (),
+                                     tests=not self.sheet.tests)
+            self._sync_tools()
+            self.sheet.focus()
+
+    @on(DataTable.CellSelected, "#yaml-sheet")
+    def _activate(self, event: DataTable.CellSelected) -> None:
+        # DataTable generates unique row keys. Never apply an event from a previous draft.
+        if (event.cell_key.row_key not in self.sheet.rows or event.coordinate != self.sheet.cursor_coordinate
+                or self._document is None):
             return
-        if self._pending and self._pending.operation == "edit" and self._pending.path == event.path:
-            self.query_one(YamlFields).focus_part(event.part)
+        field = self.sheet.current_field
+        if field is None:
+            return
+        column = event.coordinate.column
+        op = "edit"
+        part = ("value", "key", "value", "kind")[column]
+        if self.sheet.tests:
+            if column < 2:
+                if column == 1 and field[-2] != "columns":
+                    self.action_add_child()
+                    return
+                if column == 0 and field[-2] == "columns":
+                    field = field[:-2]
+                if field[-2] == "versions":
+                    field = field[:-2]
+                field, op, part = (*field, "name"), "rename", "value"
+            elif self.sheet.current_path == field:
+                self.action_add_test()
+                return
+            elif (test := self.sheet.test_path) is None or self._document.test_values(test) is None:
+                self.action_switch_sheet()
+                return
+            else:
+                field, op, part = test, "edit_test", "key" if column == 2 else "value"
+        if self._pending and self._pending.operation == op and self._pending.path == field:
+            self.query_one(YamlFields).focus_part(part)
         else:
-            path = self._settle_for(event.path)
+            path = self._settle_for(field)
             if path is not None and self._document is not None:
-                self._start(_FieldEdit(self._document, path, "edit"), event.part)
+                self._start(_FieldEdit(self._document, path, op), part)
+
+    def action_add_test(self) -> None:
+        if self.sheet.tests:
+            self._start_add(child=False)
 
     @on(Button.Pressed, "#yaml-add")
     def action_add_field(self) -> None:
@@ -211,7 +285,7 @@ class YamlForm(Vertical):
         self._start_add(child=True)
 
     def _start_add(self, *, child: bool) -> None:
-        path = self._settle_for(self.query_one(YamlFieldTree).current_path)
+        path = self._settle_for(self.sheet.current_path)
         primary, contextual = self._add_targets(path)
         target = contextual if child else primary
         if target is not None:
@@ -220,33 +294,38 @@ class YamlForm(Vertical):
     def _start(self, edit: _FieldEdit, part: str) -> None:
         doc, path = edit.document, edit.path
         resource = edit.resource
-        adding = edit.operation != "edit"
+        adding = edit.operation in {"add", "append_named", "add_test"}
+        kind, value = "text", ""
         if adding:
-            key = "" if edit.adds_key else None
+            key = "" if edit.adds_key or resource == "Test" else None
             part = "key" if key is not None else "value"
+        elif edit.operation == "edit_test":
+            values = doc.test_values(path)
+            assert values is not None
+            key, value = values
         else:
-            key = path[-1] if path and isinstance(path[-1], str) else None
+            key = path[-1] if edit.operation == "edit" and path and isinstance(path[-1], str) else None
+            kind, value = doc.kind(path), doc.value(path)
         self._pending = edit
-        self.query_one(YamlFields).begin(key=key, kind="text" if adding else doc.kind(path),
-                                         value="" if adding else doc.value(path), part=part,
+        self.query_one("#yaml-tools").display = not self.sheet.tests
+        self.query_one(YamlFields).begin(key=key, kind=kind, value=value, part=part,
                                          has_children=not adding and bool(doc.children(path)),
                                          adding=adding, resource=resource)
 
     @on(Button.Pressed, "#yaml-remove")
     def action_remove_field(self) -> None:
-        tree = self.query_one(YamlFieldTree)
-        target = tree.current_path
-        if self._pending and self._pending.operation == "edit" and self._pending.path == tree.current_field:
+        target = self.sheet.test_path if self.sheet.tests else self.sheet.current_path
+        if self._pending and self._pending.operation == "edit" and self._pending.path == self.sheet.current_field:
             target = self._pending.path  # Remove the inline field, not its containing list item.
         path = self._settle_for(target)
         if self._document is None or not path:
             return
         self._pending = _FieldEdit(self._document, path, "remove")
-        node = tree.cursor_node
-        node_label = str(node.label) if node is not None else ""
-        subject = (f"field {path[-1]!r}" if isinstance(path[-1], str)
-                   else f"item {node_label.removeprefix('- ')}")
-        self.query_one("#yaml-remove-label", Static).update(f"Remove {subject} and its contents?")
+        label = str(self.sheet.get_row_at(self.sheet.cursor_row)[2])
+        subject = f"field {path[-1]!r}" if isinstance(path[-1], str) else f"item {label}"
+        if self.sheet.tests:
+            subject = f"test {label}"
+        self.query_one("#yaml-remove-label", Static).update(f"Remove {subject}?")
         self.query_one("#yaml-tools").display = False
         self.query_one("#yaml-removal").display = True
         self.query_one("#yaml-keep").focus()
@@ -255,13 +334,16 @@ class YamlForm(Vertical):
     @on(Button.Pressed, "#yaml-keep")
     def action_keep_field(self) -> None:
         self._close_fields()
-        self.query_one(YamlFieldTree).focus()
+        self.sheet.focus()
+
+    def action_confirm_remove(self) -> None:
+        self._submit()
 
     @on(YamlFields.Submitted)
     @on(Button.Pressed, "#yaml-confirm")
     def _submit(self) -> None:
         if self.finish_edit(explicit=True) and self._pending is None:
-            self.query_one(YamlFieldTree).focus()
+            self.sheet.focus()
 
     def on_descendant_blur(self, event: events.DescendantBlur) -> None:
         if self._pending is not None:
@@ -270,7 +352,8 @@ class YamlForm(Vertical):
     def _finish_if_left(self, pending: _FieldEdit) -> None:
         # A transient loss of focus is never a decision about a table draft.
         # Page, mode and field navigation settle it explicitly via finish_edit.
-        if self._pending is pending and pending.resource != "Table" and not self.has_focus_within:
+        if self._pending is pending and not self.has_focus_within and not (
+                pending.operation == "append_named" and pending.resource == "Table"):
             self.finish_edit()
 
     def finish_edit(self, *, explicit: bool = False, next_selection: YamlPath | None = None) -> bool:
@@ -283,7 +366,7 @@ class YamlForm(Vertical):
         if not explicit and (op == "remove" or not fields.dirty):
             self._close_fields()
             return True
-        table_entry = pending.resource == "Table"
+        table_entry = op == "append_named" and pending.resource == "Table"
         if table_entry and not explicit:
             fields.show_error("Add this table or cancel it before leaving.")
             if not fields.has_focus_within:
@@ -299,7 +382,19 @@ class YamlForm(Vertical):
                 # Promotion and append run on private snapshots. Only their combined
                 # result goes through the workspace identity guard and undo stack.
                 working = basis.as_named_mapping(pending.promote) if pending.promote is not None else basis
-                if table_entry:
+                if op in {"add_test", "edit_test"}:
+                    assert key is not None
+                    if op == "edit_test":
+                        assert isinstance(path[-1], int)
+                        after, selected = working.put_test(path[:-1], key, value, index=path[-1])
+                    else:
+                        after, selected = working.put_test(path, key, value)
+                elif op == "rename":
+                    if not value.strip() or value.splitlines() != [value]:
+                        raise YamlFormError("Enter a nonempty, single-line name.")
+                    after = working.change("edit", path, value=value)
+                    selected = self.sheet.current_path or path
+                elif table_entry:
                     after, _ = working.append_table(path, value, fields.table_details)
                     selected = path
                 elif op == "append_named":
@@ -318,13 +413,16 @@ class YamlForm(Vertical):
                 self.query_one("#yaml-remove-label", Static).update(str(exc))
             else:
                 fields.show_error(str(exc))
+                if not fields.has_focus_within:
+                    fields.focus_part("key" if pending.resource == "Test" else "value")
             return False
         if not table_entry or self._document is not basis:
             self._close_fields()
         if self._document is basis and candidate is not basis:
             self._document = candidate
             target = selected if next_selection is None else next_selection
-            self.query_one(YamlFieldTree).show_document(candidate, self._filename, target, keep_folds=True)
+            column = 2 if op in {"append_named", "add_test"} else self.sheet.cursor_column
+            self.sheet.show_document(candidate, self._filename, target, tests=self.sheet.tests, column=column)
             self._sync_tools()
             if table_entry:
                 self._start(_FieldEdit(candidate, path, "append_named"), "value")

@@ -31,12 +31,13 @@ Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file.
 | A reference or model output column | **Shift+F12** (`\dbt-references`) finds statically resolved uses of a `ref()`, `source()`, macro, `doc()` block, or column. On an output column it follows downstream uses. **Enter** opens the selected usage. Dynamic or unresolved calls do not count as references to the enclosing model. |
 | Any linked project file, including `README.md` | Click **[x]** beside the filename, choose **Actions → Close File**, or press **Alt+W** in the editor. Close returns to the most recently used query or file still open in this workspace. If none remain, the editor shows **No files open**. Reopen the draft from **Pages** or the file from **dbt → Files**. |
 
-## Edit YAML and add source tables
+## Edit YAML and add tests
 
-1. Open `sources.yml` or another project `.yml` or `.yaml` file in **dbt → Files**. Choose **View → Raw** or **Form** on the editor toolbar, press **Alt+Y**, or switch via **Actions**. Groups start expanded; list rows show their contents, such as `- name: orders`.
-2. Click a row's name or value to edit it. **Enter** applies, **Esc** cancels, and **Shift+Enter** inserts a line break in a value. Selecting another field or returning to raw text also applies valid edits. Use the disclosure arrow or **Space** to fold a group, **A** to add an entry, or **Delete** to request removal.
-3. To add a source table, select the source and choose **Add Table** (**C**), or select its `tables` list and press **A**. Enter a name and press **Enter** for a name-only table.
-4. For more than a name, tab to **Optional table details** and enter a YAML mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On an existing table, **A** adds a field and **C** adds a named column.
+Open a `.yml` or `.yaml` file in **dbt → Files** and press **Alt+Y** to switch between **Raw** and **Form**. Use the arrow keys or **Tab** and **Shift+Tab** to move between cells. **Enter** edits a cell and applies the change; **Esc** cancels.
+
+- **Tests:** Model properties open with one row per declared test. A dash under **Column** means a model-level test; a dash under **Test** means none is declared. Press **T**, type `not_null` or another test name, and press **Enter**. For a configured test, **Tab** from its name to **Options** and enter a mapping such as `{arguments: {values: [paid, void]}}`. **C** adds a column to the selected model. **Delete** requests removal of just the test; **Y** confirms.
+- **Fields:** Press **F** to switch between tests and all YAML fields. Files without testable resources open directly in Fields. **A** adds a field or list item. **Shift+Enter** inserts a line break in a value. Moving to another field or returning to Raw also applies valid edits.
+- **Source tables:** In Fields, select a source and press **C**, or select its `tables` list and press **A**. Type a table name and press **Enter**, or **Tab** to **Optional table details** and enter a mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On a table, **C** adds a named column.
 
 Switching views without editing doesn't change the YAML. Incomplete YAML, anchors, aliases, custom tags, and other constructs the form can't preserve stay in raw text. Private `profiles.yml` files and generated directories are excluded from the explorer.
 
