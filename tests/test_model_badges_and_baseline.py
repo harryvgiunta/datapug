@@ -436,7 +436,7 @@ async def test_lineage_accept_clears_only_published_model_with_companion_still_s
         assert await pilot.click("#lineage-show-apply")
         await pilot.pause()
         await app.workers.wait_for_complete()
-        assert not mgr.is_locked(orders) and app.pending_edits.lineage_paths() == (revenue,)
+        assert not mgr.is_locked(orders) and set(app.pending_edits.lineage_patches()) == {revenue}
         assert not canvas.model_badges.for_node(keys[orders]).ai_pending
         assert "[AI]" not in _dbt_file_label(app, orders)
         assert "[AI]" not in _schema_label(app, "stg_orders")

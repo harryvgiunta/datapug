@@ -126,17 +126,17 @@ class PendingEdits:
                     and (target == ide.ai_panel.snapshot() or ide._chat_page_current(target)
                          or ide.ai_chats._run_fix_current(chat, ide.ai_panel.snapshot())))
 
-    def lineage_paths(self) -> tuple[str, ...]:
+    def lineage_patches(self) -> dict[str, LinePatch]:
         """Include new dbt files which do not have graph nodes until publication."""
         ide = self.ide
         chat = ide.ai_panel.chat
         if (not ide.lineage.visible or not chat or not chat.target or not chat.proposal
                 or chat.target.dbt_home != ide._dbt_home or not self._available(chat)):
-            return ()
+            return {}
         manager = ide.diff_controller.cached_manager()
         if manager is not None and manager.mode == DiffMode.BRANCH_COMPARE:
-            return ()
-        return tuple(path for path, patch in chat.file_patches().items() if path and patch.hunks)
+            return {}
+        return {path: patch for path, patch in chat.file_patches().items() if path and patch.hunks}
 
     def _open_file(self) -> tuple[AIChat, str | None, LinePatch] | None:
         ide = self.ide
@@ -192,8 +192,8 @@ class PendingEdits:
                     and screen.query_one(QueryTextArea).pending_patch is patch
                     and screen.query_one(FileReviewBar).is_on_screen)
         if ide.lineage.visible and (popup := ide.lineage.code_popup).display:
-            return (chat is ide.ai_panel.chat and path == popup.path and path in self.lineage_paths()
-                    and chat.file_patches().get(path) is patch and popup.viewer.pending_patch is patch
+            return (path is not None and path == popup.path and self.lineage_patches().get(path) is patch
+                    and popup.viewer.pending_patch is patch
                     and ide.lineage.can_apply_shown(patch))
         return (not ide._modal_open() and ide.editor.is_on_screen and ide.editor.pending_patch is patch
                 and self.current == (chat, path, patch) and self._open_file() == self.current)
@@ -241,7 +241,7 @@ class PendingEdits:
             ide._focus_editor()
         else:
             if ide.lineage.visible:
-                if chat is ide.ai_panel.chat and path in self.lineage_paths():
+                if chat is ide.ai_panel.chat and path in self.lineage_patches():
                     ide.lineage.show_file(path)
                 return
             draft = next(d for d in proposal.dbt_drafts if d.path == path)

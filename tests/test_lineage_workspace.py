@@ -1,6 +1,7 @@
 """Lineage editor-tab behavior on a real native source, without executing SQL."""
 from __future__ import annotations
 
+import pytest
 import yaml
 
 from textual.widgets import Button, Collapsible, OptionList, Static
@@ -851,8 +852,9 @@ def _card_label(canvas, key, label):
     return None
 
 
+@pytest.mark.parametrize('card_first', [True, False])
 @async_test
-async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path):
+async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path, card_first):
     from tests.omp_test_support import project_app, script_steps, send_chat
 
     root, sql = lineage_project(tmp_path)
@@ -873,7 +875,7 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         assert chat is not None and chat.proposal, chat.status_text if chat else ''
         await pilot.press('escape', 'alt+l')
         await feedback_ready(app, pilot)
-        # A card opens the exact file, even with another proposal and expanded columns.
+        # Show is still a preview; only an explicit Apply writes the file.
         canvas = app.lineage.canvas
         report = next(k for k, node in canvas.graph.nodes.items() if node.path == companion)
         canvas.focus_node(report)
@@ -883,35 +885,53 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         await pilot.press('c')
         assert report in canvas.effective_expanded
         assert _card_label(canvas, report, '[AI]') is None
-        button = _card_label(canvas, report, '[Apply]')
-        assert button is not None and await pilot.click('#lineage-dag', offset=button)
         popup = app.lineage.code_popup
+        await choose_lineage_action(app, pilot, report, 'show')
         assert popup.is_on_screen and popup.node_key == report and not app._modal_open()
         assert popup.viewer.pending_patch is chat.file_patches()[companion]
         assert popup.query_one('#lineage-show-apply').is_on_screen
-        await pilot.press('escape')
-        await choose_lineage_action(app, pilot, report, 'show')
-        assert popup.viewer.pending_patch is chat.file_patches()[companion]
         assert any('-- pending' in popup.viewer.render_line(y).text for y in range(popup.viewer.size.height))
         await pilot.press('escape')
         assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
 
-        assert await pilot.click('#lineage-apply-ai')
-        menu = app.screen.query_one(OptionList)
-        menu.highlighted = menu.get_option_index(path)
-        await pilot.press('enter')
+        app.pending_edits.open(chat, path)
+        await pilot.pause()
         assert popup.is_on_screen and not app._modal_open() and not (root / path).exists()
         assert popup.viewer.pending_patch is chat.file_patches()[path]
         assert not popup.query_one('#lineage-show-edit').is_on_screen
         assert 'invoices' in app.export_screenshot(simplify=True)
         assert await pilot.click('#lineage-show-copy')
         assert app.clipboard == source and not (root / path).exists()
-        assert await pilot.click('#lineage-show-apply')
+        await pilot.press('escape')
+        if card_first:
+            # The card targets only its own file, even with another proposal waiting.
+            button = _card_label(canvas, report, '[Apply]')
+            assert button is not None and await pilot.click('#lineage-dag', offset=button)
+            await feedback_ready(app, pilot)
+            assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
+            assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
+            assert not (root / path).exists() and set(chat.file_patches()) == {path}
+
+        assert await pilot.click('#lineage-apply-ai')
+        if not card_first:
+            menu = app.screen.query_one(OptionList)
+            menu.highlighted = menu.get_option_index(path)
+            await pilot.press('enter')
+        assert not popup.display and not app._modal_open()
         await feedback_ready(app, pilot)
         assert (root / path).read_text() == source, chat.status_text
-        assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
         assert app.lineage.visible and app.lineage.canvas.view.has_focus
         assert any(r.source == 'landing' and r.name == 'invoices' for r in app.lineage.graph.index.resources.values())
+        assert app._document_identity == page and app.editor.text == sql and not app.session.history
+
+        if not card_first:
+            assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
+            await choose_lineage_action(app, pilot, report, 'show')
+            assert await pilot.click('#lineage-show-apply')
+            await feedback_ready(app, pilot)
+        assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
+        assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
+        assert app.lineage.visible and canvas.view.has_focus and not chat.file_patches()
         assert app._document_identity == page and app.editor.text == sql and not app.session.history
 
 
@@ -956,9 +976,7 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         await pilot.press('c')
         button = _card_label(canvas, key, '[Apply]')
         assert button is not None and await pilot.click('#lineage-dag', offset=button)
-        assert popup.is_on_screen and popup.node_key == key and manager.is_locked(path)
-        assert not app.lineage.diff_popup.display and not app._modal_open()
-        assert await pilot.click('#lineage-show-apply')
+        assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
         await pilot.pause()
         assert not manager.is_locked(path) and manager.is_locked(model)
         assert _card_label(canvas, key, 'Apply') is None and not popup.display

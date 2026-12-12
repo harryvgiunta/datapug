@@ -5,6 +5,7 @@ import pytest
 from textual.widgets import Static
 
 from datapug.dbt_lineage import LineageGraph
+from datapug.line_patch import LinePatch
 from datapug.lineage_positions import LineagePositions
 from datapug.tui.app import DataPugApp
 from datapug.tui.lineage_explore import Neighborhood
@@ -81,7 +82,7 @@ async def test_visual_filters_follow_live_badges_without_changing_execution_sele
             run_context_paths={graph.node(stale).path: ('stale_pass', 'dev', 'build', True)},
             git_node_status={changed: 'modified', impacted: 'impacted'},
         ))
-        canvas.set_pending_files((graph.node(proposed).path,))
+        canvas.set_pending_files({graph.node(proposed).path: LinePatch.between('select 1', 'select 2')})
         await pilot.pause()
         for name, expected in [('failed', failed), ('stale', stale), ('modified', changed),
                                ('impacted', impacted), ('ai', proposed)]:
@@ -91,7 +92,7 @@ async def test_visual_filters_follow_live_badges_without_changing_execution_sele
                 assert await pilot.click('#lineage-filter-clear')
         assert await pilot.click('#lineage-filter-failed')
         assert canvas.visible_keys == {proposed, failed}
-        canvas.set_pending_files(())
+        canvas.set_pending_files({})
         assert canvas.visible_keys == {failed}
         canvas.set_model_badges(WorkspaceModelBadges.empty())
         assert not canvas.visible_keys and not canvas.focused_key

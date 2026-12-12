@@ -91,9 +91,9 @@ Menus, completion, and Find close before the floating editor does. Your draft st
 
 ## Apply AI changes without leaving Lineage
 
-Cards with pending AI edits show **[AI]** when collapsed and **[Apply]** when their columns are expanded. Click **[Apply]**, double-click the card, or choose **Show** to review the edits inline. For a new source without a card, use **Apply AI…** on the graph toolbar and choose the file if prompted.
+Cards with pending AI edits show **[AI]** when collapsed and **[Apply]** when their columns are expanded. Click **[Apply]** to apply the edits to that file immediately. For a new source without a card, use **Apply AI…** on the graph toolbar. If several files are pending, choosing one applies it.
 
-In **Show**, choose **Apply** to write the proposed edits to that file. If the assistant already wrote the file, **Apply** accepts the changes and unlocks it instead. **Escape** leaves the edits pending. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
+To preview first, double-click the card or choose **Show**. From there, choose **Apply** to proceed or **Escape** to leave the edits pending. Applying writes the proposed edits or, if the assistant already wrote the file, accepts the changes and unlocks it. A shared YAML file can contain several source declarations. Other files stay pending, and the graph keeps your current editor page.
 
 ## Follow a column
 

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
 from math import ceil, floor
 import re
 from types import MappingProxyType
+from typing import Self
 
 from rich.cells import cell_len
 from rich.segment import Segment
@@ -26,12 +28,22 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.dbt_lineage import ColumnTrace, GraphSelectionScope, LineageGraph, compact_type, layer_badge
+from datapug.line_patch import LinePatch
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
 from datapug.lineage_positions import LineagePositions
+from datapug.shadow_git import FileDiff
 from .lineage_details import GraphInspector
 from .lineage_explore import FILTERS, Neighborhood, matching_nodes
 from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
+from .pending_edits import ReviewButton
+
+
+class _ApplyAIButton(ReviewButton[dict[str, LinePatch]]):
+    def press(self) -> Self:
+        if self.patch and not self.disabled and self.is_on_screen:
+            self.post_message(LineageCanvas.ApplyRequested(self.patch))
+        return self
 
 
 def _ellipsis(value: str, width: int) -> str:
@@ -342,6 +354,7 @@ class DagView(ScrollView, can_focus=True):
         self._drag_node = ''
         self._dragged = False
         self._click_node = ''
+        self._pressed_apply: LineageCanvas.ApplyRequested | None = None
         self._footer_hits: dict[str, list[tuple[int, int, str]]] = {}
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
@@ -626,6 +639,7 @@ class DagView(ScrollView, can_focus=True):
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button == 1:
+            self._pressed_apply = None
             self.focus()
             if event.ctrl:
                 self._drag = None
@@ -635,6 +649,11 @@ class DagView(ScrollView, can_focus=True):
                 return
             key, _, action = self._hit_detail(event.x, event.y)
             if action:
+                if action == 'apply' and self.canvas.graph:
+                    path = self.canvas.graph.node(key).path
+                    review = self.canvas.file_review(key, path)
+                    if review is not None:
+                        self._pressed_apply = LineageCanvas.ApplyRequested({path: review}, key)
                 self._drag = None
                 self._drag_node = ''
                 self._dragged = False
@@ -667,8 +686,8 @@ class DagView(ScrollView, can_focus=True):
                 verb = 'Collapse' if self.canvas.branch_open(key, action) else 'Explore'
                 self.tooltip = Content(f'{verb} direct {action} dependencies of {node.display_name}')
                 return
-            if action == 'show':
-                self.tooltip = Content(f'Show AI edits and apply changes to {node.path} only')
+            if action == 'apply':
+                self.tooltip = Content(f'Apply AI changes to {node.path} only · Double-click the card to review')
                 return
             if action == 'menu':
                 self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
@@ -747,6 +766,7 @@ class DagView(ScrollView, can_focus=True):
         self._reset_drag()
 
     def on_click(self, event: events.Click) -> None:
+        pressed, self._pressed_apply = self._pressed_apply, None
         if self._dragged:
             self._dragged = False
             self._click_node = ''
@@ -769,7 +789,10 @@ class DagView(ScrollView, can_focus=True):
                 self.canvas.toggle_multi_select(key)
             elif plain_click and action in ('upstream', 'downstream'):
                 self.canvas.toggle_branch(action)
-            elif show or (plain_click and action == 'show'):
+            elif plain_click and action == 'apply':
+                if event.chain == 1 and pressed is not None and pressed.key == key:
+                    self.canvas.post_message(pressed)
+            elif show:
                 self.canvas.post_message(LineageCanvas.ActionRequested(key, 'show'))
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
@@ -1099,7 +1122,7 @@ class DagView(ScrollView, can_focus=True):
                 if show_apply:
                     start = x + (w - button_width) // 2
                     end = start + button_width
-                    footer_action(key, start, footer, apply_label, 'dag-apply', 'show')
+                    footer_action(key, start, footer, apply_label, 'dag-apply', 'apply')
                 else:
                     start = end = x + w // 2
                 if key == focused or self.canvas.neighborhood:
@@ -1338,6 +1361,13 @@ class LineageCanvas(Vertical):
             super().__init__()
             self.key, self.column = key, column
 
+    class ApplyRequested(Message):
+        """Bind a card press or toolbar choice to the exact edits offered."""
+
+        def __init__(self, files: Mapping[str, LinePatch | FileDiff], key: str = '') -> None:
+            super().__init__()
+            self.files, self.key = files, key
+
     class ActionRequested(Message):
         def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None) -> None:
             super().__init__()
@@ -1375,7 +1405,7 @@ class LineageCanvas(Vertical):
         self._selector_matches: list[_ProjectMatch] = []
         self._selector_navigated = False
         self.impact_report: LineageImpactReport | None = None
-        self.pending_files: tuple[str, ...] = ()
+        self.apply_ai = _ApplyAIButton('Apply AI…', id='lineage-apply-ai', variant='success', compact=True)
         self.model_badges: WorkspaceModelBadges = WorkspaceModelBadges.empty()
         self._badges_revision = 0
         self.multi_selected: set[str] = set()
@@ -1388,8 +1418,7 @@ class LineageCanvas(Vertical):
     def compose(self) -> ComposeResult:
         with HorizontalScroll(id='lineage-toolbar'):
             yield _SelectorInput('All', placeholder='+model / source / test / column / All', id='lineage-selector')
-            yield Button('Apply AI…', id='lineage-apply-ai', variant='success', compact=True,
-                         tooltip='Review and apply a proposed dbt file, including new sources')
+            yield self.apply_ai
             for name, label in [('tests', 'Tests'), ('sources', 'Sources✓'),
                                 ('exposures', 'Exposures✓'), ('columns', 'Columns'),
                                 ('fit', 'Fit View'), ('actions', 'Actions'),
@@ -1505,14 +1534,20 @@ class LineageCanvas(Vertical):
             self.view.invalidate()
         self._sync_controls()
 
-    def has_file_review(self, key: str, path: str) -> bool:
-        return bool(path and (path in self.pending_files or
-                              self.impact_report and self.impact_report.ai_file_diff(key, path)))
+    def file_review(self, key: str, path: str) -> LinePatch | FileDiff | None:
+        if self.apply_ai.patch and path in self.apply_ai.patch:
+            return self.apply_ai.patch[path]
+        return self.impact_report.ai_file_diff(key, path) if self.impact_report else None
 
-    def set_pending_files(self, paths: tuple[str, ...]) -> None:
-        if paths != self.pending_files:
-            self.pending_files = paths
-            self.query_one('#lineage-apply-ai').display = bool(paths)
+    def has_file_review(self, key: str, path: str) -> bool:
+        return self.file_review(key, path) is not None
+
+    def set_pending_files(self, files: dict[str, LinePatch]) -> None:
+        if files != self.apply_ai.patch:
+            self.apply_ai.patch = files
+            self.apply_ai.display = bool(files)
+            self.apply_ai.tooltip = (f'Apply AI changes to {next(iter(files))}' if len(files) == 1 else
+                                     'Choose a proposed dbt file to apply')
             self._statuses_changed()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:
@@ -1746,7 +1781,7 @@ class LineageCanvas(Vertical):
             if selected is None:
                 selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
             selected = matching_nodes(self.graph, selected, self.filters, self.model_badges,
-                                      self.impact_report, self.pending_files)
+                                      self.impact_report, self.apply_ai.patch or ())
         traced = {key for key, _ in self.trace.columns} if self.trace else set()
         self.visible_keys = frozenset(selected | self._revealed | traced)
         if self.focused_key not in self.visible_keys:
@@ -2146,7 +2181,7 @@ class LineageCanvas(Vertical):
             event.stop()
             self.action_close()
             return
-        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git', 'scope', 'apply-ai'}:
+        if name in {'compare', 'compare-switch', 'inspect-diff', 'build-selector', 'init-git', 'scope'}:
             event.stop()
             action = 'compare' if name == 'compare-switch' else 'execution-scope' if name == 'scope' else name
             self.post_message(self.ActionRequested(self.focused_key, action))

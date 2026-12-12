@@ -1973,6 +1973,7 @@ class AIChats:
         path: str | None = None,
         patch: LinePatch | None = None,
         hunk: LineHunk | None = None,
+        lineage_key: str | None = None,
     ) -> bool:
         if (
             self.closing
@@ -1989,12 +1990,13 @@ class AIChats:
         self._sync_reconnected_source(chat)
         proposal, target, context = chat.proposal, chat.target, chat.context
         if patch is None:
-            if hunk is not None or path is not None:
+            if hunk is not None or path is not None or lineage_key is not None:
                 return False
         elif (
             automatic
             or chat.file_patches().get(path) is not patch
             or not patch.hunks
+            or (lineage_key is not None and hunk is not None)
             or (hunk is not None and not any(item is hunk for item in patch.hunks))
         ):
             return False
@@ -2007,7 +2009,8 @@ class AIChats:
         if automatic and (chat.saves_function or chat.query_warning):
             return False
         if patch is not None:
-            if chat.source_key != self.session.source_key() or not panel.inline_review_current(chat, path, patch):
+            if (chat.source_key != self.session.source_key()
+                    or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key)):
                 return False
         elif not self._foreground(chat, panel):
             return False
@@ -3101,7 +3104,10 @@ class AIPanel(Vertical):
                 and any(option is event.option for option in event.option_list.options)):
             self.review.open(self.chat, event.option.id)
 
-    def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch) -> bool:
+    def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch, *,
+                              lineage_key: str | None = None) -> bool:
+        if lineage_key is not None:
+            return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch))
         return self.review is not None and self.review.displayed(chat, path, patch)
 
     def apply_file(self, proposal: AIProposal, target: AITarget):

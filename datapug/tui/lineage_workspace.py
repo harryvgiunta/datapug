@@ -976,48 +976,80 @@ class LineageWorkspace:
     def sync_pending_files(self) -> None:
         if not self.visible:
             return
-        paths = self.ide.pending_edits.lineage_paths()
-        self.canvas.set_pending_files(paths)
+        patches = self.ide.pending_edits.lineage_patches()
+        self.canvas.set_pending_files(patches)
         popup = self.code_popup
         review = popup.apply_button.patch
         if isinstance(review, LinePatch):
-            chat = self.ide.ai_panel.chat
-            if popup.path not in paths or not chat or chat.file_patches().get(popup.path) is not review:
+            if patches.get(popup.path) is not review:
                 popup.show_review(None)
         elif review is not None and review != self.ai_file_diff(popup.node_key):
             popup.show_review(None)
 
-    def review_pending_file(self) -> None:
+    def apply_pending_file(self, request: LineageCanvas.ApplyRequested) -> None:
+        ide, files, key = self.ide, request.files, request.key
+
+        def apply(path: str | None) -> None:
+            if path is None or path not in files:
+                return
+            review = files[path]
+            if isinstance(review, FileDiff):
+                if self.can_apply_direct(key, path, review):
+                    ide.diff_controller.handle_bar_action('accept-file', reviewed=review)
+                return
+            chat = ide.ai_panel.chat
+            if not chat or chat.file_patches().get(path) is not review:
+                return
+            prior_status = chat.status_text
+            ok = ide.ai_chats.apply(chat, ide.ai_panel, path=path, patch=review, lineage_key=key)
+            ide.pending_edits.sync()
+            if ok:
+                self.close_show()
+                self.canvas.focus_view()
+            elif chat.status_text != prior_status:
+                ide._set_status(chat.status_text)
+
+        if len(files) == 1:
+            apply(next(iter(files)))
+        elif self._can_apply(key) and files is self.canvas.apply_ai.patch:
+            ide.push_screen(QueryActions([Option(Text(p), id=p) for p in files], self.canvas.apply_ai), apply)
+
+    def _can_apply(self, key: str) -> bool:
         ide = self.ide
-        chat = ide.ai_panel.chat
-        paths = ide.pending_edits.lineage_paths()
-        if not paths or chat is None or ide._modal_open():
-            return
-        proposal = chat.proposal
-
-        def review(selected: str | None) -> None:
-            if (selected in paths and self.visible and self._context == self.context()
-                    and chat is ide.ai_panel.chat and chat.proposal is proposal):
-                ide.pending_edits.open(chat, selected)
-
-        if len(paths) == 1:
-            review(paths[0])
-        else:
-            anchor = self.canvas.query_one('#lineage-apply-ai', Button)
-            ide.push_screen(QueryActions([Option(Text(p), id=p) for p in paths], anchor), review)
-
-    def can_apply_shown(self, review: LinePatch | FileDiff) -> bool:
-        ide, popup = self.ide, self.code_popup
-        if (not self.visible or ide._modal_open() or self.diff_popup.display or self._context != self.context()
-                or (popup.node_key and not self.current) or not popup.viewer.is_on_screen
-                or not popup.apply_button.is_on_screen or popup.apply_button.patch is not review):
-            return False
-        if not self.project_action_allowed():
+        if (not self.visible or ide._modal_open() or self.diff_popup.display
+                or (key and not self.current) or not self.project_action_allowed()):
             return False
         if ide.session.busy or ide.runs.busy:
             ide._set_status('Wait for the current operation to finish before applying AI edits.')
             return False
         return True
+
+    def can_apply_direct(self, key: str, path: str, review: LinePatch | FileDiff) -> bool:
+        if not self._can_apply(key):
+            return False
+        canvas = self.canvas
+        if key:
+            if (canvas.graph is not self.graph or not canvas.view.is_on_screen or key not in canvas.visible_keys
+                    or key not in canvas.effective_expanded or not self.graph or self.graph.node(key).path != path):
+                return False
+        elif not canvas.apply_ai.is_on_screen:
+            return False
+        if canvas.file_review(key, path) is not review:
+            return False
+        if self.graph_edit and not self.ide._finish_yaml_edit():
+            return False
+        current = self._file_for_review(path, key)
+        if current is None:
+            return False
+        if current[2] != review:
+            self.ide._set_status('AI edits changed. Reopen Show to review this file.')
+            return False
+        return True
+
+    def can_apply_shown(self, review: LinePatch | FileDiff) -> bool:
+        popup = self.code_popup
+        return (popup.viewer.is_on_screen and popup.apply_button.is_on_screen
+                and popup.apply_button.patch is review and self._can_apply(popup.node_key))
 
     def accept_shown_file(self, reviewed: FileDiff) -> None:
         if not self.can_apply_shown(reviewed):
@@ -1280,16 +1312,11 @@ class LineageWorkspace:
             return
         self.show_file(node.path, key=key)
 
-    def show_file(self, path: str, *, key: str = '') -> None:
-        """Show a node's authored file or a staged file that may not have a card yet."""
-        chat = self.ide.ai_panel.chat
-        patch = chat.file_patches().get(path) if chat and path in self.ide.pending_edits.lineage_paths() else None
+    def _file_for_review(self, path: str, key: str) -> tuple[str, FileDiff | None, LinePatch | FileDiff | None] | None:
+        """Show and direct Apply must agree on the authored baseline and the eligible edit."""
+        patch = self.ide.pending_edits.lineage_patches().get(path)
         if not key and not patch:
-            return
-        graph = self.graph
-        if not key and graph and self.current:
-            key = next((k for k, n in graph.nodes.items() if n.path == path), '')
-        node = graph.node(key) if graph and key else None
+            return None
         home = self.ide._dbt_home
         mgr = self.ide.diff_controller.active_manager()
         fdiff = mgr.file_diff(path) if mgr is not None else None
@@ -1306,7 +1333,7 @@ class LineageWorkspace:
                 disk = DbtFiles(home).read(path, missing=patch is not None).text
             except (DbtError, OSError) as exc:
                 self.ide._set_status(str(exc) if isinstance(exc, DbtError) else f'Cannot read {path}.')
-                return
+                return None
             if text is None:
                 text = disk
             elif text != disk:
@@ -1314,6 +1341,18 @@ class LineageWorkspace:
                 review = None
         if patch is not None and patch.before != text:
             review = None
+        return text, fdiff, review
+
+    def show_file(self, path: str, *, key: str = '') -> None:
+        """Show a node's authored file or a staged file that may not have a card yet."""
+        contents = self._file_for_review(path, key)
+        if contents is None:
+            return
+        text, fdiff, review = contents
+        graph = self.graph
+        if not key and graph and self.current:
+            key = next((k for k, n in graph.nodes.items() if n.path == path), '')
+        node = graph.node(key) if graph and key else None
         if self.graph_edit:
             if not self.ide._finish_yaml_edit():
                 return
@@ -1393,10 +1432,7 @@ class LineageWorkspace:
         return f'ref({args})'
 
     def perform(self, key: str, action: str) -> None:
-        if action in {'apply-ai', 'compare', 'init-git', 'build-selector'} and not self.project_action_allowed():
-            return
-        if action == 'apply-ai':
-            self.review_pending_file()
+        if action in {'compare', 'init-git', 'build-selector'} and not self.project_action_allowed():
             return
         if action == 'compare':
             self.ide.diff_controller.open_branch_compare()

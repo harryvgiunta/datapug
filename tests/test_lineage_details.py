@@ -7,6 +7,7 @@ from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_lineage import LineageGraph
 from datapug.diff_state import DiffMode
+from datapug.line_patch import LinePatch
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
 from datapug.sql import ColumnDef, SchemaContext, TableDef
 from datapug.tui.lineage_details import GraphInspector
@@ -113,7 +114,7 @@ async def test_cached_evidence_and_context_actions_follow_metadata_without_refoc
             failed_paths={path: 'bad [name]'}, run_context_paths={path: ('fail', 'dev', 'last build', False)},
             source_freshness={('raw', 'orders'): ('warn', 'late import')},
         ))
-        canvas.set_pending_files((path,))
+        canvas.set_pending_files({path: LinePatch.between('select 1', 'select 2')})
         impact = NodeImpact(root, 'stg_orders', 'model', path, NodeDiffStatus.MODIFIED)
         canvas.set_impact_report(LineageImpactReport(
             DiffMode.GIT_DIFF, 'working tree', 'HEAD', '', {root: impact}, (), (), (), {}, {},
@@ -133,7 +134,7 @@ async def test_cached_evidence_and_context_actions_follow_metadata_without_refoc
         assert 'Pending AI' not in text(panel, 'status')
         assert 'FAILED' not in text(panel, 'status')
         canvas.focus_node(root)
-        canvas.set_pending_files(())
+        canvas.set_pending_files({})
         canvas.set_impact_report(None)
         canvas.set_model_badges(WorkspaceModelBadges.empty())
         assert 'Pending AI' not in text(panel, 'status') and 'FAILED' not in text(panel, 'status')

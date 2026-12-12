@@ -5750,6 +5750,11 @@ class DataPugApp(App):
         event.stop()
         self.lineage.select_column(event.key, event.column)
 
+    @on(LineageCanvas.ApplyRequested)
+    def _lineage_apply(self, event: LineageCanvas.ApplyRequested) -> None:
+        event.stop()
+        self.lineage.apply_pending_file(event)
+
     @on(LineageCanvas.ActionRequested)
     def _lineage_action(self, event: LineageCanvas.ActionRequested) -> None:
         event.stop()

@@ -1,6 +1,7 @@
 """Offline presentation rules. Neither a graph lens nor a status filter is a dbt selection."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from datapug.dbt_lineage import LineageGraph
@@ -20,12 +21,11 @@ FILTERS = {
 
 def matching_nodes(graph: LineageGraph, candidates: frozenset[str], filters: set[str],
                    badges: WorkspaceModelBadges, report: LineageImpactReport | None,
-                   pending_files: tuple[str, ...]) -> frozenset[str]:
+                   pending_files: Collection[str]) -> frozenset[str]:
     """Union active chips within the selector. Never infer a direct change from downstream impact."""
     if not filters:
         return candidates
     matches = set()
-    pending = frozenset(pending_files)
     changed = {'added', 'modified', 'renamed'}
     for key in candidates:
         node = graph.node(key)
@@ -41,7 +41,7 @@ def matching_nodes(graph: LineageGraph, candidates: frozenset[str], filters: set
                                           or badge.branch_status in changed)
             or 'impacted' in filters and ((impact and impact.status == NodeDiffStatus.DOWNSTREAM_IMPACTED)
                                           or badge.git_status == 'impacted' or badge.branch_status == 'impacted')
-            or 'ai' in filters and (badge.ai_pending or node.path in pending
+            or 'ai' in filters and (badge.ai_pending or node.path in pending_files
                                     or (direct and report and report.mode == DiffMode.AI_REVIEW))
         ):
             matches.add(key)
