@@ -1093,6 +1093,11 @@ def _workspace_document(value: object) -> dict:
         }
         if isinstance(chat, dict):
             chat.setdefault("closed", False)
+            if "review_digest" in chat:
+                chat_fields.add("review_digest")
+                _text(chat["review_digest"], "chat review digest")
+                if not re.fullmatch(r"[0-9a-f]{64}", chat["review_digest"]):
+                    raise ValueError("invalid saved chat review digest")
             for opt_text, limit in (("omp_session_id", 128), ("provider_override", 128), ("model_override", 256)):
                 if opt_text in chat:
                     chat_fields.add(opt_text)

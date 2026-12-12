@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
 from time import monotonic
@@ -483,6 +484,7 @@ class AIChat:
     provider_override: str = ""
     model_override: str = ""
     omp_session_id: str = ""
+    review_digest: str = ""
     target: AITarget | None = None
     context: OverlayReviewContext | None = None
     proposal: AIProposal | None = None
@@ -608,6 +610,8 @@ class AIChat:
             record["model_override"] = self.model_override
         if self.omp_session_id:
             record["omp_session_id"] = self.omp_session_id
+        if self.review_digest:
+            record["review_digest"] = self.review_digest
         return record
 
     @property
@@ -623,12 +627,17 @@ class AIChats:
         self.session = session
         self._page_current = page_current
         self.chats: dict[str, AIChat] = {}
+        self._reviews_to_restore: dict[tuple[str, bool], list[str]] = {}
         for key, saved in session.load_chats().items():
             chat = AIChat(id=key, **saved)
             if chat.status == "working":
+                chat.review_digest = ""
                 chat.status = "cancelled"
                 chat.status_text = "Interrupted by shutdown; send again to retry. No request was resumed."
                 chat.unread = True
+            elif chat.source_key and (chat.review_digest or self._legacy_file_review(chat)):
+                scope = (chat.source_key, chat._scope[0] == "function")
+                self._reviews_to_restore.setdefault(scope, []).append(key)
             elif chat.status == "idle":
                 chat.status_text = "Conversation restored. Send for a fresh proposal; nothing was applied or run."
             self.chats[key] = chat
@@ -705,9 +714,133 @@ class AIChats:
             overrides["effort"] = chat.effort
         return replace(base, **overrides) if overrides else base
 
+    @staticmethod
+    def _legacy_file_review(chat: AIChat) -> bool:
+        # Older chats had no checkpoint reference. Only an explicit outstanding file
+        # review is recoverable: raw SQL checkpoints lack their original page baseline.
+        return chat.status == "idle" and (
+            " dbt file staged for review." in chat.status_text or " dbt files staged for review." in chat.status_text
+            or chat.status_text.endswith("More changes await review.")
+        )
+
+    def _review_guard(self, chat: AIChat, target: AITarget, context: OverlayReviewContext, proposal: AIProposal) -> str:
+        # Registry IDs and permission counters are process-local. Bind the durable
+        # review to stable identities and public settings, never keys or headers.
+        config = self.effective_config(chat)
+        fn = proposal.function
+        baseline = context._function_baselines.get(proposal.original_name or fn.name) if fn else None
+        state = (
+            chat.id, chat.turns, chat.target_key, context.source.dialect, asdict(replace(target, source_id="")),
+            chat.provider_override or self.session.active_ai_provider, asdict(replace(config, api_key="", headers="")),
+            self.session.ai_execution_mode(context.source_key), self.session.ai_test_queries,
+            self.session.ai_allow_query_execution, self.session.ai_post_hooks, self.session.ai_dbt_hooks_authorized,
+            proposal.kind, proposal.dbt_move._stamp if proposal.dbt_move else None, asdict(baseline) if baseline else None,
+        )
+        return hashlib.sha256(json.dumps(state, ensure_ascii=False).encode()).hexdigest()
+
+    def _checkpoint_review(self, chat: AIChat) -> None:
+        target, context, proposal = chat.target, chat.context, chat.proposal
+        chat.review_digest = ""
+        if (not target or not context or not proposal or chat.validation_error or context.advice_only
+                or not self._provider_current(chat) or proposal.function and proposal.function.name in context.saved_functions):
+            return
+        chat.review_digest = context.overlay.save_checkpoint(review={
+            "page_id": target.identity[1], "run_fix": context.is_run_fix,
+            "accepted": chat._accepted_generation == chat.generation,
+            "guard": self._review_guard(chat, target, context, proposal),
+        })
+        if not chat.review_digest:
+            chat.status_text += " Pending edits could not be saved for restart."
+
+    def restore_reviews(self, panel: AIPanel, current: AITarget) -> bool:
+        """Wait for the source, editor and dbt dialect. Never resume a turn or auto-apply."""
+        if (not self._reviews_to_restore or current.unavailable or not getattr(self.app, "_workspace_ready", True)
+                or current.identity[0] != self.session.source_key()):
+            return False
+        ids = self._reviews_to_restore.pop((current.identity[0], current.parameters is not None), ())
+        for key in ids:
+            chat = self.chats.get(key)
+            if chat is None or chat.target is not None:
+                continue
+            try:
+                if self._restore_review(chat, panel._target_for(chat)):
+                    continue
+            except (DbtError, OSError, ValueError, TypeError, KeyError, RecursionError, client.CredentialEcho):
+                pass
+            chat.review_digest = ""
+            chat.status_text = "Saved edits no longer match this workspace or its settings. Send for a fresh proposal."
+        if ids and hasattr(self.app, "refresh_model_badges"):
+            self.app.refresh_model_badges()
+        return bool(ids)
+
+    def _restore_review(self, chat: AIChat, target: AITarget) -> bool:
+        source_key = chat.source_key
+        if (not source_key or not chat.matches_target(target) or target.unavailable
+                or Path(chat.id).name != chat.id or chat.id == ".."):
+            return False
+        home = target.dbt_home
+        overlay = WorkspaceOverlay(
+            project_root=Path(home) if home else None, dbt_enabled=bool(home),
+            checkpoint_path=self.runtime.overlay_checkpoint_path(source_key, chat.id),
+        )
+        if not overlay.load_checkpoint(expected_digest=chat.review_digest):
+            return False
+        review = overlay.checkpoint_review
+        if chat.review_digest:
+            if not review:
+                return False
+            page_id = review["page_id"]
+        else:
+            if (review is not None or not self._legacy_file_review(chat) or not home or not overlay.staged_files
+                    or overlay.staged_sql is not None or overlay.staged_queries or overlay.staged_function
+                    or any(f.deleted or f.moved_from for f in overlay.staged_files.values())):
+                return False
+            # File-only legacy changes have their own exact before images. Do not
+            # attach them to whichever query happens to be open after restart.
+            page_id = target.identity[1] if target.model_folder is not None else ""
+            if chat.status_text.endswith("More changes await review."):
+                project = DbtFiles(home)
+                for draft in overlay.to_dbt_drafts():
+                    disk = project.read(draft.path, missing=True)
+                    if disk.revision and disk.text == draft.text:
+                        del overlay.staged_files[draft.path]
+        if target.identity[1] != page_id:
+            if not chat.is_workspace_chat or not self._page_current:
+                return False
+            target = self.app._background_chat_target(page_id)
+            if target is None:
+                return False
+        overlay.current_sql, overlay.current_page_id = target.document, page_id
+        context = OverlayReviewContext(
+            session=self.session, source=self.session.source, source_key=source_key, overlay=overlay,
+            parameters=target.parameters, function_name=target.function_name, dbt_home=home, model_folder=target.model_folder,
+            is_run_fix=bool(review and review["run_fix"]),
+            review_files=(lambda: self.app._dbt_draft_reader(home, ai_only=True)) if home else None,
+        )
+        proposal = overlay_to_proposal(overlay, dbt_home=home, function_mode=target.parameters is not None,
+                                       original_function_name=target.function_name or None)
+        if not proposal or review and review["guard"] != self._review_guard(chat, target, context, proposal):
+            return False
+        config = self.effective_config(chat)
+        client.reject_credentials(proposal, client.credential_values(config))
+        if context.validate_replacement(proposal):
+            return False
+        accepted = review["accepted"] if review else chat.status_text.endswith("More changes await review.")
+        chat.target, chat.context, chat.proposal = target, context, proposal
+        chat.execution_mode = cast(ExecutionMode, self.session.ai_execution_mode(source_key))
+        chat.provider_snapshot = (self.session.ai_provider_revision, self.session.ai_execution_permission_revision, config)
+        if accepted:
+            chat._accepted_generation = chat.generation
+        chat.status_text = "Pending edits restored for review. Nothing was applied or run."
+        if not review:
+            self._checkpoint_review(chat)
+        return True
+
     def persist(self, chat: AIChat) -> None:
         if self.chats.get(chat.id) is not chat:
             return
+        if chat.target is not None and (chat.proposal is None or chat.validation_error or not self._provider_current(chat)):
+            chat.review_digest = ""
         if chat.placeholder:
             if (
                 not chat.input
@@ -1321,9 +1454,11 @@ class AIChats:
                 continue
             if chat.worker is not None:
                 self.cancel(chat)
-            if chat.proposal is not None:
+            if chat.proposal is not None or chat.review_digest:
+                chat.review_digest = ""
                 chat.proposal = None
                 chat.status_text = "AI settings or execution mode changed. Send a fresh request before applying."
+                self.persist(chat)
                 self.changed(chat)
         for panel in self.panels():
             panel.target_changed()
@@ -1785,6 +1920,7 @@ class AIChats:
                         if self._foreground(chat, panel) and panel.snapshot() == chat.target:
                             self.apply(chat, panel, automatic=True)
                             break
+                self._checkpoint_review(chat)
                 if context.saved_functions:
                     chat.status_text += "\nSaved functions: " + ", ".join(context.saved_functions)
                 chat.unread = not self.is_read(chat)
@@ -1863,6 +1999,7 @@ class AIChats:
         if not self._provider_current(chat):
             chat.proposal = None
             chat.status_text = "AI settings changed. Send a fresh request before applying a proposal."
+            self.persist(chat)
             self.changed(chat)
             return False
         if automatic and (chat.saves_function or chat.query_warning):
@@ -1997,6 +2134,21 @@ class AIChats:
         )
         if pending:
             chat.status_text += " More changes await review."
+            # The original overlay still contains the full turn. Advance only the
+            # reviewed file's baseline, or drop it once its last hunk is applied.
+            overlay = context.overlay
+            overlay.staged_queries.clear()
+            if path is None:
+                overlay.staged_sql = remaining.after if remaining and remaining.hunks else None
+            elif remaining and remaining.hunks:
+                assert written is not None
+                overlay.staged_files[path] = replace(
+                    overlay.staged_files[path], before_text=written.text, before_revision=written.revision,
+                    before_bom=written.bom, after_text=remaining.after,
+                )
+            else:
+                overlay.staged_files.pop(path)
+            self._checkpoint_review(chat)
         else:
             chat.query_warning = None
             if lost_baseline:
@@ -2725,6 +2877,8 @@ class AIPanel(Vertical):
         if not self._ready:
             return
         current = self.snapshot()
+        if self.manager.restore_reviews(self, current):
+            self._draft_target = None  # Repaint even if only the pending changes changed.
         if current.key == self._target_key and self._draft_target is not None and current != self._draft_target:
             chat = self.chat
             was_stale = chat is not None and chat.target is not None and chat.target != self._draft_target

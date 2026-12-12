@@ -2119,18 +2119,22 @@ class DataPugApp(App):
                 or self._workspace_key != target.identity[0] or self._workspace_key != self.session.source_key()
                 or self._document_identity == target.identity[1] and not self.function_mode):
             return False  # The visible editor is always checked live, never against its last autosave.
+        return target == self._background_chat_target(target.identity[1])
+
+    def _background_chat_target(self, page_id: str) -> AITarget | None:
+        """Reconstruct an inactive request target without opening or changing its page."""
         home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
-        if target.dbt_home != home or (home and self.session.dbt_target_settings(home) != target.dbt_settings):
-            return False
-        if not target.identity[1]:
-            return target.dbt_file is None and target.document == ""
-        page = next((p for p in self.session.workspace["pages"] if p["id"] == target.identity[1]
-                     and p["source"] == self._workspace_key), None)
-        if page is None or page["document"] != target.document:
-            return False
+        page = next((p for p in self.session.workspace["pages"] if p["id"] == page_id
+                     and p["source"] == self._workspace_key), None) if page_id else {}
+        if page is None:
+            return None
         link = page.get("dbt_file")
-        return ((link["project_dir"], link["path"], link["revision"]) if link else None) == target.dbt_file and (
-            bool(link) or page.get("title", "") == target.page_title)
+        return AITarget(
+            (self._workspace_key, page_id), self.session.active_id, page.get("document", ""),
+            dbt_file=(link["project_dir"], link["path"], link["revision"]) if link else None,
+            page_title="" if link else page.get("title", ""), dbt_home=home,
+            dbt_settings=self.session.dbt_target_settings(home) if home else None,
+        )
 
     @on(QueryTextArea.ApplyHunk)
     def _apply_inline_hunk(self, event: QueryTextArea.ApplyHunk) -> None:

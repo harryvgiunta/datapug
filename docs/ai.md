@@ -43,6 +43,8 @@ Missing or incompatible `omp` disables OMP agent chat only—native SQL, dbt run
 3. Review staged changes inline in the editor (`−` removals, `+` additions, hunk-by-hunk **Apply**, file-header **Apply All**, or bundle **Apply**). Applying writes files only—it never executes SQL or dbt unless explicitly authorized.
 4. When Git is unavailable for ShadowGit AI Review, DataPug captures an atomic pre-write **PublicationJournal** before writing host files (refusing publication if rollback capture fails), so AI edits can be rolled back without clobbering later manual user edits.
 
+Reopening a workspace restores pending edits for review, including the remaining changes after a partial **Apply**. Select the original chat to see its proposed files. DataPug checks the original draft, project files and settings before offering **Apply** again. It never auto-applies restored edits or resumes the AI request. **Resume AI Review** separately restores the comparison for changes already written to disk.
+
 ### Structured questions and approvals
 
 When the assistant needs clarification or permission (for example, saving a local function or running a dbt command), DataPug renders the RPC `select`, `input`, `confirm`, or multi-field `form` request natively:

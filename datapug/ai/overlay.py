@@ -75,29 +75,6 @@ class StagedFile:
         target = "" if self.deleted else editor_replacement(self.before_text, self.after_text)
         return LinePatch.between(self.before_text, target)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "path": self.path,
-            "before_text": self.before_text,
-            "before_revision": self.before_revision,
-            "after_text": self.after_text,
-            "deleted": self.deleted,
-            "moved_from": self.moved_from,
-            "before_bom": self.before_bom,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> StagedFile:
-        return cls(
-            path=str(data["path"]),
-            before_text=str(data.get("before_text", "")),
-            before_revision=str(data.get("before_revision", "")),
-            after_text=str(data.get("after_text", "")),
-            deleted=bool(data.get("deleted", False)),
-            moved_from=str(data.get("moved_from", "")),
-            before_bom=bool(data.get("before_bom", False)),
-        )
-
 
 @dataclass(frozen=True)
 class StagedQuery:
@@ -180,6 +157,7 @@ class WorkspaceOverlay:
         self.additional_roots = tuple(p.expanduser().resolve() for p in additional_roots)
         self.allow_raw_csv = allow_raw_csv
         self.checkpoint_path = checkpoint_path
+        self.checkpoint_review: dict[str, Any] | None = None
         self.staged_files: dict[str, StagedFile] = {}
         self.staged_sql: str | None = None
         self.staged_queries: list[StagedQuery] = []
@@ -627,59 +605,86 @@ class WorkspaceOverlay:
                 continue
         return changed
 
-    def save_checkpoint(self) -> None:
+    def save_checkpoint(self, *, review: dict[str, Any] | None = None) -> str:
+        """Only a finalized, credential-checked review gets a durable chat reference."""
         if self.checkpoint_path is None:
-            return
-        payload = {
+            return ""
+        payload: dict[str, Any] = {
             "version": 1,
             "project_root": str(self.project_root) if self.project_root else "",
-            "staged_files": [sf.to_dict() for sf in self.staged_files.values()],
+            "staged_files": [vars(sf) for sf in self.staged_files.values()],
             "staged_sql": self.staged_sql,
-            "staged_queries": [
-                {"title": q.title, "sql": q.sql, "page_id": q.page_id, "description": q.description}
-                for q in self.staged_queries
-            ],
+            "staged_queries": [vars(q) for q in self.staged_queries],
         }
+        if review is not None:
+            payload["review"] = review
+            if fn := self.staged_function_save or self.staged_function:
+                payload["staged_function"] = vars(fn)
         try:
             self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            fd, tmp = tempfile.mkstemp(prefix=".ovl-", suffix=".tmp", dir=str(self.checkpoint_path.parent))
-            try:
-                os.write(fd, data)
-            finally:
-                os.close(fd)
-            os.replace(tmp, self.checkpoint_path)
-        except OSError:
-            pass
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=self.checkpoint_path.parent, prefix=".ovl-", delete_on_close=False) as tmp:
+                tmp.write(data)
+                tmp.close()  # Windows requires a closed source for replacement.
+                os.replace(tmp.name, self.checkpoint_path)
+        except (OSError, UnicodeError):
+            return ""
+        return hashlib.sha256(data).hexdigest() if review is not None else ""
 
-    def load_checkpoint(self) -> bool:
-        if self.checkpoint_path is None or not self.checkpoint_path.is_file():
+    def load_checkpoint(self, *, expected_digest: str = "") -> bool:
+        """Load the whole change set or none of it; never trust saved project paths."""
+        if self.checkpoint_path is None:
             return False
         try:
-            data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw = self.checkpoint_path.read_bytes()
+            if expected_digest and hashlib.sha256(raw).hexdigest() != expected_digest:
+                return False
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("version") != 1:
+                return False
+            if data.get("project_root") != (str(self.project_root) if self.project_root else ""):
+                return False
+            if not isinstance(data["staged_files"], list) or not isinstance(data["staged_queries"], list):
+                return False
+            files = {}
+            for entry in data["staged_files"]:
+                sf = StagedFile(**entry)
+                rel, _ = self._resolve_confined(sf.path, allow_missing=True)
+                if (rel != sf.path or rel in files or type(sf.deleted) is not bool or type(sf.before_bom) is not bool
+                        or not all(isinstance(s, str) for s in (sf.before_text, sf.before_revision, sf.after_text, sf.moved_from))
+                        or sf.moved_from and normalize_overlay_path(sf.moved_from) != sf.moved_from):
+                    return False
+                files[rel] = sf
+            sql = data["staged_sql"]
+            queries = [StagedQuery(**q) for q in data["staged_queries"]]
+            if (sql is not None and not isinstance(sql, str)
+                    or any(not isinstance(v, str) for q in queries for v in vars(q).values())):
+                return False
+            review = data.get("review")
+            if review is not None and (
+                not isinstance(review, dict) or not isinstance(review["page_id"], str)
+                or type(review["run_fix"]) is not bool or type(review["accepted"]) is not bool
+                or not isinstance(review["guard"], str)
+            ):
+                return False
+            function = None
+            if "staged_function" in data:
+                fn = data["staged_function"]
+                if (not isinstance(fn["params"], list) or not isinstance(fn["param_types"], list)
+                        or not all(isinstance(v, str) for v in (
+                            fn["name"], fn["body"], fn["description"], fn["arguments"], *fn["params"], *fn["param_types"],
+                        ))):
+                    return False
+                # A draft is reviewable, never a restored approval to save a function.
+                function = StagedFunctionDraft(
+                    name=fn["name"], params=tuple(fn["params"]), param_types=tuple(fn["param_types"]),
+                    body=fn["body"], description=fn["description"], arguments=fn["arguments"],
+                )
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return False
-        if not isinstance(data, dict) or data.get("version") != 1:
-            return False
-        if self.project_root and data.get("project_root") and Path(data["project_root"]).resolve() != self.project_root:
-            return False
-        self.staged_files.clear()
-        for entry in data.get("staged_files") or []:
-            if isinstance(entry, dict) and "path" in entry:
-                sf = StagedFile.from_dict(entry)
-                self.staged_files[sf.path] = sf
-        sql = data.get("staged_sql")
-        self.staged_sql = sql if isinstance(sql, str) else None
-        self.staged_queries = [
-            StagedQuery(
-                title=str(q.get("title", "")),
-                sql=str(q.get("sql", "")),
-                page_id=str(q.get("page_id", "")),
-                description=str(q.get("description", "")),
-            )
-            for q in (data.get("staged_queries") or [])
-            if isinstance(q, dict) and isinstance(q.get("sql"), str)
-        ]
+        self.staged_files, self.staged_sql, self.staged_queries = files, sql, queries
+        self.staged_function, self.staged_function_save = function, None
+        self.checkpoint_review = review
         return self.has_changes()
 
 

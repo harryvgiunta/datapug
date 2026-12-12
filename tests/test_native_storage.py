@@ -640,6 +640,8 @@ def test_workspace_chat_effort_and_usage_roundtrip(tmp_path):
     ("effort", False),
     ("thinking_level", "high"),
     ("reasoning_effort", "high"),
+    ("review_digest", "not-a-checkpoint"),
+    ("review_digest", False),
 ])
 def test_workspace_rejects_invalid_chat_overrides(tmp_path, field, value):
     store = WorkspaceStore(tmp_path)

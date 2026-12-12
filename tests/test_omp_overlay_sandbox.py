@@ -96,6 +96,14 @@ def test_overlay_confinement_and_draft_precedence(tmp_path: Path) -> None:
     assert len(restored.staged_paths()) == 19
     assert "tests/test_order_03.sql" not in restored.staged_files
 
+    # A checkpoint may have been edited, or its project ignore rules may have changed.
+    payload = json.loads(restored.checkpoint_path.read_bytes())
+    for unsafe in ('../outside.txt', 'models/secret_model.sql', 'profiles.yml'):
+        payload['staged_files'][-1]['path'] = unsafe
+        restored.checkpoint_path.write_text(json.dumps(payload), encoding='utf-8')
+        retry = WorkspaceOverlay(project_root=proj, dbt_enabled=True, checkpoint_path=restored.checkpoint_path)
+        assert not retry.load_checkpoint() and not retry.staged_files
+
     # dbt_enabled=False blocks all project file operations
     disabled = WorkspaceOverlay(project_root=proj, dbt_enabled=False)
     with pytest.raises(OverlayError):

@@ -9,6 +9,7 @@ from textual.widgets import Button, OptionList
 from datapug.ai import client
 from datapug.line_patch import LinePatch
 from datapug.tui.app import DataPugApp
+from datapug.tui.diff_view import OrphanedReviewScreen
 from datapug.tui.pending_edits import FileReviewBar, NewFileReview
 from datapug.tui.session import Session
 from tests.omp_test_support import install_omp, project_app, script_steps, send_chat as send
@@ -188,4 +189,133 @@ def test_new_file_applies_only_from_its_review(tmp_path, monkeypatch):
             assert app._dbt_file and app._dbt_file['path'] == test_path and app.editor.text == check
             assert original.read_text() == 'select 1 as n\n' and chat.proposal is None
             assert not app.query_one(FileReviewBar).display and not app.session.history
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('state', ['pending', 'one-hunk', 'one-file', 'legacy', 'changed', 'corrupt', 'revoked'])
+def test_project_restart_recovers_only_outstanding_review(tmp_path, state):
+    home = project(tmp_path)
+    path = 'models/orders.sql'
+    before = 'select\n    1 as a,\n    2 as b,\n    3 as c\n'
+    partial = before.replace('1 as', '10 as')
+    final = partial.replace('3 as', '30 as')
+    model = put(home, path, before)
+    companion = 'tests/orders_check.sql'
+    check = "select * from {{ ref('orders') }} where a < 0\n"
+    turn = script_steps([
+        ('write_file', {'path': path, 'content': final}),
+        ('write_file', {'path': companion, 'content': check, 'create_only': True}),
+    ])
+
+    async def scenario():
+        app = project_app(tmp_path, home, turn, auto_accept=False)
+        async with app.run_test(size=(158, 64)) as pilot:
+            app.open_dbt_file(str(home), path)
+            await send(app, pilot, 'Update the model and add a test')
+            chat = app.ai_panel.chat
+            assert chat is not None and app.editor.pending_patch
+            checkpoint = app.ai_chats.runtime.overlay_checkpoint_path(app.session.source_key(), chat.id)
+            if state == 'one-hunk':
+                await apply_area(pilot, app.editor, 1)
+            elif state == 'one-file':
+                assert await pilot.click('#apply-file')
+                await pilot.pause()
+
+        session = Session(data_dir=tmp_path / 'app-state', dbt_root=home)
+        session.omp_transport_factory = lambda *a: pytest.fail('Review recovery must not start OMP')
+        session.update_settings(ai_auto_accept=True)
+        if state == 'legacy':
+            # Previous releases persisted the file baselines, but no chat reference or page identity.
+            saved = session.load_chat(chat.id)
+            saved.pop('review_digest')
+            session.save_chat(chat.id, saved)
+            data = json.loads(checkpoint.read_bytes())
+            data.pop('review')
+            checkpoint.write_text(json.dumps(data), encoding='utf-8')
+        elif state == 'changed':
+            model.write_text('select 42\n', encoding='utf-8')
+        elif state == 'corrupt':
+            checkpoint.write_bytes(b'{')
+        elif state == 'revoked':
+            session.set_ai_execution_mode('sandbox')
+
+        resumed = DataPugApp(session)
+        async with resumed.run_test(size=(158, 64)) as pilot:
+            await resumed.workers.wait_for_complete()
+            await pilot.pause()
+            if state in ('one-hunk', 'one-file'):
+                assert isinstance(resumed.screen, OrphanedReviewScreen)
+                assert await pilot.click('#orphan-resume')
+                await pilot.pause()
+            restored = resumed.ai_panel.chat
+            assert restored is not None and restored.id == chat.id and restored.worker is None
+            assert not (home / companion).exists() and not session.history
+            if state in ('changed', 'corrupt', 'revoked'):
+                assert restored.proposal is None and not resumed.editor.pending_patch
+                assert resumed.query_one('#ai-apply', Button).disabled
+                assert model.read_text() == ('select 42\n' if state == 'changed' else before)
+                return
+            expected = {'one-hunk': partial, 'one-file': final}.get(state, before)
+            assert model.read_text() == expected and resumed.editor.text == expected
+            paths = {companion} if state == 'one-file' else {path, companion}
+            assert set(restored.file_patches()) == paths, restored.status_text
+            if state != 'one-file':
+                patch = resumed.editor.pending_patch
+                assert patch is not None and patch.before == expected and patch.after == final
+                assert len(patch.hunks) == (1 if state == 'one-hunk' else 2)
+                assert resumed.query_one(FileReviewBar).is_on_screen
+            await open_review_path(resumed, pilot, companion)
+            assert isinstance(resumed.screen, NewFileReview)
+            assert await pilot.click(resumed.screen.query_one('#apply-file', Button))
+            await pilot.pause()
+            assert (home / companion).read_text() == check, restored.status_text
+            if state != 'one-file':
+                assert await pilot.click('#ai-apply')
+                await pilot.pause()
+            assert model.read_text() == final and restored.proposal is None, restored.status_text
+            assert session.ai_usage()['chat']['accepts'] == 1 and not session.history
+        reopened = DataPugApp(Session(data_dir=tmp_path / 'app-state', dbt_root=home))
+        async with reopened.run_test(size=(158, 64)) as pilot:
+            await reopened.workers.wait_for_complete()
+            await pilot.pause()
+            assert reopened.ai_chats.chats[chat.id].proposal is None
+
+    asyncio.run(scenario())
+
+
+def test_restart_restores_partial_sql_only_on_original_page(tmp_path, parquet_source):
+    before = 'select 1;\n-- unchanged\nselect 2;'
+    after = 'select 10;\n-- unchanged\nselect 20;'
+
+    def new_session():
+        return Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state')
+
+    async def scenario():
+        session = new_session()
+        install_omp(session, script_steps([('stage_sql_page', {'sql': after})]))
+        session.update_settings(ai_auto_accept=False)
+        app = DataPugApp(session)
+        async with app.run_test(size=(150, 58)) as pilot:
+            app.editor.load_text(before)
+            await send(app, pilot, 'Update both queries')
+            page = app._document_identity
+            await apply_area(pilot, app.editor, 1)
+            partial = app.editor.text
+            assert partial == before.replace('1;', '10;')
+            app.action_new_query()
+            app.editor.load_text(partial)  # identical text is not the same target
+            await pilot.pause()
+        resumed = DataPugApp(new_session())
+        async with resumed.run_test(size=(150, 58)) as pilot:
+            await pilot.pause()
+            assert resumed._document_identity != page and not resumed.editor.pending_patch
+            resumed.open_page(page)
+            await pilot.pause()
+            assert resumed.editor.text == partial and resumed.editor.pending_patch is not None
+            assert len(resumed.editor.pending_patch.hunks) == 1
+            assert await pilot.click('#apply-file')
+            await pilot.pause()
+            assert resumed.editor.text == after and not resumed.session.history
+            assert resumed.session.ai_usage()['chat']['accepts'] == 1
+
     asyncio.run(scenario())
