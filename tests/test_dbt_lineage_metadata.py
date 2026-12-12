@@ -152,6 +152,7 @@ def test_manifest_does_not_duplicate_local_tests_or_restore_stale_edges(tmp_path
     put(home, 'models/schema.yml', 'models: [{name: orders, columns: [{name: id, tests: [not_null]}]}]')
     _manifest(home, {
         'model.demo.orders': node('orders', schema='analytics', database='warehouse',
+                                  config={'materialized': 'incremental'},
                                   meta={'layer': 'mart'}, depends_on={'nodes': ['model.demo.old']}),
         'model.demo.old': node('old'),
         'model.demo.deleted': node('deleted'),
@@ -168,6 +169,7 @@ def test_manifest_does_not_duplicate_local_tests_or_restore_stale_edges(tmp_path
     assert not index.upstream[orders.key]
     assert index.resolve('ref', ('deleted',), {}) is None
     assert (orders.layer, orders.schema, orders.database) == ('mart', 'analytics', 'warehouse')
+    assert orders.artifact_materialized == 'incremental'
     assert orders.relation == ''  # Advisory metadata must not alter execution relation binding.
 
 

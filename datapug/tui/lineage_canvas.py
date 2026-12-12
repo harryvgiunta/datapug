@@ -28,6 +28,9 @@ from textual.widgets import Button, Input, OptionList, Static
 from datapug.dbt_lineage import ColumnTrace, GraphSelectionScope, LineageGraph, compact_type, layer_badge
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_layout import Cubic, GraphLayout, NodeBox, layout_graph, route_edge
+from datapug.lineage_positions import LineagePositions
+from .lineage_details import GraphInspector
+from .lineage_explore import FILTERS, Neighborhood, matching_nodes
 from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
 
 
@@ -310,6 +313,10 @@ class DagView(ScrollView, can_focus=True):
         Binding('minus', 'zoom(0.833333333333)', 'Zoom out', show=False, id='lineage_zoom_out'),
         Binding('0', 'reset', 'Reset', id='lineage_zoom_reset'), Binding('f', 'fit', 'Fit', id='lineage_fit'),
         Binding('c', 'columns', 'Columns', id='lineage_columns'), Binding('t', 'trace', 'Trace', id='lineage_trace'),
+        Binding('i', 'inspector', 'Node inspector', id='lineage_inspector'),
+        Binding('z', 'isolate', 'Focus node / back', id='lineage_isolate'),
+        Binding('u', "branch('upstream')", 'Toggle upstream', id='lineage_upstream'),
+        Binding('d', "branch('downstream')", 'Toggle downstream', id='lineage_downstream'),
         Binding('space', 'toggle_select', 'Multi-select', id='lineage_toggle_select'),
         Binding('escape', 'clear_trace', 'Clear trace / close lineage', id='lineage_escape'),
         Binding('slash', 'search', 'Search', id='lineage_search'),
@@ -336,7 +343,7 @@ class DagView(ScrollView, can_focus=True):
         self._drag_node = ''
         self._dragged = False
         self._click_node = ''
-        self._apply_hits: dict[str, tuple[int, int]] = {}
+        self._footer_hits: dict[str, list[tuple[int, int, str]]] = {}
         self.rendered_nodes: tuple[str, ...] = ()
         self.rendered_edges = 0
 
@@ -500,6 +507,7 @@ class DagView(ScrollView, can_focus=True):
                             -1 if vertical > 0 else 0)
             position = (position + vertical) % len(columns)
             canvas.selected_column = columns[position].name
+            canvas.inspector.sync()
             row = (layout.boxes[key].y + position + 1.5 - self.camera_y) * self.zoom
             if not 1 <= row < self.scrollable_content_region.height - 1:
                 self.center_node(key)
@@ -510,6 +518,15 @@ class DagView(ScrollView, can_focus=True):
             if target_key != key and canvas.trace is not None:
                 canvas.clear_trace(center=False)
             canvas.focus_node(target_key)
+
+    def action_inspector(self) -> None:
+        self.canvas.toggle_inspector()
+
+    def action_isolate(self) -> None:
+        self.canvas.toggle_focus()
+
+    def action_branch(self, direction: str) -> None:
+        self.canvas.toggle_branch(direction)
 
     def action_columns(self) -> None:
         self.canvas.toggle_columns()
@@ -524,6 +541,12 @@ class DagView(ScrollView, can_focus=True):
     def action_clear_trace(self) -> None:
         if self.canvas.trace is not None or self.canvas.selected_column:
             self.canvas.clear_trace()
+        elif self.canvas.inspector.display:
+            self.canvas.toggle_inspector()
+        elif self.canvas.neighborhood:
+            self.canvas.toggle_focus()
+        elif self.canvas.filters:
+            self.canvas.toggle_filter('clear')
         else:
             self.canvas.action_close()
 
@@ -564,12 +587,15 @@ class DagView(ScrollView, can_focus=True):
         if not layout or not graph:
             return '', '', ''
         for key in reversed(self.rendered_nodes):
-            box = layout.boxes[key]
+            box = layout.boxes.get(key)
+            if box is None:
+                continue
             left, top, width, height = self._screen_box(box)
             if left <= x < left + width and top <= y < top + height:
-                button = self._apply_hits.get(key)
-                if button and y == button[1] and button[0] <= x < button[0] + len(self._APPLY_ALL):
-                    return key, '', 'apply-ai-file'
+                if y == top + height - 1:
+                    for start, end, action in self._footer_hits.get(key, ()):
+                        if start <= x < end:
+                            return key, '', action
                 if height < 3:
                     if width >= 8 and y == top and left + width - 2 <= x < left + width:
                         return key, '', 'menu'
@@ -593,6 +619,8 @@ class DagView(ScrollView, can_focus=True):
 
     def _reset_drag(self) -> None:
         if self._drag is not None:
+            if self._dragged and self._drag_node:
+                self.canvas.save_positions()
             self._drag = None
             self._drag_node = ''
             self.release_mouse()
@@ -627,7 +655,7 @@ class DagView(ScrollView, can_focus=True):
                     self.canvas.focus_node(self._drag_node, center=False)
                 self._dragged = True
                 if self._drag_node:
-                    self.canvas.move_node(self._drag_node, dx / self.zoom, dy / self.zoom)
+                    self.canvas.move_node(self._drag_node, dx / self.zoom, dy / self.zoom, save=False)
                 else:
                     self.action_pan(-dx, -dy)
                 self._drag = event.screen_x, event.screen_y
@@ -636,6 +664,10 @@ class DagView(ScrollView, can_focus=True):
         key, column, action = self._hit_detail(event.x, event.y)
         if key and self.canvas.graph:
             node = self.canvas.graph.node(key)
+            if action in ('upstream', 'downstream'):
+                verb = 'Collapse' if self.canvas.branch_open(key, action) else 'Explore'
+                self.tooltip = Content(f'{verb} direct {action} dependencies of {node.display_name}')
+                return
             if action == 'apply-ai-file':
                 self.tooltip = Content(f'Review and apply all AI edits to {node.path} only')
                 return
@@ -655,7 +687,7 @@ class DagView(ScrollView, can_focus=True):
             node_badges = self.canvas.model_badges.for_node(
                 key, node_path=node.path, kind=node.kind, name=node.display_name,
             )
-            if node_badges.failed or node_badges.run_status or node_badges.upstream_failed_by:
+            if node_badges.failed or node_badges.run_status or node_badges.upstream_failed_by or node_badges.freshness_status:
                 for tip_line in node_badges.tooltip_lines():
                     if tip_line.startswith(("Last run:", "Upstream failed:", "Source freshness:")):
                         detail += f'\n{tip_line}'
@@ -736,6 +768,8 @@ class DagView(ScrollView, can_focus=True):
                 self.canvas.post_message(LineageCanvas.OpenNode(key, split=False))
             elif event.button == 1 and event.shift:
                 self.canvas.toggle_multi_select(key)
+            elif plain_click and action in ('upstream', 'downstream'):
+                self.canvas.toggle_branch(action)
             elif plain_click and action == 'apply-ai-file':
                 self.canvas.post_message(LineageCanvas.ActionRequested(key, action))
             elif show:
@@ -789,7 +823,7 @@ class DagView(ScrollView, can_focus=True):
         styles = [[base] * width for _ in range(height)]
         layout, graph = self.canvas.graph_layout, self.canvas.graph
         self.rendered_nodes, self.rendered_edges = (), 0
-        self._apply_hits.clear()
+        self._footer_hits.clear()
         if not layout or not graph or not width or not height:
             return [Strip.blank(width, base) for _ in range(height)]
 
@@ -807,6 +841,12 @@ class DagView(ScrollView, can_focus=True):
                         chars[y][x + extra], styles[y][x + extra] = '', style
                 x += cells
                 remaining -= cells
+
+        def footer_action(key: str, left: int, row: int, label: str, component: str, action: str) -> None:
+            end = left + cell_len(label)
+            if 0 <= left and end <= width:
+                text(left, row, label, self.get_component_rich_style(component), end - left)
+                self._footer_hits.setdefault(key, []).append((left, end, action))
 
         dots: dict[tuple[int, int], tuple[int, Style]] = {}
         bits = ((1, 8), (2, 16), (4, 32), (64, 128))
@@ -1053,12 +1093,26 @@ class DagView(ScrollView, can_focus=True):
             footer = y + h - 1
             if h >= 3:
                 text(x, footer, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
-            if (h >= 2 and w >= button_width + 2 and 0 <= footer < height - int(show_deleted)
-                    and (node.path in self.canvas.pending_files or (report and report.ai_file_diff(key, node.path)))):
-                left = x + (w - button_width) // 2
-                if 0 <= left and left + button_width <= width:
-                    text(left, footer, self._APPLY_ALL, self.get_component_rich_style('dag-apply-all'), button_width)
-                    self._apply_hits[key] = left, footer
+            if h >= 2 and 0 <= footer < height - int(show_deleted):
+                start, end = x + 1, x + w - 1
+                if w >= button_width + 2 and (node.path in self.canvas.pending_files
+                                              or (report and report.ai_file_diff(key, node.path))):
+                    start = x + (w - button_width) // 2
+                    end = start + button_width
+                    footer_action(key, start, footer, self._APPLY_ALL, 'dag-apply-all', 'apply-ai-file')
+                else:
+                    start = end = x + w // 2
+                if key == focused or self.canvas.neighborhood:
+                    for direction in ('upstream', 'downstream'):
+                        count = self.canvas.branch_count(key, direction)
+                        if not count:
+                            continue
+                        sign = '−' if self.canvas.branch_open(key, direction) else '+'
+                        token = f'[{sign}{count}]'
+                        if direction == 'upstream' and x + 1 + len(token) <= start:
+                            footer_action(key, x + 1, footer, token, 'dag-pred-edge', direction)
+                        elif direction == 'downstream' and end <= x + w - 1 - len(token):
+                            footer_action(key, x + w - 1 - len(token), footer, token, 'dag-succ-edge', direction)
             if h < 3:
                 head_style = fail_accent or diff_accent or ai_accent or accent
                 if w >= 8:
@@ -1236,6 +1290,11 @@ class LineageCanvas(Vertical):
     #lineage-apply-ai { display: none; }
     #lineage-toolbar Button { width: auto; min-width: 0; margin: 1 1 0 0; }
     #lineage-toolbar #lineage-close { width: 5; min-width: 5; margin: 1 0 0 1; }
+    #lineage-explore { height: 2; overflow-x: auto; scrollbar-size-horizontal: 1; }
+    #lineage-explore Button { width: auto; min-width: 0; height: 1; padding: 0 1; margin-right: 1; }
+    #lineage-explore Button.active { background: $primary; color: auto; text-style: bold; }
+    #lineage-graph-body { width: 1fr; height: 1fr; min-height: 3; }
+    #lineage-graph-body DagView { width: 1fr; min-width: 0; }
     #lineage-selector-results { height: auto; max-height: 8; }
     #lineage-diff-bar {
         display: none;
@@ -1301,6 +1360,10 @@ class LineageCanvas(Vertical):
         self.expanded: set[str] = set()
         self.effective_expanded: frozenset[str] = frozenset()
         self._revealed: set[str] = set()
+        self.filters: set[str] = set()
+        self.neighborhood: Neighborhood | None = None
+        self.position_store: LineagePositions | None = None
+        # Offsets from the graph origin, not a filtered rank's changing auto-layout.
         self._box_offsets: dict[str, tuple[float, float]] = {}
         self._layout_revision = 0
         self.graph_layout: GraphLayout | None = None
@@ -1320,6 +1383,7 @@ class LineageCanvas(Vertical):
         self.execution_scope: GraphSelectionScope | None = None
         self.influence_mode: bool = False
         self.view = DagView(self)
+        self.inspector = GraphInspector(self)
         self.hops = _HopBar(self)
 
     def compose(self) -> ComposeResult:
@@ -1335,6 +1399,17 @@ class LineageCanvas(Vertical):
                 yield Button(label, id='lineage-' + name, compact=True)
             yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
                          tooltip='Close Lineage (Esc / Ctrl+W)')
+        with HorizontalScroll(id='lineage-explore'):
+            yield Button('Inspector', id='lineage-inspect-node', compact=True, tooltip='Toggle node details (I)')
+            yield Button('Focus', id='lineage-focus', compact=True, tooltip='Isolate the focused node or return (Z)')
+            yield Button('Up', id='lineage-upstream', compact=True, tooltip='Toggle upstream dependencies (U)')
+            yield Button('Down', id='lineage-downstream', compact=True, tooltip='Toggle downstream dependents (D)')
+            for name, (label, tip) in FILTERS.items():
+                yield Button(label, id='lineage-filter-' + name, compact=True, tooltip=tip + ' · visual filter only')
+            yield Button('Clear filters', id='lineage-filter-clear', compact=True)
+            yield Button('Clear selection', id='lineage-clear-selection', compact=True)
+            yield Button('Reset layout', id='lineage-reset-layout', compact=True,
+                         tooltip='Restore automatic card positions for this project and source')
         with Horizontal(id='lineage-diff-bar'):
             yield Static('', id='lineage-diff-badge', markup=False)
             yield Button('Inspect Diff', id='lineage-inspect-diff', compact=True,
@@ -1348,7 +1423,9 @@ class LineageCanvas(Vertical):
         yield OptionList(id='lineage-selector-results')
         yield _SearchInput(placeholder='Search sources, models, tests, columns…', id='lineage-search')
         yield OptionList(id='lineage-search-results')
-        yield self.view
+        with Horizontal(id='lineage-graph-body'):
+            yield self.view
+            yield self.inspector
         with Horizontal(id='lineage-hop-controls'):
             yield Button('‹', id='lineage-hop-prev', compact=True, tooltip='Previous actual column edge')
             yield self.hops
@@ -1382,27 +1459,68 @@ class LineageCanvas(Vertical):
                 control.disabled = False
             else:
                 control.disabled = self.graph is None
-        self.query_one('#lineage-actions', Button).disabled = not self.graph or not self.focused_key
+        for name in FILTERS:
+            chip = self.query_one('#lineage-filter-' + name, Button)
+            chip.disabled = self.graph is None
+            chip.set_class(name in self.filters, 'active')
+        self.query_one('#lineage-filter-clear').display = bool(self.filters)
+        self.query_one('#lineage-reset-layout').display = bool(self._box_offsets)
+        self._sync_selection()
         self.query_one('#lineage-hop-controls').display = self.trace is not None
         self._sync_diff_badge()
         self.update_status()
+
+    def _sync_selection(self) -> None:
+        if not self.is_mounted:
+            return
+        key = self.focused_key
+        self.query_one('#lineage-actions', Button).disabled = not key
+        inspect = self.query_one('#lineage-inspect-node', Button)
+        inspect.disabled = not self.graph and not self.inspector.display
+        inspect.set_class(self.inspector.display, 'active')
+        focus = self.query_one('#lineage-focus', Button)
+        focus.label = 'Back' if self.neighborhood else 'Focus'
+        focus.disabled = not key and self.neighborhood is None
+        for direction, label in (('upstream', 'Up'), ('downstream', 'Down')):
+            button = self.query_one('#lineage-' + direction, Button)
+            count = self.branch_count(key, direction)
+            button.disabled = not count
+            sign = '−' if self.branch_open(key, direction) else '+'
+            button.label = f'{label} {sign}{count}' if count else label
+        self.inspector.sync()
+
+    def toggle_inspector(self) -> None:
+        if self.graph or self.inspector.display:
+            self.inspector.display = not self.inspector.display
+            self._sync_selection()
+            self.focus_view()
+            self.call_after_refresh(self.view.center_node, self.focused_key)
+
+    def _statuses_changed(self) -> None:
+        if self.filters and not self.neighborhood and self.graph:
+            previous = self.focused_key
+            self._rebuild()
+            if previous != self.focused_key:
+                self.view.center_node(self.focused_key)
+        else:
+            self.view.invalidate()
+        self._sync_controls()
 
     def set_pending_files(self, paths: tuple[str, ...]) -> None:
         if paths != self.pending_files:
             self.pending_files = paths
             self.query_one('#lineage-apply-ai').display = bool(paths)
-            self.view.invalidate()
+            self._statuses_changed()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:
         self.impact_report = report
-        self.view.invalidate()
-        self._sync_controls()
+        self._statuses_changed()
 
     def set_model_badges(self, badges: WorkspaceModelBadges) -> None:
         if badges.signature() != self.model_badges.signature():
             self.model_badges = badges
             self._badges_revision += 1
-            self.view.invalidate()
+            self._statuses_changed()
 
     def toggle_multi_select(self, key: str) -> bool:
         if not self.graph or (key not in self.graph.nodes and key not in self.graph.test_nodes):
@@ -1464,13 +1582,26 @@ class LineageCanvas(Vertical):
         if not self.is_mounted:
             return
         status = self.query_one('#lineage-status', Static)
+        self.query_one('#lineage-clear-selection').display = bool(self.multi_selected)
         status.set_class(bool(error), 'error')
         if error:
             status.update(error)
         elif not self.graph:
             status.update('No lineage graph · open an indexed resource · Esc/Ctrl+W close')
         else:
-            sel_part = f'{len(self.multi_selected)} selected · ' if self.multi_selected else ''
+            hidden = len(self.multi_selected - self.visible_keys) if self.multi_selected else 0
+            sel_part = f'{len(self.multi_selected)} selected' if self.multi_selected else ''
+            if hidden:
+                sel_part += f' ({hidden} hidden)'
+            if sel_part:
+                sel_part += ' · '
+            if self.neighborhood:
+                sel_part += 'Focus · Z back · '
+            elif self.filters:
+                labels = ' or '.join(label for name, (label, _) in FILTERS.items() if name in self.filters)
+                sel_part += f'Filter: {labels} · '
+                if not self.visible_keys:
+                    sel_part += 'No matches · Esc clears filters · '
             scope_part = ''
             if self.execution_scope is not None:
                 sc = self.execution_scope
@@ -1485,7 +1616,7 @@ class LineageCanvas(Vertical):
                           + sel_part + scope_part + infl_part
                           + ('Partial column evidence · ' if self.graph.limited else '')
                           + ('Overview limited to readable scale; / search · ' if self.view.zoom <= 0.15 else '')
-                          + 'Ctrl+click open · Space select · drag boxes · m/⋮ menu · c columns · t trace · / search · Esc close')
+                          + 'I inspector · Z focus · U/D branches · M menu · C columns · T trace · / search · Esc back')
 
     def set_graph(self, graph: LineageGraph, focus: str = '') -> None:
         previous = self.graph
@@ -1498,6 +1629,8 @@ class LineageCanvas(Vertical):
         for removed in self._box_offsets.keys() - available:
             del self._box_offsets[removed]
         self._revealed.intersection_update(available)
+        if self.neighborhood and self.neighborhood.root not in available:
+            self.neighborhood = None
         self.expanded.intersection_update(available)
         self.multi_selected.intersection_update(available)
         self.execution_scope = None
@@ -1553,18 +1686,40 @@ class LineageCanvas(Vertical):
             return base
         boxes = {}
         for key, box in base.boxes.items():
-            dx, dy = self._box_offsets.get(key, (0.0, 0.0))
-            boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank) if (dx or dy) else box
+            position = self._box_offsets.get(key)
+            boxes[key] = NodeBox(key, *position, box.width, box.height, box.rank) if position else box
         return GraphLayout(MappingProxyType(boxes), base.ranks, base.edges, base.width, base.height, base.cyclic)
 
-    def move_node(self, key: str, dx: float, dy: float) -> None:
+    def load_positions(self, store: LineagePositions) -> None:
+        self.position_store = store
+        self._box_offsets = store.load()
+        if store.error:
+            self.notify(store.error, severity='warning')
+
+    def save_positions(self) -> None:
+        if self.is_mounted:
+            self.query_one('#lineage-reset-layout').display = bool(self._box_offsets)
+        if self.position_store and not self.position_store.error:
+            try:
+                self.position_store.save(self._box_offsets)
+            except ValueError as error:
+                self.notify(str(error), title='Layout not saved', severity='warning')
+
+    def reset_layout(self) -> None:
+        self._box_offsets.clear()
+        self.save_positions()
+        self._rebuild()
+        self.view.center_node(self.focused_key)
+
+    def move_node(self, key: str, dx: float, dy: float, *, save: bool = True) -> None:
         layout = self.graph_layout
         if layout is None or key not in layout.boxes or (dx == 0.0 and dy == 0.0):
             return
-        prev_dx, prev_dy = self._box_offsets.get(key, (0.0, 0.0))
-        self._box_offsets[key] = (prev_dx + dx, prev_dy + dy)
         boxes = dict(layout.boxes)
         box = boxes[key]
+        self._box_offsets[key] = box.x + dx, box.y + dy
+        if save:
+            self.save_positions()
         boxes[key] = NodeBox(box.key, box.x + dx, box.y + dy, box.width, box.height, box.rank)
         self.graph_layout = GraphLayout(MappingProxyType(boxes), layout.ranks, layout.edges,
                                         layout.width, layout.height, layout.cyclic)
@@ -1582,10 +1737,18 @@ class LineageCanvas(Vertical):
     def _rebuild(self, selected: frozenset[str] | None = None) -> None:
         if not self.graph:
             return
-        if selected is None:
-            selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+        if self.neighborhood:
+            selected = self.neighborhood.visible(self.graph, sources=self.sources, exposures=self.exposures, tests=self.tests)
+        else:
+            if selected is None:
+                selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
+            selected = matching_nodes(self.graph, selected, self.filters, self.model_badges,
+                                      self.impact_report, self.pending_files)
         traced = {key for key, _ in self.trace.columns} if self.trace else set()
         self.visible_keys = frozenset(selected | self._revealed | traced)
+        if self.focused_key not in self.visible_keys:
+            self.focused_key = min(self.visible_keys, default='')
+            self.selected_column = ''
         expanded = (self.visible_keys if self.columns else self.expanded) | traced
         self.effective_expanded = frozenset(expanded)
         layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
@@ -1616,6 +1779,9 @@ class LineageCanvas(Vertical):
         self.visible_keys = self.effective_expanded = frozenset()
         self.expanded.clear()
         self._revealed.clear()
+        self.neighborhood = None
+        self.filters.clear()
+        self.position_store = None
         self.multi_selected.clear()
         self.execution_scope = None
         self._box_offsets.clear()
@@ -1651,8 +1817,11 @@ class LineageCanvas(Vertical):
             self._revealed.add(key)
             self._rebuild()
         if center:
+            self.update_status()
             self.view.center_node(key)
         self.view.invalidate()
+        if changed:
+            self._sync_selection()
         if changed and notify:
             self.post_message(self.Focused(key))
 
@@ -1689,6 +1858,7 @@ class LineageCanvas(Vertical):
     def focus_hop(self, key: str, column: str) -> None:
         self.focus_node(key)
         self.selected_column = column
+        self.inspector.sync()
         self.view.center_node(key)
         self.focus_view()
         self.post_message(self.TraceChanged(key, column))
@@ -1714,6 +1884,61 @@ class LineageCanvas(Vertical):
         self._sync_controls()
         self.view.center_node(key)
 
+    def _change_view(self, selected: frozenset[str] | None = None) -> None:
+        previous = self.focused_key
+        had_trace = self.trace is not None or bool(self.selected_column)
+        self._revealed.clear()
+        self.trace, self._trace_origin, self.selected_column = None, None, ''
+        self._rebuild(selected)
+        if previous != self.focused_key and self.focused_key:
+            self.post_message(self.Focused(self.focused_key))
+        if had_trace:
+            self.post_message(self.TraceChanged(self.focused_key))
+        self._sync_controls()
+        self.view.center_node(self.focused_key)
+
+    def toggle_filter(self, name: str) -> None:
+        if name == 'clear':
+            self.filters.clear()
+        elif name in FILTERS:
+            self.filters.symmetric_difference_update((name,))
+        else:
+            return
+        self.neighborhood = None
+        self._change_view()
+
+    def toggle_focus(self) -> None:
+        if self.neighborhood:
+            self.focused_key = self.neighborhood.root
+            self.neighborhood = None
+        elif self.focused_key:
+            self.neighborhood = Neighborhood(self.focused_key)
+        else:
+            return
+        self._change_view()
+
+    def branch_open(self, key: str, direction: str) -> bool:
+        return self.neighborhood is not None and (key, direction) in self.neighborhood.branches
+
+    def branch_count(self, key: str, direction: str) -> int:
+        graph = self.graph
+        if not graph or not key:
+            return 0
+        neighbors = graph.neighbors(key, direction)
+        if self.sources and self.exposures:
+            return len(neighbors)
+        return sum((self.sources or graph.node(k).kind != 'source') and
+                   (self.exposures or graph.node(k).kind != 'exposure') for k in neighbors)
+
+    def toggle_branch(self, direction: str) -> None:
+        key = self.focused_key
+        if not self.branch_count(key, direction):
+            return
+        if not self.neighborhood or key in self._revealed:
+            self.neighborhood = Neighborhood(key)
+        self.neighborhood.branches.symmetric_difference_update(((key, direction),))
+        self._change_view()
+
     def apply_selector(self, selector: str) -> bool:
         if not self.graph:
             return False
@@ -1723,20 +1948,8 @@ class LineageCanvas(Vertical):
             self.update_status(str(error))
             return False
         self.selector = selector.strip()
-        had_trace = self.trace is not None or bool(self.selected_column)
-        self._revealed.clear()
-        self._box_offsets.clear()
-        self.trace, self._trace_origin, self.selected_column = None, None, ''
-        self._rebuild(selected)
-        if self.focused_key not in self.visible_keys:
-            if self.visible_keys:
-                self.focus_node(min(self.visible_keys))
-            else:
-                self.focused_key = ''
-        if had_trace:
-            self.post_message(self.TraceChanged(self.focused_key))
-        self._sync_controls()
-        self.view.center_node(self.focused_key)
+        self.neighborhood = None
+        self._change_view(selected)
         return True
 
     def _selector_split(self, value: str) -> tuple[str, str, str]:
@@ -1935,6 +2148,22 @@ class LineageCanvas(Vertical):
             action = 'compare' if name == 'compare-switch' else 'execution-scope' if name == 'scope' else name
             self.post_message(self.ActionRequested(self.focused_key, action))
             return
+        if event.button.parent and event.button.parent.id == 'lineage-explore':
+            event.stop()
+            if name == 'inspect-node':
+                self.toggle_inspector()
+            elif name == 'focus':
+                self.toggle_focus()
+            elif name in ('upstream', 'downstream'):
+                self.toggle_branch(name)
+            elif name.startswith('filter-'):
+                self.toggle_filter(name.removeprefix('filter-'))
+            elif name == 'clear-selection':
+                self.clear_multi_select()
+            elif name == 'reset-layout':
+                self.reset_layout()
+            self.focus_view()
+            return
         if name not in {'tests', 'sources', 'exposures', 'columns', 'influence', 'fit', 'actions', 'hop-prev', 'hop-next'}:
             return
         event.stop()
@@ -1955,18 +2184,9 @@ class LineageCanvas(Vertical):
                 setattr(self, name, old)
                 self.update_status(str(error))
                 return
-            self._revealed.clear()
-            self._box_offsets.clear()
-            had_trace = self.trace is not None or bool(self.selected_column)
-            self.trace, self._trace_origin, self.selected_column = None, None, ''
-            self._rebuild(selected)
-            if self.focused_key not in self.visible_keys:
-                if self.visible_keys:
-                    self.focus_node(min(self.visible_keys))
-                else:
-                    self.focused_key = ''
-            if had_trace:
-                self.post_message(self.TraceChanged(self.focused_key))
+            self._change_view(selected)
+            self.focus_view()
+            return
         elif name == 'columns':
             self.columns = not self.columns
             self.expanded.clear()
@@ -1980,7 +2200,7 @@ class LineageCanvas(Vertical):
         else:
             self.hops.action_step(-1 if name == 'hop-prev' else 1)
         self._sync_controls()
-        if name in {'tests', 'sources', 'exposures', 'columns'}:
+        if name == 'columns':
             self.view.center_node(self.focused_key)
         self.focus_view()
 

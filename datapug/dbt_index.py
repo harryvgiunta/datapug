@@ -394,6 +394,7 @@ class DbtResource:
     database: str = ""
     artifact_relation: str = ""
     artifact_revision: str = ""
+    artifact_materialized: str = ""
 
     @property
     def display_name(self) -> str:
@@ -1839,12 +1840,14 @@ class _IndexBuilder:
         else:
             self.tests[item.key] = DbtTest(item.key, 'singular')
 
-    def artifact_metadata(self, node: dict, relation: str = '') -> tuple[str, str]:
+    def artifact_metadata(self, node: dict, relation: str = '') -> tuple[str, str, str]:
         parts = relation_parts(relation, dialect=self.dialect) if relation else ()
         schema = node.get('schema')
         database = node.get('database')
+        materialized = node.get('config', {}).get('materialized')
         return (schema if _resource_name(schema) else parts[-2] if parts and len(parts) >= 2 else '',
-                database if _resource_name(database) else parts[-3] if parts and len(parts) >= 3 else '')
+                database if _resource_name(database) else parts[-3] if parts and len(parts) >= 3 else '',
+                materialized if isinstance(materialized, str) and _IDENTIFIER.fullmatch(materialized) else '')
 
     def artifact(self, settings: DbtTargetSettings | None) -> dict[str, tuple[str, ...]]:
         if not self.package:
@@ -1920,12 +1923,12 @@ class _IndexBuilder:
                     self.warn("dbt resource limit exceeded; some artifact nodes were omitted.")
                     continue
                 relation = _artifact_relation(node, config, self.dialect)
-                schema, database = self.artifact_metadata(node, relation)
+                schema, database, materialized = self.artifact_metadata(node, relation)
                 origin = node.get('original_file_path')
                 layer = _metadata_layer(node) or _resource_layer(kind, name, origin if isinstance(origin, str) else '')
                 item = DbtResource(uid, kind, name, package=package, version=node_version, source=source,
                                    columns=_columns(node), relation=relation, latest_version=latest,
-                                   layer=layer, schema=schema, database=database)
+                                   layer=layer, schema=schema, database=database, artifact_materialized=materialized)
                 external.append((item, node))
 
         # Older/minimal artifacts may not name the root project. Only accept them
@@ -1940,7 +1943,7 @@ class _IndexBuilder:
             art_relation = _artifact_relation(node, config, self.dialect)
             art_revision = _artifact_revision(node)
             raw_relation = node.get('relation_name')
-            schema, database = self.artifact_metadata(
+            schema, database, materialized = self.artifact_metadata(
                 node, art_relation or (raw_relation if _resource_name(raw_relation) else ''))
             self.resources[key] = replace(
                 item,
@@ -1949,6 +1952,7 @@ class _IndexBuilder:
                 database=item.database or database,
                 artifact_relation=art_relation,
                 artifact_revision=art_revision,
+                artifact_materialized=materialized,
             )
         for item, node in external:
             self.resources[item.key] = item

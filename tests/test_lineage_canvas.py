@@ -786,7 +786,7 @@ async def test_ctrl_click_opens_node_and_menu_trigger_opens_node_menu(tmp_path):
 
 
 @async_test
-async def test_dragging_node_box_survives_refresh_and_resets_on_selector(tmp_path):
+async def test_dragging_node_box_survives_refresh_and_filtering_until_reset(tmp_path):
     graph = cached_graph(tmp_path)
     app = CanvasApp(graph)
     async with app.run_test(size=(180, 40)) as pilot:
@@ -825,9 +825,16 @@ async def test_dragging_node_box_survives_refresh_and_resets_on_selector(tmp_pat
         assert (in_cubics[-1].x3, in_cubics[-1].y3) == pytest.approx((moved_box.x, moved_box.y + 1.5))
         assert (out_cubics[0].x0, out_cubics[0].y0) == pytest.approx((moved_box.x + moved_box.width, moved_box.y + 1.5))
 
-        # Applying a selector resets dragged box positions.
+        # Filtering nodes in or out must preserve the card's world position.
+        assert canvas.apply_selector('int_orders')
+        filtered = canvas.graph_layout.boxes[int_orders]
+        assert (filtered.x, filtered.y) == (moved_box.x, moved_box.y)
+        await pilot.click('#lineage-tests')
+        await pilot.click('#lineage-tests')
         assert canvas.apply_selector('All')
         await pilot.pause()
+        assert canvas.graph_layout.boxes[int_orders] == moved_box
+        assert await pilot.click('#lineage-reset-layout')
         assert canvas.graph_layout.boxes[int_orders] == original_box
         assert not canvas._box_offsets
 

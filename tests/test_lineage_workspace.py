@@ -16,6 +16,22 @@ from tests.test_dbt_workspace import open_home
 from tests.test_native_tui import async_test
 
 
+async def choose_lineage_action(app, pilot, key, *path):
+    """Follow the visible menu path, including each parent, with Enter."""
+    app.lineage.menu(key)
+    await pilot.pause()
+    screen = app.screen
+    assert isinstance(screen, LineageActions)
+    menu = screen.query_one(OptionList)
+    for option_id in path:
+        assert app.screen is screen and menu.has_focus
+        assert not menu.get_option(option_id).disabled
+        menu.highlighted = menu.get_option_index(option_id)
+        await pilot.press('enter')
+    await pilot.pause()
+    assert app.screen is not screen
+
+
 def lineage_project(tmp_path):
     root = project(tmp_path)
     put(root, 'models/staging/stg_orders.sql', "select id, amount from {{ source('raw', 'orders') }}")
@@ -105,14 +121,13 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
         assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-open')
+        await pilot.press('right')
+        assert menu.has_focus and not menu.get_option('copy').disabled
         menu.highlighted = menu.get_option_index('copy')
         await pilot.press('enter')
         assert app.clipboard == "ref('fct_shutdown_scenarios')"
-        app.lineage.menu(key)
-        await pilot.pause()
-        menu = app.screen.query_one(OptionList)
-        menu.highlighted = menu.get_option_index('split')
-        await pilot.press('enter')
+        await choose_lineage_action(app, pilot, key, 'group-open', 'split')
         await feedback_ready(app, pilot)
         assert canvas.is_on_screen and app.editor.is_on_screen and app.lineage.split
         assert app.editor.text == sql
@@ -181,12 +196,8 @@ async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tm
                                  ('build-up', '+path:models/fct_target.sql'),
                                  ('build-down', 'path:models/fct_target.sql+'),
                                  ('build-both', '+path:models/fct_target.sql+')]:
-            app.lineage.menu(key)
-            await pilot.pause()
-            menu = app.screen.query_one(OptionList)
-            menu.highlighted = menu.get_option_index(action)
             before = len(calls)
-            await pilot.press('enter')
+            await choose_lineage_action(app, pilot, key, 'group-build', action)
             await app.workers.wait_for_complete()
             await pilot.pause()
             build_calls = [args for verb, args in calls[before:] if verb == 'build']
@@ -201,8 +212,7 @@ async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tm
         await pilot.press('alt+l')
         await feedback_ready(app, pilot)
         before = len(calls)
-        app.lineage.perform(key, 'build-both')
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, key, 'group-build', 'build-both')
         assert len(calls) == before
         assert 'Save the selected model drafts' in str(app.query_one('#status', Static).content)
 
@@ -448,11 +458,35 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
         assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
-        option_ids = [menu.get_option_at_index(i).id for i in range(menu.option_count)]
-        assert option_ids[:3] == ['edit', 'show', 'ai-prompt']
-        for prefix in ('run', 'test', 'build'):
-            for suffix in ('', '-up', '-down', '-both'):
-                assert f'{prefix}{suffix}' in option_ids
+        root_ids = {option.id for option in menu.options}
+        assert {'edit', 'show', 'ai-prompt', 'preview', 'compile-preview-draft'} <= root_ids
+        assert 'apply-ai-file' not in root_ids and 'delete-model' not in root_ids
+        assert menu.highlighted_option.id == 'show'
+        origin = menu.region.offset
+        assert app.screen.region.contains_region(menu.region)
+        for verb, enter, back in (('run', 'click', 'click'), ('test', 'right', 'left'), ('build', 'enter', 'escape')):
+            group = f'group-{verb}'
+            commands = {verb + suffix for suffix in ('', '-up', '-down', '-both')}
+            assert not commands & root_ids
+            index = menu.get_option_index(group)
+            if enter == 'click':
+                assert await pilot.click(menu, offset=(menu.gutter.left, menu.gutter.top + index))
+            else:
+                menu.highlighted = index
+                await pilot.press(enter)
+            assert menu.has_focus and menu.region.offset == origin
+            assert app.screen.region.contains_region(menu.region)
+            assert {option.id for option in menu.options} == commands | {'back', 'execution-scope'}
+            assert all(not option.disabled for option in menu.options)
+            assert 'Back' in str(menu.get_option('back').prompt)
+            await pilot.press('right')  # Right on a command must not execute it.
+            assert not app.runs.records and menu.has_focus
+            if back == 'click':
+                assert await pilot.click(menu, offset=(menu.gutter.left, menu.gutter.top))
+            else:
+                await pilot.press(back)
+            assert menu.has_focus and menu.highlighted_option.id == group
+            assert menu.region.offset == origin and {option.id for option in menu.options} == root_ids
 
         # "Show" opens read-only code in the graph without replacing the open editor page.
         menu.highlighted = menu.get_option_index('show')
@@ -470,7 +504,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert not popup.display and canvas.view.has_focus
 
         # "Edit" spawns the full query window inside the graph with Intellisense and Run support.
-        app.lineage.perform(stg_key, 'edit')
+        await choose_lineage_action(app, pilot, stg_key, 'edit')
         await feedback_ready(app, pilot)
         window = app.query_one('#editor-window')
         assert app.lineage.visible and app.lineage.graph_edit and canvas.is_on_screen
@@ -571,8 +605,7 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         stg_key = next(k for k, n in canvas.graph.nodes.items() if n.display_name == 'stg_orders')
 
         # Choose "AI: New Prompt" from the node menu -> small prompt box appears.
-        app.lineage.perform(stg_key, 'ai-prompt')
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, stg_key, 'ai-prompt')
         assert isinstance(app.screen, LineageAIPromptScreen)
         prompt_box = app.screen.query_one('#lineage-ai-prompt-input')
         assert prompt_box.has_focus
@@ -639,6 +672,9 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         assert button is not None and await pilot.click('#lineage-dag', offset=button)
         assert isinstance(app.screen, NewFileReview) and app.screen.path == companion
         await pilot.press('escape')
+        await choose_lineage_action(app, pilot, report, 'apply-ai-file')
+        assert isinstance(app.screen, NewFileReview) and app.screen.path == companion
+        await pilot.press('escape')
         assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
 
         assert await pilot.click('#lineage-apply-ai')
@@ -679,11 +715,7 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         manager = app.diff_controller.active_manager()
         assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(path) and manager.is_locked(model)
         key = next(k for k, r in app.lineage.graph.index.resources.items() if r.source == 'raw' and r.name == 'invoices')
-        app.lineage.menu(key)
-        await pilot.pause()
-        menu = app.screen.query_one(OptionList)
-        menu.highlighted = menu.get_option_index('apply-ai-file')
-        await pilot.press('enter')
+        await choose_lineage_action(app, pilot, key, 'apply-ai-file')
         assert 'invoices' in app.export_screenshot(simplify=True)
         await pilot.press('escape')
         canvas = app.lineage.canvas
@@ -755,6 +787,13 @@ async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_p
         canvas.focus_node(model)
         await pilot.press('m')
         assert isinstance(app.screen, LineageActions)
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-inspect')
+        await pilot.press('enter')
+        diff = menu.get_option('inspect-diff')
+        assert diff.disabled and 'no active diff' in str(diff.prompt)
+        await pilot.press('escape')
+        assert menu.has_focus and menu.highlighted_option.id == 'group-inspect'
         await pilot.press('escape')
         assert app.lineage.visible and canvas.view.has_focus
         app.lineage.perform(model, 'ai-prompt')
@@ -802,7 +841,7 @@ async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monke
                 action = f'{verb}{suffix}'
                 expected_sel = f'{before_op}path:models/fct_target.sql{after_op}'
                 before_len = len(calls)
-                app.lineage.perform(model_key, action)
+                await choose_lineage_action(app, pilot, model_key, f'group-{verb}', action)
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 verb_calls = [args for v, args in calls[before_len:] if v == verb]
@@ -810,23 +849,55 @@ async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monke
                 assert verb_calls[0][verb_calls[0].index('--select') + 1] == expected_sel
                 await feedback_ready(app, pilot)
 
-        # Source nodes support test (only/+down) and run/build (+down), while upstream options stay disabled.
+        # Only source-compatible scopes are shown, even at the lower-right edge.
+        app.lineage.menu(source_key, anchor=(144, 51))
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        assert app.screen.region.contains_region(menu.region)
+        root_ids = {option.id for option in menu.options}
+        assert {'source-freshness', 'preview'} <= root_ids
+        assert not {'group-manage', 'compile-preview-draft'} & root_ids
+        for verb in ('run', 'test', 'build'):
+            group = f'group-{verb}'
+            menu.highlighted = menu.get_option_index(group)
+            await pilot.press('right')
+            expected = {'back', f'{verb}-down', 'execution-scope'}
+            if verb == 'test':
+                expected.add('test')
+                assert 'source only' in str(menu.get_option('test').prompt)
+            assert {option.id for option in menu.options} == expected
+            assert all(not option.disabled for option in menu.options)
+            assert app.screen.region.contains_region(menu.region)
+            await pilot.press('escape')
+            assert menu.has_focus and menu.highlighted_option.id == group
+        await pilot.press('escape')
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus
+
+        for verb, suffix in (('test', ''), ('test', '-down'), ('run', '-down'), ('build', '-down')):
+            before_len = len(calls)
+            await choose_lineage_action(app, pilot, source_key, f'group-{verb}', verb + suffix)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            verb_calls = [args for v, args in calls[before_len:] if v == verb]
+            assert len(verb_calls) == 1
+            expected_sel = 'source:raw.orders+' if suffix else 'source:raw.orders'
+            assert verb_calls[0][verb_calls[0].index('--select') + 1] == expected_sel
+            await feedback_ready(app, pilot)
+
+        # A busy session keeps relevant actions discoverable but inert.
+        before_len = len(calls)
+        monkeypatch.setattr(app.session, 'busy', 'Query running')
         app.lineage.menu(source_key)
         await pilot.pause()
         menu = app.screen.query_one(OptionList)
-        assert not menu.get_option('test').disabled
-        assert not menu.get_option('test-down').disabled
-        assert not menu.get_option('run-down').disabled
-        assert not menu.get_option('build-down').disabled
-        assert menu.get_option('run-up').disabled
-        assert menu.get_option('build-up').disabled
-        await pilot.press('escape')
-        await pilot.pause()
-
-        before_len = len(calls)
-        app.lineage.perform(source_key, 'test-down')
-        await app.workers.wait_for_complete()
-        await pilot.pause()
-        test_calls = [args for v, args in calls[before_len:] if v == 'test']
-        assert len(test_calls) == 1
-        assert test_calls[0][test_calls[0].index('--select') + 1] == 'source:raw.orders+'
+        assert menu.get_option('source-freshness').disabled
+        menu.highlighted = menu.get_option_index('group-test')
+        await pilot.press('enter')
+        for action in ('test', 'test-down', 'execution-scope'):
+            option = menu.get_option(action)
+            assert option.disabled and 'Query running' in str(option.prompt)
+        menu.highlighted = menu.get_option_index('test-down')
+        await pilot.press('enter')
+        assert menu.has_focus and len(calls) == before_len
+        await pilot.press('left', 'escape')
+        assert app.lineage.visible and app.lineage.canvas.view.has_focus

@@ -56,9 +56,17 @@ async def test_delete_test_from_actions_preserves_drafts_and_refreshes_graph(
                 await pilot.pause()
                 assert isinstance(app.screen, LineageActions)
                 menu = app.screen.query_one(OptionList)
+                ids = {option.id for option in menu.options}
+                assert 'run-test-node' in ids
+                assert not {'delete-test-file', 'group-run', 'group-test', 'group-build', 'preview', 'group-create'} & ids
+                menu.highlighted = menu.get_option_index('group-manage')
+                await pilot.press('enter')
+                assert menu.has_focus and menu.highlighted_option.id == 'back'
+                await pilot.press('enter')  # Repeated Enter must not open a destructive action.
+                assert menu.has_focus and menu.highlighted_option.id == 'group-manage'
+                await pilot.press('right')
                 assert not menu.get_option("delete-test-file").disabled
                 menu.highlighted = menu.get_option_index("delete-test-file")
-                menu.focus()
                 await pilot.press("enter")
             else:
                 if entry == "tree":

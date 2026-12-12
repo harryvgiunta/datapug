@@ -28,12 +28,29 @@ The **Lineage** editor tab keeps SQL drafts intact. Click the SQL tab to return;
 closing the graph does not close the SQL file.
 Switching SQL tabs and returning to Lineage keeps your dragged card positions,
 pan, zoom, focused node, and column trace for the current project and source.
+Dragged cards keep their positions across filters and restarts for that project and
+source. **Reset layout** returns all cards, including hidden cards, to automatic placement.
 
 The graph flows left to right. The selector accepts `model`, `+model`, `model+`,
 `+model+`, bounded forms such as `2+model+1`, and `All`. These are literal names
 and depth operators, not dbt's complete wildcard/set-expression language.
 Use a qualified identity when a name is ambiguous. **Tests**, **Sources**, and
 **Exposures** control visibility; **Columns** expands the column lists.
+
+**Inspector** follows the focused card. Drag its left edge to resize it. In a narrow
+terminal it overlays the graph. Select a dependency to navigate, or a column to trace it.
+
+**Focus** isolates one card. Click its left **[+N]** to show direct upstream nodes or
+its right **[+N]** to show direct downstream nodes. Repeat on another card to follow a
+branch. **[−N]** collapses it; shared nodes stay visible if another open branch reaches
+them. **Back** returns to your selector and filters.
+
+**Failed**, **Stale**, **Modified**, **Impacted** and **AI pending** narrow the display
+within the selector. Multiple filters show matches for *any* active filter. Stale
+includes successful runs on older revisions and overdue sources. **Clear filters**
+restores the selector. Exploring a branch can temporarily reveal extra context.
+Filtering does not change your dbt multi-selection. Check the hidden selection count
+or use **Clear selection** before resolving a new execution scope.
 
 | Key | Action |
 | --- | --- |
@@ -42,10 +59,14 @@ Use a qualified identity when a name is ambiguous. **Tests**, **Sources**, and
 | **Enter** | Open the focused resource's authored file |
 | **C** | Expand/collapse the focused card's columns |
 | **T** | Enter/exit column trace mode |
+| **I** | Show or hide the graph inspector |
+| **Z** | Focus the current card or return to the previous view |
+| **U**, **D** | Toggle the current card's upstream or downstream branch |
+| **M**, **Shift+F10** | Open Actions; Right or Enter opens a group, Left or Escape goes back |
 | **/** | Fuzzy node search; Enter centers the match |
 | **F**, **0** | Fit graph, reset zoom |
 | **+ / −**, **Shift+arrows** | Zoom, pan |
-| **Escape** | Close the innermost menu or floating window; on the graph, clear trace/selection first, then close Lineage |
+| **Escape** | Back out of a menu, popup, trace, inspector, focus or filter, then close Lineage |
 
 Drag to pan; wheel/trackpad pans, and Ctrl+wheel zooms. Names retain priority
 over badges and have full-name tooltips. The canvas renders the viewport rather
@@ -72,8 +93,9 @@ the precise known column ports. The trace bar has clickable hops; branches are
 shown as branches rather than pretending to form a single path. Transformation
 details distinguish passthrough, renamed, derived, and aggregated values.
 
-**Actions** on a focused node (or right-click) offers **Open SQL**, **Open in Split**,
-four dbt build/run/test scopes, **Query Built Relation**, **Compile & Preview Current Draft**,
+**Actions** on a focused node (or right-click) groups the available dbt scopes
+under **Build**, **Run** and **Test**. It also offers **Open SQL**, **Open in Split**,
+**Query Built Relation**, **Compile & Preview Current Draft**,
 **Document Model**, test/unit-test/exposure creation, model rename/move/delete,
 failure investigation when a run failed, and **Copy ref**/**Copy source**. Split shows
 the real editor alongside the graph. Preview opens a native `SELECT * … LIMIT 100`
