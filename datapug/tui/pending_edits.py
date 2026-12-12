@@ -17,18 +17,19 @@ from datapug.line_patch import LineHunk, LinePatch
 from .query_editor import QueryTextArea
 
 if TYPE_CHECKING:
+    from datapug.shadow_git import FileDiff
     from .ai import AIChat
     from .app import DataPugApp
 
 
 class ApplyFileButton(Button):
     class Requested(Message):
-        def __init__(self, patch: LinePatch) -> None:
+        def __init__(self, patch: LinePatch | FileDiff) -> None:
             super().__init__()
             self.patch = patch
 
-    patch: LinePatch | None = None
-    _mouse_patch: LinePatch | None = None
+    patch: LinePatch | FileDiff | None = None
+    _mouse_patch: LinePatch | FileDiff | None = None
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         self._mouse_patch = self.patch if event.button == 1 else None
@@ -75,10 +76,6 @@ class NewFileReview(ModalScreen[bool]):
     BINDINGS = [Binding("escape", "back", "Back")]
     DEFAULT_CSS = """
     NewFileReview { background: $surface; }
-    NewFileReview.in-lineage { background: transparent; align: center middle; }
-    NewFileReview.in-lineage > Vertical {
-        width: 85%; height: 85%; background: $surface; border: round $primary;
-    }
     NewFileReview QueryTextArea { height: 1fr; }
     NewFileReview Button { height: 1; width: auto; }
     """
@@ -87,8 +84,6 @@ class NewFileReview(ModalScreen[bool]):
         super().__init__()
         self.review, self.chat, self.path = review, chat, path
         self.proposal = chat.proposal
-        self.lineage_context = review.ide.lineage.context() if review.ide.lineage.visible else None
-        self.set_class(self.lineage_context is not None, "in-lineage")
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -100,11 +95,6 @@ class NewFileReview(ModalScreen[bool]):
     def current_patch(self) -> LinePatch | None:
         if self.proposal is not self.chat.proposal or not self.review._available(self.chat):
             return None
-        if self.lineage_context is not None:
-            ide = self.review.ide
-            if (ide.lineage.context() != self.lineage_context or ide.ai_panel.chat is not self.chat
-                    or self.path not in self.review.lineage_paths()):
-                return None
         return self.chat.file_patches().get(self.path)
 
     def on_mount(self) -> None:
@@ -198,14 +188,23 @@ class PendingEdits:
             return (screen.chat is chat and screen.path == path and screen.current_patch() is patch
                     and screen.query_one(QueryTextArea).pending_patch is patch
                     and screen.query_one(FileReviewBar).is_on_screen)
+        if ide.lineage.visible and (popup := ide.lineage.code_popup).display:
+            return (chat is ide.ai_panel.chat and path == popup.path and path in self.lineage_paths()
+                    and chat.file_patches().get(path) is patch and popup.viewer.pending_patch is patch
+                    and ide.lineage.can_apply_shown(patch))
         return (not ide._modal_open() and ide.editor.is_on_screen and ide.editor.pending_patch is patch
                 and self.current == (chat, path, patch) and self._open_file() == self.current)
 
     def apply(self, patch: LinePatch, hunk: LineHunk | None = None) -> None:
         ide = self.ide
         screen = ide.screen
+        popup = ide.lineage.code_popup if ide.lineage.visible and ide.lineage.code_popup.display else None
         if isinstance(screen, NewFileReview):
             chat, path = screen.chat, screen.path
+        elif popup is not None:
+            chat, path = ide.ai_panel.chat, popup.path
+            if chat is None:
+                return
         elif self.current is not None:
             chat, path, _ = self.current
         else:
@@ -221,6 +220,12 @@ class PendingEdits:
                 screen.query_one('#review-status', Static).update(chat.status_text)
         elif not ok:
             ide._set_status(chat.status_text)
+        elif popup is not None:
+            remaining = chat.file_patches().get(path)
+            if remaining is None:
+                ide.lineage.close_show()
+            else:
+                popup.show_review(remaining)
 
     def open(self, chat: AIChat, path: str | None) -> None:
         ide = self.ide
@@ -235,7 +240,7 @@ class PendingEdits:
         else:
             if ide.lineage.visible:
                 if chat is ide.ai_panel.chat and path in self.lineage_paths():
-                    ide.push_screen(NewFileReview(self, chat, path), ide.lineage.finish_file_review)
+                    ide.lineage.show_file(path)
                 return
             draft = next(d for d in proposal.dbt_drafts if d.path == path)
             if not draft.before.revision and ide._dbt_page(target.dbt_home, path) is None:

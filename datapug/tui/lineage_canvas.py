@@ -257,12 +257,11 @@ class _HopBar(Widget, can_focus=True):
 
 class DagView(ScrollView, can_focus=True):
     """Pan/zoom camera and clipped Braille curves, with no virtual graph bitmap."""
-    _APPLY_ALL = '[Apply All]'
     COMPONENT_CLASSES = {'dag-card', 'dag-focus', 'dag-muted', 'dag-edge', 'dag-pred-edge', 'dag-succ-edge',
                          'dag-trace', 'dag-trace-edge',
                          'dag-source', 'dag-staging', 'dag-intermediate', 'dag-mart', 'dag-test',
                          'dag-diff-added', 'dag-diff-modified', 'dag-diff-deleted', 'dag-diff-impacted',
-                         'dag-run-fail', 'dag-ai-pending', 'dag-apply-all', 'dag-branch-diff',
+                         'dag-run-fail', 'dag-ai-pending', 'dag-apply', 'dag-branch-diff',
                          'dag-multi-select', 'dag-scope-selected', 'dag-scope-excluded', 'dag-scope-indirect'}
     DEFAULT_CSS = """
     DagView {
@@ -291,7 +290,7 @@ class DagView(ScrollView, can_focus=True):
     DagView .dag-diff-impacted { color: #c084fc; text-style: bold; }
     DagView .dag-run-fail { color: #ef4444; text-style: bold; }
     DagView .dag-ai-pending { color: #38bdf8; text-style: bold; }
-    DagView .dag-apply-all { color: $text-success; background: $success 20%; text-style: bold; }
+    DagView .dag-apply { color: $text-success; background: $success 20%; text-style: bold; }
     DagView .dag-branch-diff { color: #a78bfa; text-style: bold; }
     DagView .dag-multi-select { color: #38bdf8; text-style: bold; }
     DagView .dag-scope-selected { color: #22c55e; text-style: bold; }
@@ -668,8 +667,8 @@ class DagView(ScrollView, can_focus=True):
                 verb = 'Collapse' if self.canvas.branch_open(key, action) else 'Explore'
                 self.tooltip = Content(f'{verb} direct {action} dependencies of {node.display_name}')
                 return
-            if action == 'apply-ai-file':
-                self.tooltip = Content(f'Review and apply all AI edits to {node.path} only')
+            if action == 'show':
+                self.tooltip = Content(f'Show AI edits and apply changes to {node.path} only')
                 return
             if action == 'menu':
                 self.tooltip = Content(f'{node.display_name} · Node menu (Edit, Show, AI, Run, Test, Build)')
@@ -691,8 +690,8 @@ class DagView(ScrollView, can_focus=True):
                 for tip_line in node_badges.tooltip_lines():
                     if tip_line.startswith(("Last run:", "Upstream failed:", "Source freshness:")):
                         detail += f'\n{tip_line}'
-            if node_badges.ai_pending:
-                detail += '\nPending AI review edits'
+            if node_badges.ai_pending or self.canvas.has_file_review(key, node.path):
+                detail += '\nPending AI edits · Double-click to review in Show'
             node_ev = self.canvas.graph.node_evidence.get(key)
             if node_ev is not None:
                 ev_line = 'Evidence: ' + ', '.join(node_ev.sources)
@@ -770,9 +769,7 @@ class DagView(ScrollView, can_focus=True):
                 self.canvas.toggle_multi_select(key)
             elif plain_click and action in ('upstream', 'downstream'):
                 self.canvas.toggle_branch(action)
-            elif plain_click and action == 'apply-ai-file':
-                self.canvas.post_message(LineageCanvas.ActionRequested(key, action))
-            elif show:
+            elif show or (plain_click and action == 'show'):
                 self.canvas.post_message(LineageCanvas.ActionRequested(key, 'show'))
             elif event.button == 1 and column:
                 self.canvas.show_trace(key, column)
@@ -975,7 +972,8 @@ class DagView(ScrollView, can_focus=True):
         report = self.canvas.impact_report
         report_mode = report.mode.value if report else ''
         show_deleted = report is not None and bool(report.deleted_nodes) and height >= 4 and width >= 24
-        button_width = len(self._APPLY_ALL)
+        apply_label = '[Apply]'
+        button_width = len(apply_label)
         for key in islice(self.canvas._node_order, end):
             box = layout.boxes[key]
             x, y, w, h = self._screen_box(box)
@@ -991,9 +989,13 @@ class DagView(ScrollView, can_focus=True):
             node_badges = self.canvas.model_badges.for_node(
                 key, node_path=node.path, kind=node.kind, name=node.display_name,
             )
+            expanded = key in self.canvas.effective_expanded
+            reviewable = self.canvas.has_file_review(key, node.path)
+            ai_pending = reviewable or node_badges.ai_pending
+            show_apply = expanded and self.zoom >= 0.8 and h >= 3 and w >= button_width + 2 and reviewable
             diff_accent = None
             fail_accent = self.get_component_rich_style('dag-run-fail') if (node_badges.failed and not muted) else None
-            ai_accent = self.get_component_rich_style('dag-ai-pending') if (node_badges.ai_pending and not muted) else None
+            ai_accent = self.get_component_rich_style('dag-ai-pending') if ai_pending and not muted else None
             branch_accent = self.get_component_rich_style('dag-branch-diff') if not muted else style
             if impact is not None and not muted:
                 diff_cls = {
@@ -1072,8 +1074,8 @@ class DagView(ScrollView, can_focus=True):
                     prefix_tokens.append('[FILT]')
                 if any(inf.kind == 'aggregation' for inf in infs):
                     prefix_tokens.append('[GRAIN]')
-            if node_badges.ai_pending:
-                prefix_tokens.append('[AI]')
+            if ai_pending and not show_apply and (expanded or h < 3 or w < 10):
+                prefix_tokens.insert(0, '[AI]')
             if impact is not None and impact.badge:
                 if report_mode == 'BRANCH_COMPARE':
                     branch_map = {'[+]': '[BR+]', '[~]': '[BR~]', '[-]': '[BR-]', '[!]': '[BR!]'}
@@ -1094,12 +1096,10 @@ class DagView(ScrollView, can_focus=True):
             if h >= 3:
                 text(x, footer, '╰' + '─' * max(0, w - 2) + '╯', accent, w)
             if h >= 2 and 0 <= footer < height - int(show_deleted):
-                start, end = x + 1, x + w - 1
-                if w >= button_width + 2 and (node.path in self.canvas.pending_files
-                                              or (report and report.ai_file_diff(key, node.path))):
+                if show_apply:
                     start = x + (w - button_width) // 2
                     end = start + button_width
-                    footer_action(key, start, footer, self._APPLY_ALL, 'dag-apply-all', 'apply-ai-file')
+                    footer_action(key, start, footer, apply_label, 'dag-apply', 'show')
                 else:
                     start = end = x + w // 2
                 if key == focused or self.canvas.neighborhood:
@@ -1122,7 +1122,6 @@ class DagView(ScrollView, can_focus=True):
                     text(x, y, _ellipsis(label, w), head_style, w)
                 continue
             badge = layer_badge(node.layer)
-            expanded = key in self.canvas.effective_expanded
             if expanded:
                 # Columns ON: draw a border around the columns, labeled on the top border as the table.
                 has_menu = w >= 10
@@ -1143,6 +1142,8 @@ class DagView(ScrollView, can_focus=True):
                 text(x, y, top_bar, accent, w)
             else:
                 border_tags: list[tuple[str, Style]] = []
+                if ai_pending and w >= 10:
+                    border_tags.append(('[AI]', ai_accent or accent))
                 if in_multi:
                     border_tags.append(('SEL', self.get_component_rich_style('dag-multi-select')))
                 if scope_role == 'indirect':
@@ -1163,8 +1164,6 @@ class DagView(ScrollView, can_focus=True):
                         border_tags.append(('FANOUT', self.get_component_rich_style('dag-diff-deleted')))
                     elif any(inf.kind in {'filter', 'aggregation'} for inf in infs):
                         border_tags.append(('INFL', self.get_component_rich_style('dag-diff-modified')))
-                if node_badges.ai_pending:
-                    border_tags.append(('AI', ai_accent or accent))
                 status_tag = {
                     NodeDiffStatus.ADDED: 'ADDED',
                     NodeDiffStatus.MODIFIED: 'MODIFIED',
@@ -1505,6 +1504,10 @@ class LineageCanvas(Vertical):
         else:
             self.view.invalidate()
         self._sync_controls()
+
+    def has_file_review(self, key: str, path: str) -> bool:
+        return bool(path and (path in self.pending_files or
+                              self.impact_report and self.impact_report.ai_file_diff(key, path)))
 
     def set_pending_files(self, paths: tuple[str, ...]) -> None:
         if paths != self.pending_files:

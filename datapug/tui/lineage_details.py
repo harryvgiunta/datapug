@@ -131,8 +131,6 @@ class GraphInspector(Horizontal):
                     yield Button('Menu', id='lineage-inspector-menu', name='menu', compact=True)
                 with Horizontal(id='lineage-inspector-review'):
                     yield Button('Diff', id='lineage-inspector-diff', name='inspect-diff', compact=True)
-                    yield Button('Apply…', id='lineage-inspector-apply', name='apply-ai-file', compact=True,
-                                 tooltip='Review pending AI edits for this file before applying')
                     yield Button('AI…', id='lineage-inspector-ai', name='ai-prompt', compact=True)
                 for name in self._SECTIONS:
                     yield self._headings[name]
@@ -281,18 +279,15 @@ class GraphInspector(Horizontal):
         badges = canvas.model_badges.for_node(node.key, node_path=node.path, kind=node.kind,
                                                name=node.display_name, package=node.package)
         report = canvas.impact_report
-        pending = bool(node.path and (node.path in canvas.pending_files or
-                                      report and report.ai_file_diff(node.key, node.path)))
         lines = list(badges.tooltip_lines())
         if not badges.failed and badges.run_status not in {'pass', 'stale_pass'}:
             lines.insert(0, 'Last run: ' + ('FAILED' if badges.run_status == 'fail' else 'unknown'))
-        if pending and not badges.ai_pending:
-            lines.append('Pending AI review edits')
+        if not badges.ai_pending and canvas.has_file_review(node.key, node.path):
+            lines.append('Pending AI edits')
         if report and (impact := report.impact_for(node.key)):
             lines.append(f'Diff ({report.label}): {impact.status.value.replace("_", " ")}')
         self._text('status', '\n'.join(lines))
         self.query_one('#lineage-inspector-diff').display = report is not None
-        self.query_one('#lineage-inspector-apply').display = pending
 
     def _sync_columns(self, node: LineageNode, rebuild: bool) -> None:
         self._trace, self._column = self.canvas.trace, self.canvas.selected_column

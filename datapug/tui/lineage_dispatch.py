@@ -112,8 +112,6 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
     if has_file:
         items.extend((GraphActionItem('show', 'Show'), GraphActionItem('edit', 'Edit')))
     items.append(GraphActionItem('ai-prompt', 'AI: New Prompt'))
-    if has_file and (node.path in ide.pending_edits.lineage_paths() or ide.lineage.ai_file_diff(target.key)):
-        items.append(GraphActionItem('apply-ai-file', 'Review AI File…', run_busy))
     if is_relation:
         items.append(GraphActionItem('preview', 'Query Built Relation'))
     if is_sql_model:
@@ -287,16 +285,6 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         return True
     if action_id == 'ai-prompt':
         workspace.ai_prompt(key)
-        return True
-    if action_id == 'apply-ai-file':
-        if not node.path or ide.session.busy or ide.runs.busy:
-            return False
-        if node.path in ide.pending_edits.lineage_paths():
-            workspace.review_pending_file(node.path)
-        elif workspace.ai_file_diff(key) is not None:
-            workspace.inspect_node_diff(key)
-        else:
-            return False
         return True
     if action_id == 'inspect-diff':
         workspace.inspect_node_diff(key)

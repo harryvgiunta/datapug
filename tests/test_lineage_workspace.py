@@ -496,6 +496,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert popup.display and popup.is_on_screen
         viewer = popup.query_one('#lineage-show-code')
         assert viewer.read_only and "source('raw', 'orders')" in viewer.text
+        assert not popup.query_one('#lineage-show-apply').is_on_screen
         assert app._dbt_file['path'] == 'models/marts/fct_shutdown_scenarios.sql'
         await pilot.click('#lineage-show-copy')
         assert "source('raw', 'orders')" in app.clipboard
@@ -629,11 +630,11 @@ async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(
         assert not app.ai_panel.display and app.lineage.visible and canvas.view.has_focus
 
 
-def _card_apply_all(canvas, key):
+def _card_label(canvas, key, label):
     view = canvas.view
     left, top, width, height = view._screen_box(canvas.graph_layout.boxes[key])
     for row in range(top, top + height):
-        col = view.render_line(row).text.find('Apply All', left, left + width)
+        col = view.render_line(row).text.find(label, max(0, left), left + width)
         if col >= 0:
             return col, row
     return None
@@ -641,7 +642,6 @@ def _card_apply_all(canvas, key):
 
 @async_test
 async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path):
-    from datapug.tui.pending_edits import NewFileReview
     from tests.omp_test_support import project_app, script_steps, send_chat
 
     root, sql = lineage_project(tmp_path)
@@ -666,14 +666,22 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         canvas = app.lineage.canvas
         report = next(k for k, node in canvas.graph.nodes.items() if node.path == companion)
         canvas.focus_node(report)
+        await pilot.pause()
+        assert _card_label(canvas, report, '[AI]') is not None
+        assert _card_label(canvas, report, 'Apply') is None
         await pilot.press('c')
         assert report in canvas.effective_expanded
-        button = _card_apply_all(canvas, report)
+        assert _card_label(canvas, report, '[AI]') is None
+        button = _card_label(canvas, report, '[Apply]')
         assert button is not None and await pilot.click('#lineage-dag', offset=button)
-        assert isinstance(app.screen, NewFileReview) and app.screen.path == companion
+        popup = app.lineage.code_popup
+        assert popup.is_on_screen and popup.node_key == report and not app._modal_open()
+        assert popup.viewer.pending_patch is chat.file_patches()[companion]
+        assert popup.query_one('#lineage-show-apply').is_on_screen
         await pilot.press('escape')
-        await choose_lineage_action(app, pilot, report, 'apply-ai-file')
-        assert isinstance(app.screen, NewFileReview) and app.screen.path == companion
+        await choose_lineage_action(app, pilot, report, 'show')
+        assert popup.viewer.pending_patch is chat.file_patches()[companion]
+        assert any('-- pending' in popup.viewer.render_line(y).text for y in range(popup.viewer.size.height))
         await pilot.press('escape')
         assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
 
@@ -681,9 +689,13 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index(path)
         await pilot.press('enter')
-        assert isinstance(app.screen, NewFileReview) and not (root / path).exists()
+        assert popup.is_on_screen and not app._modal_open() and not (root / path).exists()
+        assert popup.viewer.pending_patch is chat.file_patches()[path]
+        assert not popup.query_one('#lineage-show-edit').is_on_screen
         assert 'invoices' in app.export_screenshot(simplify=True)
-        assert await pilot.click(app.screen.query_one('#apply-file', Button))
+        assert await pilot.click('#lineage-show-copy')
+        assert app.clipboard == source and not (root / path).exists()
+        assert await pilot.click('#lineage-show-apply')
         await feedback_ready(app, pilot)
         assert (root / path).read_text() == source, chat.status_text
         assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
@@ -715,19 +727,30 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         manager = app.diff_controller.active_manager()
         assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(path) and manager.is_locked(model)
         key = next(k for k, r in app.lineage.graph.index.resources.items() if r.source == 'raw' and r.name == 'invoices')
-        await choose_lineage_action(app, pilot, key, 'apply-ai-file')
+        await choose_lineage_action(app, pilot, key, 'show')
+        popup = app.lineage.code_popup
+        assert popup.node_key == key and popup.query_one('#lineage-show-apply').is_on_screen
         assert 'invoices' in app.export_screenshot(simplify=True)
+        # An Apply queued against the source must not follow Show to a different file.
+        popup.apply_button.press()
+        model_key = next(k for k, n in app.lineage.graph.nodes.items() if n.path == model)
+        app.lineage.show_node(model_key)
+        await pilot.pause()
+        assert popup.node_key == model_key and manager.is_locked(path) and manager.is_locked(model)
         await pilot.press('escape')
         canvas = app.lineage.canvas
         canvas.focus_node(key)
         await pilot.pause()
-        button = _card_apply_all(canvas, key)
+        assert _card_label(canvas, key, '[AI]') is not None and _card_label(canvas, key, 'Apply') is None
+        await pilot.press('c')
+        button = _card_label(canvas, key, '[Apply]')
         assert button is not None and await pilot.click('#lineage-dag', offset=button)
-        assert app.lineage.diff_popup.node_key == key and manager.is_locked(path)
-        assert await pilot.click('#lineage-diff-apply')
+        assert popup.is_on_screen and popup.node_key == key and manager.is_locked(path)
+        assert not app.lineage.diff_popup.display and not app._modal_open()
+        assert await pilot.click('#lineage-show-apply')
         await pilot.pause()
         assert not manager.is_locked(path) and manager.is_locked(model)
-        assert _card_apply_all(canvas, key) is None
+        assert _card_label(canvas, key, 'Apply') is None and not popup.display
         assert app.lineage.visible and app.lineage.canvas.view.has_focus
         assert app._dbt_file['path'] == model and not app.session.history
         assert (root / path).read_text() == source

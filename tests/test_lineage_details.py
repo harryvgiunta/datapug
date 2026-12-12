@@ -106,7 +106,6 @@ async def test_cached_evidence_and_context_actions_follow_metadata_without_refoc
         await pilot.press('i')
         panel = canvas.query_one(GraphInspector)
         assert 'Last run: unknown' in text(panel, 'status')
-        assert not panel.query_one('#lineage-inspector-apply').display
         assert not panel.query_one('#lineage-inspector-diff').display
         assert graph.node_evidence[root].sources[0] in text(panel, 'evidence')
         canvas.set_model_badges(WorkspaceModelBadges(
@@ -124,21 +123,20 @@ async def test_cached_evidence_and_context_actions_follow_metadata_without_refoc
         assert all(part in status for part in ('FAILED', 'bad [name]', 'dev', 'last build',
                                                 'Pending AI', 'working tree', 'modified'))
         for control, action in (('edit', 'edit'), ('show', 'show'), ('diff', 'inspect-diff'),
-                                ('apply', 'apply-ai-file'), ('ai', 'ai-prompt'), ('menu', 'menu')):
+                                ('ai', 'ai-prompt'), ('menu', 'menu')):
             await pilot.click(f'#lineage-inspector-{control}')
             assert app.action_events[-1] == (root, action)
-        assert len(app.action_events) == 6 and not app.open_events
+        assert len(app.action_events) == 5 and not app.open_events
         source = graph.upstream[root][0]
         canvas.focus_node(source)
         assert 'Source freshness: WARN' in text(panel, 'status') and 'late import' in text(panel, 'status')
-        assert not panel.query_one('#lineage-inspector-apply').display
+        assert 'Pending AI' not in text(panel, 'status')
         assert 'FAILED' not in text(panel, 'status')
         canvas.focus_node(root)
         canvas.set_pending_files(())
         canvas.set_impact_report(None)
         canvas.set_model_badges(WorkspaceModelBadges.empty())
         assert 'Pending AI' not in text(panel, 'status') and 'FAILED' not in text(panel, 'status')
-        assert not panel.query_one('#lineage-inspector-apply').display
         assert not panel.query_one('#lineage-inspector-diff').display
 
 

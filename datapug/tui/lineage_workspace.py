@@ -28,6 +28,7 @@ from datapug.dbt_run import (
     DbtRun, _selector_literal, dbt_named_selectors, prepare_dbt_run,
 )
 from datapug.diff_state import DiffMode, file_diff_to_inline_changes
+from datapug.line_patch import LinePatch
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 from datapug.lineage_positions import LineagePositions
 from datapug.shadow_git import FileDiff
@@ -42,6 +43,7 @@ from .lineage_dispatch import (
 )
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
+from .pending_edits import ApplyFileButton
 from .query_editor import QueryTextArea
 from .query_toolbar import QueryActions
 
@@ -153,39 +155,64 @@ class LineageCodePopup(Vertical):
     def __init__(self, *, id: str = 'lineage-code-popup') -> None:
         super().__init__(id=id)
         self.node_key = ''
+        self.path = ''
         self.code_text = ''
         self.display = False
+        self.viewer = QueryTextArea('', read_only=True, show_line_numbers=True, id='lineage-show-code')
+        self.apply_button = ApplyFileButton('Apply', id='lineage-show-apply', variant='success', compact=True)
 
     def compose(self) -> ComposeResult:
         with FloatingHeader('#lineage-code-popup', id='lineage-show-header', classes='lineage-floating-header'):
             yield Static('', id='lineage-show-title', classes='lineage-floating-title', markup=False)
             yield Static('Read-only', id='lineage-show-badge', classes='lineage-floating-badge', markup=False)
+            yield self.apply_button
             yield Button('Edit', id='lineage-show-edit', compact=True, tooltip='Open in full in-graph query editor')
             yield Button('Show diffs', id='lineage-show-diffs', compact=True,
                          tooltip='Inspect code changes, columns, and downstream impact')
             yield Button('Copy', id='lineage-show-copy', compact=True, tooltip='Copy code to clipboard')
             yield Button(Content('[x]'), id='lineage-show-close', classes='pane-close', compact=True,
                          tooltip='Close code preview (Esc)')
-        yield QueryTextArea('', read_only=True, show_line_numbers=True, id='lineage-show-code')
+        yield self.viewer
 
     def show_code(self, key: str, title: str, path: str, text: str, *, dialect: str, row: int = 0) -> None:
         self.node_key = key
+        self.path = path
         self.code_text = text
         suffix = Path(path).suffix.lower()
-        viewer = self.query_one('#lineage-show-code', QueryTextArea)
+        viewer = self.viewer
         viewer.dialect = dialect
         viewer.file_format = 'sql' if suffix == '.sql' else 'yaml' if suffix in {'.yml', '.yaml'} else 'text'
         viewer.load_text(text)
         viewer.move_cursor((min(max(0, row), max(0, viewer.document.line_count - 1)), 0))
         heading = self.query_one('#lineage-show-title', Static)
-        label = f'{title} · {path}' if path else title
+        label = f'{title} · {path}' if title else path
         heading.update(label)
         heading.tooltip = Content(label)
+        self.query_one('#lineage-show-edit').display = bool(key)
+        self.query_one('#lineage-show-diffs').display = bool(key)
         self.display = True
+
+    def show_review(self, review: LinePatch | FileDiff | None) -> None:
+        """Bind Apply to the exact proposal or on-disk diff shown, never to the focused card."""
+        patch = review if isinstance(review, LinePatch) else None
+        if patch is not None and patch.before != self.code_text:
+            # A single hunk was applied. The remaining edits have a new authored baseline.
+            self.code_text = patch.before
+            self.viewer.load_text(patch.before)
+        self.viewer.set_pending_patch(patch)
+        self.apply_button.patch = review
+        self.apply_button.display = review is not None
+        self.apply_button.tooltip = ('Write the proposed edits to this file only' if patch else
+                                     'Accept the AI edits in this file only and unlock it for editing')
+        self.query_one('#lineage-show-badge').display = review is None
+        self.query_one('#lineage-show-copy').tooltip = 'Copy proposed file' if patch else 'Copy code to clipboard'
 
     def close_popup(self) -> None:
         self.display = False
         self.node_key = ''
+        self.path = ''
+        self.apply_button.patch = None
+        self.viewer.set_pending_patch(None)
         self.code_text = ''
 
     def action_close(self) -> None:
@@ -932,15 +959,25 @@ class LineageWorkspace:
             self.diff_popup.close_popup()
             if self.visible:
                 if self.code_popup.display:
-                    self.code_popup.query_one('#lineage-show-code', QueryTextArea).focus()
+                    self.code_popup.viewer.focus()
                 else:
                     self.canvas.focus_view()
 
     def sync_pending_files(self) -> None:
-        if self.visible:
-            self.canvas.set_pending_files(self.ide.pending_edits.lineage_paths())
+        if not self.visible:
+            return
+        paths = self.ide.pending_edits.lineage_paths()
+        self.canvas.set_pending_files(paths)
+        popup = self.code_popup
+        review = popup.apply_button.patch
+        if isinstance(review, LinePatch):
+            chat = self.ide.ai_panel.chat
+            if popup.path not in paths or not chat or chat.file_patches().get(popup.path) is not review:
+                popup.show_review(None)
+        elif review is not None and review != self.ai_file_diff(popup.node_key):
+            popup.show_review(None)
 
-    def review_pending_file(self, path: str = '') -> None:
+    def review_pending_file(self) -> None:
         ide = self.ide
         chat = ide.ai_panel.chat
         paths = ide.pending_edits.lineage_paths()
@@ -953,20 +990,30 @@ class LineageWorkspace:
                     and chat is ide.ai_panel.chat and chat.proposal is proposal):
                 ide.pending_edits.open(chat, selected)
 
-        if path or len(paths) == 1:
-            review(path or paths[0])
+        if len(paths) == 1:
+            review(paths[0])
         else:
             anchor = self.canvas.query_one('#lineage-apply-ai', Button)
             ide.push_screen(QueryActions([Option(Text(p), id=p) for p in paths], anchor), review)
 
-    def finish_file_review(self, saved: bool | None) -> None:
-        if not self.visible:
+    def can_apply_shown(self, review: LinePatch | FileDiff) -> bool:
+        ide, popup = self.ide, self.code_popup
+        if (not self.visible or ide._modal_open() or self.diff_popup.display or self._context != self.context()
+                or (popup.node_key and not self.current) or not popup.viewer.is_on_screen
+                or not popup.apply_button.is_on_screen or popup.apply_button.patch is not review):
+            return False
+        if ide.session.busy or ide.runs.busy:
+            ide._set_status('Wait for the current operation to finish before applying AI edits.')
+            return False
+        return True
+
+    def accept_shown_file(self, reviewed: FileDiff) -> None:
+        if not self.can_apply_shown(reviewed):
             return
-        if saved:
-            self.close_diff_popup()
-            self.close_show()
-        self.sync_pending_files()
-        self.canvas.focus_view()
+        if self.ai_file_diff(self.code_popup.node_key) != reviewed:
+            self.ide._set_status('AI edits changed. Reopen Show to review this file.')
+            return
+        self.ide.diff_controller.handle_bar_action('accept-file', reviewed=reviewed)
 
     def ai_file_diff(self, key: str) -> FileDiff | None:
         if not self.visible or not self.graph or not self.impact_report:
@@ -995,7 +1042,6 @@ class LineageWorkspace:
             self.ide._sync_layout()
         popup = self.diff_popup
         popup.show_impact(report, impact)
-        popup.query_one('#lineage-diff-apply').display = self.ai_file_diff(key) is not None
         self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
         popup.focus()
         target_name = impact.name if impact else report.label
@@ -1189,18 +1235,42 @@ class LineageWorkspace:
         if not node.path:
             self.ide._set_status('No authored file to show for this catalog or package resource.')
             return
+        self.show_file(node.path, key=key)
+
+    def show_file(self, path: str, *, key: str = '') -> None:
+        """Show a node's authored file or a staged file that may not have a card yet."""
+        chat = self.ide.ai_panel.chat
+        patch = chat.file_patches().get(path) if chat and path in self.ide.pending_edits.lineage_paths() else None
+        if not key and not patch:
+            return
+        graph = self.graph
+        if not key and graph and self.current:
+            key = next((k for k, n in graph.nodes.items() if n.path == path), '')
+        node = graph.node(key) if graph and key else None
         home = self.ide._dbt_home
+        mgr = self.ide.diff_controller.active_manager()
+        fdiff = mgr.file_diff(path) if mgr is not None else None
+        review: LinePatch | FileDiff | None = patch
+        if patch is None and fdiff and mgr and mgr.mode == DiffMode.AI_REVIEW and fdiff == self.ai_file_diff(key):
+            review = fdiff
         text: str | None = None
         for _, link, draft in self.ide._dbt_page_drafts(home):
-            if link['path'] == node.path:
+            if link['path'] == path:
                 text = draft.authored
                 break
-        if text is None:
+        if text is None or isinstance(review, FileDiff):
             try:
-                text = DbtFiles(home).read(node.path).text
+                disk = DbtFiles(home).read(path, missing=patch is not None).text
             except (DbtError, OSError) as exc:
-                self.ide._set_status(str(exc) if isinstance(exc, DbtError) else f'Cannot read {node.path}.')
+                self.ide._set_status(str(exc) if isinstance(exc, DbtError) else f'Cannot read {path}.')
                 return
+            if text is None:
+                text = disk
+            elif text != disk:
+                # An authored draft isn't evidence of the changes already on disk.
+                review = None
+        if patch is not None and patch.before != text:
+            review = None
         if self.graph_edit:
             if not self.ide._finish_yaml_edit():
                 return
@@ -1210,14 +1280,13 @@ class LineageWorkspace:
         self.diff_popup.close_popup()
         self.graph_show_key = key
         popup = self.code_popup
-        popup.show_code(key, node.display_name, node.path, text, dialect=self.ide.session.dialect, row=node.row)
-        viewer = popup.query_one('#lineage-show-code', QueryTextArea)
-        mgr = self.ide.diff_controller.active_manager()
-        fdiff = mgr.file_diff(node.path) if mgr is not None else None
-        viewer.set_inline_diff(file_diff_to_inline_changes(fdiff))
+        popup.show_code(key, node.display_name if node else '', path, text, dialect=self.ide.session.dialect,
+                        row=node.row if node else 0)
+        popup.viewer.set_inline_diff(file_diff_to_inline_changes(fdiff))
+        popup.show_review(review)
         self._place_floating(popup, width_ratio=0.66, height_ratio=0.72, reset=True)
-        viewer.focus()
-        self.ide._set_status(f'Showing {node.path} (read-only)')
+        popup.viewer.focus()
+        self.ide._set_status(f'Showing {path} (read-only)')
 
     def ai_prompt(self, key: str) -> None:
         """Open a compact prompt box, load the node into AI context, and launch the assistant on Enter."""

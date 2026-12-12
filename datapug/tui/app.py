@@ -87,6 +87,7 @@ from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
 from datapug.repo_formatting import REPO_FORMAT_CONFIG_NAMES, TOOL_LABELS as PROJECT_TOOLS, RepoFormatConfig
 from datapug.diff_state import DiffMode
 from datapug.run_history import RunNode, RunRecord
+from datapug.shadow_git import FileDiff
 from datapug.sql import ColumnDef, SqlError, format_parameters, line_column, relation_parts, statement_at
 from datapug.themes import CUSTOM_THEMES
 from datapug.yaml_form import YamlFormError
@@ -2154,7 +2155,10 @@ class DataPugApp(App):
     @on(ApplyFileButton.Requested)
     def _apply_inline_file(self, event: ApplyFileButton.Requested) -> None:
         event.stop()
-        self.pending_edits.apply(event.patch)
+        if isinstance(event.patch, FileDiff):
+            self.lineage.accept_shown_file(event.patch)
+        else:
+            self.pending_edits.apply(event.patch)
 
     @on(UnifiedDiffBar.ActionRequested)
     def _unified_diff_action(self, event: UnifiedDiffBar.ActionRequested) -> None:
@@ -5652,7 +5656,9 @@ class DataPugApp(App):
 
     @on(Button.Pressed, '#lineage-show-copy')
     def _copy_lineage_show(self) -> None:
-        text = self.lineage.code_popup.code_text
+        popup = self.lineage.code_popup
+        patch = popup.viewer.pending_patch
+        text = patch.after if patch else popup.code_text
         if text:
             self.copy_to_clipboard(text)
             self._set_status('Code copied')
