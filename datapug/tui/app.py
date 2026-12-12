@@ -6146,6 +6146,7 @@ class DataPugApp(App):
             self.lineage.show_sql()
         try:
             opened = False
+            model = None
             if resource_key:
                 index = self._current_dbt_index(home)
                 if index is not None:
@@ -6163,6 +6164,8 @@ class DataPugApp(App):
                 drafts = self._dbt_yaml_drafts(home)
                 model = project.model(target_path, drafts)
                 if model is None:
+                    if open_yaml_form and not resource_key:
+                        raise DbtError("The selected model is no longer available. Refresh dbt Files.")
                     text = (
                         self.editor.text
                         if self._dbt_file and self._dbt_file["path"] == target_path
@@ -6179,7 +6182,13 @@ class DataPugApp(App):
                     self.open_dbt_file(home, model.properties,
                                        draft=DbtDraft(model.properties, before, add_description(model, before, "")))
             if open_yaml_form and self._can_edit_yaml() and self._yaml_form_page is None:
+                if model and (not self._dbt_file or self._dbt_file['path'] != model.properties):
+                    return
                 self.action_toggle_yaml_form()
+                if (model and self._yaml_form_page is not None
+                        and not self.query_one(YamlForm).select_test_model(model.name, model.version)):
+                    self.focus_raw_editor()
+                    self._set_status(f"No editable test entry for {model.name} in {model.properties}. Check the YAML.")
         except (DbtError, OSError) as exc:
             self._set_status(str(exc))
 
@@ -6233,11 +6242,30 @@ class DataPugApp(App):
             else:
                 self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
 
+        page = self._document_identity
+
+        def test_selected(selection: str | ArtifactFolder | None) -> None:
+            if selection is None or self._closing:
+                return
+            if not current() or self._document_identity != page:
+                self._set_status("The dbt workspace changed. Choose the model again.")
+            elif not self._dbt_action_allowed("Add new test"):
+                return
+            elif isinstance(selection, ArtifactFolder):
+                choose("manual")
+            elif self._dbt_home != home or not self.is_dbt_model(selection):
+                self._set_status("The dbt model or project changed. Refresh dbt Files and choose the model again.")
+            else:
+                self._open_dbt_properties(selection, open_yaml_form=True)
+
         self.palette.close()
         if initial_body:
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
         elif model or (folder is not None and folder.kind == "model"):
             self.push_screen(DbtNewModelScreen(home, folder), choose)
+        elif folder is not None and folder.kind == "test":
+            paths = tuple(sorted(self.query_one(DbtExplorer).model_paths, key=str.casefold))
+            self.push_screen(DbtModelScreen(paths, test_folder=folder), test_selected)
         else:
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder), created)
 

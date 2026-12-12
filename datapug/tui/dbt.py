@@ -1802,15 +1802,27 @@ class DbtModelScreen(DbtDialog):
     DbtModelScreen #dbt-models { height: auto; max-height: 18; }
     """
 
-    def __init__(self, paths: tuple[str, ...]) -> None:
+    def __init__(self, paths: tuple[str, ...], *, test_folder: ArtifactFolder | None = None) -> None:
         super().__init__()
         self.paths = paths
+        self.test_folder = test_folder
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
-            yield Static("Select a dbt model")
-            yield OptionList(*(Option(Text(path), id=path) for path in self.paths), id="dbt-models", markup=False)
-            yield Button("Close", id="dbt-close")
+            yield Static("Add new test · Select a model to open its test sheet" if self.test_folder else "Select a dbt model")
+            if self.paths:
+                yield OptionList(*(Option(Text(path), id=path) for path in self.paths), id="dbt-models", markup=False)
+            else:
+                yield Static("No indexed models. Add a model or refresh dbt Files.")
+            with Horizontal(classes="dbt-buttons"):
+                if self.test_folder:
+                    yield Button("New SQL test…", id="dbt-new-sql-test", compact=True,
+                                 tooltip="Create a standalone SQL test manually or with AI in this folder")
+                yield Button("Close", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-new-sql-test")
+    def _sql_test(self) -> None:
+        self.dismiss(self.test_folder)
 
     @on(OptionList.OptionSelected, "#dbt-models")
     def _model(self, event: OptionList.OptionSelected) -> None:

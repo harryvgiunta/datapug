@@ -14,7 +14,7 @@ Open or create a model, edit its YAML, and review local changes without running 
 
 From any page in the active dbt project, including `README.md`, open **Actions → Project Actions** to create a file, edit variables, open Project Home, or use the project tools listed under **dbt → Files → Actions**. You don't need to switch to a SQL page or type a backslash command. Opening the menu doesn't run anything.
 
-Use **New File** (`\dbt-new-file`) for a project-relative filename. To create a file in a specific folder, expand it and choose **Add new model**, **Add new test**, or **Add new macro**. These create `.sql` files and accept subfolders. Existing analysis, snapshot, and seed folders also offer manual creation.
+Use **New File** (`\dbt-new-file`) for a project-relative filename. **Add new model** and **Add new macro** create `.sql` files in the chosen folder and accept subfolders. For a standalone SQL test in a test folder, choose **Add new test → New SQL test…**. Existing analysis, snapshot, and seed folders also offer manual creation.
 
 For an AI-drafted singular test or macro, enter a filename, choose **Add with AI**, describe the task, then choose **Generate**. Review or edit the draft before **Create**. See [AI assistance](ai.md) for chat-based model creation.
 
@@ -32,6 +32,8 @@ Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file.
 | Any linked project file, including `README.md` | Click **[x]** beside the filename, choose **Actions → Close File**, or press **Alt+W** in the editor. Close returns to the most recently used query or file still open in this workspace. If none remain, the editor shows **No files open**. Reopen the draft from **Pages** or the file from **dbt → Files**. |
 
 ## Edit YAML and add tests
+
+In **dbt → Files**, expand **tests** and choose **Add new test**. Select a model and press **Enter** to open its row in the **Tests** sheet, even in shared YAML. If the model has no properties file, DataPug opens a draft beside the model. Stay on the model row or move to a column and press **T** to add a test.
 
 Open a `.yml` or `.yaml` file in **dbt → Files** and press **Alt+Y** to switch between **Raw** and **Form**. Use the arrow keys or **Tab** and **Shift+Tab** to move between cells. **Enter** edits a cell and applies the change; **Esc** cancels.
 

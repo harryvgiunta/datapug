@@ -122,6 +122,29 @@ class YamlForm(Vertical):
         self._filename = filename
         self._show_document(doc, selection=doc.path_at_line(row))
 
+    def select_test_model(self, name: str, version: str) -> bool:
+        """Match the exact owner in the open draft: several entries can share a YAML line."""
+        doc = self._document
+        if doc is None or not self.sheet.tests:
+            return False
+        owner: YamlPath = ()
+        for group, key, value in (("models", "name", name), ("versions", "v", version)):
+            if not value:
+                break
+            collection = (*owner, group)
+            if collection not in doc.children(owner) or doc.kind(collection) != "list":
+                return False
+            for item in doc.children(collection):
+                field = (*item, key)
+                if field in doc.children(item) and doc.kind(field) in {"text", "integer"} and doc.value(field) == value:
+                    owner = item
+                    break
+            else:
+                return False
+        self.sheet.select_path(owner)
+        self._sync_tools()
+        return True
+
     def refresh_document(self, text: str) -> None:
         self._show_document(YamlFormDocument(text), keep_location=True)
 

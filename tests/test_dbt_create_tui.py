@@ -6,13 +6,15 @@ import re
 from typing import Any
 
 import pytest
-from textual.widgets import Button, Input, Select, Static, TextArea
+import yaml
+from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
 from datapug.ai.client import AIConfig
 from datapug.dbt_create import ArtifactFolder
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtCreateScreen, DbtNewModelScreen
+from datapug.tui.dbt import DbtCreateScreen, DbtModelScreen, DbtNewModelScreen
 from datapug.tui.session import Session
+from datapug.tui.yaml_sheet import YamlSheet
 from tests.omp_test_support import ScriptedOmpTransport, install_omp
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
@@ -145,8 +147,66 @@ async def open_folder(app, pilot, tree, kind, path):
     tree.focus()
     tree.move_cursor(node)
     await pilot.press("enter")
+    if kind == "test":
+        assert isinstance(app.screen, DbtModelScreen)
+        assert await pilot.click("#dbt-new-sql-test")
     assert isinstance(app.screen, DbtNewModelScreen if kind == "model" else DbtCreateScreen)
     return app.screen
+
+
+@async_test
+async def test_add_test_targets_chosen_version_in_shared_yaml(tmp_path, parquet_source):
+    root = project(tmp_path, extra={"test-paths": ["checks"]})
+    put(root, "models/active.sql", "select 1 as id")
+    put(root, "models/orders_v2.sql", "select 1 as id")
+    original = ("# keep\nmodels: [{name: active, tests: [existing]}, {name: orders, versions: "
+                "[{v: 1}, {v: 2, columns: [{name: id, tests: [unique]}]}]}]\n")
+    props = put(root, "models/shared.yaml", original)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace"))
+    async with app.run_test(size=(135, 44)) as pilot:
+        tree = await open_home(app, pilot, root)
+        await select(tree, pilot, ("file", "models/active.sql"))
+        await select(tree, pilot, ArtifactFolder("test", Path("checks")))
+        choices = app.screen.query_one("#dbt-models", OptionList)
+        assert choices.has_focus
+        await pilot.press("down", "enter")
+        sheet = app.query_one(YamlSheet)
+        assert sheet.has_focus and sheet.tests and sheet.current_field == ("models", 1, "versions", 1)
+        assert app.editor.text == original
+        await pilot.press("down", "t", *"not_null", "enter")
+        assert sheet.test_path == ("models", 1, "versions", 1, "columns", 0, "tests", 1)
+        await select(tree, pilot, ("file", "models/active.sql"))
+        assert props.read_text() == original.replace("[unique]", "[unique, not_null]")
+        assert not (root / "checks").exists() and not app.session.history
+
+
+@async_test
+async def test_add_test_cancel_and_stale_choice_leave_no_draft_then_first_test_autosaves(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    put(root, "models/orders.sql", "select 1 as id")
+    props = root / "models/orders.yml"
+    app = DataPugApp(workspace(tmp_path))
+    async with app.run_test(size=(125, 42)) as pilot:
+        tree = await open_home(app, pilot, root)
+        action = ArtifactFolder("test", Path("tests"))
+        page = app._document_identity
+        await select(tree, pilot, action)
+        await pilot.press("escape")
+        assert app._document_identity == page and not props.exists()
+        await select(tree, pilot, action)
+        with monkeypatch.context() as changed:
+            changed.setitem(app.session.sources, app.session.active_id, copy(app.session.source))
+            await pilot.press("enter")
+        assert app._document_identity == page and not props.exists()
+        await select(tree, pilot, action)
+        await pilot.press("enter")
+        sheet = app.query_one(YamlSheet)
+        assert sheet.has_focus and sheet.tests and not props.exists()
+        await pilot.press("t", *"non_empty", "enter")
+        await select(tree, pilot, ("file", "models/orders.sql"))
+        model, = yaml.safe_load(props.read_text())["models"]
+        assert model["name"] == "orders" and model["data_tests"] == ["non_empty"]
+        assert not app.session.history and not (root / "tests").exists()
 
 
 @async_test
