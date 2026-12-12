@@ -1,6 +1,7 @@
 """Phase 5 & 6 tests: Lineage Graph Action Continuity, Coherent dbt ls Selection, Evidence & Influence UI."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -11,14 +12,14 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.workspace_runs import RunNode, RunRecord
 from datapug.tui.dbt import (
     DbtColumnTestScreen,
-    DbtDeleteModelScreen,
+    DbtDeleteFileScreen,
     DbtMoveScreen,
     DbtRenameScreen,
 )
 from datapug.tui.dbt_exposures import ExposureEditorScreen
 from datapug.tui.dbt_unit_tests import UnitTestEditor
 from datapug.tui.lineage_canvas import LineageCanvas
-from datapug.tui.lineage_dispatch import available_graph_actions, build_graph_action_target
+from datapug.tui.lineage_dispatch import build_graph_action_target
 from datapug.tui.lineage_workspace import (
     GraphExecutionScopeScreen,
     LineageActions,
@@ -28,6 +29,7 @@ from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
+from tests.test_lineage_workspace import choose_lineage_action
 from tests.test_native_tui import async_test
 
 
@@ -156,32 +158,40 @@ async def test_phase5_graph_actions_rename_move_delete_yaml_coltest_unittest_and
         # 1. Context menu exposes all expected Phase 5 actions.
         target = build_graph_action_target(app, app.lineage, fct_key)
         assert target is not None
-        action_ids = {item.id for item in available_graph_actions(app, graph, target)}
-        for expected in (
-            "rename-model", "move-model", "delete-model",
-            "open-yaml", "document-model",
-            "add-column-test", "create-data-test", "create-unit-test",
-            "create-exposure", "preview", "compile-preview-draft",
-            "toggle-select", "execution-scope", "explain-evidence",
+        app.lineage.menu(fct_key)
+        await pilot.pause()
+        assert isinstance(app.screen, LineageActions)
+        menu = app.screen.query_one(OptionList)
+        root_ids = {option.id for option in menu.options}
+        assert {"preview", "compile-preview-draft", "toggle-select"} <= root_ids
+        for group, expected in (
+            ("group-manage", {"rename-model", "move-model", "delete-model"}),
+            ("group-inspect", {"open-yaml", "document-model", "explain-evidence"}),
+            ("group-create", {"add-column-test", "create-data-test", "create-unit-test", "create-exposure"}),
+            ("group-build", {"execution-scope"}),
         ):
-            assert expected in action_ids, f"Missing graph action {expected}"
+            assert not expected & root_ids
+            menu.highlighted = menu.get_option_index(group)
+            await pilot.press("enter")
+            assert expected <= {option.id for option in menu.options if not option.disabled}
+            await pilot.press("left")
+            assert menu.has_focus and menu.highlighted == menu.get_option_index(group)
+        await pilot.press("escape")
 
         # 2. Rename / Move / Delete / Unit Test modals open cleanly from graph dispatch.
-        for action_id, expected_screen in (
-            ("rename-model", DbtRenameScreen),
-            ("move-model", DbtMoveScreen),
-            ("delete-model", DbtDeleteModelScreen),
-            ("create-unit-test", UnitTestEditor),
+        for group, action_id, expected_screen in (
+            ("group-manage", "rename-model", DbtRenameScreen),
+            ("group-manage", "move-model", DbtMoveScreen),
+            ("group-manage", "delete-model", DbtDeleteFileScreen),
+            ("group-create", "create-unit-test", UnitTestEditor),
         ):
-            app.lineage.perform(fct_key, action_id)
-            await pilot.pause()
+            await choose_lineage_action(app, pilot, fct_key, group, action_id)
             assert isinstance(app.screen, expected_screen), f"{action_id} opened {type(app.screen).__name__}"
             await pilot.press("escape")
             await pilot.pause()
 
         # 3. Add Column Test workflow previews and applies lossless YAML edit preserving comments.
-        app.lineage.perform(fct_key, "add-column-test")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "group-create", "add-column-test")
         assert isinstance(app.screen, DbtColumnTestScreen)
         app.screen.query_one("#dbt-coltest-column", Input).value = "amount"
         app.screen.query_one("#dbt-coltest-type", Select).value = "not_null"
@@ -199,16 +209,14 @@ async def test_phase5_graph_actions_rename_move_delete_yaml_coltest_unittest_and
         app.lineage.canvas.toggle_multi_select(stg_key)
         app.lineage.canvas.toggle_multi_select(fct_key)
         await pilot.pause()
-        app.lineage.perform(fct_key, "create-exposure")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "group-create", "create-exposure")
         assert isinstance(app.screen, ExposureEditorScreen)
         assert "ref('fct_orders')" in app.screen._deps and "ref('stg_orders')" in app.screen._deps
         await pilot.press("escape")
         await pilot.pause()
 
         # 5. Jump to YAML Properties opens schema.yml cleanly.
-        app.lineage.perform(fct_key, "open-yaml")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "group-inspect", "open-yaml")
         assert app._dbt_file is not None and app._dbt_file["path"] == "models/schema.yml"
 
 
@@ -239,8 +247,7 @@ async def test_phase5_split_preview_built_vs_compile_draft_and_test_node_run_and
 
         # 1. "Query Built Relation" (preview) opens native SELECT without running dbt.
         before = len(calls)
-        app.lineage.perform(fct_key, "preview")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "preview")
         assert "SELECT * FROM" in app.editor.text and "LIMIT 100" in app.editor.text
         assert len(calls) == before
 
@@ -249,8 +256,7 @@ async def test_phase5_split_preview_built_vs_compile_draft_and_test_node_run_and
         monkeypatch.setattr(app, "_preview_dbt_model", lambda live=False: preview_calls.append(live))
         await pilot.press("alt+l")
         await feedback_ready(app, pilot)
-        app.lineage.perform(fct_key, "compile-preview-draft")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "compile-preview-draft")
         assert preview_calls == [False]
         assert app._dbt_file is not None and app._dbt_file["path"] == "models/marts/fct_orders.sql"
 
@@ -258,7 +264,7 @@ async def test_phase5_split_preview_built_vs_compile_draft_and_test_node_run_and
         await pilot.press("alt+l")
         await feedback_ready(app, pilot)
         before = len(calls)
-        app.lineage.perform(singular_test_key, "run-test-node")
+        await choose_lineage_action(app, pilot, singular_test_key, "run-test-node")
         await app.workers.wait_for_complete()
         await pilot.pause()
         test_calls = [args for verb, args in calls[before:] if verb == "test"]
@@ -269,7 +275,7 @@ async def test_phase5_split_preview_built_vs_compile_draft_and_test_node_run_and
 
         # 4. Exposure upstream build dispatches dbt build --select +exposure:revenue_dashboard.
         before = len(calls)
-        app.lineage.perform(exp_key, "build-exposure-upstream")
+        await choose_lineage_action(app, pilot, exp_key, "build-exposure-upstream")
         await app.workers.wait_for_complete()
         await pilot.pause()
         build_calls = [args for verb, args in calls[before:] if verb == "build"]
@@ -303,10 +309,7 @@ async def test_phase5_split_preview_built_vs_compile_draft_and_test_node_run_and
         app.runs.records.insert(0, fail_rec)
         target = build_graph_action_target(app, app.lineage, fct_key)
         assert target is not None and target.failed_run is not None
-        action_ids = {item.id for item in available_graph_actions(app, graph, target)}
-        assert "investigate-failure" in action_ids
-        app.lineage.perform(fct_key, "investigate-failure")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "investigate-failure")
         assert "Focused failure evidence in Runs" in str(app.query_one("#status", Static).content)
 
 
@@ -316,10 +319,14 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
     monkeypatch.setenv("DBT_PROFILES_DIR", str(root))
 
     ls_invocations: list[tuple[str, ...]] = []
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def fake_execute(run, args, events):
         if events.verb == "list":
             ls_invocations.append(tuple(args))
+            if len(ls_invocations) == 1:
+                started.set()
+                await release.wait()
             events.invocation = "inv-scope-ls"
             has_exclude = "--exclude" in args
             ind = args[args.index("--indirect-selection") + 1] if "--indirect-selection" in args else "eager"
@@ -361,7 +368,18 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
         app.lineage.open_execution_scope()
         await pilot.pause()
         assert isinstance(app.screen, GraphExecutionScopeScreen)
+        # A late result for an earlier exclusion must not enable either action.
+        await pilot.click('#scope-resolve')
+        await asyncio.wait_for(started.wait(), timeout=10)
         app.screen.query_one("#scope-exclude", Input).value = "fct_orders"
+        await pilot.pause()
+        release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.screen.query_one('#scope-highlight', Button).disabled
+        assert app.screen.query_one('#scope-run', Button).disabled
+        assert 'Resolve again' in str(app.screen.query_one('#scope-message', Static).content)
+        assert canvas.execution_scope is None
         app.screen.query_one("#scope-indirect", Select).value = "cautious"
         await pilot.pause()
         await pilot.click("#scope-resolve")
@@ -398,6 +416,76 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
 
 
 @async_test
+async def test_create_uses_clicked_node_or_its_explicit_selection_including_hidden(tmp_path):
+    from textual.widgets import TextArea
+    from datapug.tui.dbt import DbtCreateScreen
+
+    root = _continuity_project(tmp_path)
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'data'))
+    async with app.run_test(size=(160, 54)) as pilot:
+        app.open_dbt_file(str(root), 'models/marts/fct_orders.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        graph = canvas.graph
+        fact = next(k for k, n in graph.nodes.items() if n.display_name == 'fct_orders')
+        staging = next(k for k, n in graph.nodes.items() if n.display_name == 'stg_orders')
+        source = next(k for k, r in graph.index.resources.items() if r.source == 'raw' and r.name == 'orders')
+        canvas.focus_node(staging)
+        await pilot.press('space')
+        assert canvas.apply_selector('fct_orders')
+        assert staging not in canvas.visible_keys and fact in canvas.visible_keys
+        canvas.focus_node(fact)
+        await feedback_ready(app, pilot)
+
+        async def check_create(expected, hidden=0):
+            before = canvas.multi_selected.copy()
+            for command in ('create-downstream-model', 'create-exposure'):
+                canvas.focus_view()
+                await pilot.press('m')
+                assert isinstance(app.screen, LineageActions)
+                menu = app.screen.query_one(OptionList)
+                menu.highlighted = menu.get_option_index('group-create')
+                await pilot.press('enter')
+                label = str(menu.get_option(command).prompt)
+                if len(expected) > 1:
+                    assert f'{len(expected)} selected' in label
+                    if hidden:
+                        assert f'{hidden} hidden' in label
+                    else:
+                        assert 'hidden' not in label
+                else:
+                    assert 'Selection' not in label
+                menu.highlighted = menu.get_option_index(command)
+                await pilot.press('enter')
+                await pilot.pause()
+                if command == 'create-downstream-model':
+                    assert isinstance(app.screen, DbtCreateScreen)
+                    body = app.screen.query_one('#dbt-create-body', TextArea).text
+                    assert body.count('{{') == len(expected)
+                    assert all('{{ ' + expr + ' }}' in body for expr in expected)
+                else:
+                    assert isinstance(app.screen, ExposureEditorScreen)
+                    assert sorted(app.screen._deps) == sorted(expected)
+                await pilot.press('escape')
+                assert canvas.multi_selected == before and canvas.focused_key == fact
+
+        # One hidden node, then multiple unrelated nodes, must not hijack Create.
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(source)
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(fact)
+        deps = ["ref('fct_orders')", "ref('stg_orders')", "source('raw', 'orders')"]
+        await check_create(deps, hidden=2)
+        assert canvas.apply_selector('All')
+        await check_create(deps)
+        canvas.clear_multi_select()
+        await check_create(["ref('fct_orders')"])
+        canvas.toggle_multi_select(fact)
+        await check_create(["ref('fct_orders')"])
+
+
+@async_test
 async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_downstream_model(tmp_path, monkeypatch):
     from textual.widgets import TextArea
     from datapug.tui.dbt import DbtCreateScreen
@@ -425,8 +513,7 @@ async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_dow
         # 1. Source node offers Check Source Freshness scoped to exact source selector.
         src_target = build_graph_action_target(app, app.lineage, src_key)
         assert src_target is not None
-        assert "source-freshness" in {item.id for item in available_graph_actions(app, graph, src_target)}
-        app.lineage.perform(src_key, "source-freshness")
+        await choose_lineage_action(app, pilot, src_key, "source-freshness")
         assert freshness_calls == ["source:raw.orders"]
 
         # 2. Multi-selected upstream resources offer Create Downstream Model prefilled with exact refs;
@@ -437,8 +524,7 @@ async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_dow
         await pilot.press("space")
         canvas.multi_selected.add("model.demo.deleted_stale_node")
         await pilot.pause()
-        app.lineage.perform(fct_key, "create-downstream-model")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "group-create", "create-downstream-model")
         assert isinstance(app.screen, DbtCreateScreen)
         body = app.screen.query_one("#dbt-create-body", TextArea).text
         assert "{{ ref('stg_orders') }}" in body and "{{ ref('fct_orders') }}" in body
@@ -468,9 +554,7 @@ async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_dow
         canvas.selected_column = "amount"
         col_target = build_graph_action_target(app, app.lineage, fct_key)
         assert col_target is not None and col_target.column == "amount"
-        assert "rename-column" in {item.id for item in available_graph_actions(app, app.lineage.graph, col_target)}
-        app.lineage.perform(fct_key, "rename-column")
-        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_key, "group-manage", "rename-column")
         assert isinstance(app.screen, DbtRenameScreen)
         assert app.screen.column_name == "amount"
         app.screen.query_one("#dbt-rename-name", Input).value = "gross_amount"

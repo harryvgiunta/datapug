@@ -44,7 +44,7 @@ def test_explicit_sources_or_project_disable_first_run(tmp_path):
 
 @pytest.mark.parametrize("name", ["memory", "settings", "workspace", "schema_cache"])
 def test_empty_existing_store_is_not_first_run(tmp_path, name):
-    documents = {"memory": memory(), "settings": {"version": 3, "ai_providers": []},
+    documents = {"memory": memory(), "settings": {"version": 4, "ai_providers": []},
                  "workspace": WorkspaceStore(tmp_path).document, "schema_cache": {"version": 1, "snapshots": {}}}
     write_json(tmp_path, name, documents[name])
     path = tmp_path / f"{name}.json"
@@ -132,7 +132,7 @@ def test_invalid_outcome_is_rejected_before_save(tmp_path, invalid):
     with pytest.raises(ValueError, match="setup_guide"):
         session.update_settings(setup_guide=invalid)
     assert session.offer_setup_guide and not session.settings_path.exists()
-    write_json(tmp_path, "settings", {"version": 3, "ai_providers": [], "setup_guide": invalid})
+    write_json(tmp_path, "settings", {"version": 4, "ai_providers": [], "setup_guide": invalid})
     original = session.settings_path.read_bytes()
     restored = Session(data_dir=tmp_path)
     assert not restored.offer_setup_guide

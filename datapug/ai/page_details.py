@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import aclosing
 
 from . import client
 
@@ -12,8 +11,8 @@ async def generate_details(config: client.AIConfig, document: str, *,
     """Only a complete, typed response may replace the two metadata fields."""
     if not document.strip():
         raise client.AIError("Write a query before generating its details.")
-    if len(document) > 65_536:
-        raise client.AIError("This query is too large to generate page details (65,536 character limit).")
+    if len(document) > 524_288:
+        raise client.AIError("This query is too large to generate page details (524,288 character limit).")
     messages = [
         {"role": "system", "content": (
             "Name and describe a native SQL document in DataPug (PostgreSQL, Cloudflare D1 SQLite, or local Parquet DuckDB). "
@@ -27,14 +26,17 @@ async def generate_details(config: client.AIConfig, document: str, *,
         {"role": "user", "content": json.dumps({"document": document}, ensure_ascii=False)},
     ]
 
-    async def no_tools(name: str, arguments: dict) -> str:
-        raise client.AIError("Page details generation does not allow tools.")
-
-    async with aclosing(client.run_turn(config, messages, [], no_tools, on_usage=on_usage)) as events:
-        async for _ in events:
-            pass
+    answer = await client.complete_once(
+        config,
+        messages,
+        max_response_chars=262_144,
+        timeout=120.0,
+        on_usage=on_usage,
+        oversized_message="AI returned oversized page details; existing details were kept.",
+        timeout_message="Page details generation timed out; existing details were kept.",
+    )
     try:
-        result = json.loads(messages[-1]["content"])
+        result = json.loads(answer)
         if not isinstance(result, dict) or set(result) != {"title", "description"}:
             raise ValueError
         for key, limit in (("title", 120), ("description", 2000)):

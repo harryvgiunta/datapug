@@ -24,13 +24,16 @@ from textual.widgets.option_list import Option
 from datapug.ai import client as ai_client
 from datapug.ai.client import AIConfig
 from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
+from datapug.ai.omp_rpc import check_omp_runtime
+from datapug.ai.sandbox import detect_sandbox_backend
+from datapug.ai.tasks import list_skills
 from datapug.credentials import CredentialError
 from datapug.dbt_preferences import POST_AI_HOOKS
 from datapug.keybindings import (
     DEFAULT_COMPLETION_KEYS, KEYBINDING_SCOPES, SCOPE_LABELS,
     key_identities, key_identity, key_label, validate_binding_key,
 )
-from datapug.storage import MAX_QUERY_TIMEOUT
+from datapug.storage import AI_EXECUTION_MODES, MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
@@ -55,8 +58,18 @@ MENUS: dict[str, str] = {
     "dbt-preferences": "DBT preferences",
     "formatting": "Code Formatting",
     "autocomplete": "Auto Complete",
-    "ai": "AI providers",
+    "ai_providers": "AI · Providers & Models",
+    "ai_runtime": "AI · Runtime & Sandbox",
+    "ai_permissions": "AI · Data & Execution",
+    "ai_assistance": "AI · Assistance & Skills",
+    "ai_usage": "AI · Usage",
     "keys": "Keybindings",
+}
+
+_EXECUTION_MODE_LABELS: dict[str, str] = {
+    "overlay": "Confined overlay (no shell · default)",
+    "sandbox": "Container sandbox (Docker/Podman)",
+    "trusted_host": "Trusted host (uncontained · host shell)",
 }
 
 _UPDATE_CHOICES = (
@@ -132,6 +145,60 @@ class BindingEntry:
     scope: str
     group: str
     editable: bool
+    app_binding: bool = False
+
+
+_WORKSPACE_MENUS = {
+    "Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
+    "Page / Conversation lists", "dbt Files",
+}
+
+
+def _app_overlaps(command: BindingEntry, other: BindingEntry) -> bool:
+    """Mirror DataPugApp.check_action gates, independent of the Settings section."""
+    if other.app_binding:
+        return True  # Textual replaces colliding keys on the same binding map.
+    if command.binding.id in {"app_close_output", "app_close_result_tab"}:
+        return other.group == "Results"
+    if other.scope == "menus" and other.group not in _WORKSPACE_MENUS:
+        return False  # A modal owns the keyboard.
+    if command.scope == "global":
+        return other.scope != "menus" or command.binding.priority
+    if other.scope == "query_intellisense_closed":
+        return True
+    if not command.binding.priority:
+        return False
+    if other.scope == "query_intellisense_open" or other.group == "Lineage editor":
+        return True
+
+    # These editor commands dispatch from the app *before* the focused pane.
+    # Include transient states (e.g. Cancel while busy), not just current focus.
+    action = command.binding.action.partition("(")[0]
+    if action == "cancel_operation":
+        return True
+    if action in {"run", "run_default", "run_selected", "run_or_chat", "compile"}:
+        if other.group in {"AI", "Sidebar"}:
+            return action in {"run_or_chat", "compile"}
+        return other.group not in {"Lineage canvas", "Lineage code preview"}
+    if other.group == "Find / Replace":
+        return action in {"find_sql", "save_file", "format_sql", "query_sections"}
+    return other.group == "Results" and action == "find_sql"
+
+
+def _bindings_overlap(left: BindingEntry, right: BindingEntry) -> bool:
+    if left.app_binding:
+        return _app_overlaps(left, right)
+    if right.app_binding:
+        return _app_overlaps(right, left)
+    if left.scope == right.scope:
+        return left.group == right.group
+    # Non-priority editing keys (including Tab to indent) remain fallbacks when
+    # IntelliSense doesn't consume the key.
+    if left.scope == "query_intellisense_open":
+        return right.scope == "query_intellisense_closed" and right.binding.priority
+    if right.scope == "query_intellisense_open":
+        return left.scope == "query_intellisense_closed" and left.binding.priority
+    return False
 
 
 def binding_catalog() -> list[BindingEntry]:
@@ -209,19 +276,28 @@ def binding_catalog() -> list[BindingEntry]:
     entries: list[BindingEntry] = []
     seen_ids: set[str] = set()
     for scope, group, raw in sources:
-        for binding in Binding.make_bindings(raw):
+        app_binding = scope == "global" or raw is editor_app_bindings
+        for spec in raw:
+            # make_bindings splits aliases; deduplicating by ID afterwards would
+            # silently drop all but the first key from conflict checks and Default.
+            if isinstance(spec, Binding):
+                binding = spec
+            elif len(spec) == 3:
+                binding = Binding(*spec)
+            else:
+                continue  # Two-item bindings have no description.
             if not binding.description:
                 continue
             if binding.id is not None:
                 if binding.id in seen_ids:
                     continue
                 seen_ids.add(binding.id)
-                entries.append(BindingEntry(binding, scope, group, True))
+                entries.append(BindingEntry(binding, scope, group, True, app_binding))
             else:
                 # Multi-key aliases (`ctrl+c,super+c`) without an ID are framework defaults.
                 if "," in str(binding.key):
                     continue
-                entries.append(BindingEntry(binding, scope, group, False))
+                entries.append(BindingEntry(binding, scope, group, False, app_binding))
     return entries
 
 
@@ -274,7 +350,11 @@ class SettingsScreen(ModalScreen[None]):
         super().__init__(**kwargs)
         self.ide = ide
         self.menu = menu
+        if self.menu not in MENUS:
+            self.menu = "general"
         self.rows: list[Row] = []
+        self._omp_check_status: str = "Select to check local OMP CLI and protocol v2"
+        self._sandbox_check_status: str = "Select to inspect Docker/Podman sandbox backend"
 
     @property
     def session(self):
@@ -358,19 +438,36 @@ class SettingsScreen(ModalScreen[None]):
                       "Only Ctrl+Space or explorer inspection can fetch missing values. "
                       "Values never go to disk and are cleared at exit. Changing these settings clears cached values.",
             "sources": "Connect PostgreSQL, Cloudflare D1 or a local Parquet file. SQL dialect and engine version follow the selected source.",
-            "workspace": "Create a dbt project with the setup assistant, or enable dbt for this data source to open an existing project. Disabling dbt suspends project files and tooling without deleting drafts or settings.",
+            "workspace": "Create an empty dbt project, or enable dbt to open an existing project. Disabling dbt keeps your drafts and settings.",
             "dbt-preferences": f"Model sections for dbt chat in {self.session.source.display}. Changes apply to new drafts only.",
             "autocomplete": "SQL completion preferences apply to all source dialects.",
-            "ai": "Provider forms require Save & use to activate changes. Permission toggles save immediately. Schema refreshes control AI metadata lookups, not IDE indexing. "
-                  "Test AI Queries checks final drafts and tries up to two SQL repairs. By default the database plans without running. Failed drafts require manual Apply anyway. "
-                  "Run read-only test queries opts into bounded execution instead; reads can still be expensive. "
-                  "PostgreSQL plans may expose schema details and literals. Result samples require Allow Sample Data. "
-                  "Sample records per read limits fetched rows. Request timeout caps checks and plans at 30 seconds. "
-                  "Automatically applied edits can create and update dbt project files. After publication, only opted-in dbt hooks may run. "
-                  "AI completion while typing sends the current SQL window and permitted cached schema after an idle pause; "
-                  "it never samples rows or auto-applies; SQL literals may contain sensitive data. F4 or Ctrl+Shift+Space requests it manually. "
-                  "Auto-document page details sends only the query text after a successful run when a page has no title or description. "
-                  "Disabling reads does not remove data already shared in chat.",
+            "ai_providers": (
+                "Provider forms require Save & use to activate changes. Custom OpenAI-compatible endpoints "
+                "and full /chat/completions URLs stay routed through DataPug's loopback forwarder; keys and "
+                "headers never enter OMP config files, CLI arguments, or sandboxes. Effort controls model reasoning."
+            ),
+            "ai_runtime": (
+                "OMP runs locally as a protocol v2 orchestrator with --no-tools isolation. "
+                "Confined overlay (default) needs no Docker and provides full multi-file read/search/edit authoring. "
+                "Container sandbox adds isolated shell execution and never silently falls back to the host. "
+                "Trusted host is an explicit opt-in with local-account access (provider secrets remain scrubbed)."
+            ),
+            "ai_permissions": (
+                "Permission toggles save immediately. Share schema metadata controls AI metadata lookups, not IDE indexing. "
+                "Validate proposed SQL and Allow read-only SQL execution apply to native SQL checks only. "
+                "Post AI dbt hooks require separate explicit authorization and still block protected targets. "
+                "Disabling reads does not retract data already sent in an earlier chat."
+            ),
+            "ai_assistance": (
+                "Automatically applied edits can create and update dbt project files, never function definitions or DB runs. "
+                "AI completion while typing sends the current SQL window and permitted cached schema after a 750ms pause; "
+                "it never samples rows or auto-applies; F4 or Ctrl+Shift+Space requests it manually. "
+                "Auto-document page details sends only query text after a successful run on blank pages."
+            ),
+            "ai_usage": (
+                "Per-workspace request, acceptance, and provider-reported token counts across Chat, Inline completion, "
+                "and Utilities (including Dreams explanations). Unreported provider counts stay unknown, never zero."
+            ),
             "keys": "Shortcuts are scoped by pane state: Query Editing (Intellisense Open / Closed), "
                     "Lineage, Menus, and Global. Select any editable shortcut to change it, or choose "
                     "Restore Defaults to reset all custom keybindings. Keys can be reused across non-overlapping scopes.",
@@ -390,7 +487,11 @@ class SettingsScreen(ModalScreen[None]):
             "workspace": "space toggle dbt · ↓ project actions · enter open or create",
             "dbt-preferences": "enter / click change choice",
             "autocomplete": "enter / click toggle",
-            "ai": "enter / click toggle or edit",
+            "ai_providers": "enter / click edit provider",
+            "ai_runtime": "enter / click check, toggle or edit",
+            "ai_permissions": "enter / click toggle or edit",
+            "ai_assistance": "enter / click toggle or inspect",
+            "ai_usage": "read-only workspace usage summary",
             "keys": "enter / click edit shortcut or restore defaults",
         }[self.menu]
         hint.update(f"↑↓ navigate · {action} · tab switch panel · esc back / close")
@@ -494,36 +595,90 @@ class SettingsScreen(ModalScreen[None]):
                         f"{len(trusted_fmts)} trusted workspace fingerprint(s)",
                         "revoke-formatters",
                     ))
-            return [*existing, Row("New dbt Project with AI", "create and open a new project", "dbt-setup")]
-        if self.menu == "ai":
+            return [Row("New dbt project", "create an empty project and open a query", "dbt-setup"), *existing]
+        if self.menu == "ai_providers":
             config = self.session.ai_config
-            return [
+            rows = [
                 Row("Providers", next((profile["name"] for profile in self.session.ai_providers
                                        if profile["id"] == self.session.active_ai_provider), "not configured"),
                     "ai", "ai-provider"),
                 Row("Endpoint", config.base_url or "not configured", "ai", "ai-base-url"),
                 Row("Model", config.model or "not configured", "ai", "ai-model"),
                 Row("Max output tokens", str(config.max_output_tokens or "Auto"), "ai", "ai-max-output-tokens"),
-                Row("Default thinking level", config.thinking_level or "provider default", "ai", "ai-thinking-level"),
-                Row("Default reasoning effort", config.reasoning_effort or "provider default", "ai", "ai-reasoning-effort"),
+                Row("Default effort", config.effort or "provider default", "ai", "ai-effort"),
                 Row("Request streaming token usage", "on" if config.request_usage else "automatic for OpenAI only", "ai", "ai-request-usage"),
                 Row("API key", "configured" if config.api_key else "not set", "ai", "ai-api-key"),
                 Row("Request headers", "configured" if config.headers else "not set", "ai", "ai-headers"),
-                Row("AI turns/tool rounds", str(config.max_tool_rounds), "ai", "ai-tool-rounds"),
-                Row("Tool calls per round", str(config.max_tool_calls), "ai", "ai-tool-calls"),
-                Row("Sample records per read", f"{config.sample_rows} · samples and query checks", "ai", "ai-sample-rows"),
                 Row("Maximum attempts", str(config.max_attempts), "ai", "ai-attempts"),
-                Row("Request timeout", f"{config.timeout:g} seconds · requests, checks and plans", "ai", "ai-timeout"),
+                Row("Request timeout", f"{config.timeout:g} seconds · provider idle & DB checks", "ai", "ai-timeout"),
+            ]
+            return rows
+        if self.menu == "ai_runtime":
+            mode = self.session.ai_execution_mode()
+            roots = self.session.ai_additional_roots()
+            return [
+                Row("Check OMP runtime", self._omp_check_status, "ai-check-omp"),
+                Row("OMP binary override", self.session.omp_bin or "auto-detect (DATAPUG_OMP_BIN or PATH)", "ai-omp-bin"),
+                Row("Workspace execution mode", _EXECUTION_MODE_LABELS.get(mode, mode), "ai-execution-mode"),
+                Row("Container sandbox backend", self._sandbox_check_status, "ai-recreate-sandbox"),
+                Row(
+                    "Sandbox & task limits",
+                    f"{self.session.ai_sandbox_cpus} CPU · {self.session.ai_sandbox_memory_mb} MiB · "
+                    f"{self.session.ai_sandbox_command_timeout}s cmd · "
+                    + (
+                        f"{self.session.ai_task_elapsed_seconds}s active task"
+                        if self.session.ai_task_elapsed_seconds
+                        else "unlimited active task"
+                    ),
+                    "ai-sandbox-limits",
+                ),
+                Row(
+                    "Sandbox network access",
+                    ("on · container may access network" if self.session.ai_sandbox_network()
+                     else "off · --network none (default)"),
+                    "ai-sandbox-network",
+                ),
+                Row(
+                    "Isolated validation target",
+                    self.session.ai_isolated_target() or "none configured",
+                    "ai-isolated-target",
+                ),
+                Row(
+                    "Additional file roots",
+                    f"{len(roots)} granted root(s): {', '.join(roots[:3])}" if roots
+                    else "none (linked dbt project and current drafts only)",
+                    "ai-additional-roots",
+                ),
+            ]
+        if self.menu == "ai_permissions":
+            config = self.session.ai_config
+            return [
+                Row("Share schema metadata and allow refresh",
+                    "on · AI tools, completion and doc descriptions may read schema"
+                    if self.session.ai_allow_schema_refreshes else "off · schema metadata withheld from AI",
+                    "ai-schema-refreshes"),
                 Row("Allow Sample Data", "on" if self.session.ai_allow_sample_data else "off", "ai-sample-data"),
+                Row("Sample records per read", f"{config.sample_rows} · bounds sample and check result rows",
+                    "ai-sample-rows"),
                 Row("Allow Query History in Chat", ("on" if self.session.chat_history_grant() is not None else "off")
-                    + f" · {self.session.source.display} · up to 10 prior SQL texts, including literals; never inline", "ai-query-history",
-                    self.session.source_key()),
-                Row("Allow Schema Refreshes", "on" if self.session.ai_allow_schema_refreshes else "off", "ai-schema-refreshes"),
-                Row("Test AI Queries", "on · automatically check final drafts" if self.session.ai_test_queries else
-                    "off · offline validation only", "ai-test-queries"),
-                Row("Run read-only test queries", "on · execute when testing" if self.session.ai_allow_query_execution else
-                    "off · plan only", "ai-query-execution"),
+                    + f" · {self.session.source.display} · up to 10 prior SQL texts, including literals; never inline",
+                    "ai-query-history", self.session.source_key()),
+                Row("Validate proposed SQL",
+                    "on · plan/explain proposed native SQL" if self.session.ai_test_queries
+                    else "off · offline lexical checks only",
+                    "ai-test-queries"),
+                Row("Allow read-only SQL execution",
+                    "on · execute read-only native SQL checks" if self.session.ai_allow_query_execution
+                    else "off · plan only",
+                    "ai-query-execution"),
+                Row("Authorize Post AI dbt hooks",
+                    "on · configured hooks may request dbt execution on unprotected targets"
+                    if self.session.ai_dbt_hooks_authorized else "off · save files only (separate from SQL checks)",
+                    "ai-dbt-hooks-authorized"),
                 Row(_POST_HOOKS_LABEL, " → ".join(self.session.ai_post_hooks) or "Save files only", "ai-post-hooks"),
+            ]
+        if self.menu == "ai_assistance":
+            rows = [
                 Row("Automatically Apply AI Edits", "on · includes dbt project files" if self.session.ai_auto_accept else
                     "off · review and Apply manually", "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
@@ -532,6 +687,13 @@ class SettingsScreen(ModalScreen[None]):
                     "on · names and describes blank SQL pages after a successful run"
                     if self.session.ai_auto_document_pages else "off · manual Document with AI only",
                     "ai-auto-document-pages"),
+                Row("Bundled skills & launcher preview",
+                    f"{len(list_skills())} bundled skills · inspect task scopes & completion evidence",
+                    "ai-skills-preview"),
+            ]
+            return rows
+        if self.menu == "ai_usage":
+            return [
                 *ai_usage_rows(self.session.ai_usage()),
                 *([Row("AI usage storage", "Workspace save failed; recent counters may be session-only.")]
                   if self.session.workspace_error else []),
@@ -638,8 +800,48 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(ai_test_queries=not self.session.ai_test_queries)
         elif row.action == "ai-query-execution":
             self.ide.update_settings(ai_allow_query_execution=not self.session.ai_allow_query_execution)
+        elif row.action == "ai-dbt-hooks-authorized":
+            self.ide.update_settings(ai_dbt_hooks_authorized=not self.session.ai_dbt_hooks_authorized)
         elif row.action == "ai-post-hooks":
             self.app.push_screen(PostAIHooksScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-sample-rows":
+            self.app.push_screen(SampleRowsScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-check-omp":
+            self._omp_check_status = "Checking local OMP runtime…"
+            self._draw(event.option_index)
+            self.run_worker(self._check_omp_runtime_worker(event.option_index), exit_on_error=False)
+            return
+        elif row.action == "ai-omp-bin":
+            self.app.push_screen(OmpBinScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-execution-mode":
+            self.app.push_screen(ExecutionModeScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-recreate-sandbox":
+            self._sandbox_check_status = "Checking container sandbox backend…"
+            self._draw(event.option_index)
+            self.run_worker(self._check_sandbox_worker(event.option_index), exit_on_error=False)
+            return
+        elif row.action == "ai-sandbox-limits":
+            self.app.push_screen(SandboxLimitsScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-sandbox-network":
+            try:
+                self.session.set_ai_sandbox_network(not self.session.ai_sandbox_network())
+            except ValueError as exc:
+                self.ide.notify(str(exc), severity="error")
+            else:
+                self.ide.ai_chats.providers_changed()
+        elif row.action == "ai-isolated-target":
+            self.app.push_screen(IsolatedTargetScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-additional-roots":
+            self.app.push_screen(AdditionalRootsScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-skills-preview":
+            self.app.push_screen(SkillsPreviewScreen(), lambda _: self._draw(event.option_index))
             return
         elif row.action == "value-cache":
             self.ide.update_settings(value_cache_enabled=not self.session.value_cache_enabled)
@@ -734,6 +936,33 @@ class SettingsScreen(ModalScreen[None]):
         else:
             self.action_sidebar()
 
+    async def _check_omp_runtime_worker(self, highlight: int) -> None:
+        info = await asyncio.to_thread(check_omp_runtime, self.session.omp_bin)
+        if not self.is_mounted:
+            return
+        if info.available and info.compatible:
+            self._omp_check_status = f"Ready · omp {info.version} · {info.path}"
+        elif info.available:
+            self._omp_check_status = f"Incompatible · {info.error}"
+        else:
+            self._omp_check_status = info.error or "Not found on PATH"
+        if self.menu == "ai_runtime":
+            self._draw(highlight)
+
+    async def _check_sandbox_worker(self, highlight: int) -> None:
+        backend = await asyncio.to_thread(detect_sandbox_backend)
+        if not self.is_mounted:
+            return
+        if backend.available:
+            self._sandbox_check_status = f"Available · {backend.backend} ({backend.version})"
+            recreate = getattr(self.ide.ai_chats, "recreate_sandboxes", None)
+            if callable(recreate):
+                recreate()
+        else:
+            self._sandbox_check_status = f"Unavailable ({backend.error}) · Tier 1 overlay remains usable"
+        if self.menu == "ai_runtime":
+            self._draw(highlight)
+
 
 class CompletionKeyScreen(ModalScreen[None]):
     """Record one key for one scoped action; apply only on Save."""
@@ -809,8 +1038,7 @@ class CompletionKeyScreen(ModalScreen[None]):
             validate_binding_key(key, action=self.binding_id, scope=self.scope, allow_multiple=allow_multiple)
             conflict = self._conflicting_action(key)
             if conflict:
-                scope_name = SCOPE_LABELS.get(self.scope, self.entry.group)
-                raise ValueError(f"{label} is already used for {conflict} in {scope_name}.")
+                raise ValueError(f"{label} is already used for {conflict}.")
         except ValueError as exc:
             error.update(str(exc))
             save.disabled = True
@@ -822,68 +1050,30 @@ class CompletionKeyScreen(ModalScreen[None]):
         save.focus()
 
     def _conflicting_action(self, key: str) -> str:
-        """Check overlapping actions within the active pane-state scope."""
-        identities = set(key_identities(key))
+        """Compare effective shortcuts wherever the two actions can dispatch."""
+        keys = key_identities(key)
+        identities = set(keys)
+        restoring = keys == key_identities(self.binding.key)
         effective = self.ide.session.keymap
-        catalog = binding_catalog()
-        pane_gated_global = {"app_close_output", "app_close_result_tab"}
-        non_modal_menu_groups = {"Results", "Find / Replace", "AI", "Page Details", "Explorer", "Sidebar",
-                                 "Page / Conversation lists", "dbt Files"}
-
-        def overlaps(other: BindingEntry) -> bool:
-            if other.binding.id == self.binding_id:
-                return False
-            if self.scope == "query_intellisense_open":
-                if other.scope == "query_intellisense_open":
-                    return True
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                if other.scope == "query_intellisense_closed":
-                    if self.binding_id == "completion_accept" and other.binding.id == "indent_sql":
-                        return False  # Indent is the fallback when Tab cannot accept a suggestion.
-                    return other.binding.priority
-                return False
-            if self.scope == "query_intellisense_closed":
-                if other.scope == "query_intellisense_closed":
-                    return True
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                return False
-            if self.scope == "lineage":
-                if other.scope == "lineage":
-                    return other.group == self.entry.group
-                if other.scope == "global":
-                    return other.binding.id not in pane_gated_global
-                return False
-            if self.scope == "menus":
-                if other.scope == "menus":
-                    return other.group == self.entry.group
-                if other.scope == "global" and self.entry.group in non_modal_menu_groups:
-                    return other.binding.priority and other.binding.id not in pane_gated_global
-                return False
-            # Global scope overlaps with global, query-editing, and lineage bindings
-            # unless this binding itself is pane-gated (Escape output / Ctrl+W result tab).
-            if self.binding_id in pane_gated_global:
-                return other.scope == "global" and other.binding.id in pane_gated_global
-            if other.scope == "global":
-                return other.binding.id not in pane_gated_global
-            return other.scope in {"query_intellisense_closed", "query_intellisense_open", "lineage"}
-
-        for other in catalog:
-            if not overlaps(other):
+        for other in binding_catalog():
+            if other.binding.id == self.binding_id or not _bindings_overlap(self.entry, other):
                 continue
             active_key = effective.get(other.binding.id, other.binding.key) if other.binding.id else other.binding.key
-            if identities & set(key_identities(active_key)):
-                return other.binding.description or "an application command"
+            # Preserve intentional defaults (Ctrl+F delegates to Results Find,
+            # Ctrl+Enter to AI Send), but never ignore a conflicting override.
+            if restoring and active_key == other.binding.key:
+                continue
+            if not identities.isdisjoint(key_identities(active_key)):
+                return f"{other.binding.description} ({other.group})"
 
-        if self.scope == "query_intellisense_closed":
+        if self.scope == "query_intellisense_closed" and not restoring:
             # Prevent remapping closed-editor actions onto built-in TextArea editing/navigation keys.
             for built_in in Binding.make_bindings((*TextArea.BINDINGS, *DraftTextArea.BINDINGS)):
-                if identities & set(key_identities(built_in.key)):
+                if not identities.isdisjoint(key_identities(built_in.key)):
                     return built_in.description or f"editor {built_in.action}"
 
         if (self.ide.ENABLE_COMMAND_PALETTE
-                and self.scope != "menus"
+                and (self.scope != "menus" or self.entry.group in _WORKSPACE_MENUS)
                 and key_identity(self.ide.COMMAND_PALETTE_BINDING) in identities):
             return "the command palette"
         return ""
@@ -936,9 +1126,9 @@ class PostAIHooksScreen(ModalScreen[None]):
             yield Static(_POST_HOOKS_LABEL)
             yield Static("After files are saved, selected dbt commands run in numbered order. "
                          "With none selected, files are saved without running dbt.")
-            yield Static("All hooks require Test AI Queries. Compile can execute project macros. "
-                         "Run, build and test can affect the warehouse and also require Run read-only test queries. "
-                         "Protected targets stay blocked.")
+            yield Static("Hooks require Authorize Post AI dbt hooks in Settings → AI · Data & Execution "
+                         "(independent of native SQL validation booleans). Compile can execute project macros; "
+                         "run, build and test can affect the warehouse. Protected targets stay blocked.")
             choices = OptionList(id="post-hooks-list")
             choices.tooltip = "Enter or click to select or deselect a command"
             yield choices
@@ -1275,25 +1465,23 @@ class AIProviderScreen(ModalScreen[None]):
             name = active_name or "Default"
         with VerticalScroll(id="ai-settings"):
             if self.project_setup:
-                yield Static("Optional AI setup")
-                yield Button("Skip to workspace", id="ai-setup-skip", tooltip="Keep current provider settings")
-                yield Static(f"Current provider: {active_name or 'none'}", id="ai-setup-current", markup=False)
+                yield Button("Skip to workspace", id="ai-setup-skip", compact=True, tooltip="Keep current provider settings")
             else:
                 yield Static("AI providers · OpenAI chat completions")
-            yield Button("yolo-auto (recommended)" if self.project_setup else "yolo-auto account & billing",
-                         id="ai-setup-yolo", tooltip="Sign in, view plans or get a yolo-auto API key")
-            if self.project_setup:
-                yield Button("Custom endpoint", id="ai-provider-new")
-                yield Static("Use yolo-auto or any OpenAI-compatible endpoint and model.", markup=False)
-            yield Static(
-                "Save & use activates this provider in DataPug; Cancel discards the draft. "
-                "Only Populate models contacts the endpoint from this form, sending no SQL. "
-                "Remember stores API keys and header text in your system keyring; otherwise both stay session-only. "
-                "Header values are visible while editing. Use HTTPS for remote providers.", markup=False,
-            )
-            yield Static("Saved providers")
-            yield Select(self._provider_options(), value=self._profile_id or Select.NULL,
-                         prompt="New provider", id="ai-provider")
+                yield Button("yolo-auto account & billing", id="ai-setup-yolo",
+                             tooltip="Sign in, view plans or get a yolo-auto API key")
+                yield Static(
+                    "Save & use activates this provider in DataPug; Cancel discards the draft. "
+                    "Only Populate models contacts the endpoint from this form, sending no SQL. "
+                    "Remember stores API keys and header text in your system keyring; otherwise both stay session-only. "
+                    "Header values are visible while editing. Use HTTPS for remote providers.", markup=False,
+                )
+            options = self._provider_options()
+            if options or not self.project_setup:
+                yield Static("Saved providers")
+            providers = Select(options, value=self._profile_id or Select.NULL, prompt="New provider", id="ai-provider")
+            providers.display = bool(options) or not self.project_setup
+            yield providers
             if not self.project_setup:
                 with Horizontal(id="ai-profile-buttons"):
                     yield Button("New provider", id="ai-provider-new")
@@ -1309,6 +1497,9 @@ class AIProviderScreen(ModalScreen[None]):
             yield Checkbox("Remember API key and headers in system keyring", value=self.ide.session.ai_remember_key,
                            id="ai-remember-credentials")
             yield Static(self.ide.session.credential_warning, markup=False)
+            if self.project_setup:
+                yield Static("Use HTTPS for remote providers. Header values are visible while editing. "
+                             "Only Populate models contacts the endpoint. Esc skips setup.")
             actions = Vertical if self.project_setup else Horizontal
             with actions(id="ai-model-buttons"):
                 yield Button("Populate models", id="ai-models-populate")
@@ -1319,43 +1510,29 @@ class AIProviderScreen(ModalScreen[None]):
             yield Input(config.model, placeholder="Exact provider model ID", id="ai-model")
             yield Static("Max output tokens")
             yield Input(str(config.max_output_tokens or ""), placeholder="Auto", id="ai-max-output-tokens",
-                        tooltip="Chat and repairs: Auto uses the model's advertised limits, or the provider default. "
-                                "Enter a whole number, 50K, 100k, 500k or 1m to override.")
-            yield Static("Default thinking level")
-            yield Select([(item or "Provider default", item) for item in ai_client.THINKING_LEVELS],
-                         value=config.thinking_level, allow_blank=False, id="ai-thinking-level")
-            yield Static("Default reasoning effort")
-            yield Select([(item or "Provider default", item) for item in ai_client.REASONING_EFFORTS],
-                         value=config.reasoning_effort, allow_blank=False, id="ai-reasoning-effort")
+                        tooltip="Auto omits any output token cap so the provider uses its full model limit. "
+                                "Enter a whole number, 50K, 100k, 500k or 1m to set an explicit cap.")
+            yield Static("Default effort")
+            yield Select([(item or "Provider default", item) for item in ai_client.EFFORT_LEVELS],
+                         value=config.effort, allow_blank=False, id="ai-effort")
             yield Checkbox("Request streaming token usage from compatible providers", value=config.request_usage,
                            id="ai-request-usage")
             yield Static("OpenAI usage is requested automatically. Leave unchecked for older compatible endpoints that reject stream_options. "
                          "Reported counts are otherwise recorded when supplied.", markup=False)
-            yield Static("AI turns/tool rounds (1–1000)")
-            yield Input(str(config.max_tool_rounds), type="integer", id="ai-tool-rounds")
-            yield Static("Rounds count model context batches, not chat messages. After the round budget, "
-                         "one final answer is requested with tools disabled.", markup=False)
-            yield Static("Tool calls per round (1–1000)")
-            yield Input(str(config.max_tool_calls), type="integer", id="ai-tool-calls")
-            yield Static("Schema, sample, history, validation reads and query checks count as tool calls; "
-                         "several calls may share a round.", markup=False)
-            yield Static("Sample records per read / query check (1–100)")
-            yield Input(str(config.sample_rows), type="integer", id="ai-sample-rows")
-            yield Static("Bounds sample reads and query-check result rows; smaller explicit query limits are honored, "
-                         "including zero. Aggregates can still scan many source rows. Query checks share failures and "
-                         "bounded row counts; result samples are sent only with Allow Sample Data on.", markup=False)
-            yield Static("Maximum attempts (1–5; transient failures only)")
+            yield Static("Maximum attempts (1–20; transient failures only)")
             yield Input(str(config.max_attempts), type="integer", id="ai-attempts")
-            yield Static("1 initial attempt + remaining attempts as shared retries per message, "
-                         "independent of the round budget. Model discovery makes one attempt.", markup=False)
-            yield Static("Request timeout in seconds (without stream progress)")
+            yield Static("1 initial attempt + remaining attempts as transient retries. Stateless utilities always use 1 attempt.", markup=False)
+            yield Static("Request timeout in seconds (without stream progress, up to 3600)")
             yield Input(str(config.timeout), type="number", id="ai-timeout")
             yield Static("Active streams may take longer; keepalive comments do not count as progress. "
-                         "Model discovery and each context-tool read or query check have a total deadline of at most 30 seconds.", markup=False)
+                         "Each context-tool DB check is capped at 300 seconds.", markup=False)
             yield Static("", id="ai-settings-error", markup=False)
             with actions(id="ai-settings-buttons"):
                 yield Button("Save & use", id="ai-settings-save", variant="primary")
                 yield Button("Import yolo key", id="ai-settings-import")
+                if self.project_setup:
+                    yield Button("yolo-auto account & billing", id="ai-setup-yolo")
+                    yield Button("Custom endpoint", id="ai-provider-new")
                 yield Button("Cancel", id="ai-settings-cancel", tooltip=binding_tooltip(self.BINDINGS, "cancel"))
 
     def on_mount(self) -> None:
@@ -1363,8 +1540,11 @@ class AIProviderScreen(ModalScreen[None]):
 
     def _read_config(self) -> AIConfig:
         output_tokens = _parse_output_tokens(self.query_one("#ai-max-output-tokens", Input).value)
-        thinking = self.query_one("#ai-thinking-level", Select).value
-        reasoning = self.query_one("#ai-reasoning-effort", Select).value
+        effort = self.query_one("#ai-effort", Select).value
+        existing_sample_rows = (
+            self.ide.session.ai_provider_config(self._profile_id).sample_rows
+            if self._profile_id else self.ide.session.ai_config.sample_rows
+        )
         try:
             return AIConfig(
                 base_url=self.query_one("#ai-base-url", Input).value.strip(),
@@ -1373,17 +1553,13 @@ class AIProviderScreen(ModalScreen[None]):
                 headers=self.query_one("#ai-headers", TextArea).text,
                 max_attempts=int(self.query_one("#ai-attempts", Input).value),
                 timeout=float(self.query_one("#ai-timeout", Input).value),
-                max_tool_rounds=int(self.query_one("#ai-tool-rounds", Input).value),
-                max_tool_calls=int(self.query_one("#ai-tool-calls", Input).value),
-                sample_rows=int(self.query_one("#ai-sample-rows", Input).value),
-                thinking_level=thinking if isinstance(thinking, str) else "",
-                reasoning_effort=reasoning if isinstance(reasoning, str) else "",
+                sample_rows=existing_sample_rows,
+                effort=effort if isinstance(effort, str) else "",
                 request_usage=self.query_one("#ai-request-usage", Checkbox).value,
                 max_output_tokens=output_tokens,
             )
         except ValueError:
-            raise ValueError("Enter whole numbers for attempts, tool rounds, tool calls and sample records, "
-                             "and a number for the timeout.") from None
+            raise ValueError("Enter a whole number for attempts and a number for the timeout.") from None
 
     def _connection_snapshot(self) -> tuple:
         return (self._profile_id, *(self.query_one("#" + field, Input).value for field in
@@ -1430,13 +1606,11 @@ class AIProviderScreen(ModalScreen[None]):
             self.query_one("#ai-provider", Select).value = provider_id or Select.NULL
             self.query_one("#ai-provider-name", Input).value = name
             for field, value in (("ai-base-url", config.base_url), ("ai-api-key", config.api_key),
-                                 ("ai-model", config.model), ("ai-tool-rounds", config.max_tool_rounds),
+                                 ("ai-model", config.model),
                                  ("ai-max-output-tokens", config.max_output_tokens or ""),
-                                 ("ai-tool-calls", config.max_tool_calls), ("ai-sample-rows", config.sample_rows),
                                  ("ai-attempts", config.max_attempts), ("ai-timeout", config.timeout)):
                 self.query_one("#" + field, Input).value = str(value)
-            self.query_one("#ai-thinking-level", Select).value = config.thinking_level
-            self.query_one("#ai-reasoning-effort", Select).value = config.reasoning_effort
+            self.query_one("#ai-effort", Select).value = config.effort
             self.query_one("#ai-request-usage", Checkbox).value = config.request_usage
             self.query_one("#ai-headers", TextArea).load_text(config.headers)
             self.query_one("#ai-remember-credentials", Checkbox).value = remember
@@ -1590,4 +1764,363 @@ class AIProviderScreen(ModalScreen[None]):
     def action_cancel(self) -> None:
         self._provider_form_closed = True
         self._invalidate_discovery(clear_models=False)
+        self.dismiss(None)
+
+
+class OmpBinScreen(ModalScreen[None]):
+    """Configure an explicit OMP CLI executable override."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    OmpBinScreen { align: center middle; background: $background; }
+    #omp-bin-box { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #omp-bin-box Static { height: auto; margin-top: 1; }
+    #omp-bin-box Horizontal { height: auto; margin-top: 1; }
+    #omp-bin-box Button { margin-right: 1; min-width: 10; }
+    #omp-bin-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="omp-bin-box"):
+            yield Static("OMP binary override")
+            yield Static("Leave blank to auto-detect DATAPUG_OMP_BIN or omp on PATH. Local check only; never installs binaries.")
+            yield Input(self.ide.session.omp_bin, placeholder="Auto-detect (blank) or absolute path to omp", id="omp-bin-input")
+            yield Static("", id="omp-bin-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="omp-bin-save", variant="primary")
+                yield Button("Cancel", id="omp-bin-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#omp-bin-input", Input).focus()
+
+    @on(Input.Submitted, "#omp-bin-input")
+    @on(Button.Pressed, "#omp-bin-save")
+    def _save(self) -> None:
+        val = self.query_one("#omp-bin-input", Input).value.strip()
+        if self.ide.update_settings(omp_bin=val):
+            self.ide.ai_chats.providers_changed()
+            self.dismiss(None)
+
+    @on(Button.Pressed, "#omp-bin-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ExecutionModeScreen(ModalScreen[None]):
+    """Choose the workspace AI execution tier; revokes active workers on change."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ExecutionModeScreen { align: center middle; background: $background; }
+    #exec-mode-box { width: 82; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #exec-mode-box Static { height: auto; margin-top: 1; }
+    #exec-mode-box Horizontal { height: auto; margin-top: 1; }
+    #exec-mode-box Button { margin-right: 1; min-width: 10; }
+    #exec-mode-warning { color: $warning; }
+    #exec-mode-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        current = self.ide.session.ai_execution_mode()
+        with VerticalScroll(id="exec-mode-box"):
+            yield Static(f"Workspace execution mode · {self.ide.session.source.display}", markup=False)
+            yield Static(
+                "• Confined overlay (default): multi-file read/search/edit in isolated host overlay, no shell, zero Docker.\n"
+                "• Container sandbox: isolated Docker/Podman worker over staged overlay (--cap-drop=ALL, --network none). Never falls back to host.\n"
+                "• Trusted host: host shell execution with local-account access; provider keys stay scrubbed via loopback proxy.",
+                markup=False,
+            )
+            yield Select(
+                [(_EXECUTION_MODE_LABELS[mode], mode) for mode in AI_EXECUTION_MODES],
+                value=current,
+                allow_blank=False,
+                id="exec-mode-select",
+            )
+            yield Static(
+                "WARNING: Trusted host commands run with your local OS account permissions and may modify files "
+                "outside pre-Apply review or read local files/secrets.",
+                id="exec-mode-warning",
+                markup=False,
+            )
+            yield Static("", id="exec-mode-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="exec-mode-save", variant="primary")
+                yield Button("Cancel", id="exec-mode-cancel")
+
+    def on_mount(self) -> None:
+        self._sync_warning()
+        self.query_one("#exec-mode-select", Select).focus()
+
+    @on(Select.Changed, "#exec-mode-select")
+    def _sync_warning(self) -> None:
+        val = self.query_one("#exec-mode-select", Select).value
+        self.query_one("#exec-mode-warning").display = val == "trusted_host"
+
+    @on(Button.Pressed, "#exec-mode-save")
+    def _save(self) -> None:
+        val = self.query_one("#exec-mode-select", Select).value
+        if not isinstance(val, str):
+            return
+        try:
+            self.ide.session.set_ai_execution_mode(val)
+        except ValueError as exc:
+            self.query_one("#exec-mode-error", Static).update(str(exc))
+            return
+        self.ide.ai_chats.providers_changed()
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#exec-mode-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SandboxLimitsScreen(ModalScreen[None]):
+    """Configure container sandbox resource bounds and active task elapsed ceiling."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    SandboxLimitsScreen { align: center middle; background: $background; }
+    #sandbox-limits-box { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #sandbox-limits-box Static { height: auto; margin-top: 1; }
+    #sandbox-limits-box Horizontal { height: auto; margin-top: 1; }
+    #sandbox-limits-box Button { margin-right: 1; min-width: 10; }
+    #sandbox-limits-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        s = self.ide.session
+        with VerticalScroll(id="sandbox-limits-box"):
+            yield Static("Sandbox resource limits & task ceiling")
+            yield Static("Container CPUs (1–64)")
+            yield Input(str(s.ai_sandbox_cpus), type="integer", id="sandbox-cpus")
+            yield Static("Container memory MiB (256–65536)")
+            yield Input(str(s.ai_sandbox_memory_mb), type="integer", id="sandbox-memory")
+            yield Static("Per-command timeout in seconds (5–3600)")
+            yield Input(str(s.ai_sandbox_command_timeout), type="integer", id="sandbox-cmd-timeout")
+            yield Static("Active agent task elapsed ceiling in seconds (0 = unlimited, or 60–86400; pauses during human prompts)")
+            yield Input(str(s.ai_task_elapsed_seconds), type="integer", id="task-elapsed")
+            yield Static("", id="sandbox-limits-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="sandbox-limits-save", variant="primary")
+                yield Button("Cancel", id="sandbox-limits-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#sandbox-cpus", Input).focus()
+
+    @on(Button.Pressed, "#sandbox-limits-save")
+    def _save(self) -> None:
+        try:
+            cpus = int(self.query_one("#sandbox-cpus", Input).value)
+            mem = int(self.query_one("#sandbox-memory", Input).value)
+            cmd_t = int(self.query_one("#sandbox-cmd-timeout", Input).value)
+            task_t = int(self.query_one("#task-elapsed", Input).value)
+        except ValueError:
+            self.query_one("#sandbox-limits-error", Static).update("Enter whole numbers for all resource limits.")
+            return
+        if self.ide.update_settings(
+            ai_sandbox_cpus=cpus,
+            ai_sandbox_memory_mb=mem,
+            ai_sandbox_command_timeout=cmd_t,
+            ai_task_elapsed_seconds=task_t,
+        ):
+            self.ide.ai_chats.providers_changed()
+            self.dismiss(None)
+
+    @on(Button.Pressed, "#sandbox-limits-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SampleRowsScreen(ModalScreen[None]):
+    """Configure sample records per read under Data & Execution Permissions."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    SampleRowsScreen { align: center middle; background: $background; }
+    #sample-rows-box { width: 72; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #sample-rows-box Static { height: auto; margin-top: 1; }
+    #sample-rows-box Horizontal { height: auto; margin-top: 1; }
+    #sample-rows-box Button { margin-right: 1; min-width: 10; }
+    #sample-rows-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="sample-rows-box"):
+            yield Static("Sample records per read (1–1000)")
+            yield Static(
+                "Bounds returned rows for AI sample_table and test_query reads. "
+                "Aggregates or unindexed scans can still inspect more rows on the database.",
+                markup=False,
+            )
+            yield Input(str(self.ide.session.ai_config.sample_rows), type="integer", id="sample-rows-input")
+            yield Static("", id="sample-rows-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="sample-rows-save", variant="primary")
+                yield Button("Cancel", id="sample-rows-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#sample-rows-input", Input).focus()
+
+    @on(Input.Submitted, "#sample-rows-input")
+    @on(Button.Pressed, "#sample-rows-save")
+    def _save(self) -> None:
+        try:
+            value = int(self.query_one("#sample-rows-input", Input).value)
+            if not 1 <= value <= 1000:
+                raise ValueError
+        except ValueError:
+            self.query_one("#sample-rows-error", Static).update("Enter a whole number from 1 to 1000.")
+            return
+        from dataclasses import replace as _replace
+        updated = _replace(self.ide.session.ai_config, sample_rows=value)
+        if self.ide.update_settings(ai=updated):
+            self.dismiss(None)
+
+    @on(Button.Pressed, "#sample-rows-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class IsolatedTargetScreen(ModalScreen[None]):
+    """Configure an isolated dbt validation target for this workspace."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    IsolatedTargetScreen { align: center middle; background: $background; }
+    #iso-target-box { width: 72; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #iso-target-box Static { height: auto; margin-top: 1; }
+    #iso-target-box Horizontal { height: auto; margin-top: 1; }
+    #iso-target-box Button { margin-right: 1; min-width: 10; }
+    #iso-target-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="iso-target-box"):
+            yield Static("Isolated validation target")
+            yield Static("Optional disposable dbt target name for agent validation. Leave blank for none.")
+            yield Input(self.ide.session.ai_isolated_target(), placeholder="e.g. dev_ai_scratch", id="iso-target-input")
+            yield Static("", id="iso-target-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="iso-target-save", variant="primary")
+                yield Button("Cancel", id="iso-target-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#iso-target-input", Input).focus()
+
+    @on(Input.Submitted, "#iso-target-input")
+    @on(Button.Pressed, "#iso-target-save")
+    def _save(self) -> None:
+        val = self.query_one("#iso-target-input", Input).value.strip()
+        try:
+            self.ide.session.set_ai_isolated_target(val)
+        except ValueError as exc:
+            self.query_one("#iso-target-error", Static).update(str(exc))
+            return
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#iso-target-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class AdditionalRootsScreen(ModalScreen[None]):
+    """Configure additional read-only file roots for this workspace."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    AdditionalRootsScreen { align: center middle; background: $background; }
+    #add-roots-box { width: 80; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #add-roots-box Static { height: auto; margin-top: 1; }
+    #add-roots-input { height: 8; }
+    #add-roots-box Horizontal { height: auto; margin-top: 1; }
+    #add-roots-box Button { margin-right: 1; min-width: 10; }
+    #add-roots-error { color: $error; }
+    """
+
+    def __init__(self, ide: "DataPugApp") -> None:
+        super().__init__()
+        self.ide = ide
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="add-roots-box"):
+            yield Static("Additional workspace file roots (one absolute path per line)")
+            yield Static("Granted read-only outside the linked dbt project. No ancestor or home-directory scan.")
+            yield DraftTextArea("\n".join(self.ide.session.ai_additional_roots()), id="add-roots-input")
+            yield Static("", id="add-roots-error", markup=False)
+            with Horizontal():
+                yield Button("Save", id="add-roots-save", variant="primary")
+                yield Button("Cancel", id="add-roots-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#add-roots-input", TextArea).focus()
+
+    @on(Button.Pressed, "#add-roots-save")
+    def _save(self) -> None:
+        lines = [line.strip() for line in self.query_one("#add-roots-input", TextArea).text.splitlines() if line.strip()]
+        try:
+            self.ide.session.set_ai_additional_roots(lines)
+        except ValueError as exc:
+            self.query_one("#add-roots-error", Static).update(str(exc))
+            return
+        self.ide.ai_chats.providers_changed()
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#add-roots-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SkillsPreviewScreen(ModalScreen[None]):
+    """Read-only preview of bundled OMP agent skills and their launcher contracts."""
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+    DEFAULT_CSS = """
+    SkillsPreviewScreen { align: center middle; background: $background; }
+    #skills-preview-box { width: 88; max-width: 100%; height: 85%; padding: 1 2; border: round $accent; }
+    #skills-preview-box Static { height: auto; margin-bottom: 1; }
+    #skills-preview-list { height: 1fr; }
+    """
+
+    def compose(self) -> ComposeResult:
+        lines = []
+        for skill in list_skills():
+            lines.append(f"• {skill.name}")
+            if skill.description:
+                lines.append(f"  {skill.description}")
+            lines.append("")
+        with Vertical(id="skills-preview-box"):
+            yield Static("Bundled AI skills · DataPug OMP launchers", markup=False)
+            yield Static(
+                "Skills guide agent investigation and verification. A skill cannot grant host capabilities, "
+                "bypass permission settings, or execute SQL/dbt without host approval.",
+                markup=False,
+            )
+            yield DraftTextArea("\n".join(lines).strip(), read_only=True, soft_wrap=True, id="skills-preview-list")
+            yield Button("Close", id="skills-preview-close", variant="primary", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#skills-preview-close", Button).focus()
+
+    @on(Button.Pressed, "#skills-preview-close")
+    def action_close(self) -> None:
         self.dismiss(None)

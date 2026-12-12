@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -28,19 +29,25 @@ from datapug.dbt_run import (
     DbtRun, _selector_literal, dbt_named_selectors, prepare_dbt_run,
 )
 from datapug.diff_state import DiffMode, file_diff_to_inline_changes
-from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
+from datapug.line_patch import LinePatch
+from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
+from datapug.lineage_positions import LineagePositions
+from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
+from datapug.yaml_review import EntryKey
 from .ai import ComposerArea
 from .diff_view import LineageDiffPopup
 from .editing import DraftTextArea
 from .lineage_canvas import LineageCanvas
 from .lineage_dispatch import (
-    GraphActionItem, GraphActionTarget, available_graph_actions,
-    build_graph_action_target, dispatch_graph_action,
+    GraphActionItem, available_graph_actions, build_graph_action_target,
+    dispatch_graph_action, graph_project_error,
 )
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
+from .pending_edits import ApplyFileButton
 from .query_editor import QueryTextArea
+from .query_toolbar import QueryActions
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -150,39 +157,65 @@ class LineageCodePopup(Vertical):
     def __init__(self, *, id: str = 'lineage-code-popup') -> None:
         super().__init__(id=id)
         self.node_key = ''
+        self.path = ''
         self.code_text = ''
         self.display = False
+        self.viewer = QueryTextArea('', read_only=True, show_line_numbers=True, id='lineage-show-code')
+        self.apply_button = ApplyFileButton('Apply', id='lineage-show-apply', variant='success', compact=True)
 
     def compose(self) -> ComposeResult:
         with FloatingHeader('#lineage-code-popup', id='lineage-show-header', classes='lineage-floating-header'):
             yield Static('', id='lineage-show-title', classes='lineage-floating-title', markup=False)
             yield Static('Read-only', id='lineage-show-badge', classes='lineage-floating-badge', markup=False)
+            yield self.apply_button
             yield Button('Edit', id='lineage-show-edit', compact=True, tooltip='Open in full in-graph query editor')
             yield Button('Show diffs', id='lineage-show-diffs', compact=True,
                          tooltip='Inspect code changes, columns, and downstream impact')
             yield Button('Copy', id='lineage-show-copy', compact=True, tooltip='Copy code to clipboard')
             yield Button(Content('[x]'), id='lineage-show-close', classes='pane-close', compact=True,
                          tooltip='Close code preview (Esc)')
-        yield QueryTextArea('', read_only=True, show_line_numbers=True, id='lineage-show-code')
+        yield self.viewer
 
     def show_code(self, key: str, title: str, path: str, text: str, *, dialect: str, row: int = 0) -> None:
         self.node_key = key
+        self.path = path
         self.code_text = text
         suffix = Path(path).suffix.lower()
-        viewer = self.query_one('#lineage-show-code', QueryTextArea)
+        viewer = self.viewer
         viewer.dialect = dialect
         viewer.file_format = 'sql' if suffix == '.sql' else 'yaml' if suffix in {'.yml', '.yaml'} else 'text'
         viewer.load_text(text)
         viewer.move_cursor((min(max(0, row), max(0, viewer.document.line_count - 1)), 0))
         heading = self.query_one('#lineage-show-title', Static)
-        label = f'{title} · {path}' if path else title
+        label = f'{title} · {path}' if title else path
         heading.update(label)
         heading.tooltip = Content(label)
+        self.query_one('#lineage-show-edit').display = bool(key)
+        self.query_one('#lineage-show-diffs').display = bool(key)
         self.display = True
+
+    def show_review(self, review: LinePatch | FileDiff | None) -> None:
+        """Bind Apply to the exact proposal or on-disk diff shown, never to the focused card."""
+        patch = review if isinstance(review, LinePatch) else None
+        if patch is not None and patch.before != self.code_text:
+            # A single hunk was applied. The remaining edits have a new authored baseline.
+            self.code_text = patch.before
+            self.viewer.load_text(patch.before)
+        self.viewer.set_pending_patch(patch)
+        self.apply_button.patch = review
+        self.apply_button.label = 'Apply File' if self.viewer.file_format == 'yaml' else 'Apply'
+        self.apply_button.display = review is not None
+        self.apply_button.tooltip = ('Write the proposed edits to this file only' if patch else
+                                     'Accept the AI edits in this file only and unlock it for editing')
+        self.query_one('#lineage-show-badge').display = review is None
+        self.query_one('#lineage-show-copy').tooltip = 'Copy proposed file' if patch else 'Copy code to clipboard'
 
     def close_popup(self) -> None:
         self.display = False
         self.node_key = ''
+        self.path = ''
+        self.apply_button.patch = None
+        self.viewer.set_pending_patch(None)
         self.code_text = ''
 
     def action_close(self) -> None:
@@ -190,95 +223,84 @@ class LineageCodePopup(Vertical):
 
 
 class LineageActions(ModalScreen[str | None]):
-    BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
+    BINDINGS = [
+        Binding('escape,left', 'cancel', 'Back / Close', priority=True),
+        Binding('right', 'open_group', 'Open submenu', priority=True),
+    ]
     DEFAULT_CSS = """
     LineageActions { align: center middle; background: transparent; }
     LineageActions.anchored { align: left top; }
-    LineageActions OptionList { width: 42; max-width: 90%; height: auto; max-height: 90%;
+    LineageActions OptionList { width: 44; max-width: 100%; height: auto; max-height: 90%;
                                border: round $primary; background: $surface; }
-    LineageActions.anchored OptionList { position: absolute; }
+    LineageActions.anchored OptionList { position: absolute; max-height: 100%; }
     """
 
-    def __init__(self, graph: LineageGraph, key: str, *, anchor: tuple[int, int] | None = None,
-                 has_diff: bool = False, items: tuple[GraphActionItem, ...] | None = None) -> None:
-        super().__init__()
-        self.graph, self.key, self._anchor, self._has_diff = graph, key, anchor, has_diff
+    def __init__(self, graph: LineageGraph, key: str, *, items: tuple[GraphActionItem, ...],
+                 anchor: tuple[int, int] | None = None) -> None:
+        super().__init__(classes='anchored' if anchor is not None else None)
+        self._node = graph.node(key)
         self._items = items
+        self._groups = {item.id: item for item in items if item.children}
+        self._group: GraphActionItem | None = None
+        self._anchor = anchor
+        self._root_height = 0
 
     def compose(self) -> ComposeResult:
-        node = self.graph.node(self.key)
-        choices: list[Option | None] = []
-        if self._items is not None:
-            for item in self._items:
-                if item.separator_before and choices and choices[-1] is not None:
-                    choices.append(None)
-                choices.append(Option(item.label, id=item.id, disabled=not item.enabled))
+        yield OptionList(id='lineage-node-actions', markup=False)
+
+    def on_mount(self) -> None:
+        self._show_page(None)
+
+    def _show_page(self, group: GraphActionItem | None) -> None:
+        menu = self.query_one(OptionList)
+        previous = self._group
+        self._group = group
+        choices = [Option('‹ Back', id='back')] if group else []
+        for item in group.children if group else self._items:
+            label = f'{item.label}  ›' if item.children else item.label
+            if not item.enabled:
+                label += f' — {item.disabled_reason}'
+            choices.append(Option(label, id=item.id, disabled=not item.enabled))
+        menu.set_options(choices)
+        name = self._node.display_name
+        menu.border_title = Content(f'{group.label} · {name}' if group else name)
+        menu.border_subtitle = Content('Esc / ← Back' if group else layer_badge(self._node.layer))
+        self._place_menu()
+        if previous is not None:
+            menu.highlighted = menu.get_option_index(previous.id)
         else:
-            has_file = bool(node.path)
-            runnable = node.kind in {'model', 'seed', 'snapshot'} and has_file
-            resource = self.graph.index.resources.get(self.key)
-            is_source = node.kind == 'source' and resource is not None
-            can_source_sel = is_source and _valid_source_selector(resource)
-            choices = [
-                Option('Edit', id='edit', disabled=not has_file),
-                Option('Show', id='show', disabled=not has_file),
-                Option('AI: New Prompt', id='ai-prompt'),
-                Option('Inspect Diff / Impact', id='inspect-diff', disabled=not self._has_diff),
-                None,
-                Option('Run · model only', id='run', disabled=not runnable),
-                Option('Run · + predecessors', id='run-up', disabled=not runnable),
-                Option('Run · + successors', id='run-down', disabled=not (runnable or can_source_sel)),
-                Option('Run · + predecessors & successors', id='run-both', disabled=not runnable),
-                None,
-                Option('Test · source only' if is_source else 'Test · model only', id='test',
-                       disabled=not (runnable or can_source_sel)),
-                Option('Test · + predecessors', id='test-up', disabled=not runnable),
-                Option('Test · + successors', id='test-down', disabled=not (runnable or can_source_sel)),
-                Option('Test · + predecessors & successors', id='test-both', disabled=not runnable),
-                None,
-                Option('Build · model only', id='build', disabled=not runnable),
-                Option('Build · + predecessors', id='build-up', disabled=not runnable),
-                Option('Build · + successors', id='build-down', disabled=not (runnable or can_source_sel)),
-                Option('Build · + predecessors & successors', id='build-both', disabled=not runnable),
-                None,
-                Option('Open Source YAML' if node.kind == 'source' else 'Open SQL', id='open', disabled=not has_file),
-                Option('Open in Split', id='split', disabled=not has_file),
-                Option('Query Built Relation', id='preview',
-                       disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
-                Option("Copy ref('…')" if node.kind != 'source' else "Copy source('…')", id='copy',
-                       disabled=node.kind not in {'model', 'source', 'seed', 'snapshot'}),
-            ]
-        menu = OptionList(*choices, id='lineage-node-actions', markup=False)
-        menu.border_title = Content(node.display_name)
-        menu.border_subtitle = Content(layer_badge(node.layer))
-        yield menu
+            menu.action_first()
+            # Manage may contain only Delete. Never preselect a destructive action.
+            if group and group.id != 'group-manage':
+                menu.action_cursor_down()
+        menu.focus()
+        self.call_after_refresh(menu.scroll_to_highlight)
 
     def _place_menu(self) -> None:
         if self._anchor is None:
             return
         menu = self.query_one(OptionList)
         ax, ay = self._anchor
-        app_w, app_h = self.app.size.width, self.app.size.height
-        width = min(44, max(24, app_w - 2))
-        wanted_h = menu.option_count + 6  # options + separators + border
-        min_top = 6 if app_h >= 24 else 0
-        max_h = max(6, min(24, app_h - min_top - 1))
-        height = min(wanted_h, max_h)
-        x = max(0, min(ax, app_w - width))
-        y = max(min_top, min(ay + 1 if ay + 1 + height <= app_h else ay - height, app_h - height))
+        size = self.app.size
+        width = min(44, size.width)
+        gutter = menu.styles.gutter
+        wanted = menu.get_content_height(size, size, max(1, width - gutter.width)) + gutter.height
+        min_top = 6 if size.height >= 24 else 0
+        height = min(wanted, 24, size.height - min_top)
+        # Keep the submenu at its parent's origin even when opening above the card.
+        if self._group is None:
+            self._root_height = height
+        footprint = max(self._root_height, height)
+        x = max(0, min(ax, size.width - width))
+        y = ay + 1 if ay + 1 + footprint <= size.height else ay - footprint
+        y = max(min_top, min(y, size.height - height))
         menu.styles.width = width
         menu.styles.height = height
         menu.styles.offset = (x, y)
 
-    def on_mount(self) -> None:
-        if self._anchor is not None:
-            self.add_class('anchored')
-            self._place_menu()
-        self.query_one(OptionList).focus()
-
     def on_resize(self) -> None:
-        if self._anchor is not None:
-            self._place_menu()
+        self._place_menu()
+        self.call_after_refresh(self.query_one(OptionList).scroll_to_highlight)
 
     def on_click(self, event: events.Click) -> None:
         if event.widget is self:
@@ -287,10 +309,23 @@ class LineageActions(ModalScreen[str | None]):
     @on(OptionList.OptionSelected)
     def _choose(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(event.option_id)
+        if event.option_id == 'back':
+            self.action_cancel()
+        elif event.option_id in self._groups:
+            self._show_page(self._groups[event.option_id])
+        else:
+            self.dismiss(event.option_id)
+
+    def action_open_group(self) -> None:
+        option = self.query_one(OptionList).highlighted_option
+        if option and option.id in self._groups:
+            self._show_page(self._groups[option.id])
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        if self._group is not None:
+            self._show_page(None)
+        else:
+            self.dismiss(None)
 
 
 class LineageAIPromptScreen(ModalScreen[str | None]):
@@ -412,7 +447,8 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
         self.failed_keys = failed_keys
         self.named_selectors = named_selectors
         self._has_overlay = has_overlay
-        self._resolved: tuple[GraphSelectionScope, DbtRun] | None = None
+        self._resolved: tuple[GraphSelectionSpec, GraphSelectionScope, DbtRun] | None = None
+        self._input_revision = 0
         self._resolving = False
 
     def compose(self) -> ComposeResult:
@@ -501,6 +537,10 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
     @on(Checkbox.Changed)
     @on(Input.Changed, '#scope-exclude')
     def _inputs_changed(self) -> None:
+        self._input_revision += 1
+        if self._resolved or self._resolving:
+            self.query_one('#scope-preview', DraftTextArea).load_text('')
+            self.query_one('#scope-message', Static).update('Scope changed. Resolve again before running.')
         self._invalidate_resolved()
 
     @on(Button.Pressed, '#scope-resolve')
@@ -512,10 +552,13 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
         self._resolving = True
         self.query_one('#scope-resolve', Button).disabled = True
         self.query_one('#scope-message', Static).update('Running authoritative dbt ls to resolve execution scope…')
-        self.run_worker(self._run_resolve, group='lineage-scope-ls', exclusive=True, exit_on_error=False)
+        self.run_worker(self._run_resolve(self._input_revision), group='lineage-scope-ls',
+                        exclusive=True, exit_on_error=False)
 
-    async def _run_resolve(self) -> None:
+    async def _run_resolve(self, revision: int) -> None:
         try:
+            if revision != self._input_revision:
+                return
             if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
                 raise DbtError('The workspace or lineage graph changed. Reopen Graph Execution Scope.')
             verb, spec = self._build_spec()
@@ -528,8 +571,11 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
             )
             if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
                 raise DbtError('The workspace changed during dbt ls. Review the scope again.')
-            self._resolved = (scope, run)
-            direct_ids = [uid for uid in scope.selected_unique_ids if uid not in set(scope.indirect_test_ids)]
+            if revision != self._input_revision or (verb, spec) != self._build_spec():
+                raise DbtError('Scope changed during dbt ls. Resolve again before running.')
+            self._resolved = (spec, scope, run)
+            indirect_ids = set(scope.indirect_test_ids)
+            direct_ids = [uid for uid in scope.selected_unique_ids if uid not in indirect_ids]
             lines = [f'Command: {run.selection_command()}']
             if scope.warnings:
                 lines.append('')
@@ -570,15 +616,23 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
             if self.is_mounted:
                 self.query_one('#scope-resolve', Button).disabled = False
 
+    def _finish_scope(self, action: str) -> None:
+        if self._resolved is None:
+            return
+        spec, scope, run = self._resolved
+        # Input messages may still be queued when the button is pressed.
+        if self._build_spec() != (scope.verb, spec):
+            self._inputs_changed()
+            return
+        self.dismiss((action, scope, run))
+
     @on(Button.Pressed, '#scope-highlight')
     def _highlight(self) -> None:
-        if self._resolved is not None:
-            self.dismiss(('highlight', self._resolved[0], self._resolved[1]))
+        self._finish_scope('highlight')
 
     @on(Button.Pressed, '#scope-run')
     def _run(self) -> None:
-        if self._resolved is not None:
-            self.dismiss(('run', self._resolved[0], self._resolved[1]))
+        self._finish_scope('run')
 
     @on(Button.Pressed, '#scope-clear')
     def _clear(self) -> None:
@@ -661,7 +715,14 @@ class LineageWorkspace:
         if not ide.session.dbt_enabled or ide.function_mode:
             return None
         home = ide._dbt_home
-        return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home), ide.session.dialect)
+        return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home),
+                ide.session.dialect, ide.session.dbt_project_dir)
+
+    def project_action_allowed(self) -> bool:
+        if reason := graph_project_error(self.ide, self.ide._dbt_home):
+            self.ide._set_status(reason)
+            return False
+        return self._context == self.context() and self._context is not None
 
     @property
     def current(self) -> bool:
@@ -696,6 +757,7 @@ class LineageWorkspace:
             return
         try:
             self.canvas.set_impact_report(report)
+            self.sync_pending_files()
             if report is None and self.diff_popup.display:
                 self.diff_popup.close_popup()
         except Exception:
@@ -716,6 +778,8 @@ class LineageWorkspace:
         self.root = self.requested_focus = ''
         self.is_open = self.visible = self.split = self.graph_edit = False
         self.graph_edit_key = self.graph_show_key = ''
+        self.impact_report = None
+        self.canvas.set_impact_report(None)
         self.canvas.clear()
         if self.ide.is_mounted:
             self.code_popup.close_popup()
@@ -768,6 +832,7 @@ class LineageWorkspace:
             self.reset()
         in_graph_edit = self.visible and self.graph_edit and not self.ide.function_mode
         self.canvas.display = self.visible and not self.ide.function_mode
+        self.sync_pending_files()
         split = self.ide.query_one('#dbt-compile-split')
         split.set_class(self.visible and not self.editor_visible, 'lineage-full')
         window = self.ide.query_one('#editor-window')
@@ -803,6 +868,16 @@ class LineageWorkspace:
                     dirty.add(path.relative_to(project).as_posix())
         return frozenset(dirty)
 
+    def _display_graph(self, graph: LineageGraph, focus: str) -> None:
+        canvas = self.canvas
+        if canvas.position_store is None:
+            canvas.load_positions(LineagePositions(self.ide.session.storage_path.parent,
+                                                   self.ide._workspace_key, self.ide._dbt_home))
+        canvas.set_graph(graph, focus=focus)
+        canvas.set_model_badges(self.ide.model_badges)
+        if self.selected and canvas.trace != self.trace:
+            canvas.show_trace(*self.selected, notify=False)
+
     def publish(self, site: _Site, graph: LineageGraph | None) -> None:
         self.sync()
         self.graph = graph
@@ -821,10 +896,7 @@ class LineageWorkspace:
                 self.trace = None
         if self.is_open:
             focus = self.canvas.focused_key or self.requested_focus or self.root
-            self.canvas.set_graph(graph, focus=focus)
-            self.canvas.set_model_badges(self.ide.model_badges)
-            if self.selected and self.canvas.trace != self.trace:
-                self.canvas.show_trace(*self.selected, notify=False)
+            self._display_graph(graph, focus)
             self.ide.diff_controller.request_lineage_impact(immediate=True)
 
     def open_graph(self, key: str = '') -> None:
@@ -847,10 +919,7 @@ class LineageWorkspace:
         ide.workspace_layout.show_editor()
         ide._sync_layout()
         if self.graph:
-            self.canvas.set_graph(self.graph, focus=key or self.canvas.focused_key or self.root)
-            self.canvas.set_model_badges(self.ide.model_badges)
-            if self.selected and self.canvas.trace != self.trace:
-                self.canvas.show_trace(*self.selected, notify=False)
+            self._display_graph(self.graph, key or self.canvas.focused_key or self.root)
         ide.call_after_refresh(self.canvas.focus_view)
         ide.dbt_authoring.request()
         ide.diff_controller.request_lineage_impact(immediate=True)
@@ -902,23 +971,176 @@ class LineageWorkspace:
             self.diff_popup.close_popup()
             if self.visible:
                 if self.code_popup.display:
-                    self.code_popup.query_one('#lineage-show-code', QueryTextArea).focus()
+                    self.code_popup.viewer.focus()
                 else:
                     self.canvas.focus_view()
 
+    def sync_pending_files(self) -> None:
+        if not self.visible:
+            return
+        patches = self.ide.pending_edits.lineage_patches()
+        self.canvas.set_pending_files(patches)
+        popup = self.code_popup
+        review = popup.apply_button.patch
+        if isinstance(review, LinePatch):
+            if patches.get(popup.path) is not review:
+                popup.show_review(None)
+        elif review is not None and review != self.ai_file_diff(popup.node_key):
+            popup.show_review(None)
+
+    def apply_pending_file(self, request: LineageCanvas.ApplyRequested) -> None:
+        ide, files, key = self.ide, request.files, request.key
+
+        def apply(path: str, entry: EntryKey | None) -> None:
+            if path not in files:
+                return
+            review = files[path]
+            if isinstance(review, FileDiff):
+                if self.can_apply_direct(key, path, review, entry):
+                    ide.diff_controller.handle_bar_action('accept-file', reviewed=review, entry=entry)
+                return
+            chat = ide.ai_panel.chat
+            if not chat or chat.file_patches().get(path) is not review:
+                return
+            prior_status = chat.status_text
+            ok = ide.ai_chats.apply(chat, ide.ai_panel, path=path, patch=review, lineage_key=key, entry=entry)
+            ide.pending_edits.sync()
+            if ok:
+                # Publication starts AI Review. A card already approved this entry, not the entire file.
+                if entry is not None:
+                    mgr = ide.diff_controller.cached_manager()
+                    if mgr and mgr.mode == DiffMode.AI_REVIEW and (written := mgr.file_diff(path)):
+                        ide.diff_controller.handle_bar_action('accept-file', reviewed=written, entry=entry)
+                self.close_show()
+                self.canvas.focus_view()
+            elif chat.status_text != prior_status:
+                ide._set_status(chat.status_text)
+
+        if key:
+            apply(next(iter(files)), request.entry)
+            return
+        if not self._can_apply(key) or not files or files is not self.canvas.apply_ai.patch:
+            return
+        # New source tables have no cards until publication. Offer the same isolation here.
+        options: list[Option] = []
+        choices: dict[str, tuple[str, EntryKey | None]] = {}
+        for path in files:
+            entries = self.canvas.yaml_entries.get(path, ())
+            if len(files) == 1 and len(entries) <= 1:
+                apply(path, next(iter(entries), None))
+                return
+            for entry in sorted(entries):
+                token = f':entry:{len(choices)}'
+                label = '.'.join(filter(None, entry[1:]))
+                options.append(Option(Text(f'{entry[0]} {label} · {path}'), id=token))
+                choices[token] = (path, entry)
+            options.append(Option(Text(f'Apply File · {path}'), id=path))
+            choices[path] = (path, None)
+
+        def selected(token: str | None) -> None:
+            if token is not None and token in choices and files is self.canvas.apply_ai.patch:
+                apply(*choices[token])
+
+        ide.push_screen(QueryActions(options, self.canvas.apply_ai), selected)
+
+    def _can_apply(self, key: str) -> bool:
+        ide = self.ide
+        if (not self.visible or ide._modal_open() or self.diff_popup.display
+                or (key and not self.current) or not self.project_action_allowed()):
+            return False
+        if ide.session.busy or ide.runs.busy:
+            ide._set_status('Wait for the current operation to finish before applying AI edits.')
+            return False
+        return True
+
+    def can_apply_direct(self, key: str, path: str, review: LinePatch | FileDiff, entry: EntryKey | None) -> bool:
+        if not self._can_apply(key):
+            return False
+        canvas = self.canvas
+        if key:
+            if (canvas.graph is not self.graph or not canvas.view.is_on_screen or key not in canvas.visible_keys
+                    or key not in canvas.effective_expanded or not self.graph):
+                return False
+            target = canvas.file_review(key, self.graph.node(key).path)
+            if not target or target[0] != path or target[1] is not review or target[2] != entry:
+                return False
+        elif (not canvas.apply_ai.is_on_screen or not canvas.apply_ai.patch
+              or canvas.apply_ai.patch.get(path) is not review
+              or (entry is not None and entry not in canvas.yaml_entries.get(path, ()))):
+            return False
+        if self.graph_edit and not self.ide._finish_yaml_edit():
+            return False
+        current = self._file_for_review(path, key, published=review if isinstance(review, FileDiff) else None)
+        if current is None:
+            return False
+        if current[2] != review:
+            self.ide._set_status('AI edits changed. Reopen Show to review this file.')
+            return False
+        return True
+
+    def can_apply_shown(self, review: LinePatch | FileDiff) -> bool:
+        popup = self.code_popup
+        return (popup.viewer.is_on_screen and popup.apply_button.is_on_screen
+                and popup.apply_button.patch is review and self._can_apply(popup.node_key))
+
+    def accept_shown_file(self, reviewed: FileDiff) -> None:
+        if not self.can_apply_shown(reviewed):
+            return
+        if self.ai_file_diff(self.code_popup.node_key) != reviewed:
+            self.ide._set_status('AI edits changed. Reopen Show to review this file.')
+            return
+        self.ide.diff_controller.handle_bar_action('accept-file', reviewed=reviewed)
+
+    def ai_file_diff(self, key: str) -> FileDiff | None:
+        if not self.visible or not self.graph or not self.impact_report:
+            return None
+        node = self.graph.nodes.get(key) or self.graph.test_nodes.get(key)
+        if node and node.path in self.impact_report.ai_yaml_entries:
+            # Show is a file preview; its explicitly labelled Apply File also handles shared configuration.
+            return self.impact_report.file_diffs.get(node.path)
+        return self.impact_report.ai_file_diff(key, node.path) if node else None
+
     def inspect_node_diff(self, key: str = '') -> None:
-        """Open the unified inline diff, column diff table, and source impact inspector in Lineage."""
+        """Only an explicit keyless request may show the project overview."""
+        if key and not self.current:
+            self.ide._set_status('Lineage changed. Reopen the node after the graph refreshes.')
+            return
         report = self.impact_report or self.ide.diff_controller.refresh_lineage_impact()
         if report is None:
             self.ide._set_status('No active Git diff or Branch Compare overlay. Click Compare first.')
             return
         impact = report.impact_for(key) if key else None
-        if impact is None and key and self.graph and key in self.graph.nodes:
-            node = self.graph.node(key)
-            for candidate in (*report.node_impacts.values(), *report.deleted_nodes):
-                if candidate.path and candidate.path == node.path:
-                    impact = candidate
-                    break
+        if key:
+            graph = self.graph
+            assert graph is not None
+            node = graph.nodes.get(key) or graph.test_nodes.get(key)
+            if node is None:
+                self.close_diff_popup()
+                self.ide._set_status('This node is no longer in the graph.')
+                return
+            if impact is None and node.path:
+                # A branch-only or deleted resource can have a synthetic key. A
+                # shared YAML path alone does not identify a source or test.
+                resource = graph.index.resources.get(key)
+                name = resource.name if resource else node.display_name
+                source = resource.source if resource else ''
+                impact = next((item for item in chain(report.node_impacts.values(), report.deleted_nodes)
+                               if item.path == node.path and item.kind == node.kind and item.name == name
+                               and item.source_name == source), None)
+            if node.path and (impact is None or impact.file_diff is None):
+                if file_diff := report.file_diffs.get(node.path):
+                    # Show this file without attributing a sibling's changes to the card.
+                    impact = replace(impact, file_diff=file_diff) if impact else NodeImpact(
+                        key, node.display_name, node.kind, node.path, NodeDiffStatus.UNCHANGED, file_diff=file_diff,
+                    )
+            if impact is None or (impact.status == NodeDiffStatus.UNCHANGED and not (
+                impact.file_diff or impact.column_diffs or impact.source_diff or impact.impacted_by
+            )):
+                self.close_diff_popup()
+                self.ide._set_status(f'No changes for {node.display_name} in the active comparison.')
+                if self.code_popup.display:
+                    self.code_popup.viewer.focus()
+                return
         if self.graph_edit:
             if not self.ide._finish_yaml_edit():
                 return
@@ -926,7 +1148,10 @@ class LineageWorkspace:
             self.graph_edit_key = ''
             self.ide._sync_layout()
         popup = self.diff_popup
-        popup.show_impact(report, impact)
+        tab = 'lineage-diff-tab-code'
+        if impact is not None and impact.file_diff is None:
+            tab = 'lineage-diff-tab-columns' if impact.column_diffs else 'lineage-diff-tab-impact'
+        popup.show_impact(report, impact, focus_tab=tab)
         self._place_floating(popup, width_ratio=0.76, height_ratio=0.80, reset=True)
         popup.focus()
         target_name = impact.name if impact else report.label
@@ -1120,18 +1345,52 @@ class LineageWorkspace:
         if not node.path:
             self.ide._set_status('No authored file to show for this catalog or package resource.')
             return
+        self.show_file(node.path, key=key)
+
+    def _file_for_review(
+        self, path: str, key: str, *, published: FileDiff | None = None,
+    ) -> tuple[str, FileDiff | None, LinePatch | FileDiff | None] | None:
+        """Show and direct Apply must agree on the authored baseline and the eligible edit."""
+        patch = None if published else self.ide.pending_edits.lineage_patches().get(path)
+        if not key and not patch:
+            return None
         home = self.ide._dbt_home
+        mgr = self.ide.diff_controller.active_manager()
+        fdiff = mgr.file_diff(path) if mgr is not None else None
+        review: LinePatch | FileDiff | None = patch
+        if (patch is None and fdiff and mgr and mgr.mode == DiffMode.AI_REVIEW
+                and fdiff == (published or self.ai_file_diff(key))):
+            review = fdiff
         text: str | None = None
         for _, link, draft in self.ide._dbt_page_drafts(home):
-            if link['path'] == node.path:
+            if link['path'] == path:
                 text = draft.authored
                 break
-        if text is None:
+        if text is None or isinstance(review, FileDiff):
             try:
-                text = DbtFiles(home).read(node.path).text
+                disk = DbtFiles(home).read(path, missing=patch is not None).text
             except (DbtError, OSError) as exc:
-                self.ide._set_status(str(exc) if isinstance(exc, DbtError) else f'Cannot read {node.path}.')
-                return
+                self.ide._set_status(str(exc) if isinstance(exc, DbtError) else f'Cannot read {path}.')
+                return None
+            if text is None:
+                text = disk
+            elif text != disk:
+                # An authored draft isn't evidence of the changes already on disk.
+                review = None
+        if patch is not None and patch.before != text:
+            review = None
+        return text, fdiff, review
+
+    def show_file(self, path: str, *, key: str = '') -> None:
+        """Show a node's authored file or a staged file that may not have a card yet."""
+        contents = self._file_for_review(path, key)
+        if contents is None:
+            return
+        text, fdiff, review = contents
+        graph = self.graph
+        if not key and graph and self.current:
+            key = next((k for k, n in graph.nodes.items() if n.path == path), '')
+        node = graph.node(key) if graph and key else None
         if self.graph_edit:
             if not self.ide._finish_yaml_edit():
                 return
@@ -1141,18 +1400,17 @@ class LineageWorkspace:
         self.diff_popup.close_popup()
         self.graph_show_key = key
         popup = self.code_popup
-        popup.show_code(key, node.display_name, node.path, text, dialect=self.ide.session.dialect, row=node.row)
-        viewer = popup.query_one('#lineage-show-code', QueryTextArea)
-        mgr = self.ide.diff_controller.active_manager()
-        fdiff = mgr.file_diff(node.path) if mgr is not None else None
-        viewer.set_inline_diff(file_diff_to_inline_changes(fdiff))
+        popup.show_code(key, node.display_name if node else '', path, text, dialect=self.ide.session.dialect,
+                        row=node.row if node else 0)
+        popup.viewer.set_inline_diff(file_diff_to_inline_changes(fdiff))
+        popup.show_review(review)
         self._place_floating(popup, width_ratio=0.66, height_ratio=0.72, reset=True)
-        viewer.focus()
-        self.ide._set_status(f'Showing {node.path} (read-only)')
+        popup.viewer.focus()
+        self.ide._set_status(f'Showing {path} (read-only)')
 
     def ai_prompt(self, key: str) -> None:
         """Open a compact prompt box, load the node into AI context, and launch the assistant on Enter."""
-        if not self.current or self.ide._modal_open():
+        if not self.current or self.ide._modal_open() or not self.project_action_allowed():
             return
         graph, context = self.graph, self._context
         assert graph is not None
@@ -1189,11 +1447,13 @@ class LineageWorkspace:
         items = available_graph_actions(self.ide, graph, target)
 
         def selected(action: str | None) -> None:
-            if action and self.graph is graph and self._context == context and self.current:
+            if action is None and self.visible and self._context == context:
+                self.canvas.focus_view()
+            elif action and self.graph is graph and self._context == context and self.current:
                 dispatch_graph_action(self.ide, self, target, action)
 
         self.ide.push_screen(
-            LineageActions(graph, key, anchor=anchor, has_diff=self.impact_report is not None, items=items),
+            LineageActions(graph, key, anchor=anchor, items=items),
             selected,
         )
 
@@ -1210,6 +1470,8 @@ class LineageWorkspace:
         return f'ref({args})'
 
     def perform(self, key: str, action: str) -> None:
+        if action in {'compare', 'init-git', 'build-selector'} and not self.project_action_allowed():
+            return
         if action == 'compare':
             self.ide.diff_controller.open_branch_compare()
             return
@@ -1243,7 +1505,8 @@ class LineageWorkspace:
     def run_test_node(self, key: str) -> None:
         """Execute a single selected test or unit_test node directly."""
         ide, graph = self.ide, self.graph
-        if not self.current or graph is None or (key not in graph.test_nodes and key not in graph.nodes):
+        if (not self.current or graph is None or (key not in graph.test_nodes and key not in graph.nodes)
+                or not self.project_action_allowed()):
             return
         node = graph.node(key)
         if node.kind not in {'test', 'unit_test'}:
@@ -1309,7 +1572,7 @@ class LineageWorkspace:
 
     def open_execution_scope(self) -> None:
         """Open the coherent graph selection & authoritative dbt ls resolution dialog."""
-        if not self.current or self.ide._modal_open() or self.graph is None:
+        if not self.current or self.ide._modal_open() or self.graph is None or not self.project_action_allowed():
             return
         ide, graph, context = self.ide, self.graph, self._context
         assert context is not None
@@ -1371,7 +1634,8 @@ class LineageWorkspace:
 
     def preview(self, key: str) -> None:
         ide, graph = self.ide, self.graph
-        if not self.current or ide._navigation_busy('Open table query') or not ide._finish_yaml_edit():
+        if (not self.current or not self.project_action_allowed() or ide._navigation_busy('Open table query')
+                or not ide._finish_yaml_edit()):
             return
         assert graph is not None
         node = graph.node(key)
@@ -1394,7 +1658,8 @@ class LineageWorkspace:
     def run_dbt(self, key: str, verb: Literal['run', 'test', 'build'], *,
                 upstream: bool, downstream: bool) -> None:
         ide, graph = self.ide, self.graph
-        if not self.current or not ide._dbt_action_allowed(f'{verb.title()} lineage selection'):
+        if (not self.current or not self.project_action_allowed()
+                or not ide._dbt_action_allowed(f'{verb.title()} lineage selection')):
             return
         assert graph is not None
         node = graph.node(key)

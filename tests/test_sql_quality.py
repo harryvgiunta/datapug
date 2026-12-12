@@ -8,7 +8,10 @@ import sqlite3
 import duckdb
 import pytest
 
-from datapug.ai.context import AIContext
+from datapug.ai.host_tools import HostToolBroker
+from datapug.ai.overlay import WorkspaceOverlay
+from datapug.ai.review_context import OverlayReviewContext, overlay_to_proposal
+from datapug.ai.sandbox import SandboxRunner
 from datapug.quality import quality_functions
 from datapug.sql import (FnDef, SqlError, expand_functions, format_parameters, function_query,
                      parse_parameters, validate_function)
@@ -305,19 +308,32 @@ def test_quality_install_is_opt_in_atomic_source_local_and_persistent(parquet_so
 def test_typed_ai_proposals_and_baselines_survive_storage(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "typed-ai")
     original = session.save_fn("project", "source:relation, field:identifier", "SELECT @field FROM @source", "")
-    context = AIContext(session, parquet_source.id, "SELECT 1", user_request="Save function project",
-                        save_guard=lambda: None)
-    metadata = {"kind": "function", "original_name": "project", "name": "project", "description": "typed",
-                "parameters": ["source:relation", "field:identifier"], "arguments": "data, id"}
-    answer = "```sql\nSELECT @field FROM @source\n```\n```json\n" + json.dumps(metadata) + "\n```"
-    proposal = context.read_proposal(answer)
+    overlay = WorkspaceOverlay()
+    broker = HostToolBroker(
+        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
+        overlay=overlay, sandbox=SandboxRunner("overlay", overlay), generation_check=lambda: True,
+    )
+    asyncio.run(broker.execute("fn-1", "stage_function_draft", {
+        "name": "project",
+        "parameters": ["source:relation", "field:identifier"],
+        "body": "SELECT @field FROM @source",
+        "description": "typed",
+        "arguments": "data, id",
+    }))
+    proposal = overlay_to_proposal(overlay, function_mode=True, original_function_name="project")
+    assert proposal is not None and proposal.function is not None
     assert proposal.function.param_types == ("relation", "identifier")
-    assert context.validate_replacement(proposal) is None
-    tool_args = {key: metadata[key] for key in ("original_name", "name", "description", "parameters")}
-    tool_args["body"] = proposal.body
-    result = json.loads(asyncio.run(context.call_tool("save_function", tool_args)))
-    assert result["saved"] is True
-    assert session.fns["project"].param_types == original.param_types
-    stale = AIContext(session, parquet_source.id, "SELECT 1")
+    review = OverlayReviewContext(
+        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
+        overlay=overlay, parameters=(), function_name="project",
+    )
+    assert review.validate_replacement(proposal) is None
+    saved = session.save_fn(proposal.function.name, format_parameters(proposal.function), proposal.function.body, proposal.function.doc)
+    assert saved.param_types == original.param_types
+    stale = OverlayReviewContext(
+        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
+        overlay=overlay, parameters=(), function_name="project",
+    )
     session.save_fn("project", "source:relation, field", "SELECT @field FROM @source", "changed types")
-    assert "changed" in stale.replacement_guard(proposal)
+    err = stale.replacement_guard(proposal)
+    assert err is not None and "changed" in err

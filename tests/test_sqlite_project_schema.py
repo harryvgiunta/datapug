@@ -12,7 +12,7 @@ import pytest
 import yaml
 from textual.widgets import Input, OptionList, Select, TabbedContent, Tree
 
-from datapug.ai.context import AIContext
+from tests.omp_test_support import broker_call
 from datapug.dbt_edits import DbtDraft
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.sql import relation_name
@@ -91,8 +91,7 @@ def test_existing_project_schema_refresh_and_ai_metadata(tmp_path):
             assert session.dialect == app.editor.dialect == "sqlite"
             assert not session.source_connected() and session.source.con is None
             assert database.read_bytes() == before and not (home / "target").exists()
-            context = AIContext(session, session.active_id, "select customer_id from main.customer")
-            metadata = context._schema({"table": customer})
+            metadata = await broker_call(session, "inspect_schema", {"table": customer})
             assert metadata["dialect"] == "sqlite" and not metadata["connected"]
             assert [column["name"] for column in metadata["tables"][0]["columns"]] == ["customer_id", "name"]
             assert "private fixture value" not in str(metadata)
@@ -138,7 +137,7 @@ def test_schema_read_cannot_publish_into_another_project_or_disabled_workspace(t
         async with app.run_test(size=(110, 36)) as pilot:
             try:
                 assert await asyncio.to_thread(entered.wait, 5)
-                key = app.link_new_dbt_project(None, str(second))
+                key = app.link_new_dbt_project(None, str(second), target="sqlite")
                 assert key and app.select_source(key)
             finally:
                 release.set()

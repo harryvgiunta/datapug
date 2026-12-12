@@ -251,7 +251,18 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
         inspect = restored.runs_panel.query_one("#runs-investigate", Button)
         assert inspect.disabled or not inspect.display
         assert restored._dbt_file["path"] == "models/orders.sql"
+        # Ctrl+Click on a failed test opens the executed test query without running it.
         await click_run_node(restored, pilot, TEST_ID, control=True)
+        await pilot.pause()
+        assert restored._dbt_file is None
+        assert "as from_field" in restored.editor.text
+        assert not restored.session.history
+        # Enter on the highlighted test row still opens the authored test definition.
+        restored.open_dbt_file(str(run.root), "models/orders.sql")
+        await pilot.pause()
+        await click_run_node(restored, pilot, TEST_ID)
+        restored.runs_panel.query_one("#runs-nodes").focus()
+        await pilot.press("enter")
         definition = record.nodes[TEST_ID]
         assert restored._dbt_file["path"] == definition.path == "models/schema.yml"
         assert restored.editor.cursor_location[0] == definition.row == 3
@@ -259,10 +270,14 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
         restored.open_dbt_file(str(run.root), "models/orders.sql")
         path = run.root / definition.path
         path.write_text("# replaced after the run\n", encoding="utf8")
-        await click_run_node(restored, pilot, TEST_ID, control=True)
+        await click_run_node(restored, pilot, TEST_ID)
+        restored.runs_panel.query_one("#runs-nodes").focus()
+        await pilot.press("enter")
         assert restored._dbt_file["path"] == "models/orders.sql" and restored.editor.text == MODEL
         path.unlink()
-        await click_run_node(restored, pilot, TEST_ID, control=True)
+        await click_run_node(restored, pilot, TEST_ID)
+        restored.runs_panel.query_one("#runs-nodes").focus()
+        await pilot.press("enter")
         assert restored._dbt_file["path"] == "models/orders.sql" and restored.editor.text == MODEL
 
 

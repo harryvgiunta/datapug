@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from heapq import nsmallest
 from pathlib import Path
 
 from datapug._dbt_properties import properties_name
-from datapug.ai.dbt_yaml import DraftReader
 from datapug.dbt import DbtError, _yaml
-from datapug.dbt_files import _EXCLUDED, DbtFiles
+from datapug.dbt_files import _EXCLUDED, DbtFile, DbtFiles
+
+DraftReader = Callable[[DbtFiles, str], DbtFile]
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import _resource_name
 from datapug.dbt_source_edits import _enabled

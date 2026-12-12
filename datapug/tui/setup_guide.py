@@ -41,8 +41,8 @@ _STEPS = (
     ("Workspace", (("page-name", "Name current query page"), ("rows", "Result page size"),
                    ("panes", "Show or hide panes"), ("theme", "Choose theme"))),
     ("dbt project", (
+        ("dbt-new", "New dbt project"),
         ("dbt-home", "Open existing project settings"),
-        ("dbt-new", "Create a dbt project"),
     )),
     ("Controls", (("keys", "All shortcuts and IntelliSense keys"),)),
     ("Optional AI and privacy", (("provider", "Configure provider"), ("ai-permissions", "Review AI permissions"))),
@@ -252,12 +252,27 @@ class SetupGuide(ModalScreen[str]):
         provider = "configured" if session.active_ai_provider else "not configured"
         if session.ai_credentials_missing:
             provider += " (remembered credentials unavailable)"
-        return (f"Provider: {provider}\nSample data: {_on_off(session.ai_allow_sample_data)}  |  "
-                f"Schema refreshes: {_on_off(session.ai_allow_schema_refreshes)}\n"
-                f"Automatic edits: {_on_off(session.ai_auto_accept)}  |  "
-                f"Completion while typing: {_on_off(session.ai_completion)}\n"
-                f"AI query checks: {_on_off(session.ai_test_queries)}  |  "
-                f"Read-only test execution: {_on_off(session.ai_allow_query_execution)}")
+        mode_labels = {
+            "overlay": "Confined overlay (no shell)",
+            "sandbox": "Container sandbox",
+            "trusted_host": "Trusted host (uncontained)",
+        }
+        mode = mode_labels.get(session.ai_execution_mode(), "Confined overlay (no shell)")
+        hooks = " → ".join(session.ai_post_hooks) if session.ai_post_hooks else "none"
+        hooks_auth = _on_off(session.ai_dbt_hooks_authorized)
+        history = _on_off(session.chat_history_grant() is not None)
+        return (
+            f"Provider: {provider}  |  Execution tier: {mode}\n"
+            f"Schema sharing: {_on_off(session.ai_allow_schema_refreshes)}  |  "
+            f"Sample data: {_on_off(session.ai_allow_sample_data)}  |  "
+            f"Query history: {history}\n"
+            f"Validate proposed SQL: {_on_off(session.ai_test_queries)}  |  "
+            f"Read-only SQL execution: {_on_off(session.ai_allow_query_execution)}\n"
+            f"Post AI dbt hooks: {hooks} (authorized: {hooks_auth})\n"
+            f"Automatic edits: {_on_off(session.ai_auto_accept)}  |  "
+            f"Completion while typing: {_on_off(session.ai_completion)}  |  "
+            f"Auto-document pages: {_on_off(session.ai_auto_document_pages)}"
+        )
 
     def _draw(self) -> None:
         step = self.step

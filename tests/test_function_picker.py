@@ -430,7 +430,10 @@ async def test_restored_chat_command_requires_explicit_activation_and_can_cancel
         await pilot.pause()
         await pilot.press("escape")
         await pilot.pause()
-        assert app.editor.has_focus and not app.function_mode
+        if function_mode:
+            assert app.function_mode and app.function_editor.query_one("#fn-body").has_focus
+        else:
+            assert app.editor.has_focus and not app.function_mode
         assert app.editor.text == "SELECT 99"
         assert chat.input == "\\fn"
         assert app.session.load_chats()[chat.id]["input"] == "\\fn"
@@ -540,7 +543,11 @@ async def test_escape_returns_to_query_without_losing_function_or_chat_drafts(pa
             assert app.function_editor.query_one(CommandPalette).suggestions_visible
         await pilot.press("escape")
         await pilot.pause()
-        assert app.editor.has_focus and not app.function_mode
+        if focus.startswith("#ai-"):
+            # C08: Escape from AI in Function mode hides AI while keeping Function mode focused.
+            assert app.function_mode and app.function_editor.query_one("#fn-body").has_focus
+        else:
+            assert app.editor.has_focus and not app.function_mode
         assert not app.function_editor.query_one(CommandPalette).is_open
         assert app.editor.text == "SELECT 99" and app._document_identity == page_id
         assert session.workspace["function_draft"]["body"] == draft

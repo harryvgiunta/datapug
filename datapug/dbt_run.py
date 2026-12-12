@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
 from functools import cache
 from itertools import chain
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Literal, overload
 
@@ -58,7 +58,10 @@ _ARTIFACTS = ("manifest.json", "run_results.json")
 _EVENT_LIMIT = 1024 * 1024
 _PREVIEW_MAX = 100
 _CELL_MAX = 4096
-_LIST_LIMIT = 500
+_LIST_PREVIEW_LIMIT = 500
+# Match the project inventory ceiling. With 512-byte ASCII IDs this bounds
+# each complete scope listing to under 10 MiB of ID text.
+_LIST_LIMIT = 20_000
 _LIVE_NODE_LIMIT = 2_000
 _SELECTION_TOKEN = re.compile(r"[A-Za-z0-9_*?@+.:/\[\],][A-Za-z0-9_*?@+.:/\[\],=-]{0,511}")
 _LIST_TYPES = {
@@ -221,6 +224,8 @@ class DbtNodeResult:
     source_revision: str = ""
     rows_affected: int | None = None
     execution_time: float | None = None
+    error_detail: str = field(default="", repr=False)
+    compiled_sql: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -236,6 +241,7 @@ class DbtRunResult:
     invocation_route: PostgresRoute | None = field(default=None, repr=False)
     manifest_revision: tuple = ()  # Parse evidence is not compile/run/test evidence.
     listed_ids: tuple[str, ...] = ()  # Verified list output is not execution evidence.
+    error_detail: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -276,6 +282,15 @@ class DbtRun:
     indirect_selection: IndirectSelection | None = None
     macro_name: str = ""
     macro_args: str = field(default="", repr=False)
+    selector_revision: str | None = field(default=None, repr=False)
+
+    def with_review_inputs(self) -> DbtRun:
+        """Bind a selection to the saved project, including additions and selector definitions."""
+        project = DbtFiles(self.root)
+        # A selector can change meaning without changing its name, size or timestamps.
+        # Bind even the absence of selectors.yml: adding a default can change dbt ls.
+        return replace(self, project_inputs=dbt_project_inputs(project),
+                       selector_revision=project.read("selectors.yml", missing=True).revision)
 
     @property
     def _needs_graph(self) -> bool:
@@ -374,13 +389,16 @@ class DbtRun:
             return "& " + " ".join("'" + re.sub("['\u2018\u2019\u201a\u201b]", lambda m: m[0] * 2, arg) + "'" for arg in args)
         return shlex.join(args)
 
-    async def list_nodes(self) -> tuple[tuple[str, ...], int]:
+    async def list_nodes(self, *, complete: bool = False) -> tuple[tuple[str, ...], int]:
+        """Return display IDs and total, or every ID for scope comparisons and dirty guards."""
         if self.verb not in _LIST_TYPES or self._needs_graph:
             raise DbtError("Choose a dbt selection before previewing nodes.")
         await asyncio.to_thread(_check_state, self.root, self.artifact_dir,
                                 str(self.state_path) if self.state_path else "", self.defer)
         events = _Events("list", self.limit, None)
         events.resource_types = _LIST_TYPES[self.verb]
+        if not complete:
+            events.list_limit = _LIST_PREVIEW_LIMIT
         with tempfile.TemporaryDirectory(prefix="datapug-dbt-list-") as directory:
             temp = Path(directory)
             if self.state_path:
@@ -388,8 +406,13 @@ class DbtRun:
             code = await _execute(self, self._args(temp / "target", temp / "logs", list_nodes=True), events)
         if code:
             raise DbtError(events.failure())
-        if not events.invocation or events.conflict or events.invalid_list:
+        if events.list_count > _LIST_LIMIT:
+            raise DbtError(f"dbt ls exceeds the {_LIST_LIMIT:,}-node review limit. Narrow the selection and preview again.")
+        if (not events.invocation or events.conflict or events.invalid_list
+                or complete and len(events.listed) != events.list_count):
             raise DbtError("dbt did not return verifiable node IDs. No command was approved.")
+        if self.selector_revision is not None:
+            await asyncio.to_thread(_check_execution_project, self)
         return tuple(events.listed), events.list_count
 
     def _env(self) -> dict[str, str]:
@@ -1051,11 +1074,13 @@ class _Events:
         self.last_progress = ""
         self.listed: list[str] = []
         self.list_count = 0
+        self.list_limit = _LIST_LIMIT
         self.resource_types: set[str] | None = None  # Manual list previews filter to the proposed command's types.
         self.invalid_list = False
         self.no_packages = False
         self.route: PostgresRoute | None = None
         self.diagnostic_paths = diagnostic_paths
+        self.error_details: list[str] = []
 
     def _progress(self, text: str) -> None:
         if self.progress is not None and text != self.last_progress:
@@ -1142,6 +1167,9 @@ class _Events:
                 self.issues[reason] = None
             detail = data.get("exc")
             if isinstance(detail, str):
+                cleaned = _clean_detail(detail)
+                if cleaned and len(self.error_details) < 4 and cleaned not in self.error_details:
+                    self.error_details.append(cleaned)
                 text = detail[:8192].replace("\\", "/")
                 locations = [path for path in self.diagnostic_paths if path in text and path.isprintable()][:8]
                 for path in locations:
@@ -1154,6 +1182,9 @@ class _Events:
         elif key in {_PROFILE_ERROR, _PROJECT_ERROR}:
             reason = _classification(data.get("exc")) or (_SETUP_PROFILE if key == _PROFILE_ERROR else _SETUP_PROJECT)
             self.issues[reason] = None
+            cleaned = _clean_detail(data.get("exc"))
+            if cleaned and len(self.error_details) < 4 and cleaned not in self.error_details:
+                self.error_details.append(cleaned)
         elif self.verb == "debug" and key in {_DEBUG_EVENT, _DEBUG_RESULT}:
             self._debug(data.get("msg"), key == _DEBUG_RESULT)
         elif self.verb == "deps" and key == ("DepsNoPackagesFound", "M013"):
@@ -1169,7 +1200,7 @@ class _Events:
             else:
                 if self.resource_types is None or node.partition(".")[0] in self.resource_types:
                     self.list_count += 1
-                    if len(self.listed) < _LIST_LIMIT:
+                    if len(self.listed) < self.list_limit:
                         self.listed.append(node)
         elif self.verb == "show" and key == _SHOW_EVENT and data.get("is_inline") is True:
             # Second matching preview event makes the result ambiguous, even if
@@ -1413,6 +1444,9 @@ def _check_execution_project(run: DbtRun) -> None:
             _check_test_file(project, run.model_path, run.source_revision)
     for path, revision in run.model_inputs:
         _check_source(project, path, revision)
+    if (run.selector_revision is not None
+            and project.read("selectors.yml", missing=True).revision != run.selector_revision):
+        raise DbtError("The reviewed selectors.yml changed. Preview the selection again.")
     if run.project_inputs and dbt_project_inputs(project) != run.project_inputs:
         raise DbtError("The saved dbt project inputs changed. Review the files before validating again.")
 
@@ -1630,7 +1664,7 @@ def _before_run(run: DbtRun) -> _Before:
         raise DbtError("Cannot verify the dbt inputs. Check the project and profile paths and permissions.")
     if run.model_path:
         _check_source(project, run.model_path, run.source_revision)
-    if run.model_inputs:
+    if run.model_inputs or run.selector_revision is not None:
         _check_execution_project(run)
     _check_state(run.root, run.artifact_dir, str(run.state_path) if run.state_path else "", run.defer)
     _check_output_files(*(run.artifact_dir / name for name in _ARTIFACTS), run.artifact_dir / "sources.json", run.log_dir / "dbt.log")
@@ -1748,17 +1782,22 @@ def _run_result(run: DbtRun, before: _Before, code: int, events: _Events) -> Dbt
                 _ROUTES[target, events.invocation, manifest_stamp[-1], results_stamp[-1]] = route
                 if len(_ROUTES) > 128:
                     _ROUTES.popitem(last=False)
-        if run.verb in {"test", "build"}:
-            result = replace(result, invocation_id=events.invocation, invocation_route=route)
+        if run.verb in {"run", "test", "build", "seed", "snapshot"}:
+            result = replace(result, invocation_id=events.invocation,
+                             invocation_route=route if run.verb in {"test", "build"} else None)
+        if events.error_details:
+            result = replace(result, error_detail="\n\n".join(events.error_details)[:16384])
         return result
     except DbtError as exc:
-        return DbtRunResult(code, message=str(exc))
+        detail = "\n\n".join(events.error_details)[:16384] if events.error_details else ""
+        return DbtRunResult(code, message=str(exc), error_detail=detail)
     except (ValueError, OSError, RecursionError):
         message = ("No fresh, matching artifacts for this project and target. Check the dbt log and compile again."
                    if run.verb == "compile" and not run.model_path else
                    "No fresh, matching dbt artifacts for the saved model. Check the project and compile it again."
                    if run.verb == "compile" else "No verified node results for this invocation. Check the dbt target and selection.")
-        return DbtRunResult(code, message=f"{failure} {message}" if failure else message)
+        detail = "\n\n".join(events.error_details)[:16384] if events.error_details else ""
+        return DbtRunResult(code, message=f"{failure} {message}" if failure else message, error_detail=detail)
 
 
 def _freshness_reason(status: str) -> str:
@@ -1910,6 +1949,108 @@ def _compiled_sql(run: DbtRun, project: DbtFiles, nodes: dict, rows: dict[str, d
     return compiled
 
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_MAX_DETAIL_CHARS = 16384
+_MAX_TEST_SQL_CHARS = 262144
+
+
+def _clean_detail(raw: object, *, limit: int = _MAX_DETAIL_CHARS) -> str:
+    if not isinstance(raw, str):
+        return ""
+    stripped = _ANSI_ESCAPE.sub("", raw).strip()
+    if not stripped:
+        return ""
+    text = "".join(ch if (ch in "\r\n\t" or (ch.isprintable() and ord(ch) >= 32)) else " " for ch in stripped[:limit])
+    return text.strip()
+
+
+def _clean_sql(raw: object, *, limit: int = _MAX_TEST_SQL_CHARS) -> str:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > limit:
+        return ""
+    if not all(ch.isprintable() or ch in "\n\r\t" for ch in raw):
+        return ""
+    return raw
+
+
+def _read_confined_sql(root: Path, rel_path: object) -> str:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return ""
+    normalized = rel_path.replace("\\", "/").lstrip("./")
+    parts = PurePosixPath(normalized).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts) or ":" in normalized or normalized.startswith("/"):
+        return ""
+    try:
+        resolved_root = root.resolve(strict=True)
+        candidate = resolved_root.joinpath(*parts)
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+            return ""
+        if resolved.stat().st_size > _MAX_TEST_SQL_CHARS:
+            return ""
+        return _clean_sql(resolved.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+
+
+def _test_compiled_sql(root: Path, node: dict, row: dict, evidence: FailureEvidence | None) -> str:
+    if evidence is not None and evidence.sql:
+        return evidence.sql
+    for candidate in (row.get("compiled_code"), node.get("compiled_code")):
+        sql = _clean_sql(candidate)
+        if sql:
+            return sql
+    for path_key in ("compiled_path", "build_path"):
+        sql = _read_confined_sql(root, node.get(path_key))
+        if sql:
+            return sql
+    return ""
+
+
+def read_run_artifact_details(project_dir: str, artifact_dir: str, invocation_id: str, node_id: str) -> tuple[str, str]:
+    """Read invocation-matched (compiled_sql, error_detail) for one node from local dbt artifacts."""
+    if not project_dir or not invocation_id or not node_id or not _INVOCATION_ID.fullmatch(invocation_id):
+        return "", ""
+    try:
+        root = Path(project_dir).resolve(strict=True)
+    except OSError:
+        return "", ""
+    art_rel = (artifact_dir or "target").replace("\\", "/").lstrip("./")
+    parts = PurePosixPath(art_rel).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts) or ":" in art_rel or art_rel.startswith("/"):
+        return "", ""
+    try:
+        art_path = root.joinpath(*parts).resolve(strict=True)
+        if not art_path.is_relative_to(root) or not art_path.is_dir():
+            return "", ""
+    except OSError:
+        return "", ""
+    results_loaded = _read_current(art_path / "run_results.json", parse=True)
+    if results_loaded is None or not isinstance(results_loaded[1], dict):
+        return "", ""
+    results_doc = results_loaded[1]
+    res_meta = _object(results_doc.get("metadata"))
+    if res_meta.get("invocation_id") != invocation_id:
+        return "", ""
+    matched_row: dict | None = None
+    raw_results = results_doc.get("results")
+    if isinstance(raw_results, list):
+        for entry in raw_results:
+            if isinstance(entry, dict) and entry.get("unique_id") == node_id:
+                matched_row = entry
+                break
+    if matched_row is None:
+        return "", ""
+    error_detail = _clean_detail(matched_row.get("message"))
+    manifest_node: dict = {}
+    manifest_loaded = _read_current(art_path / "manifest.json", parse=True)
+    if manifest_loaded is not None and isinstance(manifest_loaded[1], dict):
+        m_doc = manifest_loaded[1]
+        if _object(m_doc.get("metadata")).get("invocation_id") == invocation_id:
+            manifest_node = _lookup(m_doc, node_id)
+    compiled_sql = _test_compiled_sql(root, manifest_node, matched_row, None)
+    return compiled_sql, error_detail
+
+
 def _node_reason(row: dict) -> str:
     status, failures = row["status"], row.get("failures")
     if status in {"fail", "warn"}:
@@ -1975,8 +2116,12 @@ def _report(project: DbtFiles, manifest: dict, rows: dict[str, dict], *, stamps:
                                                 "expect", "overrides", "depends_on", "model", "versions") if k in node}
             revision = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         affected, elapsed = _node_metrics(row)
+        raw_error = _clean_detail(row.get("message")) if row["status"] in {"fail", "warn", "error", "runtime error"} else ""
+        test_sql = (_test_compiled_sql(project.root, node, row, evidence)
+                    if kind in {"test", "unit_test"} or key.startswith(("test.", "unit_test.")) else "")
         report.append(DbtNodeResult(key, row["status"], _node_reason(row), path, anchor, evidence, revision,
-                                    source_revision, rows_affected=affected, execution_time=elapsed))
+                                    source_revision, rows_affected=affected, execution_time=elapsed,
+                                    error_detail=raw_error, compiled_sql=test_sql))
     return tuple(report)
 
 

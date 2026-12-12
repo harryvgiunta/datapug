@@ -95,6 +95,39 @@ def test_shadow_git_never_touches_real_git_state(tmp_path):
     assert sg.ai_base_commit() is None
 
 
+@pytest.mark.parametrize('new_file', [True, False])
+def test_accept_yaml_entry_inside_one_hunk_and_revert_the_rest(tmp_path, new_file):
+    repo = _init_repo(tmp_path / 'repo')
+    _run_git(repo, 'commit', '--allow-empty', '-m', 'initial')
+    path = 'sources.yml'
+    header = '\ufeffversion: 2\r\nsources:\r\n  - name: raw\r\n    tables:\r\n'
+    if not new_file:
+        header += '      - name: existing  # human edit\r\n'
+        (repo / path).write_bytes(header.encode())
+    state = DiffStateManager(repo, cache_dir=tmp_path / 'cache')
+    state.begin_ai_turn([path])
+    t1, t2 = '      - name: t1\r\n', '      - name: t2\r\n'
+    target = (header + t1 + t2).encode()
+    (repo / path).write_bytes(target)
+    reviewed = state.finish_ai_turn([path])[path]
+    assert len(reviewed.hunks) == 1
+    real = _snapshot_real_git(repo)
+    change = state.accept_file(path, reviewed=reviewed, entry=('source', 'raw', 't2'))
+    assert not change.unlocked and state.is_locked(path) and state.mode == DiffMode.AI_REVIEW
+    assert (repo / path).read_bytes() == target and _snapshot_real_git(repo) == real
+    assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    with pytest.raises(ShadowGitError):
+        state.accept_file(path, reviewed=reviewed, entry=('source', 'raw', 't1'))
+    remaining = state.file_diff(path)
+    (repo / path).write_bytes(target + b'# external edit\r\n')
+    with pytest.raises(ShadowGitError):
+        state.accept_file(path, reviewed=remaining, entry=('source', 'raw', 't1'))
+    assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    (repo / path).write_bytes(target)
+    state.revert_all()
+    assert (repo / path).read_bytes() == (header + t2).encode()
+
+
 def test_accept_and_revert_individual_hunks_and_new_deleted_files(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     cache = tmp_path / "cache"
@@ -237,6 +270,96 @@ def test_external_disk_edit_during_ai_review_warns_and_rediffs(tmp_path):
     # Re-diffed cleanly against refs/ide/ai-base so revert still restores original!
     state.revert_file("model.sql")
     assert f.read_text(encoding="utf-8") == "select 1\n"
+
+
+@pytest.mark.parametrize("real_git", [True, False], ids=["nested-git", "shadow"])
+@pytest.mark.parametrize("created", [False, True], ids=["edited", "created"])
+def test_restart_retires_last_ai_edit_deleted_by_user(tmp_path, real_git, created):
+    root = _init_repo(tmp_path / "repo") if real_git else tmp_path / "plain"
+    home = root / "dbt"
+    (home / "models").mkdir(parents=True)
+    rel = "models/orders.sql"
+    model = home / rel
+    other = home / "models/sources.yml"
+    other.write_bytes(b"version: 2\n")
+    if not created:
+        model.write_bytes(b"select 1\n")
+    if real_git:
+        _run_git(root, "add", ".")
+        _run_git(root, "commit", "-m", "initial")
+    cache = tmp_path / "cache"
+    state = DiffStateManager(home, cache_dir=cache)
+    state.begin_ai_turn([rel])
+    model.write_bytes(b"select 2\n")
+    state.finish_ai_turn([rel])
+    assert state.is_locked(rel)
+    other.write_bytes(b"version: 2\nsources: []\n")
+    model.unlink()
+    before = _snapshot_real_git(root) if real_git else None
+
+    restarted = DiffStateManager(home, cache_dir=cache)
+    assert restarted.detect_orphaned_review() is None
+    assert restarted.shadow.ai_base_commit() is None
+    assert not restarted.shadow.meta_path.exists() and not restarted.shadow.temp_index.exists()
+    diffs = restarted.refresh()
+    assert diffs["models/sources.yml"].status == "modified"
+    if created:
+        assert rel not in diffs
+    else:
+        assert diffs[rel].status == "deleted"
+    state.refresh()
+    assert state.mode == DiffMode.GIT_DIFF and not state.locked_ai_paths()
+    assert not model.exists()
+    if real_git:
+        assert _snapshot_real_git(root) == before
+    else:
+        assert not (root / ".git").exists() and not (home / ".git").exists()
+
+
+@pytest.mark.parametrize("operation", ["refresh", "restart", "revert-all", "revert-file"])
+def test_user_deletion_is_not_an_ai_deletion_or_a_revert_target(tmp_path, operation):
+    home = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    paths = ["removed.sql", "ai_deleted.sql", "keep.sql"]
+    removed, ai_deleted, keep = (home / name for name in paths)
+    for name in paths:
+        (home / name).write_bytes(b"select 1\n")
+    _run_git(home, "add", ".")
+    _run_git(home, "commit", "-m", "initial")
+    state = DiffStateManager(home, cache_dir=cache)
+    state.begin_ai_turn(paths)
+    removed.write_bytes(b"select 2\n")
+    ai_deleted.unlink()
+    keep.write_bytes(b"select 3\n")
+    state.finish_ai_turn(paths)
+    removed.unlink()
+
+    if operation == "revert-all":
+        # No polling, editor redraw or restart before the destructive action.
+        assert set(state.revert_all().reloaded_paths) == {"ai_deleted.sql", "keep.sql"}
+        assert not removed.exists() and ai_deleted.read_bytes() == keep.read_bytes() == b"select 1\n"
+        return
+    if operation == "restart":
+        state = DiffStateManager(home, cache_dir=cache)
+        orphan = state.detect_orphaned_review()
+        assert orphan and set(orphan.paths) == {"ai_deleted.sql", "keep.sql"}
+        state.resume_orphaned_review()
+    elif operation == "revert-file":
+        state.revert_file("removed.sql")
+    else:
+        state.refresh()
+    assert not removed.exists() and not ai_deleted.exists()
+    assert state.locked_ai_paths() == {"ai_deleted.sql", "keep.sql"}
+    assert state.file_diff("ai_deleted.sql").status == "deleted"
+    assert not state.external_warnings
+    # A human replacement at the old name must not inherit the old review.
+    removed.write_bytes(b"select 42\n")
+    restarted = DiffStateManager(home, cache_dir=cache)
+    restarted.resume_orphaned_review()
+    assert not restarted.is_locked("removed.sql")
+    restarted.revert_all()
+    assert removed.read_bytes() == b"select 42\n"
+    assert ai_deleted.read_bytes() == keep.read_bytes() == b"select 1\n"
 
 
 def test_gitignore_binary_files_renames_and_crash_recovery(tmp_path):

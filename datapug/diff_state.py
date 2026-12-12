@@ -22,6 +22,7 @@ from datapug.shadow_git import (
     _normalize_rel_path,
     build_text_file_diff,
 )
+from datapug.yaml_review import EntryKey, apply_entry
 
 
 class DiffMode(str, Enum):
@@ -296,15 +297,6 @@ class DiffStateManager:
                 continue
         return frozenset(normalized)
 
-    def _discover_shared_ai_locks(self) -> frozenset[str]:
-        """Reconcile shared ``refs/ide/ai-base`` locks outside the UI state lock."""
-        if not self.shadow.has_active_ai_review():
-            return frozenset()
-        tracked = self.shadow.tracked_ai_paths()
-        if tracked:
-            return frozenset(tracked)
-        return frozenset(d.path for d in self.shadow.diff_ai_review())
-
     def _publish_git_diff_ownership(self, *, clear_orphaned: bool = False) -> None:
         with self._lock:
             if clear_orphaned:
@@ -475,17 +467,14 @@ class DiffStateManager:
                     self._external_warnings = new_warnings
                     self._diffs = new_diffs
                     if not new_diffs and not has_active:
-                        self._ai_locked_paths = frozenset()
-                        self.mode = DiffMode.GIT_DIFF
-                        self._mode_epoch += 1
-                        self._path_epochs.clear()
+                        self._publish_git_diff_ownership(clear_orphaned=True)
                         continue
                     self._ai_locked_paths = frozenset(new_diffs.keys())
                     return dict(self._diffs)
 
             base_oid = self.effective_base_commit()
             items = self.shadow.diff_working_tree_with_drafts(drafts=drafts, base_commit=base_oid)
-            ai_locked = self._discover_shared_ai_locks()
+            ai_locked = frozenset(self.shadow.tracked_ai_paths())
             new_diffs = {item.path: item for item in items}
             with self._lock:
                 if (
@@ -577,14 +566,21 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def accept_file(self, path: str) -> DiffTransition:
+    def accept_file(self, path: str, *, reviewed: FileDiff | None = None, entry: EntryKey | None = None) -> DiffTransition:
         with self._op_lock:
             with self._lock:
                 if self.mode != DiffMode.AI_REVIEW:
                     raise ShadowGitError("Accept File is only available during AI Review.")
             norm = _normalize_rel_path(path)
-            self.shadow.accept_file(norm)
-            self._publish_ai_partial_unlock(norm)
+            if entry is not None:
+                if (reviewed is None or reviewed.path != norm or self.file_diff(norm) != reviewed
+                        or not norm.lower().endswith(('.yml', '.yaml'))):
+                    raise ShadowGitError('The selected YAML review is no longer current.')
+                unlocked = self.shadow.accept_partial(reviewed, lambda old, new: apply_entry(old, new, entry))
+            else:
+                unlocked = self.shadow.accept_file(norm)
+            if unlocked:
+                self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
                 self._publish_git_diff_ownership()
@@ -596,11 +592,13 @@ class DiffStateManager:
                 f"Accepted {norm} — AI Review complete, now showing Git Diff."
                 if transitioned
                 else f"Accepted {norm} — file unlocked for editing."
+                if unlocked or entry is None
+                else f"Accepted {entry[2]} in {norm} — other edits still await review."
             )
             return DiffTransition(
                 mode=new_mode,
                 path=norm,
-                unlocked=True,
+                unlocked=unlocked or transitioned,
                 transitioned_to_git_diff=transitioned,
                 file_diff=current_diff,
                 message=self._with_overlay_note(msg, overlay_error),
@@ -814,8 +812,7 @@ class DiffStateManager:
         orphan = self.shadow.detect_orphaned_review()
         with self._lock:
             self._orphaned = orphan
-            if orphan is not None:
-                self._ai_locked_paths = frozenset(orphan.paths)
+            self._ai_locked_paths = frozenset(orphan.paths) if orphan else frozenset()
         return orphan
 
     def resume_orphaned_review(self) -> dict[str, FileDiff]:
@@ -842,10 +839,7 @@ class DiffStateManager:
                     self.comparison = None
                     self.mode = DiffMode.GIT_DIFF
                 if delta.ai_review_reset or (self.mode == DiffMode.AI_REVIEW and not delta.ai_review_active):
-                    self.mode = DiffMode.GIT_DIFF
-                    self._ai_locked_paths = frozenset()
-                    self._external_warnings.clear()
-                    self._orphaned_review = None
+                    self._publish_git_diff_ownership(clear_orphaned=True)
             self.refresh(drafts=drafts)
             return delta
 

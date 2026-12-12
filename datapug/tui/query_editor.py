@@ -42,27 +42,6 @@ if TYPE_CHECKING:
     from datapug.dbt_analysis import Diagnostic, Insight
     from datapug.line_patch import LineHunk, LinePatch
 
-_TOKENS = re.compile(
-    r"(?P<comment>--[^\n]*|/\*[\s\S]*?(?:\*/|\Z))"
-    r"|(?P<dollar>(?P<tag>\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)[\s\S]*?(?:(?P=tag)|\Z))"
-    r"|(?P<string>'(?:[^']|'')*(?:'|\Z))"
-    r'|(?P<identifier>"(?:[^"]|"")*(?:"|\Z))'
-    r"|(?P<parameter>(?<![A-Za-z0-9_])@[A-Za-z_][A-Za-z_0-9]*)"
-    r"|(?P<number>(?<![A-Za-z0-9_])(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
-    r"|(?P<word>[A-Za-z_][A-Za-z_0-9$]*)"
-    r"|(?P<operator>::|!=|>=|<=|<>|!~|[=<>~+*/%|-])"
-    r"|(?P<punctuation>[(),.;])"
-)
-_SQLITE_TOKENS = re.compile(
-    r"(?P<comment>--[^\n]*|/\*[\s\S]*?(?:\*/|\Z))"
-    r"|(?P<string>'(?:[^']|'')*(?:'|\Z))"
-    r'|(?P<identifier>"(?:[^"]|"")*(?:"|\Z)|`(?:[^`]|``)*(?:`|\Z)|\[[^\]]*(?:\]|\Z))'
-    r"|(?P<parameter>(?<![A-Za-z0-9_])@[A-Za-z_][A-Za-z_0-9]*)"
-    r"|(?P<number>(?<![A-Za-z0-9_])(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
-    r"|(?P<word>[A-Za-z_][A-Za-z_0-9$]*)"
-    r"|(?P<operator>!=|>=|<=|<>|[=<>~+*/%|-])"
-    r"|(?P<punctuation>[(),.;])"
-)
 _KEYWORDS = frozenset(word.lower() for word in KEYWORDS)
 _CALL_TAIL = re.compile(r"\s*\(")
 _MAX_DEFINITION_PREVIEW = 8192
@@ -194,7 +173,29 @@ class RelationHover(VerticalScroll):
         else:
             return False
         body = Text()
+        if insight is not None and insight.alias and insight.alias_definition is not None:
+            document = self.editor._doc()
+            a_start, a_end = insight.alias_definition
+            if 0 <= a_start < a_end <= len(self.editor.text):
+                alias_row = document.get_location_from_index(a_start)[0] + 1
+                rel_start, rel_end = insight.alias_relation or insight.alias_definition
+                if 0 <= rel_start < rel_end <= len(self.editor.text):
+                    snippet = ' '.join(document.get_text_range(
+                        document.get_location_from_index(rel_start),
+                        document.get_location_from_index(min(rel_end, rel_start + 160)),
+                    ).split())
+                    if len(snippet) > 100:
+                        snippet = snippet[:99] + '…'
+                else:
+                    snippet = insight.alias
+                heading = 'Alias' if insight.definition is not None else 'From'
+                body.append(f'{heading} (line {alias_row})', style='bold')
+                body.append(f'\n{snippet}')
+                if (insight.start, insight.end) != insight.alias_definition:
+                    body.append('\nCtrl+click to jump to alias definition', style='dim')
         if insight is not None and insight.definition is not None:
+            if body:
+                body.append('\n\n')
             start, end = insight.definition
             document = self.editor._doc()
             sql = document.get_text_range(document.get_location_from_index(start),
@@ -324,6 +325,8 @@ class QueryTextArea(DraftTextArea):
         self.undo_revision = -1
         self.selection_revision = 0
         self._syntax_revision = 0
+        self._highlighted_parentheses: tuple[Location, Location] | None = None
+        self._highlighted_alias_spans: tuple[tuple[int, int, int], ...] = ()
         self._defer_cursor_scroll = False
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
@@ -883,7 +886,12 @@ class QueryTextArea(DraftTextArea):
             field_end = stop
             if end[1] and self.document[end[0]][end[1] - 1] in ',;':
                 field_end -= 1
-            return self._insight_at(offset, stop, field_end=field_end)
+            insight = self._insight_at(offset, stop, field_end=field_end)
+            if insight is None and stop - offset > 1 and end[1] and self.document[end[0]][end[1] - 1] == '.':
+                candidate = self._insight_at(offset, stop - 1, field_end=stop - 1)
+                if candidate is not None and candidate.alias:
+                    return candidate
+            return insight
         for point in self._caret_points(offset):
             if (insight := self._insight_at(point, point)) is not None:
                 return insight
@@ -950,6 +958,73 @@ class QueryTextArea(DraftTextArea):
             if not self._selecting and not selection.is_empty and self._dbt_insights:
                 self.call_after_refresh(self._show_selected_relation, self.selection_revision)
 
+    def find_matching_bracket(self, bracket: str, search_from: Location) -> Location | None:
+        if self.file_format == "sql" and bracket in ("(", ")"):
+            # SQL pairs are painted separately: TextArea assumes an empty selection
+            # with the caret directly on a bracket and scans quoted text as code.
+            return None
+        return super().find_matching_bracket(bracket, search_from)
+
+    def _selected_parentheses(self) -> tuple[Location, Location] | None:
+        if self.file_format != "sql" or not self.match_cursor_bracket or not self._has_cursor:
+            return None
+        start, end = self.selection
+        if start != end:
+            start, end = sorted((start, end))
+            if start[0] != end[0] or end[1] != start[1] + 1:
+                return None
+            row, column = start
+        else:
+            row, column = end
+            if self.document[row][column:column + 1] not in ("(", ")"):
+                column -= 1
+        if column < 0 or self.document[row][column:column + 1] not in ("(", ")"):
+            return None
+        self._ensure_sql_syntax()
+        location = (row, column)
+        partner = self._parenthesis_pairs.get(location)
+        return (min(location, partner), max(location, partner)) if partner is not None else None
+
+    def alias_origin_summary(self) -> str:
+        """Compact one-line origin readout for an alias at the selection or caret."""
+        if self.file_format != "sql" or self._dbt_feedback_revision != self._syntax_revision or not self._dbt_insights:
+            return ""
+        insight = self.relation_insight()
+        if insight is None or insight.alias_definition is None:
+            return ""
+        a_start, a_end = insight.alias_definition
+        if not (0 <= a_start < a_end <= len(self.text)):
+            return ""
+        alias_row = self._doc().get_location_from_index(a_start)[0] + 1
+        if insight.alias:
+            return f"{insight.title} (Ln {alias_row})"
+        if insight.column_reference_start is not None:
+            return f"{insight.title} ← Output alias (Ln {alias_row})"
+        return ""
+
+    def _selected_alias_spans(self) -> tuple[tuple[int, int, int], ...]:
+        if (self.file_format != "sql" or not self._has_cursor
+                or self._dbt_feedback_revision != self._syntax_revision or not self._dbt_insights):
+            return ()
+        insight = self.relation_insight()
+        if insight is None or not insight.alias or insight.alias_definition is None:
+            return ()
+        target = insight.alias_definition
+        spans: list[tuple[int, int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for item in self._dbt_insights:
+            if item.alias_definition != target:
+                continue
+            key = (item.start, item.end)
+            if key in seen:
+                continue
+            seen.add(key)
+            s_row, s_col = self.dbt_diagnostic_location(item.start)
+            e_row, e_col = self.dbt_diagnostic_location(item.end)
+            if s_row == e_row and s_col < e_col:
+                spans.append((s_row, s_col, e_col))
+        return tuple(spans) if len(spans) >= 2 else ()
+
     def _vertical_target(self, target: Location, delta: int) -> Location:
         wrapped = self._folded
         if not wrapped.folded or all(not row < target[0] < self._sections()[row].stop for row in self._collapsed):
@@ -973,6 +1048,12 @@ class QueryTextArea(DraftTextArea):
         return strips
 
     def render_line(self, y: int) -> Strip:
+        pair = self._selected_parentheses()
+        aliases = self._selected_alias_spans()
+        if pair != self._highlighted_parentheses or aliases != self._highlighted_alias_spans:
+            self._highlighted_parentheses = pair
+            self._highlighted_alias_spans = aliases
+            self._line_cache.clear()  # Partners may be on another wrapped or folded row.
         # TextArea's empty-document placeholder otherwise masks projected rows.
         if ((self._pending_patch or self._inline_diff) and self.placeholder
                 and self.document.line_count == 1 and not self.document[0]):
@@ -1210,7 +1291,7 @@ class QueryTextArea(DraftTextArea):
         "query--keyword", "query--function", "query--string", "query--comment",
         "query--number", "query--parameter", "query--operator", "query--punctuation",
         "query--table", "query--error", "query--warning", "query--datatype", "query--added", "query--removed",
-        "query--run-error", "query--failed-statement",
+        "query--run-error", "query--failed-statement", "query--alias-match",
     }
     DEFAULT_CSS = """
     QueryTextArea {
@@ -1232,6 +1313,8 @@ class QueryTextArea(DraftTextArea):
         & .query--failed-statement { background: $warning 14%; color: auto; text-style: italic; }
         & .query--warning { background: $warning-muted; color: $text-warning; text-style: underline; }
         & .text-area--selection { color: auto; }
+        & .text-area--matching-bracket { color: $text-accent; background: $accent 20%; text-style: bold underline; }
+        & .query--alias-match { background: $primary 18%; text-style: underline; }
         & .query--added { color: $success; }
         & .query--removed { color: $text-error; }
     }
@@ -1301,49 +1384,66 @@ class QueryTextArea(DraftTextArea):
                 if first < stop or start == end:
                     style = self.get_component_rich_style("query--run-error" if exact else "query--failed-statement")
                     _mark_span(line, first, stop, style)
+        if pair := self._selected_parentheses():
+            style = self.get_component_rich_style("text-area--matching-bracket", partial=True)
+            for row, column in pair:
+                if row == line_index:
+                    line.stylize(style, column, column + 1)
+        if self._highlighted_alias_spans:
+            style = self.get_component_rich_style("query--alias-match", partial=True)
+            for row, start_col, end_col in self._highlighted_alias_spans:
+                if row == line_index:
+                    line.stylize(style, start_col, end_col)
         return line
 
-    def _color_sql_line(self, line: Text, line_index: int) -> None:
+    def _ensure_sql_syntax(self) -> None:
         syntax_key = (self._syntax_revision, self.dialect)
-        if getattr(self, "_syntax_key", None) != syntax_key:
-            text = self.text
-            self._syntax_key = syntax_key
-            self._syntax_lines: dict[int, list[tuple[int, int, str]]] = {}
-            starts = [0]
-            starts.extend(m.end() for m in re.finditer(r"\r\n|[\r\n]", text))
-            tables: set[int] = set()
-            try:
-                lexed = lex_sql(text, dialect=self.dialect)
-                tables = _table_offsets(lexed, self.dialect)
-                tokens = ((token.kind, token.start, token.end) for token in lexed)
-            except SqlError:
-                # Unfinished input still has useful presentation colors. This
-                # tolerant scanner neither executes nor validates SQL grammar.
-                scanner = _SQLITE_TOKENS if self.dialect == "sqlite" else _TOKENS
-                tokens = ((token.lastgroup, *token.span()) for token in scanner.finditer(text))
-            for kind, start, end in tokens:
-                if kind is None:
+        if getattr(self, "_syntax_key", None) == syntax_key:
+            return
+        text = self.text
+        self._syntax_key = syntax_key
+        self._syntax_lines: dict[int, list[tuple[int, int, str]]] = {}
+        self._parenthesis_pairs: dict[Location, Location] = {}
+        stack: list[Location] = []
+        starts = [0]
+        starts.extend(m.end() for m in re.finditer(r"\r\n|[\r\n]", text))
+        # The editor's tolerant lexer keeps unfinished strings/comments opaque.
+        # Share this pass with colors; caret movement only looks up cached pairs.
+        lexed = lex_sql(text, dialect=self.dialect, allow_incomplete=True)
+        tables = _table_offsets(lexed, self.dialect)
+        for token in lexed:
+            kind, start, end = token.kind, token.start, token.end
+            if start in tables:
+                kind = "table"
+            elif kind == "word":
+                if (start and text[start - 1] == ".") or text[end:end + 1] == ".":
                     continue
-                if start in tables:
-                    kind = "table"
-                elif kind == "word":
-                    if (start and text[start - 1] == ".") or text[end:end + 1] == ".":
-                        continue
-                    if text[start:end].lower() in _KEYWORDS:
-                        kind = "keyword"
-                    elif _CALL_TAIL.match(text, end):
-                        kind = "function"
-                    else:
-                        continue
-                elif kind in {"identifier", "quoted_identifier", "whitespace"}:
+                if token.text.lower() in _KEYWORDS:
+                    kind = "keyword"
+                elif _CALL_TAIL.match(text, end):
+                    kind = "function"
+                else:
                     continue
-                elif kind in {"dollar", "dollar_string"}:
-                    kind = "string"
-                elif kind == "symbol":
-                    kind = "punctuation" if text[start:end] in "(),.;" else "operator"
-                first = bisect_right(starts, start) - 1
-                last = bisect_right(starts, end - 1) - 1
-                for row in range(first, last + 1):
-                    self._syntax_lines.setdefault(row, []).append((max(0, start - starts[row]), end - starts[row], kind))
+            elif kind in {"quoted_identifier", "whitespace"}:
+                continue
+            elif kind == "dollar_string":
+                kind = "string"
+            elif kind == "symbol":
+                kind = "punctuation" if token.text in "(),.;" else "operator"
+            first = bisect_right(starts, start) - 1
+            last = bisect_right(starts, end - 1) - 1
+            if token.kind == "symbol" and token.text in ("(", ")"):
+                location = (first, start - starts[first])
+                if token.text == "(":
+                    stack.append(location)
+                elif stack:
+                    opening = stack.pop()
+                    self._parenthesis_pairs[opening] = location
+                    self._parenthesis_pairs[location] = opening
+            for row in range(first, last + 1):
+                self._syntax_lines.setdefault(row, []).append((max(0, start - starts[row]), end - starts[row], kind))
+
+    def _color_sql_line(self, line: Text, line_index: int) -> None:
+        self._ensure_sql_syntax()
         for start, end, kind in self._syntax_lines.get(line_index, ()):
             line.stylize(self.get_component_rich_style(f"query--{kind}", partial=True), start, min(end, len(line.plain)))

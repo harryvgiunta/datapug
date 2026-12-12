@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import aclosing
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -127,22 +126,14 @@ async def _explain(config: client.AIConfig, evidence: str, on_usage) -> str:
     messages = [{"role": "system", "content": "Explain only the reviewed observation in plain text. Separate evidence from "
                  "possible causes. This is not a verified repair, server workload profile, or proof of a slow plan. "
                  "Do not propose or perform changes."}, {"role": "user", "content": evidence}]
-
-    async def no_tools(_name, _args):
-        raise client.AIError("No tools are available for this explanation.")
-
-    async with asyncio.timeout(config.timeout):
-        async with aclosing(client.run_turn(replace(config, max_attempts=1), messages, [], no_tools,
-                                            max_output_tokens=512, on_usage=on_usage)) as events:
-            length = 0
-            async for event in events:
-                if event.kind == "text":
-                    length += len(event.text)
-                    if length > 8192:
-                        raise client.AIError("Explanation too large.")
-    if len(messages) != 3 or messages[-1].get("role") != "assistant":
-        raise client.AIError("No complete explanation.")
-    answer = messages[-1].get("content")
+    answer = await client.complete_once(
+        config,
+        messages,
+        max_response_chars=262_144,
+        on_usage=on_usage,
+        oversized_message="Explanation too large.",
+        timeout_message="Explanation request timed out.",
+    )
     if (not isinstance(answer, str) or not answer.strip() or len(answer) > 8192
             or any(not c.isprintable() and c not in "\t\r\n" for c in answer)):
         raise client.AIError("No complete explanation.")
@@ -384,9 +375,11 @@ class DreamScreen(ModalScreen):
             try:
                 if current():
                     total = None
+                    recorder = self.inbox.ide.session.ai_usage_recorder(self.inbox.ide._workspace_key, "utility")
 
                     def usage(event, counts):
                         nonlocal total
+                        recorder(event, counts)
                         if event == "usage" and counts is not None:
                             total = counts.total_tokens
 

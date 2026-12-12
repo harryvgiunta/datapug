@@ -1,33 +1,31 @@
 """Present guarded chat edits on the authored file, never in its document text."""
 from __future__ import annotations
 
-from itertools import chain
 from typing import TYPE_CHECKING, Self
 
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from datapug.diff_state import DiffMode
 from datapug.line_patch import LineHunk, LinePatch
 from .query_editor import QueryTextArea
 
 if TYPE_CHECKING:
+    from datapug.shadow_git import FileDiff
     from .ai import AIChat
     from .app import DataPugApp
 
 
-class ApplyFileButton(Button):
-    class Requested(Message):
-        def __init__(self, patch: LinePatch) -> None:
-            super().__init__()
-            self.patch = patch
+class ReviewButton[T](Button):
+    """A mouse press must end on the same review item it started on."""
 
-    patch: LinePatch | None = None
-    _mouse_patch: LinePatch | None = None
+    patch: T | None = None
+    _mouse_patch: T | None = None
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         self._mouse_patch = self.patch if event.button == 1 else None
@@ -38,6 +36,13 @@ class ApplyFileButton(Button):
         pressed, self._mouse_patch = self._mouse_patch, None
         if pressed is not None and pressed is self.patch:
             self.press()
+
+
+class ApplyFileButton(ReviewButton["LinePatch | FileDiff"]):
+    class Requested(Message):
+        def __init__(self, patch: LinePatch | FileDiff) -> None:
+            super().__init__()
+            self.patch = patch
 
     def press(self) -> Self:
         if self.patch is not None and not self.disabled and self.is_on_screen:
@@ -69,24 +74,31 @@ class FileReviewBar(Horizontal):
 
 
 class NewFileReview(ModalScreen[bool]):
-    """A not-yet-created file has no Page or disk identity until Apply succeeds."""
+    """Review a staged file without opening a Page or changing the authored draft."""
 
     BINDINGS = [Binding("escape", "back", "Back")]
     DEFAULT_CSS = """
     NewFileReview { background: $surface; }
     NewFileReview QueryTextArea { height: 1fr; }
-    NewFileReview > Button { height: 1; width: auto; }
+    NewFileReview Button { height: 1; width: auto; }
     """
 
     def __init__(self, review: PendingEdits, chat: AIChat, path: str) -> None:
         super().__init__()
         self.review, self.chat, self.path = review, chat, path
+        self.proposal = chat.proposal
 
     def compose(self) -> ComposeResult:
-        yield FileReviewBar()
-        yield QueryTextArea(read_only=True, show_line_numbers=True, dialect=self.review.ide.session.dialect)
-        yield Static("", id="review-status", markup=False)
-        yield Button("Back", id="review-back", compact=True)
+        with Vertical():
+            yield FileReviewBar()
+            yield QueryTextArea(read_only=True, show_line_numbers=True, dialect=self.review.ide.session.dialect)
+            yield Static("", id="review-status", markup=False)
+            yield Button("Back", id="review-back", compact=True)
+
+    def current_patch(self) -> LinePatch | None:
+        if self.proposal is not self.chat.proposal or not self.review._available(self.chat):
+            return None
+        return self.chat.file_patches().get(self.path)
 
     def on_mount(self) -> None:
         self.call_after_refresh(self.review.sync)
@@ -101,16 +113,30 @@ class PendingEdits:
     def __init__(self, ide: DataPugApp) -> None:
         self.ide = ide
         self.current: tuple[AIChat, str | None, LinePatch] | None = None
-        self._chosen: str | None = None
 
     def _available(self, chat: AIChat) -> bool:
         ide, target = self.ide, chat.target
-        return bool(target and not target.unavailable and chat.proposal and chat.context and not chat.worker
+        # Selection is per scope (workspace, new-model folder, ...). Only the
+        # panel's current chat owns the review, even with the sidebar hidden.
+        return bool(chat is ide.ai_panel.chat and target and not target.unavailable
+                    and chat.proposal and chat.context and not chat.worker
                     and not chat.closed and chat.selected and not chat.validation_error
                     and chat.source_key == ide._workspace_key == ide.session.source_key()
                     and ide.ai_chats._provider_current(chat) and not chat.context.replacement_guard(chat.proposal)
-                    and (target == ide.ai_panel._target_for(chat) or ide._chat_page_current(target)
-                         or ide.ai_chats._run_fix_current(chat, ide.ai_panel._target_for(chat))))
+                    and (target == ide.ai_panel.snapshot() or ide._chat_page_current(target)
+                         or ide.ai_chats._run_fix_current(chat, ide.ai_panel.snapshot())))
+
+    def lineage_patches(self) -> dict[str, LinePatch]:
+        """Include new dbt files which do not have graph nodes until publication."""
+        ide = self.ide
+        chat = ide.ai_panel.chat
+        if (not ide.lineage.visible or not chat or not chat.target or not chat.proposal
+                or chat.target.dbt_home != ide._dbt_home or not self._available(chat)):
+            return {}
+        manager = ide.diff_controller.cached_manager()
+        if manager is not None and manager.mode == DiffMode.BRANCH_COMPARE:
+            return {}
+        return {path: patch for path, patch in chat.file_patches().items() if path and patch.hunks}
 
     def _open_file(self) -> tuple[AIChat, str | None, LinePatch] | None:
         ide = self.ide
@@ -120,30 +146,33 @@ class PendingEdits:
         if link and ide._inline_git_target() is None:
             return None
         path = link['path'] if link else None
-        chats = ide.ai_chats.chats
-        preferred = chats.get(self._chosen) if self._chosen else None
-        for chat in chain((preferred, ide.ai_panel.chat), reversed(chats.values())):
-            if chat is None or (target := chat.target) is None or not self._available(chat):
-                continue
-            if path is None and (target.model_folder is not None or target.identity[1] != ide._document_identity):
-                continue
-            if link and target.dbt_home != link['project_dir']:
-                continue
-            patch = chat.file_patches().get(path)
-            if patch and patch.hunks and patch.before == ide._page_document(ide.editor.text):
-                return chat, path, patch
+        chat = ide.ai_panel.chat
+        if chat is None or (target := chat.target) is None or not self._available(chat):
+            return None
+        if path is None and (target.model_folder is not None or target.identity[1] != ide._document_identity):
+            return None
+        if link and target.dbt_home != link['project_dir']:
+            return None
+        patch = chat.file_patches().get(path)
+        if patch and patch.hunks and patch.before == ide._page_document(ide.editor.text):
+            return chat, path, patch
         return None
 
     def sync(self) -> None:
         ide = self.ide
         if not ide._workspace_ready or ide._closing:
             return
+        if ide.lineage.visible:
+            ide.lineage.sync_pending_files()
         screen = ide.screen
         if isinstance(screen, NewFileReview) and screen.is_mounted:
-            chat, path = screen.chat, screen.path
-            patch = chat.file_patches().get(path) if self._available(chat) else None
-            screen.query_one(QueryTextArea).set_pending_patch(patch)
-            screen.query_one(FileReviewBar).show_patch(patch, path)
+            patch = screen.current_patch()
+            viewer = screen.query_one(QueryTextArea)
+            if patch is not None and viewer.pending_patch is not patch:
+                viewer.file_format = "yaml" if screen.path.lower().endswith((".yml", ".yaml")) else "sql"
+                viewer.load_text(patch.before)
+            viewer.set_pending_patch(patch)
+            screen.query_one(FileReviewBar).show_patch(patch, screen.path)
         current = self._open_file()
         editor = ide.editor
         patch = current[2] if current else None
@@ -159,16 +188,26 @@ class PendingEdits:
             return False
         screen = ide.screen
         if isinstance(screen, NewFileReview):
-            return (screen.chat is chat and screen.path == path and screen.query_one(QueryTextArea).pending_patch is patch
+            return (screen.chat is chat and screen.path == path and screen.current_patch() is patch
+                    and screen.query_one(QueryTextArea).pending_patch is patch
                     and screen.query_one(FileReviewBar).is_on_screen)
+        if ide.lineage.visible and (popup := ide.lineage.code_popup).display:
+            return (path is not None and path == popup.path and self.lineage_patches().get(path) is patch
+                    and popup.viewer.pending_patch is patch
+                    and ide.lineage.can_apply_shown(patch))
         return (not ide._modal_open() and ide.editor.is_on_screen and ide.editor.pending_patch is patch
                 and self.current == (chat, path, patch) and self._open_file() == self.current)
 
     def apply(self, patch: LinePatch, hunk: LineHunk | None = None) -> None:
         ide = self.ide
         screen = ide.screen
+        popup = ide.lineage.code_popup if ide.lineage.visible and ide.lineage.code_popup.display else None
         if isinstance(screen, NewFileReview):
             chat, path = screen.chat, screen.path
+        elif popup is not None:
+            chat, path = ide.ai_panel.chat, popup.path
+            if chat is None:
+                return
         elif self.current is not None:
             chat, path, _ = self.current
         else:
@@ -184,18 +223,27 @@ class PendingEdits:
                 screen.query_one('#review-status', Static).update(chat.status_text)
         elif not ok:
             ide._set_status(chat.status_text)
+        elif popup is not None:
+            remaining = chat.file_patches().get(path)
+            if remaining is None:
+                ide.lineage.close_show()
+            else:
+                popup.show_review(remaining)
 
     def open(self, chat: AIChat, path: str | None) -> None:
         ide = self.ide
         target, proposal = chat.target, chat.proposal
         if not target or not proposal or not self._available(chat) or path not in chat.file_patches():
             return
-        self._chosen = chat.id
         if path is None:
             if target.identity[1] != ide._document_identity:
                 ide.open_page(target.identity[1])
             ide._focus_editor()
         else:
+            if ide.lineage.visible:
+                if chat is ide.ai_panel.chat and path in self.lineage_patches():
+                    ide.lineage.show_file(path)
+                return
             draft = next(d for d in proposal.dbt_drafts if d.path == path)
             if not draft.before.revision and ide._dbt_page(target.dbt_home, path) is None:
                 ide.push_screen(NewFileReview(self, chat, path),

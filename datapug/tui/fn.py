@@ -486,8 +486,15 @@ class FnEditor(Vertical):
     def _source_connected(self, source) -> None:
         if source is None:
             return
-        self.ide._source_added(source)
-        self.ide._open_fn()
+        # Registration retargets the mounted draft in place. Reconnecting must
+        # not reopen the form or switch workspaces after the user left it.
+        in_function = self.ide.function_mode
+        self.ide._source_added(source, activate=in_function)
+        if not in_function:
+            self.ide._set_status(f"{source.id} connected · nothing executed")
+        elif not self.ide.function_mode:
+            # The connection form supplied a different, query-mode workspace.
+            self.ide._open_fn()
 
     @on(Button.Pressed, "#fn-reconnect")
     def _reconnect_target(self) -> None:

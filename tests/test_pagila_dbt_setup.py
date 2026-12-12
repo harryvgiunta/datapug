@@ -92,7 +92,7 @@ async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path
         assert not session.dbt_enabled
         screen.query_one("#dbt-setup-directory", Input).value = str(project)
         with monkeypatch.context() as failure:
-            failure.setattr(app, "link_new_dbt_project", lambda source, home: None)
+            failure.setattr(app, "link_new_dbt_project", lambda source, home, *, target: None)
             await click(screen, pilot, "create")
         assert app.screen is screen and not session.dbt_enabled
         assert "Retry Link" in str(screen.query_one("#dbt-setup-message", Static).content)
@@ -129,17 +129,17 @@ async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_sou
         film_source.con.execute("ALTER TABLE public.film RENAME COLUMN film_id TO old_id")
         refresh_source_schema(film_source)
         await click(screen, pilot, "create")
-        assert screen.stage == 1 and "film_id" in str(message.content)
+        assert app.screen is screen and "film_id" in str(message.content)
         film_source.con.execute("ALTER TABLE public.film RENAME COLUMN old_id TO film_id")
         refresh_source_schema(film_source)
         with monkeypatch.context() as changed:
             changed.setitem(session.sources, film_source.id, replace(film_source))
             await click(screen, pilot, "create")
-            assert screen.stage == 1 and "source or project link changed" in str(message.content)
+            assert app.screen is screen and "source or project link changed" in str(message.content)
         with monkeypatch.context() as changed:
             changed.setattr(film_source, "workspace_key", "different-workspace")
             await click(screen, pilot, "create")
-            assert screen.stage == 1 and "source or project link changed" in str(message.content)
+            assert app.screen is screen and "source or project link changed" in str(message.content)
         state = session.workspace["source_workspaces"][session.source_key()]
         with monkeypatch.context() as changed:
             changed.setitem(state, "dbt_project_dir", str(tmp_path / "new link"))

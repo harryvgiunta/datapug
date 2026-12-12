@@ -1,36 +1,36 @@
 """Chat dialogs operate on the originating chat, without sending or saving extra work."""
 import asyncio
+from typing import Any
 
-import httpx
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
-from datapug.ai import client
 from datapug.ai.client import AIConfig
 from datapug.tui.ai import ConversationTabs
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from tests.test_ai_client import completed, stream_response
+from tests.omp_test_support import ScriptedOmpTransport, finish_chat, install_omp
 from tests.test_native_tui import async_test
 
 
 @async_test
-async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_source, monkeypatch):
+async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_source):
     started, release = asyncio.Event(), asyncio.Event()
-    requests = []
+    prompts: list[str] = []
     secret = 'synthetic-modal-access-key'
 
-    async def respond(request):
-        if request.method == 'GET':
-            return httpx.Response(404)
-        requests.append(request)
+    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get('id') or '')
+        prompts.append(str(frame.get('message') or ''))
         started.set()
         await release.wait()
-        return stream_response(completed('The request finished without modifying the query.'))
+        await transport.emit_text('The request finished without modifying the query.')
+        await transport.emit_usage(4, 6, 10)
+        await transport.finish_turn(pid, status='completed', settled=True)
 
-    monkeypatch.setattr(client, 'create_client', lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     session = Session({parquet_source.id: parquet_source})
     session.save_ai_provider('Local transport', AIConfig('https://provider.invalid/v1', 'offline-model', secret), remember=False)
+    install_omp(session, handler, config=None)
     app = DataPugApp(session)
     async with app.run_test(size=(150, 52)) as pilot:
         sql = 'SELECT 17 AS keep_draft'
@@ -39,7 +39,7 @@ async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_
         composer = app.query_one('#ai-input', TextArea)
         composer.focus()
         await pilot.press('ctrl+enter')
-        assert 'Enter a question' in str(app.query_one('#ai-status', Static).content) and not requests
+        assert 'Enter a question' in str(app.query_one('#ai-status', Static).content) and not prompts
         prompt = 'Explain only the projection'
         composer.load_text(prompt)
         await pilot.press('ctrl+enter')
@@ -52,8 +52,7 @@ async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_
             assert log.read_only and prompt in before and 'Response completed' not in before
             assert secret not in before
             release.set()
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await finish_chat(app, pilot)
             assert log.text == before
             assert await pilot.click('#ai-log-refresh')
             assert 'Response completed' in log.text and prompt in log.text and secret not in log.text
@@ -72,7 +71,7 @@ async def test_log_snapshot_refresh_copy_and_usage_during_provider_turn(parquet_
         assert await pilot.click('#ai-usage-close')
         assert await pilot.click('#ai-logs')
         assert await pilot.click('#ai-log-close')
-        assert len(requests) == 1 and not session.history and app.editor.text == sql
+        assert len(prompts) == 1 and not session.history and app.editor.text == sql
 
 
 @pytest.mark.parametrize('cancel', ['escape', 'button'])
@@ -92,18 +91,16 @@ async def test_reasoning_cancel_restores_origin_and_unsent_draft(parquet_source,
         await pilot.press('shift+tab', 'shift+tab')
         assert composer.has_focus
         assert await pilot.click('#ai-reasoning')
-        thinking = app.screen.query_one('#chat-thinking-level', Select)
-        effort = app.screen.query_one('#chat-reasoning-effort', Select)
-        thinking.value, effort.value = 'high', 'medium'
+        effort = app.screen.query_one('#chat-effort', Select)
+        effort.value = 'high'
         if cancel == 'escape':
-            thinking.focus()
+            effort.focus()
             await pilot.press('escape')
         else:
             assert await pilot.click('#chat-reasoning-cancel')
         assert app.query_one('#ai-reasoning').has_focus and composer.text == 'keep this unsent question'
         assert await pilot.click('#ai-reasoning')
-        assert app.screen.query_one('#chat-thinking-level', Select).value == 'inherit'
-        assert app.screen.query_one('#chat-reasoning-effort', Select).value == 'inherit'
+        assert app.screen.query_one('#chat-effort', Select).value == 'inherit'
         await pilot.press('escape')
         composer.focus()
         await pilot.press('escape')

@@ -22,6 +22,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, TabbedContent, TabPane
 
+from datapug.ai.overlay import OverlayError, PublicationJournal, RollbackReport
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
@@ -44,6 +45,7 @@ from datapug.shadow_git import (
     ShadowGitError,
     initialize_git_repository,
 )
+from datapug.yaml_review import EntryKey
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -641,6 +643,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
 class OrphanedReviewScreen(ModalScreen[str]):
     """Prompt user on startup when a leftover ``refs/ide/ai-base`` is detected."""
 
+    AUTO_FOCUS = "#orphan-resume"
     BINDINGS = [Binding("escape", "resume", "Resume")]
     DEFAULT_CSS = """
     OrphanedReviewScreen { align: center middle; background: $background 60%; }
@@ -858,6 +861,8 @@ class LineageDiffPopup(Vertical, can_focus=True):
             if impact
             else f"Impact Overview · {report.summary_text()}"
         )
+        if impact and impact.status == NodeDiffStatus.UNCHANGED and impact.file_diff:
+            title_text = f"File diff · {impact.path}"
         self.query_one("#lineage-diff-title", Static).update(title_text)
         mode_text = f"{report.mode.value}: {report.label}"
         self.query_one("#lineage-diff-mode", Static).update(mode_text)
@@ -1023,6 +1028,8 @@ class DiffController:
         self._init_git_tokens: dict[str, tuple[str, str]] = {}
         self._init_git_seq: int = 0
         self.impact_report: LineageImpactReport | None = None
+        self._journals: dict[str, PublicationJournal] = {}
+        self._journal_dir = Path(self.ide.session._memory.path.parent) / "journals"
 
     def _cache_dir(self) -> Path:
         return Path(self.ide.session._memory.path.parent) / "cache"
@@ -1218,45 +1225,72 @@ class DiffController:
         except Exception:
             return {}
 
+    def active_journal(self, home: str) -> PublicationJournal | None:
+        key = str(Path(home).expanduser().resolve())
+        return self._journals.get(key)
+
+    def rollback_last_ai_journal(self, home: str) -> RollbackReport:
+        """Restore files from the most recent verified PublicationJournal without clobbering later user edits."""
+        key = str(Path(home).expanduser().resolve())
+        journal = self._journals.get(key)
+        if journal is None:
+            raise DbtError("No atomic AI publication journal is available for this project.")
+        report = journal.rollback()
+        if report.complete:
+            self._journals.pop(key, None)
+        return report
+
     def capture_before_ai(self, home: str, paths: list[str] | tuple[str, ...], *, prompt: str = "") -> None:
         if not paths:
             return
         if self.is_git_init_busy(home):
             raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
+        resolved = Path(home).expanduser().resolve()
+        try:
+            journal = PublicationJournal.capture(
+                resolved,
+                paths,
+                journal_dir=self._journal_dir,
+                prompt=prompt,
+            )
+        except (OverlayError, OSError) as exc:
+            raise DbtError(
+                f"Could not create atomic pre-write rollback journal; no project files were changed ({exc})."
+            ) from None
+        self._journals[str(resolved)] = journal
         mgr = self.manager_for(home)
         if mgr is None:
             if self._git_missing_error and not self._notified_missing_git:
                 self._notified_missing_git = True
                 msg = (
-                    "Git is not installed or not on PATH — install Git to enable "
-                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
+                    "Git is not installed or not on PATH — atomic pre-write rollback journal is active "
+                    "for AI edits. Install Git to enable inline diffs, Lineage tracking, and Branch Compare."
                 )
                 self.ide._set_status(msg)
-                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
+                self.ide.notify(msg, title="Git Not Found · Rollback Journal Active", severity="warning", timeout=8)
             return
         try:
             mgr.begin_ai_turn(paths, prompt=prompt)
-        except ShadowGitError:
-            pass
+        except ShadowGitError as exc:
+            self.ide._set_status(f"ShadowGit baseline unavailable ({exc}); atomic pre-write rollback journal is active.")
 
     def finish_ai_write(self, home: str, paths: list[str] | tuple[str, ...]) -> None:
         if not paths or self.is_git_init_busy(home):
             return
+        resolved_key = str(Path(home).expanduser().resolve())
+        journal = self._journals.get(resolved_key)
+        if journal is not None:
+            try:
+                journal.record_post_write(paths)
+            except (OverlayError, OSError):
+                pass
         mgr = self.manager_for(home)
         if mgr is None:
-            if self._git_missing_error and not self._notified_missing_git:
-                self._notified_missing_git = True
-                msg = (
-                    "Git is not installed or not on PATH — install Git to enable "
-                    "inline diffs, Lineage change tracking, AI Review, and Branch Compare."
-                )
-                self.ide._set_status(msg)
-                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
             return
         try:
             mgr.finish_ai_turn(paths)
         except ShadowGitError as exc:
-            self.ide._set_status(str(exc))
+            self.ide._set_status(f"ShadowGit update unavailable ({exc}); atomic rollback journal recorded post-write state.")
             self.sync_editor()
             return
         self._git_diff_dismissed.discard(str(mgr.workspace))
@@ -1314,11 +1348,20 @@ class DiffController:
                 mgr.discard_orphaned_review()
                 self.ide._set_status("Discarded orphaned AI Review shadow baseline.")
             else:
-                mgr.resume_orphaned_review()
+                diffs = mgr.resume_orphaned_review()
                 self._git_diff_dismissed.discard(key)
-                if orphan.paths:
-                    self.ide.open_dbt_file(home, orphan.paths[0])
-                self.ide._set_status(f"Resumed AI Review ({len(orphan.paths)} pending file(s)).")
+                # The project may have changed while the prompt was open. Show
+                # the first live review hunk, not an old page or an ordinary Git diff.
+                if mgr.mode != DiffMode.AI_REVIEW:
+                    self.ide._set_status("No pending AI Review changes remain.")
+                elif diffs:
+                    first = next(iter(diffs.values()))
+                    row = max(0, first.hunks[0].new_start - 1) if first.hunks else 0
+                    self.ide.open_dbt_file(home, first.path, row=row)
+                    if self.current_path() == first.path:
+                        self.ide._set_status(f"Resumed AI Review ({len(diffs)} pending file(s)).")
+                else:
+                    self.ide._set_status("AI Review is locked but the comparison could not be loaded.")
             self.sync_editor()
             self.refresh_lineage_impact()
 
@@ -1641,9 +1684,13 @@ class DiffController:
                     or ide._closing
                     or ide._dbt_home != home
                     or impact_epoch != self._impact_epoch
-                    or mgr.mode != expected_mode
                     or (report is not None and report.mode != mgr.mode)
                 ):
+                    continue
+                if mgr.mode != expected_mode:
+                    # Refresh can retire the last deleted AI edit. Recompute
+                    # against the new mode before repainting badges and editor.
+                    self._impact_pending = True
                     continue
                 self.impact_report = report
                 ide.lineage.set_impact_report(report)
@@ -1684,10 +1731,11 @@ class DiffController:
             ide.dbt_authoring.invalidate()
             ide.git_badge.request_status()
 
-    def handle_bar_action(self, action: str) -> None:
+    def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None,
+                          entry: EntryKey | None = None) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
-        path = self.current_path()
+        path = reviewed.path if reviewed else self.current_path()
         if mgr is None or not home:
             return
         fdiff = mgr.file_diff(path) if path else None
@@ -1704,6 +1752,15 @@ class DiffController:
             if action == "accept-hunk" and path:
                 tr = mgr.accept_hunk(path, idx)
                 self._git_diff_dismissed.discard(str(mgr.workspace))
+                self.ide._set_status(tr.message)
+            elif action == "accept-file" and reviewed is not None:
+                if (mgr.mode != DiffMode.AI_REVIEW or fdiff != reviewed
+                        or (entry is None and mgr.shadow.diff_ai_review(path) != [reviewed])):
+                    raise ShadowGitError("AI review changed on disk. Refresh before accepting this file.")
+                tr = mgr.accept_file(path, reviewed=reviewed, entry=entry)
+                self._git_diff_dismissed.discard(str(mgr.workspace))
+                self.ide.lineage.close_diff_popup()
+                self.ide.lineage.close_show()
                 self.ide._set_status(tr.message)
             elif action == "accept-all":
                 tr = mgr.accept_all()
@@ -2034,6 +2091,10 @@ class DiffController:
         )
 
     def open_dbt_build_selector(self) -> None:
+        # Both the graph toolbar and the floating comparison can launch a build.
+        lineage = self.ide.lineage
+        if lineage.visible and not lineage.project_action_allowed():
+            return
         mgr = self.active_manager()
         home = self.ide._dbt_home
         if mgr is None or not home:
@@ -2059,6 +2120,9 @@ class DiffController:
 
         def run_selected(plan: DbtBuildPlan | None) -> None:
             if plan is None or plan.empty:
+                return
+            if home != self.ide._dbt_home or home != self.ide.session.dbt_project_dir:
+                self.ide._set_status("Open the configured dbt project and review the build selection again.")
                 return
             if not self.ide._dbt_action_allowed("Run diff-driven dbt build"):
                 return

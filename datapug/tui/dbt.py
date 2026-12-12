@@ -25,20 +25,29 @@ from textual.widgets import Button, Input, OptionList, Select, Static, Switch, T
 from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
-from datapug.ai.client import AIError
-from datapug.ai.dbt_artifact import artifact_attachment, check_artifact_references, generate_dbt_artifact
-from datapug.dbt import DbtError
+from uuid import uuid4
+
+from datapug.ai.client import AIError, credential_values, reject_credentials
+from datapug.ai.dbt_validation import validate_dbt_sql
+from datapug.ai.host_tools import HostToolBroker
+from datapug.ai.overlay import WorkspaceOverlay
+from datapug.ai.sandbox import SandboxRunner
+from datapug.ai.tasks import TaskEnvelope
+from datapug.dbt import DbtError, _yaml
+from datapug.dbt_artifact_checks import artifact_attachment, check_artifact_references
+from datapug.dbt_index import template_declarations
 from datapug.dbt_column_rename import plan_column_rename
 from datapug.dbt_create import (
     ARTIFACT_ROOTS, ArtifactFolder, ArtifactKind, project_file_destination, singular_test_destination,
 )
 from datapug.dbt_delete import (
-    DbtFolderDelete, DbtModelDelete, apply_folder_delete, apply_model_delete, deletable_folders, deletable_models,
-    plan_folder_delete, plan_model_delete,
+    DbtFolderDelete, DbtFileDelete, apply_folder_delete, apply_file_delete, deletable_folders, deletable_files,
+    DeleteFileKind, plan_folder_delete, plan_file_delete,
 )
 from datapug.dbt_docs import DbtDocs
 from datapug.dbt_edits import DbtDraft, add_column_test, model_ref, save_dbt_drafts, singular_test
 from datapug.dbt_files import DbtFile, DbtFiles, DbtModel, file_revision
+from datapug.dbt_generic_tests import GenericTest, discover_generic_tests
 from datapug.dbt_git import git_diff
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex, reserved_test_directory
@@ -52,6 +61,8 @@ from datapug.dbt_run import (
 )
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
 from datapug.keybindings import key_label
+from datapug.yaml_form import YamlFormError
+from datapug.yaml_test_cells import edit_test, raw_test_name, test_choices
 from .dbt_authoring import DbtProblems
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
@@ -1021,9 +1032,99 @@ class DbtCreateScreen(DbtDialog):
                     await current_index()
                 if not current():
                     return
-                sql = await generate_dbt_artifact(config, kind, path, prompt, self._source.dialect,
-                                                  attachment=attachment,
-                                                  on_usage=session.ai_usage_recorder(self._workspace, "utility"))
+                task_id = f"artifact-{uuid4().hex}"
+                runtime = self.ide.ai_chats.runtime
+                runtime.configured_omp_bin = session.omp_bin
+                if getattr(session, "omp_transport_factory", None) is not None:
+                    runtime._transport_factory = session.omp_transport_factory
+                live_drafts = dict(self.ide._dbt_project_drafts(self.home))
+                overlay = WorkspaceOverlay(
+                    project_root=Path(self.home),
+                    dbt_enabled=True,
+                    live_drafts=live_drafts,
+                )
+                sandbox = SandboxRunner(mode="overlay", overlay=overlay)
+                secrets = credential_values(config)
+                broker = HostToolBroker(
+                    session=session,
+                    source=self._source,
+                    source_key=self._workspace,
+                    overlay=overlay,
+                    sandbox=sandbox,
+                    generation_check=current,
+                    credentials=secrets,
+                    allow_file_tools=True,
+                    allow_db_tools=True,
+                    allow_dbt_tools=False,
+                    allow_shell_tool=False,
+                )
+                skill = "dbt-test-authoring" if kind == "test" else "dbt-macro-authoring"
+                envelope = TaskEnvelope(
+                    action_id=f"dbt-create-{kind}",
+                    skill=skill,
+                    request_class="agent",
+                    source_key=self._workspace,
+                    dialect=self._source.dialect,
+                    server_version=self._source.server_version,
+                    connected=session.source_connected(self._source.id),
+                    dbt_enabled=True,
+                    project_root=self.home,
+                    file_path=path,
+                    execution_mode="overlay",
+                    dbt_preferences=session.dbt_preferences,
+                    task_elapsed_seconds=session.ai_task_elapsed_seconds,
+                )
+                task_prompt = (
+                    f"Create the dbt {kind} file at `{path}` using write_file.\n"
+                    f"User request: {prompt}\n"
+                )
+                if attachment is not None:
+                    task_prompt += (
+                        f"Attached resource: {attachment.unique_id} via {attachment.call}\n"
+                        + (
+                            "Known columns: "
+                            + ", ".join(f"{n} ({t})" if t else n for n, t in attachment.columns)
+                            + "\n"
+                            if attachment.columns
+                            else ""
+                        )
+                    )
+                try:
+                    outcome = await runtime.run_turn(
+                        chat_id=task_id,
+                        envelope=envelope,
+                        prompt=task_prompt,
+                        config=config,
+                        broker=broker,
+                        on_event=lambda _ev: None,
+                        on_ui_request=None,
+                        on_usage=session.ai_usage_recorder(self._workspace, "utility"),
+                        effort=config.effort,
+                    )
+                finally:
+                    try:
+                        await runtime.delete_chat(self._workspace, task_id)
+                    except Exception:
+                        pass
+                if not current():
+                    return
+                if outcome.status != "completed":
+                    raise AIError(outcome.error_message or "Draft generation did not complete.")
+                staged = overlay.staged_files.get(path)
+                if staged is None and len(overlay.staged_files) == 1:
+                    staged = next(iter(overlay.staged_files.values()))
+                if staged is None or staged.deleted or not staged.after_text.strip():
+                    raise AIError(f"Expected the agent to stage `{path}` via write_file; no draft was produced.")
+                sql = staged.after_text
+                reject_credentials(sql, secrets)
+                if any(ord(c) < 32 and c not in "\r\n\t" or c == "\x7f" for c in sql):
+                    raise AIError("The generated file contains invalid control characters.")
+                validate_dbt_sql(sql, self._source.dialect, dbt_file=True)
+                declarations = template_declarations(sql)
+                if kind == "macro" and not any(item.kind == "macro" for item in declarations):
+                    raise AIError("The generated file does not define a dbt macro.")
+                if kind != "macro" and declarations:
+                    raise AIError(f"Expected a {kind} query, not a Jinja block declaration.")
                 if current():
                     index = await current_index()
                     if current():
@@ -1704,42 +1805,56 @@ class DbtModelScreen(DbtDialog):
     DbtModelScreen #dbt-models { height: auto; max-height: 18; }
     """
 
-    def __init__(self, paths: tuple[str, ...]) -> None:
+    def __init__(self, paths: tuple[str, ...], *, test_folder: ArtifactFolder | None = None) -> None:
         super().__init__()
         self.paths = paths
+        self.test_folder = test_folder
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
-            yield Static("Select a dbt model")
-            yield OptionList(*(Option(Text(path), id=path) for path in self.paths), id="dbt-models", markup=False)
-            yield Button("Close", id="dbt-close")
+            yield Static("Add new test · Select a model to open its test sheet" if self.test_folder else "Select a dbt model")
+            if self.paths:
+                yield OptionList(*(Option(Text(path), id=path) for path in self.paths), id="dbt-models", markup=False)
+            else:
+                yield Static("No indexed models. Add a model or refresh dbt Files.")
+            with Horizontal(classes="dbt-buttons"):
+                if self.test_folder:
+                    yield Button("New SQL test…", id="dbt-new-sql-test", compact=True,
+                                 tooltip="Create a standalone SQL test manually or with AI in this folder")
+                yield Button("Close", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-new-sql-test")
+    def _sql_test(self) -> None:
+        self.dismiss(self.test_folder)
 
     @on(OptionList.OptionSelected, "#dbt-models")
     def _model(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option_id)
 
 
-class DbtDeleteModelScreen(DbtDialog):
+class DbtDeleteFileScreen(DbtDialog):
     AUTO_FOCUS = "#dbt-close"
-    DEFAULT_CSS = "DbtDeleteModelScreen OptionList { height: auto; max-height: 16; }"
+    DEFAULT_CSS = "DbtDeleteFileScreen OptionList { height: auto; max-height: 16; }"
 
-    def __init__(self, ide: DataPugApp, home: str, path: str | None) -> None:
+    def __init__(self, ide: DataPugApp, home: str, path: str | None, *, kind: DeleteFileKind = "model") -> None:
         super().__init__()
         self.ide, self.home, self.path = ide, home, path
+        self.kind: DeleteFileKind = kind
+        self.delete_label = "Delete Model" if kind == "model" else "Delete Test File"
         self.source = ide.session.source
         self.origin = ide._workspace_key, ide._document_identity
-        self.plan: DbtModelDelete | None = None
+        self.plan: DbtFileDelete | None = None
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
-            yield Static("Delete Model")
+            yield Static(self.delete_label)
             yield Static(self.home, id="dbt-delete-path", markup=False)
             if self.path is None:
-                yield OptionList(id="dbt-models", markup=False)
-            yield Static("Loading models…" if self.path is None else "", id="dbt-message", markup=False)
+                yield OptionList(id="dbt-delete-files", markup=False)
+            yield Static(f"Loading {self.kind} files…" if self.path is None else "", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
                 yield Button("Cancel", id="dbt-close")
-                yield Button("Delete Model", id="dbt-delete-confirm", variant="error", disabled=True)
+                yield Button(self.delete_label, id="dbt-delete-confirm", variant="error", disabled=True)
 
     def _check_workspace(self) -> None:
         ide = self.ide
@@ -1747,9 +1862,9 @@ class DbtDeleteModelScreen(DbtDialog):
                 or ide.session.dbt_project_dir != self.home or ide._dbt_home != self.home
                 or self.origin != (ide._workspace_key, ide._document_identity)
                 or ide._workspace_key != ide.session.source_key() or ide.function_mode):
-            raise DbtError("The workspace changed. Reopen Delete Model in the intended project.")
+            raise DbtError(f"The workspace changed. Reopen {self.delete_label} in the intended project.")
         if ide.session.busy or ide.runs.busy:
-            raise DbtError("Wait for the current operation to finish, then reopen Delete Model.")
+            raise DbtError(f"Wait for the current operation to finish, then reopen {self.delete_label}.")
 
     async def on_mount(self) -> None:
         if self.path is not None:
@@ -1757,7 +1872,7 @@ class DbtDeleteModelScreen(DbtDialog):
             return
         try:
             self._check_workspace()
-            paths = await asyncio.to_thread(lambda: deletable_models(DbtFiles(self.home)))
+            paths = await asyncio.to_thread(lambda: deletable_files(DbtFiles(self.home), kind=self.kind))
             self._check_workspace()
         except (DbtError, OSError) as exc:
             self._message(str(exc))
@@ -1765,28 +1880,36 @@ class DbtDeleteModelScreen(DbtDialog):
         picker = self.query_one(OptionList)
         picker.add_options(Option(Text(path), id=path) for path in paths)
         if paths:
-            self._message("Select a model to review.")
+            self._message(f"Select a {self.kind} file to review.")
             picker.focus()
         else:
-            self._message("No SQL or Python models found under the configured model paths.")
+            self._message("No SQL or Python models found under the configured model paths." if self.kind == "model" else
+                          "No SQL test files or standalone unit-test YAML files found in the configured project paths.")
 
-    @on(OptionList.OptionSelected, "#dbt-models")
-    def _select_model(self, event: OptionList.OptionSelected) -> None:
+    @on(OptionList.OptionSelected, "#dbt-delete-files")
+    def _select_file(self, event: OptionList.OptionSelected) -> None:
         if event.option_id is not None and event.option_list.display:
             self._review(event.option_id)
 
     def _review(self, path: str) -> None:
+        self.plan = None
+        self.query_one("#dbt-delete-confirm", Button).disabled = True
         self.query_one("#dbt-delete-path", Static).update(str(Path(self.home) / path))
         try:
             self._check_workspace()
-            self.plan = plan_model_delete(DbtFiles(self.home), path, dirty=self.ide._dbt_rename_dirty(self.home))
+            self.plan = plan_file_delete(DbtFiles(self.home), path, kind=self.kind,
+                                         dirty=self.ide._dbt_rename_dirty(self.home))
         except (DbtError, OSError) as exc:
             self._message(str(exc))
             return
         if self.path is None:
             self.query_one(OptionList).display = False
         self._message("Permanently delete this local model file? Linked Pages are kept as unlinked drafts. "
-                      "Properties, tests and downstream references are not updated. No database objects are dropped.")
+                      "Properties, tests and downstream references are not updated. No database objects are dropped."
+                      if self.kind == "model" else
+                      "Permanently delete this entire local test file, including every test defined in it? "
+                      "Linked Pages are kept as unlinked drafts. Other files and references are not updated. "
+                      "No tests are run and no database objects are changed.")
         self.query_one("#dbt-delete-confirm", Button).disabled = False
         self.query_one("#dbt-close", Button).focus()
 
@@ -1800,7 +1923,7 @@ class DbtDeleteModelScreen(DbtDialog):
         try:
             self._check_workspace()
             with ide.session.guard_dbt_files(self.home, plan.path):
-                apply_model_delete(DbtFiles(self.home), plan, dirty=ide._dbt_rename_dirty(self.home))
+                apply_file_delete(DbtFiles(self.home), plan, dirty=ide._dbt_rename_dirty(self.home))
                 ide._finish_dbt_paths(self.home, {Path(plan.path): (None, plan.before)},
                                       f"Deleted {plan.path} · no database objects changed")
         except (DbtError, OSError) as exc:
@@ -2022,7 +2145,7 @@ class DbtTestScreen(DbtDialog):
 
 
 class DbtColumnTestScreen(DbtDialog):
-    """Reviewed generic YAML column test addition (not_null, unique, accepted_values, relationships)."""
+    """Reviewed generic YAML column test addition, using the sheet's project signatures."""
 
     DEFAULT_CSS = """
     DbtColumnTestScreen .dbt-dialog { width: 80; max-width: 92%; height: auto; max-height: 90%; }
@@ -2037,7 +2160,13 @@ class DbtColumnTestScreen(DbtDialog):
         self.initial_column = initial_column
         self.source = ide.session.source
         self.workspace = ide._workspace_key
+        self._tests: dict[str, GenericTest] = {}
         self._draft: DbtDraft | None = None
+
+    def _test_options(self) -> list[tuple[str, str]]:
+        labels = {'accepted_values': 'accepted_values (comma-separated values)',
+                  'relationships': 'relationships (target model & field)'}
+        return [(labels.get(key, key), key) for key in map(raw_test_name, test_choices(self._tests, True))]
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
@@ -2049,16 +2178,12 @@ class DbtColumnTestScreen(DbtDialog):
             yield col_input
             yield Static("Test type")
             yield Select(
-                [
-                    ("not_null", "not_null"),
-                    ("unique", "unique"),
-                    ("accepted_values (comma-separated values)", "accepted_values"),
-                    ("relationships (target model & field)", "relationships"),
-                ],
+                self._test_options(),
                 value="not_null",
                 allow_blank=False,
                 id="dbt-coltest-type",
             )
+            yield Static(id='dbt-coltest-hint', markup=False)
             yield Input(placeholder="Values (e.g. pending,paid) or ref('model'):column", id="dbt-coltest-arg")
             diff_view = DraftTextArea(read_only=True, soft_wrap=False, id="dbt-coltest-diff")
             diff_view.display = False
@@ -2076,31 +2201,76 @@ class DbtColumnTestScreen(DbtDialog):
             self.query_one("#dbt-coltest-type", Select).focus()
         else:
             self.query_one("#dbt-coltest-column", Input).focus()
+        self.run_worker(self._load_tests(), group='column-tests')
+
+    async def _load_tests(self) -> None:
+        ide = self.ide
+        if not ide.session.dbt_enabled or ide._dbt_home != self.home:
+            return
+        tests = await asyncio.to_thread(discover_generic_tests, self.home, ide._dbt_project_drafts(self.home))
+        if (not tests or not self.is_mounted or ide._closing or not ide.session.dbt_enabled
+                or ide.session.source is not self.source or ide._workspace_key != self.workspace
+                or ide._dbt_home != self.home):
+            return
+        self._tests = tests
+        selector = self.query_one('#dbt-coltest-type', Select)
+        selected = selector.value
+        options = self._test_options()
+        with selector.prevent(Select.Changed):
+            selector.set_options(options)
+            if any(key == selected for _, key in options):
+                selector.value = selected
+        if selected != selector.value or selected in self._tests:
+            self._clear_preview()
+        self._sync_arg_hint()
 
     def _sync_arg_hint(self) -> None:
         kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
         arg = self.query_one("#dbt-coltest-arg", Input)
+        test = self._tests.get(kind)
+        hint = self.query_one('#dbt-coltest-hint', Static)
+        hint.display = bool(test and (test.required or test.optional))
+        if test:
+            hint.update(test.hint)
         if kind == "accepted_values":
             arg.display = True
             arg.placeholder = "Comma-separated values (e.g. open, closed, pending)"
         elif kind == "relationships":
             arg.display = True
-            arg.placeholder = "target_model:target_column (e.g. stg_users:id)"
+            arg.placeholder = 'customers.id' if test else 'target_model:target_column (e.g. stg_users:id)'
+        elif test:
+            arg.display = True
+            arg.placeholder = test.hint or 'Optional details (e.g. config.severity=warn)'
         else:
             arg.display = False
 
     @on(Select.Changed, "#dbt-coltest-type")
     def _type_changed(self, event: Select.Changed) -> None:
         event.stop()
-        self._draft = None
-        self.query_one("#dbt-coltest-apply", Button).disabled = True
+        self._clear_preview()
+        self.query_one('#dbt-coltest-arg', Input).value = ''
         self._sync_arg_hint()
+
+    @on(Input.Changed, '#dbt-coltest-column')
+    @on(Input.Changed, '#dbt-coltest-arg')
+    def _clear_preview(self) -> None:
+        if self._draft is not None:
+            self._draft = None
+            self.query_one('#dbt-coltest-apply', Button).disabled = True
+            self.query_one('#dbt-coltest-diff', DraftTextArea).display = False
+            self._message('Preview the updated YAML before applying.')
 
     def _build_test_entry(self) -> str | dict:
         kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
+        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
+        if kind in self._tests:
+            try:
+                name, options = edit_test(kind, raw, tests=self._tests)
+            except YamlFormError as exc:
+                raise DbtError(str(exc)) from exc
+            return {name: _yaml(options, Path(self.model.properties))} if options else name
         if kind in {"not_null", "unique"}:
             return kind
-        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
         if kind == "accepted_values":
             vals = [v.strip() for v in raw.split(",") if v.strip()]
             if not vals:
@@ -2120,6 +2290,11 @@ class DbtColumnTestScreen(DbtDialog):
         if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
                 or ide._workspace_key != self.workspace or ide.session.dbt_project_dir != self.home):
             raise DbtError("The dbt workspace changed. Reopen Add Column Test.")
+        # Applying the edit refreshes linked Pages in every source workspace.
+        target = Path(self.model.properties)
+        if any(draft.dirty and Path(link["path"]) == target
+               for _, link, draft in ide._dbt_page_drafts(self.home, all_sources=True)):
+            raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
 
     @on(Button.Pressed, "#dbt-coltest-preview")
     @on(Input.Submitted, "#dbt-coltest-column")
@@ -2132,8 +2307,6 @@ class DbtColumnTestScreen(DbtDialog):
                 raise DbtError("Enter a column name first.")
             test_entry = self._build_test_entry()
             project = DbtFiles(self.home)
-            if self.model.properties in self.ide._dbt_project_drafts(self.home):
-                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
             before = project.read(self.model.properties, missing=True)
             after_text = add_column_test(self.model, before, column, test_entry)
             self._draft = DbtDraft(self.model.properties, before, after_text)
@@ -2159,8 +2332,6 @@ class DbtColumnTestScreen(DbtDialog):
             return
         try:
             self._check_current()
-            if self.model.properties in self.ide._dbt_project_drafts(self.home):
-                raise DbtError(f"Save or reload unsaved edits in {self.model.properties} first.")
             with self.ide.session.guard_dbt_files(self.home, self._draft.path):
                 saved = save_dbt_drafts(DbtFiles(self.home), (self._draft,))
                 updates = {Path(self._draft.path): (self._draft.path, saved[self._draft.path])}
@@ -2407,6 +2578,7 @@ class DbtExplorer(Vertical):
     _PROJECT_ACTIONS = (
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
         ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
+        ("dbt-delete-test-file", "Delete Test File"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("exposures", "Exposures…"), ("new-exposure", "New Exposure…"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
@@ -2430,7 +2602,7 @@ class DbtExplorer(Vertical):
             return
         for key, label in self._PROJECT_ACTIONS:
             enabled = ide.runs.available if key == "results" else not ide.session.busy
-            if key in {"dbt-delete-model", "dbt-delete-folder"}:
+            if key in {"dbt-delete-model", "dbt-delete-test-file", "dbt-delete-folder"}:
                 enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
         if not ide.diff_controller.is_real_git_project(self.home):
@@ -2744,6 +2916,8 @@ class DbtExplorer(Vertical):
             self.ide._dispatch_command(value)
         elif value == "dbt-delete-model":
             self.ide.action_dbt_delete_model()
+        elif value == "dbt-delete-test-file":
+            self.ide.action_dbt_delete_test_file()
         elif value == "dbt-delete-folder":
             self.ide.action_dbt_delete_folder()
         elif value == "rename":

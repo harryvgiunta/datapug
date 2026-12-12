@@ -1,12 +1,14 @@
-"""Offline behavioral coverage for the AI transport and its completion boundary."""
+"""Offline behavioral coverage for the minimal stateless AI transport and model discovery."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import traceback
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
+import json
+import traceback
+from typing import Any
 
 import httpx
 import pytest
@@ -15,14 +17,10 @@ from datapug.ai import client as ai
 
 SECRET = "never-echo-this-api-key"
 CONFIG = ai.AIConfig("https://provider.invalid/v1", "test-model", SECRET)
-TOOLS = [
-    {"type": "function", "function": {"name": "schema", "parameters": {"type": "object"}}},
-    {"type": "function", "function": {"name": "history", "parameters": {"type": "object"}}},
-]
 
 
 class Parts(httpx.AsyncByteStream):
-    def __init__(self, *parts):
+    def __init__(self, *parts: bytes | Exception):
         self.parts = parts
         self.closed = False
 
@@ -32,16 +30,16 @@ class Parts(httpx.AsyncByteStream):
                 raise part
             yield part
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         self.closed = True
 
 
-def event(payload, *, newline="\n"):
+def event(payload: dict[str, Any], *, newline: str = "\n") -> bytes:
     return ("data: " + json.dumps(payload, ensure_ascii=False) + newline * 2).encode("utf-8")
 
 
-def delta(content=None, *, tools=None, finish=None):
-    body = {}
+def delta(content: str | None = None, *, tools: list[dict[str, Any]] | None = None, finish: str | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
     if content is not None:
         body["content"] = content
     if tools is not None:
@@ -49,44 +47,35 @@ def delta(content=None, *, tools=None, finish=None):
     return {"choices": [{"index": 0, "delta": body, "finish_reason": finish}]}
 
 
-def tool_call(name="schema", arguments="{}", *, index=0, id="call_a"):
+def tool_call(name: str = "schema", arguments: str = "{}", *, index: int = 0, id: str = "call_a") -> dict[str, Any]:
     return {"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
-def completed(text="An ordinary answer."):
+def completed(text: str = "An ordinary answer.") -> bytes:
     return (
-        event(delta(text)) + event(delta(finish="stop"))
-        + event({"choices": [], "usage": {"total_tokens": 10}}) + b"data: [DONE]\n\n"
+        event(delta(text))
+        + event(delta(finish="stop"))
+        + event({"choices": [], "usage": {"total_tokens": 10}})
+        + b"data: [DONE]\n\n"
     )
 
 
-def stream_response(*parts):
+def stream_response(*parts: bytes | Exception) -> httpx.Response:
     return httpx.Response(200, headers={"Content-Type": "text/event-stream; charset=utf-8"}, stream=Parts(*parts))
 
 
-async def no_tools(name, arguments):
-    pytest.fail("An answer without tool calls must not invoke a tool")
-
-
-async def collect(messages, *, config=CONFIG, tools=(), callback=no_tools, events=None, max_output_tokens=None, on_usage=None):
-    if events is None:
-        events = []
-    async for item in ai.run_turn(config, messages, list(tools), callback, max_output_tokens=max_output_tokens, on_usage=on_usage):
-        events.append(item)
-    return events
-
-
 @pytest.fixture
-def transport(monkeypatch):
-    def install(handler):
-        requests = []
+def transport(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[httpx.Request], httpx.Response]], list[httpx.Request]]:
+    def install(handler: Callable[[httpx.Request], httpx.Response]) -> list[httpx.Request]:
+        requests: list[httpx.Request] = []
 
-        def recording(request):
+        def recording(request: httpx.Request) -> httpx.Response:
             requests.append(request)
             return handler(request)
 
         monkeypatch.setattr(
-            ai, "create_client",
+            ai,
+            "create_client",
             lambda config: httpx.AsyncClient(transport=httpx.MockTransport(recording), timeout=config.timeout),
         )
         return requests
@@ -94,827 +83,145 @@ def transport(monkeypatch):
     return install
 
 
-def test_byte_boundaries_multiline_events_and_multiple_streamed_tools(transport):
-    calls = []
-    final = "Here is the full replacement:\n```sql\nSELECT * FROM café\n```"
-    first = (
+def test_complete_once_streams_byte_boundaries_and_bom(transport):
+    raw = (
         b"\xef\xbb\xbf: keepalive\r\n\r\n"
         + b'event: message\r\ndata: {"choices": [],\r\ndata: "usage": null}\r\n\r\n'
-        + event(delta("Looking at the context.\n"), newline="\r\n")
-        + event(delta(tools=[tool_call("history", index=1, id="call_b")]), newline="\r\n")
-        + event(delta(tools=[tool_call("sche", '{"ta', id="call_")]), newline="\r\n")
-        + event(delta(tools=[{
-            "index": 0, "id": "a", "function": {"name": "ma", "arguments": 'ble":"café"}'},
-        }]), newline="\r\n")
-        + event(delta(finish="tool_calls"), newline="\r\n")
+        + event(delta("SELECT 'café'"), newline="\r\n")
+        + event(delta(finish="stop"), newline="\r\n")
+        + event({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}, newline="\r\n")
         + b"data: [DONE]\r\n\r\n"
     )
-    first_stream = Parts(*(first[i:i + 1] for i in range(len(first))))
+    stream = Parts(*(raw[i : i + 1] for i in range(len(raw))))
+    usage_events: list[tuple[str, ai.AIUsage | None]] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://provider.invalid/v1/chat/completions"
         assert request.headers["Authorization"] == f"Bearer {SECRET}"
         body = json.loads(request.content)
-        assert "response_format" not in body
-        if len(requests) == 1:
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=first_stream)
-        assert body["messages"][-2:] == [
-            {"role": "tool", "tool_call_id": "call_a", "content": '{"columns":["name"]}'},
-            {"role": "tool", "tool_call_id": "call_b", "content": "[]"},
-        ]
-        answer = completed(final)
-        return stream_response(*(answer[i:i + 1] for i in range(len(answer))))
+        assert "tools" not in body
+        assert body["stream"] is True
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
 
     requests = transport(handler)
-
-    async def call(name, arguments):
-        assert first_stream.closed  # Calls cannot execute from an unfinished stream.
-        calls.append((name, arguments))
-        return '{"columns":["name"]}' if name == "schema" else "[]"
-
-    messages = [{"role": "user", "content": "Help me query café"}]
-    events = asyncio.run(collect(messages, tools=TOOLS, callback=call))
-    assert calls == [("schema", {"table": "café"}), ("history", {})]
-    assert messages[-1] == {"role": "assistant", "content": final}
-    assert messages[1]["content"] == "Looking at the context.\n"
-    assert "".join(item.text for item in events if item.kind == "text") == "Looking at the context.\n" + final
-    assert len(requests) == 2
-
-
-@pytest.mark.parametrize(("opener", "finish"), [
-    ("<tool_call>", "stop"), ("<function_calls>", "tool_calls"), ('<invoke name="read_dbt_yaml">', "stop"),
-    ("<antml:function_calls>", "stop"), ("<\uff5cDSML\uff5cfunction_calls>", "stop"),
-    ("<｜｜DSML｜｜ calls>", "stop"), ('<｜｜DSML｜｜ invoke name="plan_dbt_workflow">', "stop"),
-    ("<||DSML|| calls>", "stop"), ("<｜DSML｜ calls>", "stop"),
-    ("<atem:function_calls>", "stop"), ('<atem:invoke name="read_dbt_project">', "stop"),
-    ("<custom:tool_call>", "stop"),
-    ("<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n", "stop"),
-    ("<|call|>", "stop"), ("<|tool_call|>", "stop"),
-    ("<|channel|>commentary to=read_dbt_project<|message|>", "stop"),
-    ("<|python_tag|>", "stop"), ("<\uff5cstart\uff5c>", "stop"),
-])
-def test_printed_call_never_streams_or_becomes_an_answer(transport, opener, finish):
-    prose = "Checking the project.\n"
-    raw = opener + '<invoke name="read_dbt_yaml">private.yml</invoke>\n```sql\nSELECT 42\n```'
-    requests = transport(lambda _: stream_response(event(delta(prose)), *(event(delta(c)) for c in raw),
-                                                  event(delta(finish=finish)), b"data: [DONE]\n\n"))
-    messages, events = [], []
-    with pytest.raises(ai.AIError, match="structured tool call"):
-        asyncio.run(collect(messages, tools=TOOLS, events=events))
-    assert "".join(e.text for e in events if e.kind == "text") == prose
-    assert all("private.yml" not in e.text and "<|start|>" not in e.text and "<atem:" not in e.text for e in events)
-    assert not messages and len(requests) == 1
-
-
-def test_literal_tool_examples_and_sql_comparisons_stream_unchanged(transport):
-    answer = ('The `<invoke name="read_dbt_yaml">`, `<atem:function_calls>`, `<|start|>`, and `<｜｜DSML｜｜ calls>` '
-              'tags are text. <calls> and <foo:bar> are ordinary markup.\n```sql\n'
-              "SELECT '<function_calls>' WHERE 1 < 2\n```\n<tool_callback> is not a call. A trailing <")
-    transport(lambda _: stream_response(*(event(delta(c)) for c in answer), completed("")))
-    messages = []
-    events = asyncio.run(collect(messages, tools=TOOLS))
-    assert "".join(e.text for e in events if e.kind == "text") == messages[-1]["content"] == answer
-
-
-def test_mid_turn_printed_atem_harmony_call_quarantines_and_recovers_structurally(transport):
-    leaked = (
-        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
-        '<atem:invoke name="read_dbt_project">\n'
-        '<atem:parameter name="path">models/survey/employee_list.sql</atem:parameter>\n'
-        '</atem:invoke>\n'
-        '</atem:function_calls><|eom|>'
-    )
-    executed = []
-
-    async def call(name, arguments):
-        executed.append((name, arguments))
-        return '{"ok": true}'
-
-    def handler(request):
-        body = json.loads(request.content)
-        step = len(requests)
-        if step == 1:
-            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
-        if step == 2:
-            return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
-        if step == 3:
-            assert "structured tool_calls" in body["messages"][0]["content"]
-            assert all("<|start|>" not in json.dumps(m) and "<atem:" not in json.dumps(m) for m in body["messages"])
-            return stream_response(event(delta(tools=[tool_call("history", "{}", id="call_b")], finish="tool_calls")), b"data: [DONE]\n\n")
-        return stream_response(completed("Recovered cleanly."))
-
-    requests = transport(handler)
-    messages, events = [], []
-    asyncio.run(collect(messages, tools=TOOLS, callback=call, events=events))
-    assert len(requests) == 4
-    assert executed == [("schema", {}), ("history", {})]
-    assert "".join(e.text for e in events if e.kind == "text") == "Recovered cleanly."
-    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "employee_list.sql" not in e.text for e in events)
-    assert messages[-1] == {"role": "assistant", "content": "Recovered cleanly."}
-
-
-def test_mid_turn_repeated_printed_calls_fail_cleanly_within_retry_bound(transport):
-    leaked = (
-        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
-        '<atem:invoke name="read_dbt_project">\n'
-        '<atem:parameter name="path">models/survey/employee_list.sql</atem:parameter>\n'
-        '</atem:invoke>\n'
-        '</atem:function_calls>'
-    )
-    executed = []
-
-    async def call(name, arguments):
-        executed.append(name)
-        return '{"ok": true}'
-
-    def handler(request):
-        if len(requests) == 1:
-            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
-        return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
-
-    requests = transport(handler)
-    messages, events = [], []
-    with pytest.raises(ai.AIError, match="structured tool call"):
-        asyncio.run(collect(messages, tools=TOOLS, callback=call, events=events))
-    assert executed == ["schema"]
-    assert len(requests) == 4  # round 1 structured + 1 leaked + 2 bounded recovery retries
-    assert [m["role"] for m in messages] == ["assistant", "tool"]
-    assert not any(e.kind == "text" for e in events)
-    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "employee_list.sql" not in e.text for e in events)
-
-
-def test_final_printed_atem_harmony_call_at_round_limit_quarantines_and_reports_limit(transport):
-    leaked = (
-        '<|start|>assistant to=read_dbt_project<|message|><atem:function_calls>\n'
-        '<atem:invoke name="read_dbt_project">\n'
-        '<atem:parameter name="path">models/survey/days_in_office.sql</atem:parameter>\n'
-        '</atem:invoke>\n'
-        '</atem:function_calls>'
-    )
-
-    def handler(request):
-        if len(requests) == 1:
-            return stream_response(event(delta(tools=[tool_call("schema", "{}")], finish="tool_calls")), b"data: [DONE]\n\n")
-        return stream_response(*(event(delta(ch)) for ch in leaked), event(delta(finish="stop")), b"data: [DONE]\n\n")
-
-    async def call(name, arguments):
-        return '{"ok": true}'
-
-    requests = transport(handler)
-    messages, events = [], []
-    with pytest.raises(ai.AIError, match="tool-round limit"):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=TOOLS, callback=call, events=events))
-    assert len(requests) == 2
-    assert not any(e.kind == "text" for e in events)
-    assert all("<|start|>" not in e.text and "<atem:" not in e.text and "days_in_office.sql" not in e.text for e in events)
-
-
-def test_full_completion_url_and_keyless_local_provider(transport):
-    def handler(request):
-        assert str(request.url) == "http://localhost:8080/v1/chat/completions"
-        assert "authorization" not in request.headers
-        return stream_response(completed())
-
-    transport(handler)
-    messages = []
-    config = ai.AIConfig("http://localhost:8080/v1/chat/completions/", "local-model")
-    asyncio.run(collect(messages, config=config))
-    assert messages == [{"role": "assistant", "content": "An ordinary answer."}]
-
-
-def test_transient_status_retries_have_capped_delay_and_finite_budget(transport, monkeypatch):
-    delays = []
-
-    async def sleep(delay):
-        delays.append(delay)
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-
-    def handler(request):
-        if len(requests) == 1:
-            return httpx.Response(429, headers={"Retry-After": "99999999"}, text=SECRET)
-        if len(requests) == 2:
-            return httpx.Response(503, text=SECRET)
-        return stream_response(completed("Recovered."))
-
-    requests = transport(handler)
-    messages = []
-    events = asyncio.run(collect(messages))
-    assert delays == [30.0, 2.0]
-    assert len(requests) == 3
-    assert messages == [{"role": "assistant", "content": "Recovered."}]
-    assert all(SECRET not in item.text for item in events)
-
-
-def test_connect_failure_before_deltas_can_retry(transport, monkeypatch):
-    delays = []
-
-    async def sleep(delay):
-        delays.append(delay)
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-
-    def handler(request):
-        if len(requests) == 1:
-            raise httpx.ConnectTimeout(SECRET, request=request)
-        return stream_response(completed("Connected."))
-
-    requests = transport(handler)
-    messages = []
-    asyncio.run(collect(messages))
-    assert len(requests) == 2
-    assert delays == [1.0]
-    assert messages[-1]["content"] == "Connected."
-
-
-@pytest.mark.parametrize("tool_rounds", [1, 6])
-def test_retry_budget_is_shared_across_tool_rounds(transport, monkeypatch, tool_rounds):
-    delays = []
-
-    async def sleep(delay):
-        delays.append(delay)
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-
-    def handler(request):
-        if 2 <= len(requests) <= tool_rounds + 1:
-            return stream_response(event(delta(tools=[tool_call()], finish="tool_calls")), b"data: [DONE]\n\n")
-        return httpx.Response(503, text=SECRET)
-
-    requests = transport(handler)
-
-    async def call(name, arguments):
-        return "{}"
-
-    messages = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages, config=replace(CONFIG, max_attempts=2, max_tool_rounds=tool_rounds), tools=TOOLS, callback=call))
-    assert len(requests) == tool_rounds + 2
-    assert delays == [1.0]
-    assert [message["role"] for message in messages] == ["assistant", "tool"] * tool_rounds
-    assert SECRET not in str(error.value)
-
-
-def test_auth_failure_does_not_retry_or_expose_response(transport):
-    requests = transport(lambda request: httpx.Response(401, text=f"Your bad key is {SECRET}"))
-    messages = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages))
-    assert len(requests) == 1
-    assert messages == []
-    assert SECRET not in str(error.value)
-    assert SECRET not in repr(CONFIG)
-    assert SECRET not in "".join(traceback.format_exception(error.value))
-
-
-def test_partial_visible_answer_is_never_replayed_or_committed(transport):
-    partial = "```sql\nSELECT * FROM users\n```"
-    requests = transport(lambda request: stream_response(event(delta(partial)), httpx.ReadError(SECRET)))
-    messages = [{"role": "user", "content": "Suggest a query"}]
-    events = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages, events=events))
-    assert len(requests) == 1
-    assert messages == [{"role": "user", "content": "Suggest a query"}]
-    assert SECRET not in str(error.value)
-    assert SECRET not in "".join(traceback.format_exception(error.value))
-
-
-@pytest.mark.parametrize("body", [
-    event(delta("Looks complete", finish="stop")),  # Missing [DONE].
-    event(delta("No finish reason")) + b"data: [DONE]\n\n",
-    event(delta("Partial event", finish="stop")) + b"data: [DONE]\n",
-    event(delta("Cut off", finish="length")) + b"data: [DONE]\n\n",
-    event(delta("Filtered", finish="content_filter")) + b"data: [DONE]\n\n",
-    b'data: {"choices": broken}\n\n',
-    event({"error": {"message": SECRET}}),
-    b"event: error\ndata: " + SECRET.encode() + b"\n\n",
-    event({"choices": [{"delta": {"role": []}, "finish_reason": None}]}),
-    event({"choices": [{"delta": {}, "finish_reason": {}}]}),
-    event({"choices": "invalid"}),
-    b"data: \xff\n\n",
-    b"data: [DONE]\n\n",
-])
-def test_truncated_or_malformed_response_never_completes(transport, body):
-    requests = transport(lambda request: stream_response(body))
-    messages = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages))
-    assert len(requests) == 1
-    assert messages == []
-    assert SECRET not in str(error.value)
-
-
-@pytest.mark.parametrize("reason", ["length", "content_filter"])
-def test_provider_finish_reason_is_not_a_client_size_limit(transport, reason):
-    partial = "```sql\nSELECT 1\n```"  # Even a closed fence cannot override an incomplete provider finish.
-    requests = transport(lambda request: stream_response(
-        event(delta(partial)), event(delta(finish=reason)), b"data: [DONE]\n\n",
-    ))
-    events, messages = [], []
-    with pytest.raises(ai.AIError, match=f"finish_reason={reason}"):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_output_tokens=50_000), events=events,
-                            max_output_tokens=ai.ChatOutputBudget()))
-    assert len(requests) == 1 and not messages
-    trace = "\n".join(item.text for item in events if item.kind == "diagnostic")
-    assert f"finish_reason={reason}" in trace
-    if reason == "length":
-        assert "Settings → AI providers → Max output tokens" in trace
-    assert "Incomplete assistant response (not applicable)" in trace and partial in trace
-
-
-def test_chat_bad_request_suggests_smaller_cap_without_retry_or_body(transport):
-    requests = transport(lambda r: httpx.Response(400, text=SECRET))
-    events = []
-    with pytest.raises(ai.AIError, match="HTTP 400") as error:
-        asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=1_000_000),
-                            max_output_tokens=ai.ChatOutputBudget(), events=events))
-    assert "If the prompt" in str(error.value) and "Settings → AI providers → Max output tokens" in str(error.value)
-    assert SECRET not in str(error.value) and all(SECRET not in e.text for e in events)
-    assert [r.method for r in requests] == ["POST"]
-
-
-def test_json_success_response_does_not_bypass_stream_contract(transport):
-    requests = transport(lambda request: httpx.Response(200, json={"choices": [
-        {"message": {"role": "assistant", "content": "```sql\nSELECT 1\n```"}, "finish_reason": "stop"},
-    ]}))
-    messages = []
-    with pytest.raises(ai.AIError, match="did not return an event stream"):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_output_tokens=1), max_output_tokens=ai.ChatOutputBudget()))
-    assert len(requests) == 1 and not messages
-
-
-def test_invalid_later_tool_arguments_prevent_all_tool_execution(transport):
-    body = event(delta(tools=[tool_call(), tool_call(index=1, id="call_b", arguments="[]")], finish="tool_calls"))
-    transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages, tools=TOOLS))
-    assert messages == []
-
-
-def test_unknown_tool_is_rejected_safely_by_callback(transport):
-    body = event(delta(tools=[tool_call("shell")], finish="tool_calls"))
-    requests = transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))
-    seen = []
-
-    async def call(name, arguments):
-        seen.append(name)
-        raise ValueError(SECRET)
-
-    messages = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages, tools=TOOLS, callback=call))
-    assert seen == ["shell"]
-    assert len(requests) == 1
-    assert messages == []
-    assert SECRET not in str(error.value)
-
-
-@pytest.mark.parametrize("round_limit", [1, 10])
-def test_final_answer_after_configured_rounds_keeps_guidance_out_of_history(transport, round_limit):
-    calls = []
-    original = [
-        {"role": "system", "content": "Answer only from collected context."},
-        {"role": "user", "content": "Summarize the available context."},
-    ]
-    messages = deepcopy(original)
-
-    def handler(request):
-        body = json.loads(request.content)
-        wire_messages = body["messages"]
-        if [i for i, message in enumerate(wire_messages) if message["role"] == "system"] != [0]:
-            return httpx.Response(400, json={"error": {"message": "System message must be at the beginning."}})
-        assert original[0]["content"] in wire_messages[0]["content"]
-        if "tools" not in body:
-            assert "tool_choice" not in body
-            assert len(calls) == round_limit * 2
-            return stream_response(completed(body["messages"][-1]["content"]))
-        return stream_response(
-            event(delta(tools=[tool_call(), tool_call("history", index=1, id="call_b")], finish="tool_calls")),
-            b"data: [DONE]\n\n",
+    answer = asyncio.run(
+        ai.complete_once(
+            CONFIG,
+            [{"role": "user", "content": "Query café"}],
+            on_usage=lambda kind, u: usage_events.append((kind, u)),
         )
-
-    requests = transport(handler)
-
-    async def call(name, arguments):
-        calls.append(name)
-        return f"Collected context {len(calls)}"
-
-    config = replace(CONFIG, max_tool_rounds=round_limit, max_tool_calls=2)
-    events = asyncio.run(collect(messages, config=config, tools=TOOLS, callback=call))
-    assert len(requests) == round_limit + 1
-    assert calls == ["schema", "history"] * round_limit
-    assert messages[:2] == original
-    assert [message["role"] for message in messages[2:]] == ["assistant", "tool", "tool"] * round_limit + ["assistant"]
-    assert messages[-1] == {"role": "assistant", "content": f"Collected context {round_limit * 2}"}
-    assert "".join(item.text for item in events if item.kind == "text") == f"Collected context {round_limit * 2}"
+    )
+    assert answer == "SELECT 'café'"
+    assert len(requests) == 1
+    assert stream.closed
+    assert usage_events == [("request", None), ("usage", ai.AIUsage(3, 4, 7))]
 
 
-def test_system_context_survives_retry_and_followup_without_mutating_history(transport, monkeypatch):
-    original = [
-        {"role": "system", "content": "Use only the supplied schema and never execute a query."},
-        {"role": "user", "content": "Explain the schema."},
-    ]
-    messages = deepcopy(original)
-    bodies = []
-
-    async def sleep(delay):
-        pass
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-
-    def handler(request):
-        body = json.loads(request.content)
-        bodies.append(body)
-        wire_messages = body["messages"]
-        if [i for i, message in enumerate(wire_messages) if message["role"] == "system"] != [0]:
-            return httpx.Response(400, json={"error": {"message": "System message must be at the beginning."}})
-        if len(bodies) == 1:
-            return httpx.Response(503)
-        return stream_response(completed("The schema contains events."))
-
-    transport(handler)
-    asyncio.run(collect(messages, tools=TOOLS))
-    assert bodies[0] == bodies[1]
-    assert messages[:2] == original
-    messages.append({"role": "user", "content": "Which table did you mention?"})
-    followup = deepcopy(messages)
-    asyncio.run(collect(messages, tools=TOOLS))
-    assert bodies[2]["messages"][0] == bodies[0]["messages"][0]
-    assert bodies[2]["messages"][0]["content"].count(original[0]["content"]) == 1
-    assert bodies[2]["messages"][1:] == followup[1:]
-    assert messages[:-1] == followup
-    assert messages[-1] == {"role": "assistant", "content": "The schema contains events."}
-
-
-def test_provider_ignoring_disabled_tools_cannot_exceed_configured_rounds(transport):
-    body = event(delta(tools=[tool_call()], finish="tool_calls"))
-    requests = transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))
-    calls = []
-
-    async def call(name, arguments):
-        calls.append(name)
-        return "{}"
-
-    messages = []
-    with pytest.raises(ai.AIError, match="tool-round limit"):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=2), tools=TOOLS, callback=call))
-    assert len(requests) == 3
-    assert "tools" not in json.loads(requests[-1].content)
-    assert calls == ["schema"] * 2
-    assert [message["role"] for message in messages] == ["assistant", "tool"] * 2
-
-
-@pytest.mark.parametrize("finish", ["stop", "tool_calls"])
-def test_final_printed_call_after_tool_rejection_preserves_only_the_exchange(transport, finish):
-    name = "stage_dbt_workflow"
-    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]
-    rejection = json.dumps({"saved": False, "error": "Column missing_price is unknown."})
-    calls = []
-
-    async def stage(tool, arguments):
-        calls.append((tool, arguments))
-        return rejection
-
-    def handler(request):
-        body = json.loads(request.content)
-        if len(requests) == 1:
-            assert body["tools"] == tools
-            return stream_response(event(delta(tools=[tool_call(name)], finish="tool_calls")), b"data: [DONE]\n\n")
-        assert "tools" not in body and "tool_choice" not in body
-        assert body["messages"][-1]["content"] == rejection
-        return stream_response(event(delta("<｜｜DS")), event(delta("ML｜｜ calls>")),
-                               event(delta(f'<invoke name="{name}">{SECRET}</invoke>\n```sql\nSELECT 42\n```')),
-                               event(delta(finish=finish)), b"data: [DONE]\n\n")
-
-    requests = transport(handler)
-    messages, events = [], []
-    with pytest.raises(ai.AIError, match="tool-round limit") as error:
-        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=tools, callback=stage, events=events))
-    assert "Logs" in str(error.value) and "endpoint" not in str(error.value)
-    assert calls == [(name, {})] and len(requests) == 2
-    assert [m["role"] for m in messages] == ["assistant", "tool"] and messages[-1]["content"] == rejection
-    assert any(rejection in e.text for e in events if e.kind == "diagnostic")
-    assert not any(e.kind == "text" for e in events)
-    assert all(s not in e.text for e in events for s in ("DSML", "<invoke", SECRET, "SELECT 42"))
-
-
-@pytest.mark.parametrize("final_parts", [
-    (event(delta("Looks complete", finish="stop")),),  # Missing [DONE].
-    (event(delta("Cut off", finish="length")), b"data: [DONE]\n\n"),
-    (b'data: {"choices": broken}\n\n',),
-    (event(delta("Partial answer")), httpx.ReadError(SECRET)),
-])
-def test_final_no_tools_request_still_requires_valid_completion(transport, final_parts):
-    calls = []
-
-    def handler(request):
-        body = json.loads(request.content)
-        if "tools" not in body:
-            return stream_response(*final_parts)
-        return stream_response(event(delta(tools=[tool_call()], finish="tool_calls")), b"data: [DONE]\n\n")
-
-    requests = transport(handler)
-
-    async def call(name, arguments):
-        calls.append(name)
-        return "{}"
-
-    messages = []
-    with pytest.raises(ai.AIError) as error:
-        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_rounds=1), tools=TOOLS, callback=call))
-    assert len(requests) == 2
-    assert "tools" not in json.loads(requests[-1].content)
-    assert calls == ["schema"]
-    assert [message["role"] for message in messages] == ["assistant", "tool"]
-    assert SECRET not in str(error.value)
-
-
-def test_over_limit_streamed_tool_batch_executes_nothing(transport):
-    requests = transport(lambda request: stream_response(
-        event(delta(tools=[tool_call()])),
-        event(delta(tools=[tool_call("history", index=1, id="call_b")], finish="tool_calls")),
-        b"data: [DONE]\n\n",
-    ))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_tool_calls=1), tools=TOOLS))
-    assert messages == []
+def test_complete_once_rejects_tool_calls_and_never_retries(transport):
+    requests = transport(
+        lambda _: stream_response(event(delta(tools=[tool_call()], finish="stop")), b"data: [DONE]\n\n")
+    )
+    with pytest.raises(ai.AIError, match="tool"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}]))
     assert len(requests) == 1
 
 
-def test_unterminated_sse_lines_are_size_bounded(transport, monkeypatch):
-    monkeypatch.setattr(ai, "MAX_EVENT_BYTES", 64)
-    transport(lambda request: stream_response(b"data: " + b"x" * 65))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages))
-    assert messages == []
+@pytest.mark.parametrize("status", [301, 302, 307, 308, 400, 401, 403, 404, 408, 429, 500, 503])
+def test_complete_once_never_retries_or_follows_redirects(transport, status):
+    stream = Parts(SECRET.encode())
+    requests = transport(
+        lambda _: httpx.Response(
+            status,
+            headers={"Location": "https://evil.invalid/steal", "Retry-After": "1"},
+            stream=stream,
+        )
+    )
+    with pytest.raises(ai.AIError) as exc:
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}]))
+    assert len(requests) == 1
+    assert stream.closed
+    assert SECRET not in "".join(traceback.format_exception(exc.value))
 
 
-def test_streamed_tool_arguments_are_size_bounded(transport, monkeypatch):
-    monkeypatch.setattr(ai, "MAX_ARGUMENT_BYTES", 8)
-    body = event(delta(tools=[tool_call(arguments='{"long":')]))
-    body += event(delta(tools=[{"index": 0, "function": {"arguments": '"value"}'}}], finish="tool_calls"))
-    transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages, tools=TOOLS))
-    assert messages == []
+def test_complete_once_honors_check_current_before_and_during_stream(transport):
+    active = True
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal active
+        active = False
+        return stream_response(completed("late response"))
+
+    requests = transport(handler)
+    with pytest.raises(ai.AIError, match="discarded"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}], check_current=lambda: active))
+    assert len(requests) == 1
+
+    # Already stale before dispatch -> zero HTTP requests
+    requests2 = transport(lambda _: pytest.fail("Stale request must not reach network"))
+    with pytest.raises(ai.AIError, match="discarded"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}], check_current=lambda: False))
+    assert requests2 == []
 
 
-@pytest.mark.parametrize("chat", [False, True])
-def test_keepalive_events_cannot_bypass_total_response_limit(transport, monkeypatch, chat):
-    monkeypatch.setattr(ai, "MAX_CHAT_STREAM_BYTES" if chat else "MAX_RESPONSE_BYTES", 256)
-    partial = "```sql\nSELECT 1\n```"
-    requests = transport(lambda req: httpx.Response(200, json={"data": [{"id": CONFIG.model}]}) if req.method == "GET"
-                         else stream_response(event(delta(partial)), *(b": ping\n\n" for _ in range(50))))
-    events, messages = [], []
-    with pytest.raises(ai.AIError, match="DataPug's response size limit"):
-        asyncio.run(collect(messages, events=events, max_output_tokens=ai.ChatOutputBudget() if chat else None))
-    assert [r.method for r in requests] == (["GET", "POST"] if chat else ["POST"])
-    assert not messages
-    trace = "\n".join(item.text for item in events if item.kind == "diagnostic")
-    assert "DataPug's response size limit" in trace and "finish_reason=length" not in trace
-    assert "Incomplete assistant response (not applicable)" in trace and partial in trace
+def test_complete_once_enforces_max_response_chars_and_timeout(transport):
+    transport(lambda _: stream_response(event(delta("x" * 100)), event(delta(finish="stop")), b"data: [DONE]\n\n"))
+    with pytest.raises(ai.AIError, match="size limit"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}], max_response_chars=50))
 
-
-def test_answer_limit_counts_utf8_bytes(transport, monkeypatch):
-    monkeypatch.setattr(ai, "MAX_CONTENT_BYTES", 4)
-    transport(lambda request: stream_response(completed("ééé")))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages))
-    assert messages == []
-
-
-def test_stream_inactivity_timeout_closes_idle_stream(transport):
-    class Idle(Parts):
+    class Hanging(Parts):
         async def __aiter__(self):
             await asyncio.Event().wait()
             yield b""
 
-    stream = Idle()
-    requests = transport(lambda request: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
-    messages = []
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_attempts=1, timeout=0.01)))
+    stream = Hanging()
+    transport(lambda _: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
+    with pytest.raises(ai.AIError, match="timed out"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": "Hi"}], timeout=0.02))
     assert stream.closed
-    assert messages == []
-    assert len(requests) == 1
 
 
-@pytest.mark.parametrize("tool_response", [False, True])
-def test_active_stream_can_outlive_timeout_without_replaying_or_losing_output(transport, tool_response):
-    arguments = json.dumps({"table": "events"})
-    pieces = arguments if tool_response else "Extract JSON."
+def test_create_client_disables_redirects():
+    async def check() -> None:
+        async with ai.create_client(CONFIG) as client:
+            assert client.follow_redirects is False
 
-    class Gradual(Parts):
-        async def __aiter__(self):
-            yield event({"choices": [{"index": 0, "delta": {"role": "assistant"}}]})
-            for index, piece in enumerate(pieces):
-                await asyncio.sleep(0.02)
-                if tool_response:
-                    fragment = {"index": 0, "function": {"arguments": piece}}
-                    if index == 0:
-                        fragment.update(id="extract", type="function")
-                        fragment["function"]["name"] = "schema"
-                    yield event(delta(tools=[fragment]))
-                else:
-                    yield event(delta(piece))
-            yield event(delta(finish="tool_calls" if tool_response else "stop"))
-            yield b"data: [DONE]\n\n"
-
-    stream = Gradual()
-    calls = []
-
-    async def callback(name, args):
-        calls.append((name, args))
-        return '{"columns":["details_json"]}'
-
-    def handler(request):
-        if len(requests) == 1:
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
-        return stream_response(completed("JSON fields are available."))
-
-    requests = transport(handler)
-    messages = [{"role": "user", "content": "Extract JSON fields"}]
-    asyncio.run(collect(messages, config=replace(CONFIG, timeout=0.12),
-                        tools=TOOLS if tool_response else (), callback=callback))
-    assert stream.closed
-    if tool_response:
-        assert calls == [("schema", {"table": "events"})]
-        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "assistant"]
-        assert messages[-1]["content"] == "JSON fields are available."
-        assert len(requests) == 2
-    else:
-        assert calls == []
-        assert messages[-1]["content"] == "Extract JSON."
-        assert len(requests) == 1
-
-
-def test_role_only_timeout_retries_without_replaying_an_incomplete_answer(transport, monkeypatch):
-    async def sleep(delay):
-        pass
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-    stalled = stream_response(
-        event({"choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
-        httpx.ReadTimeout(SECRET),
-    )
-    requests = transport(lambda request: stalled if len(requests) == 1 else stream_response(completed("Recovered.")))
-    messages = [{"role": "user", "content": "Extract JSON fields"}]
-    asyncio.run(collect(messages))
-    assert len(requests) == 2
-    assert messages == [{"role": "user", "content": "Extract JSON fields"},
-                        {"role": "assistant", "content": "Recovered."}]
-
-
-def test_keepalive_without_model_progress_still_times_out(transport):
-    class Keepalive(Parts):
-        async def __aiter__(self):
-            while True:
-                yield b": heartbeat\n\n"
-                await asyncio.sleep(0.002)
-
-    stream = Keepalive()
-    requests = transport(lambda request: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
-    messages = [{"role": "user", "content": "Extract JSON fields"}]
-    with pytest.raises(ai.AIError):
-        asyncio.run(collect(messages, config=replace(CONFIG, max_attempts=1, timeout=0.03)))
-    assert stream.closed
-    assert messages == [{"role": "user", "content": "Extract JSON fields"}]
-    assert len(requests) == 1
-
-
-def test_cancellation_closes_stream_without_retries_or_committing(transport):
-    async def scenario():
-        waiting = asyncio.Event()
-
-        class Blocking(Parts):
-            async def __aiter__(self):
-                yield event({**delta("Partial answer"), "usage": {"prompt_tokens": 3}})
-                waiting.set()
-                await asyncio.Event().wait()
-
-        stream = Blocking()
-        requests = transport(lambda request: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream))
-        messages = []
-        observed = []
-        task = asyncio.create_task(collect(messages, on_usage=lambda *args: observed.append(args)))
-        await asyncio.wait_for(waiting.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert stream.closed
-        assert messages == []
-        assert len(requests) == 1
-        assert observed == [("request", None), ("usage", ai.AIUsage(prompt_tokens=3))]
-
-    asyncio.run(scenario())
-
-
-def test_dbt_action_review_can_outlast_the_provider_deadline(transport):
-    name = 'execute_dbt'
-    body = event(delta(tools=[tool_call(name)], finish='tool_calls'))
-    requests = transport(lambda request: stream_response(body, b'data: [DONE]\n\n') if len(requests) == 1
-                         else stream_response(completed('Cancelled.')))
-
-    async def decline_after_review(tool, args):
-        assert tool == name
-        await asyncio.sleep(0.05)
-        return '{"queued":false}'
-
-    messages = []
-    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]
-    asyncio.run(collect(messages, config=replace(CONFIG, timeout=0.01), tools=tools, callback=decline_after_review))
-    assert [m['content'] for m in messages[-2:]] == ['{"queued":false}', 'Cancelled.']
-
-
-def test_cancellation_mid_tool_batch_keeps_history_consistent(transport):
-    body = event(delta(tools=[tool_call(), tool_call("history", index=1, id="call_b")], finish="tool_calls"))
-    requests = transport(lambda request: stream_response(body, b"data: [DONE]\n\n"))
-
-    async def scenario():
-        waiting = asyncio.Event()
-
-        async def call(name, arguments):
-            if name == "schema":
-                return "{}"
-            waiting.set()
-            await asyncio.Event().wait()
-
-        messages = []
-        task = asyncio.create_task(collect(messages, tools=TOOLS, callback=call))
-        await asyncio.wait_for(waiting.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert messages == []
-        assert len(requests) == 1
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("changes", [
-    {"base_url": "https://user:password@provider.invalid/v1"},
-    {"base_url": "https://provider.invalid/v1?key=" + SECRET},
-    {"base_url": "https://provider.invalid/v1#" + SECRET},
-    {"base_url": "file:///private/model"},
-    {"base_url": "https://provider.invalid:99999/v1"},
-    {"model": "  "},
-    {"api_key": SECRET + "\nHeader: injected"},
-    {"max_attempts": 0},
-    {"max_attempts": 6},
-    {"max_attempts": True},
-    {"max_tool_rounds": 0},
-    {"max_tool_rounds": 1001},
-    {"max_tool_rounds": True},
-    {"max_tool_calls": 1001},
-    {"max_tool_calls": 1.5},
-    {"sample_rows": 0},
-    {"sample_rows": 101},
-    {"timeout": float("nan")},
-    {"timeout": float("inf")},
-    {"timeout": 0},
-    {"timeout": 301},
-    {"thinking_level": SECRET},
-    {"thinking_level": None},
-    {"reasoning_effort": SECRET},
-    {"reasoning_effort": ["high"]},
-    {"request_usage": "yes"},
-    {"max_output_tokens": True},
-    {"max_output_tokens": 0},
-    {"max_output_tokens": -1},
-    {"max_output_tokens": 2**31},
-    {"max_output_tokens": 1.5},
-    {"max_output_tokens": SECRET},
-])
-def test_invalid_settings_fail_without_exposing_values(changes):
-    with pytest.raises(ValueError) as error:
-        replace(CONFIG, **changes).validate()
-    assert SECRET not in str(error.value)
+    asyncio.run(check())
 
 
 def test_header_parser_accepts_line_endings_and_preserves_values():
     assert ai.parse_headers("\nX-Token: secret:with:colons\r\n\r\nX-Empty:\nX-Scope:  team one  \n") == {
-        "X-Token": "secret:with:colons", "X-Empty": "", "X-Scope": "team one",
+        "X-Token": "secret:with:colons",
+        "X-Empty": "",
+        "X-Scope": "team one",
     }
     config = replace(CONFIG, headers=f"X-Token: {SECRET}")
     config.validate()
     assert SECRET not in repr(config)
 
 
-@pytest.mark.parametrize("headers", [
-    None, 1, "Missing colon", ": empty-name", " X-Token: folded", "X Token: bad",
-    "X-Token: value\rInjected: value", "X-Token: value\n injected: value",
-    "X-Token: value\t", "X-Token: value\x00", "X-Token: value\x7f",
-    "X-Token: value\x85", "X-Token: value\u2028", "X-Token: value\ud800",
-    "X-Token: first\nx-token: second", "X-Token: " + "a" * 16_384,
-    "\n".join(f"X-{index}: value" for index in range(33)),
-])
-def test_header_parser_rejects_unsafe_input_without_echoing(headers):
+@pytest.mark.parametrize(
+    "headers",
+    [
+        None,
+        1,
+        "Missing colon",
+        ": empty-name",
+        " X-Token: folded",
+        "X Token: bad",
+        "X-Token: value\rInjected: value",
+        "X-Token: value\n injected: value",
+        "X-Token: value\t",
+        "X-Token: value\x00",
+        "X-Token: value\x7f",
+        "X-Token: value\x85",
+        "X-Token: value\u2028",
+        "X-Token: value\ud800",
+        "X-Token: first\nx-token: second",
+        "X-Token: " + "a" * 16_384,
+        "\n".join(f"X-{index}: value" for index in range(33)),
+    ],
+)
+def test_header_parser_rejects_unsafe_input_without_echoing(headers: Any):
     if isinstance(headers, str):
         headers += f"\nX-Sensitive: {SECRET}"
     with pytest.raises(ValueError) as error:
@@ -922,12 +229,30 @@ def test_header_parser_rejects_unsafe_input_without_echoing(headers):
     assert SECRET not in str(error.value)
 
 
-@pytest.mark.parametrize("name", [
-    "Host", "CONTENT-LENGTH", "Transfer-Encoding", "Connection", "Content-Type", "Accept",
-    "Accept-Encoding", "Content-Encoding", "Keep-Alive", "TE", "Trailer", "Upgrade", "Expect",
-    "Proxy-Authorization", "Proxy-Connection", "Forwarded", "X-Forwarded-Host", "X-Rewrite-URL",
-])
-def test_header_parser_refuses_protocol_and_routing_overrides(name):
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Host",
+        "CONTENT-LENGTH",
+        "Transfer-Encoding",
+        "Connection",
+        "Content-Type",
+        "Accept",
+        "Accept-Encoding",
+        "Content-Encoding",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Expect",
+        "Proxy-Authorization",
+        "Proxy-Connection",
+        "Forwarded",
+        "X-Forwarded-Host",
+        "X-Rewrite-URL",
+    ],
+)
+def test_header_parser_refuses_protocol_and_routing_overrides(name: str):
     with pytest.raises(ValueError):
         ai.parse_headers(f"{name}: {SECRET}")
 
@@ -945,20 +270,23 @@ def test_connection_validation_does_not_require_model_but_checks_limits():
         config.validate()
     with pytest.raises(ValueError):
         replace(config, timeout=0).validate_connection()
+    with pytest.raises(ValueError):
+        replace(config, effort="unsupported").validate_connection()
+    replace(config, effort="xhigh").validate_connection()
 
 
 @pytest.mark.parametrize("discovery", [False, True])
-def test_ambiguous_authorization_is_rejected_before_network(transport, discovery):
-    requests = transport(lambda request: pytest.fail("Invalid credentials must remain offline"))
+def test_ambiguous_authorization_is_rejected_before_network(transport, discovery: bool):
+    requests = transport(lambda _request: pytest.fail("Invalid credentials must remain offline"))
     config = replace(CONFIG, headers=f"aUtHoRiZaTiOn: Basic {SECRET}")
     with pytest.raises(ai.AIError) as error:
-        asyncio.run(ai.discover_models(config) if discovery else collect([], config=config))
+        asyncio.run(ai.discover_models(config) if discovery else ai.complete_once(config, []))
     assert requests == []
     assert SECRET not in "".join(traceback.format_exception(error.value))
 
 
 @pytest.mark.parametrize("custom_auth", [False, True])
-def test_chat_and_inline_share_custom_headers(transport, custom_auth):
+def test_complete_once_and_inline_share_custom_headers(transport, custom_auth: bool):
     from datapug.ai.sql_completion import CompletionRequest, complete_sql
     from datapug.sql import SchemaContext
 
@@ -967,7 +295,7 @@ def test_chat_and_inline_share_custom_headers(transport, custom_auth):
         headers += f"\r\nAuthorization: Basic {SECRET}"
     config = replace(CONFIG, api_key="" if custom_auth else SECRET, headers=headers)
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["x-private-token"] == SECRET
         assert request.headers["x-scope"] == "team"
         assert request.headers["authorization"] == ("Basic " if custom_auth else "Bearer ") + SECRET
@@ -976,19 +304,24 @@ def test_chat_and_inline_share_custom_headers(transport, custom_auth):
         return stream_response(completed('{"suggestions": [{"insert": "SELECT 1"}]}'))
 
     requests = transport(handler)
-    asyncio.run(collect([], config=config))
+    asyncio.run(ai.complete_once(config, [{"role": "user", "content": "Hi"}]))
     context = CompletionRequest("SEL", 3, 0, 3, "postgres", "18.7", SchemaContext())
     assert asyncio.run(complete_sql(config, context))[0].insert == "SELECT 1"
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("base_url", [
-    "https://provider.invalid/v1", "https://provider.invalid/v1/",
-    "https://provider.invalid/v1/chat/completions", "https://provider.invalid/v1/chat/completions/",
-])
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://provider.invalid/v1",
+        "https://provider.invalid/v1/",
+        "https://provider.invalid/v1/chat/completions",
+        "https://provider.invalid/v1/chat/completions/",
+    ],
+)
 @pytest.mark.parametrize("custom_auth", [False, True])
-def test_discovery_derives_url_and_deduplicates_without_model(transport, base_url, custom_auth):
-    def handler(request):
+def test_discovery_derives_url_and_deduplicates_without_model(transport, base_url: str, custom_auth: bool):
+    def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert str(request.url) == "https://provider.invalid/v1/models"
         assert request.content == b""
@@ -1008,17 +341,21 @@ def test_discovery_derives_url_and_deduplicates_without_model(transport, base_ur
 
 
 def test_keyless_discovery_does_not_add_authorization(transport):
-    requests = transport(lambda request: httpx.Response(200, json={"data": [{"id": "local"}]}))
+    requests = transport(lambda _request: httpx.Response(200, json={"data": [{"id": "local"}]}))
     assert list(asyncio.run(ai.discover_models(ai.AIConfig("http://localhost:8080/v1")))) == ["local"]
     assert "authorization" not in requests[0].headers
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308, 401, 403, 404, 408, 429, 500, 503])
-def test_discovery_never_retries_redirects_or_reveals_error_body(transport, status):
+def test_discovery_never_retries_redirects_or_reveals_error_body(transport, status: int):
     stream = Parts(SECRET.encode())
-    requests = transport(lambda request: httpx.Response(
-        status, headers={"Location": "https://other.invalid/models", "Retry-After": "1"}, stream=stream,
-    ))
+    requests = transport(
+        lambda _request: httpx.Response(
+            status,
+            headers={"Location": "https://other.invalid/models", "Retry-After": "1"},
+            stream=stream,
+        )
+    )
     with pytest.raises(ai.AIError) as error:
         asyncio.run(ai.discover_models(replace(CONFIG, headers=f"X-Token: {SECRET}")))
     assert len(requests) == 1
@@ -1028,19 +365,33 @@ def test_discovery_never_retries_redirects_or_reveals_error_body(transport, stat
         assert "required headers" in str(error.value)
 
 
-@pytest.mark.parametrize("body", [
-    b"not JSON", b"\xff", b"[]", b"{}", b'{"data": null}', b'{"data": []}',
-    b'{"data": {"id": "model"}}', b'{"data": [null]}', b'{"data": ["model"]}',
-    b'{"data": [{}]}', b'{"data": [{"id": 12}]}', b'{"data": [{"id": " "}]}',
-    b'{"data": [{"id": "x\\n"}]}', b'{"data": [{"id": "\\ud800"}]}',
-    b'{"data": [{"id": NaN}]}', b"[" * 2000,
-    json.dumps({"data": [{"id": "a" * 257}]}).encode(),
-    json.dumps({"data": [{"id": "duplicate"}] * 1001}).encode(),
-    json.dumps({"data": [{"id": "good"}, {"id": None}]}).encode(),
-])
-def test_discovery_rejects_malformed_empty_or_oversized_models(transport, body):
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not JSON",
+        b"\xff",
+        b"[]",
+        b"{}",
+        b'{"data": null}',
+        b'{"data": []}',
+        b'{"data": {"id": "model"}}',
+        b'{"data": [null]}',
+        b'{"data": ["model"]}',
+        b'{"data": [{}]}',
+        b'{"data": [{"id": 12}]}',
+        b'{"data": [{"id": " "}]}',
+        b'{"data": [{"id": "x\\n"}]}',
+        b'{"data": [{"id": "\\ud800"}]}',
+        b'{"data": [{"id": NaN}]}',
+        b"[" * 2000,
+        json.dumps({"data": [{"id": "a" * 257}]}).encode(),
+        pytest.param(json.dumps({"data": [{"id": "duplicate"}] * (ai.MAX_MODELS + 1)}).encode(), id="too-many-models"),
+        json.dumps({"data": [{"id": "good"}, {"id": None}]}).encode(),
+    ],
+)
+def test_discovery_rejects_malformed_empty_or_oversized_models(transport, body: bytes):
     stream = Parts(body)
-    requests = transport(lambda request: httpx.Response(200, stream=stream))
+    requests = transport(lambda _request: httpx.Response(200, stream=stream))
     with pytest.raises(ai.AIError):
         asyncio.run(ai.discover_models(CONFIG))
     assert len(requests) == 1
@@ -1049,101 +400,32 @@ def test_discovery_rejects_malformed_empty_or_oversized_models(transport, body):
 
 def test_discovery_accepts_model_count_and_identifier_boundaries(transport):
     ids = ["a" * 256] + [f"model-{index}" for index in range(999)]
-    transport(lambda request: httpx.Response(200, json={"data": [{"id": value} for value in ids]}))
+    transport(lambda _request: httpx.Response(200, json={"data": [{"id": value} for value in ids]}))
     assert list(asyncio.run(ai.discover_models(CONFIG))) == ids
 
 
-@pytest.mark.parametrize(("metadata", "context", "output"), [
-    ({"context_length": 128_000}, 128_000, None),
-    ({"context_window": 50_000, "max_output_tokens": 90_000}, 50_000, 90_000),
-    ({"max_model_len": 64_000, "max_completion_tokens": 4_000}, 64_000, 4_000),
-    ({"max_context_length": 128_000, "top_provider": {"context_length": 96_000,
-                                                       "max_completion_tokens": 16_000}}, 96_000, 16_000),
-    ({"metadata": {"context_window": 32_000}, "model_info": {"max_output_tokens": 8191}}, 32_000, 8191),
-    ({"context_length": False, "max_output_tokens": 1234}, None, 1234),
-])
+@pytest.mark.parametrize(
+    ("metadata", "context", "output"),
+    [
+        ({"context_length": 128_000}, 128_000, None),
+        ({"context_window": 50_000, "max_output_tokens": 90_000}, 50_000, 90_000),
+        ({"max_model_len": 64_000, "max_completion_tokens": 4_000}, 64_000, 4_000),
+        (
+            {"max_context_length": 128_000, "top_provider": {"context_length": 96_000, "max_completion_tokens": 16_000}},
+            96_000,
+            16_000,
+        ),
+        ({"metadata": {"context_window": 32_000}, "model_info": {"max_output_tokens": 8191}}, 32_000, 8191),
+        ({"context_length": False, "max_output_tokens": 1234}, None, 1234),
+    ],
+)
 def test_auto_uses_exact_model_and_tightest_advertised_bounds(transport, metadata, context, output):
     data = [{"id": CONFIG.model.upper(), "context_length": 999}, {"id": CONFIG.model, **metadata}]
-    requests = transport(lambda r: httpx.Response(200, json={"data": data}) if r.method == "GET"
-                         else stream_response(completed()))
+    requests = transport(lambda _r: httpx.Response(200, json={"data": data}))
     limits = asyncio.run(ai.discover_models(CONFIG))[CONFIG.model]
     cap = min(n for n in (context, output) if n is not None)
     assert (limits.context_window, limits.max_output_tokens, limits.chat_cap) == (context, output, cap)
-    events = asyncio.run(collect([], max_output_tokens=ai.ChatOutputBudget()))
-    assert [r.method for r in requests] == ["GET", "GET", "POST"]
-    assert json.loads(requests[-1].content)["max_tokens"] == cap
-    source = "advertised output maximum" if cap == output else "model context window"
-    assert any(f"max_tokens={cap:,} (Auto: {source})" in e.text for e in events)
-
-
-@pytest.mark.parametrize("cap", [50_000, 100_000, 500_000, 1_000_000, 37_501, 2**31 - 1])
-def test_manual_cap_skips_catalog_and_sends_exact_value(transport, cap):
-    requests = transport(lambda r: stream_response(completed()))
-    events = asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=cap), max_output_tokens=ai.ChatOutputBudget()))
-    assert [r.method for r in requests] == ["POST"]
-    assert json.loads(requests[0].content)["max_tokens"] == cap
-    assert any(f"max_tokens={cap:,} (manual override)" in e.text for e in events)
-
-
-@pytest.mark.parametrize("response", [
-    httpx.Response(200, json={"data": [{"id": CONFIG.model.upper(), "context_length": 4096}]}),
-    httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": "100k", "context_window": [],
-                                      "max_context_length": -1, "max_model_len": 2**40, "max_output_tokens": True,
-                                      "top_provider": {"max_completion_tokens": 2.5}, "metadata": SECRET}]}),
-    httpx.Response(200, json={"data": [{"id": CONFIG.model, "pricing": {"max_output_tokens": 5}}, {"id": SECRET}]}),
-    httpx.Response(503, text=SECRET),
-])
-def test_unusable_catalog_cached_without_disclosing_provider_data(transport, response):
-    requests = transport(lambda r: response if r.method == "GET" else stream_response(completed()))
-    budget = ai.ChatOutputBudget()
-    for _ in range(2):
-        events = asyncio.run(collect([], max_output_tokens=budget))
-        assert any("provider default (max_tokens omitted)" in e.text for e in events)
-        assert all(SECRET not in e.text for e in events)
-    assert [r.method for r in requests] == ["GET", "POST", "POST"]
-    assert all("max_tokens" not in json.loads(r.content) for r in requests[1:])
-
-
-def test_later_chat_recovers_after_catalog_outage(transport, monkeypatch):
-    now = 0.0
-    monkeypatch.setattr(ai, "monotonic", lambda: now)
-    budget = ai.ChatOutputBudget()
-
-    def respond(request):
-        if request.method == "POST":
-            return stream_response(completed())
-        if not now:
-            return httpx.Response(503)
-        return httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 100_000}]})
-
-    requests = transport(respond)
-    asyncio.run(collect([], max_output_tokens=budget))
-    now = 300.0
-    asyncio.run(collect([], max_output_tokens=budget))
-    assert [r.method for r in requests] == ["GET", "POST", "GET", "POST"]
-    assert "max_tokens" not in json.loads(requests[1].content)
-    assert json.loads(requests[-1].content)["max_tokens"] == 100_000
-
-
-def test_budgetless_repair_still_quarantines_printed_tool_calls(transport):
-    requests = transport(lambda r: httpx.Response(404) if r.method == "GET" else
-                         stream_response(completed('<invoke name="shell">not a proposal</invoke>')))
-    history = []
-    with pytest.raises(ai.AIError, match="printed a tool call"):
-        asyncio.run(collect(history, max_output_tokens=ai.ChatOutputBudget()))
-    assert [r.method for r in requests] == ["GET", "POST"] and not history
-
-
-@pytest.mark.parametrize("fixed", [None, 512])
-def test_auxiliary_request_ignores_manual_chat_setting(transport, fixed):
-    requests = transport(lambda r: stream_response(completed()))
-    asyncio.run(collect([], config=replace(CONFIG, max_output_tokens=50_000), max_output_tokens=fixed))
-    assert [r.method for r in requests] == ["POST"]
-    payload = json.loads(requests[0].content)
-    if fixed is None:
-        assert "max_tokens" not in payload
-    else:
-        assert payload["max_tokens"] == fixed
+    assert len(requests) == 1
 
 
 def test_discovery_bounds_streamed_body_and_stops_reading(transport):
@@ -1154,7 +436,7 @@ def test_discovery_bounds_streamed_body_and_stops_reading(transport):
             pytest.fail("Oversized body must not be drained")
 
     stream = Oversized()
-    transport(lambda request: httpx.Response(200, stream=stream))
+    transport(lambda _request: httpx.Response(200, stream=stream))
     with pytest.raises(ai.AIError, match="size limit"):
         asyncio.run(ai.discover_models(CONFIG))
     assert stream.closed
@@ -1167,7 +449,7 @@ def test_discovery_rejects_compression_without_reading_body(transport):
             yield b""
 
     stream = Compressed()
-    transport(lambda request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream))
+    transport(lambda _request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream))
     with pytest.raises(ai.AIError, match="compressed"):
         asyncio.run(ai.discover_models(CONFIG))
     assert stream.closed
@@ -1182,7 +464,7 @@ def test_discovery_uses_whole_request_deadline_not_progress_timeout(transport, m
 
     monkeypatch.setattr(ai, "MAX_DISCOVERY_TIMEOUT", 0.02)
     stream = Trickle()
-    requests = transport(lambda request: httpx.Response(200, stream=stream))
+    requests = transport(lambda _request: httpx.Response(200, stream=stream))
     with pytest.raises(ai.AIError, match="timed out"):
         asyncio.run(asyncio.wait_for(ai.discover_models(CONFIG), timeout=1))
     assert len(requests) == 1
@@ -1196,48 +478,17 @@ def test_discovery_respects_shorter_configured_timeout(transport):
             yield b""
 
     stream = Idle()
-    requests = transport(lambda request: httpx.Response(200, stream=stream))
+    requests = transport(lambda _request: httpx.Response(200, stream=stream))
     with pytest.raises(ai.AIError, match="timed out"):
         asyncio.run(asyncio.wait_for(ai.discover_models(replace(CONFIG, timeout=0.01)), timeout=1))
     assert stream.closed
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("chat", [False, True])
-def test_discovery_cancellation_closes_stream(transport, chat):
-    async def scenario():
-        waiting = asyncio.Event()
-
-        class Blocking(Parts):
-            async def __aiter__(self):
-                waiting.set()
-                await asyncio.Event().wait()
-                yield b""
-
-        stream = Blocking()
-        requests = transport(lambda request: httpx.Response(200, stream=stream))
-        budget = ai.ChatOutputBudget()
-        task = asyncio.create_task(collect([], max_output_tokens=budget) if chat else ai.discover_models(CONFIG))
-        await asyncio.wait_for(waiting.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert stream.closed
-        assert len(requests) == 1
-        if chat:
-            assert requests[0].method == "GET"
-            requests = transport(lambda r: httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 123}]})
-                                 if r.method == "GET" else stream_response(completed()))
-            await collect([], max_output_tokens=budget)
-            assert [r.method for r in requests] == ["GET", "POST"] and json.loads(requests[1].content)["max_tokens"] == 123
-
-    asyncio.run(scenario())
-
-
 @pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadError, httpx.ReadTimeout, httpx.DecodingError])
 def test_discovery_transport_errors_are_safe_and_never_retry(transport, failure):
     stream = Parts(failure(SECRET))
-    requests = transport(lambda request: httpx.Response(200, stream=stream))
+    requests = transport(lambda _request: httpx.Response(200, stream=stream))
     with pytest.raises(ai.AIError) as error:
         asyncio.run(ai.discover_models(CONFIG))
     assert len(requests) == 1
@@ -1245,108 +496,64 @@ def test_discovery_transport_errors_are_safe_and_never_retry(transport, failure)
     assert SECRET not in "".join(traceback.format_exception(error.value))
 
 
-def test_reasoning_payload_and_reported_usage_per_attempt_and_round(transport, monkeypatch):
-    async def sleep(delay):
-        pass
-
-    monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-    usage = []
-    attempts = iter([
-        httpx.Response(200, json={"data": [{"id": CONFIG.model, "context_length": 64_000}]}),
-        httpx.Response(503),
-        stream_response(event(delta(tools=[tool_call()], finish="tool_calls")),
-                        event({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 0}}),
-                        b"data: [DONE]\n\n"),
-        stream_response(event({**delta("Answer"), "usage": {"prompt_tokens": 11, "completion_tokens": 1}}),
-                        event(delta(finish="stop")),
-                        event({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}}),
-                        event({"usage": {"prompt_tokens": True, "completion_tokens": -1}}), b"data: [DONE]\n\n"),
-    ])
-    requests = transport(lambda request: next(attempts))
-
-    async def call(name, arguments):
-        return "{}"
-
-    config = replace(CONFIG, thinking_level="high", reasoning_effort="minimal", request_usage=True)
-    events = asyncio.run(collect([], config=config, tools=TOOLS, callback=call, on_usage=lambda *args: usage.append(args),
-                                 max_output_tokens=ai.ChatOutputBudget()))
-    assert usage == [("request", None), ("usage", ai.AIUsage()),
-                     ("request", None), ("usage", ai.AIUsage(7, 0, None)),
-                     ("request", None), ("usage", ai.AIUsage(11, 2, 13))]
-    assert [r.method for r in requests] == ["GET", "POST", "POST", "POST"]
-    assert sum("max_tokens=64,000 (Auto:" in e.text for e in events) == 3
-    for request in requests[1:]:
-        data = json.loads(request.content)
-        assert data["max_tokens"] == 64_000
-        assert data["thinking_level"] == "high" and data["reasoning_effort"] == "minimal"
-        assert data["stream_options"] == {"include_usage": True}
-
-
 @pytest.mark.parametrize("base_url,includes_usage", [(CONFIG.base_url, False), ("https://api.openai.com/v1", True)])
-def test_provider_default_options_are_omitted(transport, base_url, includes_usage):
-    requests = transport(lambda request: stream_response(completed()))
-    asyncio.run(collect([], config=replace(CONFIG, base_url=base_url)))
+def test_provider_default_options_are_omitted(transport, base_url: str, includes_usage: bool):
+    requests = transport(lambda _request: stream_response(completed()))
+    asyncio.run(ai.complete_once(replace(CONFIG, base_url=base_url), [{"role": "user", "content": "Hi"}]))
     payload = json.loads(requests[0].content)
     assert "thinking_level" not in payload and "reasoning_effort" not in payload
     assert ("stream_options" in payload) is includes_usage
 
 
 def test_truncated_response_still_reports_final_usage(transport):
-    transport(lambda request: stream_response(event(delta("partial", finish="length")),
-                                              event({"choices": [], "usage": {"total_tokens": 42}}), b"data: [DONE]\n\n"))
-    observed = []
+    transport(
+        lambda _request: stream_response(
+            event(delta("partial", finish="length")),
+            event({"choices": [], "usage": {"total_tokens": 42}}),
+            b"data: [DONE]\n\n",
+        )
+    )
+    observed: list[tuple[str, ai.AIUsage | None]] = []
     with pytest.raises(ai.AIError, match="finish_reason=length"):
-        asyncio.run(collect([], on_usage=lambda *args: observed.append(args)))
+        asyncio.run(
+            ai.complete_once(
+                CONFIG,
+                [{"role": "user", "content": "Hi"}],
+                on_usage=lambda kind, u: observed.append((kind, u)),
+            )
+        )
     assert observed == [("request", None), ("usage", ai.AIUsage(total_tokens=42))]
 
 
 @pytest.mark.parametrize("source", ["api-key", "header", "bearer-token"])
-def test_split_credentials_never_enter_stream_diagnostics_or_history(transport, source):
-    config = (CONFIG if source == "api-key" else replace(CONFIG, api_key="", headers=(
-        "X-Device: " if source == "header" else "Authorization: Bearer ") + SECRET))
-    transport(lambda _: stream_response(event(delta("Safe prose. ")),
-                                        *(event(delta(ch)) for ch in SECRET), completed(".")))
-    messages, events = [], []
+def test_split_credentials_rejected_by_credential_echo(transport, source: str):
+    config = (
+        CONFIG
+        if source == "api-key"
+        else replace(
+            CONFIG,
+            api_key="",
+            headers=("X-Device: " if source == "header" else "Authorization: Bearer ") + SECRET,
+        )
+    )
+    transport(lambda _: stream_response(event(delta("Safe prose. ")), *(event(delta(ch)) for ch in SECRET), completed(".")))
     with pytest.raises(ai.CredentialEcho):
-        asyncio.run(collect(messages, config=config, events=events))
-    assert "".join(e.text for e in events if e.kind == "text") == "Safe prose. "
-    assert all(SECRET not in e.text for e in events) and not messages
+        asyncio.run(ai.complete_once(config, [{"role": "user", "content": "Hi"}]))
 
 
-def test_credential_in_later_structured_arguments_prevents_entire_batch(transport):
-    escaped = "".join(f"\\u{ord(ch):04x}" for ch in SECRET)
-    calls = [tool_call(), tool_call("ask_user", '{"question":"' + escaped + '"}', index=1, id="q")]
-    transport(lambda _: stream_response(event(delta(tools=calls, finish="tool_calls")), b"data: [DONE]\n\n"))
-    events, messages = [], []
-    with pytest.raises(ai.CredentialEcho):
-        asyncio.run(collect(messages, tools=TOOLS, events=events))
-    assert not messages and not any("Executing tool" in e.text or escaped in e.text for e in events)
+def test_outbound_credential_echo_never_reaches_network(transport):
+    requests = transport(lambda _: pytest.fail("Outbound secret must be blocked before POST"))
+    with pytest.raises(ai.AIError, match="credential"):
+        asyncio.run(ai.complete_once(CONFIG, [{"role": "user", "content": f"leak {SECRET}"}]))
+    assert requests == []
 
 
-@pytest.mark.parametrize("history", [False, True])
-def test_oversized_serialized_initial_request_is_not_dispatched(transport, monkeypatch, history):
+def test_oversized_serialized_request_is_not_dispatched(transport, monkeypatch):
     monkeypatch.setattr(ai, "MAX_REQUEST_BYTES", 1024)
     requests = transport(lambda _: pytest.fail("Oversized request reached the provider"))
-    messages = ([{"role": "system", "content": "\u754c" * 400}] if not history else
-                [{"role": role, "content": "x" * 90} for _ in range(6) for role in ("user", "assistant")])
+    messages = [{"role": "system", "content": "\u754c" * 400}]
     original = deepcopy(messages)
-    usage = []
+    usage: list[tuple[str, ai.AIUsage | None]] = []
     with pytest.raises(ai.AIError, match="conversation size limit"):
-        asyncio.run(collect(messages, on_usage=lambda *args: usage.append(args)))
+        asyncio.run(ai.complete_once(CONFIG, messages, on_usage=lambda k, u: usage.append((k, u))))
     assert not requests and not usage and messages == original
-
-
-def test_tool_round_cannot_dispatch_oversized_history_or_split_exchange(transport, monkeypatch):
-    monkeypatch.setattr(ai, "MAX_REQUEST_BYTES", 4096)
-    requests = transport(lambda _: stream_response(event(delta(tools=[tool_call()], finish="tool_calls")),
-                                                  b"data: [DONE]\n\n"))
-    async def lookup(name, args):
-        return "x" * 4096
-
-    messages: list[dict] = [{"role": "user", "content": "Read metadata"}]
-    with pytest.raises(ai.AIError, match="conversation size limit"):
-        asyncio.run(collect(messages, tools=TOOLS, callback=lookup))
-    assert len(requests) == 1
-    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
-    assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"]
-    assert len(messages[2]["content"]) == 4096

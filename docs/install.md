@@ -55,6 +55,12 @@ The manual `datapug upgrade` command updates the copy you launched, not the dbt 
 
 To open a dbt project actually named `upgrade`, use `datapug ./upgrade`.
 
+## Optional OMP agent runtime
+
+DataPug installs as a pure-Python wheel with no mandatory Node, Bun, or Docker dependency. Native SQL, IntelliSense, dbt runs, and stateless OpenAI-compatible AI utilities (inline completion, page metadata, Document Project descriptions, evidence explanation, and Dreams) work without installing any extra binary.
+
+To enable interactive OMP-backed AI chat and multi-file overlay authoring, install the `omp` CLI (Protocol v2) and verify it under **Settings → AI: Runtime & Sandbox → Check runtime**. DataPug resolves `omp` in order: `DATAPUG_OMP_BIN`, your configured path in Settings, then `PATH`. DataPug never downloads or auto-installs `omp`; if `omp` is absent or lags behind after `datapug upgrade`, OMP chat degrades gracefully with an actionable status notice while all editor, database, dbt, and stateless utility features continue working.
+
 ## Connect a source
 
 A new workspace is blank and disconnected. Press **Ctrl+O**, choose a source, and enter:

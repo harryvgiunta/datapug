@@ -91,7 +91,7 @@ async def test_project_delete_chooses_python_model_without_replacing_open_page(t
         else:
             await choose_action(app, pilot, "dbt-project-actions")
             await choose_project_item(app, pilot, "dbt-delete-model")
-        picker = app.screen.query_one("#dbt-models", OptionList)
+        picker = app.screen.query_one("#dbt-delete-files", OptionList)
         picker.highlighted = picker.get_option_index(path)
         picker.focus()
         await pilot.press("enter")

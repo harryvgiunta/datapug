@@ -3,17 +3,23 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from datapug.ai.dbt_run_fix import RunFailureItem, RunFixRequest, is_failed_node_status
+from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
 from datapug.dbt_profiles import route_fingerprint
-from datapug.dbt_run import DBT_STARTUP_MESSAGES, DbtNodeResult, DbtNodeUpdate, DbtRun
+from datapug.dbt_run import (
+    DBT_STARTUP_MESSAGES,
+    DbtNodeResult,
+    DbtNodeUpdate,
+    DbtRun,
+    read_run_artifact_details,
+)
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
 
 if TYPE_CHECKING:
@@ -26,6 +32,8 @@ class _Actions:
     current: Callable[[], bool]
     rerun: Callable[[], None]
     evidence: dict[str, DbtNodeResult]
+    nodes: dict[str, DbtNodeResult] = field(default_factory=dict)
+    error_detail: str = ""
 
 
 class WorkspaceRuns:
@@ -201,6 +209,8 @@ class WorkspaceRuns:
                 if current():
                     actions.evidence.update((n.unique_id, n) for n in result.nodes
                                             if n.evidence is not None and n.unique_id in record.nodes)
+                    actions.nodes.update((n.unique_id, n) for n in result.nodes if n.unique_id in record.nodes)
+                    actions.error_detail = result.error_detail
                     app.dreams.dbt(receipt, plan, result)
                     app.dbt_authoring.invalidate()
             except asyncio.CancelledError:
@@ -404,6 +414,54 @@ class WorkspaceRuns:
     def can_investigate(self, run_id: str, node_id: str) -> bool:
         action = self._actions.get(run_id)
         return bool(action and node_id in action.evidence and action.current())
+
+    def test_query_sql(self, run_id: str, node_id: str) -> str:
+        """Return the compiled/executed SQL query for a test node if verified for this run."""
+        record = self.run_record(run_id)
+        if record is None or record.kind != "dbt" or node_id not in record.nodes:
+            return ""
+        action = self._actions.get(run_id)
+        if action and action.current():
+            if (node_res := action.nodes.get(node_id)) is not None:
+                if node_res.compiled_sql:
+                    return node_res.compiled_sql
+                if node_res.evidence is not None and node_res.evidence.sql:
+                    return node_res.evidence.sql
+            if (ev_res := action.evidence.get(node_id)) is not None and ev_res.evidence is not None and ev_res.evidence.sql:
+                return ev_res.evidence.sql
+        if record.invocation_id:
+            sql, _ = read_run_artifact_details(record.project, record.artifact_dir, record.invocation_id, node_id)
+            if sql:
+                return sql
+        return ""
+
+    def node_error_detail(self, run_id: str, node_id: str) -> str:
+        """Return the richest safe error detail available for one node in this run."""
+        record = self.run_record(run_id)
+        if record is None:
+            return ""
+        node = record.nodes.get(node_id)
+        if node is None:
+            return ""
+        action = self._actions.get(run_id)
+        if action and action.current():
+            if (node_res := action.nodes.get(node_id)) is not None and node_res.error_detail:
+                return node_res.error_detail
+        if record.kind == "dbt" and record.invocation_id:
+            _, detail = read_run_artifact_details(record.project, record.artifact_dir, record.invocation_id, node_id)
+            if detail:
+                return detail
+        return node.reason
+
+    def run_error_detail(self, run_id: str) -> str:
+        """Return run-level error detail (raw exception if live, else recorded messages)."""
+        record = self.run_record(run_id)
+        if record is None:
+            return ""
+        action = self._actions.get(run_id)
+        if action and action.current() and action.error_detail:
+            return action.error_detail
+        return "\n".join(m for m in record.messages if m not in DBT_STARTUP_MESSAGES)
 
     def run_record(self, run_id: str) -> RunRecord | None:
         return next((r for r in self.records if r.id == run_id and self._here(r)), None)

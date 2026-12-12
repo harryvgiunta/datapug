@@ -1,19 +1,17 @@
 """Bounded inline SQL proposals through the configured AI transport, never tools."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 import re
 
 from datapug.sql import SchemaContext, format_parameters, relation_parts
 from .catalog import index_metadata
-from .client import AIConfig, AIError, UsageCallback, credential_values, reject_credentials, run_turn
+from .client import AIConfig, AIError, UsageCallback, complete_once, credential_values, reject_credentials
 from .sql_guidance import SQL_ALIAS_GUIDANCE
 
-MAX_INSERT_CHARS = 2048
-MAX_RESPONSE_CHARS = 8192
+MAX_INSERT_CHARS = 16_384
+MAX_RESPONSE_CHARS = 131_072
 MAX_SUGGESTIONS = 3
 MAX_REQUEST_BYTES = 48_000
 
@@ -210,26 +208,16 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
             guide += "\n" + request.repo_style_note
     messages = [{"role": "system", "content": guide},
                 {"role": "user", "content": _bounded_packet(packet)}]
-    bounded = replace(config, max_attempts=1, max_tool_rounds=1, max_tool_calls=1,
-                      timeout=min(config.timeout, 15.0))
-
-    async def no_tools(name, arguments):
-        raise AIError("SQL completion cannot invoke tools.")
-
-    answer = []
-    size = 0
-    try:
-        async with asyncio.timeout(bounded.timeout):
-            async with aclosing(run_turn(bounded, messages, [], no_tools, on_usage=on_usage)) as events:
-                async for event in events:
-                    if event.kind == "text":
-                        size += len(event.text)
-                        if size > MAX_RESPONSE_CHARS:
-                            raise AIError("The SQL completion response was too large; nothing was inserted.")
-                        answer.append(event.text)
-    except TimeoutError:
-        raise AIError("SQL completion timed out; nothing was inserted.") from None
-    suggestions = _decode("".join(answer))
+    answer = await complete_once(
+        config,
+        messages,
+        max_response_chars=MAX_RESPONSE_CHARS,
+        timeout=45.0,
+        on_usage=on_usage,
+        oversized_message="The SQL completion response was too large; nothing was inserted.",
+        timeout_message="SQL completion timed out; nothing was inserted.",
+    )
+    suggestions = _decode(answer)
     secrets = credential_values(config)
     for item in suggestions:
         reject_credentials((item.insert, item.detail), secrets)
