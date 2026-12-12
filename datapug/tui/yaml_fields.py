@@ -1,130 +1,202 @@
-"""Inline controls for one field of the YAML draft. The owner applies edits."""
+"""An editor positioned over the active spreadsheet cell, never a second form."""
 from __future__ import annotations
 
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Vertical
+from textual.coordinate import Coordinate
 from textual.message import Message
-from textual.widgets import Button, Input, Select, Static, TextArea
+from textual.suggester import SuggestFromList
+from textual.widgets import Input, OptionList, Select, Static, TextArea
+
+from datapug.yaml_test_cells import TEST_NAMES
 
 from .editing import DraftTextArea
+from .yaml_sheet import YamlSheet
 
-
-_KINDS = ("text", "integer", "number", "boolean", "null", "mapping", "list")
-_NO_VALUE = {"null", "mapping", "list"}
+_KINDS = [('Text', 'text'), ('Whole number', 'integer'), ('Decimal', 'number'),
+          ('True / false', 'boolean'), ('Blank', 'null'), ('Group', 'mapping'), ('Items', 'list')]
+_NO_VALUE = {'null', 'mapping', 'list'}
 
 
 class YamlFields(Vertical):
-    """A live, nonmodal editor. Only begin/close change the editing session."""
-
     class Submitted(Message):
-        """The owner should validate and apply the current values."""
+        def __init__(self, move: int = 0) -> None:
+            super().__init__()
+            self.move = move
 
     class Cancelled(Message):
-        """The owner should discard the current edit."""
+        pass
 
     BINDINGS = [
-        Binding("ctrl+s", "apply", "Apply", show=False, priority=True),
-        Binding("enter", "submit_text", "Apply", show=False, priority=True),
-        Binding("shift+enter", "line_break", "Insert newline", show=False, priority=True),
-        Binding("escape", "cancel", "Cancel", show=False, priority=True),
-        Binding("tab", "move_field(1)", "Next field", show=False, priority=True),
-        Binding("shift+tab", "move_field(-1)", "Previous field", show=False, priority=True),
+        Binding('ctrl+s', 'apply', 'Save cell', show=False, priority=True),
+        Binding('enter', 'submit_text', 'Enter', show=False, priority=True),
+        Binding('shift+enter', 'line_break', 'Line break', show=False, priority=True),
+        Binding('escape', 'cancel', 'Cancel', show=False, priority=True),
+        Binding('tab', 'move_field(1)', 'Next cell', show=False, priority=True),
+        Binding('shift+tab', 'move_field(-1)', 'Previous cell', show=False, priority=True),
+        Binding('ctrl+space', 'choices', 'Choices', show=False, priority=True),
+        Binding('up', 'choice(-1)', 'Previous choice', show=False, priority=True),
+        Binding('down', 'choice(1)', 'Next choice', show=False, priority=True),
     ]
     DEFAULT_CSS = """
     YamlFields {
-        display: none; height: auto;
-        .field-inputs { height: auto; }
-        #yaml-key { width: 2fr; margin-right: 1; }
-        #yaml-kind { width: 11; margin-right: 1; }
-        #yaml-value { width: 3fr; height: 1; }
-        #yaml-table-details { height: 3; }
-        .field-actions { height: 1; }
-        Button { width: auto; min-width: 6; margin-right: 1; }
-        #yaml-error { display: none; height: auto; max-height: 3; overflow-y: auto; color: $text-warning; }
+        display: none; position: absolute; layer: edit; height: auto; background: $panel;
+        Input, TextArea { width: 100%; height: 1; margin: 0; padding: 0 1;
+                          background: $panel-lighten-1; color: $text; border: none; }
+        Input:focus, TextArea:focus { border: none; background: $primary 26%; }
+        #yaml-kind { width: 100%; height: 1; }
+        #yaml-choices { height: auto; max-height: 5; border: none; padding: 0; }
+        #yaml-error { height: auto; max-height: 3; overflow-y: auto; padding: 0 1; color: $text-warning; }
     }
     """
 
-    def __init__(self, **kwargs) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, sheet: YamlSheet) -> None:
+        super().__init__(id='yaml-fields')
+        self.sheet = sheet
         self._initial: tuple[str | None, str, str] | None = None
-        self._test = False
+        self._coordinate = Coordinate(0, 0)
+        self._part = ''
+        self._resource: str | None = None
+        self._table = False
+        self._adding = False
+        self._choices: tuple[str, ...] = ()
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="field-inputs"):
-            self._name_input = Input(placeholder="Field name", id="yaml-key", compact=True)
-            self._kind_input = Select([(kind.title(), kind) for kind in _KINDS], value="text",
-                                      allow_blank=False, id="yaml-kind", compact=True)
-            self._scalar = DraftTextArea(placeholder="Value", tab_behavior="focus", compact=True,
-                                         tooltip="Enter applies; Shift+Enter inserts a line break", id="yaml-value")
-            yield self._name_input
-            yield self._kind_input
-            yield self._scalar
-        self._details_label = Static("Optional table details (YAML mapping)", markup=False)
-        self._details = DraftTextArea(placeholder="{identifier: raw_orders, columns: [{name: id, data_type: bigint}]}",
-                                      tab_behavior="focus", compact=True, id="yaml-table-details",
-                                      tooltip="Enter inserts a line break; Ctrl+S adds the table; Escape cancels")
-        yield self._details_label
+        self._name_input = Input(id='yaml-key', compact=True, select_on_focus=False)
+        self._scalar = DraftTextArea(tab_behavior='focus', compact=True, id='yaml-value')
+        self._details = DraftTextArea(placeholder='Physical name or identifier=…; description=…',
+                                      tab_behavior='focus', compact=True, id='yaml-table-details')
+        self._kind_input = Select(_KINDS, value='text', allow_blank=False, compact=True, id='yaml-kind')
+        self._options = OptionList(id='yaml-choices', compact=True, markup=False)
+        self._error = Static(id='yaml-error', markup=False)
+        yield self._name_input
+        yield self._scalar
         yield self._details
-        with Horizontal(classes="field-actions"):
-            yield Button("Apply", id="yaml-apply", variant="primary", compact=True)
-            yield Button("Cancel", id="yaml-cancel", compact=True)
-        yield Static(id="yaml-error", markup=False)
+        yield self._kind_input
+        yield self._options
+        yield self._error
+
+    def on_mount(self) -> None:
+        self.screen.screen_layout_refresh_signal.subscribe(self, self._place)
+        self.watch(self.sheet, 'scroll_x', self._place)
+        self.watch(self.sheet, 'scroll_y', self._place)
+
+    def _place(self, *_args) -> None:
+        if not self.display or not isinstance(self.parent, Vertical) or self._initial is None:
+            return
+        cell = self.sheet.cell_box(self._coordinate)
+        area = self.sheet.scrollable_content_region
+        if not cell.width or not area.width:
+            return
+        extra = 3 if self._error.display else len(self._choices) if self._options.display else 0
+        width = min(area.width, max(cell.width, 36 if self._error.display or self._part == 'details' else 12))
+        x = max(area.x, min(cell.x, area.right - width))
+        y = max(area.y + 1, min(cell.y, area.bottom - 1))
+        above = y + extra >= area.bottom and y - extra > area.y
+        self._options.styles.dock = 'top' if above else 'bottom'
+        self._error.styles.dock = 'top' if above else 'bottom'
+        if above:
+            y -= extra
+        self.styles.width = width
+        lines = self._scalar.document.line_count if self._part == 'value' else 1
+        self.styles.height = min(4, lines) + extra
+        self.styles.offset = x - self.parent.content_region.x, y - self.parent.content_region.y
 
     def begin(self, *, key: str | None, kind: str, value: str, part: str,
-              has_children: bool, adding: bool, resource: str | None = None) -> None:
-        """Show a field and route the very next keystroke to the requested control."""
-        self._initial = (key, kind, "" if kind in _NO_VALUE else value)
-        self._test = resource == "Test"
-        self._name_input.placeholder = "Test name" if self._test else "Field name"
-        self._name_input.value = key if key is not None else ""
-        self._name_input.display = key is not None
+              has_children: bool, adding: bool, resource: str | None = None,
+              seed: str | None = None) -> None:
+        self._initial = (key, kind, '' if kind in _NO_VALUE else value)
+        self._adding = adding
+        self._resource = resource
+        self._table = adding and resource == 'Table'
+        self._name_input.suggester = SuggestFromList(TEST_NAMES, case_sensitive=False) if resource == 'Test' else None
+        self._name_input.placeholder = 'Test name' if resource == 'Test' else 'Setting'
+        self._name_input.value = key or ''
         self._kind_input.expanded = False
         self._kind_input.value = kind
-        self._kind_input.display = resource is None
         self._kind_input.disabled = has_children or resource is not None
-        self._scalar.placeholder = "Options (optional)" if self._test else f"{resource} name" if resource else "Value"
-        self._details.display = self._details_label.display = adding and resource == "Table"
-        self._details.load_text("")
         self._scalar.load_text(self._initial[2])
-        self._scalar.display = kind not in _NO_VALUE
-        self._resize_scalar()
-        self.query_one("#yaml-apply", Button).label = (f"Add {resource}" if resource else "Add") if adding else "Apply"
-        self.show_error("")
+        self._details.load_text('')
+        self._error.display = False
         self.display = True
-        self.focus_part(part)
+        self.focus_part(part, seed=seed)
 
-    def focus_part(self, part: str) -> None:
-        """Refocus a displayed field without reloading or committing its draft."""
+    def focus_part(self, part: str, *, seed: str | None = None) -> None:
         if self._initial is None:
             return
-
-        if part == "value" and self._scalar.display:
-            target = self._scalar
-            self._scalar.select_all()
-        elif part == "kind" and not self._kind_input.disabled:
-            target = self._kind_input
-        elif self._name_input.display:
-            target = self._name_input
-            self._name_input.select_all()
-        elif not self._kind_input.disabled:
-            target = self._kind_input
+        key, _, _ = self._initial
+        test = self._resource == 'Test'
+        if part == 'key' and key is None:
+            part = 'value'
+        if part == 'value' and self._kind_input.value in _NO_VALUE:
+            if seed is not None:
+                self._kind_input.value = 'text'
+            else:
+                part = 'kind'
+        self._part = part
+        self._options.display = False
+        self._name_input.display = part == 'key'
+        self._scalar.display = part == 'value'
+        self._details.display = part == 'details'
+        self._kind_input.display = part == 'kind'
+        column = self.sheet.cursor_column
+        if test:
+            column = 2 if part == 'key' else 3
+        elif not self.sheet.tests:
+            column = 1 if part == 'key' else 2
+        elif self._adding and self._resource == 'Column':
+            column = 1
+        self._coordinate = Coordinate(self.sheet.cursor_row, column)
+        self.sheet.move_cursor(column=column)
+        self._choices = ()
+        if test and part == 'key':
+            self._choices = TEST_NAMES
+        elif part == 'value' and self._kind_input.value == 'boolean':
+            self._choices = ('true', 'false')
+        elif part == 'value' and key in ('+materialized', 'materialized'):
+            self._choices = ('view', 'table', 'incremental', 'ephemeral', 'materialized_view')
+        if self._choices:
+            self._options.set_options(self._choices)
+            self._options.styles.height = len(self._choices)
+            self._options.highlighted = None
+            self._options.display = seed is None
+        self._place()
+        if part == 'kind':
+            self._kind_input.focus()
+            self._kind_input.expanded = True
+        elif part == 'key':
+            self.screen.set_focus(self._name_input, scroll_visible=False)
+            if seed is None:
+                self._name_input.select_all()
+            else:
+                self._name_input.value = seed
+                self._name_input.cursor_position = len(seed)
         else:
-            target = self.query_one("#yaml-cancel", Button)
-        self.screen.set_focus(target)
+            name = self._name_input.value.lower().replace('_', ' ')
+            self._scalar.placeholder = ('paid, void' if test and name == 'accepted values' else
+                                        'customers.id' if test and name == 'relationships' else
+                                        'Optional details' if test else f'{self._resource} name' if self._resource else 'Value')
+            target = self._details if part == 'details' else self._scalar
+            self.screen.set_focus(target, scroll_visible=False)
+            if seed is None:
+                target.select_all()
+            else:
+                target.load_text(seed)
+                target.move_cursor(target.document.end)
 
     def values(self) -> tuple[str | None, str, str]:
         if self._initial is None:
-            return None, "text", ""
+            return None, 'text', ''
         key = None if self._initial[0] is None else self._name_input.value
         kind = self._kind_input.value
-        assert isinstance(kind, str)  # The Select has no blank option.
-        return key, kind, "" if kind in _NO_VALUE else self._scalar.text
+        assert isinstance(kind, str)
+        return key, kind, '' if kind in _NO_VALUE else self._scalar.text
 
     @property
     def table_details(self) -> str:
-        return self._details.text if self._details.display else ""
+        return self._details.text if self._table else ''
 
     @property
     def dirty(self) -> bool:
@@ -135,78 +207,106 @@ class YamlFields(Vertical):
         if self._initial is not None:
             self._initial = None
             self._kind_input.expanded = False
-            self._kind_input.value = "text"
-            self._kind_input.disabled = False
-            self._name_input.value = ""
-            self._scalar.load_text("")
-            self._details.load_text("")
-            self.show_error("")
+            self._name_input.value = ''
+            self._scalar.load_text('')
+            self._details.load_text('')
 
     def show_error(self, message: str) -> None:
-        error = self.query_one("#yaml-error", Static)
-        error.update(message)
-        error.display = bool(message)
+        self._options.display = False
+        self._error.update(message)
+        self._error.display = bool(message)
+        self._place()
 
-    @on(Select.Changed, "#yaml-kind")
+    @on(Select.Changed, '#yaml-kind')
     def _kind_changed(self, event: Select.Changed) -> None:
         event.stop()
-        # Another begin() may already have superseded the queued change.
-        self._scalar.display = self._kind_input.value not in _NO_VALUE
+        if self._initial and self._part == 'kind' and event.value == self._kind_input.value:
+            if event.value not in _NO_VALUE:
+                self.focus_part('value')
 
-    @on(TextArea.Changed, "#yaml-value")
-    def _resize_scalar(self) -> None:
-        self._scalar.styles.height = min(4, self._scalar.document.line_count)
+    @on(Input.Changed, '#yaml-key')
+    def _typing_name(self) -> None:
+        if self._initial and self._part == 'key' and self._name_input.value != self._initial[0]:
+            self._options.display = False
 
-    def check_consume_key(self, key: str, character: str | None = None) -> bool:
-        # Keep sheet shortcuts out of the whole edit row, including its buttons.
-        return key in {"a", "c", "t", "f", "delete", "enter", "shift+enter", "ctrl+s", "escape"}
+    @on(TextArea.Changed)
+    def _resize_scalar(self, event: TextArea.Changed) -> None:
+        event.text_area.styles.height = min(4, event.text_area.document.line_count)
+        if self._initial and self._part == 'value' and self._scalar.text != self._initial[2]:
+            self._options.display = False
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "submit_text":
-            # Preserve native Enter on the type menu and both buttons.
-            return self.screen.focused in (self._name_input, self._scalar)
-        if action == "line_break":
-            return self.screen.focused is self._scalar
-        if action == "cancel" and self._kind_input.expanded:
-            return False  # Escape dismisses the type menu first.
+        if self._kind_input.expanded:
+            return False
+        if action == 'line_break':
+            return self._scalar.has_focus
+        if action == 'choice':
+            return self._options.display
+        if action == 'choices':
+            return bool(self._choices) or not self._kind_input.disabled
         return super().check_action(action, parameters)
 
-    def action_move_field(self, step: int) -> None:
-        if self._test:
-            self.focus_part("value" if self._name_input.has_focus else "key")
-            return
-        if self._details.display:
-            # The workspace suppresses pane traversal. Keep Tab inside this pending table.
-            fields = (self._scalar, self._details, self.query_one("#yaml-apply", Button),
-                      self.query_one("#yaml-cancel", Button))
-            for index, field in enumerate(fields):
-                if field.has_focus:
-                    fields[(index + step) % len(fields)].focus()
-                    return
-        if step > 0:
-            self.screen.focus_next()
+    def action_choices(self) -> None:
+        if self._choices:
+            self._options.display = not self._options.display
+            self._options.highlighted = None
         else:
-            self.screen.focus_previous()
+            self.focus_part('kind')
+
+    def action_choice(self, direction: int) -> None:
+        index = self._options.highlighted
+        self._options.highlighted = (index + direction) % len(self._choices) if index is not None else 0
+
+    @on(OptionList.OptionSelected, '#yaml-choices')
+    def _pick(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if self._options.display and event.option_index < len(self._choices):
+            self._choose(event.option_index)
+
+    def _choose(self, index: int) -> None:
+        choice = self._choices[index]
+        self._options.display = False
+        if self._part == 'key':
+            self._name_input.value = choice
+            if choice in ('Accepted values', 'Relationships'):
+                self.focus_part('value')
+                return
+        else:
+            self._scalar.load_text(choice)
+        self.action_apply()
+
+    def action_move_field(self, step: int) -> None:
+        if self._initial is None:
+            return
+        if self._part == 'key' and step > 0:
+            self.focus_part('value')
+        elif self._table and self._part == 'value' and step > 0:
+            self.focus_part('details')
+        elif self._part == 'details' and step < 0:
+            self.focus_part('value')
+        elif self._part == 'value' and step < 0 and self._initial[0] is not None:
+            self.focus_part('key')
+        else:
+            self.post_message(self.Submitted(step))
 
     def action_submit_text(self) -> None:
-        self.action_apply()
+        if self._options.display and self._options.highlighted is not None:
+            self._choose(self._options.highlighted)
+        elif self._part == 'key' and self._resource == 'Test' and not self._scalar.text and (
+            self._name_input.value.casefold().replace('_', ' ') in ('accepted values', 'relationships')
+        ):
+            self.focus_part('value')
+        elif self._part == 'key' and self._adding and self._resource != 'Test':
+            self.focus_part('value')
+        else:
+            self.action_apply()
 
     def action_line_break(self) -> None:
-        self._scalar.replace("\n", *self._scalar.selection, maintain_selection_offset=False)
-
-    @on(Button.Pressed, "#yaml-apply")
-    def _apply_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        self.action_apply()
+        self._scalar.replace('\n', *self._scalar.selection, maintain_selection_offset=False)
 
     def action_apply(self) -> None:
         if self._initial is not None:
             self.post_message(self.Submitted())
-
-    @on(Button.Pressed, "#yaml-cancel")
-    def _cancel_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        self.action_cancel()
 
     def action_cancel(self) -> None:
         if self._initial is not None:

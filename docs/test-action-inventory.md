@@ -181,9 +181,9 @@ Keys below are defaults, not global promises. A comma within a key expression se
 | [GuidePageName](../datapug/tui/setup_guide.py#L57) | `escape` → `cancel` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
 | [ExampleProject](../datapug/tui/setup_guide.py#L94) | `down,right` → `app.focus_next`; `up,left` → `app.focus_previous`; `escape` → `cancel` | [test_example_picker_cancels_without_changing_workspace](../tests/test_setup_guide_tui.py#L253) |
 | [SetupGuide](../datapug/tui/setup_guide.py#L134) | `down,right` → `app.focus_next`; `up,left` → `app.focus_previous`; `escape` → `skip`; `ctrl+q` → `exit_app` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
-| [YamlFields](../datapug/tui/yaml_fields.py#L27) | `ctrl+s` → `apply`; `enter` → `submit_text`; `shift+enter` → `line_break`; `escape` → `cancel`; `tab` → `move_field(1)`; `shift+tab` → `move_field(-1)` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L402) |
-| [YamlForm](../datapug/tui/yaml_form.py) | `a` → `add_field`; `t` → `add_test`; `c` → `add_child`; `f` → `switch_sheet`; `delete` → `remove_field`; `y` → `confirm_remove`; `escape` → `keep_field` | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
-| [YamlSheet](../datapug/tui/yaml_sheet.py) | `tab` / `shift+tab` → next / previous cell | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
+| [YamlFields](../datapug/tui/yaml_fields.py) | Enter/Ctrl+S commit, Shift+Enter line break, Escape cancel, Tab and Shift+Tab navigate, Ctrl+Space choices | [Edit a cell](../tests/test_dbt_workspace.py#L402) |
+| [YamlForm](../datapug/tui/yaml_form.py) | Insert adds a row, Alt+C adds a child, Alt+T switches sheets, Delete requests removal, Y confirms, Escape keeps; Ctrl+C/V copy and paste, Ctrl+Z/Y undo and redo | [Review model and column tests](../tests/test_dbt_workspace.py#L206) |
+| [YamlSheet](../datapug/tui/yaml_sheet.py) | Arrows / Tab / Shift+Tab move, Enter or F2 edits, typing replaces | [Review model and column tests](../tests/test_dbt_workspace.py#L206) |
 
 ## Other keyboard and mouse routes
 
@@ -297,8 +297,8 @@ The following catalog groups control constructors by owning widget. Identifiers 
 | [GuidePageName](../datapug/tui/setup_guide.py#L56) | **Input:** `guide-name-input`; **Button:** `guide-name-save`, `guide-name-cancel` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
 | [ExampleProject](../datapug/tui/setup_guide.py#L90) | **Button:** `example-back`, `example-postgres`, `example-sqlite`; **Checkbox:** `example-dbt` | [test_example_picker_cancels_without_changing_workspace](../tests/test_setup_guide_tui.py#L253) |
 | [SetupGuide](../datapug/tui/setup_guide.py#L131) | **Button:** `guide-exit`, `guide-back`, `guide-next`, `guide-skip`, `f'guide-{action}'`; **Switch:** `guide-dbt-enable` | [test_real_source_settings_and_dbt_project_survive_finish](../tests/test_setup_guide_tui.py#L70) |
-| [YamlFields](../datapug/tui/yaml_fields.py#L18) | **DraftTextArea:** `yaml-table-details`, `yaml-value`; **Input:** `yaml-key`; **Select:** `yaml-kind`; **Button:** `yaml-apply`, `yaml-cancel` | [test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace](../tests/test_dbt_workspace.py#L402) |
-| [YamlForm](../datapug/tui/yaml_form.py) | **YamlSheet:** `yaml-sheet`; **Button:** `yaml-add`, `yaml-add-child`, `yaml-remove`, `yaml-switch`, `yaml-confirm`, `yaml-keep` | [test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard](../tests/test_dbt_workspace.py#L206) |
+| [YamlFields](../datapug/tui/yaml_fields.py) | In-cell name, value, table details and choice list | [Edit settings](../tests/test_dbt_workspace.py#L402) |
+| [YamlForm](../datapug/tui/yaml_form.py) | Settings and test sheets, switch, row removal confirmation | [Review and edit tests by keyboard](../tests/test_dbt_workspace.py#L206) |
 
 ## CLI
 

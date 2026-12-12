@@ -33,13 +33,12 @@ Pending [assistant edits](ai.md#ask-about-a-page) appear inline on the raw file.
 
 ## Edit YAML and add tests
 
-In **dbt → Files**, expand **tests** and choose **Add new test**. Select a model and press **Enter** to open its row in the **Tests** sheet, even in shared YAML. If the model has no properties file, DataPug opens a draft beside the model. Stay on the model row or move to a column and press **T** to add a test.
+Choose **Sheet** or press **Alt+Y** in a `.yml` or `.yaml` file. Use the arrows or **Tab** to move. Type to replace a cell, or use **Enter**, **F2** or a double-click to edit. **Enter** commits, **Esc** cancels, and **Ctrl+Z** undoes a change. **Delete**, then **Y**, removes the selected row.
 
-Open a `.yml` or `.yaml` file in **dbt → Files** and press **Alt+Y** to switch between **Raw** and **Form**. Use the arrow keys or **Tab** and **Shift+Tab** to move between cells. **Enter** edits a cell and applies the change; **Esc** cancels.
-
-- **Tests:** Model properties open with one row per declared test. A dash under **Column** means a model-level test; a dash under **Test** means none is declared. Press **T**, type `not_null` or another test name, and press **Enter**. For a configured test, **Tab** from its name to **Options** and enter a mapping such as `{arguments: {values: [paid, void]}}`. **C** adds a column to the selected model. **Delete** requests removal of just the test; **Y** confirms.
-- **Fields:** Press **F** to switch between tests and all YAML fields. Files without testable resources open directly in Fields. **A** adds a field or list item. **Shift+Enter** inserts a line break in a value. Moving to another field or returning to Raw also applies valid edits.
-- **Source tables:** In Fields, select a source and press **C**, or select its `tables` list and press **A**. Type a table name and press **Enter**, or **Tab** to **Optional table details** and enter a mapping for fields such as `identifier`, `description`, `columns`, or `config`. **Ctrl+S** or **Add Table** accepts the entry as one undoable change. The name clears for the next table in that source; **Esc** discards a pending row. On a table, **C** adds a named column.
+- **Project settings:** `dbt_project.yml` shows folders, project values and model settings. Edit the **Value** column. Use **Insert** to add a sibling setting or another folder. **Tests** (**Alt+T**) opens the model picker here, not a list of project settings.
+- **Tests:** In **dbt → Files → tests → Add new test**, select a model. The sheet finds its row in shared properties or opens a draft beside the model. A dash means there is no column or test. Type a test into an empty cell, or press **Insert** for another test. Choose **Not null**, **Unique**, **Accepted values** or **Relationships** with the arrows, or type a custom test name. For details use **Tab** and enter values like `paid, void` or `customers.id`. **Alt+C** adds a column. **Alt+T** switches between tests and fields.
+- **Source tables:** Select a source and press **Alt+C** to add a table. Type its name and press **Enter**, or **Tab** to enter a physical name or `identifier=raw_orders; description=Orders` first. **Esc** ends repeated entry. Select a table and use **Alt+C** to add columns.
+- **Paste:** Copy a column of values from a spreadsheet and paste into **Value**, or paste **Test** and **Details** together. A block must fit existing rows. If a value is invalid, none of the block is applied.
 
 Switching views without editing doesn't change the YAML. Incomplete YAML, anchors, aliases, custom tags, and other constructs the form can't preserve stay in raw text. Private `profiles.yml` files and generated directories are excluded from the explorer.
 

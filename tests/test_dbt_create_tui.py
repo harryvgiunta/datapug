@@ -173,7 +173,7 @@ async def test_add_test_targets_chosen_version_in_shared_yaml(tmp_path, parquet_
         sheet = app.query_one(YamlSheet)
         assert sheet.has_focus and sheet.tests and sheet.current_field == ("models", 1, "versions", 1)
         assert app.editor.text == original
-        await pilot.press("down", "t", *"not_null", "enter")
+        await pilot.press("down", "insert", *"not_null", "enter")
         assert sheet.test_path == ("models", 1, "versions", 1, "columns", 0, "tests", 1)
         await select(tree, pilot, ("file", "models/active.sql"))
         assert props.read_text() == original.replace("[unique]", "[unique, not_null]")
@@ -202,7 +202,7 @@ async def test_add_test_cancel_and_stale_choice_leave_no_draft_then_first_test_a
         await pilot.press("enter")
         sheet = app.query_one(YamlSheet)
         assert sheet.has_focus and sheet.tests and not props.exists()
-        await pilot.press("t", *"non_empty", "enter")
+        await pilot.press(*"non_empty", "enter")
         await select(tree, pilot, ("file", "models/orders.sql"))
         model, = yaml.safe_load(props.read_text())["models"]
         assert model["name"] == "orders" and model["data_tests"] == ["non_empty"]

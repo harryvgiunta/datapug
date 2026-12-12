@@ -180,7 +180,7 @@ class DocumentView(Horizontal):
     def __init__(self) -> None:
         self._views = {name: Button(label, name=name, id=f"view-{name}", compact=True, tooltip=tooltip)
                        for name, label, tooltip in (("sql", "SQL", "Show native SQL"), ("dbt", "dbt", "Show dbt Jinja"),
-                                                    ("raw", "Raw", "Edit raw YAML"), ("form", "Form", "Edit YAML in a sheet"))}
+                                                    ("raw", "Raw", "Edit raw YAML"), ("form", "Sheet", "Edit settings and tests in cells"))}
         super().__init__(Static("View"), *self._views.values(), id="dbt-view-controls")
         self._active = ""
         self.sync("sql")

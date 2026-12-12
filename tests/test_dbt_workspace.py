@@ -221,8 +221,8 @@ def test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard(t
             assert sheet.has_focus and sheet.cursor_row == 1
             assert [[str(cell) for cell in sheet.get_row_at(i)] for i in range(sheet.row_count)] == [
                 ["other", "—", "existing", ""], ["orders", "—", "—", ""],
-                ["orders", "id", "unique", ""],
-                ["orders", "state", "accepted_values", "{arguments: {values: [paid, void]}}"],
+                ["orders", "id", "Unique", ""],
+                ["orders", "state", "Accepted values", "paid, void"],
                 ["orders", "notes", "—", ""],
             ]
             assert app.editor.text == original
@@ -230,29 +230,29 @@ def test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard(t
             assert sheet.has_focus and sheet.test_path == ("models", 1, "data_tests", 0)
             model_added = app.editor.text
             assert yaml.safe_load(model_added)["models"][1]["data_tests"] == ["non_empty"]
-            await pilot.press("down", "t", *"not_null", "enter")
+            await pilot.press("down", "insert", *"not_null", "enter")
             assert sheet.test_path == ("models", 1, "columns", 0, "tests", 1)
             assert app.editor.text == model_added.replace("[unique]", "[unique, not_null]")
-            await pilot.press("t", *"unique", "enter")
+            await pilot.press("insert", *"unique", "enter")
             assert app.query_one("#yaml-error").display and app.query_one("#yaml-key").has_focus
             await pilot.press("escape", "enter", *"another", "enter")
             assert app.editor.text == model_added.replace("[unique]", "[unique, another]")
-            await pilot.press("delete", "escape")
+            await pilot.press("up", "delete", "escape")
             assert "another" in app.editor.text
             await pilot.press("delete", "y")
             assert yaml.safe_load(app.editor.text)["models"][1]["columns"][0]["tests"] == ["unique"]
             await pilot.press("down", "tab", "enter")
             options = app.query_one("#yaml-value", TextArea)
-            assert options.has_focus and "[paid, void]" in options.text
-            options.load_text("arguments: {values: [returned]}")
-            await pilot.press("enter", "f")
+            assert options.has_focus and options.text == 'paid, void'
+            options.load_text('returned')
+            await pilot.press('enter', 'up', 'alt+t')
             assert not sheet.tests and sheet.has_focus
-            await pilot.press("f")
+            await pilot.press('alt+t')
             assert sheet.tests and sheet.test_path == ("models", 1, "columns", 1, "data_tests", 0)
             before = app.editor.text
             assert yaml.safe_load(before)["models"][1]["columns"][1]["data_tests"] == [
                 {"accepted_values": {"arguments": {"values": ["returned"]}}}]
-            await pilot.press("c", *"sku", "enter", "t", *"unique", "enter")
+            await pilot.press('down', 'alt+c', *'sku', 'enter', 'insert', *'unique', 'enter')
             after = yaml.safe_load(app.editor.text)
             assert after["models"][0] == {"name": "other", "tests": ["existing"]}
             assert after["models"][1]["columns"][-1] == {"name": "sku", "data_tests": ["unique"]}
@@ -292,7 +292,7 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             tables = ("sources", 0, "tables")
             sheet.select_path(tables)
             await pilot.pause()
-            await pilot.click("#yaml-add")
+            await pilot.press('insert')
             name = app.query_one("#yaml-value", TextArea)
             details = app.query_one("#yaml-table-details", TextArea)
             assert name.has_focus
@@ -300,13 +300,16 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             assert name.has_focus and not name.text and sheet.current_path == tables
             await pilot.press(*"returns: US", "tab")
             assert details.has_focus
-            details.load_text("description: Refunds\nidentifier: raw_returns\n"
-                              "columns: [{name: id, data_type: bigint, data_tests: [unique]}]\n"
-                              "config: {tags: [daily]}\ndata_tests: [non_empty]")
+            details.load_text('description=Refunds; identifier=raw_returns')
             await pilot.press("ctrl+s")
             assert name.has_focus and not name.text and not details.text and sheet.current_path == tables
-            await pilot.press(*"discard_me", "escape")
+            await pilot.press(*'discard_me', 'escape')
             assert sheet.has_focus and sheet.current_path == tables
+            sheet.select_path((*tables, 2))
+            await pilot.press('alt+c', 'i', 'd', 'enter', 'alt+t')
+            assert sheet.tests and sheet.current_field == (*tables, 2, 'columns', 0)
+            await pilot.press(*'unique', 'enter')
+            assert sheet.has_focus and sheet.test_path == (*tables, 2, 'columns', 0, 'data_tests', 0)
             await choose_action(app, pilot, "dbt-close-file")
             assert_empty_editor(app)
             edited = next(p["document"] for p in app.session.workspace["pages"] if p["id"] == page)
@@ -314,11 +317,9 @@ def test_yaml_form_adds_a_table_to_the_draft_without_clobbering_external_edits(t
             assert source_entry["name"] == "pending"
             assert source_entry["tables"] == [
                 {"name": "orders"},
-                {"name": "customers"},
-                {"name": "returns: US", "description": "Refunds", "identifier": "raw_returns",
-                 "columns": [{"name": "id", "data_type": "bigint", "data_tests": ["unique"]}],
-                 "config": {"tags": ["daily"]}, "data_tests": ["non_empty"]},
-            ]
+                {'name': 'customers'},
+                {'name': 'returns: US', 'description': 'Refunds', 'identifier': 'raw_returns',
+                 'columns': [{'name': 'id', 'data_tests': ['unique']}]}]
             assert "# Catalog" in edited and "# keep this" in edited
 
             # An incomplete YAML file outside model-paths still opens for repair in RAW.
@@ -345,23 +346,23 @@ def test_table_draft_requires_explicit_add_and_undo_restores_missing_tables(tmp_
             sheet = app.query_one(YamlSheet)
             source = ("sources", 1)
             sheet.select_path(source)
-            await pilot.press("c", *"events", "tab")
+            await pilot.press('alt+c', *'events', 'tab')
             name = app.query_one("#yaml-value", TextArea)
             details = app.query_one("#yaml-table-details", TextArea)
             assert details.has_focus
-            await pilot.press(*"config: [", "ctrl+s")
-            assert app.query_one("#yaml-error").display and details.text == "config: ["
+            await pilot.press(*'identifier=', 'ctrl+s')
+            assert app.query_one('#yaml-error').display and details.text == 'identifier='
             await choose_action(app, pilot, "yaml-toggle")
             assert app.query_one("#yaml-form").is_on_screen and name.text == "events"
-            assert details.has_focus and details.text == "config: ["
-            details.load_text("identifier: incoming_events")
+            assert details.has_focus and details.text == 'identifier='
+            details.load_text('incoming_events')
             await choose_action(app, pilot, "dbt-close-file")  # A valid draft isn't confirmation, either.
             assert app.query_one("#yaml-form").is_on_screen and details.has_focus
-            assert details.text == "identifier: incoming_events" and app.editor.text == original
+            assert details.text == 'incoming_events' and app.editor.text == original
             await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.1)
             assert file.read_bytes() == original.encode()
 
-            await pilot.click("#yaml-apply")
+            await pilot.press('enter')
             assert sheet.current_path == (*source, "tables") and name.has_focus
             assert yaml.safe_load(app.editor.text)["sources"] == [
                 {"name": "elsewhere", "tables": [{"name": "events"}]},
@@ -386,9 +387,9 @@ def test_adding_a_column_to_a_legacy_text_table_preserves_its_name_and_undo(tmp_
             sheet = app.query_one(YamlSheet)
             table = ("sources", 0, "tables", 1)
             sheet.select_path(table)
-            await pilot.press("c", *"ignored", "escape")
+            await pilot.press('alt+c', *'ignored', 'escape')
             assert app.editor.text == original  # Opening or cancelling must not convert anything.
-            await pilot.press("c", *"order_id", "enter")
+            await pilot.press('alt+c', *'order_id', 'enter')
             assert sheet.has_focus and sheet.current_path == (*table, "columns", 0)
             assert yaml.safe_load(app.editor.text)["sources"][0]["tables"] == [
                 "staging", {"name": "orders", "columns": [{"name": "order_id"}]}]
@@ -419,20 +420,21 @@ def test_yaml_names_and_values_edit_on_click_without_leaving_the_workspace(tmp_p
                 y = region.y + sheet.cursor_row + 1 - sheet.scroll_offset.y
                 x = next(x for x in range(region.x, region.right)
                          if app.screen.get_style_at(x, y).meta.get("column") == column)
-                await pilot.click(offset=(x, y))
+                await pilot.click(offset=(x, y), times=2)
 
             sheet.select_path(("sources", 0))
             await pilot.pause()
-            assert [str(cell) for cell in sheet.get_row_at(sheet.cursor_row)][1:3] == ["name", "landing"]
+            assert [str(cell) for cell in sheet.get_row_at(sheet.cursor_row)][1:] == ['Name', 'landing']
             await click_cell(1)
             key = app.query_one("#yaml-key", Input)
             assert app.screen is workspace_screen and key.has_focus and key.value == "name"
             await pilot.press("a", "l", "i", "a", "s")
-            await click_cell(2)
+            await pilot.press('tab')
             value = app.query_one("#yaml-value", TextArea)
             assert value.has_focus and value.text == "landing" and key.value == "alias"
             await pilot.press("r", "a", "w", "enter")
-            assert sheet.current_field == ("sources", 0, "alias")
+            await pilot.press('up')
+            assert sheet.current_field == ('sources', 0, 'alias')
             await click_cell(2)
             await pilot.press("s", "r", "c")
             await choose_action(app, pilot, "yaml-toggle")  # No Apply click or dialog to dismiss.

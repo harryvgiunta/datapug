@@ -8,14 +8,17 @@ from pathlib import Path
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
-from textual.geometry import Size
+from textual.coordinate import Coordinate
+from textual.geometry import Region, Size
 from textual.widgets import DataTable
 
 from datapug.yaml_form import YamlFormDocument, YamlPath
+from datapug.yaml_test_cells import display_test
+
+from .yaml_settings import settings_rows
 
 
 _CONFIG_FILES = {"dbt_project", "profiles", "packages", "dependencies", "package-lock", "selectors"}
-_CONTAINERS = {"mapping", "list"}
 
 
 def _preview(value: str) -> str:
@@ -26,37 +29,7 @@ def _preview(value: str) -> str:
 class _Row:
     path: YamlPath  # Selected item; never inferred from a label or row number.
     field: YamlPath  # Inline name on an item row, or the test's owning model/column.
-    cells: tuple[str, str, str, str]
-
-
-def _fields(doc: YamlFormDocument, filename: str) -> Iterator[_Row]:
-    def visit(path: YamlPath, section: str) -> Iterator[_Row]:
-        children = doc.children(path)
-        field = path
-        if path and isinstance(path[-1], int) and doc.kind(path) == "mapping":
-            # Show the identifying scalar on the item row, not twice.
-            name = (*path, "name")
-            if name in children and doc.kind(name) not in _CONTAINERS:
-                field = name
-            else:
-                field = next((p for p in children if doc.kind(p) not in _CONTAINERS), path)
-        key = field[-1] if field else filename
-        label = f"#{key + 1}" if isinstance(key, int) else _preview(key) or '""'
-        kind = doc.kind(field)
-        if kind in _CONTAINERS:
-            noun = "field" if kind == "mapping" else "item"
-            value = f"{len(children)} {noun}{'' if len(children) == 1 else 's'}"
-        else:
-            value = _preview(doc.value(field)) or '""'
-        yield _Row(path, field, (section, label, value, kind))
-        if path:
-            group = value if field != path else label
-            section = f"{section}.{group}" if section else group
-        for child in children:
-            if child != field:
-                yield from visit(child, section)
-
-    yield from visit((), "")
+    cells: tuple[str, ...]
 
 
 def _tests(doc: YamlFormDocument) -> Iterator[_Row]:
@@ -74,11 +47,12 @@ def _tests(doc: YamlFormDocument) -> Iterator[_Row]:
             if group[-1] not in {"tests", "data_tests"}:
                 continue
             if doc.kind(group) not in {"list", "null"}:
-                yield _Row(group, owner, (model, column, "Check list", "Edit in Fields"))
+                yield _Row(group, owner, (model, column, 'Custom rule', 'Edit in Fields'))
                 found = True
             for test in doc.children(group) if doc.kind(group) == "list" else ():
-                name, options = doc.test_values(test) or ("Check test", "Edit in Fields")
-                yield _Row(test, owner, (model, column, _preview(name), _preview(options)))
+                raw = doc.test_values(test)
+                name, options = display_test(*raw) if raw is not None else ('Custom rule', 'See settings')
+                yield _Row(test, owner, (model, column, name, options))
                 found = True
         if not found:
             yield _Row(owner, owner, (model, column, "—", ""))
@@ -104,8 +78,14 @@ class YamlSheet(DataTable[Text]):
     BINDINGS = [Binding("tab", "step(1)", "Next cell", show=False),
                 Binding("shift+tab", "step(-1)", "Previous cell", show=False)]
 
+    DEFAULT_CSS = """
+    YamlSheet { height: 1fr; scrollbar-size: 1 1; }
+    YamlSheet > .datatable--header { background: $primary 16%; color: $text; text-style: bold; }
+    YamlSheet > .datatable--cursor { background: $primary; color: auto; text-style: bold; }
+    """
+
     def __init__(self) -> None:
-        super().__init__(id="yaml-sheet", zebra_stripes=True, cursor_type="cell")
+        super().__init__(id="yaml-sheet", zebra_stripes=True, cursor_type="cell", show_row_labels=True)
         self.properties = False
         self.has_tests_sheet = False
         self.tests = False
@@ -124,6 +104,21 @@ class YamlSheet(DataTable[Text]):
     def test_path(self) -> YamlPath | None:
         path = self.current_path
         return path if self.tests and path != self.current_field and path and isinstance(path[-1], int) else None
+
+    def row_paths(self, index: int) -> tuple[YamlPath, YamlPath]:
+        row = self._entries[index]
+        return row.path, row.field
+
+    def cell_box(self, coordinate: Coordinate) -> Region:
+        """Viewport-relative box, accounting for row numbers and both scrollbars."""
+        box = self._get_cell_region(coordinate)
+        return box.translate(self.content_region.offset - self.scroll_offset)
+
+    @property
+    def cell_value(self) -> str:
+        if not self._entries:
+            return ''
+        return self._entries[self.cursor_row].cells[self.cursor_column]
 
     def select_path(self, path: YamlPath, column: int = 2) -> None:
         while path and path not in self._positions:
@@ -146,24 +141,30 @@ class YamlSheet(DataTable[Text]):
         if doc is None:
             return
         if not self.tests:
-            self._entries = list(_fields(doc, filename))
-        labels = ("Model", "Column", "Test", "Options") if self.tests else ("Section", "Field", "Value", "Type")
+            self._entries = [_Row(*row) for row in settings_rows(doc, filename)]
+        labels = ('Model', 'Column', 'Test', 'Details') if self.tests else ('Section', 'Setting', 'Value')
         for title, width in zip(labels, self._widths(self.size.width)):
             self.add_column(title, width=width)
         for index, row in enumerate(self._entries):
             self._positions[row.path] = index
             self._positions.setdefault(row.field, index)
-            self.add_row(*(Text(cell, style="dim" if cell == "—" else "", no_wrap=True, overflow="ellipsis")
-                           for cell in row.cells))
+            cells = (Text(_preview(cell), style='dim' if cell == '—' else '', no_wrap=True, overflow='ellipsis')
+                     for cell in row.cells)
+            self.add_row(*cells, label=Text(str(index + 1), style='dim'))
         self.select_path(selection, column)
 
-    def _widths(self, width: int) -> tuple[int, int, int, int]:
-        # Keep names and tests in view even with the explorer and assistant open.
-        space = max(40, width - 8 * self.cell_padding - 2)
-        first = min(30, space // 4)
-        second = min(28, space // 4)
-        last = max(8, space - first - second - min(36, space // 3)) if self.tests else 7
-        return first, second, space - first - second - last, last
+    def _widths(self, width: int) -> tuple[int, ...]:
+        # Keep value cells usable in a narrow split. Scroll only at very small widths.
+        count = 4 if self.tests else 3
+        space = max(count * 8, width - 2 * (count + 1) * self.cell_padding - len(str(len(self._entries))) - 1)
+        if self.tests:
+            model = min(29, space // 4)
+            column = min(28, space // 4)
+            test = min(26, (space - model - column) // 2)
+            return model, column, test, space - model - column - test
+        section = min(34, space // 3)
+        setting = min(27, space // 3)
+        return section, setting, space - section - setting
 
     def on_resize(self, event: events.Resize) -> None:
         if not self.columns:
@@ -177,13 +178,14 @@ class YamlSheet(DataTable[Text]):
         self.refresh()
 
     def on_click(self, event: events.Click) -> None:
-        # DataTable normally needs a second click on a newly highlighted cell.
+        # A click selects the cell; a second click edits it. Typing replaces it directly.
         meta = event.style.meta
         row, column = meta.get("row", -1), meta.get("column", -1)
         if event.button == 1 and 0 <= row < self.row_count and 0 <= column < len(self.columns):
             event.prevent_default()
             self.move_cursor(row=row, column=column, animate=False)
-            self.action_select_cursor()
+            if event.chain == 2:
+                self.action_select_cursor()
 
     def action_step(self, direction: int) -> None:
         count = len(self.columns)

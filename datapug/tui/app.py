@@ -4450,6 +4450,28 @@ class DataPugApp(App):
         self._sync_yaml_view()
         self._focus_editor()
 
+    @on(YamlForm.PickModel)
+    def _pick_sheet_model(self) -> None:
+        if self._yaml_form_page is not None and self._can_edit_yaml():
+            self.action_new_dbt_file(test=True)
+
+    @on(YamlForm.History)
+    def _sheet_history(self, event: YamlForm.History) -> None:
+        form = self.query_one(YamlForm)
+        if (not self._can_edit_yaml() or self._yaml_form_page != self._document_identity
+                or not form.sheet.has_focus or form.text != self.editor.text):
+            return
+        if event.redo:
+            self.editor.action_redo()
+        else:
+            self.editor.action_undo()
+        if form.text != self.editor.text:
+            try:
+                form.refresh_document(self.editor.text)
+            except YamlFormError as exc:
+                self.focus_raw_editor()
+                self._set_status(str(exc))
+
     def _apply_yaml_form(self, before: str, after: str) -> bool:
         # The raw editor owns undo, Pages and revision-checked autosave in both modes.
         if not self._can_edit_yaml() or self._yaml_form_page != self._document_identity or self.editor.text != before:
@@ -6215,7 +6237,7 @@ class DataPugApp(App):
         return path
 
     def action_new_dbt_file(self, *, model: bool = False, folder: ArtifactFolder | None = None,
-                            initial_body: str = "") -> None:
+                            initial_body: str = "", test: bool = False) -> None:
         if not self._dbt_action_allowed("Create dbt file") or not self._finish_yaml_edit():
             return
         if not (home := self.session.dbt_project_dir):
@@ -6263,7 +6285,7 @@ class DataPugApp(App):
             self.push_screen(DbtCreateScreen(self, home, model=model, folder=folder, initial_body=initial_body), created)
         elif model or (folder is not None and folder.kind == "model"):
             self.push_screen(DbtNewModelScreen(home, folder), choose)
-        elif folder is not None and folder.kind == "test":
+        elif test or (folder is not None and folder.kind == "test"):
             paths = tuple(sorted(self.query_one(DbtExplorer).model_paths, key=str.casefold))
             self.push_screen(DbtModelScreen(paths, test_folder=folder), test_selected)
         else:
