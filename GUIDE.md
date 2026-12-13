@@ -49,7 +49,7 @@ Run `datapug` without a directory in an interactive terminal. After the opening 
    To apply it to an existing installation, open **Settings → Theme → DataPug Dark**.
    A previously saved theme stays selected. For the same typeface, choose
    [Geist Mono](https://github.com/vercel/geist-font/releases) in your terminal emulator’s font settings.
-   Pages, drafts, history, and dbt configuration belong to the selected source.
+   Pages, drafts, history, and the selected dbt target belong to the source. Workspaces can [share one dbt project's settings](docs/dbt-projects.md#choose-the-dbt-profile-target-and-runtime).
 3. **dbt:** Leave it off, link a folder containing `dbt_project.yml`, or [create an empty project](docs/dbt-projects.md#create-an-empty-project). A connection is optional.
 4. **Controls:** Practice shortcuts or open the full key list.
 5. **AI and privacy:** Skip this step or choose a provider. Opening the step does not contact a provider or grant it permission to read data.

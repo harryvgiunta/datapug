@@ -568,7 +568,7 @@ class SettingsScreen(ModalScreen[None]):
             existing = [
                 Row("Open & Save Project Home", self.session.dbt_project_dir or "not configured", "dbt"),
                 Row("Path to dbt Profiles", options.profiles_path or "dbt profile discovery", "dbt", "dbt-profiles-path"),
-                Row("Workspace Default Target Override", options.override or "use profile default", "dbt", "dbt-target-override"),
+                Row("dbt target for this workspace", options.override or "follow dbt default", "dbt", "dbt-target-override"),
                 Row("dbt Runtime Override", self.session.dbt_runtime_path or "auto-detect dbt Core", "dbt", "dbt-runtime-path"),
                 Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
                     "dbt", "dbt-sources-path"),

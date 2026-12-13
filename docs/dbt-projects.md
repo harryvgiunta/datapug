@@ -8,9 +8,11 @@ Open a checkout or create an empty project, choose where dbt runs, and review pr
 
 1. From the project directory or any subdirectory, run `datapug .`. If you run DataPug from its own source checkout, use `uv run datapug <project-directory>` instead.
 2. DataPug finds the nearest `dbt_project.yml`, opens **dbt → Files**, and restores that project's workspace and drafts. It does not connect a native SQL source or run dbt at startup.
-3. [Open a model](dbt-files.md#open-or-create-a-model) to start editing. A native connection is optional. SQLite projects preview queries and models on their dbt target. For PostgreSQL, choose **Source → Link / open PostgreSQL…** to open a saved development connection. Its workspace restores its own drafts; the project-only draft stays where it was. Neither runs.
+3. [Open a model](dbt-files.md#open-or-create-a-model) to start editing. A native connection is optional. SQLite projects preview queries and models on their dbt target. For PostgreSQL, choose **Source → Link / open PostgreSQL…** or press **Ctrl+Enter** on a query. Choose a saved connection or **Connect using this dbt target…**. Review the server, login, SSL mode, schema and password source before connecting. The SQL workspace restores its own drafts; the project-only draft stays where it was. Neither runs.
 
-**Starting in a data-source workspace instead?** In **Settings → Workspace Settings**, turn on **Enable dbt**. Choose **Open & Save Project Home**, enter the directory containing `dbt_project.yml`, and save. **Project Home** in the dbt explorer reopens these settings. Turning dbt off hides its tools and stops project-file autosave without removing drafts from **Pages**.
+For a profile connection, DataPug remembers the named output and public connection details. It doesn't copy the password to the keyring. On reconnect, review the profile again. A changed database, server, user, schema or SSL mode requires opening a new workspace. Simple literal and standalone `env_var()` fields are supported. For missing or unsupported passwords, enter a session password in the masked field. For unsupported routing or authentication options, use a separately configured connection. DataPug won't evaluate project Jinja or silently drop role, search path or certificate requirements to log in.
+
+**Starting in a data-source workspace instead?** Leave dbt off for standalone SQL. To link a project, turn on **Settings → Workspace Settings → Enable dbt**. Choose **Open & Save Project Home**, select **Reuse a saved project…** or enter the directory containing `dbt_project.yml`, and save. **Project Home** in the dbt explorer reopens these settings. Turning dbt off hides its tools and stops project-file autosave without removing drafts from **Pages**.
 
 ## Create an empty project
 
@@ -24,17 +26,33 @@ If no AI provider is active, enter the provider details and choose **Save & use*
 
 ## Choose the dbt profile, target, and runtime
 
-Open **dbt → Project Home**. These settings apply to dbt, not to **Run SQL** on the native connection.
+Open **dbt → Project Home**. Workspaces using the same checkout share the profiles path, runtime and default sources YAML. The target, native connection, drafts, history and whether dbt is enabled stay separate. If older workspaces have conflicting project paths or runtimes, review and save the shared choice in **Project Home** before linking them.
 
 | Setting | What to choose |
 | --- | --- |
-| **Path to dbt Profiles** | A private `profiles.yml` or its directory. If blank, DataPug looks in `DBT_PROFILES_DIR`, the project directory, then `~/.dbt`. |
-| **Workspace Default Target Override** | Leave blank for the `target:` in the profile named by `dbt_project.yml`. If the default is templated, select a literal output. **Check Setup** shows the resolved `profiles.yml` path, available outputs, and whether the dbt PostgreSQL route matches your native connection (including any unset `env_var()` names). **Run dbt debug…** tests the profile and runtime through a guarded confirmation dialog. |
+| **Path to dbt Profiles** | A private `profiles.yml` or its directory. If blank, DataPug looks in `DBT_ENGINE_PROFILES_DIR`, `DBT_PROFILES_DIR`, the project directory, then `~/.dbt`. |
+| **Workspace dbt target** | Choose an output or leave blank to follow `DBT_ENGINE_TARGET`, then `DBT_TARGET`, then the `target:` of the profile named by `dbt_project.yml`. If the default can't be resolved, select a literal output. **Check Setup** shows the resolved path, available outputs and whether the PostgreSQL route matches your native connection. **Run dbt debug…** tests the profile and runtime through a confirmation dialog. |
 | **dbt Runtime Override** | A dbt executable or the directory of a Python environment containing dbt. Use an absolute or project-relative path. An invalid override is an error; DataPug does not silently use another runtime. |
 
 With no runtime override, DataPug tries the project's `.venv` or `venv`, the active virtualenv or Conda environment, `PATH`, then bundled dbt Core. The SQLite example selects `uv:dbt-sqlite` for its isolated adapter; you can specify your own dbt-sqlite environment instead.
 
 Set credentials and routing variables **before starting DataPug**, or use your private `profiles.yml`. Reviewed dbt commands inherit DataPug's process environment; they do not source activation scripts or load `.env` files from the project or a parent directory. For PostgreSQL targets, native failure investigation and materialization comparison verify literal or standalone non-secret `env_var()` routing fields without evaluating arbitrary Jinja or reading passwords.
+
+### Create a profile from PostgreSQL
+
+In **Project Home** on a PostgreSQL workspace, choose **Create profile / add output from this PostgreSQL connection…**. Review the target, build schema, threads and **name** of the password environment variable. Set that variable privately before starting DataPug. The OS keyring password is never exported. The build schema can differ from your native SQL schema.
+
+DataPug creates a standard `profiles.yml` under its private data directory, outside the project. It shows the exact path before saving. For standalone dbt, use `--profiles-dir` with the containing directory. Adding another output keeps the first default. DataPug won't replace existing targets, modify a hand-edited profile or rewrite `~/.dbt/profiles.yml`.
+
+### Switch environments
+
+Press **Alt+E**, click **dbt target** above Output, or enter `\dbt-target`. Highlight an output, then choose:
+
+- **Enter** to switch dbt only. **Ctrl+Enter** still queries the same native PostgreSQL connection. **Follow dbt default** clears the workspace selection.
+- **Switch dbt and SQL workspace…** to pair this target with a saved PostgreSQL workspace or connect from the output. DataPug remembers each pairing and preselects it next time. Opening a different workspace restores that workspace's drafts, not the current editor text.
+- **Use once in Run selection…** to [preview and run a selection](dbt-runs.md#run-a-selection) on the highlighted output without changing either default. Check the destination before previewing. Rerun uses the reviewed output again.
+
+**Esc** cancels. Switching alone never runs a draft or starts a build. A production SQL workspace can stay dbt-free even if you use the same checkout for dev and staging.
 
 ## Run terminal commands and project tasks
 

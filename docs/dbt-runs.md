@@ -71,6 +71,8 @@ Completed, failed, and cancelled runs keep their classified output across restar
 
 ## Run a selection
 
+To use a different output for just this selection, press **Alt+E**, highlight the output, then choose **Use once in Run selection…**. The selection form shows that destination. Your workspace target and native SQL connection don't change.
+
 1. On a fresh checkout with package dependencies, choose **dbt → Files → Actions → Install dbt Packages (deps)**. Review the package directory before dbt downloads or replaces dependencies. This doesn't require a database profile.
 2. Choose **Run → Run dbt selection…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
 3. For state selection or deferral, supply a separate state directory containing `manifest.json`. Deferral uses that same manifest. A selector such as `source_status:fresher+` also needs the previous state's `sources.json` and current freshness results for the reviewed target; preview does not produce them.

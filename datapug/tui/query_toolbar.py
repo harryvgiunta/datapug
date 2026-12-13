@@ -15,6 +15,7 @@ from textual.widgets._select import SelectOverlay
 from textual.widgets.option_list import Option
 
 from datapug.dbt_run import MODEL_RUN_SCOPES, DbtModelCommand
+from datapug.keybindings import key_label
 
 from .query_activity import QueryRunButton
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from .app import DataPugApp
 
 
+DBT_TARGET_BINDING = Binding("alt+e", "dbt_target", "Switch dbt target", show=False, id="app_dbt_target")
 _PG_TRANSACTION = {
     TransactionStatus.IDLE: "TX idle", TransactionStatus.INTRANS: "TX open",
     TransactionStatus.INERROR: "TX FAILED", TransactionStatus.ACTIVE: "TX active",
@@ -107,13 +109,15 @@ def execution_destinations(app: DataPugApp) -> None:
                        else "Checking profile…")
         content = Content.assemble(
             ("PROTECTED BLOCKED · " if blocked else "", "bold $text-warning"),
-            "dbt target · ", "SQLite · " if target and target.adapter == "sqlite" else "",
+            "dbt target ▾ · ", "SQLite · " if target and target.adapter == "sqlite" else "",
             (f"{command} · " if command else "", "bold"), (destination, "$text"),
         )
+        shortcut = key_label(session.keybindings.get("app_dbt_target", DBT_TARGET_BINDING.key))
+        tooltip = Content(f"{content.plain}\nClick or press {shortcut} to switch dbt target")
         for strip in (dbt, app.query_one("#compact-dbt-target", Static)):
             strip.update(content)
             strip.set_class(blocked, "guarded-destination")
-            strip.tooltip = content
+            strip.tooltip = tooltip
 
 
 class WorkspaceSelectOverlay(SelectOverlay):

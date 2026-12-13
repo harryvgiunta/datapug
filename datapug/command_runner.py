@@ -591,8 +591,9 @@ def build_command_env(
             overrides["DBT_PROFILES_DIR"] = str(p.parent if p.is_file() else p)
         except OSError:
             overrides["DBT_PROFILES_DIR"] = profiles_dir.strip()
+        overrides["DBT_ENGINE_PROFILES_DIR"] = overrides["DBT_PROFILES_DIR"]
     if dbt_target and dbt_target.strip():
-        overrides["DBT_TARGET"] = dbt_target.strip()
+        overrides["DBT_ENGINE_TARGET"] = overrides["DBT_TARGET"] = dbt_target.strip()
     return overrides
 
 
@@ -775,7 +776,17 @@ def apply_dbt_runtime_to_spec(
         if is_bare_dbt:
             if ctx.runtime_error:
                 raise CommandRunnerError(ctx.runtime_error)
+            # A task may override only one spelling. Guard and launch the same
+            # destination for both older Core and DBT_ENGINE_* aware versions.
+            for name in ("TARGET", "PROFILES_DIR", "PROFILE", "PROJECT_DIR"):
+                engine, legacy = "DBT_ENGINE_" + name, "DBT_" + name
+                for env in (spec.env_overrides or {}, merged_overrides, os.environ):
+                    value = _env_lookup(env, engine)[0] or _env_lookup(env, legacy)[0]
+                    if value:
+                        merged_overrides[engine] = merged_overrides[legacy] = value
+                        break
             if guard is not None:
+                merged_overrides["PYTHON_DOTENV_DISABLED"] = "1"
                 target = _terminal_dbt_target(spec, ctx, merged_overrides)
                 try:
                     guard(target)

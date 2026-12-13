@@ -322,6 +322,7 @@ Tabs Tab:disabled {
     text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted;
 }
 #dbt-destination.guarded-destination { background: $warning 12%; }
+#dbt-destination:hover, #compact-dbt-target:hover { background: $boost; text-style: underline; }
 #alias-origin {
     display: none;
     width: auto;

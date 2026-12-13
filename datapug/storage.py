@@ -888,18 +888,43 @@ def _ai_usage(value: object) -> None:
                 raise ValueError("inconsistent AI usage counts")
 
 
+def _dbt_projects(projects: object) -> None:
+    if not isinstance(projects, dict):
+        raise ValueError("invalid dbt projects")
+    for key, record in projects.items():
+        project = _record(record, {"home", "config", "links"}, "dbt project")
+        home = project["home"]
+        _text(home, "dbt project home", nonempty=True)
+        # Validate the stored identity without touching project files at startup.
+        if ("\x00" in home or not Path(home).is_absolute() or os.path.normpath(home) != home
+                or os.path.normcase(home) != key):
+            raise ValueError("invalid dbt project home")
+        # Links may exist before conflicting legacy settings have been resolved.
+        if project["config"] is not None:
+            config = _record(project["config"], {"profiles_path", "runtime_path", "sources_path"}, "dbt project config")
+            for name, value in config.items():
+                _text(value, f"dbt project {name}")
+        if not isinstance(project["links"], dict):
+            raise ValueError("invalid dbt project links")
+        for output, source in project["links"].items():
+            _text(source, "linked dbt workspace", nonempty=True)
+            if not isinstance(output, str) or not re.fullmatch(r"[0-9a-f]{64}", output) or source.startswith("dbt:"):
+                raise ValueError("invalid dbt project link")
+
+
 def _workspace_document(value: object) -> dict:
     if isinstance(value, dict):
         value = {"pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
-                 "protected_dbt_outputs": {}, **value}
+                 "protected_dbt_outputs": {}, "dbt_projects": {}, **value}
     document = _record(value, {
         "version", "document", "document_id", "cursor", "source", "dialect", "sources",
         "active_view", "function_draft", "chats", "history", "pages", "explorer_tab", "source_workspaces", "ai_usage",
-        "protected_dbt_outputs",
+        "protected_dbt_outputs", "dbt_projects",
     }, "workspace")
     if type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("unsupported workspace version (expected 1)")
     _ai_usage(document["ai_usage"])
+    _dbt_projects(document["dbt_projects"])
     protected = document["protected_dbt_outputs"]
     if not isinstance(protected, dict) or any(not re.fullmatch(r"[0-9a-f]{64}", key) or enabled is not True
                                               for key, enabled in protected.items()):
@@ -1006,6 +1031,13 @@ def _workspace_document(value: object) -> dict:
             if "linked_postgres" in workspace:
                 workspace_fields.add("linked_postgres")
                 _text(workspace["linked_postgres"], "linked PostgreSQL workspace")
+            if "dbt_postgres" in workspace:
+                workspace_fields.add("dbt_postgres")
+                if key.startswith("dbt:") or is_d1_key(key) or document["sources"].get(key, {}).get("kind") == "parquet":
+                    raise ValueError("dbt PostgreSQL reference requires a native PostgreSQL workspace")
+                reference = _record(workspace["dbt_postgres"], {"profiles_dir", "profile", "target"}, "dbt PostgreSQL reference")
+                for name, text in reference.items():
+                    _text(text, f"dbt PostgreSQL {name}", nonempty=True)
             if "dbt_preferences" in workspace:
                 workspace_fields.add("dbt_preferences")
                 prefs = workspace["dbt_preferences"]
@@ -1208,10 +1240,28 @@ def _merge_page(base, local, remote, label):
     return {**result, **text, "cursor": cursor}
 
 
+def _merge_dbt_project(base, local, remote, label):
+    # Paths form one reviewed choice. Links to distinct outputs are independent.
+    before = {"config": None, "links": {}} if base is _ABSENT else base
+    return {
+        "home": remote["home"],
+        "config": _choose(before["config"], local["config"], remote["config"], label),
+        "links": _merge_records(before["links"], local["links"], remote["links"], label),
+    }
+
+
 def _merge_state(base, local, remote, label):
     # Navigation is a bookmark, not a competing draft. The last change wins.
     before = {"function_draft": None, "dbt_project_dir": "", "dbt_profiles_path": "", "dbt_enabled": False,
               "dbt_target_override": "", "dbt_runtime_path": "", "dbt_sources_path": ""} if base is _ABSENT else base
+    # Don't apply a concurrent target or legacy path edit to a different checkout.
+    if local["dbt_project_dir"] != remote["dbt_project_dir"]:
+        for state in (local, remote):
+            if state["dbt_project_dir"] == before["dbt_project_dir"] and any(
+                state[name] != before[name] for name in ("dbt_target_override", "dbt_profiles_path",
+                                                        "dbt_runtime_path", "dbt_sources_path")
+            ):
+                raise _WorkspaceConflict(label)
     navigation = ("active_view", "document_id", "open_pages")
     def work(record):
         return {k: v for k, v in record.items() if k not in navigation}
@@ -1292,7 +1342,8 @@ def _merge_workspace(base, local, remote, recovered):
     result = dict(remote)
     result["pages"] = list(merged_pages.values())
     for field, combine in (("sources", None), ("chats", None), ("source_workspaces", _merge_state),
-                           ("ai_usage", _merge_counts), ("protected_dbt_outputs", None)):
+                           ("ai_usage", _merge_counts), ("protected_dbt_outputs", None),
+                           ("dbt_projects", _merge_dbt_project)):
         result[field] = _merge_records(base[field], local[field], remote[field], field, combine)
     result["history"] = _merge_history(base["history"], local["history"], remote["history"])
 
@@ -1361,7 +1412,7 @@ def _empty_workspace() -> dict:
         "source": "", "dialect": "", "sources": {}, "active_view": "workspace",
         "function_draft": None, "chats": {}, "history": [],
         "pages": [], "explorer_tab": "schema", "source_workspaces": {}, "ai_usage": {},
-        "protected_dbt_outputs": {},
+        "protected_dbt_outputs": {}, "dbt_projects": {},
     }
 
 

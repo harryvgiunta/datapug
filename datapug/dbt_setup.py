@@ -157,8 +157,8 @@ Use `dbt build` in one invocation: in-memory models do not persist across invoca
 
 From the project directory, replace `<profiles-directory>` with the private
 profiles directory. Set **Path to dbt Profiles** in **Workspace Settings** to
-that directory if it is not discovered automatically. Leave **Workspace Default
-Target Override** blank to use the profile default. Review the models and choose
+that directory if it is not discovered automatically. Leave **Workspace dbt
+target** blank to follow the dbt default. Review the models and choose
 a development target where creating or replacing the named model relations is
 safe. `debug` checks the connection; `parse` checks project structure; `build`
 creates models and runs tests.

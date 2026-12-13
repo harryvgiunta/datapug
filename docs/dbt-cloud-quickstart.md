@@ -13,13 +13,13 @@ A quick guide for analytics engineers moving from the dbt Cloud IDE to DataPug w
 | **Build / Run / Test** bottom bar | **Run** dropdown, **Runs** (**Alt+3**), or `\dbt-build` / `\dbt-run` / `\dbt-test` | Runs real `dbt` against your private `profiles.yml` target and streams per-node status in **Runs**. |
 | **Lineage** tab | **Alt+L** or **dbt → Lineage → Open Graph** | Interactive model + column lineage with multi-select, `dbt ls` execution preview, run/freshness badges, diff overlays, and direct build/test/exposure actions. |
 | **Git button** (Commit & Sync, Pull, Branch, Revert, Open PR) | **Alt+G** (or click the branch indicator in the footer) | Stage / **Stage All**, **Unstage All**, **Discard…** (tracked edits), **Commit**, **Fetch**, **Pull (`--ff-only`)**, **Push / Publish**, **Create PR…**, and **PR Checks** (when `gh` or `glab` is installed). |
-| **Environment credentials** (configured once in UI) | Two separate pieces: **Native PostgreSQL** (**Ctrl+O**) + private **`profiles.yml`** | Native PostgreSQL powers fast SQL queries, schema browsing, and failure-row inspection (stored in your OS keyring). `dbt build`/`run`/`test` use your private `profiles.yml`. DataPug keeps them separate so keyring secrets are never exported to subprocesses. |
+| **Environment credentials** | [Use an existing dbt target or create one from PostgreSQL](dbt-projects.md#choose-the-dbt-profile-target-and-runtime) | Native SQL and dbt can use different environments. **Alt+E** switches dbt only or opens a linked SQL workspace. Native keyring secrets are never exported to dbt. |
 | **Terminal / CLI bar** | **Terminal command…** (`\run-command`) | Stream non-interactive commands in **Runs**, or hand off to an interactive shell in the same terminal window and resume cleanly. |
 
 ## First 5 minutes on an existing PostgreSQL dbt project
 
 1. **Open your checkout:** From the repo directory, run `datapug .`. DataPug opens **dbt → Files** immediately without running SQL or dbt.
-2. **Connect PostgreSQL for queries & schema browsing:** Press **Ctrl+O**, choose **PostgreSQL**, enter your dev connection details, and check **Remember** to save the password in your OS keyring.
+2. **Connect PostgreSQL for queries & schema browsing:** Choose **Source → Link / open PostgreSQL… → Connect using this dbt target…** and review the login, or use a saved native connection. **Ctrl+O** adds an independent SQL connection.
 3. **Verify your dbt target:** Open **dbt → Project Home** and click **Check Setup**:
    - Confirm the discovered `profiles.yml` path, target name, and dbt runtime.
    - If your `profiles.yml` uses `{{ env_var('...') }}`, export those variables in your shell **before** launching DataPug (DataPug intentionally does not auto-load `.env` files). **Check Setup** lists any unset variable names.

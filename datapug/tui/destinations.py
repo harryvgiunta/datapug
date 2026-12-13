@@ -56,24 +56,35 @@ class SetupSourceScreen(DestinationScreen):
 
 
 class ProjectConnectionScreen(DestinationScreen):
-    def __init__(self, choices: list[tuple[str, str]], linked: str) -> None:
+    FROM_TARGET = "from-dbt-target"
+
+    def __init__(self, choices: list[tuple[str, str]], linked: str, target: DbtTarget | None) -> None:
         super().__init__()
         self.choices = choices
         self.linked = linked
+        self.target = target
 
     def compose(self) -> ComposeResult:
         with VerticalScroll():
-            yield Static("Open this project in a saved PostgreSQL workspace")
-            yield Static("Project-only drafts stay here. Opening the connection restores its own drafts and may "
-                         "request credentials. No draft will run.")
+            yield Static("Open this project in a PostgreSQL workspace")
+            if self.target:
+                yield Static(f"dbt: {self.target.destination}", markup=False)
+            yield Static("Opening a workspace restores its own drafts and enables dbt there. "
+                         "The selected target and SQL pairing will be remembered. No draft will run.")
             if self.choices:
-                yield Select([(Content(label), key) for label, key in self.choices], prompt="Choose a dev connection",
+                yield Select([(Content(label), key) for label, key in self.choices], prompt="Choose a saved connection",
                              value=self.linked if any(key == self.linked for _, key in self.choices) else Select.NULL,
                              id="project-postgres")
                 yield Button("Link & open connection", id="dest-open", variant="primary", compact=True)
-            else:
+            if self.target is not None and self.target.adapter == "postgres":
+                yield Button("Connect using this dbt target…", id="dest-from-target", compact=True)
+            elif not self.choices:
                 yield Static("No saved PostgreSQL connections. Use the source menu to add a PostgreSQL connection first.")
             yield Button("Cancel", id="dest-cancel", compact=True)
+
+    @on(Button.Pressed, "#dest-from-target")
+    def _from_target(self) -> None:
+        self.dismiss(self.FROM_TARGET)
 
     @on(Button.Pressed, "#dest-open")
     def _open(self) -> None:

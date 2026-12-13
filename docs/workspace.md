@@ -118,7 +118,7 @@ Formatting preserves literals, quoted names, comments and dbt Jinja, including o
 
 DataPug stores local state in `~/.datapug` unless you set `DATAPUG_DATA_DIR`. Startup does not import files or credentials from an older application.
 
-PostgreSQL passwords, D1 tokens and remembered AI keys and headers use the native OS keyring; JSON stores only credential references. **The data directory and its backups are sensitive plaintext**: they can contain preferences, cached catalog names, types, documentation, enum labels, drafts, functions, history and chats. [Reporting a bug](../CONTRIBUTING.md#reporting-a-bug) explains what you can share safely.
+Remembered PostgreSQL passwords, D1 tokens and AI keys and headers use the native OS keyring. PostgreSQL connections opened from a dbt output refer back to that profile instead of saving a password. [Managed profiles](dbt-projects.md#create-a-profile-from-postgresql) contain public routing fields and password environment variable names. **The data directory and its backups are sensitive plaintext**: they can contain preferences, cached catalog names, types, documentation, enum labels, drafts, functions, history and chats. [Reporting a bug](../CONTRIBUTING.md#reporting-a-bug) explains what you can share safely.
 
 `dbt-runs.json` stores bounded display history for each source workspace and project. It retains up to 30 runs per scope (120 overall), with up to 128 node rows and 32 classified messages per run and a 2,048-node limit across the journal. It does not store executable commands, model SQL, returned data, or private variable overrides.
 

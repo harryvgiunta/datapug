@@ -111,7 +111,8 @@ from .lineage_workspace import (FloatingHeader, LineageAIPromptScreen, LineageAc
                                 LineageEditorWindow, LineageWorkspace)
 from .dbt_maintenance import ProjectMaintenanceScreen
 from .dbt_setup import CreatedProject, DbtSetupScreen
-from .destinations import ProjectConnectionScreen, ProtectionScreen, SetupSourceScreen
+from .dbt_targets import ProjectTargets, reconnect_profile
+from .destinations import ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
 from .model_badges import WorkspaceModelBadges, collect_workspace_badges
@@ -128,12 +129,12 @@ from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStat
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .workspace_runs import WorkspaceRuns
 from .query_editor import QueryTextArea
-from .query_toolbar import (MODEL_COMMANDS, MODEL_MODES, PROJECT_MODES, RUN_LABELS, QueryActions, QueryToolbar,
+from .query_toolbar import (DBT_TARGET_BINDING, MODEL_COMMANDS, MODEL_MODES, PROJECT_MODES, RUN_LABELS, QueryActions, QueryToolbar,
                             RunActions, RunSplitButton, WorkspaceSelectOverlay, execution_destinations)
 from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .runs import RunsPanel
-from .session import ConnectionEditError, ExplainQueryError, RunOutcome, Session, project_bookmark
+from .session import ConnectionEditError, DbtProjectConfig, ExplainQueryError, RunOutcome, Session, project_bookmark
 from .settings import AIProviderScreen, CompletionKeyScreen, DefaultRowsScreen, SettingsScreen, binding_tooltip
 from .setup_guide import ExampleProject, GuidePageName, SetupGuide
 from .fn import FnEditor, FnExplorer
@@ -545,6 +546,7 @@ class DataPugApp(App):
         Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False, id="editor_preview_test_query"),
         Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action", priority=True, id="editor_run_selected"),
         Binding("alt+r", "run_choices", "Run choices", priority=True, show=False, id="editor_run_choices"),
+        DBT_TARGET_BINDING,
         Binding("shift+f5", "run(True)", "Read-only page", priority=True, id="editor_run_readonly"),
         Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True, id="editor_run_native"),
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False, id="editor_cancel_operation"),
@@ -2933,6 +2935,9 @@ class DataPugApp(App):
         if action == "preview_test_query":
             return (self._workspace_ready and not self.function_mode and not self._modal_open()
                     and self.focused is self.editor and bool(self._opened_singular_test()))
+        if action == "dbt_target":
+            return (self._workspace_ready and self.session.dbt_enabled and bool(self.session.dbt_project_dir)
+                    and not self.function_mode and not self._modal_open())
         if action == "run_choices":
             return (self._workspace_ready and not self._modal_open() and not self._lineage_owns_input()
                     and (self.editor.has_focus or self.query_one(QueryToolbar).has_focus_within)
@@ -3536,62 +3541,15 @@ class DataPugApp(App):
         if not self._modal_open() and not self.session.source_connected():
             self.reconnect_source(self.session.active_id, self._source_added)
 
+    @on(events.Click, "#dbt-destination, #compact-dbt-target")
+    def action_dbt_target(self) -> None:
+        if self._dbt_action_allowed("Switch dbt target") and self.session.dbt_project_dir:
+            self.palette.close()
+            ProjectTargets(self).choose()
+
     def action_project_connection(self) -> None:
-        session = self.session
-        origin, home = self._workspace_key, session.dbt_project_dir
-        if not self._project_link_available or not home or self._modal_open() or self.refuse_busy("Link connection"):
-            return
-        choices = session.project_postgres_choices()
-        linked = session.workspace["source_workspaces"].get(origin, {}).get("linked_postgres", "")
-
-        def choose(key: str | None) -> None:
-            if not key or not self._project_link_available or self._workspace_key != origin or session.dbt_project_dir != home:
-                return
-            current = session.project_postgres_choices()
-            if key not in current or current[key] != choices.get(key):
-                self._set_status("Connection choices changed. Choose the dev connection again.")
-                return
-            assigned = session.workspace["source_workspaces"].get(key, {}).get("dbt_project_dir")
-            if assigned and assigned != home:
-                self._set_status("This connection belongs to another project. Clone its workspace or choose another connection.")
-                return
-
-            def opened(source: DataSource | None) -> None:
-                if source is None:
-                    return
-                registered = session.sources.get(source.id) is source
-                if (self._closing or not self._project_link_available or self._workspace_key != origin
-                        or session.dbt_project_dir != home or session._source_identity(source) != key
-                        or self.refuse_busy("Link connection")):
-                    if not registered:
-                        release_source(source)
-                    self._set_status("The workspace or connection changed; project link not saved.")
-                    return
-                self._capture_workspace()
-                previous = session.workspace["source_workspaces"]
-                states = deepcopy(session.workspace["source_workspaces"])
-                states[origin]["linked_postgres"] = key
-                dest = states.setdefault(key, {"document_id": "", "function_draft": None, "active_view": "workspace"})
-                if not dest.get("dbt_project_dir"):
-                    for field in ("dbt_project_dir", "dbt_profiles_path", "dbt_target_override", "dbt_runtime_path"):
-                        dest[field] = states[origin].get(field, "")
-                dest["dbt_enabled"] = True
-                if not self.save_workspace(source_workspaces=states, **self._workspace_snapshot):
-                    session.stage_workspace(source_workspaces=previous)
-                    if not registered:
-                        release_source(source)
-                    return
-                if not registered:
-                    self._source_added(source, activate=False)
-                self.select_source(source.id)
-
-            source_id = current[key][1]
-            if session.source_connected(source_id):
-                opened(session.sources[source_id])
-            else:
-                self.reconnect_source(source_id, opened)
-
-        self.push_screen(ProjectConnectionScreen([(label, key) for key, (label, _) in choices.items()], linked), choose)
+        if self._project_link_available and self._dbt_action_allowed("Link connection"):
+            ProjectTargets(self).link(self._destination_target)
 
     def _edit_target_protection(self) -> None:
         if self._modal_open() or self.refuse_busy("Edit execution protection"):
@@ -3645,6 +3603,8 @@ class DataPugApp(App):
         if self.refuse_busy("Connect data source"):
             return
         self.palette.close()
+        if reconnect_profile(self, source_id, connected, prompt=prompt_for_credentials):
+            return
         missing_credentials = profile is not None and profile.get("credentials_missing")
         if profile is None or missing_credentials:
             self._set_status("Saved credentials are unavailable. Re-enter them to reconnect." if missing_credentials else
@@ -3822,7 +3782,8 @@ class DataPugApp(App):
             self._source_added(source, activate=False)
             use(source)
 
-        self.push_screen(AddSourceModal(self.session, profile=profile, fixed_target=True), connected)
+        if not reconnect_profile(self, source_id, connected, prompt=True):
+            self.push_screen(AddSourceModal(self.session, profile=profile, fixed_target=True), connected)
 
     def open_setup_action(self, action: str, refresh: Callable[[], None]) -> None:
         """Keep the current step underneath its normal source, project or settings form."""
@@ -4301,6 +4262,7 @@ class DataPugApp(App):
                 yield "pg-workload", "PostgreSQL workload and index evidence…", not session.busy, self.action_pg_workload
         if not session.dbt_enabled or not session.dbt_project_dir or self._dbt_home != session.dbt_project_dir:
             return
+        yield "dbt-target", "Switch dbt target…", not session.busy and not self.runs.busy, self.action_dbt_target
         yield "dbt-project-tools", "Project SQL tools: lint / review fixes…", not session.busy, self.action_dbt_project_tools
         if self.git_badge.display:
             yield "git-status", "Git Status…", True, self.action_git_status
@@ -4879,11 +4841,12 @@ class DataPugApp(App):
         self.push_screen(screen, closed)
 
     def _launch_dbt(self, prepare: Callable[[str], DbtRun], *, label: str,
-                    vars_override: str = "",
+                    vars_override: str = "", once: DbtTarget | None = None,
                     file_guard: Callable[[], bool] | None = None, expected: DbtRun | None = None) -> None:
         if self._dbt_action_allowed(label):
             self.palette.close()
-            self.runs.start(prepare, label=label, vars_override=vars_override, file_guard=file_guard, expected=expected)
+            self.runs.start(prepare, label=label, vars_override=vars_override, file_guard=file_guard,
+                            expected=expected, once=once)
 
     def action_cancel_dbt_run(self) -> None:
         if self.runs.can_cancel():
@@ -5268,7 +5231,7 @@ class DataPugApp(App):
             settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
             self._show_dbt_run(lambda _: prepare_dbt_run(home, "", "", settings, "debug", runtime_path=runtime))
 
-    def action_dbt_selection(self) -> None:
+    def action_dbt_selection(self, *, once: DbtTarget | None = None) -> None:
         if not self._dbt_action_allowed("Run dbt selection") or not (home := self.session.dbt_project_dir):
             return
         project_build = self._sqlite_project
@@ -5284,9 +5247,11 @@ class DataPugApp(App):
                     and self.session.source is source and not self._closing and
                     (settings, runtime) == (self.session.dbt_target_settings(home), self.session.dbt_runtime_path))
 
+        selection_settings = replace(settings, override=once.name) if once else settings
+
         def prepare(options: DbtRunOptions) -> DbtRun:
             return prepare_dbt_run(
-                home, "", "", settings, options.command, runtime_path=runtime,
+                home, "", "", selection_settings, options.command, runtime_path=runtime,
                 named_selector=options.selector, state_path=options.state_path, defer=options.defer,
                 vars_override=options.vars_override, select=options.select, exclude=options.exclude,
                 full_refresh=options.full_refresh, threads=options.threads, fail_fast=options.fail_fast,
@@ -5296,7 +5261,7 @@ class DataPugApp(App):
         def guard(run: DbtRun) -> None:
             if not current():
                 raise DbtError("The dbt workspace changed. Reopen the selection.")
-            if run.target != self._destination_target:
+            if run.target != (once or self._destination_target):
                 raise DbtError("The displayed dbt destination changed. Reopen the selection.")
             self.session.check_dbt_dispatch(run.target)
 
@@ -5310,12 +5275,13 @@ class DataPugApp(App):
                     run_label = f"{base} (full refresh)" if reviewed.full_refresh else base
                 self._launch_dbt(lambda values: prepare(replace(options, vars_override=values)),
                                  label=run_label, vars_override=reviewed.vars_override,
-                                 expected=reviewed)
+                                 expected=reviewed, once=once)
 
         self._flush_workspace()
         self.palette.close()
         self.show_runs()
-        self.runs_panel.configure(DbtRunOptionsForm(home, prepare, guard, selected, project_build=project_build))
+        self.runs_panel.configure(DbtRunOptionsForm(home, prepare, guard, selected, project_build=project_build,
+                                                    once=once.destination if once else ""))
 
     def action_dbt_deps(self) -> None:
         if not self._dbt_action_allowed("Install dbt packages") or not (home := self.session.dbt_project_dir):
@@ -5680,8 +5646,17 @@ class DataPugApp(App):
         # Keep ownership until the runtime reaps its process, even if Textual stops its observer.
         self.run_worker(asyncio.shield(self._dbt_query_task), name="SQL query", group="query", exit_on_error=False)
 
+    def _save_dbt_settings(self, **updates) -> bool:
+        # Failed saves must not leave a new execution destination in memory or queued for idle save.
+        previous = {key: self.session.workspace[key] for key in updates}
+        if self.save_workspace(**updates, **self._workspace_snapshot):
+            return True
+        self.session.stage_workspace(**previous)
+        return False
+
     def _dbt_workspace_settings(self, *, source_key: str | None = None,
-                                bookmark: dict[str, str] | None = None, **changes) -> bool:
+                                bookmark: dict[str, str] | None = None,
+                                config: DbtProjectConfig | None = None, link: str = "", **changes) -> bool:
         workspaces = deepcopy(self.session.workspace["source_workspaces"])
         active_key = self.session.source_key()
         source_key = active_key if source_key is None else source_key
@@ -5692,9 +5667,11 @@ class DataPugApp(App):
         })
         state.update(changes)
         updates = {"source_workspaces": workspaces}
+        if "dbt_project_dir" in changes:
+            updates = self.session.dbt_project_updates(workspaces, source_key, changes["dbt_project_dir"], config, link=link)
         if bookmark is not None:
             updates["sources"] = {**self.session.workspace["sources"], source_key: bookmark}
-        return self.save_workspace(**updates, **self._workspace_snapshot)
+        return self._save_dbt_settings(**updates)
 
     def set_dbt_enabled(self, enabled: bool) -> bool:
         if self.session.dbt_enabled == enabled:
@@ -5721,26 +5698,32 @@ class DataPugApp(App):
         return saved
 
     def set_dbt_project_dir(self, path: str, *, target_settings: DbtTargetSettings | None = None,
-                            runtime_path: str | None = None, sources_path: str | None = None) -> bool:
+                            runtime_path: str | None = None, sources_path: str | None = None,
+                            link_target: DbtTarget | None = None) -> bool:
         if not self.session.dbt_enabled:
             return False
         if self._workspace_key.startswith("dbt:") and path != self.session.dbt_project_dir:
             raise DbtError("Open another project with datapug <directory> to keep project workspaces separate.")
         self._capture_workspace()
         settings = target_settings or self.session.dbt_target_settings(path)
+        config = self.session.dbt_project_config(path)
         if runtime_path is None:
-            runtime_path = self.session.dbt_runtime_path if path == self.session.dbt_project_dir else ""
+            runtime_path = config.runtime_path
         if sources_path is None:
-            sources_path = self.session.dbt_sources_path if path == self.session.dbt_project_dir else ""
+            sources_path = config.sources_path
         if sources_path:
             validate_source_path(DbtFiles(path), sources_path)
-        saved = self._dbt_workspace_settings(dbt_project_dir=path, dbt_profiles_path=settings.profiles_path,
-                                             dbt_target_override=settings.override, dbt_runtime_path=runtime_path,
-                                             dbt_sources_path=sources_path)
+        saved = self._dbt_workspace_settings(dbt_project_dir=path, dbt_target_override=settings.override,
+                                             config=DbtProjectConfig(settings.profiles_path, runtime_path, sources_path),
+                                             link=link_target.protection_key if link_target else "")
+        if saved:
+            self._dbt_settings_changed()
+        return saved
+
+    def _dbt_settings_changed(self) -> None:
         self._sync_dbt_availability()
         self.dbt_authoring.invalidate()
         self.ai_panel.target_changed()
-        return saved
 
     def link_new_dbt_project(self, source: DataSource | None, path: str, *, target: str) -> str | None:
         """Save a native link or a separate project bookmark without retargeting current drafts."""
@@ -5753,11 +5736,10 @@ class DataPugApp(App):
         else:
             bookmark = None
             source_id = source.id
+        config = DbtProjectConfig(path, SQLITE_UV_RUNTIME) if target == "sqlite" else DbtProjectConfig()
         saved = self._dbt_workspace_settings(source_key=self.session.source_key(source_id), bookmark=bookmark,
-                                             dbt_project_dir=path, dbt_enabled=True,
-                                             dbt_profiles_path=path if target == "sqlite" else "", dbt_target_override="",
-                                             dbt_runtime_path=SQLITE_UV_RUNTIME if target == "sqlite" else "",
-                                             dbt_sources_path="", **settings)
+                                             dbt_project_dir=path, dbt_enabled=True, dbt_target_override="",
+                                             config=config, **settings)
         return source_id if saved else None
 
     def show_dbt_explorer(self, panel: str | None = None) -> None:

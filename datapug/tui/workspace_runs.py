@@ -12,7 +12,7 @@ from uuid import uuid4
 from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
-from datapug.dbt_profiles import route_fingerprint
+from datapug.dbt_profiles import DbtTarget, route_fingerprint
 from datapug.dbt_run import (
     DBT_STARTUP_MESSAGES,
     DbtNodeResult,
@@ -109,7 +109,7 @@ class WorkspaceRuns:
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
-              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> str | None:
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None) -> str | None:
         app = self.ide
         app.show_runs()
         if self.busy:
@@ -119,7 +119,8 @@ class WorkspaceRuns:
         if not scope[1]:
             return
         app.runs_panel.close_config()
-        source, target = app.session.source, app._destination_target
+        source, workspace_target = app.session.source, app._destination_target
+        target = once or workspace_target
         settings = app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path
         destination = f"{target.profile} / {target.name}" if target else ""
         record = RunRecord(uuid4().hex, *scope, label, destination, time())
@@ -132,7 +133,7 @@ class WorkspaceRuns:
 
         def current() -> bool:
             return (not app._closing and scope == self._context() and source is app.session.source
-                    and target == app._destination_target and
+                    and workspace_target == app._destination_target and
                     settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
 
         def message(text: str) -> None:
@@ -179,7 +180,8 @@ class WorkspaceRuns:
                     raise DbtError("PROTECTED: dbt target blocked; nothing was executed.") from None
 
                 def rerun() -> None:
-                    app._launch_dbt(prepare, label=label, vars_override=vars_override, expected=plan, file_guard=file_guard)
+                    app._launch_dbt(prepare, label=label, vars_override=vars_override, expected=plan,
+                                    file_guard=file_guard, once=once)
 
                 # A cancelled invocation can be repeated, but never replay a serialized command.
                 actions = _Actions(plan, current, rerun, {})
@@ -208,11 +210,12 @@ class WorkspaceRuns:
                 if not result.nodes or result.exit_code:
                     message(result.message)
                 if current():
-                    actions.evidence.update((n.unique_id, n) for n in result.nodes
-                                            if n.evidence is not None and n.unique_id in record.nodes)
                     actions.nodes.update((n.unique_id, n) for n in result.nodes if n.unique_id in record.nodes)
                     actions.error_detail = result.error_detail
-                    app.dreams.dbt(receipt, plan, result)
+                    if target == workspace_target:
+                        actions.evidence.update((n.unique_id, n) for n in result.nodes
+                                                if n.evidence is not None and n.unique_id in record.nodes)
+                        app.dreams.dbt(receipt, plan, result)
                     app.dbt_authoring.invalidate()
             except asyncio.CancelledError:
                 record.status = "cancelled"
