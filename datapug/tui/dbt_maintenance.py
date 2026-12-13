@@ -312,9 +312,15 @@ class ProjectMaintenanceScreen(DbtDialog):
             if not recheck:
                 self._updates.update((table.key, table) for table in event.tables)
 
+    def _review_open(self) -> bool:
+        # A popped screen can still be mounted while Textual removes its children.
+        return self.is_mounted and self in self.ide.screen_stack
+
     def _flush_progress(self) -> None:
         if self._request_task is not None and not self._current():
             self._cancel_request()
+        if not self._review_open():
+            return
         with self._progress_lock:
             if not self._stage:
                 return
@@ -462,14 +468,14 @@ class ProjectMaintenanceScreen(DbtDialog):
             self._cancel_request()
             raise
         except (AIError, ValueError, OSError, RecursionError) as exc:
+            if not self._review_open():
+                return
             if self.document_project and not apply and self._use_ai:
                 self._use_ai = False
                 self._responses.clear()
-                if self.is_mounted:
-                    self.query_one('#maintenance-ai-describe', Button).disabled = not self._can_ai
-            if self.is_mounted and self in self.ide.screen_stack:
-                self.query_one('#maintenance-summary', Static).update("Review stopped")
-                self._message(str(exc))
+                self.query_one('#maintenance-ai-describe', Button).disabled = not self._can_ai
+            self.query_one('#maintenance-summary', Static).update("Review stopped")
+            self._message(str(exc))
         finally:
             self.applying = False
             if timer:

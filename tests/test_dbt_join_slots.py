@@ -82,6 +82,9 @@ async def test_bare_left_join_opens_a_dbt_relation_slot_after_long_model(tmp_pat
         await trace.choose(call)
         joined = before + 'left join {{ ' + call + ' }} AS ' + alias
         trace.at(joined + '|')
+        # The new relation's column metadata can reorder ON suggestions during navigation.
+        await feedback_ready(app, pilot)
+        app.palette.flush_sync()
         await trace.choose('ON')
         assert editor.text.rstrip(' ') == joined + ' ON'
         await pilot.press('ctrl+z')

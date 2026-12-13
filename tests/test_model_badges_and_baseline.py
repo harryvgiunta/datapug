@@ -243,6 +243,7 @@ async def test_failed_run_badge_in_schema_dbt_explorer_and_lineage_clears_on_pas
             expected=None,
         )
         await _wait_for_condition(pilot, lambda: not app.runs.busy, timeout=8.0)
+        await settle_catalog(app, pilot)  # SQLite builds reload the schema even on failure.
 
     stg_spec = {
         "unique_id": "model.shop.stg_orders",
@@ -271,7 +272,6 @@ async def test_failed_run_badge_in_schema_dbt_explorer_and_lineage_clears_on_pas
         mock_run([(stg_spec, {"status": "error", "message": 'column "bad" does not exist'}),
                   (fct_spec, {"status": "success"})], exit_code=1)
         await run_build(app)
-        await pilot.pause(0.2)
 
         # Schema Explorer shows [FAIL] on stg_orders and NOT on fct_revenue!
         assert "[FAIL]" in _schema_label(app, "stg_orders")
@@ -297,14 +297,12 @@ async def test_failed_run_badge_in_schema_dbt_explorer_and_lineage_clears_on_pas
         # 2) A subsequent passing run that ONLY ran fct_revenue keeps [FAIL] on stg_orders!
         mock_run([(fct_spec, {"status": "success"})], exit_code=0)
         await run_build(app)
-        await pilot.pause(0.2)
         assert "[FAIL]" in _schema_label(app, "stg_orders")
         assert app.lineage.canvas.model_badges.for_node(stg_key).failed
 
         # 3) A subsequent passing run of stg_orders clears [FAIL] everywhere!
         mock_run([(stg_spec, {"status": "success"})], exit_code=0)
         await run_build(app)
-        await pilot.pause(0.2)
         assert "[FAIL]" not in _schema_label(app, "stg_orders")
         assert "[FAIL]" not in _dbt_file_label(app, "models/staging/stg_orders.sql")
         assert not app.lineage.canvas.model_badges.for_node(stg_key).failed
