@@ -17,6 +17,7 @@ from datapug.dbt import DbtError, _linked, _relative
 from datapug.dbt_profiles import postgres_profile_output
 from datapug.pagila_project import PAGILA_FILES, PAGILA_GUIDE, PAGILA_INPUTS
 from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE, SQLITE_UV_ARGS
+from datapug.shadow_git import default_gitignore_text
 
 
 TARGETS = {
@@ -185,7 +186,8 @@ def _sqlite_readme() -> str:
     return f"""# {PAGILA_PROJECT}
 
 Explore DVD rentals with three fact tables and three dimensions for films,
-customers and stores. Then build `fct_rentals` in the exercise below.
+customers and stores. Then add `dim_staff` and `fct_rentals` in the exercise
+below. Create your Git branch before sending the optional AI draft.
 
 `{_PAGILA_DB}` is your writable copy. The credential-free `profiles.yml` uses
 that file for both inputs and outputs. No Docker, PostgreSQL server or cloud
@@ -230,9 +232,9 @@ def _project_files(project: str, target: str, *, example: bool = False) -> list[
               "model-paths": ["models"], "test-paths": ["tests"], "clean-targets": ["target", "dbt_packages"]}
     if example:
         config["models"] = {project: {"+materialized": "view", "marts": {"+materialized": "table"}}}
-    ignored = _IGNORED
+    ignored = default_gitignore_text() if example else _IGNORED
     if target == "sqlite":
-        ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
+        ignored += f"\n/{_PAGILA_DB}*\n"
     files = [("dbt_project.yml", _yaml_text(config)), (".gitignore", ignored)]
     if target == "sqlite":
         files.extend([("profiles.yml", _profile(target, project)), ("README.md", _sqlite_readme())])

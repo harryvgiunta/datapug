@@ -4,16 +4,34 @@
 PAGILA_INPUTS = {
     "film": ("film_id", "title", "release_year", "rating", "length", "rental_duration", "rental_rate"),
     "inventory": ("inventory_id", "film_id", "store_id"),
-    "rental": ("rental_id", "inventory_id", "customer_id", "rental_date", "return_date"),
+    "rental": ("rental_id", "inventory_id", "customer_id", "staff_id", "rental_date", "return_date"),
     "payment": ("payment_id", "rental_id", "customer_id", "payment_date", "amount"),
     "customer": ("customer_id", "store_id", "address_id", "first_name", "last_name", "create_date"),
     "store": ("store_id", "manager_staff_id", "address_id"),
+    "staff": ("staff_id", "first_name", "last_name", "store_id"),
     "address": ("address_id", "district", "city_id"),
     "city": ("city_id", "city", "country_id"),
     "country": ("country_id", "country"),
 }
 
-PAGILA_GUIDE = """
+PAGILA_PROMPT = """Who handled each checkout, and how much did it earn? Propose two dbt
+models in models/marts using ref() and SQL valid on SQLite and PostgreSQL.
+
+1. dim_staff: one row per staff_id from stg_staff. Include staff_name
+   (first and last name separated by a space) and home_store_id.
+2. fct_rentals: one row per rental_id from stg_rental. Keep staff_id,
+   customer_id, inventory_id, rented_at and returned_at, including open rentals.
+   Get film_id and store_id from stg_inventory, not the employee's home store.
+   Aggregate fct_payments by rental_id before joining. Keep unpaid rentals
+   with zero payment_count and revenue_cents. The payer may not be the renter.
+
+Document both grains in models/properties.yml. Add unique and not_null tests
+on the keys and relationships from rentals to dim_staff and dim_customer.
+Add tests/reconcile_rentals.sql to check rental count, payment count and
+revenue against the inputs. Preserve existing files and tests. Leave the
+changes for my review; don't run dbt or use Git."""
+
+PAGILA_GUIDE = f"""
 ## Explore the DVD rental business
 
 Start with `models/stg_film.sql` and `models/pagila_analytics_row_count.sql`.
@@ -63,25 +81,58 @@ order by revenue_cents desc
 Woodridge's PG-13 films lead with 403,333 cents. Look in `models/properties.yml`
 for key and relationship tests. Each query in `tests/` returns only violations.
 
-## Your turn: build fct_rentals
+## Your turn: add dim_staff and fct_rentals
 
-How much did each checkout earn, and which DVDs are still out? The starter
-builds without this table. Add `models/marts/fct_rentals.sql` yourself:
+Who handled each checkout, and how much did it earn? Both models are missing
+on purpose. Build the starter first; it should pass without either one.
 
-1. Start with `ref('stg_rental')`. Keep one row per `rental_id`, including open
-   rentals. Keep `customer_id` (the renter), `inventory_id`, `rented_at` and
-   `returned_at`. Look up `film_id` and `store_id` in `ref('stg_inventory')`.
-2. Add `payment_count` and `revenue_cents` from `ref('fct_payments')`. A payer
-   need not be the renter. Group receipts by rental before joining and keep
-   unpaid rentals with zero counts and cents. See how `fct_film_performance`
-   combines measures without multiplying rows.
-3. Document the grain in `models/properties.yml`. Test `rental_id` for
-   uniqueness and nulls, and check `customer_id` against `dim_customer`.
-   Add a SQL test comparing total revenue to the payments table, then rebuild.
+### 1. Start a local branch
 
-Check your result: 16,044 rentals, 183 with no return, 16,049 payments and
-6,741,651 cents. Rental 4591 should appear once, with customer 182, six
-payments and 1,394 cents.
+If you chose Git during setup, confirm **Initialize Git** with the initial
+commit on `main`. Otherwise use **Actions → Initialize Git Repository** in
+a fresh project outside any other repository. No remote is needed.
+Press **Alt+G**, enter `feature/staff-rentals` under **New branch name**,
+choose **Create and switch**, then close the Git panel.
+
+### 2. Draft the two models
+
+Review the prepared chat draft or open **Ask AI** and paste the brief below.
+Only send it when you're ready. Chat needs a provider and the `omp` runtime.
+Without AI, follow the same brief manually. Start with the small dimension;
+`dim_customer` and `fct_film_performance` show the two patterns you'll need.
+
+```text
+{PAGILA_PROMPT}
+```
+
+### 3. Review, build and check
+
+Review the SQL, YAML and test together before **Apply**. Save any manual edits.
+Run the full `package:pagila_analytics` build again and check **Runs**.
+Then run this report (on PostgreSQL, prefix tables with your dev schema):
+
+```sql
+select s.staff_id, s.staff_name, count(r.rental_id) as rentals,
+       count(r.rental_id) - count(r.returned_at) as still_out,
+       sum(r.payment_count) as payments, sum(r.revenue_cents) as revenue_cents
+from dim_staff as s
+left join fct_rentals as r on r.staff_id = s.staff_id
+group by s.staff_id, s.staff_name
+order by s.staff_id
+```
+
+Expect two staff: 1 handled 8,040 rentals (85 open), 2 handled 8,004 (98 open).
+Totals: 16,044 rentals, 183 still out, 16,049 payments and 6,741,651 cents.
+Rental 4591 belongs to customer 182 and staff 1. Its six payments total
+1,394 cents, but it must appear only once in `fct_rentals`.
+
+### 4. Commit the reviewed changes
+
+Press **Alt+G**. Inspect each saved change with **Enter**, then **Stage** the
+two models, properties and reconciliation test. Check **Staged Diff**, enter
+`Add staff and rental reporting` and choose **Commit**. Use **Actions →
+Diff Baseline / Branch Compare** to compare your branch with `main`.
+Git tracks project files, not the database, private profiles or build output.
 """
 
 PAGILA_FILES = (
@@ -96,9 +147,14 @@ select
     rental_id,
     inventory_id,
     customer_id,
+    staff_id,
     rental_date as rented_at,
     return_date as returned_at
 from {{ source('raw_input', 'rental') }}
+"""),
+    ("models/stg_staff.sql", """\
+select staff_id, first_name, last_name, store_id as home_store_id
+from {{ source('raw_input', 'staff') }}
 """),
     ("models/stg_payment.sql", """\
 select
@@ -256,10 +312,32 @@ models:
       - name: customer_id
         description: Customer who checked out the copy.
         data_tests: [not_null]
+      - name: staff_id
+        description: Employee who checked out the DVD, not the payment processor.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_staff')
+                field: staff_id
       - name: rented_at
         data_tests: [not_null]
       - name: returned_at
         description: Null while the rental is open.
+
+  - name: stg_staff
+    description: One employee with just the name and store needed for rental reporting.
+    columns:
+      - name: staff_id
+        data_tests: [unique, not_null]
+      - name: home_store_id
+        description: Assigned store, which may differ from the store stocking the DVD.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_store')
+                field: store_id
 
   - name: stg_payment
     description: One receipt from the parent payment relation across all months.

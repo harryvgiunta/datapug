@@ -70,7 +70,8 @@ def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch):
 
         build = plan("build", select="package:pagila_analytics")
         nodes, count = await build.list_nodes()
-        assert count == len(nodes) and "model.pagila_analytics.fct_rentals" not in nodes
+        assert count == len(nodes)
+        assert {"model.pagila_analytics.dim_staff", "model.pagila_analytics.fct_rentals"}.isdisjoint(nodes)
         assert not build.artifact_dir.exists() and not build.log_dir.exists()
         result = await build.execute()
         assert result.exit_code == 0, result.message
@@ -86,6 +87,13 @@ def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch):
 
         with closing(sqlite3.connect(root / "pagila.sqlite3")) as db, db:
             assert db.execute("select row_count from pagila_analytics_row_count").fetchone() == (1000,)
+            staff = db.execute("select * from stg_staff limit 0")
+            assert [col[0] for col in staff.description] == ["staff_id", "first_name", "last_name", "home_store_id"]
+            assert db.execute("""
+                select s.staff_id, count(r.rental_id), count(r.rental_id) - count(r.returned_at)
+                from stg_staff as s left join stg_rental as r on r.staff_id = s.staff_id
+                group by s.staff_id order by s.staff_id
+            """).fetchall() == [(1, 8040, 85), (2, 8004, 98)]
             assert db.execute("select count(*), sum(copy_count), sum(rental_count), sum(payment_count), "
                               "sum(revenue_cents) from fct_film_performance").fetchone() == (
                                   1000, 4581, 16044, 16049, 6741651)

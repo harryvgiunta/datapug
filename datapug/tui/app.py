@@ -84,6 +84,7 @@ from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_ident
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
 from datapug.engine import POSTGRES_VERSION, DataSource, postgres_definition
 from datapug.formatting import FormattingProfile
+from datapug.pagila_project import PAGILA_PROMPT
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
 from datapug.repo_formatting import REPO_FORMAT_CONFIG_NAMES, TOOL_LABELS as PROJECT_TOOLS, RepoFormatConfig
 from datapug.diff_state import DiffMode
@@ -3879,8 +3880,23 @@ class DataPugApp(App):
         else:
             self.action_new_query()
         self._set_status("dbt project created · nothing executed")
+
+        def ready(_: None = None) -> None:
+            if self._closing or self.session.active_id != result.source_id or self._dbt_home != result.home:
+                return
+            if result.draft_exercise:
+                self.ai_panel.new_chat(self.dbt_model_chat_target("models/marts"), draft=PAGILA_PROMPT)
+            if result.offer_git:
+                self.diff_controller.open_init_git(result.home, reason=(
+                    "Keep an initial commit on main. Then use Alt+G to create feature/staff-rentals before editing."
+                ))
+
+        # The setup guide can be the current message pump, but it has just been
+        # dismissed. Let the app own the provider and Git result callbacks.
         if not self.session.active_ai_provider:
-            self.push_screen(AIProviderScreen(self, project_setup=True))
+            self.call_later(self.push_screen, AIProviderScreen(self, project_setup=True), ready)
+        elif result.offer_git or result.draft_exercise:
+            self.call_later(ready)
 
     def action_fn(self) -> None:
         """Open a searchable library without replacing the active editor."""

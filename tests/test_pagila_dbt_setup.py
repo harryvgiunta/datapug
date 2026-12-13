@@ -38,7 +38,9 @@ def film_source():
                 db.execute("CREATE TABLE public.inventory (inventory_id integer PRIMARY KEY, film_id integer, "
                            "store_id integer)")
                 db.execute("CREATE TABLE public.rental (rental_id integer PRIMARY KEY, inventory_id integer, "
-                           "customer_id integer, rental_date timestamptz, return_date timestamptz)")
+                           "customer_id integer, staff_id integer, rental_date timestamptz, return_date timestamptz)")
+                db.execute("CREATE TABLE public.staff (staff_id integer PRIMARY KEY, first_name text, "
+                           "last_name text, store_id integer)")
                 db.execute("CREATE TABLE public.payment (payment_id integer PRIMARY KEY, rental_id integer, "
                            "customer_id integer, payment_date timestamptz, amount numeric(5,2))")
                 db.execute("CREATE TABLE public.customer (customer_id integer PRIMARY KEY, store_id integer, "

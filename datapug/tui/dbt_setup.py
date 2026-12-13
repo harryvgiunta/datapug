@@ -13,7 +13,7 @@ from textual.binding import Binding
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Select, Static
+from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from datapug.dbt import DbtError
 from datapug.dbt_setup import (
@@ -35,6 +35,8 @@ class CreatedProject:
     source_id: str
     home: str
     example: bool
+    offer_git: bool = False
+    draft_exercise: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,12 +108,14 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
                 schema = "main" if sqlite else "public"
                 yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
-                yield Static(f"Build three fact tables and film, customer and store dimensions from {schema}. "
-                             "Then add fct_rentals yourself.")
+                yield Static(f"Explore three facts and three dimensions from {schema}. "
+                             "Your exercise: add dim_staff and fct_rentals.")
                 yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
                 yield Label("Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
                 yield Input(_example_directory(folder), id="dbt-setup-directory")
+                yield Checkbox("Set up local Git (confirm after creation)", compact=True, id="dbt-setup-git")
+                yield Checkbox("Open the AI exercise draft (nothing sent)", compact=True, id="dbt-setup-exercise")
             else:
                 yield Label("Which target should dbt use?")
                 yield Select(self._targets(), value=self._selection(), allow_blank=False, id="dbt-setup-target")
@@ -268,7 +272,12 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
             if source_id is None:
                 raise DbtError(f"Project files were created in {home}, but the workspace link was not saved. "
                                "Retry Link or open the project manually after fixing workspace storage.")
-            self.dismiss(CreatedProject(source_id, home, self.example is not None))
+            example = self.example is not None
+            self.dismiss(CreatedProject(
+                source_id, home, example,
+                offer_git=example and self.query_one("#dbt-setup-git", Checkbox).value,
+                draft_exercise=example and self.query_one("#dbt-setup-exercise", Checkbox).value,
+            ))
         except (DbtError, OSError) as exc:
             if self.is_mounted and not self.ide._closing:
                 self._creating = False

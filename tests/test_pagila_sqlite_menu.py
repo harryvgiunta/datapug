@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sqlite3
+import subprocess
 from contextlib import closing, contextmanager
 from hashlib import file_digest
 
 import httpx
 import pytest
-from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, Tree
+from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, TextArea, Tree
 
 from datapug import pagila_sqlite
 from datapug.ai import client
+from datapug.dbt_git import git_status
 from datapug.dbt_setup import plan_pagila_sqlite, write_scaffold
 from datapug.storage import SettingsStore
 from datapug.tui import dbt_setup
@@ -66,6 +69,66 @@ async def completed_run(app, pilot, count):
     return app.runs.records[0]
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Requires local Git")
+@pytest.mark.parametrize("with_provider", [False, True])
+def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_path, monkeypatch, with_provider):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = tmp_path / "Pagila exercise"
+    session = Session(data_dir=tmp_path / "state")
+    if with_provider:
+        session.save_ai_provider("Existing provider", client.AIConfig("https://example.invalid/v1", "offline"),
+                                 remember=False)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(132, 48)) as pilot:
+            screen = await open_example(app, pilot)
+            assert await pilot.click("#dbt-setup-git")
+            assert await pilot.click("#dbt-setup-exercise")
+            await create_with_keyboard(app, screen, pilot, root)
+            if not with_provider:
+                assert await pilot.click("#ai-setup-skip")
+                await pilot.pause()
+            assert not (root / ".git").exists()
+            # A real initial commit must not capture local state or build output.
+            (root / ".env").write_text("LOCAL_ONLY=1\n", encoding="utf-8")
+            (root / "target").mkdir()
+            (root / "target/manifest.json").write_text("{}", encoding="utf-8")
+            assert await pilot.click("#init-git-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.git_badge.wait_for_refresh()
+            baseline = git_status(root)
+            assert baseline and baseline.head and baseline.branch == "main" and not baseline.changes
+            assert not baseline.remotes
+            tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=root,
+                                              text=True).splitlines()
+            assert {"README.md", "models/stg_staff.sql", "models/stg_rental.sql"} <= set(tracked)
+            assert {"pagila.sqlite3", "profiles.yml", ".env", "target/manifest.json"}.isdisjoint(tracked)
+
+            await pilot.press("alt+g")
+            await app.workers.wait_for_complete()
+            app.screen.query_one("#git-branch-name", Input).value = "feature/staff-rentals"
+            assert await pilot.click("#git-create-branch")
+            await app.workers.wait_for_complete()
+            await pilot.press("escape")
+            branch = git_status(root)
+            assert branch and branch.branch == "feature/staff-rentals" and branch.head == baseline.head
+            assert not branch.changes and not app.runs.records and not app.session.history
+            chat = app.ai_panel.chat
+            assert chat and chat.model_folder == "models/marts" and chat.input
+            composer = app.ai_panel.query_one("#ai-input", TextArea)
+            assert composer.is_on_screen and composer.text == chat.input
+            composer.focus()
+            await pilot.press("end", "!")
+            assert "!" in composer.text
+            assert not (root / "models/marts/dim_staff.sql").exists()
+            assert not (root / "models/marts/fct_rentals.sql").exists()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("provider_action", ["skip", "custom", "yolo"])
 def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend,
                                                            provider_action):
@@ -116,6 +179,7 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
             await pilot.press("enter")
             assert app.screen is app.screen_stack[0] and app.editor.has_focus
             assert app._dbt_file and app._dbt_file["path"] == "README.md"
+            assert not (root / ".git").exists()
             assert "no native connection" in str(app.query_one("#source-version", Static).content)
             await app.workers.wait_for_complete()
             assert session.dialect == app.editor.dialect == "sqlite"

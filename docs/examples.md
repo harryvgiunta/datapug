@@ -16,7 +16,7 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 **To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
-A successful build creates eight views (seven staging models and `pagila_analytics_row_count`), three fact tables and three dimension tables. The count is 1,000 films. The generated README includes terminal commands, a query joining all three dimensions and a [rental modeling exercise](#build-the-missing-rentals-fact-table).
+A successful build creates nine views (eight staging models and `pagila_analytics_row_count`), three fact tables and three dimension tables. The count is 1,000 films. The generated README includes terminal commands and a [staff and rentals exercise](#build-staff-and-rentals-with-ai-and-git).
 
 **AI Apply is not a build:** Applying a new model saves its project files. Choose a model run from the **Run** dropdown to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
 
@@ -26,7 +26,8 @@ A successful build creates eight views (seven staging models and `pagila_analyti
 
 The checkout includes the [SQLite database](../examples/pagila-sqlite/pagila.sqlite3); an installed copy downloads that pinned file only on **Create** and verifies its size and checksum. The dbt example does not add a general SQLite-file connection to DataPug. See the [data source and conversion notes](../examples/pagila-sqlite/PROVENANCE.txt).
 
-## Build the missing rentals fact table
+<a name="build-the-missing-rentals-fact-table"></a>
+## Build staff and rentals with AI and Git
 
 Both the SQLite and PostgreSQL projects build and pass their tests before you start this exercise. Explore `models/marts/` first:
 
@@ -41,11 +42,13 @@ Both the SQLite and PostgreSQL projects build and pass their tests before you st
 
 Join `fct_payments` to `dim_film` on `film_id`, `dim_store` on `store_id` and `dim_customer` on `payer_id = customer_id`. The DVD's store can differ from the payer's `home_store_id`. The README query uses that distinction to compare revenue from customers registered at another branch.
 
-**Your task:** How much did each rental earn, and which DVDs are still out? Create `models/marts/fct_rentals.sql` with one row per checkout. Use `stg_rental` for the renter and timestamps, `stg_inventory` for the film and store, and `fct_payments` for receipt counts and revenue. Keep open and unpaid rentals.
+**Your task:** Who handled each checkout, and how much did it earn? The starter deliberately leaves out one dimension (`dim_staff`) and one fact (`fct_rentals`).
 
-**Watch the grain:** Rental `4591` has six payments from different customers. A direct join repeats the checkout. Look at how `fct_film_performance` groups each input before joining. Your result should show one row for that rental, customer `182` and `1,394` cents.
-
-Add `unique` and `not_null` tests for `rental_id` in `models/properties.yml` and a relationship test from the renter's `customer_id` to `dim_customer`. Use `tests/reconcile_film_performance.sql` as a guide for checking totals. Rebuild the project and check for **16,044 rentals**, **183 still open**, **16,049 payments** and **6,741,651 cents**.
+1. When creating either example, select **Set up local Git** and **Open the AI exercise draft**. Both are optional. Use a fresh folder outside other repositories. Confirm **Initialize Git** with an initial commit on `main`. Already created the example? Choose **Actions → Initialize Git Repository** and copy the README brief into **Ask AI**.
+2. Press **Alt+G**, enter `feature/staff-rentals` and choose **Create and switch**. No remote or hosting account is needed.
+3. Review the draft, then send it with [AI chat](ai.md#ask-about-a-page-dbt-project-or-local-function) or follow it manually. Start with `dim_staff` from `stg_staff`. Build `fct_rentals` from `stg_rental`, `stg_inventory` and `fct_payments`. Use the checkout employee, not the payment processor. Keep open and unpaid rentals.
+4. Review the models, properties and reconciliation test before **Apply**. Build the full project again. The README report should show **8,040** checkouts for staff 1 and **8,004** for staff 2, **183** still open overall and **6,741,651 cents** collected. Rental `4591` has six payments from different customers. It should appear once, with customer `182`, staff `1` and `1,394` cents.
+5. Press **Alt+G**, review the saved diffs, stage only the exercise files, inspect **Staged Diff** and **Commit**. Compare against `main` via **Actions → Diff Baseline / Branch Compare**. [Publishing](dbt-files.md#sync-commit-and-review-changes-with-git) is optional; choose your own remote first.
 
 ## Start the local PostgreSQL service
 

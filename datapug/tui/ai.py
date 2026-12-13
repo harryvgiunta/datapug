@@ -3658,12 +3658,12 @@ class AIPanel(Vertical):
     def action_clear(self) -> None:
         self.new_chat(self._editor_target())
 
-    def new_chat(self, target: AITarget) -> None:
+    def new_chat(self, target: AITarget, *, draft: str = "") -> None:
         if self.manager.closing or not self._set_visible(True, persist=True):
             return
         self._flush_chat()
         # Fix C04: new empty chats remain placeholders until typed/sent.
-        self._show_chat(self.manager.create(target, visible=True, placeholder=True), target)
+        self._show_chat(self.manager.create(target, visible=True, draft=draft, placeholder=not draft), target)
 
     def start_new_prompt(self, prompt: str) -> None:
         """Open a fresh AI chat for the current target and submit the user's prompt."""
