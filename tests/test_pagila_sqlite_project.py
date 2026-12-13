@@ -96,17 +96,33 @@ def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch):
             assert db.execute("select count(*) from fct_inventory where stock_status = 'rented'").fetchone() == (183,)
             assert db.execute("select inventory_id, stock_status from fct_inventory where rental_count = 0"
                               ).fetchall() == [(5, "available")]
+            assert db.execute("select count(*), count(distinct country) from dim_customer").fetchone() == (599, 108)
+            assert db.execute("select city, country from dim_store order by store_id").fetchall() == [
+                ("Lethbridge", "Canada"), ("Woodridge", "Australia")]
+            assert db.execute("select rating, runtime_minutes, rental_days, rental_rate_cents "
+                              "from dim_film where film_id = 879").fetchone() == ("PG", 148, 3, 499)
+            # Joining all three dimensions must neither multiply nor lose receipts.
+            assert db.execute("""
+                select count(*), sum(p.amount_cents),
+                       sum(case when s.store_id <> c.home_store_id then 1 else 0 end)
+                from fct_payments as p
+                join dim_customer as c on c.customer_id = p.payer_id
+                join dim_store as s on s.store_id = p.store_id
+                join dim_film as f on f.film_id = p.film_id
+            """).fetchone() == (16049, 6741651, 8022)
 
-            # Break the grain, availability and totals independently in this project's copy.
+            # Break the grain, availability, totals and payer relationship in this project's copy.
             db.execute("insert into fct_payments select * from fct_payments limit 1")
             db.execute("update fct_inventory set stock_status = 'rented' where inventory_id = 5")
             db.execute("update fct_film_performance set rental_count = rental_count + 1 where film_id = 879")
+            db.execute("delete from dim_customer where customer_id = 182")
 
         retest = await plan("test", select="package:pagila_analytics").execute()
         failures = {n.unique_id for n in retest.nodes if n.status == "fail"}
         assert retest.exit_code == 1 and "test.pagila_analytics.valid_inventory_status" in failures
         assert "test.pagila_analytics.reconcile_film_performance" in failures
         assert any(uid.startswith("test.pagila_analytics.unique_fct_payments_payment_id.") for uid in failures)
+        assert any(uid.startswith("test.pagila_analytics.relationships_fct_payments_payer_id_") for uid in failures)
 
     asyncio.run(asyncio.wait_for(review_and_build(), timeout=90))
 

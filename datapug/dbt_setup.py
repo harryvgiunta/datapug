@@ -184,8 +184,8 @@ def _sqlite_readme() -> str:
     tool = " ".join(("uv", *SQLITE_UV_ARGS))
     return f"""# {PAGILA_PROJECT}
 
-Explore DVD rentals with four staging views, a film count and three fact
-tables. Then build `fct_rentals` in the exercise below.
+Explore DVD rentals with three fact tables and three dimensions for films,
+customers and stores. Then build `fct_rentals` in the exercise below.
 
 `{_PAGILA_DB}` is your writable copy. The credential-free `profiles.yml` uses
 that file for both inputs and outputs. No Docker, PostgreSQL server or cloud

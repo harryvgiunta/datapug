@@ -2,26 +2,31 @@
 
 # The PostgreSQL catalog check and the generated dbt sources use the same contract.
 PAGILA_INPUTS = {
-    "film": ("film_id", "title"),
+    "film": ("film_id", "title", "release_year", "rating", "length", "rental_duration", "rental_rate"),
     "inventory": ("inventory_id", "film_id", "store_id"),
     "rental": ("rental_id", "inventory_id", "customer_id", "rental_date", "return_date"),
     "payment": ("payment_id", "rental_id", "customer_id", "payment_date", "amount"),
+    "customer": ("customer_id", "store_id", "address_id", "first_name", "last_name", "create_date"),
+    "store": ("store_id", "manager_staff_id", "address_id"),
+    "address": ("address_id", "district", "city_id"),
+    "city": ("city_id", "city", "country_id"),
+    "country": ("country_id", "country"),
 }
 
 PAGILA_GUIDE = """
 ## Explore the DVD rental business
 
 Start with `models/stg_film.sql` and `models/pagila_analytics_row_count.sql`.
-The four `stg_` views read the sources in `models/sources.yml`. The count view
+The `stg_` views read the sources in `models/sources.yml`. The count view
 should show 1,000 films. Follow `ref()` into `models/marts/` to see how the
-meaning of one row (the **grain**) changes:
+meaning of one row (the **grain**) changes across the fact tables:
 
 - `fct_payments`: one receipt, including zero-value payments (16,049 rows).
 - `fct_inventory`: one physical DVD, even if never rented (4,581 rows).
 - `fct_film_performance`: one title by film ID, even if not stocked (1,000 rows).
 
 Which film earned the most? After building, run this query. On PostgreSQL,
-prefix the table with your development schema.
+prefix each table with your development schema.
 
 ```sql
 select title, copy_count, rental_count, revenue_cents
@@ -30,7 +35,32 @@ order by revenue_cents desc, film_id
 limit 5
 ```
 
-TELEGRAPH VOYAGE leads with 23,173 cents. Look in `models/properties.yml`
+TELEGRAPH VOYAGE leads with 23,173 cents.
+
+## Explore the dimensions
+
+Facts record what happened. Dimensions describe the film, customer and store:
+
+- `dim_film`: one film with its rating, runtime and rental terms (1,000 rows).
+- `dim_customer`: one customer with their home store and location (599 rows).
+- `dim_store`: one store with its manager ID and location (2 rows).
+
+Which film ratings earned the most at each store from customers registered
+elsewhere? Join the receipt to the **payer**, then compare the payer's home
+store with the store that stocked the DVD.
+
+```sql
+select s.city, f.rating, sum(p.amount_cents) as revenue_cents
+from fct_payments as p
+join dim_customer as c on c.customer_id = p.payer_id
+join dim_store as s on s.store_id = p.store_id
+join dim_film as f on f.film_id = p.film_id
+where c.home_store_id <> s.store_id
+group by s.store_id, s.city, f.rating
+order by revenue_cents desc
+```
+
+Woodridge's PG-13 films lead with 403,333 cents. Look in `models/properties.yml`
 for key and relationship tests. Each query in `tests/` returns only violations.
 
 ## Your turn: build fct_rentals
@@ -46,8 +76,8 @@ builds without this table. Add `models/marts/fct_rentals.sql` yourself:
    unpaid rentals with zero counts and cents. See how `fct_film_performance`
    combines measures without multiplying rows.
 3. Document the grain in `models/properties.yml`. Test `rental_id` for
-   uniqueness and nulls. Add a SQL test that compares your total revenue to
-   the payments table, then run the full build again.
+   uniqueness and nulls, and check `customer_id` against `dim_customer`.
+   Add a SQL test comparing total revenue to the payments table, then rebuild.
 
 Check your result: 16,044 rentals, 183 with no return, 16,049 payments and
 6,741,651 cents. Rental 4591 should appear once, with customer 182, six
@@ -79,6 +109,53 @@ select
     -- Round each receipt before summing to avoid floating-point drift in SQLite.
     cast(round(amount * 100) as integer) as amount_cents
 from {{ source('raw_input', 'payment') }}
+"""),
+    ("models/stg_customer.sql", """\
+select
+    customer_id,
+    store_id as home_store_id,
+    address_id,
+    first_name,
+    last_name,
+    create_date as joined_on
+from {{ source('raw_input', 'customer') }}
+"""),
+    ("models/stg_store.sql", """\
+select store_id, manager_staff_id, address_id
+from {{ source('raw_input', 'store') }}
+"""),
+    ("models/stg_location.sql", """\
+select a.address_id, a.district, c.city, co.country
+from {{ source('raw_input', 'address') }} as a
+left join {{ source('raw_input', 'city') }} as c on c.city_id = a.city_id
+left join {{ source('raw_input', 'country') }} as co on co.country_id = c.country_id
+"""),
+    ("models/marts/dim_film.sql", """\
+select
+    film_id,
+    title,
+    release_year,
+    cast(rating as text) as rating,
+    length as runtime_minutes,
+    rental_duration as rental_days,
+    cast(round(rental_rate * 100) as integer) as rental_rate_cents
+from {{ ref('stg_film') }}
+"""),
+    ("models/marts/dim_customer.sql", """\
+select
+    c.customer_id,
+    c.first_name || ' ' || c.last_name as customer_name,
+    c.joined_on,
+    c.home_store_id,
+    l.city,
+    l.country
+from {{ ref('stg_customer') }} as c
+left join {{ ref('stg_location') }} as l on l.address_id = c.address_id
+"""),
+    ("models/marts/dim_store.sql", """\
+select s.store_id, s.manager_staff_id, l.district, l.city, l.country
+from {{ ref('stg_store') }} as s
+left join {{ ref('stg_location') }} as l on l.address_id = s.address_id
 """),
     ("models/marts/fct_payments.sql", """\
 select
@@ -127,7 +204,7 @@ select
     coalesce(stock.rental_count, 0) as rental_count,
     coalesce(sales.payment_count, 0) as payment_count,
     coalesce(sales.revenue_cents, 0) as revenue_cents
-from {{ ref('stg_film') }} as f
+from {{ ref('dim_film') }} as f
 left join stock on stock.film_id = f.film_id
 left join sales on sales.film_id = f.film_id
 """),
@@ -204,6 +281,61 @@ models:
         description: Amount collected in whole cents, including zero-value receipts.
         data_tests: [not_null]
 
+  - name: stg_customer
+    description: One registered customer with their home store and address key.
+
+  - name: stg_store
+    description: One store with its manager and address keys.
+
+  - name: stg_location
+    description: One address with its geography, shared by customers and stores.
+    columns:
+      - name: address_id
+        data_tests: [unique, not_null]
+      - name: city
+        data_tests: [not_null]
+      - name: country
+        data_tests: [not_null]
+
+  - name: dim_film
+    description: One film with its catalog attributes, including unstocked titles.
+    columns:
+      - name: film_id
+        data_tests: [unique, not_null]
+      - name: rating
+        description: Content rating, not a customer review score.
+      - name: runtime_minutes
+        description: Running time of the film.
+      - name: rental_days
+        description: Standard rental period in days.
+      - name: rental_rate_cents
+        description: Catalog price in cents, not the amount actually paid.
+        data_tests: [not_null]
+
+  - name: dim_customer
+    description: One customer with their name, registration date and home location.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: home_store_id
+        description: Registration store, not necessarily where the DVD was stocked.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_store')
+                field: store_id
+      - name: city
+        data_tests: [not_null]
+
+  - name: dim_store
+    description: One physical branch with its manager and geographic location.
+    columns:
+      - name: store_id
+        data_tests: [unique, not_null]
+      - name: city
+        data_tests: [not_null]
+
   - name: fct_payments
     description: One payment attributed to the rented film and its stocking store.
     columns:
@@ -211,6 +343,29 @@ models:
         data_tests: [unique, not_null]
       - name: rental_id
         description: Multiple payments can refer to the same checkout.
+      - name: payer_id
+        description: Join to the customer who paid, not necessarily the renter.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_id
+      - name: film_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_film')
+                field: film_id
+      - name: store_id
+        description: Store stocking the rented DVD.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_store')
+                field: store_id
       - name: amount_cents
         description: Sum this measure for revenue, not the catalog rental rate.
 
@@ -219,6 +374,20 @@ models:
     columns:
       - name: inventory_id
         data_tests: [unique, not_null]
+      - name: film_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_film')
+                field: film_id
+      - name: store_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_store')
+                field: store_id
       - name: rental_count
         description: Lifetime checkouts, including any open rental.
       - name: stock_status

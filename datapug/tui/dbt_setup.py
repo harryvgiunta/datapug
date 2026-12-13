@@ -106,8 +106,8 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
                 schema = "main" if sqlite else "public"
                 yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
-                yield Static(f"Stage films, inventory, rentals and payments from {schema}. Build three tested "
-                             "fact tables, then add fct_rentals yourself.")
+                yield Static(f"Build three fact tables and film, customer and store dimensions from {schema}. "
+                             "Then add fct_rentals yourself.")
                 yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
                 yield Label("Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT

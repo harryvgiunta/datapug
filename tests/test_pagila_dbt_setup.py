@@ -33,13 +33,21 @@ def film_source():
         admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(name))
         try:
             with psycopg.connect(dsn, dbname=database, autocommit=True) as db:
-                db.execute("CREATE TABLE public.film (film_id integer PRIMARY KEY, title text)")
+                db.execute("CREATE TABLE public.film (film_id integer PRIMARY KEY, title text, release_year integer, "
+                           "rating text, length integer, rental_duration integer, rental_rate numeric(4,2))")
                 db.execute("CREATE TABLE public.inventory (inventory_id integer PRIMARY KEY, film_id integer, "
                            "store_id integer)")
                 db.execute("CREATE TABLE public.rental (rental_id integer PRIMARY KEY, inventory_id integer, "
                            "customer_id integer, rental_date timestamptz, return_date timestamptz)")
                 db.execute("CREATE TABLE public.payment (payment_id integer PRIMARY KEY, rental_id integer, "
                            "customer_id integer, payment_date timestamptz, amount numeric(5,2))")
+                db.execute("CREATE TABLE public.customer (customer_id integer PRIMARY KEY, store_id integer, "
+                           "address_id integer, first_name text, last_name text, create_date date)")
+                db.execute("CREATE TABLE public.store (store_id integer PRIMARY KEY, manager_staff_id integer, "
+                           "address_id integer)")
+                db.execute("CREATE TABLE public.address (address_id integer PRIMARY KEY, district text, city_id integer)")
+                db.execute("CREATE TABLE public.city (city_id integer PRIMARY KEY, city text, country_id integer)")
+                db.execute("CREATE TABLE public.country (country_id integer PRIMARY KEY, country text)")
             params = psycopg.conninfo.conninfo_to_dict(dsn)
             source = add_postgres_source("pagila", host=admin.info.host, port=admin.info.port, database=database,
                                          user=admin.info.user, password=params.get("password", os.getenv("PGPASSWORD", "")),

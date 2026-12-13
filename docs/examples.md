@@ -16,7 +16,7 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 **To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
-A successful build creates five views (four staging models and `pagila_analytics_row_count`) and three fact tables. The count is 1,000 films. The generated README includes terminal commands and a [rental modeling exercise](#build-the-missing-rentals-fact-table).
+A successful build creates eight views (seven staging models and `pagila_analytics_row_count`), three fact tables and three dimension tables. The count is 1,000 films. The generated README includes terminal commands, a query joining all three dimensions and a [rental modeling exercise](#build-the-missing-rentals-fact-table).
 
 **AI Apply is not a build:** Applying a new model saves its project files. Use **Run Model** to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
 
@@ -35,12 +35,17 @@ Both the SQLite and PostgreSQL projects build and pass their tests before you st
 | `fct_payments` | A receipt, with the film, store and amount in cents | 16,049 |
 | `fct_inventory` | A DVD copy, with its checkout count and current availability | 4,581 |
 | `fct_film_performance` | A catalog film, including titles with no copies | 1,000 |
+| `dim_film` | A film with its rating, runtime and rental terms | 1,000 |
+| `dim_customer` | A customer with their registration date, home store and location | 599 |
+| `dim_store` | A branch with its manager ID, district, city and country | 2 |
+
+Join `fct_payments` to `dim_film` on `film_id`, `dim_store` on `store_id` and `dim_customer` on `payer_id = customer_id`. The DVD's store can differ from the payer's `home_store_id`. The README query uses that distinction to compare revenue from customers registered at another branch.
 
 **Your task:** How much did each rental earn, and which DVDs are still out? Create `models/marts/fct_rentals.sql` with one row per checkout. Use `stg_rental` for the renter and timestamps, `stg_inventory` for the film and store, and `fct_payments` for receipt counts and revenue. Keep open and unpaid rentals.
 
 **Watch the grain:** Rental `4591` has six payments from different customers. A direct join repeats the checkout. Look at how `fct_film_performance` groups each input before joining. Your result should show one row for that rental, customer `182` and `1,394` cents.
 
-Add `unique` and `not_null` tests for `rental_id` in `models/properties.yml`. Use `tests/reconcile_film_performance.sql` as a guide for checking totals. Rebuild the project and check for **16,044 rentals**, **183 still open**, **16,049 payments** and **6,741,651 cents**.
+Add `unique` and `not_null` tests for `rental_id` in `models/properties.yml` and a relationship test from the renter's `customer_id` to `dim_customer`. Use `tests/reconcile_film_performance.sql` as a guide for checking totals. Rebuild the project and check for **16,044 rentals**, **183 still open**, **16,049 payments** and **6,741,651 cents**.
 
 ## Start the local PostgreSQL service
 
