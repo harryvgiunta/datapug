@@ -17,9 +17,9 @@ from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE
 
 PAGILA_PROJECT = "pagila_analytics"
 PAGILA_REPOSITORY = "harryvgiunta/pagila-analytics"
-_RELEASE_URL = f"https://github.com/{PAGILA_REPOSITORY}/releases/download/v1.0.0/pagila-analytics.zip"
-_RELEASE_SIZE = 1_875_784
-_RELEASE_SHA256 = "3b94646c5e4c41aa2007bb267c93b2d6a732be5d290fa3aac2fc088d250740ad"
+_RELEASE_URL = f"https://github.com/{PAGILA_REPOSITORY}/releases/download/v1.0.1/pagila-analytics.zip"
+_RELEASE_SIZE = 1_876_234
+_RELEASE_SHA256 = "d1fd0e534f51470494ae1c31ab340e55934486ad1bee0c67041e6478481626d4"
 
 
 def download_release() -> bytes:

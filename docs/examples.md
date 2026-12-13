@@ -4,6 +4,8 @@
 
 To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite example. Use the PostgreSQL instructions only if you want a local server.
 
+**Sample data:** Thanks to [Devrim Gündüz and the Pagila contributors](https://github.com/devrimgunduz/pagila) for the DVD rental schema and data, [Robert Treat](https://github.com/xzilla/pagila) for his work on the PostgreSQL port, and Mike Hillyer of the MySQL AB documentation team for the original [Sakila database](https://dev.mysql.com/doc/sakila/en/sakila-introduction.html).
+
 ## SQLite dbt example
 
 The [Pagila Analytics repository](https://github.com/harryvgiunta/pagila-analytics) is a standalone dbt project, not part of the DataPug install. [Use the template](https://github.com/harryvgiunta/pagila-analytics/generate) for your own GitHub remote, or open a clone directly:
@@ -34,7 +36,7 @@ A successful build creates 15 models and runs 64 tests. The film count is 1,000.
 
 **To query the example:** Press **Alt+W** to leave the README. Enter `select count(*) as films from main.film` and press **Ctrl+Enter**. The SQLite dbt target returns `1000` even before a build. After building, you can also query `pagila_analytics_row_count`. No PostgreSQL connection is involved.
 
-Both example wizards download the [pinned project release](https://github.com/harryvgiunta/pagila-analytics/releases/tag/v1.0.0) only on **Create** and verify its size and SHA-256. The SQLite wizard copies the input into a private `pagila.sqlite3` and points sources at `main`. The PostgreSQL wizard uses `public` and leaves out the SQLite file and local profile. See [data provenance](https://github.com/harryvgiunta/pagila-analytics/blob/dev/data/PROVENANCE.txt).
+Both example wizards download the [pinned project release](https://github.com/harryvgiunta/pagila-analytics/releases/tag/v1.0.1) only on **Create** and verify its size and SHA-256. The SQLite wizard copies the input into a private `pagila.sqlite3` and points sources at `main`. The PostgreSQL wizard uses `public` and leaves out the SQLite file and local profile. See [data provenance](https://github.com/harryvgiunta/pagila-analytics/blob/dev/data/PROVENANCE.txt).
 
 <a name="build-the-missing-rentals-fact-table"></a>
 ## Build staff and rentals with AI and Git
