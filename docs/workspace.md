@@ -23,11 +23,11 @@ The file-tab bar shows the current document. On the editor toolbar, the page pin
 
 Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals, running a query maximizes output; **Alt+2** returns to the editor without losing your caret or result selection. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
 
-Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
+Drag a vertical divider to resize Explorer or the right sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for the sidebar. Click the icon to reopen the same tab.
 
-In a dbt project, both sidebar tabs have two review lists. Click a count to expand it, then click a file or press **Enter** to open it. Click the count again to collapse the list.
+In a dbt project, **AI Edits** and **Git** sit beside **Conversations** and **Runs**. Select a review tab to see its full file list. Click a file or select it and press **Enter** to open it.
 
-- **AI Edits** includes proposals from open conversations and files already written by AI that still need review. Opening a proposal returns to its conversation. Review the changes before applying; for written changes, accept, revert or ask for a follow-up.
+- **AI Edits** includes proposals from open conversations and files already written by AI that still need review. Review proposals inline before applying; for written changes, accept, revert or ask for a follow-up.
 - **Git** lists staged, unstaged and untracked files, plus unsaved project drafts. **Diff** shows the selected file’s saved changes. A dash means Git status is unavailable, not that the branch is clean. Accepting an AI edit does not commit it, so the file can stay on the Git list.
 - **dbt selector · all** starts with just the changed dbt resources in that list. You can add dependencies or downstream models and copy the command. Apply proposals and save drafts before running the build. Opening a selector never applies an edit or starts a run.
 

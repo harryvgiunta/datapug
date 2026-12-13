@@ -1,7 +1,7 @@
 """Real project review across shared sidebar views, independent of the editor overlay."""
 from __future__ import annotations
 
-from textual.widgets import Button, Input, OptionList, Static, TextArea
+from textual.widgets import Button, Input, OptionList, Static, Tab, Tabs, TextArea
 
 from datapug.diff_state import DiffMode
 from datapug.tui.diff_view import BranchCompareScreen, DbtBuildSelectorScreen
@@ -69,7 +69,7 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
     async with app.run_test(size=(158, 54)) as pilot:
         app.action_runs()
         await _settle(app, pilot)
-        assert str(app.query_one("#review-git", Button).label) == "Git (0)"
+        assert app.query_one("#sidebar-git", Tab).label_text == "Git (0)"
         (repo / edited).write_text("select 20 as order_id\n", encoding="utf-8")
         _git(repo, "add", edited)
         (repo / edited).write_text("select 30 as order_id\n", encoding="utf-8")
@@ -78,13 +78,17 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
         (repo / "notes.txt").write_text("not a dbt resource", encoding="utf-8")
         before = _git(repo, "status", "--porcelain")
         app.diff_controller.toggle_git_diff()
-        assert await pilot.click("#review-git")
+        assert await pilot.click("#sidebar-git")
         await _settle(app, pilot)
-        assert str(app.query_one("#review-git", Button).label) == "Git (4)"
+        assert app.query_one("#sidebar-git", Tab).label_text == "Git (4)"
         listing = app.query_one("#review-files", OptionList)
         assert listing.is_on_screen and listing.option_count == 4
         assert any("notes.txt" in str(option.prompt) for option in listing.options)
+        assert not app.ai_panel.is_on_screen and not app.runs_panel.is_on_screen
+        assert listing.region.height > 8
         assert await pilot.click("#sidebar-conversations")
+        assert app.ai_panel.is_on_screen and not listing.is_on_screen
+        assert await pilot.click("#sidebar-git")
         assert listing.is_on_screen
         assert await pilot.click("#review-selector")
         assert isinstance(app.screen, DbtBuildSelectorScreen)
@@ -109,7 +113,7 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
         _git(repo, "commit", "-m", "finish review")
         app.git_badge.request_status()
         await _settle(app, pilot)
-        assert str(app.query_one("#review-git", Button).label) == "Git (0)"
+        assert app.query_one("#sidebar-git", Tab).label_text == "Git (0)"
         assert not listing.display and app.query_one("#review-empty").is_on_screen
 
 
@@ -132,7 +136,7 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         await send_chat(app, pilot, "Annotate orders and document the legacy sibling")
         owner = app.ai_panel.chat
         assert owner is not None and set(owner.file_patches()) == {orders, schema}
-        ai = app.query_one("#review-ai", Button)
+        ai = app.query_one("#sidebar-ai-edits", Tab)
         assert str(ai.label) == "AI Edits (2)"
         app.ai_panel.action_clear()
         app.action_runs()
@@ -146,11 +150,13 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         assert (repo / orders).read_text(encoding="utf-8") == original
         await _open_item(app, pilot, orders)
         assert app.ai_panel.chat is owner and app.editor.pending_patch is owner.file_patches()[orders]
+        assert app.query_one("#sidebar-tabs", Tabs).active_tab is ai
+        assert app.query_one("#review-files").is_on_screen and not app.ai_panel.is_on_screen
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         manager = app.diff_controller.active_manager()
         assert manager and manager.is_locked(orders) and str(ai.label) == "AI Edits (2)"
-        assert await pilot.click("#review-git")
+        assert await pilot.click("#sidebar-git")
         await _settle(app, pilot)
         assert await pilot.click("#review-selector")
         assert isinstance(app.screen, DbtBuildSelectorScreen)
@@ -172,8 +178,46 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         app.ai_chats.close_tab(owner.id)
         await pilot.pause()
         assert str(ai.label) == "AI Edits (0)"
-        assert str(app.query_one("#review-git", Button).label) == "Git (2)"
+        assert app.query_one("#sidebar-git", Tab).label_text == "Git (2)"
         assert "Unchanged sibling" in (repo / schema).read_text() and not app.session.history
+
+
+@async_test
+async def test_review_tabs_share_one_strip_and_reopen_without_starting_a_chat(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    path = "models/staging/stg_orders.sql"
+    (repo / path).write_text("select 123 as order_id\n", encoding="utf-8")
+    app = project_app(tmp_path, repo)
+    async with app.run_test(size=(144, 40)) as pilot:
+        await _settle(app, pilot)
+        await pilot.press("alt+3")
+        tabs = app.query_one("#sidebar-tabs", Tabs)
+        peers = [tabs.query_one(f"#sidebar-{name}", Tab) for name in ("conversations", "runs", "ai-edits", "git")]
+        assert [tab.label_text for tab in peers] == ["Conversations", "Runs", "AI Edits (0)", "Git (1)"]
+        assert all(tab.region.y == tabs.region.y and tabs.region.contains_region(tab.region) for tab in peers)
+        assert all(left.region.right <= right.region.x for left, right in zip(peers, peers[1:]))
+        assert not app.query_one("#change-review").is_on_screen
+        await pilot.press("right")
+        assert tabs.active_tab is peers[2] and app.query_one("#review-empty").is_on_screen
+        assert not app.runs_panel.is_on_screen and not app.ai_panel.is_on_screen
+        await pilot.press("right")
+        assert tabs.active_tab is peers[3] and app.query_one("#review-files").is_on_screen
+        await pilot.resize_terminal(80, 24)
+        await pilot.pause()
+        assert not app.editor.is_on_screen and app.query_one("#review-files").is_on_screen
+        assert await pilot.click("#assistant-close")
+        assert app.editor.is_on_screen and app.editor.has_focus
+        assert await pilot.click("#show-sidebar")
+        assert tabs.active_tab is peers[3] and app.query_one("#review-files").is_on_screen
+        await _open_item(app, pilot, path)
+        assert app.editor.is_on_screen and app.editor.has_focus and "123" in app.editor.text
+        assert await pilot.click("#show-sidebar")
+        assert await pilot.click(peers[2])
+        assert app.set_dbt_enabled(False)
+        await pilot.pause()
+        assert app.runs_panel.is_on_screen and tabs.active_tab is peers[1]
+        assert not peers[2].is_on_screen and not peers[3].is_on_screen
+        assert not app.ai_chats.chats and not app.session.pane_visibility["ai"]
 
 
 @async_test
@@ -188,9 +232,9 @@ async def test_new_file_link_is_review_only_and_non_git_is_not_reported_clean(tm
     async with app.run_test(size=(148, 52)) as pilot:
         app.open_dbt_file(str(home), "models/base.sql")
         await send_chat(app, pilot, "Create a new model")
-        assert await pilot.click("#review-git")
+        assert await pilot.click("#sidebar-git")
         assert "clean" not in str(app.query_one("#review-empty", Static).content).lower()
-        assert await pilot.click("#review-ai")
+        assert await pilot.click("#sidebar-ai-edits")
         await _open_item(app, pilot, path)
         assert isinstance(app.screen, NewFileReview)
         await pilot.press("escape")

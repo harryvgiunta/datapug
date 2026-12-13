@@ -136,7 +136,7 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.hover(sidebar)
         await pilot.pause(0.1)
         tip = app.screen.query_one(Tooltip)
-        assert tip.display and str(tip.content) == "toggle Conversations / Runs"
+        assert tip.display and "sidebar" in str(tip.content).lower()
         assert await pilot.click(sidebar)
         await pilot.pause()
         middle = assert_toolbar_above_editor(app)

@@ -381,16 +381,66 @@ class AssistantSlot(Vertical):
     # None means explicitly closed without changing the saved Conversations preference.
     view: str | None = "conversations"
     BINDINGS = [Binding("escape", "close", "Hide sidebar", show=False, id="assistant_close")]
+    REVIEW_MODES = {"ai-edits": DiffMode.AI_REVIEW, "git": DiffMode.GIT_DIFF}
+
+    def __init__(self, ide: DataPugApp) -> None:
+        super().__init__(id="assistant-slot")
+        self.review = ChangeReview(ide)
+        self.conversations = Tab("Conversations", id="sidebar-conversations")
+        self.ai_edits = Tab("AI Edits (0)", id="sidebar-ai-edits")
+        self.git = Tab("Git (—)", id="sidebar-git")
+        self.ai_edits.tooltip = "Proposals from open conversations and files awaiting AI review"
+        self.git.tooltip = "Staged, unstaged and untracked files, plus project drafts"
+        self.ai_edits.display = self.git.display = False
+        self.tabs = Tabs(self.conversations, Tab("Runs", id="sidebar-runs"), self.ai_edits, self.git,
+                         id="sidebar-tabs")
+
+    @property
+    def auxiliary(self) -> bool:
+        return self.view not in (None, "conversations")
+
+    def sync_reviews(self, badges: WorkspaceModelBadges) -> None:
+        if not self.is_mounted:
+            return
+        if not badges.enabled and self.tabs.active.removeprefix("sidebar-") in self.REVIEW_MODES:
+            # Don't reopen a closed sidebar or start a chat when leaving a project.
+            if self.view is not None:
+                self.select_view("runs")
+            else:
+                self.tabs.active = "sidebar-runs"
+        self.ai_edits.display = self.git.display = badges.enabled
+        self.review.sync(badges)
+        self._label_tabs()
+
+    def on_resize(self) -> None:
+        self._label_tabs()
+
+    def _label_tabs(self) -> None:
+        # Keep the counts reachable when the splitter narrows the strip.
+        ai, git = self.review.counts
+        width = self.tabs.size.width or 39
+        extra = len(ai) + len(git) - 2
+        compact = self.ai_edits.display and width < 39 + extra
+        tight = width < 31 + extra
+        gap = "" if width < 25 + extra else " "
+        for tab, label in (
+            (self.conversations, "Chats" if compact else "Conversations"),
+            (self.ai_edits, f"{'AI' if tight else 'AI Edits'}{gap}({ai})"),
+            (self.git, f"Git{gap}({git})"),
+        ):
+            if tab.label_text != label:
+                tab.label = label
 
     def select_view(self, view: str | None) -> None:
         self.view = view
         self.query_one(ConversationTabs).display = view == "conversations"
         self.query_one(RunsPanel).display = view == "runs"
+        self.review.select_mode(self.REVIEW_MODES.get(view or ""))
         if view != "conversations":
             # A hidden conversation may still receive replies, but isn't foreground authority.
             self.query_one(AIPanel).display = False
         if view is not None:
-            self.query_one("#sidebar-tabs", Tabs).active = f"sidebar-{view}"
+            self.tabs.active = f"sidebar-{view}"
 
     def action_close(self) -> None:
         cast("DataPugApp", self.app)._close_assistant()
@@ -565,7 +615,7 @@ class DataPugApp(App):
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
-        self.change_review = ChangeReview(self)
+        self._sidebar = AssistantSlot(self)
         self.inline_git: InlineGit | None = None
         self._compiled_dbt: _CompiledDbt | None = None
         self.runs = WorkspaceRuns(self)
@@ -696,8 +746,8 @@ class DataPugApp(App):
                     yield Button("×", id="lineage-tab-close", compact=True, tooltip="Close Lineage tab")
                 yield Button("+", id="tab-new", compact=True, tooltip=binding_tooltip(self.BINDINGS, "new_query"))
             yield Static("Function editor", id="function-heading")
-            yield Button("◨", id="show-sidebar", name="Toggle Conversations / Runs", classes="pane-opener",
-                         compact=True, tooltip="toggle Conversations / Runs")
+            yield Button("◨", id="show-sidebar", name="Open right sidebar", classes="pane-opener",
+                         compact=True, tooltip="Open right sidebar")
         with Horizontal(id="body"):
             with ExplorerSlot(id="explorer-slot"):
                 initial_tab = self.session.workspace["explorer_tab"]
@@ -843,14 +893,13 @@ class DataPugApp(App):
                 yield HistoryPreview(id="history-preview")
             yield PaneSplitter("#assistant-slot", "width", "ai", reverse=True,
                                min_size=28, min_remaining=30, id="ai-splitter")
-            with AssistantSlot(id="assistant-slot"):
+            with self._sidebar:
                 with Horizontal(id="assistant-controls", classes="pane-controls"):
-                    yield Tabs(Tab("Conversations", id="sidebar-conversations"), Tab("Runs", id="sidebar-runs"),
-                               id="sidebar-tabs")
+                    yield self._sidebar.tabs
                     yield Button(Content("[x]"), id="assistant-close", classes="pane-close",
                                  compact=True, tooltip="Hide sidebar · " + binding_tooltip(self.BINDINGS, "runs")
                                  + " · " + binding_tooltip(self.BINDINGS, "conversations"))
-                yield self.change_review
+                yield self._sidebar.review
                 yield ConversationTabs(id="conversation-tabs")
                 yield AIPanel(
                     self.session, self._ai_target, self._apply_ai_document,
@@ -2447,7 +2496,7 @@ class DataPugApp(App):
         badges = collect_workspace_badges(self)
         sig = badges.signature()
         self.model_badges = badges
-        self.change_review.sync(badges)
+        self._sidebar.sync_reviews(badges)
         self._sync_schema_baseline_button()
         baseline_label = self.diff_controller.baseline_button_label() if badges.enabled else ""
         changed = (sig, baseline_label) != self._badge_sig
@@ -2639,36 +2688,40 @@ class DataPugApp(App):
 
     @on(Button.Pressed, "#show-sidebar")
     def _show_sidebar(self) -> None:
-        if self.query_one("#sidebar-tabs", Tabs).active == "sidebar-runs":
-            self.show_runs()
-        else:
+        view = self._sidebar.tabs.active.removeprefix("sidebar-")
+        if view == "conversations":
             self.action_conversations()
+        else:
+            self._show_sidebar_view(view)
 
     @on(Button.Pressed, "#assistant-close")
     def _close_assistant(self) -> None:
-        if self.query_one(AssistantSlot).view == "runs":
-            self.hide_runs()
+        if self._sidebar.auxiliary:
+            self._sidebar.select_view(None)
+            self._focus_editor()
+            self._refresh_splitters()
             return
         if not self.update_settings(panes={"ai": False}):
             return
         self.set_pane("ai", False)
 
     def hide_runs(self) -> None:
-        slot = self.query_one(AssistantSlot)
-        if slot.view == "runs":
-            slot.select_view(None)
-            self._focus_editor()
-            self._refresh_splitters()
+        if self._sidebar.view == "runs":
+            self._close_assistant()
 
     def show_runs(self) -> None:
+        self._show_sidebar_view("runs")
+
+    def _show_sidebar_view(self, view: str) -> None:
         if self._modal_open():
             return
         self.palette.close()
         self.workspace_layout.set_drawer(False)
-        self.query_one(AssistantSlot).select_view("runs")
-        self.runs.sync()
+        self._sidebar.select_view(view)
+        if view == "runs":
+            self.runs.sync()
         self._refresh_splitters()
-        self.query_one("#sidebar-tabs", Tabs).focus(scroll_visible=False)
+        self._sidebar.tabs.focus(scroll_visible=False)
 
     def action_runs(self) -> None:
         if not self._modal_open():
@@ -2680,11 +2733,8 @@ class DataPugApp(App):
         event.stop()
         if event.tab.id != event.tabs.active:
             return
-        slot = self.query_one(AssistantSlot)
-        if event.tab.id == "sidebar-runs" and slot.view != "runs" and slot.display:
-            self.show_runs()
-        elif event.tab.id == "sidebar-conversations" and slot.view == "runs":
-            self.action_conversations()
+        if self._sidebar.display and event.tab.id != f"sidebar-{self._sidebar.view}":
+            self._show_sidebar()
 
     def pane_visible(self, name: str) -> bool:
         """Read tab visibility, the explorer preference or the live AI panel."""
@@ -7164,7 +7214,7 @@ class DataPugApp(App):
         event.stop()
         self.ai_panel.action_clear()
 
-    def open_ai_chat(self, chat_id: str | None) -> None:
+    def open_ai_chat(self, chat_id: str | None, *, reveal: bool = True) -> None:
         chat = self.ai_chats.chats.get(chat_id) if chat_id else None
         if chat is None:
             return
@@ -7180,7 +7230,7 @@ class DataPugApp(App):
             self._open_fn(reveal_list=False)
         elif self.function_mode:
             self.action_workspace()
-        self.ai_panel.select_chat(chat.id)
+        self.ai_panel.select_chat(chat.id, reveal=reveal)
 
     def _open_fn(self, focus: str = "", new_name: str = "", new_body: str = "", *,
                  restore_draft: bool = True, reveal_list: bool = True) -> None:

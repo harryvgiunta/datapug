@@ -1146,6 +1146,7 @@ SettingsScreen {
 }
 
 #sidebar-tabs { width: 1fr; }
+#assistant-close { width: 3; min-width: 3; }
 #assistant-slot > #runs-panel { display: none; }
 #runs-history > SelectCurrent { height: 1; border: none !important; padding: 0 1; }
 #runs-history > SelectCurrent #label { text-wrap: nowrap; text-overflow: ellipsis; }

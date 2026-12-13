@@ -1,4 +1,4 @@
-"""Project review lists shared by Conversations and Runs."""
+"""Project file lists for the AI Edits and Git sidebar tabs."""
 from __future__ import annotations
 
 import asyncio
@@ -57,12 +57,12 @@ class ChangeReview(Vertical):
     """Keep the lists independent of the selected chat and diff overlay."""
 
     DEFAULT_CSS = """
-    ChangeReview { display: none; height: auto; }
+    ChangeReview { display: none; height: 1fr; }
     ChangeReview Horizontal { height: 1; }
-    ChangeReview Button { width: 1fr; min-width: 0; padding: 0; }
-    ChangeReview #review-ai, ChangeReview #review-selector { width: 3fr; }
-    ChangeReview #review-git, ChangeReview #review-diff { width: 2fr; }
-    ChangeReview #review-files { height: auto; max-height: 8; border: none; padding: 0; }
+    ChangeReview Button { min-width: 0; padding: 0; }
+    ChangeReview #review-selector { width: 3fr; }
+    ChangeReview #review-diff { width: 2fr; }
+    ChangeReview #review-files { height: 1fr; border: none; padding: 0; }
     ChangeReview #review-empty { height: auto; color: $text-muted; }
     """
 
@@ -79,11 +79,6 @@ class ChangeReview(Vertical):
         self._error = ""
 
     def compose(self) -> ComposeResult:
-        with Horizontal():
-            yield Button("AI Edits (0)", id="review-ai", compact=True,
-                         tooltip="Proposals from open conversations and files awaiting AI review")
-            yield Button("Git (—)", id="review-git", compact=True,
-                         tooltip="Staged, unstaged and untracked files, plus project drafts")
         yield OptionList(id="review-files")
         yield Static("", id="review-empty", markup=False)
         with Horizontal(id="review-actions"):
@@ -97,6 +92,10 @@ class ChangeReview(Vertical):
             button.active_effect_duration = 0
         self._render_list()
 
+    @property
+    def counts(self) -> tuple[str, str]:
+        return str(len(self._ai)), str(len(self._git)) if self._status else "—"
+
     def sync(self, badges: WorkspaceModelBadges) -> None:
         if not self.is_mounted:
             return
@@ -104,11 +103,9 @@ class ChangeReview(Vertical):
         scope = (ide._dbt_home, ide._workspace_key) if badges.enabled else None
         if scope != self._scope:
             self._scope = scope
-            self._mode = None
             self._status = None
             self._ai = self._git = self._rows = ()
             self.query_one(OptionList).clear_options()
-        self.display = scope is not None
         if not scope:
             return
         manager = ide.diff_controller.cached_manager()
@@ -117,14 +114,13 @@ class ChangeReview(Vertical):
             [*(_Item(edit.path, proposal=edit) for edit in badges.proposals), *(_Item(path) for path in locked)],
             key=lambda item: item.path,
         ))
-        self.query_one("#review-ai", Button).label = f"AI Edits ({len(self._ai)})"
         status, self._error = ide.git_badge.snapshot_for(*scope)
         drafts = ide._unsaved_dbt_draft_paths() if status else ()
         if status is not self._status or drafts != self._drafts:
             self._status, self._drafts = status, drafts
             self._git = _git_items(status, drafts) if status else ()
-        self.query_one("#review-git", Button).label = f"Git ({len(self._git)})" if status else "Git (—)"
-        self._render_list()
+        if self._mode is not None:
+            self._render_list()
 
     def _label(self, item: _Item) -> Text:
         if change := item.change:
@@ -146,8 +142,6 @@ class ChangeReview(Vertical):
     def _render_list(self) -> None:
         ai = self._mode == DiffMode.AI_REVIEW
         git = self._mode == DiffMode.GIT_DIFF
-        self.query_one("#review-ai", Button).variant = "primary" if ai else "default"
-        self.query_one("#review-git", Button).variant = "primary" if git else "default"
         rows = self._ai if ai else self._git if git else ()
         listing = self.query_one(OptionList)
         if rows != self._rows:
@@ -168,17 +162,13 @@ class ChangeReview(Vertical):
                 text = self._error or "No Git status available for this project."
             note.update(text)
 
-    @on(Button.Pressed, "#review-ai")
-    @on(Button.Pressed, "#review-git")
-    def _toggle(self, event: Button.Pressed) -> None:
-        event.stop()
-        mode = DiffMode.AI_REVIEW if event.button.id == "review-ai" else DiffMode.GIT_DIFF
-        self._mode = None if mode == self._mode else mode
-        if self._mode == DiffMode.GIT_DIFF:
+    def select_mode(self, mode: DiffMode | None) -> None:
+        self._mode = mode
+        self.display = mode is not None
+        if mode == DiffMode.GIT_DIFF:
             self.ide.git_badge.request_status()
-        self._render_list()
-        if self._rows:
-            self.query_one(OptionList).focus()
+        if mode is not None:
+            self._render_list()
 
     def _selected(self) -> _Item | None:
         index = self.query_one(OptionList).highlighted
@@ -191,7 +181,8 @@ class ChangeReview(Vertical):
 
     def _current(self) -> bool:
         ide = self.ide
-        return (not ide._closing and not ide._modal_open() and self.is_on_screen and ide.session.dbt_enabled
+        return (self._mode is not None and not ide._closing and not ide._modal_open() and self.is_on_screen
+                and ide.session.dbt_enabled
                 and self._scope == (ide._dbt_home, ide.session.source_key()))
 
     @on(OptionList.OptionSelected, "#review-files")
@@ -212,7 +203,8 @@ class ChangeReview(Vertical):
                 key = None if edit.page else edit.path
                 if not chat or chat.closed or (edit.patch and chat.file_patches().get(key) is not edit.patch):
                     return
-                ide.open_ai_chat(chat.id)
+                # Bind inline Apply to its owner without replacing the user's worklist with chat.
+                ide.open_ai_chat(chat.id, reveal=edit.patch is None)
                 if edit.patch:
                     ide.pending_edits.open(chat, key)
                 return
