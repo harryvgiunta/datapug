@@ -24,6 +24,7 @@ from datapug.tui.diff_view import (
     InitGitScreen,
     LineageDiffPopup,
     OrphanedReviewScreen,
+    RevertConflictScreen,
     UnifiedDiffBar,
     UnifiedDiffRenderer,
 )
@@ -178,6 +179,50 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
             assert deleted_file.read_text(encoding="utf-8") == "select 'restore_me'\n"
             assert not app.editor.diff_lock_reason
             assert not (home / ".git").exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('action', ['revert-all', 'revert-hunk'])
+def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
+    repo = _make_dbt_repo(tmp_path / 'shop')
+    name = 'models/staging/stg_orders.sql'
+    path = repo / name
+    original = path.read_bytes()
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(150, 50)) as pilot:
+            app.open_dbt_file(str(repo), name)
+            await pilot.pause()
+            app.diff_controller.capture_before_ai(str(repo), [name])
+            path.write_bytes(b'select 2\n')
+            app.editor.load_text('select 2\n')
+            app.diff_controller.finish_ai_write(str(repo), [name])
+            await pilot.pause()
+            path.write_bytes(b'select 3\n')
+            assert await pilot.click('#diff-' + action)
+            await pilot.pause()
+            assert isinstance(app.screen, RevertConflictScreen)
+            assert name in str(app.screen.query_one('#revert-conflicts', Static).content)
+            assert app.focused is app.screen.query_one('#dbt-close')
+            await pilot.press('escape' if action == 'revert-all' else 'enter')
+            await pilot.pause()
+            assert path.read_bytes() == b'select 3\n' and app.editor.diff_lock_reason
+
+            assert await pilot.click('#diff-' + action)
+            await pilot.pause()
+            path.write_bytes(b'select 4\n')
+            assert await pilot.click('#revert-confirm')
+            await pilot.pause()
+            assert path.read_bytes() == b'select 4\n' and app.editor.diff_lock_reason
+
+            assert await pilot.click('#diff-' + action)
+            await pilot.pause()
+            assert await pilot.click('#revert-confirm')
+            await pilot.pause()
+            assert path.read_bytes() == original and not app.editor.diff_lock_reason
+            assert app.editor.text.replace('\r\n', '\n') == path.read_text(encoding='utf-8')
 
     asyncio.run(scenario())
 

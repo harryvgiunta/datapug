@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import unified_diff
 from functools import wraps
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from importlib import resources
 import json
 import os
@@ -26,6 +26,8 @@ from threading import RLock, Thread, Timer
 import time
 from typing import Any, Literal
 
+from datapug.dbt import DbtError
+from datapug.dbt_files import _FilePublisher, _byte_revision, _rollback_files
 from datapug.dbt_run import _WindowsJob
 from datapug.storage import data_directory
 
@@ -90,6 +92,26 @@ class FileDiff:
     @property
     def deletions(self) -> int:
         return sum(1 for hunk in self.hunks for line in hunk.lines if line.kind == "removed")
+
+
+@dataclass(frozen=True, slots=True)
+class RevertConfirmation:
+    """Consent applies only to this operation, review baseline and exact disk contents."""
+
+    workspace: Path
+    base: str
+    path: str | None
+    hunk_index: int | None
+    hunk: DiffHunk | None
+    revisions: tuple[tuple[str, str], ...]
+    conflicts: tuple[str, ...]
+
+
+class ExternalEditConflict(ShadowGitError):
+    def __init__(self, confirmation: RevertConfirmation) -> None:
+        self.confirmation = confirmation
+        super().__init__('AI Review files changed externally or could not be verified. '
+                         'Confirm before reverting: ' + ', '.join(confirmation.conflicts))
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,8 +253,7 @@ def _file_fingerprint(path: Path) -> dict[str, object] | None:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    with path.open("rb") as handle:
-        digest = file_digest(handle, "sha256").hexdigest()
+    digest = _byte_revision(path)
     return {
         "exists": True,
         "mtime_ns": st.st_mtime_ns,
@@ -1053,9 +1074,13 @@ class ShadowGit:
             ws_rel = _normalize_rel_path(raw_path)
             repo_rel = self._to_repo_path(ws_rel)
             if ws_rel in tracked:
-                # Preserve the original baseline, but don't mistake a follow-up
-                # write's temporary absence (or AI deletion) for a user deletion.
-                tracked[ws_rel]["post_ai"] = None
+                # Keep the last known fingerprint through follow-ups. A subsequent
+                # AI write must not turn earlier external edits into safe revert targets.
+                entry = tracked[ws_rel]
+                current = _file_fingerprint(self._repo_file(repo_rel))
+                if self._is_externally_modified(entry, str(current['sha256']) if current else ''):
+                    entry['external'] = True
+                entry['pending'] = True
                 continue
             if not self._hash_file_into_index(repo_rel, self.temp_index, respect_gitignore=respect_gitignore):
                 continue
@@ -1102,6 +1127,7 @@ class ShadowGit:
             repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
             disk_path = self._repo_file(repo_rel)
             entry["post_ai"] = _file_fingerprint(disk_path) or {"exists": False}
+            entry.pop('pending', None)
             tracked[ws_rel] = entry
         meta["tracked"] = tracked
         self._write_meta(meta)
@@ -1119,7 +1145,7 @@ class ShadowGit:
         removed = []
         for path, entry in tracked.items():
             post = entry.get("post_ai") if isinstance(entry, dict) else None
-            if not isinstance(post, dict) or post.get("exists") is not True:
+            if not isinstance(post, dict) or post.get('exists') is not True or entry.get('pending'):
                 continue  # AI deleted the file, or its write was never confirmed.
             try:
                 (self.workspace / _normalize_rel_path(path)).lstat()
@@ -1179,23 +1205,31 @@ class ShadowGit:
             )
         return TurnMetadata()
 
-    def _read_ref_blob(self, ref: str, repo_path: str) -> tuple[str, bytes] | None:
+    def _read_ref_blob(self, ref: str, repo_path: str, *, restoring: bool = False) -> tuple[str, bytes] | None:
         """Return ``(mode, raw_bytes)`` for a blob at ``ref:repo_path``, or None."""
         code, entry, _ = self._exec("ls-tree", "-z", ref, "--", repo_path, index_file=self.read_index)
+        if code and restoring:
+            raise ShadowGitError(f'Cannot inspect the review baseline for {repo_path}.')
         if code != 0 or not entry:
             return None
         info, _, _ = entry.partition(b"\t")
         parts = info.split()
         if len(parts) < 3 or parts[1] != b"blob":
+            if restoring:
+                raise ShadowGitError(f'Not a regular review file: {repo_path}.')
             return None
         mode = parts[0].decode("ascii", errors="ignore")
         oid = parts[2].decode("ascii", errors="ignore")
         code, size_out, _ = self._exec("cat-file", "-s", oid, index_file=self.read_index)
+        if code and restoring:
+            raise ShadowGitError(f'Cannot read the review baseline for {repo_path}.')
         if code != 0:
             return None
         if int(size_out.strip() or b"0") > _MAX_BLOB_BYTES:
             raise ShadowGitError(f"Blob {repo_path} exceeds the 2 MiB limit.")
         code, data, _ = self._exec("cat-file", "blob", oid, index_file=self.read_index, limit=_MAX_BLOB_BYTES)
+        if code and restoring:
+            raise ShadowGitError(f'Cannot restore the review baseline for {repo_path}.')
         if code != 0:
             return None
         return mode, data
@@ -1210,22 +1244,14 @@ class ShadowGit:
         _, data = blob
         return _decode_utf8_text(data)
 
-    def _is_externally_modified(self, ws_rel: str, entry: dict[str, object]) -> bool:
-        recorded = entry.get("post_ai")
-        if not isinstance(recorded, dict):
-            return False
-        repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
-        disk_path = self._repo_file(repo_rel)
-        current = _file_fingerprint(disk_path) or {"exists": False}
-        if bool(recorded.get("exists")) != bool(current.get("exists")):
+    @staticmethod
+    def _is_externally_modified(entry: dict[str, object], revision: str) -> bool:
+        recorded = entry.get('post_ai')
+        if entry.get('external') or not isinstance(recorded, dict):
             return True
-        if not current.get("exists"):
-            return False
-        if recorded.get("size") != current.get("size"):
-            return True
-        if recorded.get("sha256") != current.get("sha256"):
-            return True
-        return False
+        if not revision:
+            return recorded.get('exists') is not False
+        return recorded.get('exists') is not True or recorded.get('sha256') != revision
 
     def _discover_ai_review_without_meta(self) -> list[FileDiff]:
         base = self.ai_base_commit()
@@ -1269,7 +1295,6 @@ class ShadowGit:
             if not isinstance(entry, dict):
                 continue
             repo_rel = str(entry.get("repo_path") or self._to_repo_path(ws_rel))
-            ext_mod = self._is_externally_modified(ws_rel, entry)
             base_blob = self._read_ref_blob(base, repo_rel)
             base_bytes = base_blob[1] if base_blob is not None else None
             disk_path = self._repo_file(repo_rel)
@@ -1277,6 +1302,8 @@ class ShadowGit:
 
             if base_bytes == disk_bytes:
                 continue
+            revision = sha256(disk_bytes).hexdigest() if disk_bytes is not None else ''
+            ext_mod = self._is_externally_modified(entry, revision)
             if base_bytes is None and disk_bytes is not None:
                 results.append(_added_file_diff(ws_rel, disk_bytes, externally_modified=ext_mod))
                 continue
@@ -1423,67 +1450,143 @@ class ShadowGit:
         self.temp_index.unlink(missing_ok=True)
         self.meta_path.unlink(missing_ok=True)
 
-    @_synchronized
-    def revert_hunk(self, path: str, hunk_index: int) -> bool:
-        """Reverse-apply one AI hunk via ``git apply -R --unidiff-zero``.
+    def _revert_plan(self, files: _FilePublisher, base: str, tracked: dict[str, dict[str, object]],
+                     path: str | None, hunk_index: int | None) -> RevertConfirmation:
+        # Preflight *every* target before reverting even the first clean file.
+        revisions = []
+        conflicts = []
+        names = sorted(tracked) if path is None else [path] if path in tracked else []
+        for name in names:
+            if not isinstance(tracked[name], dict) or name != _normalize_rel_path(name):
+                raise ShadowGitError('Invalid AI review metadata. Cannot safely revert these files.')
+            disk = files.editable_path(name)
+            identity = files._identity(name)
+            if identity is not None and not stat.S_ISREG(identity.st_mode):
+                raise ShadowGitError(f'Not a regular review file: {name}.')
+            revision = _byte_revision(disk) if identity is not None else ''
+            revisions.append((name, revision))
+            if self._is_externally_modified(tracked[name], revision):
+                conflicts.append(name)
 
-        Returns True if the file now has zero unresolved AI hunks (unlocked).
-        """
-        ws_rel = _normalize_rel_path(path)
-        diffs = self.diff_ai_review(ws_rel)
-        if not diffs:
-            self._prune_resolved_ai_path(ws_rel)
-            return True
-        file_diff = diffs[0]
-        if file_diff.status in {"added", "deleted"} or file_diff.binary:
-            return self.revert_file(ws_rel)
-        if not 0 <= hunk_index < len(file_diff.hunks):
-            raise ShadowGitError(f"Hunk index {hunk_index} out of range for {ws_rel}.")
+        hunk = None
+        if path is not None and hunk_index is not None and revisions:
+            diffs = self.diff_ai_review(path)
+            if not diffs:
+                raise ShadowGitError(f'No current AI hunk for {path}. Refresh before reverting.')
+            if diffs[0].status not in {'added', 'deleted'} and not diffs[0].binary:
+                if not 0 <= hunk_index < len(diffs[0].hunks):
+                    raise ShadowGitError(f'Hunk index {hunk_index} out of range for {path}.')
+                hunk = diffs[0].hunks[hunk_index]
+        return RevertConfirmation(self.workspace, base, path, hunk_index, hunk, tuple(revisions), tuple(conflicts))
 
-        hunk = file_diff.hunks[hunk_index]
-        code, _, err = self._exec(
-            "apply", "-R", "--unidiff-zero", "--whitespace=nowarn",
-            stdin_bytes=hunk.raw_patch,
-            index_file=self.temp_index,
-        )
-        if code != 0:
-            msg = err.decode("utf-8", errors="replace").strip()
-            raise ShadowGitError(f"Could not revert hunk {hunk_index + 1} for {ws_rel}: {msg}")
-        self.record_after_ai([ws_rel])
-        if not self.diff_ai_review(ws_rel):
-            self._prune_resolved_ai_path(ws_rel)
-            return True
-        return False
+    def _reverse_hunk(self, path: str, disk: Path, revision: str, mode: str, hunk: DiffHunk) -> bytes:
+        # Apply only to the scratch index. A worktree `git apply -R` could race
+        # another editor, and would bypass the same capture checks as Revert All.
+        data = _safe_read_disk_bytes(disk)
+        if data is None or sha256(data).hexdigest() != revision:
+            raise ShadowGitError(f'{path} changed on disk before reverting.')
+        repo_path = self._to_repo_path(path)
+        self._store_blob(repo_path, self.read_index, mode, data)
+        code, _, err = self._exec('apply', '--cached', '-R', '--unidiff-zero', '--whitespace=nowarn',
+                                  stdin_bytes=hunk.raw_patch, index_file=self.read_index)
+        if code:
+            msg = err.decode('utf-8', errors='replace').strip()
+            raise ShadowGitError(f'Could not revert hunk {hunk.index + 1} for {path}: {msg}')
+        code, result, _ = self._exec('cat-file', 'blob', f':{repo_path}', index_file=self.read_index,
+                                     limit=_MAX_BLOB_BYTES)
+        if code:
+            raise ShadowGitError(f'Could not read the reverted hunk for {path}.')
+        return result
 
-    @_synchronized
-    def revert_file(self, path: str) -> bool:
-        """Revert a single file back to its exact ``refs/ide/ai-base`` state."""
-        ws_rel = _normalize_rel_path(path)
+    def _revert(self, path: str | None, hunk_index: int | None,
+                confirmation: RevertConfirmation | None) -> tuple[tuple[str, ...], bool]:
+        """Return affected paths and whether the requested file is fully resolved."""
         base, meta = self._review_state()
-        if base is None or (meta.get("tracked") and ws_rel not in meta["tracked"]):
-            return True
-        repo_rel = self._to_repo_path(ws_rel)
-        disk_path = self._repo_file(repo_rel)
-        base_blob = self._read_ref_blob(base, repo_rel)
-        if base_blob is None:
-            # AI created a brand-new file that did not exist in ai-base -> delete from disk.
-            disk_path.unlink(missing_ok=True)
-        else:
-            mode, data = base_blob
-            disk_path.parent.mkdir(parents=True, exist_ok=True)
-            disk_path.write_bytes(data)
-            if os.name != "nt" and mode == "100755":
-                os.chmod(disk_path, 0o755)
-        self._prune_resolved_ai_path(ws_rel)
-        return True
+        if base is None:
+            if confirmation is not None:
+                raise ShadowGitError('AI Review has ended. Nothing was reverted.')
+            return (), True
+        tracked = meta.get('tracked')
+        if not isinstance(tracked, dict) or not tracked:
+            # Orphan recovery: no post-write fingerprints means no implicit consent.
+            tracked = {item.path: {} for item in self._discover_ai_review_without_meta()}
+        try:
+            files = _FilePublisher(self.workspace)
+            plan = self._revert_plan(files, base, tracked, path, hunk_index)
+        except (DbtError, OSError) as exc:
+            raise ShadowGitError(f'Cannot verify AI review files: {exc}') from exc
+        if confirmation is not None and confirmation != plan:
+            raise ShadowGitError('AI Review or files changed again. Review the changes before reverting.')
+        if plan.conflicts and confirmation is None:
+            raise ExternalEditConflict(plan)
+        if not plan.revisions:
+            return (), True
+
+        published = []
+        try:
+            resolved = True
+            for name, before in plan.revisions:
+                blob = self._read_ref_blob(base, self._to_repo_path(name), restoring=True)
+                mode, data = blob if blob is not None else ('100644', None)
+                if mode not in {'100644', '100755'}:
+                    raise ShadowGitError(f'Not a regular review file: {name}.')
+                if plan.hunk is not None:
+                    data = self._reverse_hunk(name, files.editable_path(name), before, mode, plan.hunk)
+                    resolved = blob is not None and data == blob[1]
+                after = sha256(data).hexdigest() if data is not None else None
+                if before == (after or ''):
+                    if plan.hunk is not None:
+                        raise ShadowGitError(f'The selected hunk no longer applies to {name}.')
+                    continue
+                published.append(files._publish(name, before, after, data, files._identity(name),
+                                                mode=0o755 if mode == '100755' else 0o644))
+
+            if self.ai_base_commit() != base or self._read_meta() != meta:
+                raise ShadowGitError('AI Review changed during revert. Refresh before retrying.')
+            for change in published:
+                change.check(files)
+            if path is None or (resolved and len(tracked) == 1):
+                self._clear_ai_review(base)
+            else:
+                if resolved:
+                    del tracked[path]
+                else:
+                    # Only the selected hunk was authorized. Never bless other
+                    # external edits, or fingerprint a later save as our own.
+                    change = published[0]
+                    assert change.identity is not None
+                    tracked[path]['post_ai'] = {'exists': True, 'sha256': change.after,
+                                                'size': change.identity.st_size, 'mtime_ns': change.identity.st_mtime_ns}
+                    tracked[path].pop('pending', None)
+                    if plan.conflicts:
+                        tracked[path]['external'] = True
+                meta['tracked'] = tracked
+                self._write_meta(meta)
+        except (DbtError, OSError, ShadowGitError) as exc:
+            errors = _rollback_files(files, published)
+            if errors:
+                raise ShadowGitError(f'Revert failed: {exc} Rollback incomplete; inspect: ' + '; '.join(errors)) from exc
+            raise ShadowGitError(f'Revert failed: {exc}') from exc
+        for change in published:
+            change.finish()
+        return tuple(name for name, _ in plan.revisions), resolved
 
     @_synchronized
-    def revert_all(self) -> tuple[str, ...]:
-        """Revert every file tracked in ``AI_REVIEW`` back to ``refs/ide/ai-base``."""
-        paths = self.tracked_ai_paths()
-        for ws_rel in paths:
-            self.revert_file(ws_rel)
-        self.accept_all()
+    def revert_hunk(self, path: str, hunk_index: int, *, confirmation: RevertConfirmation | None = None) -> bool:
+        """Reverse one hunk, or the entire file for additions, deletions and binary changes."""
+        _, resolved = self._revert(_normalize_rel_path(path), hunk_index, confirmation)
+        return resolved
+
+    @_synchronized
+    def revert_file(self, path: str, *, confirmation: RevertConfirmation | None = None) -> bool:
+        """Restore a single file to the current AI review baseline."""
+        _, resolved = self._revert(_normalize_rel_path(path), None, confirmation)
+        return resolved
+
+    @_synchronized
+    def revert_all(self, *, confirmation: RevertConfirmation | None = None) -> tuple[str, ...]:
+        """Restore the entire review only after checking every outstanding path."""
+        paths, _ = self._revert(None, None, confirmation)
         return paths
 
     @_synchronized

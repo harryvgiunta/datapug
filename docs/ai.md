@@ -47,6 +47,8 @@ Reopening a workspace restores pending edits for review, including the remaining
 
 If you applied changes but haven’t accepted or reverted them, choose **Resume AI Review** to open the first outstanding change on disk. You can review it while the saved connection reconnects. **Discard Baseline** keeps the files as they are and removes the comparison.
 
+If a file changes outside DataPug during AI Review, **Revert All** waits for confirmation before changing any file. **Revert Hunk** also asks before discarding edits in that file. Choose **Cancel** or press **Esc** to keep the files and continue reviewing. **Revert Anyway** can discard external edits, including deleting a file added during review. If the files change again, review them before retrying. Files you [deleted after the AI write](dbt-files.md#delete-a-model) stay deleted.
+
 ### Structured questions and approvals
 
 When the assistant needs clarification or permission (for example, saving a local function or running a dbt command), DataPug renders the RPC `select`, `input`, `confirm`, or multi-field `form` request natively:

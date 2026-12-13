@@ -40,13 +40,17 @@ from datapug.lineage_diff import (
     analyze_lineage_diff,
 )
 from datapug.shadow_git import (
+    ExternalEditConflict,
     FileDiff,
     GitInitResult,
     OrphanedReview,
+    RevertConfirmation,
     ShadowGitError,
     initialize_git_repository,
 )
 from datapug.yaml_review import EntryKey
+
+from .dbt import DbtDialog
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -657,6 +661,40 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
     @on(Button.Pressed, "#selector-close")
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class RevertConflictScreen(DbtDialog):
+    """Require a deliberate choice before discarding changes outside AI Review."""
+
+    AUTO_FOCUS = '#dbt-close'
+    DEFAULT_CSS = 'RevertConflictScreen VerticalScroll { height: auto; max-height: 45vh; }'
+
+    def __init__(self, plan: RevertConfirmation) -> None:
+        super().__init__()
+        self._plan = plan
+
+    def compose(self) -> ComposeResult:
+        plan = self._plan
+        if plan.path is None:
+            effect = 'Revert All restores every pending file to its review baseline and deletes files added since then.'
+        elif plan.hunk is not None:
+            effect = f'Reverting hunk {plan.hunk.index + 1} discards the changes shown below.'
+        else:
+            effect = 'Reverting restores the entire file to its review baseline or deletes it if it was added.'
+        with Vertical(classes='dbt-dialog'):
+            yield Static('Discard external edits?', id='dbt-message')
+            yield Static(effect + ' These files changed outside DataPug or could not be verified:')
+            with VerticalScroll():
+                yield Static('\n'.join(plan.conflicts), id='revert-conflicts', markup=False)
+                if plan.hunk is not None:
+                    yield Static(plan.hunk.raw_patch.decode('utf-8', errors='replace'), markup=False)
+            with Horizontal(classes='dbt-buttons'):
+                yield Button('Cancel', id='dbt-close', compact=True)
+                yield Button('Revert Anyway', id='revert-confirm', variant='error', compact=True)
+
+    @on(Button.Pressed, '#revert-confirm')
+    def _confirm(self) -> None:
+        self.dismiss(True)
 
 
 class OrphanedReviewScreen(ModalScreen[str]):
@@ -1753,7 +1791,7 @@ class DiffController:
             ide.git_badge.request_status()
 
     def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None,
-                          entry: EntryKey | None = None) -> None:
+                          entry: EntryKey | None = None, confirmation: RevertConfirmation | None = None) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
         path = reviewed.path if reviewed else self.current_path()
@@ -1788,11 +1826,11 @@ class DiffController:
                 self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide._set_status(tr.message)
             elif action == "revert-hunk" and path:
-                tr = mgr.revert_hunk(path, idx)
+                tr = mgr.revert_hunk(path, idx, confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
             elif action == "revert-all":
-                tr = mgr.revert_all()
+                tr = mgr.revert_all(confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
             elif action == "revert-git-hunk" and path:
@@ -1824,7 +1862,22 @@ class DiffController:
                 self.impact_report = None
                 self.ide.lineage.set_impact_report(None)
                 self.ide._set_status("Exited Branch Compare — returned to local workspace.")
+        except ExternalEditConflict as exc:
+            plan = exc.confirmation
+
+            def confirmed(ok: bool | None) -> None:
+                if self.ide._closing or home != self.ide._dbt_home or mgr is not self.active_manager():
+                    return
+                if ok and mgr.mode == DiffMode.AI_REVIEW and self.current_path() == path:
+                    self.handle_bar_action(action, confirmation=plan)
+                else:
+                    self.sync_editor(check_external=True)
+
+            self.ide.push_screen(RevertConflictScreen(plan), confirmed)
+            return
         except (ShadowGitError, DbtError) as exc:
+            if confirmation is not None:
+                self.sync_editor(check_external=True)
             self.ide._set_status(str(exc))
             return
         self._cancel_draft_timer()
