@@ -98,7 +98,8 @@ from .command_runner import CommandRunnerScreen, TaskTrustScreen
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
-from .dbt import (DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen, DbtDeleteFileScreen, DbtDepsScreen,
+from .dbt import (ColumnTestChoice, ColumnTestEdit, DBTScreen, DbtCreateScreen, DbtDeleteFolderScreen,
+                  DbtDeleteFileScreen, DbtDepsScreen,
                   DbtColumnTestScreen, DbtExplorer, DbtFullRefreshConfirmScreen, DbtModelScreen, DbtMoveScreen, DbtNewModelScreen,
                   DbtRemoveProjectScreen, DbtRenameScreen, DbtRunChoice, DbtRunOperationScreen, DbtRunOptions,
                   DbtRunOptionsForm, DbtRunScreen, DbtRunSelection, DbtTestScreen, DbtVarsScreen)
@@ -5863,7 +5864,7 @@ class DataPugApp(App):
         if not self.lineage.visible:
             return
         if event.action == 'menu':
-            self.lineage.menu(event.key, anchor=event.anchor)
+            self.lineage.menu(event.key, anchor=event.anchor, column=event.column)
         elif event.action == 'close':
             self.lineage.close()
         else:
@@ -6482,11 +6483,13 @@ class DataPugApp(App):
             self._set_status(str(exc))
 
     def action_add_column_test(self, path: str | None = None, *, column: str = "",
-                               columns: tuple[str, ...] = ()) -> None:
-        """Open the reviewed generic YAML column test dialog for a model (with singular test switch)."""
+                               columns: tuple[str, ...] = (), choice: ColumnTestChoice | None = None) -> None:
+        """Review a column test, or apply an explicit no-input choice from the graph."""
         if not self._dbt_action_allowed("Add column test") or not self._finish_yaml_edit():
             return
-        self._flush_workspace()
+        # A picker choice must not autosave a dirty linked file before checking it.
+        if choice is None:
+            self._flush_workspace()
         home = self._dbt_home
         target_path = path or (self._dbt_file["path"] if self._dbt_file and not self.function_mode else "")
         try:
@@ -6496,6 +6499,13 @@ class DataPugApp(App):
             model = project.model(target_path, self._dbt_yaml_drafts(home))
             if model is None:
                 raise DbtError("Select a dbt model to add a column test.")
+            edit = ColumnTestEdit(self, home, model, choice)
+            if choice is not None:
+                if column not in columns or not column or column.strip() != column:
+                    raise DbtError('Select a valid model column first.')
+                if not choice.needs_input:
+                    edit.apply(edit.plan(column, choice.name, '', choice.tests))
+                    return
         except (DbtError, OSError) as exc:
             self._set_status(str(exc))
             return
@@ -6509,7 +6519,7 @@ class DataPugApp(App):
                 self.action_create_dbt_test(path=dest)
 
         self.palette.close()
-        self.push_screen(DbtColumnTestScreen(self, home, model, columns=columns, initial_column=column), done)
+        self.push_screen(DbtColumnTestScreen(edit, columns=columns, initial_column=column), done)
 
     def action_dbt_definition(self, offset: int | None = None, *, prefer_alias_definition: bool = False) -> None:
         if self._modal_open() or not self._workspace_ready:

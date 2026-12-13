@@ -2366,6 +2366,104 @@ class DbtTestScreen(DbtDialog):
             self.dismiss(DbtDraft(path, DbtFile("", ""), body))
 
 
+def column_test_names(tests: dict[str, GenericTest]) -> tuple[str, ...]:
+    return tuple(map(raw_test_name, test_choices(tests, True)))
+
+
+@dataclass(frozen=True)
+class ColumnTestChoice:
+    name: str
+    tests: dict[str, GenericTest]
+    index: DbtIndex
+
+    @property
+    def needs_input(self) -> bool:
+        signature = self.tests.get(self.name)
+        return self.name in {'accepted_values', 'relationships'} or bool(signature and signature.required)
+
+
+class ColumnTestEdit:
+    """One model-bound plan and guarded save for both the dialog and the graph picker."""
+
+    def __init__(self, ide: DataPugApp, home: str, model: DbtModel, choice: ColumnTestChoice | None) -> None:
+        self.ide, self.home, self.model, self.choice = ide, home, model, choice
+        self.source = ide.session.source
+        self.workspace = ide._workspace_key
+
+    def _build_test_entry(self, kind: str, raw: str, tests: dict[str, GenericTest]) -> str | dict:
+        if kind in tests:
+            try:
+                name, options = edit_test(kind, raw, tests=tests)
+            except YamlFormError as exc:
+                raise DbtError(str(exc)) from exc
+            return {name: _yaml(options, Path(self.model.properties))} if options else name
+        if kind in {"not_null", "unique"}:
+            return kind
+        if kind == "accepted_values":
+            vals = [v.strip() for v in raw.split(",") if v.strip()]
+            if not vals:
+                raise DbtError("Enter at least one comma-separated value for accepted_values.")
+            return {"accepted_values": {"values": vals}}
+        if kind == "relationships":
+            if ":" not in raw:
+                raise DbtError("Enter relationships target as target_model:target_column.")
+            target_model, target_field = (part.strip() for part in raw.split(":", 1))
+            if not target_model or not target_field:
+                raise DbtError("Enter both target_model and target_column separated by ':'.")
+            return {"relationships": {"to": f"ref('{target_model}')", "field": target_field}}
+        raise DbtError("Choose a valid column test type.")
+
+    def _check_current(self) -> None:
+        ide = self.ide
+        if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
+                or ide._workspace_key != self.workspace or ide.session.dbt_project_dir != self.home
+                or ide._dbt_home != self.home):
+            raise DbtError("The dbt workspace changed. Reopen Add Column Test.")
+        if self.choice and (not ide.lineage.current or not ide.lineage.graph
+                            or ide.lineage.graph.index is not self.choice.index):
+            raise DbtError('Lineage changed. Reopen the column actions.')
+        # Applying the edit refreshes linked Pages in every source workspace.
+        target = Path(self.model.properties)
+        if any(draft.dirty and Path(link["path"]) == target
+               for _, link, draft in ide._dbt_page_drafts(self.home, all_sources=True)):
+            raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
+
+        manager = ide.diff_controller.cached_manager(self.home)
+        if ((manager and manager.is_locked(self.model.properties))
+                or self.model.properties in ide.pending_edits.lineage_patches()):
+            raise DbtError(f'Resolve pending changes in {self.model.properties} before adding a test.')
+
+    def plan(self, column: str, kind: str, raw: str, tests: dict[str, GenericTest]) -> DbtDraft:
+        self._check_current()
+        if not column:
+            raise DbtError('Enter a column name first.')
+        test_entry = self._build_test_entry(kind, raw, tests)
+        project = DbtFiles(self.home)
+        before = project.read(self.model.properties, missing=True)
+        if self.choice:
+            index = self.choice.index
+            path = self.model.path
+            if not any(r.kind == 'model' and r.path == path and r.name == self.model.name
+                       and r.version == self.model.version and r.properties_path in ('', self.model.properties)
+                       for r in index.for_path(path)):
+                raise DbtError('The model declaration changed. Refresh lineage and choose the test again.')
+            authored = self.ide._dbt_project_drafts(self.home).get(path)
+            if authored is None:
+                authored = project.read(path).text
+            indexed = self.model.properties in index.properties_paths
+            if (authored != index.read(path) or indexed != bool(before.revision)
+                    or indexed and before.text != index.read(self.model.properties)):
+                raise DbtError('Model or properties changed. Refresh lineage and choose the test again.')
+        return DbtDraft(self.model.properties, before, add_column_test(self.model, before, column, test_entry))
+
+    def apply(self, draft: DbtDraft) -> None:
+        self._check_current()
+        with self.ide.session.guard_dbt_files(self.home, draft.path):
+            saved = save_dbt_drafts(DbtFiles(self.home), (draft,))
+            self.ide._finish_dbt_paths(self.home, {Path(draft.path): (draft.path, saved[draft.path])},
+                                       f'Added column test in {draft.path} · nothing executed')
+
+
 class DbtColumnTestScreen(DbtDialog):
     """Reviewed generic YAML column test addition, using the sheet's project signatures."""
 
@@ -2374,21 +2472,20 @@ class DbtColumnTestScreen(DbtDialog):
     DbtColumnTestScreen #dbt-coltest-diff { height: 10; margin: 1 0; }
     """
 
-    def __init__(self, ide: DataPugApp, home: str, model: DbtModel, columns: tuple[str, ...] = (),
+    def __init__(self, edit: ColumnTestEdit, columns: tuple[str, ...] = (),
                  *, initial_column: str = "") -> None:
         super().__init__()
-        self.ide, self.home, self.model = ide, home, model
+        self.edit = edit
+        self.ide, self.home, self.model = edit.ide, edit.home, edit.model
         self.columns = columns
         self.initial_column = initial_column
-        self.source = ide.session.source
-        self.workspace = ide._workspace_key
-        self._tests: dict[str, GenericTest] = {}
+        self._tests = edit.choice.tests if edit.choice else {}
         self._draft: DbtDraft | None = None
 
     def _test_options(self) -> list[tuple[str, str]]:
         labels = {'accepted_values': 'accepted_values (comma-separated values)',
                   'relationships': 'relationships (target model & field)'}
-        return [(labels.get(key, key), key) for key in map(raw_test_name, test_choices(self._tests, True))]
+        return [(labels.get(key, key), key) for key in column_test_names(self._tests)]
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
@@ -2401,7 +2498,7 @@ class DbtColumnTestScreen(DbtDialog):
             yield Static("Test type")
             yield Select(
                 self._test_options(),
-                value="not_null",
+                value=self.edit.choice.name if self.edit.choice else 'not_null',
                 allow_blank=False,
                 id="dbt-coltest-type",
             )
@@ -2419,6 +2516,9 @@ class DbtColumnTestScreen(DbtDialog):
 
     def on_mount(self) -> None:
         self._sync_arg_hint()
+        if self.edit.choice:
+            self.query_one('#dbt-coltest-arg', Input).focus()
+            return
         if self.initial_column:
             self.query_one("#dbt-coltest-type", Select).focus()
         else:
@@ -2431,7 +2531,7 @@ class DbtColumnTestScreen(DbtDialog):
             return
         tests = await asyncio.to_thread(discover_generic_tests, self.home, ide._dbt_project_drafts(self.home))
         if (not tests or not self.is_mounted or ide._closing or not ide.session.dbt_enabled
-                or ide.session.source is not self.source or ide._workspace_key != self.workspace
+                or ide.session.source is not self.edit.source or ide._workspace_key != self.edit.workspace
                 or ide._dbt_home != self.home):
             return
         self._tests = tests
@@ -2482,56 +2582,16 @@ class DbtColumnTestScreen(DbtDialog):
             self.query_one('#dbt-coltest-diff', DraftTextArea).display = False
             self._message('Preview the updated YAML before applying.')
 
-    def _build_test_entry(self) -> str | dict:
-        kind = str(self.query_one("#dbt-coltest-type", Select).value or "not_null")
-        raw = self.query_one("#dbt-coltest-arg", Input).value.strip()
-        if kind in self._tests:
-            try:
-                name, options = edit_test(kind, raw, tests=self._tests)
-            except YamlFormError as exc:
-                raise DbtError(str(exc)) from exc
-            return {name: _yaml(options, Path(self.model.properties))} if options else name
-        if kind in {"not_null", "unique"}:
-            return kind
-        if kind == "accepted_values":
-            vals = [v.strip() for v in raw.split(",") if v.strip()]
-            if not vals:
-                raise DbtError("Enter at least one comma-separated value for accepted_values.")
-            return {"accepted_values": {"values": vals}}
-        if kind == "relationships":
-            if ":" not in raw:
-                raise DbtError("Enter relationships target as target_model:target_column.")
-            target_model, target_field = (part.strip() for part in raw.split(":", 1))
-            if not target_model or not target_field:
-                raise DbtError("Enter both target_model and target_column separated by ':'.")
-            return {"relationships": {"to": f"ref('{target_model}')", "field": target_field}}
-        raise DbtError("Choose a valid column test type.")
-
-    def _check_current(self) -> None:
-        ide = self.ide
-        if (ide._closing or not ide.session.dbt_enabled or ide.session.source is not self.source
-                or ide._workspace_key != self.workspace or ide.session.dbt_project_dir != self.home):
-            raise DbtError("The dbt workspace changed. Reopen Add Column Test.")
-        # Applying the edit refreshes linked Pages in every source workspace.
-        target = Path(self.model.properties)
-        if any(draft.dirty and Path(link["path"]) == target
-               for _, link, draft in ide._dbt_page_drafts(self.home, all_sources=True)):
-            raise DbtError(f"Save or reload unsaved edits in {self.model.properties} before adding a column test.")
-
     @on(Button.Pressed, "#dbt-coltest-preview")
     @on(Input.Submitted, "#dbt-coltest-column")
     @on(Input.Submitted, "#dbt-coltest-arg")
     def _preview(self) -> None:
         try:
-            self._check_current()
-            column = self.query_one("#dbt-coltest-column", Input).value.strip()
-            if not column:
-                raise DbtError("Enter a column name first.")
-            test_entry = self._build_test_entry()
-            project = DbtFiles(self.home)
-            before = project.read(self.model.properties, missing=True)
-            after_text = add_column_test(self.model, before, column, test_entry)
-            self._draft = DbtDraft(self.model.properties, before, after_text)
+            column = self.query_one('#dbt-coltest-column', Input).value.strip()
+            kind = str(self.query_one('#dbt-coltest-type', Select).value)
+            raw = self.query_one('#dbt-coltest-arg', Input).value.strip()
+            self._draft = self.edit.plan(column, kind, raw, self._tests)
+            before, after_text = self._draft.before, self._draft.text
             diff = "".join(unified_diff(
                 before.text.splitlines(keepends=True),
                 after_text.splitlines(keepends=True),
@@ -2553,15 +2613,7 @@ class DbtColumnTestScreen(DbtDialog):
         if self._draft is None:
             return
         try:
-            self._check_current()
-            with self.ide.session.guard_dbt_files(self.home, self._draft.path):
-                saved = save_dbt_drafts(DbtFiles(self.home), (self._draft,))
-                updates = {Path(self._draft.path): (self._draft.path, saved[self._draft.path])}
-                self.ide._finish_dbt_paths(
-                    self.home,
-                    updates,
-                    f"Added column test in {self._draft.path} · nothing executed",
-                )
+            self.edit.apply(self._draft)
         except (DbtError, OSError) as exc:
             self._message(str(exc))
         else:

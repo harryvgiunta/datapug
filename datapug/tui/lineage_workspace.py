@@ -20,6 +20,7 @@ from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
+from datapug.dbt_generic_tests import discover_generic_tests
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import (
     ColumnTrace, GraphSelectionScope, GraphSelectionSpec, LineageGraph,
@@ -36,6 +37,7 @@ from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
 from datapug.yaml_review import EntryKey
 from .ai import ComposerArea
+from .dbt import ColumnTestChoice, column_test_names
 from .diff_view import LineageDiffPopup
 from .editing import DraftTextArea
 from .lineage_canvas import LineageCanvas
@@ -236,8 +238,11 @@ class LineageActions(ModalScreen[str | None]):
     """
 
     def __init__(self, graph: LineageGraph, key: str, *, items: tuple[GraphActionItem, ...],
-                 anchor: tuple[int, int] | None = None) -> None:
+                 anchor: tuple[int, int] | None = None, column: str = '') -> None:
         super().__init__(classes='anchored' if anchor is not None else None)
+        self._graph = graph
+        self._column = column
+        self.column_tests: dict[str, ColumnTestChoice] = {}
         self._node = graph.node(key)
         self._items = items
         self._groups = {item.id: item for item in items if item.children}
@@ -246,10 +251,33 @@ class LineageActions(ModalScreen[str | None]):
         self._root_height = 0
 
     def compose(self) -> ComposeResult:
-        yield OptionList(id='lineage-node-actions', markup=False)
+        yield OptionList(id='lineage-column-actions' if self._column else 'lineage-node-actions', markup=False)
 
     def on_mount(self) -> None:
         self._show_page(None)
+        if self._column and self._items[0].enabled:
+            self.run_worker(self._load_column_tests())
+
+    async def _load_column_tests(self) -> None:
+        ide = cast('DataPugApp', self.app)
+        home = ide._dbt_home
+        if ide.lineage.graph is not self._graph or not ide.lineage.current or graph_project_error(ide, home):
+            self.dismiss(None)
+            return
+        tests = await asyncio.to_thread(discover_generic_tests, home, ide._dbt_project_drafts(home))
+        if not self.is_mounted or ide.screen is not self:
+            return
+        if ide.lineage.graph is not self._graph or not ide.lineage.current or home != ide._dbt_home:
+            self.dismiss(None)
+            return
+        self.column_tests = {f'test:{name}': ColumnTestChoice(name, tests, self._graph.index)
+                             for name in column_test_names(tests)}
+        children = tuple(GraphActionItem(key, f'{choice.name}…' if choice.needs_input else f'Add {choice.name}')
+                         for key, choice in self.column_tests.items())
+        group = replace(self._items[0], children=children)
+        self._groups[group.id] = group
+        if self._group is not None:
+            self._show_page(group)
 
     def _show_page(self, group: GraphActionItem | None) -> None:
         menu = self.query_one(OptionList)
@@ -263,10 +291,16 @@ class LineageActions(ModalScreen[str | None]):
             choices.append(Option(label, id=item.id, disabled=not item.enabled))
         menu.set_options(choices)
         name = self._node.display_name
+        if self._column:
+            name += f'.{self._column}'
         menu.border_title = Content(f'{group.label} · {name}' if group else name)
-        menu.border_subtitle = Content('Esc / ← Back' if group else layer_badge(self._node.layer))
+        if self._column:
+            subtitle = 'Add writes YAML · … details' if group else 'Esc Close'
+        else:
+            subtitle = 'Esc / ← Back' if group else layer_badge(self._node.layer)
+        menu.border_subtitle = Content(subtitle)
         self._place_menu()
-        if previous is not None:
+        if previous is not None and group is None:
             menu.highlighted = menu.get_option_index(previous.id)
         else:
             menu.action_first()
@@ -282,11 +316,11 @@ class LineageActions(ModalScreen[str | None]):
         menu = self.query_one(OptionList)
         ax, ay = self._anchor
         size = self.app.size
-        width = min(44, size.width)
+        width = min(32 if self._column and not self._group else 44, size.width)
         gutter = menu.styles.gutter
         wanted = menu.get_content_height(size, size, max(1, width - gutter.width)) + gutter.height
         min_top = 6 if size.height >= 24 else 0
-        height = min(wanted, 24, size.height - min_top)
+        height = min(wanted, 14 if self._column else 24, size.height - min_top)
         # Keep the submenu at its parent's origin even when opening above the card.
         if self._group is None:
             self._root_height = height
@@ -318,7 +352,7 @@ class LineageActions(ModalScreen[str | None]):
 
     def action_open_group(self) -> None:
         option = self.query_one(OptionList).highlighted_option
-        if option and option.id in self._groups:
+        if option and not option.disabled and option.id in self._groups:
             self._show_page(self._groups[option.id])
 
     def action_cancel(self) -> None:
@@ -1439,7 +1473,7 @@ class LineageWorkspace:
             prompt = f'[Context: {node.full_name}]\n{prompt}'
         self.ide.ai_panel.start_new_prompt(prompt)
 
-    def menu(self, key: str, *, anchor: tuple[int, int] | None = None) -> None:
+    def menu(self, key: str, *, anchor: tuple[int, int] | None = None, column: str = '') -> None:
         if not self.current or self.ide._modal_open():
             return
         graph, context = self.graph, self._context
@@ -1447,18 +1481,30 @@ class LineageWorkspace:
         target = build_graph_action_target(self.ide, self, key)
         if target is None:
             return
-        items = available_graph_actions(self.ide, graph, target)
+        if column:
+            if (not self.visible or not self.project_action_allowed() or target.node.kind != 'model'
+                    or not target.node.path or key not in self.canvas.effective_expanded
+                    or not any(c.name == column for c in target.node.columns)):
+                return
+            target = replace(target, column=column)
+            busy = self.ide.session.busy or ('dbt run in progress' if self.ide.runs.busy else '')
+            loading = GraphActionItem('loading', 'Loading tests…', 'please wait')
+            items = (GraphActionItem('add-column-test', 'Add Test…', busy, children=(loading,)),)
+        else:
+            items = available_graph_actions(self.ide, graph, target)
+        menu = LineageActions(graph, key, anchor=anchor, items=items, column=column)
 
         def selected(action: str | None) -> None:
             if action is None and self.visible and self._context == context:
                 self.canvas.focus_view()
             elif action and self.graph is graph and self._context == context and self.current:
-                dispatch_graph_action(self.ide, self, target, action)
+                if column:
+                    if self.visible and (choice := menu.column_tests.get(action)) is not None:
+                        dispatch_graph_action(self.ide, self, target, 'add-column-test', choice=choice)
+                else:
+                    dispatch_graph_action(self.ide, self, target, action)
 
-        self.ide.push_screen(
-            LineageActions(graph, key, anchor=anchor, items=items),
-            selected,
-        )
+        self.ide.push_screen(menu, selected)
 
     def reference(self, key: str) -> str:
         assert self.graph is not None
