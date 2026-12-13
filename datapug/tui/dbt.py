@@ -64,7 +64,7 @@ from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_v
 from datapug.keybindings import key_label
 from datapug.managed_profile import ManagedProfile, PostgresConnection
 from datapug.yaml_form import YamlFormError
-from datapug.yaml_test_cells import edit_test, raw_test_name, test_choices
+from datapug.yaml_test_cells import accepted_value_strings, edit_test, raw_test_name, test_choices
 from .dbt_authoring import DbtProblems
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
@@ -2391,19 +2391,16 @@ class ColumnTestEdit:
         self.workspace = ide._workspace_key
 
     def _build_test_entry(self, kind: str, raw: str, tests: dict[str, GenericTest]) -> str | dict:
-        if kind in tests:
-            try:
+        try:
+            if kind in tests:
                 name, options = edit_test(kind, raw, tests=tests)
-            except YamlFormError as exc:
-                raise DbtError(str(exc)) from exc
-            return {name: _yaml(options, Path(self.model.properties))} if options else name
+                return {name: _yaml(options, Path(self.model.properties))} if options else name
+            if kind == "accepted_values":
+                return {kind: {"values": accepted_value_strings(raw)}}
+        except YamlFormError as exc:
+            raise DbtError(str(exc)) from exc
         if kind in {"not_null", "unique"}:
             return kind
-        if kind == "accepted_values":
-            vals = [v.strip() for v in raw.split(",") if v.strip()]
-            if not vals:
-                raise DbtError("Enter at least one comma-separated value for accepted_values.")
-            return {"accepted_values": {"values": vals}}
         if kind == "relationships":
             if ":" not in raw:
                 raise DbtError("Enter relationships target as target_model:target_column.")
@@ -2556,7 +2553,7 @@ class DbtColumnTestScreen(DbtDialog):
             hint.update(test.hint)
         if kind == "accepted_values":
             arg.display = True
-            arg.placeholder = "Comma-separated values (e.g. open, closed, pending)"
+            arg.placeholder = 'Double-quote values with commas, e.g. pending, "paid, in full"'
         elif kind == "relationships":
             arg.display = True
             arg.placeholder = 'customers.id' if test else 'target_model:target_column (e.g. stg_users:id)'

@@ -139,8 +139,10 @@ protected; edit their entries instead. Deletion never runs tests or changes data
 3. Choose a test. If it needs no arguments, such as `not_null` or `unique`, DataPug
    saves it immediately to that column in the model's properties YAML. If arguments
    are required, **Add Column Test** opens with the column and test already selected.
-   For example, for `accepted_values` on `status`, enter `pending,paid`, choose
-   **Preview YAML**, then **Apply**.
+   For `accepted_values`, separate values with commas. Use double quotes to keep
+   a comma inside one value: `pending, "paid, in full"` adds two values. Double
+   a literal quote inside a quoted value: `"say ""hi"""` means `say "hi"`.
+   Choose **Preview YAML**, then **Apply**.
 
 Adding a test does not run dbt or execute SQL.
 

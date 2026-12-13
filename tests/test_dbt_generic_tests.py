@@ -307,6 +307,30 @@ async def test_lineage_column_menu_refuses_yaml_changed_after_open(tmp_path, par
         assert not app.runs.records and not app.session.history
 
 
+@async_test
+async def test_lineage_accepted_values_previews_and_saves_quoted_csv(tmp_path, parquet_source):
+    root = _employees(tmp_path)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state'))
+    async with app.run_test(size=(132, 44)) as pilot:
+        await _employee_columns(app, pilot, root)
+        await pilot.press('down')
+        menu = await _keyboard_test_menu(app, pilot)
+        await _click_visible_option(pilot, menu, 'accepted_values')
+        arg = app.screen.query_one('#dbt-coltest-arg', Input)
+        apply = app.screen.query_one('#dbt-coltest-apply', Button)
+        arg.value = 'pending, "this, value'
+        await pilot.press('enter')
+        assert apply.disabled
+        arg.value = 'pending, "this, value", "say ""hi""", 1, true'
+        await pilot.press('enter')
+        assert not apply.disabled, app.screen.query_one('#dbt-message', Static).content
+        assert (root / _PATH).read_text() == _SCHEMA
+        await pilot.click(apply)
+        column = yaml.safe_load((root / _PATH).read_text())['models'][0]['columns'][1]
+        assert column['data_tests'] == [{'accepted_values': {
+            'values': ['pending', 'this, value', 'say "hi"', '1', 'true']}}]
+
+
 @pytest.mark.parametrize('kind', ['accepted_values', 'vendor.not_null_except'])
 @async_test
 async def test_lineage_keyboard_column_menu_prefills_required_details(tmp_path, parquet_source, kind):

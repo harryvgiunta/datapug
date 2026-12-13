@@ -184,6 +184,15 @@ def _parse(text: str, primary: bool = False) -> Iterator[tuple[str, list[tuple[s
             return
 
 
+def accepted_value_strings(text: str) -> list[str]:
+    """Read one CSV record for the built-in column dialog, keeping all values as strings."""
+    records = _parse(text, primary=True)
+    _, values = next(records)
+    if next(records, None) is not None:
+        raise YamlFormError('Enter only comma-separated values. Double-quote text containing semicolons.')
+    return [value for _, value in values]
+
+
 def raw_test_name(name: str) -> str:
     name = name.strip()
     return next((key for key, label in _LABELS.items() if label.casefold() == name.casefold()), name)
