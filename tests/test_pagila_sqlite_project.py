@@ -27,12 +27,14 @@ def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp
     plan = plan_pagila_sqlite(str(root))
     postgres = dict(plan_pagila_postgres(str(tmp_path / "postgres")).files)
     files = dict(plan.files)
-    shared = {"dbt_project.yml", "models/stg_film.sql", "models/pagila_analytics_row_count.sql",
-              "models/properties.yml", "tests/valid_row_count.sql", "tests/valid_input_key.sql"}
-    for name in shared:
-        assert files[name] == postgres[name]
+    def shared(project):
+        return {name: text for name, text in project.items() if name == "dbt_project.yml" or
+                (name.startswith(("models/", "tests/")) and name != "models/sources.yml")}
+
+    assert shared(files) == shared(postgres)
     source, = yaml.safe_load(files["models/sources.yml"])["sources"]
-    assert (source["schema"], source["tables"][0]["identifier"]) == ("main", "film")
+    postgres_source, = yaml.safe_load(postgres["models/sources.yml"])["sources"]
+    assert source["schema"] == "main" and postgres_source == {**source, "schema": "public"}
     database, = plan.binaries
     assert not root.exists()
 
@@ -66,22 +68,47 @@ def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch):
         preview = await plan("show", preview_sql="select count(*) as films from main.film", limit=1).execute()
         assert preview.preview_available and preview.preview == ({"films": 1000},), preview.message
 
-        build = plan("build", select="*")
-        statuses = {"model.pagila_analytics.stg_film": "success",
-                    "model.pagila_analytics.pagila_analytics_row_count": "success",
-                    "test.pagila_analytics.valid_input_key": "pass", "test.pagila_analytics.valid_row_count": "pass"}
+        build = plan("build", select="package:pagila_analytics")
         nodes, count = await build.list_nodes()
-        assert count == len(statuses) and set(nodes) == statuses.keys()
+        assert count == len(nodes) and "model.pagila_analytics.fct_rentals" not in nodes
         assert not build.artifact_dir.exists() and not build.log_dir.exists()
         result = await build.execute()
-        assert result.exit_code == 0 and {n.unique_id: n.status for n in result.nodes} == statuses, result.message
+        assert result.exit_code == 0, result.message
+        assert {n.unique_id for n in result.nodes} == set(nodes)
+        assert all(n.status == ("pass" if n.unique_id.startswith("test.") else "success") for n in result.nodes)
 
-        sql = ("select row_count, (select count(*) from main.sqlite_schema where type = 'view' and "
-               "name in ('stg_film', 'pagila_analytics_row_count')) as views from main.pagila_analytics_row_count")
+        sql = ("select title, copy_count, rental_count, revenue_cents from main.fct_film_performance "
+               "order by revenue_cents desc, film_id")
         built = await plan("show", preview_sql=sql, limit=1).execute()
-        assert built.preview_available and built.preview == ({"row_count": 1000, "views": 2},), built.message
+        assert built.preview_available and built.preview == (
+            {"title": "TELEGRAPH VOYAGE", "copy_count": 7, "rental_count": 27, "revenue_cents": 23173},
+        ), built.message
 
-    asyncio.run(asyncio.wait_for(review_and_build(), timeout=60))
+        with closing(sqlite3.connect(root / "pagila.sqlite3")) as db, db:
+            assert db.execute("select row_count from pagila_analytics_row_count").fetchone() == (1000,)
+            assert db.execute("select count(*), sum(copy_count), sum(rental_count), sum(payment_count), "
+                              "sum(revenue_cents) from fct_film_performance").fetchone() == (
+                                  1000, 4581, 16044, 16049, 6741651)
+            assert db.execute("select count(*) from fct_film_performance where copy_count = 0").fetchone() == (42,)
+            assert db.execute("select count(*), sum(amount_cents) from fct_payments where rental_id = 4591"
+                              ).fetchone() == (6, 1394)
+            assert db.execute("select count(*) from fct_payments where amount_cents = 0").fetchone() == (24,)
+            assert db.execute("select count(*) from fct_inventory where stock_status = 'rented'").fetchone() == (183,)
+            assert db.execute("select inventory_id, stock_status from fct_inventory where rental_count = 0"
+                              ).fetchall() == [(5, "available")]
+
+            # Break the grain, availability and totals independently in this project's copy.
+            db.execute("insert into fct_payments select * from fct_payments limit 1")
+            db.execute("update fct_inventory set stock_status = 'rented' where inventory_id = 5")
+            db.execute("update fct_film_performance set rental_count = rental_count + 1 where film_id = 879")
+
+        retest = await plan("test", select="package:pagila_analytics").execute()
+        failures = {n.unique_id for n in retest.nodes if n.status == "fail"}
+        assert retest.exit_code == 1 and "test.pagila_analytics.valid_inventory_status" in failures
+        assert "test.pagila_analytics.reconcile_film_performance" in failures
+        assert any(uid.startswith("test.pagila_analytics.unique_fct_payments_payment_id.") for uid in failures)
+
+    asyncio.run(asyncio.wait_for(review_and_build(), timeout=90))
 
 
 def _binary_plan(root):

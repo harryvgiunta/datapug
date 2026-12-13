@@ -20,6 +20,7 @@ from datapug.dbt_setup import (
     PAGILA_PROJECT, TARGETS, DbtScaffold, plan_pagila_postgres, plan_pagila_sqlite, plan_scaffold, write_scaffold,
 )
 from datapug.engine import DataSource
+from datapug.pagila_project import PAGILA_INPUTS
 from datapug.pagila_sqlite import checkout_replica, replica_source
 from datapug.sql import relation_name
 from .add_source import AddSourceModal
@@ -105,8 +106,8 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
                 schema = "main" if sqlite else "public"
                 yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
-                yield Static(f"Models: stage {schema}.film and count films. Tests: check the count and require "
-                             "film_id to be unique and non-null.")
+                yield Static(f"Stage films, inventory, rentals and payments from {schema}. Build three tested "
+                             "fact tables, then add fct_rentals yourself.")
                 yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
                 yield Label("Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
@@ -206,10 +207,15 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
         return f"{note} No SQL or dbt commands will run."
 
     def _check_pagila(self, source: DataSource) -> None:
-        table = source.datasets.get(relation_name("public", "film"), {})
-        if source.kind != "postgres-live" or not any(col.name == "film_id" for col in table.get("columns", ())):
-            raise DbtError("Pagila setup needs public.film with a film_id column. Check the Pagila import and "
-                           "refresh the PostgreSQL catalog before continuing.")
+        if source.kind != "postgres-live":
+            raise DbtError("Pagila setup needs a live PostgreSQL connection.")
+        for name, required in PAGILA_INPUTS.items():
+            table = source.datasets.get(relation_name("public", name), {})
+            columns = {col.name for col in table.get("columns", ())}
+            missing = [column for column in required if column not in columns]
+            if missing:
+                raise DbtError(f"Pagila setup needs public.{name} with columns: {', '.join(missing)}. "
+                               "Check the Pagila import and refresh the PostgreSQL catalog before continuing.")
 
     def _plan(self) -> DbtScaffold:
         folder = self._input("directory")

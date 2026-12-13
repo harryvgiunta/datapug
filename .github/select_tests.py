@@ -41,6 +41,7 @@ RULES = {
     'datapug/dbt_column_rename.py': ('dbt_symbol_safety', 'dbt_column_flow'),
     'datapug/dbt_selector.py': ('lineage_diff_and_selector',),
     'datapug/dbt_docs.py': ('dbt_project_docs',),
+    'datapug/pagila_project.py': ('pagila_sqlite_project', 'pagila_dbt_setup', 'pagila_document_project'),
     'datapug/*git*': ('git_status', 'git_status_tui'),
     'datapug/shadow_git.py': ('shadow_git', 'unified_diff_tui'),
     'datapug/diff_state.py': ('shadow_git', 'unified_diff_tui'),

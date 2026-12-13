@@ -15,6 +15,7 @@ import yaml
 
 from datapug.dbt import DbtError, _linked, _relative
 from datapug.dbt_profiles import postgres_profile_output
+from datapug.pagila_project import PAGILA_FILES, PAGILA_GUIDE, PAGILA_INPUTS
 from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE, SQLITE_UV_ARGS
 
 
@@ -183,13 +184,12 @@ def _sqlite_readme() -> str:
     tool = " ".join(("uv", *SQLITE_UV_ARGS))
     return f"""# {PAGILA_PROJECT}
 
-This is the SQLite edition of the PostgreSQL Pagila example. `stg_film` reads
-`main.film`; `pagila_analytics_row_count` counts its rows. Two SQL tests check
-that the count is valid and that `film_id` is unique and non-null.
+Explore DVD rentals with four staging views, a film count and three fact
+tables. Then build `fct_rentals` in the exercise below.
 
 `{_PAGILA_DB}` is your writable copy. The credential-free `profiles.yml` uses
-that file for both input tables and output views. No Docker, PostgreSQL server
-or cloud account is needed. Setup does not execute SQL or install the adapter.
+that file for both inputs and outputs. No Docker, PostgreSQL server or cloud
+account is needed. Setup does not execute SQL or install the adapter.
 
 In DataPug, close this file with **Alt+W** and run
 `select count(*) as films from main.film` with **Ctrl+Enter**. The result is 1000
@@ -198,7 +198,7 @@ adapter and its Python runtime.
 
 To build the project, choose **Run** from this README. The build selection is
 already filled in. Choose **Preview nodes**, then **Run selection** to create
-both views and run both tests. Or open `tests/valid_row_count.sql` and press **F5**
+the models and run their tests. Or open `tests/valid_row_count.sql` and press **F5**
 to build its upstream models and run that test immediately. Follow it in **Runs**.
 Use **Test file** to check the already-built models without rebuilding them.
 To inspect the test query itself, press **Shift+Enter** in its SQL editor.
@@ -216,6 +216,7 @@ dbt-sqlite resolves relative database paths from the working directory.
 The profile defaults to `dev`. In DataPug, use this directory as the **Path to
 dbt Profiles**; leave the target override blank. Build changes only this local
 database and writes artifacts under `target/dev`.
+{PAGILA_GUIDE}
 
 ## Sample data license
 
@@ -228,7 +229,7 @@ def _project_files(project: str, target: str, *, example: bool = False) -> list[
     config = {"name": project, "version": "1.0.0", "config-version": 2, "profile": project,
               "model-paths": ["models"], "test-paths": ["tests"], "clean-targets": ["target", "dbt_packages"]}
     if example:
-        config["models"] = {project: {"+materialized": "view"}}
+        config["models"] = {project: {"+materialized": "view", "marts": {"+materialized": "table"}}}
     ignored = _IGNORED
     if target == "sqlite":
         ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
@@ -238,7 +239,10 @@ def _project_files(project: str, target: str, *, example: bool = False) -> list[
     else:
         if target != "d1":
             files.append(("profiles.yml.example", _profile(target, project)))
-        files.append(("README.md", _verification(target, project)))
+        readme = _verification(target, project)
+        if example:
+            readme += PAGILA_GUIDE
+        files.append(("README.md", readme))
     return files
 
 
@@ -259,32 +263,17 @@ def plan_pagila_sqlite(folder: str) -> DbtScaffold:
 
 
 def _plan_pagila(folder: str, target: str) -> DbtScaffold:
-    model, summary = "stg_film", f"{PAGILA_PROJECT}_row_count"
     schema = "main" if target == "sqlite" else "public"
-    table = {"name": "records", "identifier": "film"}
-    sources = {"version": 2, "sources": [{"name": "raw_input", "schema": schema,
-                "quoting": {"schema": True, "identifier": True}, "tables": [table]}]}
-    properties = {"version": 2, "models": [
-        {"name": model, "description": "Starter staging model over the selected input."},
-        {"name": summary, "description": "One row with the number of staged input rows.",
-         "columns": [{"name": "row_count", "description": "Number of rows in the staging model."}]},
-    ]}
-    files = [
-        *_project_files(PAGILA_PROJECT, target, example=True),
-        ("models/sources.yml", _yaml_text(sources)),
-        (f"models/{model}.sql", "select *\nfrom {{ source('raw_input', 'records') }}\n"),
-        (f"models/{summary}.sql", f"select count(*) as row_count\nfrom {{{{ ref('{model}') }}}}\n"),
-        ("models/properties.yml", _yaml_text(properties)),
-        ("tests/valid_row_count.sql", (
-            f"select count(*) as failing_count\nfrom {{{{ ref('{summary}') }}}}\n"
-            "having count(*) <> 1 or count(row_count) <> 1 or min(row_count) < 0\n"
-        )),
-        ("tests/valid_input_key.sql", (
-            'select staged."film_id" as failing_key\n'
-            f"from {{{{ ref('{model}') }}}} as staged\n"
-            'group by staged."film_id"\nhaving staged."film_id" is null or count(*) > 1\n'
-        )),
+    tables = [
+        {"name": "records" if table == "film" else table, "identifier": table,
+         "columns": [{"name": column} for column in columns]}
+        for table, columns in PAGILA_INPUTS.items()
     ]
+    sources = {"version": 2, "sources": [{"name": "raw_input", "schema": schema,
+                "quoting": {"schema": True, "identifier": True}, "tables": tables}]}
+    files = _project_files(PAGILA_PROJECT, target, example=True)
+    files.append(("models/sources.yml", _yaml_text(sources)))
+    files.extend(PAGILA_FILES)
     if target == "sqlite":
         license_text = Path(__file__).with_name("PAGILA-LICENSE.txt").read_text(encoding="utf-8")
         files.append(("PAGILA-LICENSE.txt", license_text))
