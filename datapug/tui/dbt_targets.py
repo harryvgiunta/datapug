@@ -309,7 +309,9 @@ class ProjectTargets:
                 self.app._set_status("Connection choices changed. Choose the connection again.")
                 return
             assigned = session.workspace["source_workspaces"].get(key, {}).get("dbt_project_dir")
-            if assigned and assigned != self.home:
+            same_home = (bool(assigned) and os.path.normcase(session._dbt_root(assigned))
+                         == os.path.normcase(session._dbt_root(self.home)))
+            if assigned and not same_home:
                 self.app._set_status("This connection belongs to another project. Clone its workspace or choose another connection.")
                 return
             if assigned and session.dbt_project_config(assigned, key) != session.dbt_project_config(self.home):
@@ -333,9 +335,17 @@ class ProjectTargets:
             self.app.notify(str(exc), severity="warning", markup=False)
             return
         # Reuse the same drafts only for the original public endpoint and named output.
+        home_key = os.path.normcase(session._dbt_root(self.home))
         for key, state in session.workspace["source_workspaces"].items():
             endpoint, scope = split_workspace_key(key)
-            if (scope and state.get("dbt_project_dir") == self.home and state.get("dbt_postgres") == ref
+            saved_ref = state.get("dbt_postgres")
+            same_ref = (isinstance(saved_ref, dict)
+                        and os.path.normcase(saved_ref.get("profiles_dir", "")) == os.path.normcase(ref["profiles_dir"])
+                        and saved_ref.get("profile") == ref["profile"]
+                        and saved_ref.get("target") == ref["target"])
+            same_home = (bool(state.get("dbt_project_dir"))
+                         and os.path.normcase(session._dbt_root(state["dbt_project_dir"])) == home_key)
+            if (scope and same_home and same_ref
                     and endpoint == profile_key(login.fields)
                     and not any(profile_key(p) == key for p in session.postgres_profiles)):
                 source = next((s for s in session.sources.values() if session._source_identity(s) == key
@@ -366,6 +376,11 @@ class ProjectTargets:
             if ref:
                 dest["dbt_postgres"] = ref
             updates = session.dbt_project_updates(states, key, self.home, link=target.protection_key if target else "")
+            if not registered:
+                updates["sources"] = {
+                    **session.workspace["sources"],
+                    key: {"id": source.id, "display": source.display, "kind": source.kind, "path": ""},
+                }
             if not app._save_dbt_settings(**updates):
                 return
             if not registered:

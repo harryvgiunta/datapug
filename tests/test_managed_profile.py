@@ -265,6 +265,15 @@ def test_saved_home_restores_shared_fields_but_never_inherits_target(tmp_path, p
             target.value = "dev"
             form.query_one("#dbt-project-dir", Input).value = str(tmp_path / "unsaved")
             assert not any(field.value for field in (target, profiles, runtime, sources))
+            # Re-selecting the already-entered saved project must still restore its shared paths,
+            # and invalid path bytes must not crash the watcher.
+            form.query_one("#dbt-project-dir", Input).value = str(home.root)
+            sources.value = "models/dirty.yml"
+            form.query_one("#dbt-saved-project", Select).value = str(home.root)
+            await pilot.pause()
+            assert sources.value == "models/shared.yml"
+            form.query_one("#dbt-project-dir", Input).value = "bad\x00path"
+            assert not any(field.value for field in (target, profiles, runtime, sources))
             await pilot.press("escape")
             assert session.dbt_project_dir == str(other.root) and session.dbt_sources_path == "models/other.yml"
 

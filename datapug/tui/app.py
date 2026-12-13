@@ -3542,10 +3542,18 @@ class DataPugApp(App):
             self.reconnect_source(self.session.active_id, self._source_added)
 
     @on(events.Click, "#dbt-destination, #compact-dbt-target")
+    def _click_dbt_target(self, event: events.Click) -> None:
+        if event.button == 1:
+            self.action_dbt_target()
+
     def action_dbt_target(self) -> None:
-        if self._dbt_action_allowed("Switch dbt target") and self.session.dbt_project_dir:
-            self.palette.close()
-            ProjectTargets(self).choose()
+        if not self._dbt_action_allowed("Switch dbt target"):
+            return
+        if not self.session.dbt_project_dir:
+            self._set_status("Open a dbt project home first.")
+            return
+        self.palette.close()
+        ProjectTargets(self).choose()
 
     def action_project_connection(self) -> None:
         if self._project_link_available and self._dbt_action_allowed("Link connection"):
@@ -5234,9 +5242,13 @@ class DataPugApp(App):
     def action_dbt_selection(self, *, once: DbtTarget | None = None) -> None:
         if not self._dbt_action_allowed("Run dbt selection") or not (home := self.session.dbt_project_dir):
             return
-        project_build = self._sqlite_project
+        project_build = self._workspace_key.startswith("dbt:") and (
+            once.adapter == "sqlite" if once is not None else self._sqlite_project
+        )
         # A project scaffold may have gained its private profile since it was opened.
-        self._refresh_dbt_destination()
+        # Keep the workspace target stable for a reviewed one-off selection.
+        if once is None:
+            self._refresh_dbt_destination()
         workspace = self._workspace_key
 
         settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -5702,7 +5714,9 @@ class DataPugApp(App):
                             link_target: DbtTarget | None = None) -> bool:
         if not self.session.dbt_enabled:
             return False
-        if self._workspace_key.startswith("dbt:") and path != self.session.dbt_project_dir:
+        if (self._workspace_key.startswith("dbt:")
+                and os.path.normcase(self.session._dbt_root(path))
+                != os.path.normcase(self.session._dbt_root(self.session.dbt_project_dir))):
             raise DbtError("Open another project with datapug <directory> to keep project workspaces separate.")
         self._capture_workspace()
         settings = target_settings or self.session.dbt_target_settings(path)
@@ -5722,6 +5736,7 @@ class DataPugApp(App):
 
     def _dbt_settings_changed(self) -> None:
         self._sync_dbt_availability()
+        self.runs.target_changed()
         self.dbt_authoring.invalidate()
         self.ai_panel.target_changed()
 
@@ -8075,6 +8090,7 @@ class DataPugApp(App):
             "dbt-preview": self.action_dbt_preview_model,
             "dbt-preview-cte": self.action_dbt_preview_cte,
             "dbt-selection": self.action_dbt_selection,
+            "dbt-target": self.action_dbt_target,
             "dbt-deps": self.action_dbt_deps,
             "dbt-vars": self.action_dbt_vars,
             "dbt-results": self.action_dbt_results,

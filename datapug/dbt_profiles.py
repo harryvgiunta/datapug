@@ -555,7 +555,8 @@ class DbtTargetSettings:
             variable, fallback = parsed
             default = ""
             if not _is_secret_env_name(variable) and not any(
-                variable.upper() in _password_variables(entries[key]) for key in outputs
+                variable.upper() in _password_variables(entry)
+                for entry in entries.values() if isinstance(entry, dict)
             ):
                 candidate = os.environ.get(variable, fallback)
                 # Never retain or display arbitrary environment text as a target.

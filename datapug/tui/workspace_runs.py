@@ -108,6 +108,11 @@ class WorkspaceRuns:
 
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
+    def target_changed(self) -> None:
+        if self._scope == self._context():
+            self.ide.runs_panel.close_config()
+            self.ide.runs_panel.show_runs(self._records)
+
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
               file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None) -> str | None:
         app = self.ide
@@ -120,6 +125,7 @@ class WorkspaceRuns:
             return
         app.runs_panel.close_config()
         source, workspace_target = app.session.source, app._destination_target
+        destination_resolved = app._destination_resolved
         target = once or workspace_target
         settings = app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path
         destination = f"{target.profile} / {target.name}" if target else ""
@@ -133,8 +139,9 @@ class WorkspaceRuns:
 
         def current() -> bool:
             return (not app._closing and scope == self._context() and source is app.session.source
-                    and workspace_target == app._destination_target and
-                    settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
+                    and ((once is not None and not destination_resolved)
+                         or workspace_target == app._destination_target)
+                    and settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
 
         def message(text: str) -> None:
             if record.add_message(text) and self._here(record):
@@ -212,7 +219,7 @@ class WorkspaceRuns:
                 if current():
                     actions.nodes.update((n.unique_id, n) for n in result.nodes if n.unique_id in record.nodes)
                     actions.error_detail = result.error_detail
-                    if target == workspace_target:
+                    if target == app._destination_target:
                         actions.evidence.update((n.unique_id, n) for n in result.nodes
                                                 if n.evidence is not None and n.unique_id in record.nodes)
                         app.dreams.dbt(receipt, plan, result)

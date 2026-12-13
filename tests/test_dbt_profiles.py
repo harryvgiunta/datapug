@@ -463,7 +463,8 @@ def test_profile_default_allows_only_standalone_non_secret_target_names(tmp_path
     monkeypatch.delenv("DBT_TARGET", raising=False)
     monkeypatch.delenv("TEAM_OUTPUT", raising=False)
     settings = DbtTargetSettings(str(tmp_path))
-    outputs = {"dev": dict(_PG, password="{{ env_var('CUSTOM_AUTH') }}"), "ci": _PG}
+    outputs = {"dev": dict(_PG, password="{{ env_var('CUSTOM_AUTH') }}"), "ci": _PG,
+               "broken": {"password": "{{ env_var('SKIPPED_AUTH') }}"}}
 
     def load(expr="{{ env_var('TEAM_OUTPUT', 'dev') }}"):
         body = {"team": {"target": expr, "outputs": outputs}}
@@ -482,7 +483,7 @@ def test_profile_default_allows_only_standalone_non_secret_target_names(tmp_path
             profile.select("")
         assert "private-value" not in repr((err.value, profile))
     for expr in ("{{ env_var('DBT_ENV_SECRET_X', 'ci') }}", "{{ env_var('CUSTOM_AUTH', 'ci') }}",
-                 "{{ env_var('TEAM_OUTPUT') | lower }}", "{{ 'ci' }}"):
+                 "{{ env_var('SKIPPED_AUTH', 'ci') }}", "{{ env_var('TEAM_OUTPUT') | lower }}", "{{ 'ci' }}"):
         profile = load(expr)
         with pytest.raises(DbtError):
             profile.select("")

@@ -724,7 +724,11 @@ class DBTScreen(DbtDialog):
     @on(Select.Changed, "#dbt-saved-project")
     def _reuse_home(self, event: Select.Changed) -> None:
         if isinstance(event.value, str):
-            self.query_one("#dbt-project-dir", Input).value = event.value
+            project_dir = self.query_one("#dbt-project-dir", Input)
+            unchanged = project_dir.value == event.value
+            project_dir.value = event.value
+            if unchanged:
+                self._home_changed(event.value)
             event.select.clear()
             self._check_setup()
 
@@ -733,7 +737,10 @@ class DBTScreen(DbtDialog):
         # arbitrary partial paths on every keystroke; consult only known homes.
         session = self.ide.session
         path = value.strip()
-        home = self.homes.get(os.path.normcase(os.path.abspath(os.path.expanduser(path)))) if path else None
+        try:
+            home = self.homes.get(os.path.normcase(os.path.abspath(os.path.expanduser(path)))) if path else None
+        except (OSError, RuntimeError, ValueError):
+            home = None
         config = session.dbt_project_config(home) if home else None
         self.query_one("#dbt-profiles-path", Input).value = config.profiles_path if config else ""
         self.query_one("#dbt-runtime-path", Input).value = config.runtime_path if config else ""

@@ -747,7 +747,15 @@ def _terminal_dbt_target(spec: CommandSpec, ctx: ResolvedCommandContext, overrid
         if not profiles_dir:
             profiles_dir = str(spec.cwd if (spec.cwd / "profiles.yml").exists() else Path.home() / ".dbt")
         settings = DbtTargetSettings(str(spec.cwd / profiles_dir), name)
-        target = settings.resolve(spec.cwd, config)
+        profile_obj = settings.profile(spec.cwd, config)
+        if profile_obj is None:
+            return None
+        # `name` already resolved CLI flags, overrides and inherited env.
+        # When cleared to empty, evaluate profiles.yml's default, never os.environ.
+        effective = name or profile_obj.default
+        if not effective:
+            raise DbtError("Cannot resolve the default target in profiles.yml. Choose a dbt target explicitly.")
+        target = profile_obj.select(effective)
     except (OSError, RuntimeError, ValueError):
         raise CommandRunnerError("Cannot verify the terminal dbt destination. Check the project, profile and target.") from None
     return target
@@ -781,9 +789,15 @@ def apply_dbt_runtime_to_spec(
             for name in ("TARGET", "PROFILES_DIR", "PROFILE", "PROJECT_DIR"):
                 engine, legacy = "DBT_ENGINE_" + name, "DBT_" + name
                 for env in (spec.env_overrides or {}, merged_overrides, os.environ):
-                    value = _env_lookup(env, engine)[0] or _env_lookup(env, legacy)[0]
-                    if value:
-                        merged_overrides[engine] = merged_overrides[legacy] = value
+                    eng_val, eng_present = _env_lookup(env, engine)
+                    leg_val, leg_present = _env_lookup(env, legacy)
+                    value = eng_val or leg_val
+                    if value or eng_present or leg_present:
+                        pair = {engine: value or "", legacy: value or ""}
+                        if os.name == "nt":
+                            merged_overrides = _merged_env(pair, base_env=merged_overrides)
+                        else:
+                            merged_overrides.update(pair)
                         break
             if guard is not None:
                 merged_overrides["PYTHON_DOTENV_DISABLED"] = "1"

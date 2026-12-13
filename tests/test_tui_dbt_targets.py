@@ -289,6 +289,8 @@ async def test_picker_rechecks_displayed_profile_and_busy_state(checkout, pg_log
 
 
 def test_terminal_guard_uses_same_target_as_both_generations_of_core(checkout, monkeypatch):
+    import datapug.command_runner as command_runner
+
     monkeypatch.setenv("DBT_ENGINE_TARGET", "staging")
     monkeypatch.setenv("DBT_ENGINE_PROFILES_DIR", str(checkout / "other"))
     ctx = resolve_dbt_command_context(checkout, target_settings=DbtTargetSettings(str(checkout), "dev"))
@@ -306,6 +308,173 @@ def test_terminal_guard_uses_same_target_as_both_generations_of_core(checkout, m
         with pytest.raises(CommandRunnerError, match="PROTECTED"):
             apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={name: "staging"}), ctx,
                                       guard=session.check_dbt_dispatch)
+
+    # Clearing DBT_TARGET to "" must evaluate profiles.yml's default, never bypass
+    # protection via an unprotected os.environ["DBT_TARGET"].
+    profiles = checkout / "profiles.yml"
+    profiles.write_text(profiles.read_text(encoding="utf-8").replace("target: dev", "target: staging"), encoding="utf-8")
+    monkeypatch.setenv("DBT_TARGET", "dev")
+    monkeypatch.delenv("DBT_ENGINE_TARGET", raising=False)
+    staging_target = DbtTargetSettings(str(checkout), "staging").resolve(checkout, {"profile": "analytics"})
+    assert staging_target is not None
+    session.save_workspace(protected_dbt_outputs={staging_target.protection_key: True})
+    ctx_dev = resolve_dbt_command_context(checkout, target_settings=DbtTargetSettings(str(checkout), "dev"))
+    with pytest.raises(CommandRunnerError, match="PROTECTED"):
+        apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={"DBT_TARGET": ""}), ctx_dev,
+                                  guard=session.check_dbt_dispatch)
+
+    # Case-insensitive env keys on Windows must not leave duplicate keys in overrides.
+    monkeypatch.setattr(command_runner.os, "name", "nt")
+    routed_win = apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={"dbt_target": "dev"}), ctx_dev,
+                                           guard=session.check_dbt_dispatch)
+    assert routed_win.env_overrides is not None
+    folded = [k.upper() for k in routed_win.env_overrides]
+    assert len(folded) == len(set(folded))
+    assert routed_win.env_overrides["DBT_TARGET"] == routed_win.env_overrides["DBT_ENGINE_TARGET"] == "dev"
+    with pytest.raises(CommandRunnerError, match="PROTECTED"):
+        apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={"dbt_target": "staging"}), ctx_dev,
+                                  guard=session.check_dbt_dispatch)
+
+
+@async_test
+async def test_dbt_target_palette_and_click_and_runs_panel_sync(checkout, tmp_path, monkeypatch):
+    calls = []
+
+    async def nodes(plan, *, complete=False):
+        calls.append(("list", plan.target.name))
+        return ("model.demo.orders",), 1
+
+    async def execute(plan, progress=None, *, node_progress=None):
+        calls.append((plan.verb, plan.target.name))
+        return DbtRunResult(0)
+
+    monkeypatch.setattr(DbtRun, "list_nodes", nodes)
+    monkeypatch.setattr(DbtRun, "execute", execute)
+    other_parent = tmp_path / "other"
+    other_parent.mkdir()
+    other = project(other_parent, extra={"profile": "analytics"})
+    put(other, "models/other.sql", "select 2\n")
+
+    app = DataPugApp(Session(dbt_root=checkout))
+    async with app.run_test(size=(150, 50)) as pilot:
+        await settle(app, pilot)
+        # Right-click on destination strip must not open TargetPicker.
+        await pilot.click("#dbt-destination", button=3)
+        await pilot.pause()
+        assert app.screen is app.screen_stack[0]
+
+        # Run a selection on dev, then open a second selection form, then switch target via \dbt-target.
+        app.action_dbt_selection()
+        await settle(app, pilot)
+        form = app.runs_panel.query_one(DbtRunOptionsForm)
+        form.query_one("#dbt-run-options-select", Input).value = "orders"
+        assert await pilot.click("#dbt-run-options-preview")
+        await settle(app, pilot)
+        assert await pilot.click("#dbt-run-options-run")
+        await settle(app, pilot)
+        assert app.runs.can_repeat(app.runs.records[0].id)
+        assert app.runs_panel.query_one("#runs-rerun", Button).display
+
+        # Open a stale selection form and an unrelated project's file, then invoke \dbt-target.
+        app.action_dbt_selection()
+        await settle(app, pilot)
+        assert app.runs_panel.query(DbtRunOptionsForm)
+        app._dbt_file = {"project_dir": str(other), "path": "models/other.sql", "revision": ""}
+        app._dispatch_command("dbt-target")
+        await pilot.pause()
+        assert isinstance(app.screen, TargetPicker)
+        await pilot.press("end", "enter")
+        await settle(app, pilot)
+        assert selected_name(app) == "staging"
+        assert not app.runs_panel.query(DbtRunOptionsForm)
+        assert not app.runs.can_repeat(app.runs.records[0].id)
+        assert not app.runs_panel.query_one("#runs-rerun", Button).display
+
+
+@async_test
+async def test_dbt_target_palette_without_project_home_reports_status(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    app = DataPugApp(session)
+    async with app.run_test(size=(120, 42)) as pilot:
+        assert app.set_dbt_enabled(True)
+        app._dispatch_command("dbt-target")
+        await pilot.pause()
+        assert app.screen is app.screen_stack[0]
+        assert "project home" in str(app.query_one("#status", Static).content).lower()
+
+
+@async_test
+async def test_once_run_does_not_abort_when_workspace_target_refresh_completes(checkout, monkeypatch):
+    calls = []
+
+    async def nodes(plan, *, complete=False):
+        calls.append(("list", plan.target.name))
+        return ("model.demo.orders",), 1
+
+    async def execute(plan, progress=None, *, node_progress=None):
+        calls.append((plan.verb, plan.target.name))
+        return DbtRunResult(0)
+
+    monkeypatch.setattr(DbtRun, "list_nodes", nodes)
+    monkeypatch.setattr(DbtRun, "execute", execute)
+    app = DataPugApp(Session(dbt_root=checkout))
+    async with app.run_test(size=(150, 50)) as pilot:
+        await settle(app, pilot)
+        staging = app.session.dbt_target_settings(str(checkout)).profile(checkout, {"profile": "analytics"})
+        assert staging is not None
+        once_target = staging.select("staging")
+        # Simulate an in-flight destination refresh when launching a one-off selection.
+        app._set_dbt_destination(None, resolved=False)
+        app.action_dbt_selection(once=once_target)
+        await pilot.pause()
+        form = app.runs_panel.query_one(DbtRunOptionsForm)
+        form.query_one("#dbt-run-options-select", Input).value = "orders"
+        assert await pilot.click("#dbt-run-options-preview")
+        await settle(app, pilot)
+        assert form.reviewed and form.reviewed.target == once_target
+        assert await pilot.click("#dbt-run-options-run")
+        # Resolve workspace destination while the one-off run is active/completing.
+        dev_target = staging.select("dev")
+        app._set_dbt_destination(dev_target, link_postgres=True, resolved=True)
+        await settle(app, pilot)
+        assert calls == [("list", "staging"), ("build", "staging")]
+        assert app.runs.records[0].status == "success"
+        assert app.runs.can_repeat(app.runs.records[0].id)
+
+
+@async_test
+async def test_publish_persists_profile_source_atomically_and_accepts_aliased_home(checkout, pg_logins, monkeypatch):
+    monkeypatch.setenv("DBT_ENV_SECRET_DEV_PASS", "dev-pass")
+    session = Session(dbt_root=checkout)
+    app = DataPugApp(session)
+    async with app.run_test(size=(130, 46)) as pilot:
+        await settle(app, pilot)
+        # Even if select_source cannot switch immediately after save, sources[key] must be durable.
+        monkeypatch.setattr(app, "select_source", Mock(return_value=False))
+        await pilot.press("ctrl+enter")
+        assert await pilot.click("#dest-from-target")
+        assert await pilot.click("#profile-connect")
+        await settle(app, pilot)
+    reopened = Session()
+    pg_choices = reopened.project_postgres_choices()
+    assert len(pg_choices) == 1
+    dev_key = next(iter(pg_choices))
+    # Store a non-canonical alias for the same checkout on dev_key; linking must still treat it as the same project.
+    alias = str(checkout.parent / "different" / ".." / checkout.name)
+    states = dict(reopened.workspace["source_workspaces"])
+    states[dev_key] = {**states[dev_key], "dbt_project_dir": alias}
+    reopened.save_workspace(source_workspaces=states)
+    app2 = DataPugApp(Session(dbt_root=checkout))
+    async with app2.run_test(size=(130, 46)) as pilot:
+        await settle(app2, pilot)
+        await pilot.press("ctrl+enter")
+        assert app2.screen.query_one("#project-postgres", Select).value == dev_key
+        assert await pilot.click("#dest-open")
+        await pilot.pause()
+        assert isinstance(app2.screen, ProfileLogin)
+        assert await pilot.click("#profile-connect")
+        await settle(app2, pilot)
+        assert app2.session.source_key() == dev_key and app2.session.source_connected()
 
 
 @async_test
