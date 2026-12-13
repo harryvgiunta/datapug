@@ -713,7 +713,7 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
     DEFAULT_CSS = """
     InitGitScreen { align: center middle; background: $background 60%; }
     #init-git-card {
-        width: 74; max-width: 94%; height: auto; padding: 1 2;
+        width: 74; max-width: 94%; height: auto; max-height: 96%; padding: 1 2;
         border: round $primary; background: $surface;
     }
     #init-git-title { text-style: bold; color: $primary; height: 1; margin-bottom: 1; }
@@ -722,8 +722,8 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
     #init-git-card .init-git-label { height: 1; color: $text-muted; }
     #init-git-branch { height: 3; margin-bottom: 1; }
     #init-git-error { display: none; height: auto; color: $text-error; margin-top: 1; }
-    #init-git-buttons { height: auto; align-horizontal: right; margin-top: 1; }
-    #init-git-buttons Button { margin-left: 1; }
+    #init-git-buttons { dock: bottom; height: 2; padding-top: 1; align-horizontal: right; background: $surface; }
+    #init-git-buttons Button { width: 1fr; min-width: 0; padding: 0; }
     """
 
     def __init__(self, home: str | Path, *, reason: str = "") -> None:
@@ -740,26 +740,28 @@ class InitGitScreen(ModalScreen[GitInitResult | None]):
             "the invisible shadow baseline without adding a .git folder.\n"
             "Initialize Git to unlock first-class Branch / PR Compare, Git status, and branch creation."
         )
-        with Vertical(id="init-git-card"):
+        with VerticalScroll(id="init-git-card"):
             yield Static("Initialize Git Repository", id="init-git-title", markup=False)
             yield Static(body, id="init-git-body", markup=False)
             yield Static(f"Directory: {self._home}", id="init-git-path", markup=False)
             yield Static("Initial branch name", classes="init-git-label", markup=False)
             yield Input(value="main", placeholder="main", id="init-git-branch")
             yield Checkbox(
-                "Create dbt .gitignore if missing (target/, dbt_packages/, logs/, .env, profiles.yml)",
-                value=True,
+                "Create dbt .gitignore if missing",
+                value=True, compact=True,
+                tooltip="Ignore build outputs, packages, logs, .env and profiles.yml",
                 id="init-git-gitignore",
             )
             yield Checkbox(
-                "Create initial commit (establishes HEAD for Git Diff & Branch Compare)",
-                value=True,
+                "Commit eligible project files now",
+                value=True, compact=True,
+                tooltip="Uncheck to choose files and make your first commit in the Git tab",
                 id="init-git-commit",
             )
             yield Static("", id="init-git-error", markup=False)
             with Horizontal(id="init-git-buttons"):
-                yield Button("Keep Shadow Diff", id="init-git-cancel")
-                yield Button("Initialize Git", id="init-git-confirm", variant="primary")
+                yield Button("Keep Shadow Diff", id="init-git-cancel", compact=True)
+                yield Button("Initialize Git", id="init-git-confirm", variant="primary", compact=True)
 
     def on_mount(self) -> None:
         self.query_one("#init-git-confirm", Button).focus()

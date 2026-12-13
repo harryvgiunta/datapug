@@ -1,0 +1,277 @@
+"""Exercise the Git tab against local worktrees, including split index/working edits."""
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+from textual.widgets import Button, Checkbox, Input, OptionList, Static, Tab, TextArea
+
+from datapug.dbt import DbtError
+from datapug.dbt_git import (
+    git_commit,
+    git_stage_all,
+    git_stage_path,
+    git_unstage_all,
+    git_unstage_path,
+)
+from datapug.tui.diff_view import InitGitScreen
+from datapug.tui.git_status import GitStatusScreen
+from tests.omp_test_support import project_app
+from tests.test_change_review import _settle
+from tests.test_dbt_exchange import project, put
+from tests.test_git_status import snapshot
+from tests.test_native_tui import async_test
+from tests.test_phase1_runner_and_git_sync import _init_repo_with_remote, _run_git
+
+
+async def open_git(app, pilot):
+    await _settle(app, pilot)
+    await pilot.press("alt+3")
+    assert await pilot.click("#sidebar-git")
+    await _settle(app, pilot)
+
+
+async def click(app, pilot, action):
+    assert await pilot.click(f"#git-sidebar-{action}")
+    await _settle(app, pilot)
+
+
+async def row_action(app, pilot, listing, caption):
+    line = listing.render_line(0).text
+    assert caption in line
+    assert await pilot.click(listing, offset=(line.index(caption) + 1, 0))
+    await _settle(app, pilot)
+
+
+def test_bulk_index_changes_only_touch_reviewed_safe_project_paths(repo):
+    root, git = repo
+    home = project(root, extra={"target-path": "generated"})
+    removed = put(home, "models/drop.sql", "select 1\n")
+    put(home, "models/edit.sql", "select 0\n")
+    put(root, "other.sql", "select 0\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    removed.unlink()
+    put(home, "models/edit.sql", "select 1\n")
+    put(home, "models/new [1].sql", "select 2\n")
+    put(root, "other.sql", "select 3\n")
+    git("add", "other.sql")
+    put(root, "outside.txt", "outside\n")
+    for path in (".env", ".env.local", "profiles.yml", "secret.json", "key.pem", "generated/compiled.sql",
+                 "models/draft.sql", "logs/dbt.log"):
+        put(home, path, "private\n")
+    assert git_stage_all(home, snapshot(home), drafts=("models/draft.sql",)).ok
+    assert set(git("diff", "--cached", "--name-only").decode().splitlines()) == {
+        "other.sql", "project/models/new [1].sql", "project/models/drop.sql", "project/models/edit.sql",
+    }
+    assert git_unstage_all(home, snapshot(home), project_only=True).ok
+    assert git("diff", "--cached", "--name-only").strip() == b"other.sql"
+    assert not removed.exists() and (home / "models/edit.sql").read_text() == "select 1\n"
+
+
+def test_stale_stage_and_commit_cannot_adopt_other_index_changes(repo):
+    root, git = repo
+    home = project(root)
+    put(home, "models/edit.sql", "select 1\n")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    original = git("rev-parse", "HEAD")
+    put(home, "models/edit.sql", "select 2\n")
+    before = snapshot(home)
+    put(home, "models/surprise.sql", "select 3\n")
+    with pytest.raises(DbtError, match="file list changed"):
+        git_stage_all(home, before)
+    assert not git("diff", "--cached", "--name-only")
+    assert git_stage_path(home, snapshot(home), "project/models/edit.sql").ok
+    reviewed = snapshot(home)
+    put(home, "models/edit.sql", "select 4\n")
+    git("add", "project/models/edit.sql")
+    with pytest.raises(DbtError, match="Staged files changed"):
+        git_commit(home, reviewed, "do not commit replacement")
+    with pytest.raises(DbtError, match="selected file changed"):
+        git_unstage_path(home, reviewed, "project/models/edit.sql")
+    assert git("rev-parse", "HEAD") == original
+    assert git("show", ":project/models/edit.sql").strip() == b"select 4"
+    git("switch", "-qc", "other")
+    with pytest.raises(DbtError, match="branch changed"):
+        git_stage_path(home, reviewed, "project/models/surprise.sql")
+
+
+def test_unborn_unstage_and_rename_restore_both_index_paths(repo):
+    root, git = repo
+    home = project(root)
+    put(home, "models/original.sql", "select 7\n")
+    assert git_stage_all(home, snapshot(home)).ok
+    assert git_unstage_all(home, snapshot(home), project_only=True).ok
+    assert not git("ls-files") and (home / "models/original.sql").is_file()
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    git("mv", "project/models/original.sql", "project/models/current.sql")
+    assert git_unstage_path(home, snapshot(home), "project/models/current.sql").ok
+    assert not git("diff", "--cached", "--name-only")
+    assert (home / "models/current.sql").read_text() == "select 7\n"
+
+
+@async_test
+async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_path):
+    bare, work, home = _init_repo_with_remote(tmp_path)
+    original = _run_git(bare, "rev-parse", "main")
+    path = "models/orders.sql"
+    put(home, path, "select 10 as id\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(144, 40)) as pilot:
+        await open_git(app, pilot)
+        working = app.query_one("#review-files", OptionList)
+        ready = app.query_one("#git-ready", OptionList)
+        commit = app.query_one("#git-sidebar-commit", Button)
+        message = app.query_one("#git-sidebar-message", Input)
+        assert commit.disabled and not ready.is_on_screen
+        await row_action(app, pilot, working, "+ Add")
+        assert _run_git(work, "show", ":project/models/orders.sql") == b"select 10 as id\n"
+        assert ready.is_on_screen and not working.is_on_screen and commit.disabled
+        await row_action(app, pilot, ready, "− Unstage")
+        assert not _run_git(work, "diff", "--cached", "--name-only")
+        assert (home / path).read_text() == "select 10 as id\n"
+        working.focus()
+        await pilot.press("space")
+        await _settle(app, pilot)
+        assert ready.is_on_screen and not working.is_on_screen
+        put(home, path, "select 20 as id\n")
+        await click(app, pilot, "refresh")
+        assert "orders.sql" in str(ready.options[0].prompt) and "orders.sql" in str(working.options[0].prompt)
+        assert app.query_one("#sidebar-git", Tab).label_text == "Git (1)"
+        await click(app, pilot, "staged-diff")
+        patch = app.screen.query_one("#dbt-diff-text", TextArea).text
+        assert "+select 10" in patch and "select 20" not in patch
+        await pilot.press("escape")
+        message.focus()
+        await pilot.press(*"orders", "space", *"update")
+        assert not commit.disabled and "1 file" in str(commit.label)
+        assert await pilot.click("#sidebar-runs")
+        assert await pilot.click("#sidebar-git")
+        assert message.value == "orders update"
+        await click(app, pilot, "commit")
+        assert _run_git(work, "log", "-1", "--format=%s").strip() == b"orders update"
+        assert _run_git(work, "show", "HEAD:project/models/orders.sql") == b"select 10 as id\n"
+        assert (home / path).read_text() == "select 20 as id\n" and _run_git(bare, "rev-parse", "main") == original
+        assert not message.value and not ready.is_on_screen and working.is_on_screen
+        assert "(1)" in str(app.query_one("#git-sidebar-push", Button).label)
+        await click(app, pilot, "push")
+        assert _run_git(bare, "rev-parse", "main") == _run_git(work, "rev-parse", "HEAD")
+        other = tmp_path / "other"
+        _run_git(tmp_path, "clone", str(bare), str(other))
+        put(other / "project", "models/incoming.sql", "select 3\n")
+        _run_git(other, "add", "project/models/incoming.sql")
+        _run_git(other, "commit", "-qm", "remote model")
+        _run_git(other, "push", "origin", "main")
+        await click(app, pilot, "pull")
+        assert (home / "models/incoming.sql").read_text() == "select 3\n"
+        assert (home / path).read_text() == "select 20 as id\n"
+        await click(app, pilot, "more")
+        assert isinstance(app.screen, GitStatusScreen)
+        await pilot.press("escape")
+
+
+@async_test
+async def test_compact_add_all_skips_private_files_and_publish_is_separate(tmp_path):
+    bare, work, home = _init_repo_with_remote(tmp_path)
+    _run_git(work, "switch", "-c", "reports")
+    put(work, "outside.sql", "select 9\n")
+    put(home, "profiles.yml", "password: local\n")
+    put(home, "models/new.sql", "select 4\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_git(app, pilot)
+        working = app.query_one("#review-files", OptionList)
+        assert any("New" in str(o.prompt) and "new.sql" in str(o.prompt) for o in working.options)
+        await click(app, pilot, "add-all")
+        assert _run_git(work, "diff", "--cached", "--name-only").strip() == b"project/models/new.sql"
+        await click(app, pilot, "unstage-all")
+        assert not _run_git(work, "diff", "--cached", "--name-only")
+        await click(app, pilot, "add-all")
+        field = app.query_one("#git-sidebar-message", Input)
+        field.value = "new report"
+        field.focus()
+        await pilot.press("enter")
+        await _settle(app, pilot)
+        assert _run_git(work, "log", "-1", "--format=%s").strip() == b"new report"
+        assert not _run_git(bare, "branch", "--list", "reports")
+        assert "Publish" in str(app.query_one("#git-sidebar-push", Button).label)
+        await click(app, pilot, "push")
+        assert _run_git(bare, "rev-parse", "reports") == _run_git(work, "rev-parse", "HEAD")
+        assert _run_git(work, "rev-parse", "--abbrev-ref", "@{u}").strip() == b"origin/reports"
+
+
+@async_test
+async def test_init_with_existing_ignore_never_stages_private_configuration(tmp_path):
+    home = project(tmp_path)
+    put(home, ".gitignore", "custom.log\n")
+    put(home, "models/example.sql", "select 1\n")
+    put(home, ".env.production", "not for version control\n")
+    put(home, "profiles.yml", "private: true\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_git(app, pilot)
+        assert not (home / ".git").exists()
+        await click(app, pilot, "init")
+        assert isinstance(app.screen, InitGitScreen) and not (home / ".git").exists()
+        assert app.screen.query_one("#init-git-commit", Checkbox).value
+        assert await pilot.click("#init-git-confirm")
+        await _settle(app, pilot)
+        # The modal's dismissal callback schedules the first native status read.
+        await app.git_badge.workers.wait_for_complete()
+        await pilot.pause()
+        assert set(_run_git(home, "ls-files").splitlines()) == {b".gitignore", b"dbt_project.yml", b"models/example.sql"}
+        assert not app.query_one("#git-sidebar-init").is_on_screen
+        assert app.query_one("#git-sidebar-push", Button).disabled
+
+
+@async_test
+async def test_conflicts_and_foreign_staged_paths_block_quick_commit(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    path = "models/orders.sql"
+    _run_git(work, "switch", "-c", "other")
+    put(home, path, "select 3\n")
+    _run_git(work, "commit", "-qam", "theirs")
+    _run_git(work, "switch", "main")
+    put(home, path, "select 2\n")
+    _run_git(work, "commit", "-qam", "ours")
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_git(work, "merge", "--no-edit", "other")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await open_git(app, pilot)
+        app.query_one("#git-sidebar-message", Input).value = "blocked"
+        await pilot.pause()
+        hint = app.query_one("#git-sidebar-hint", Static)
+        assert "conflict" in str(hint.content).lower()
+        assert app.query_one("#git-sidebar-add-all", Button).disabled
+        assert app.query_one("#git-sidebar-commit", Button).disabled
+        _run_git(work, "merge", "--abort")
+        put(work, "outside.md", "outside\n")
+        _run_git(work, "add", "outside.md")
+        await click(app, pilot, "refresh")
+        assert "outside" in str(hint.content).lower()
+        assert app.query_one("#git-sidebar-commit", Button).disabled
+
+
+@async_test
+async def test_failed_hook_keeps_message_and_reloads_clean_editor(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    path = "models/orders.sql"
+    put(home, path, "select 2 as id\n")
+    _run_git(work, "add", "project/models/orders.sql")
+    hook = put(work, ".git/hooks/pre-commit", "#!/bin/sh\nprintf 'select 77 as id\\n' > project/models/orders.sql\nexit 1\n")
+    hook.chmod(0o755)
+    before = _run_git(work, "rev-parse", "HEAD")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(140, 40)) as pilot:
+        app.open_dbt_file(str(home), path)
+        await open_git(app, pilot)
+        field = app.query_one("#git-sidebar-message", Input)
+        field.value = "try again"
+        await pilot.pause()
+        await click(app, pilot, "commit")
+        assert _run_git(work, "rev-parse", "HEAD") == before
+        assert "select 77" in app.editor.text and field.value == "try again"
+        assert "failed" in str(app.query_one("#git-sidebar-result", Static).content).lower()

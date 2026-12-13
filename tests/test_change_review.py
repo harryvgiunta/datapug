@@ -18,7 +18,7 @@ async def _settle(app, pilot):
 
 
 async def _open_item(app, pilot, path):
-    listing = app.query_one("#review-files", OptionList)
+    listing = next(panel for panel in app.query("#review-files, #ai-edit-files") if panel.is_on_screen)
     listing.highlighted = next(i for i, option in enumerate(listing.options) if path in str(option.prompt))
     listing.focus()
     await pilot.press("enter")
@@ -114,7 +114,7 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
         app.git_badge.request_status()
         await _settle(app, pilot)
         assert app.query_one("#sidebar-git", Tab).label_text == "Git (0)"
-        assert not listing.display and app.query_one("#review-empty").is_on_screen
+        assert not listing.display and "clean" in str(app.query_one("#git-sidebar-hint", Static).content).lower()
 
 
 @async_test
@@ -151,7 +151,7 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         await _open_item(app, pilot, orders)
         assert app.ai_panel.chat is owner and app.editor.pending_patch is owner.file_patches()[orders]
         assert app.query_one("#sidebar-tabs", Tabs).active_tab is ai
-        assert app.query_one("#review-files").is_on_screen and not app.ai_panel.is_on_screen
+        assert app.query_one("#ai-edit-files").is_on_screen and not app.ai_panel.is_on_screen
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         manager = app.diff_controller.active_manager()
@@ -233,7 +233,8 @@ async def test_new_file_link_is_review_only_and_non_git_is_not_reported_clean(tm
         app.open_dbt_file(str(home), "models/base.sql")
         await send_chat(app, pilot, "Create a new model")
         assert await pilot.click("#sidebar-git")
-        assert "clean" not in str(app.query_one("#review-empty", Static).content).lower()
+        assert app.query_one("#git-sidebar-init").is_on_screen
+        assert "clean" not in str(app.query_one("#git-sidebar-hint", Static).content).lower()
         assert await pilot.click("#sidebar-ai-edits")
         await _open_item(app, pilot, path)
         assert isinstance(app.screen, NewFileReview)

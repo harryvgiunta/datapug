@@ -28,7 +28,7 @@ Drag a vertical divider to resize Explorer or the right sidebar. Click **[x]** b
 In a dbt project, **AI Edits** and **Git** sit beside **Conversations** and **Runs**. Select a review tab to see its full file list. Click a file or select it and press **Enter** to open it.
 
 - **AI Edits** includes proposals from open conversations and files already written by AI that still need review. Review proposals inline before applying; for written changes, accept, revert or ask for a follow-up.
-- **Git** lists staged, unstaged and untracked files, plus unsaved project drafts. **Diff** shows the selected file’s saved changes. A dash means Git status is unavailable, not that the branch is clean. Accepting an AI edit does not commit it, so the file can stay on the Git list.
+- **Git** separates **Changes** from **Ready to commit**. Click **+ Add** on a file, review **Staged diff**, enter a message and click **Commit**. Use **Push** separately to share the commit. A file with newer edits can appear in both lists but counts once in the tab. Accepting an AI edit does not commit it. [Git workflow and safeguards](dbt-files.md#sync-commit-and-review-changes-with-git).
 - **dbt selector · all** starts with just the changed dbt resources in that list. You can add dependencies or downstream models and copy the command. Apply proposals and save drafts before running the build. Opening a selector never applies an edit or starts a run.
 
 Drag the **Output** heading or the line beside it up to grow results, down to shrink them. You can also press **Up/Down** on the divider or **Alt+Up/Down** in results. Hold **Shift** to move five rows. When results are maximized, drag down or press **Alt+Down** to bring the editor back if both panes fit.

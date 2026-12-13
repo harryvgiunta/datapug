@@ -20,6 +20,7 @@ from datapug.lineage_diff import ReviewSelection
 from datapug.shadow_git import FileDiff
 
 from .dbt import DbtDiffScreen
+from .git_sidebar import GitSidebar
 from .git_status import _display
 from .model_badges import ProposedEdit, WorkspaceModelBadges
 
@@ -36,17 +37,11 @@ class _Item:
     draft: bool = False
 
 
-def _project_path(status: GitStatus, path: str) -> str:
-    full = status.root / path
-    home = status.home or status.root
-    return full.relative_to(home).as_posix() if full.is_relative_to(home) else ""
-
-
 def _git_items(status: GitStatus, drafts: tuple[str, ...]) -> tuple[_Item, ...]:
     remaining = set(drafts)
     items = []
     for change in status.changes:
-        path = _project_path(status, change.path)
+        path = status.project_path(change.path)
         items.append(_Item(path, change=change, draft=path in remaining))
         remaining.discard(path)
     items.extend(_Item(path, draft=True) for path in sorted(remaining))
@@ -62,13 +57,15 @@ class ChangeReview(Vertical):
     ChangeReview Button { min-width: 0; padding: 0; }
     ChangeReview #review-selector { width: 3fr; }
     ChangeReview #review-diff { width: 2fr; }
-    ChangeReview #review-files { height: 1fr; border: none; padding: 0; }
+    ChangeReview #ai-edit-files { height: 1fr; border: none; padding: 0; }
     ChangeReview #review-empty { height: auto; color: $text-muted; }
     """
 
     def __init__(self, ide: DataPugApp) -> None:
         super().__init__(id="change-review")
         self.ide = ide
+        self.git = GitSidebar(ide)
+        self.proposals = OptionList(id="ai-edit-files")
         self._scope: tuple[str, str] | None = None
         self._mode: DiffMode | None = None
         self._status: GitStatus | None = None
@@ -79,7 +76,8 @@ class ChangeReview(Vertical):
         self._error = ""
 
     def compose(self) -> ComposeResult:
-        yield OptionList(id="review-files")
+        yield self.git
+        yield self.proposals
         yield Static("", id="review-empty", markup=False)
         with Horizontal(id="review-actions"):
             yield Button("dbt selector · all", id="review-selector", compact=True,
@@ -105,7 +103,8 @@ class ChangeReview(Vertical):
             self._scope = scope
             self._status = None
             self._ai = self._git = self._rows = ()
-            self.query_one(OptionList).clear_options()
+            self.proposals.clear_options()
+            self.git.reset()
         if not scope:
             return
         manager = ide.diff_controller.cached_manager()
@@ -123,55 +122,50 @@ class ChangeReview(Vertical):
             self._render_list()
 
     def _label(self, item: _Item) -> Text:
-        if change := item.change:
-            label = Text(f"{change.xy} ", style="bold")
-            path = item.path or f"[repo] {change.path}"
-            label.append(_display(path), style="")
-        elif item.proposal:
-            label = Text(_display(item.path))
+        label = Text(_display(item.path))
+        if item.proposal:
             chat = self.ide.ai_chats.chats[item.proposal.chat_id]
             label.append(f" · {chat.title}", style="dim")
         else:
-            label = Text(_display(item.path))
-            if not item.draft:
-                label.append(" · AI review", style="bold yellow")
-        if item.draft:
-            label.append(" · draft", style="italic")
+            label.append(" · AI review", style="bold yellow")
         return label
 
     def _render_list(self) -> None:
         ai = self._mode == DiffMode.AI_REVIEW
         git = self._mode == DiffMode.GIT_DIFF
-        rows = self._ai if ai else self._git if git else ()
-        listing = self.query_one(OptionList)
-        if rows != self._rows:
+        self.git.display = git
+        if git and self._scope:
+            self.git.sync(self._scope, self._status, self._git, self._error)
+        listing = self.proposals
+        if ai and self._ai != self._rows:
             index = listing.highlighted or 0
             selected = self._rows[index] if index < len(self._rows) else None
-            self._rows = rows
-            listing.clear_options().add_options(Option(self._label(row)) for row in rows)
-            if rows:
-                listing.highlighted = rows.index(selected) if selected in rows else min(index, len(rows) - 1)
-        listing.display = self.query_one("#review-actions").display = bool(rows)
-        self.query_one("#review-diff").display = git
+            self._rows = self._ai
+            listing.clear_options().add_options(Option(self._label(row)) for row in self._ai)
+            if self._ai:
+                listing.highlighted = self._ai.index(selected) if selected in self._ai else min(index, len(self._ai) - 1)
+        listing.display = ai and bool(self._ai)
+        self.query_one("#review-actions").display = bool(self._git if git else self._ai)
+        self.query_one("#review-diff").display = git and self.git.working.display
         self._sync_diff_button()
         note = self.query_one("#review-empty", Static)
-        note.display = self._mode is not None and not rows
+        note.display = ai and not self._ai
         if note.display:
-            text = "No pending AI edits." if ai else "Working tree clean."
-            if git and not self._status:
-                text = self._error or "No Git status available for this project."
-            note.update(text)
+            note.update("No pending AI edits.")
 
     def select_mode(self, mode: DiffMode | None) -> None:
         self._mode = mode
         self.display = mode is not None
+        self.git.display = mode == DiffMode.GIT_DIFF
         if mode == DiffMode.GIT_DIFF:
             self.ide.git_badge.request_status()
         if mode is not None:
             self._render_list()
 
     def _selected(self) -> _Item | None:
-        index = self.query_one(OptionList).highlighted
+        if self._mode == DiffMode.GIT_DIFF:
+            return self.git.working.selected
+        index = self.proposals.highlighted
         return self._rows[index] if index is not None and index < len(self._rows) else None
 
     @on(OptionList.OptionHighlighted, "#review-files")
@@ -185,12 +179,13 @@ class ChangeReview(Vertical):
                 and ide.session.dbt_enabled
                 and self._scope == (ide._dbt_home, ide.session.source_key()))
 
+    @on(OptionList.OptionSelected, "#ai-edit-files")
     @on(OptionList.OptionSelected, "#review-files")
     def _open(self, event: OptionList.OptionSelected) -> None:
         event.stop()
         item = self._selected()
-        if (not self._current() or item is None or event.option_index != event.option_list.highlighted
-                or event.option_list.get_option_at_index(event.option_index) is not event.option):
+        if (not self._current() or item is None or not event.option_list.display
+                or event.option_list.highlighted_option is not event.option):
             return
         ide = self.ide
         manager = ide.diff_controller.cached_manager()
@@ -249,7 +244,8 @@ class ChangeReview(Vertical):
     @on(Button.Pressed, "#review-selector")
     def _selector(self, event: Button.Pressed) -> None:
         event.stop()
-        if not self._current() or not self._rows or not self._mode:
+        rows = self._git if self._mode == DiffMode.GIT_DIFF else self._ai
+        if not self._current() or not rows or not self._mode:
             return
         manager = self.ide.diff_controller.cached_manager()
         files: dict[str, FileDiff] = {}
@@ -259,7 +255,7 @@ class ChangeReview(Vertical):
         except (DbtError, OSError) as exc:
             self.ide._set_status(str(exc))
             return
-        for item in self._rows:
+        for item in rows:
             path = item.path
             if not path:
                 continue
@@ -277,7 +273,7 @@ class ChangeReview(Vertical):
             else:
                 change = item.change
                 xy = change.xy if change else ""
-                old = _project_path(self._status, change.original) if self._status and change and change.original else ""
+                old = self._status.project_path(change.original) if self._status and change and change.original else ""
                 files[path] = FileDiff(path, old or path, (
                     "deleted" if "D" in xy and not item.draft else "renamed" if old else
                     "added" if xy == "??" or "A" in xy else "modified"
