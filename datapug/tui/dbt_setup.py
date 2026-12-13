@@ -13,14 +13,12 @@ from textual.binding import Binding
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Select, Static
+from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from datapug.dbt import DbtError
-from datapug.dbt_setup import (
-    PAGILA_PROJECT, TARGETS, DbtScaffold, plan_pagila_postgres, plan_pagila_sqlite, plan_scaffold, write_scaffold,
-)
+from datapug.dbt_setup import TARGETS, plan_scaffold, setup_directory, write_scaffold
 from datapug.engine import DataSource
-from datapug.pagila_sqlite import checkout_replica, replica_source
+from datapug.pagila_project import PAGILA_PROJECT, PAGILA_REPOSITORY, PagilaProject, load_pagila
 from datapug.sql import relation_name
 from .add_source import AddSourceModal
 from .connection import release_source
@@ -34,6 +32,8 @@ class CreatedProject:
     source_id: str
     home: str
     example: bool
+    offer_git: bool = False
+    draft_exercise: str = ""
 
 
 @dataclass(frozen=True)
@@ -41,11 +41,6 @@ class _ProjectLink:
     source: DataSource
     source_key: str
     previous_home: str
-
-
-def _write_sqlite_project(plan: DbtScaffold, checkout: Path | None) -> None:
-    with replica_source(checkout) as database:
-        write_scaffold(plan, binary_sources={"pagila.sqlite3": database})
 
 
 def _example_directory(folder: str) -> str:
@@ -79,9 +74,9 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
         super().__init__()
         self.ide = ide
         self.session = ide.session
-        self.example = example
+        self.example: Literal["postgres", "sqlite"] | None = example
         self._link = self._project_link(self.session.source) if example or self.session.source_connected() else None
-        self._checkout = checkout_replica() if example == "sqlite" else None
+        self._exercise = ""
         self._creating = False
         self.target = "d1" if self.session.dialect == "sqlite" else self.session.dialect
         self._written_home: str | None = None
@@ -103,14 +98,14 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 sqlite = self.example == "sqlite"
                 assert self._link is not None
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
-                schema = "main" if sqlite else "public"
                 yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
-                yield Static(f"Models: stage {schema}.film and count films. Tests: check the count and require "
-                             "film_id to be unique and non-null.")
+                yield Static(f"Download {PAGILA_REPOSITORY} from GitHub, including its README and exercise.")
                 yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
                 yield Label("Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
                 yield Input(_example_directory(folder), id="dbt-setup-directory")
+                yield Checkbox("Set up local Git (confirm after creation)", compact=True, id="dbt-setup-git")
+                yield Checkbox("Open the AI exercise draft (nothing sent)", compact=True, id="dbt-setup-exercise")
             else:
                 yield Label("Which target should dbt use?")
                 yield Select(self._targets(), value=self._selection(), allow_blank=False, id="dbt-setup-target")
@@ -195,8 +190,7 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
 
     def _create_info(self) -> str:
         if self.example == "sqlite":
-            origin = "Copy from checkout" if self._checkout is not None else "Download from GitHub"
-            note = f"{origin}: pagila.sqlite3. Open in a separate dbt workspace."
+            note = "Open a private copy in a separate dbt workspace."
         elif self._link is None:
             return "Create an empty project offline, or choose Add target… to connect now."
         else:
@@ -205,21 +199,35 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 note += f" This replaces the link to {self._link.previous_home}, not its files."
         return f"{note} No SQL or dbt commands will run."
 
-    def _check_pagila(self, source: DataSource) -> None:
-        table = source.datasets.get(relation_name("public", "film"), {})
-        if source.kind != "postgres-live" or not any(col.name == "film_id" for col in table.get("columns", ())):
-            raise DbtError("Pagila setup needs public.film with a film_id column. Check the Pagila import and "
-                           "refresh the PostgreSQL catalog before continuing.")
+    def _check_pagila(self, source: DataSource, project: PagilaProject) -> None:
+        if source.kind != "postgres-live":
+            raise DbtError("Pagila setup needs a live PostgreSQL connection.")
+        for name, required in project.inputs.items():
+            table = source.datasets.get(relation_name("public", name), {})
+            columns = {col.name for col in table.get("columns", ())}
+            missing = [column for column in required if column not in columns]
+            if missing:
+                raise DbtError(f"Pagila setup needs public.{name} with columns: {', '.join(missing)}. "
+                               "Check the Pagila import and refresh the PostgreSQL catalog before continuing.")
 
-    def _plan(self) -> DbtScaffold:
+    async def _create_files(self) -> str:
         folder = self._input("directory")
-        if self.example == "sqlite":
-            return plan_pagila_sqlite(folder)
+        if self.example is None:
+            plan = plan_scaffold(folder, self._input("name"), self.target)
+            write_scaffold(plan)
+            return str(plan.directory.path)
+
+        directory = setup_directory(folder)
+        self._message("Downloading and verifying the Pagila project from GitHub…")
+        project = await asyncio.to_thread(load_pagila, directory, self.example)
+        self._check_link()
         if self.example == "postgres":
             assert self._link is not None
-            self._check_pagila(self._link.source)
-            return plan_pagila_postgres(folder)
-        return plan_scaffold(folder, self._input("name"), self.target)
+            self._check_pagila(self._link.source, project)
+        await asyncio.to_thread(project.write)
+        if self.query_one("#dbt-setup-exercise", Checkbox).value:
+            self._exercise = project.exercise
+        return str(directory.path)
 
     def _check_link(self) -> None:
         link = self._link
@@ -246,13 +254,7 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
         try:
             self._check_link()
             if self._written_home is None:
-                plan = self._plan()
-                if self.example == "sqlite":
-                    self._message("Copying Pagila from checkout…" if self._checkout else "Downloading Pagila from GitHub…")
-                    await asyncio.to_thread(_write_sqlite_project, plan, self._checkout)
-                else:
-                    write_scaffold(plan)
-                self._written_home = str(plan.directory.path)
+                self._written_home = await self._create_files()
             if self.ide._closing or not self.is_mounted:
                 return
             self._check_link()
@@ -262,7 +264,12 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
             if source_id is None:
                 raise DbtError(f"Project files were created in {home}, but the workspace link was not saved. "
                                "Retry Link or open the project manually after fixing workspace storage.")
-            self.dismiss(CreatedProject(source_id, home, self.example is not None))
+            example = self.example is not None
+            self.dismiss(CreatedProject(
+                source_id, home, example,
+                offer_git=example and self.query_one("#dbt-setup-git", Checkbox).value,
+                draft_exercise=self._exercise,
+            ))
         except (DbtError, OSError) as exc:
             if self.is_mounted and not self.ide._closing:
                 self._creating = False

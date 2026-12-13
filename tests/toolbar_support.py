@@ -1,5 +1,5 @@
 """Operate the query toolbar through its visible Textual controls."""
-from textual.widgets import OptionList, Select
+from textual.widgets import OptionList
 
 
 async def _open_actions(app, pilot):
@@ -26,14 +26,14 @@ async def action_available(app, pilot, key):
 
 
 async def choose_run_mode(app, pilot, mode):
-    select = app.query_one("#run-mode", Select)
+    """Activate a Run command, including when it is already the current one."""
     await pilot.pause()
-    await pilot.click(select)  # The hit belongs to the label or arrow inside the Select.
-    assert select.expanded
-    options = select.query_one(OptionList)
-    options.highlighted = next(i for i, (_, value) in enumerate(select._options) if value == mode)
+    assert await pilot.click("#run-arrow")
+    options = app.screen.query_one("#run-action-list", OptionList)
+    assert not options.get_option(mode).disabled
+    options.highlighted = options.get_option_index(mode)
     await pilot.press("enter")
-    assert select.value == mode and not select.expanded
+    await pilot.pause()
 
 
 def assert_empty_editor(app):

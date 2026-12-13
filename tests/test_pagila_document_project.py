@@ -20,7 +20,7 @@ from tests.test_pagila_sqlite_menu import create_with_keyboard
 
 @pytest.mark.parametrize('use_provider', (False, True), ids=('offline', 'configured-provider'))
 @async_test
-async def test_document_generated_pagila_uses_current_database(tmp_path, monkeypatch, use_provider):
+async def test_document_generated_pagila_uses_current_database(tmp_path, monkeypatch, use_provider, pagila_starter):
     root = tmp_path / 'Pagila SQLite'
     app = DataPugApp(Session(data_dir=tmp_path / 'state'), start_setup=True)
     async with app.run_test(size=(120, 40)) as pilot:

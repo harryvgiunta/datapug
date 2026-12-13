@@ -66,6 +66,7 @@ different card uses only that card and keeps your selection intact.
 | **J / Down**, **K / Up** | Cycle siblings in the rank, or columns in an expanded card |
 | **Enter** | Open the focused resource's authored file |
 | **C** | Expand/collapse the focused card's columns |
+| **A** | Open actions for the selected column on an expanded model card |
 | **T** | Enter/exit column trace mode |
 | **I** | Show or hide the graph inspector |
 | **Z** | Focus the current card or return to the previous view |
@@ -126,6 +127,24 @@ Delete Test File** lets you select a file without opening it. Review the full pa
 then confirm: deletion removes the entire file, including all tests it defines.
 Linked Pages remain as unlinked drafts. Shared schema YAML and fixture files are
 protected; edit their entries instead. Deletion never runs tests or changes database objects.
+
+## Add a test to a model column
+
+1. Expand the model with **C** or turn on **Columns**. Hover over the column and
+   click the **⋮** that appears at the end of its row. Clicking the name still
+   traces the column. With the keyboard, select the row with **Up/Down** and press **A**.
+2. Choose **Add Test…**. Scroll through the built-in tests, your project's generic
+   column tests and those from installed packages. Use **Up/Down** and **Enter** to
+   choose, or **Escape** to go back and **Escape** again to close the menu.
+3. Choose a test. If it needs no arguments, such as `not_null` or `unique`, DataPug
+   saves it immediately to that column in the model's properties YAML. If arguments
+   are required, **Add Column Test** opens with the column and test already selected.
+   For `accepted_values`, separate values with commas. Use double quotes to keep
+   a comma inside one value: `pending, "paid, in full"` adds two values. Double
+   a literal quote inside a quoted value: `"say ""hi"""` means `say "hi"`.
+   Choose **Preview YAML**, then **Apply**.
+
+Adding a test does not run dbt or execute SQL.
 
 ## Multi-select, execution scope, diffs, and row influence
 

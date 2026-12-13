@@ -9,7 +9,7 @@ from textual.widgets import Button, Static
 from datapug.themes import CUSTOM_THEMES
 from datapug.tui import query_activity
 from datapug.tui.query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
-from datapug.tui.query_toolbar import QueryToolbar
+from datapug.tui.query_toolbar import QueryToolbar, RunSplitButton
 from tests.test_native_tui import async_test
 
 
@@ -20,8 +20,9 @@ class ActivityApp(App):
         with QueryToolbar(id="query-toolbar"):
             with Horizontal(id="run-tools"):
                 yield Button("+", id="toolbar-new-query", compact=True)
-                yield QueryRunButton("Run", id="run-query", compact=True, disabled=True)
-                yield Button("SQL", id="run-mode", compact=True)
+                split = RunSplitButton("Run choices")
+                split.main.disabled = split.arrow.disabled = True
+                yield split
         with Horizontal(id="output-controls", classes="pane-controls"):
             yield ActivityOutput("Output", classes="pane-title")
             yield Button("Close", id="output-close", classes="pane-close", compact=True)
@@ -52,7 +53,7 @@ async def test_activity_animates_only_its_cells_in_both_palettes(theme, monkeypa
         await pilot.pause()
         run, output, mark, status = [app.query_one(kind) for kind in
                                      (QueryRunButton, ActivityOutput, OrbitMark, QueryStatus)]
-        mode = app.query_one("#run-mode")
+        mode = app.query_one("#run-arrow")
         close = app.query_one("#output-close")
         detail = "[bold]source[/bold] · F8 to cancel"
         status.update(detail)
@@ -134,7 +135,7 @@ async def test_small_toolbar_keeps_busy_command_and_neighbor_in_place():
     async with app.run_test(size=(27, 10)) as pilot:
         await pilot.pause()  # Let the toolbar apply its initial tiny/stacked layout.
         run = app.query_one(QueryRunButton)
-        mode = app.query_one("#run-mode")
+        mode = app.query_one("#run-arrow")
         toolbar = app.query_one(QueryToolbar)
         idle = (run.region, mode.region)
         run.set_activity(0.0)

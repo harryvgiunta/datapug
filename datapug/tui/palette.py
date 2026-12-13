@@ -71,6 +71,7 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt run selection", "preview, copy and run an ad hoc or named selector with optional state", "dbt-selection"),
     ("dbt deps", "review and install the project's declared packages", "dbt-deps"),
     ("dbt project variables", "edit the owning project variables file", "dbt-vars"),
+    ("dbt target", "switch dbt only, open a linked SQL workspace or choose a target for one run", "dbt-target"),
     ("dbt project SQL tools", "check team rules or review formatter changes", "dbt-project-tools"),
     ("dbt model impact", "compare a model with a chosen manifest", "dbt-impact"),
     ("dbt model tests", "review all tests configured for the open dbt model", "dbt-model-tests"),

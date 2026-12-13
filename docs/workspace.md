@@ -23,7 +23,13 @@ The file-tab bar shows the current document. On the editor toolbar, the page pin
 
 Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals, running a query maximizes output; **Alt+2** returns to the editor without losing your caret or result selection. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
 
-Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
+Drag a vertical divider to resize Explorer or the right sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for the sidebar. Click the icon to reopen the same tab.
+
+In a dbt project, **AI Edits** and **Git** sit beside **Conversations** and **Runs**. Select a review tab to see its full file list. Click a file or select it and press **Enter** to open it.
+
+- **AI Edits** includes proposals from open conversations and files already written by AI that still need review. Review proposals inline before applying; for written changes, accept, revert or ask for a follow-up.
+- **Git** separates **Changes** from **Ready to commit**. Click **+ Add** on a file, review **Staged diff**, enter a message and click **Commit**. Use **Push** separately to share the commit. A file with newer edits can appear in both lists but counts once in the tab. Accepting an AI edit does not commit it. [Git workflow and safeguards](dbt-files.md#sync-commit-and-review-changes-with-git).
+- **dbt selector · all** starts with just the changed dbt resources in that list. You can add dependencies or downstream models and copy the command. Apply proposals and save drafts before running the build. Opening a selector never applies an edit or starts a run.
 
 Drag the **Output** heading or the line beside it up to grow results, down to shrink them. You can also press **Up/Down** on the divider or **Alt+Up/Down** in results. Hold **Shift** to move five rows. When results are maximized, drag down or press **Alt+Down** to bring the editor back if both panes fit.
 
@@ -112,7 +118,7 @@ Formatting preserves literals, quoted names, comments and dbt Jinja, including o
 
 DataPug stores local state in `~/.datapug` unless you set `DATAPUG_DATA_DIR`. Startup does not import files or credentials from an older application.
 
-PostgreSQL passwords, D1 tokens and remembered AI keys and headers use the native OS keyring; JSON stores only credential references. **The data directory and its backups are sensitive plaintext**: they can contain preferences, cached catalog names, types, documentation, enum labels, drafts, functions, history and chats. [Reporting a bug](../CONTRIBUTING.md#reporting-a-bug) explains what you can share safely.
+Remembered PostgreSQL passwords, D1 tokens and AI keys and headers use the native OS keyring. PostgreSQL connections opened from a dbt output refer back to that profile instead of saving a password. [Managed profiles](dbt-projects.md#create-a-profile-from-postgresql) contain public routing fields and password environment variable names. **The data directory and its backups are sensitive plaintext**: they can contain preferences, cached catalog names, types, documentation, enum labels, drafts, functions, history and chats. [Reporting a bug](../CONTRIBUTING.md#reporting-a-bug) explains what you can share safely.
 
 `dbt-runs.json` stores bounded display history for each source workspace and project. It retains up to 30 runs per scope (120 overall), with up to 128 node rows and 32 classified messages per run and a 2,048-node limit across the journal. It does not store executable commands, model SQL, returned data, or private variable overrides.
 

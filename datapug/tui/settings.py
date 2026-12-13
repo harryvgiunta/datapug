@@ -565,10 +565,21 @@ class SettingsScreen(ModalScreen[None]):
                     for label, key, default, enabled in _MODEL_SECTIONS]
         if self.menu == "workspace":
             options = self.session.dbt_target_settings(self.session.dbt_project_dir)
+            is_postgres = (
+                self.session.connection_templates().get(self.session.source_key(), {}).get("kind") == "postgres-live"
+            )
+            profile_detail = (
+                "create a private PostgreSQL profiles.yml or add an output from this connection"
+                if is_postgres and self.session.dbt_project_dir
+                else "choose Project Home first, then generate a private PostgreSQL output"
+                if is_postgres
+                else "switch to a PostgreSQL workspace first"
+            )
             existing = [
                 Row("Open & Save Project Home", self.session.dbt_project_dir or "not configured", "dbt"),
                 Row("Path to dbt Profiles", options.profiles_path or "dbt profile discovery", "dbt", "dbt-profiles-path"),
-                Row("Workspace Default Target Override", options.override or "use profile default", "dbt", "dbt-target-override"),
+                Row("Create dbt profile / add output…", profile_detail, "dbt-manage-profile"),
+                Row("dbt target for this workspace", options.override or "follow dbt default", "dbt", "dbt-target-override"),
                 Row("dbt Runtime Override", self.session.dbt_runtime_path or "auto-detect dbt Core", "dbt", "dbt-runtime-path"),
                 Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
                     "dbt", "dbt-sources-path"),
@@ -907,6 +918,29 @@ class SettingsScreen(ModalScreen[None]):
             self.dismiss(None)
             # Run on the app's message pump, not the closing Settings screen's.
             self.ide.call_later(self.ide.action_new_dbt_project)
+            return
+        elif row.action == "dbt-manage-profile":
+            if self.session.connection_templates().get(self.session.source_key(), {}).get("kind") != "postgres-live":
+                self.ide.notify(
+                    "Switch to or connect a native PostgreSQL workspace first to create a dbt profile.",
+                    severity="warning",
+                    markup=False,
+                )
+                return
+
+            def managed_opened(path) -> None:
+                self._draw(event.option_index)
+                if path:
+                    self.ide.show_dbt_explorer()
+
+            self.app.push_screen(
+                DBTScreen(
+                    self.ide,
+                    focus_field="dbt-profiles-path" if self.session.dbt_project_dir else "dbt-project-dir",
+                    open_profile_maker=True,
+                ),
+                managed_opened,
+            )
             return
         elif row.action == "dbt":
             def project_opened(path) -> None:

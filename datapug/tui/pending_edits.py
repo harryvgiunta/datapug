@@ -246,8 +246,11 @@ class PendingEdits:
                 return
             draft = next(d for d in proposal.dbt_drafts if d.path == path)
             if not draft.before.revision and ide._dbt_page(target.dbt_home, path) is None:
-                ide.push_screen(NewFileReview(self, chat, path),
-                                lambda saved: ide.open_dbt_file(target.dbt_home, path) if saved else None)
+                def opened(saved: bool | None) -> None:
+                    if saved:
+                        ide.open_dbt_file(target.dbt_home, path)
+
+                ide.push_screen(NewFileReview(self, chat, path), opened)
                 return
             ide.open_dbt_file(target.dbt_home, path)
         self.sync()

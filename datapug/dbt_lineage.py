@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from itertools import chain, islice
 import re
@@ -897,6 +897,7 @@ async def resolve_execution_scope_via_dbt_ls(
     vars_override: str = '',
     changed_keys: Collection[str] = (),
     failed_keys: Collection[str] = (),
+    bind_login: Callable[[DbtRun], DbtRun] | None = None,
 ) -> tuple[GraphSelectionScope, DbtRun]:
     """Resolve execution scope authoritatively via ``dbt ls`` on explicit user action.
 
@@ -935,6 +936,8 @@ async def resolve_execution_scope_via_dbt_ls(
 
     # Keep one review snapshot across all comparisons and the eventual launch.
     run = await asyncio.to_thread(prepare)
+    if bind_login:
+        run = bind_login(run)
     selected_ids, total_selected = await run.list_nodes(complete=True)
 
     excluded_ids: tuple[str, ...] = ()

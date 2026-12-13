@@ -1939,9 +1939,23 @@ def initialize_git_repository(
     initial_commit: str | None = None
     used_fallback_author = False
     if create_initial_commit:
-        code, _, err = _run("add", "-A")
-        if code != 0:
-            raise ShadowGitError(f"Initialized .git, but could not stage project files: {err or 'git add failed'}")
+        # An existing .gitignore may not exclude private configuration. Use the same
+        # explicit project file inventory as Add all, even without a .gitignore.
+        from datapug.dbt import DbtError
+        from datapug.dbt_git import git_pathspec_file, git_status, project_stage_paths
+
+        try:
+            status = git_status(root)
+            if status is None:
+                raise DbtError("Cannot inspect the new repository.")
+            paths = project_stage_paths(status)
+            if paths:
+                with git_pathspec_file(paths) as spec:
+                    code, _, err = _run("add", "-A", spec, "--pathspec-file-nul")
+                if code:
+                    raise DbtError(err or "git add failed")
+        except (DbtError, OSError) as exc:
+            raise ShadowGitError(f"Initialized .git, but could not stage project files: {exc}") from exc
         name_code, name_val, _ = _run("config", "--get", "user.name")
         email_code, email_val, _ = _run("config", "--get", "user.email")
         commit_args: list[str] = []

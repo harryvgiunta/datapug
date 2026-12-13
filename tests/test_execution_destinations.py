@@ -21,6 +21,7 @@ from datapug.source_keys import POSTGRES_FIELDS, profile_key
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtRunOptionsForm, DbtRunScreen
+from datapug.tui.query_toolbar import RunSplitButton
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
@@ -86,15 +87,11 @@ def dispatches(monkeypatch):
 
 
 async def select_model_command(app, pilot, command):
-    menu = app.query_one("#dbt-model-run", Select)
-    await pilot.click(menu)
-    assert menu.expanded
-    menu.query_one(OptionList).highlighted = next(i for i, (_, value) in enumerate(menu._options) if value == command)
-    await pilot.press("enter")
+    await choose_run_mode(app, pilot, f"dbt-{command}")
 
 
 async def choose_project_database(app, pilot):
-    assert app.query_one("#run-mode", Select).value == "sql"
+    assert app.query_one(RunSplitButton).selection == "sql"
     native = app.query_one("#native-destination", Static)
     assert native.display and str(native.content) == "Native SQL · Offline"
     assert "project-only workspace" in str(native.tooltip)
@@ -145,22 +142,22 @@ async def test_sqlite_run_offers_selection_for_readme_and_blank_page(sqlite_proj
         app.open_dbt_file(str(sqlite_project), "README.md")
         await settle(app, pilot)
         workspace = app.screen
-        mode = app.query_one("#run-mode", Select)
-        assert mode.value == "dbt-selection"
-        for selected_mode in ("dbt-selection", "dbt-build"):
-            await choose_run_mode(app, pilot, selected_mode)
-            app.editor.focus()
-            await pilot.press("ctrl+enter")
-            assert app.screen is workspace and not app.runs_panel.is_on_screen
-            dispatch.assert_not_called()
+        mode = app.query_one(RunSplitButton)
+        assert mode.selection == "dbt-selection"
+        await choose_run_mode(app, pilot, "dbt-build")
+        assert app.runs_panel.query_one("#dbt-run-models").is_on_screen
+        await pilot.press("escape", "escape")
+        app.editor.focus()
+        await pilot.press("ctrl+enter")
+        assert app.screen is workspace and not app.runs_panel.is_on_screen
+        dispatch.assert_not_called()
         await choose_run_mode(app, pilot, "dbt-selection")
-        assert await pilot.click("#run-query")
         assert app.screen is workspace and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
         await pilot.press("escape")
         assert await pilot.click("#dbt-close-file")
         assert_empty_editor(app)
         assert await pilot.click("#tab-new")
-        assert app.editor.text == "" and mode.value == "dbt-selection"
+        assert app.editor.text == "" and mode.selection == "dbt-selection"
         assert await pilot.click("#run-query")
         assert app.screen is workspace and app.runs_panel.query_one(DbtRunOptionsForm).is_on_screen
         await pilot.press("escape")
@@ -174,8 +171,9 @@ async def test_sqlite_run_offers_selection_for_readme_and_blank_page(sqlite_proj
 
         app.open_dbt_file(str(sqlite_project), "models/orders.sql")
         await settle(app, pilot)
-        assert mode.value == "dbt-preview"
+        assert mode.selection == "dbt-preview"
         assert await pilot.click("#run-query")
+        await pilot.pause()  # The newly pushed confirmation must finish mounting its controls.
         assert isinstance(app.screen, DbtRunScreen)
         assert str(app.screen.query_one("#dbt-run-start", Button).label) == "Compile"
         await pilot.press("escape")
@@ -186,7 +184,7 @@ async def test_sqlite_run_offers_selection_for_readme_and_blank_page(sqlite_proj
     async with reopened.run_test(size=(120, 44)) as pilot:
         await settle(reopened, pilot)
         assert reopened.editor.text == (sqlite_project / "models/orders.sql").read_text("utf-8")
-        assert reopened.query_one("#run-mode", Select).value == "dbt-preview"
+        assert reopened.query_one(RunSplitButton).selection == "dbt-preview"
         dispatch.assert_not_called()
 
 
@@ -205,20 +203,19 @@ async def test_singular_test_modes_require_current_project_inventory(sqlite_proj
     app = DataPugApp(Session(dbt_root=home))
     async with app.run_test(size=(120, 44)) as pilot:
         await settle(app, pilot)
-        mode = app.query_one("#run-mode", Select)
+        mode = app.query_one(RunSplitButton)
         for name in others:
             app.open_dbt_file(str(home), name)
             await pilot.pause()
             assert "dbt-build-test" not in mode.modes and "dbt-test-file" not in mode.modes
         app.open_dbt_file(str(home), path)
         await pilot.pause()
-        assert mode.value == "dbt-build-test"
-        mode.value = "dbt-test-file"
+        assert mode.selection == "dbt-build-test"
         protection = app._destination_target.protection_key
         app.session.save_workspace(protected_dbt_outputs={protection: True})
         assert not dispatches and not (home / "target").exists()
         workspace = app.screen
-        await pilot.press("f5")
+        await choose_run_mode(app, pilot, "dbt-test-file")
         await settle(app, pilot)
         blocked, = app.runs.records
         assert app.screen is workspace and app.runs_panel.is_on_screen
@@ -256,12 +253,12 @@ async def test_selected_test_fragment_previews_only_literal_sql(sqlite_project, 
     async with app.run_test(size=(120, 44)) as pilot:
         app.open_dbt_file(str(sqlite_project), path)
         await settle(app, pilot)
-        mode = app.query_one("#run-mode", Select)
-        assert mode.value == "dbt-build-test"
+        mode = app.query_one(RunSplitButton)
+        assert mode.selection == "dbt-build-test"
         app.editor.focus()
         app.editor.selection = Selection((2, len(fragment)), (2, 0))
         await pilot.pause()
-        assert mode.value == "dbt-query"
+        assert mode.selection == "dbt-query"
         grid = app.query_one("#results-table", ResultsTable)
         if trigger == "actions":
             await choose_action(app, pilot, "dbt-test-query")
@@ -274,7 +271,7 @@ async def test_selected_test_fragment_previews_only_literal_sql(sqlite_project, 
         assert grid.raw_rows == ((42, "{{ 2 + 2 }}"),) and not app.session.history
         app.editor.move_cursor((0, 0))
         await pilot.pause()
-        assert mode.value == "dbt-build-test"
+        assert mode.selection == "dbt-build-test"
 
 
 @pytest.mark.parametrize("preview_key", ["shift+enter", "ctrl+enter"])
@@ -409,7 +406,7 @@ async def test_sqlite_scratch_run_previews_exact_query_via_dbt_show(sqlite_proje
             else:
                 app.editor.move_cursor((2, 4))
             await pilot.pause()
-            assert app.query_one("#run-mode", Select).value == "dbt-query"
+            assert app.query_one(RunSplitButton).selection == "dbt-query"
             if shortcut is None:
                 assert await pilot.click("#run-query")
             elif shortcut == "run-statement":
@@ -566,7 +563,7 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         await pilot.pause()
         native = app.query_one("#native-destination", Static)
         assert native.display and "PROTECTED" in str(native.content) and "READ ONLY" in str(native.content)
-        assert app.query_one("#run-mode", Select).value == "sql"
+        assert app.query_one(RunSplitButton).selection == "sql"
         assert "PROTECTED" not in str(app.query_one("#dbt-destination").content)
         app.editor.load_text("delete from orders")
         assert await pilot.click("#run-query")

@@ -8,6 +8,7 @@ transport lives in `datapug.ai`, while database networking stays in the engine.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections import OrderedDict
@@ -20,7 +21,7 @@ from decimal import Decimal
 from hashlib import sha256
 from itertools import chain, islice
 from math import isfinite
-from os.path import normcase
+from os.path import normcase, normpath
 from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
@@ -38,7 +39,9 @@ from datapug.cte_selection import rendered_cte_query
 from datapug.dbt import DbtError, DbtProject, has_query_jinja
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_preferences import DbtPreferences
-from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, postgres_connection
+from datapug.dbt_run import DbtRun, DbtRuntime
+from datapug.managed_profile import ManagedProfile, PostgresConnection
 
 from datapug.engine import (
     DataSource, EngineError, add_d1_source, add_parquet_source, add_postgres_source,
@@ -423,6 +426,20 @@ class _MissingAIConfig(AIConfig):
         self.validate_connection()
 
 
+@dataclass(frozen=True)
+class DbtProjectConfig:
+    """Authoring and runtime paths shared by all workspaces for one dbt project."""
+
+    profiles_path: str = ""
+    runtime_path: str = ""
+    sources_path: str = ""
+
+    @classmethod
+    def _legacy(cls, state: dict) -> DbtProjectConfig:
+        return cls(state.get("dbt_profiles_path", ""), state.get("dbt_runtime_path", ""),
+                   state.get("dbt_sources_path", ""))
+
+
 def project_bookmark(root: Path) -> dict[str, str]:
     key = "dbt:" + sha256(normcase(str(root)).encode("utf-8")).hexdigest()
     return {"id": key, "display": f"dbt · {root.name}", "kind": "disconnected", "path": ""}
@@ -494,6 +511,9 @@ class Session:
         self._workspace_revision = 0
         self._written_workspace_revision = -1
         self.workspace = deepcopy(self._workspace.document)
+        # Canonicalize legacy paths lazily, never on startup or on every editor event.
+        self._dbt_roots: dict[str, str] = {p["home"]: p["home"] for p in self.workspace["dbt_projects"].values()}
+        self._dbt_password_grants: dict[str, tuple[str, Path, str, DbtTarget, DbtRuntime]] = {}
         empty = _empty_selection(self.workspace["source_workspaces"].get(self.workspace["source"], {}))
         if not empty:
             if self.workspace["document"] is None:
@@ -615,21 +635,126 @@ class Session:
         state = self.workspace["source_workspaces"].get(self.source_key(), {})
         return DbtPreferences(**state.get("dbt_preferences", {}))
 
+    def _dbt_root(self, home: str, *, resolve: bool = True) -> str:
+        if not home.strip():
+            return ""  # Never treat an unconfigured workspace as the current directory.
+        if home not in self._dbt_roots:
+            if not resolve:
+                return normpath(home)  # Don't probe disabled projects during another workspace's startup.
+            try:
+                self._dbt_roots[home] = str(Path(home).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                return ""  # Unresolvable legacy paths must not prevent opening Settings.
+        return self._dbt_roots[home]
+
+    def _legacy_dbt_configs(self, key: str, *, selecting: bool = False) -> dict[str, DbtProjectConfig]:
+        # Empty paths are also the defaults populated for old, unconfigured bookmarks.
+        choices = {}
+        for source, state in self.workspace["source_workspaces"].items():
+            if not (state.get("dbt_profiles_path") or state.get("dbt_runtime_path") or state.get("dbt_sources_path")):
+                continue
+            resolve = selecting or state.get("dbt_enabled", True)
+            if normcase(self._dbt_root(state.get("dbt_project_dir", ""), resolve=resolve)) == key:
+                choices[source] = DbtProjectConfig._legacy(state)
+        return choices
+
+    def dbt_project_config(self, home: str, source_key: str | None = None) -> DbtProjectConfig:
+        """Use a shared choice, or only an unambiguous or source-owned legacy choice."""
+        source = self.source_key() if source_key is None else source_key
+        state = self.workspace["source_workspaces"].get(source, {})
+        key = normcase(self._dbt_root(home, resolve=state.get("dbt_enabled", True)))
+        if not key:
+            return DbtProjectConfig._legacy(state) if state.get("dbt_project_dir", "") == home else DbtProjectConfig()
+        config = self.workspace["dbt_projects"].get(key, {}).get("config")
+        if config is not None and any(config.values()):
+            return DbtProjectConfig(**config)
+        # A later legacy import can bring explicit paths to a default-only project.
+        legacy = self._legacy_dbt_configs(key)
+        choices = set(legacy.values())
+        return choices.pop() if len(choices) == 1 else legacy.get(source, DbtProjectConfig())
+
+    def dbt_project_homes(self) -> tuple[str, ...]:
+        """Include unattached shared projects and legacy homes, once per directory."""
+        homes = {key: project["home"] for key, project in self.workspace["dbt_projects"].items()}
+        for state in self.workspace["source_workspaces"].values():
+            if root := self._dbt_root(state.get("dbt_project_dir", "")):
+                homes.setdefault(normcase(root), root)
+        return tuple(sorted(homes.values(), key=str.casefold))
+
+    def dbt_project_updates(self, workspaces: dict, source_key: str, home: str,
+                            config: DbtProjectConfig | None = None, *, link: str = "") -> dict:
+        """Prepare one workspace save. The caller owns the edited states and target override."""
+        root = self._dbt_root(home)
+        if home and not root:
+            raise ValueError("Invalid dbt project directory.")
+        key = normcase(root)
+        previous = self.workspace["source_workspaces"].get(source_key, {})
+        old_root = self._dbt_root(previous.get("dbt_project_dir", ""))
+        projects = dict(self.workspace["dbt_projects"])
+        updates = {"source_workspaces": workspaces}
+
+        # Retain a legacy project even when its last workspace switches away.
+        old_key = normcase(old_root)
+        if old_key and old_key != key and old_key not in projects:
+            choices = set(self._legacy_dbt_configs(old_key, selecting=True).values())
+            if len(choices) <= 1:
+                projects[old_key] = {"home": old_root, "config": asdict(choices.pop()) if choices else None, "links": {}}
+
+        local = DbtProjectConfig()
+        if key:
+            project = projects.get(key, {"home": root, "config": None, "links": {}})
+            if config is not None:
+                # An explicit Save (including a reset to defaults) settles the
+                # competing legacy choices. A target switch alone never does.
+                for source in self._legacy_dbt_configs(key, selecting=True):
+                    if source in workspaces and source != source_key:
+                        workspaces[source] = {**workspaces[source], "dbt_profiles_path": "",
+                                              "dbt_runtime_path": "", "dbt_sources_path": ""}
+            elif not any((project["config"] or {}).values()):
+                # Consult the *original* states: a retargeted destination may still
+                # carry its former project's legacy paths in the caller's copy.
+                legacy = self._legacy_dbt_configs(key, selecting=True)
+                choices = set(legacy.values())
+                if len(choices) == 1 and project["config"] is None:
+                    config = choices.pop()
+                elif choices:
+                    # Linking an output is not permission to resolve a conflict.
+                    local = legacy.get(source_key) or legacy.get(self.source_key(), local)
+            if config is not None:
+                project = {**project, "config": asdict(config)}
+            if link:
+                project = {**project, "links": {**project["links"], link: source_key}}
+            projects[key] = project
+        elif link:
+            raise ValueError("Choose a dbt project before linking an output.")
+
+        workspaces[source_key] = {**workspaces[source_key], "dbt_profiles_path": local.profiles_path,
+                                  "dbt_runtime_path": local.runtime_path, "dbt_sources_path": local.sources_path}
+        if projects != self.workspace["dbt_projects"]:
+            updates["dbt_projects"] = projects
+        return updates
+
+    def dbt_link(self, home: str, protection_key: str) -> str:
+        project = self.workspace["dbt_projects"].get(normcase(self._dbt_root(home)), {})
+        return project.get("links", {}).get(protection_key, "")
+
     def dbt_target_settings(self, home: str, source_id: str | None = None) -> DbtTargetSettings:
-        state = self.workspace["source_workspaces"].get(self.source_key(source_id), {})
-        if state.get("dbt_project_dir") != home:
-            return DbtTargetSettings()
-        return DbtTargetSettings(state.get("dbt_profiles_path", ""), state.get("dbt_target_override", ""))
+        key = self.source_key(source_id)
+        state = self.workspace["source_workspaces"].get(key, {})
+        selected = state.get("dbt_project_dir", "")
+        resolve = state.get("dbt_enabled", True)
+        root = self._dbt_root(home, resolve=resolve)
+        matches = home == selected or (root and normcase(root) == normcase(self._dbt_root(selected, resolve=resolve)))
+        override = state.get("dbt_target_override", "") if matches else ""
+        return DbtTargetSettings(self.dbt_project_config(home, key).profiles_path, override)
 
     @property
     def dbt_sources_path(self) -> str:
-        state = self.workspace["source_workspaces"].get(self.source_key(), {})
-        return state.get("dbt_sources_path", "")
+        return self.dbt_project_config(self.dbt_project_dir).sources_path
 
     @property
     def dbt_runtime_path(self) -> str:
-        state = self.workspace["source_workspaces"].get(self.source_key(), {})
-        return state.get("dbt_runtime_path", "")
+        return self.dbt_project_config(self.dbt_project_dir).runtime_path
 
     def native_protected(self, source: DataSource | None = None) -> bool:
         source = self.source if source is None else source
@@ -655,6 +780,65 @@ class Session:
         if target and target.protection_key in self.workspace["protected_dbt_outputs"]:
             raise DbtError(f"PROTECTED dbt target {target.name!r}: command blocked. "
                            "Project macros and hooks cannot be guaranteed read-only. Choose an unprotected target.")
+
+    def _paired_dbt_login(self, run: DbtRun) -> dict | None:
+        """Only a private, unchanged output paired with this exact native login is eligible."""
+        target, key = run.target, self.source_key()
+        if (not self.dbt_enabled or not target or not target.missing_password_env
+                or self.dbt_link(str(run.root), target.protection_key) != key):
+            return None
+        saved = next((p for p in self.postgres_profiles if profile_key(p) == key), None)
+        if saved is None or saved.get("credentials_missing"):
+            return None
+        try:
+            profile = ManagedProfile.review(DbtFiles(run.root), self.storage_path)
+            if (profile.path.parent != target.profiles_dir or profile.name != target.profile
+                    or profile.revision != target.profile_revision or profile.project_revision != run.project_revision):
+                return None
+            # The build schema may differ. Server, database, login and TLS must not.
+            route = postgres_connection(target, os.environ)
+            expected = PostgresConnection.from_template({"kind": "postgres-live", **route})
+            if expected != PostgresConnection.from_template({"kind": "postgres-live", **saved}):
+                return None
+            if (self.source.kind == "postgres-live" and
+                    expected != PostgresConnection.from_template({"kind": "postgres-live", **self.source.postgres})):
+                return None
+        except (DbtError, OSError):
+            return None
+        return saved
+
+    def dbt_password_granted(self, root: Path, revision: str, target: DbtTarget, runtime: DbtRuntime) -> bool:
+        return self._dbt_password_grants.get(target.protection_key) == (self.source_key(), root, revision, target, runtime)
+
+    def can_share_dbt_password(self, run: DbtRun) -> bool:
+        return run.verb == "debug" and self._paired_dbt_login(run) is not None
+
+    def approve_dbt_password(self, run: DbtRun) -> None:
+        """Remember consent, not a password. Never inherit consent from the workspace pairing alone."""
+        self.check_dbt_dispatch(run.target)
+        if not run.target or not self.can_share_dbt_password(run):
+            raise DbtError("The paired PostgreSQL login or profile changed. Reopen dbt debug.")
+        self._dbt_password_grants[run.target.protection_key] = (
+            self.source_key(), run.root, run.project_revision, run.target, run.runtime,
+        )
+
+    def _dbt_password(self, run: DbtRun) -> str:
+        self.check_dbt_dispatch(run.target)
+        if (run.target and self.dbt_password_granted(run.root, run.project_revision, run.target, run.runtime)
+                and (saved := self._paired_dbt_login(run)) is not None):
+            return saved["password"]
+        raise DbtError("The paired PostgreSQL login or profile changed. Reopen dbt debug.")
+
+    def with_dbt_password(self, run: DbtRun) -> DbtRun:
+        """Bind only an approved interactive dbt command, never a shell, task, or chat request."""
+        target = run.target
+        if target and target.missing_password_env and not run.dispatch_guard:
+            if self.dbt_password_granted(run.root, run.project_revision, target, run.runtime):
+                return replace(run, password_provider=self._dbt_password)
+            if run.verb != "debug" and self.dbt_link(str(run.root), target.protection_key) == self.source_key():
+                raise DbtError(f"{target.password_env} is not set. Run dbt debug to review the connection password "
+                               "or set the variable before starting DataPug.")
+        return run
 
     def project_postgres_choices(self) -> dict[str, tuple[str, str]]:
         choices = {}
@@ -691,7 +875,7 @@ class Session:
             database = (source.postgres or self.saved_source_profile(source.id) or {}).get("database", "")
             if target.database and database and target.database != database:
                 raise DbtError(f"dbt target {target.name!r} uses database {target.database!r}, but this workspace "
-                               f"uses {database!r}. Check Workspace Default Target Override.")
+                               f"uses {database!r}. Check the dbt target.")
         return DbtProject(project.root, dialect=source.dialect, target=target)
 
     @property

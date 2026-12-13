@@ -105,9 +105,11 @@ jobs:
         run: >-
           uv run --locked python -c "import subprocess; from datapug.pagila_sqlite import SQLITE_UV_ARGS;
           subprocess.run(['uv', *SQLITE_UV_ARGS, '--version'], check=True)"
-      - name: Run the SQLite example through the editor
+      - name: Build the SQLite starter and run an editor test
         env:
           DATAPUG_TEST_SQLITE_DBT: '1'
           UV_OFFLINE: '1'
         run: >-
-          uv run --locked pytest -q tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file
+          uv run --locked pytest -q
+          tests/test_pagila_sqlite_project.py::test_sqlite_pagila_preview_and_reviewed_build
+          tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file

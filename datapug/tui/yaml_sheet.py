@@ -12,8 +12,8 @@ from textual.coordinate import Coordinate
 from textual.geometry import Region, Size
 from textual.widgets import DataTable
 
-from datapug.yaml_form import YamlFormDocument, YamlPath
-from datapug.yaml_test_cells import display_test
+from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath
+from datapug.yaml_test_cells import display_test, named_items, sheet_resources
 
 from .yaml_settings import settings_rows
 
@@ -34,13 +34,6 @@ class _Row:
 
 def _tests(doc: YamlFormDocument) -> Iterator[_Row]:
     """One row per authored test, including a landing cell for each untested target."""
-    def named(collection: YamlPath, key: str = "name") -> Iterator[tuple[YamlPath, str]]:
-        if collection in doc.children(collection[:-1]) and doc.kind(collection) == "list":
-            for path in doc.children(collection):
-                field = (*path, key)
-                if field in doc.children(path) and doc.kind(field) in {"text", "integer"}:
-                    yield path, _preview(doc.value(field))
-
     def target(owner: YamlPath, model: str, column: str) -> Iterator[_Row]:
         found = False
         for group in doc.children(owner):
@@ -57,19 +50,10 @@ def _tests(doc: YamlFormDocument) -> Iterator[_Row]:
         if not found:
             yield _Row(owner, owner, (model, column, "—", ""))
 
-    def resource(path: YamlPath, model: str) -> Iterator[_Row]:
+    for path, model in sheet_resources(doc):
         yield from target(path, model, "—")
-        for column, name in named((*path, "columns")):
+        for column, name in named_items(doc, (*path, "columns")):
             yield from target(column, model, name)
-
-    for group in ("models", "seeds", "snapshots"):
-        for path, model in named((group,)):
-            yield from resource(path, model)
-            for version, number in named((*path, "versions"), "v"):
-                yield from resource(version, f"{model} v{number}")
-    for source, prefix in named(("sources",)):
-        for table, name in named((*source, "tables")):
-            yield from resource(table, f"{prefix}.{name}")
 
 
 class YamlSheet(DataTable[Text]):
@@ -93,12 +77,20 @@ class YamlSheet(DataTable[Text]):
         self._positions: dict[YamlPath, int] = {}
 
     @property
+    def first_blank(self) -> int:
+        return len(self._entries)
+
+    @property
+    def new_row(self) -> bool:
+        return self.tests and self.cursor_row >= len(self._entries)
+
+    @property
     def current_path(self) -> YamlPath | None:
-        return self._entries[self.cursor_row].path if self._entries else None
+        return self._entries[self.cursor_row].path if self.cursor_row < len(self._entries) else None
 
     @property
     def current_field(self) -> YamlPath | None:
-        return self._entries[self.cursor_row].field if self._entries else None
+        return self._entries[self.cursor_row].field if self.cursor_row < len(self._entries) else None
 
     @property
     def test_path(self) -> YamlPath | None:
@@ -106,6 +98,8 @@ class YamlSheet(DataTable[Text]):
         return path if self.tests and path != self.current_field and path and isinstance(path[-1], int) else None
 
     def row_paths(self, index: int) -> tuple[YamlPath, YamlPath]:
+        if index >= len(self._entries):
+            raise YamlFormError('Paste new test rows separately, starting at Model.')
         row = self._entries[index]
         return row.path, row.field
 
@@ -116,9 +110,24 @@ class YamlSheet(DataTable[Text]):
 
     @property
     def cell_value(self) -> str:
+        if self.new_row:
+            return str(self.get_cell_at(self.cursor_coordinate))
         if not self._entries:
             return ''
         return self._entries[self.cursor_row].cells[self.cursor_column]
+
+    def preview_row(self, row: int, cells: tuple[str, ...]) -> None:
+        for column, value in enumerate(cells):
+            coordinate = Coordinate(row, column)
+            preview = _preview(value)
+            if str(self.get_cell_at(coordinate)) != preview:
+                self.update_cell_at(coordinate, Text(preview, no_wrap=True, overflow='ellipsis'))
+
+    def _fill_rows(self, height: int) -> None:
+        # Blank rows are view-only: no fake YAML paths, delete targets or history entries.
+        if self.tests:
+            for index in range(self.row_count, max(len(self._entries) + 6, height - 1)):
+                self.add_row(Text(), Text(), Text(), Text(), label=Text(str(index + 1), style='dim'))
 
     def select_path(self, path: YamlPath, column: int = 2) -> None:
         while path and path not in self._positions:
@@ -151,12 +160,14 @@ class YamlSheet(DataTable[Text]):
             cells = (Text(_preview(cell), style='dim' if cell == '—' else '', no_wrap=True, overflow='ellipsis')
                      for cell in row.cells)
             self.add_row(*cells, label=Text(str(index + 1), style='dim'))
+        self._fill_rows(self.size.height)
         self.select_path(selection, column)
 
     def _widths(self, width: int) -> tuple[int, ...]:
         # Keep value cells usable in a narrow split. Scroll only at very small widths.
         count = 4 if self.tests else 3
-        space = max(count * 8, width - 2 * (count + 1) * self.cell_padding - len(str(len(self._entries))) - 1)
+        rows = max(self.row_count, len(self._entries) + 6, self.size.height - 1) if self.tests else len(self._entries)
+        space = max(count * 8, width - 2 * (count + 1) * self.cell_padding - len(str(rows)) - 1)
         if self.tests:
             model = min(29, space // 4)
             column = min(28, space // 4)
@@ -169,6 +180,7 @@ class YamlSheet(DataTable[Text]):
     def on_resize(self, event: events.Resize) -> None:
         if not self.columns:
             return
+        self._fill_rows(event.size.height)
         delta = 0
         for column, width in zip(self.ordered_columns, self._widths(event.size.width)):
             delta += width - column.width

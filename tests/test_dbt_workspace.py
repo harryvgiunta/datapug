@@ -308,12 +308,13 @@ def test_yaml_sheet_reviews_and_edits_model_and_column_tests_from_the_keyboard(t
             await pilot.press("alt+y")
             sheet = app.query_one(YamlSheet)
             assert sheet.has_focus and sheet.cursor_row == 1
-            assert [[str(cell) for cell in sheet.get_row_at(i)] for i in range(sheet.row_count)] == [
+            assert [[str(cell) for cell in sheet.get_row_at(i)] for i in range(5)] == [
                 ["other", "—", "existing", ""], ["orders", "—", "—", ""],
                 ["orders", "id", "Unique", ""],
                 ["orders", "state", "Accepted values", "paid, void"],
                 ["orders", "notes", "—", ""],
             ]
+            assert all(not str(cell) for i in range(5, sheet.row_count) for cell in sheet.get_row_at(i))
             assert app.editor.text == original
             await pilot.press("enter", *"non_empty", "enter")
             assert sheet.has_focus and sheet.test_path == ("models", 1, "data_tests", 0)

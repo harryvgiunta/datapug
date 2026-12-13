@@ -62,8 +62,8 @@ class WorkspaceLayout:
                        and app.query_one("#dbt-compiled-pane").display, "wide-compare")
         from .app import AssistantSlot
         slot = app.query_one("#assistant-slot", AssistantSlot)
-        sidebar = slot.view == "runs" or (slot.view == "conversations"
-                                          and (app.ai_panel.display or app.session.pane_visibility["ai"]))
+        sidebar = slot.auxiliary or (slot.view == "conversations"
+                                     and (app.ai_panel.display or app.session.pane_visibility["ai"]))
         slot.display = sidebar and not (compact and self._drawer)
         app.query_one("#show-sidebar").display = not slot.display
         app.query_one("#ai-splitter").display = sidebar and not compact
@@ -202,15 +202,18 @@ class WorkspaceLayout:
     def show_editor(self) -> None:
         if self.compact:
             from .app import AssistantSlot
-            self._drawer = self._output = False
             slot = self.app.query_one("#assistant-slot", AssistantSlot)
-            if slot.view == "runs":
+            # Selecting a document in the drawer is not Escape: don't restore
+            # a sidebar over the destination or retain the old focus target.
+            if slot.auxiliary or (self._drawer and (self.app.ai_panel.display or self.app.session.pane_visibility["ai"])):
                 slot.select_view(None)
+            self._drawer_focus = None
+            self._drawer = self._output = False
             self.apply()
 
     def toggle_surface(self) -> None:
         app = self.app
-        if (self.compact and (self._drawer or self._output or app.runs_panel.display)
+        if (self.compact and (self._drawer or self._output or app._sidebar.auxiliary)
                 or app.query_one("#output-slot").has_focus_within):
             app._focus_editor()
         elif app.function_mode or app.query_one("#result-tabs").display:

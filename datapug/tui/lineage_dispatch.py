@@ -25,6 +25,7 @@ _GRAPH_LOCAL = frozenset({
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+    from .dbt import ColumnTestChoice
     from .lineage_workspace import LineageWorkspace
 
 
@@ -301,7 +302,7 @@ def _downstream_model_sql(graph: LineageGraph, target: GraphActionTarget) -> str
 
 
 def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
-                          target: GraphActionTarget, action_id: str) -> bool:
+                          target: GraphActionTarget, action_id: str, *, choice: ColumnTestChoice | None = None) -> bool:
     """Execute one graph action with full stale-context revocation."""
     if (not workspace.current or workspace.context() != target.context or workspace.graph is None
             or target.home != ide._dbt_home):
@@ -379,7 +380,7 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         return True
     if action_id == 'add-column-test':
         cols = tuple(c.name for c in node.columns)
-        ide.action_add_column_test(path=node.path or None, column=target.column, columns=cols)
+        ide.action_add_column_test(path=node.path or None, column=target.column, columns=cols, choice=choice)
         return True
     if action_id == 'rename-column':
         if not node.path or not target.column:

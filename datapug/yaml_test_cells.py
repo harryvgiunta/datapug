@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from datapug.yaml_form import YamlFormDocument, YamlFormError, _string, _typed
+from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath, _string, _typed
 
 if TYPE_CHECKING:
     from datapug.dbt_generic_tests import GenericTest
@@ -184,6 +184,15 @@ def _parse(text: str, primary: bool = False) -> Iterator[tuple[str, list[tuple[s
             return
 
 
+def accepted_value_strings(text: str) -> list[str]:
+    """Read one CSV record for the built-in column dialog, keeping all values as strings."""
+    records = _parse(text, primary=True)
+    _, values = next(records)
+    if next(records, None) is not None:
+        raise YamlFormError('Enter only comma-separated values. Double-quote text containing semicolons.')
+    return [value for _, value in values]
+
+
 def raw_test_name(name: str) -> str:
     name = name.strip()
     return next((key for key, label in _LABELS.items() if label.casefold() == name.casefold()), name)
@@ -283,6 +292,64 @@ def edit_test(name: str, options: str, original: tuple[str, str] | None = None, 
         else:
             owner[field] = values[0]
     return checked(_flow(data))
+
+
+def named_items(doc: YamlFormDocument, collection: YamlPath, key: str = 'name') -> Iterator[tuple[YamlPath, str]]:
+    if collection in doc.children(collection[:-1]) and doc.kind(collection) == 'list':
+        for path in doc.children(collection):
+            field = (*path, key)
+            if field in doc.children(path) and doc.kind(field) in {'text', 'integer'}:
+                yield path, doc.value(field)
+
+
+def sheet_resources(doc: YamlFormDocument) -> Iterator[tuple[YamlPath, str]]:
+    """Full names, never truncated cell previews. Labels need not be unique."""
+    for group in ('models', 'seeds', 'snapshots'):
+        for path, model in named_items(doc, (group,)):
+            yield path, model
+            for version, number in named_items(doc, (*path, 'versions'), 'v'):
+                yield version, f'{model} v{number}'
+    for source, prefix in named_items(doc, ('sources',)):
+        for table, name in named_items(doc, (*source, 'tables')):
+            yield table, f'{prefix}.{name}'
+
+
+def test_collection(doc: YamlFormDocument, owner: YamlPath) -> YamlPath:
+    keys = doc.children(owner)
+    key = 'tests' if (*owner, 'tests') in keys and (*owner, 'data_tests') not in keys else 'data_tests'
+    return (*owner, key)
+
+
+def append_test_row(doc: YamlFormDocument, model: str, column: str, name: str, details: str, *,
+                    tests: Mapping[str, GenericTest], explicit: bool = True) -> tuple[str, YamlPath]:
+    """Resolve one sheet row and stage any new column together with its first test."""
+    matches = [path for path, label in sheet_resources(doc) if label == model] if model.strip() else []
+    if len(matches) != 1:
+        raise YamlFormError('Choose one unambiguous model, version or source table in this file.')
+    owner, = matches
+    raw = raw_test_name(name)
+    if not explicit and raw and raw not in _LABELS and raw not in tests:
+        # A partial suggestion can itself be a legal custom test. Enter disambiguates it.
+        query = raw.casefold().replace(' ', '_')
+        if any(query in key.casefold() for key in _LABELS) or any(query in key.casefold() for key in tests):
+            raise YamlFormError('Finish typing the test or press Enter to use this name.')
+    if not column and raw in _LABELS and raw not in tests:
+        raise YamlFormError('Enter a column for this test.')
+    pair = edit_test(name, details, tests=tests, column=bool(column))
+    if column:
+        collection = (*owner, 'columns')
+        columns = [path for path, label in named_items(doc, collection) if label == column]
+        if len(columns) > 1:
+            raise YamlFormError('This column is ambiguous. Select its existing row instead.')
+        if columns:
+            owner, = columns
+        else:
+            text, owner = doc.append_named_item(collection, column)
+            doc = YamlFormDocument(text)
+    keys = doc.children(owner)
+    if (*owner, 'tests') in keys and (*owner, 'data_tests') in keys:
+        raise YamlFormError('Both tests and data_tests are present. Select an existing test row instead.')
+    return doc.put_test(test_collection(doc, owner), *pair)
 
 
 def table_details(value: str) -> str:

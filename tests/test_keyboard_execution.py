@@ -10,12 +10,13 @@ from threading import Event
 
 import pytest
 from jinja2 import Environment
-from textual.widgets import Button, Select, Static, TextArea
+from textual.widgets import Button, Static, TextArea
 from textual.widgets.text_area import Selection
 
 from datapug import dbt_run
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtRunScreen
+from datapug.tui.query_toolbar import RunSplitButton
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
 from tests.omp_test_support import finish_chat, project_app, script_steps
@@ -65,6 +66,20 @@ async def rows_shown(app, pilot, rows):
     return grid
 
 
+async def select_before_shortcut(app, pilot, mode):
+    """Finish the intentional menu invocation before measuring the independent shortcut."""
+    await choose_run_mode(app, pilot, mode)
+    if isinstance(app.screen, DbtRunScreen):
+        await pilot.press("escape")
+    await settle(app, pilot)
+    if app.runs_panel.is_on_screen:
+        await pilot.press("escape")
+        if app.runs_panel.is_on_screen:
+            await pilot.press("escape")
+    assert app.query_one(RunSplitButton).selection == mode
+    return tuple(run.id for run in app.runs.records)
+
+
 @pytest.mark.parametrize("entry", ["editor", "toolbar", "palette"])
 @pytest.mark.parametrize("kind,mode", [
     ("raw", "dbt-build"),
@@ -93,8 +108,8 @@ async def test_sqlite_keyboard_ignores_toolbar_and_returns_rows(sqlite_project, 
             await settle(app, pilot)
         if kind in {"raw", "query", "edited-model"}:
             app.editor.load_text(text)
-        await choose_run_mode(app, pilot, mode)
-        assert not sqlite_dispatch
+        prior = await select_before_shortcut(app, pilot, mode)
+        start = len(sqlite_dispatch)
         if entry == "palette":
             await command(app, pilot, "run")
         else:
@@ -102,9 +117,9 @@ async def test_sqlite_keyboard_ignores_toolbar_and_returns_rows(sqlite_project, 
             (app.query_one("#run-query", Button) if entry == "toolbar" else app.editor).focus()
             await pilot.press("ctrl+enter")
         await rows_shown(app, pilot, ((13,),))
-        assert [run.verb for run in sqlite_dispatch] == ["show"]
-        assert app.query_one("#run-mode", Select).value == mode
-        assert app.editor.text == text and not app.runs.records
+        assert [run.verb for run in sqlite_dispatch[start:]] == ["show"]
+        assert app.query_one(RunSplitButton).selection == mode
+        assert app.editor.text == text and tuple(run.id for run in app.runs.records) == prior
         assert not app.session.source_connected() and not app.session.history
         with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
             assert con.execute("select name from sqlite_schema where name='keyboard_rows'").fetchall() == []
@@ -120,7 +135,8 @@ async def test_repeated_query_shortcut_after_error_never_materializes(sqlite_pro
     async with app.run_test(size=(140, 50)) as pilot:
         app.open_dbt_file(str(sqlite_project), path)
         await settle(app, pilot)
-        await choose_run_mode(app, pilot, mode)
+        prior = await select_before_shortcut(app, pilot, mode)
+        start = len(sqlite_dispatch)
         app.query_one("#run-query", Button).focus()
         await pilot.press("ctrl+enter")
         async with asyncio.timeout(5):
@@ -132,14 +148,14 @@ async def test_repeated_query_shortcut_after_error_never_materializes(sqlite_pro
         async with asyncio.timeout(5):
             while app._dbt_query_task is not None:
                 await pilot.pause()
-        assert app.screen is app.screen_stack[0] and [run.verb for run in sqlite_dispatch] == ["show", "show"]
-        assert not app.runs.records and not app.session.history
+        assert app.screen is app.screen_stack[0] and [run.verb for run in sqlite_dispatch[start:]] == ["show", "show"]
+        assert tuple(run.id for run in app.runs.records) == prior and not app.session.history
         app.editor.load_text("select 42 as answer")
         app.editor.focus()
         await pilot.press("ctrl+enter")
         await rows_shown(app, pilot, ((42,),))
-        assert [run.verb for run in sqlite_dispatch] == ["show", "show", "show"]
-        assert not app.runs.records and not app.session.source_connected()
+        assert [run.verb for run in sqlite_dispatch[start:]] == ["show", "show", "show"]
+        assert tuple(run.id for run in app.runs.records) == prior and not app.session.source_connected()
         with closing(sqlite3.connect(sqlite_project / "reports.db")) as con:
             assert con.execute("select name from sqlite_schema where name='failed_query'").fetchall() == []
 
@@ -154,13 +170,14 @@ async def test_sqlite_keyboard_selection_never_runs_rest_of_model(sqlite_project
         app.open_dbt_file(str(sqlite_project), "models/selected.sql")
         await settle(app, pilot)
         app.editor.selection = Selection((2, len(selected)), (2, 0))
-        await choose_run_mode(app, pilot, "dbt-test")
+        prior = await select_before_shortcut(app, pilot, "dbt-test")
+        start = len(sqlite_dispatch)
         app.editor.focus()
         await pilot.press("ctrl+enter")
         await rows_shown(app, pilot, ((42, "{{ untouched }}"),))
-        assert [run.verb for run in sqlite_dispatch] == ["show"]
+        assert [run.verb for run in sqlite_dispatch[start:]] == ["show"]
         assert app.editor.selected_text == selected and app.editor.text == text
-        assert not app.runs.records
+        assert tuple(run.id for run in app.runs.records) == prior
 
 
 @pytest.mark.parametrize("destination", ["native", "dbt-target"])
@@ -203,7 +220,11 @@ async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_disp
         app.open_dbt_file(str(sqlite_project), "models/orders.sql")
         await settle(app, pilot)
         await choose_run_mode(app, pilot, mode)
-        assert not sqlite_dispatch
+        if verb == "compile":
+            assert isinstance(app.screen, DbtRunScreen)
+            await pilot.press("escape")
+        await settle(app, pilot)
+        assert [run.verb for run in sqlite_dispatch] == ([] if verb == "compile" else [verb])
         grid = app.query_one("#results-table", ResultsTable)
         if trigger != "button":
             app.editor.focus()
@@ -218,7 +239,7 @@ async def test_run_button_honors_selected_model_mode(sqlite_project, sqlite_disp
             assert not sqlite_dispatch
             assert await pilot.click("#dbt-run-start")
         await settle(app, pilot)
-        assert [run.verb for run in sqlite_dispatch] == [verb]
+        assert [run.verb for run in sqlite_dispatch] == ([verb] if verb == "compile" else [verb, verb])
         assert not grid.raw_rows
 
 
@@ -234,18 +255,18 @@ async def test_native_keyboard_runs_linked_jinja_despite_build_mode(tmp_path, re
         assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
         app.open_dbt_file(str(home), "models/keyboard.sql")
         await settle(app, pilot)
-        await choose_run_mode(app, pilot, "dbt-build")
+        prior = await select_before_shortcut(app, pilot, "dbt-build")
         app.editor.focus()
         await pilot.press("ctrl+enter")
         await settle(app, pilot)
         await rows_shown(app, pilot, ((42,),))
-        assert app.session.history[0].doc == text and not app.runs.records
+        assert app.session.history[0].doc == text and tuple(run.id for run in app.runs.records) == prior
         await command(app, pilot, "run")
         await settle(app, pilot)
-        assert len(app.session.history) == 2 and not app.runs.records
+        assert len(app.session.history) == 2 and tuple(run.id for run in app.runs.records) == prior
         await pilot.press("f5")
         await settle(app, pilot)
-        assert len(app.session.history) == 3 and not app.runs.records
+        assert len(app.session.history) == 3 and tuple(run.id for run in app.runs.records) == prior
 
 
 @async_test
@@ -272,11 +293,13 @@ async def test_chat_keyboard_creates_model_without_running_then_editor_queries_i
         page, = [page for page in app.session.workspace["pages"] if page.get("dbt_file", {}).get("path") == path]
         app.open_page(page["id"])
         await settle(app, pilot)
-        await choose_run_mode(app, pilot, "dbt-build")
+        prior = await select_before_shortcut(app, pilot, "dbt-build")
+        start = len(sqlite_dispatch)
         app.editor.focus()
         await pilot.press("ctrl+enter")
         await rows_shown(app, pilot, ((12,),))
-        assert [run.verb for run in sqlite_dispatch] == ["show"] and not app.runs.records
+        assert [run.verb for run in sqlite_dispatch[start:]] == ["show"]
+        assert tuple(run.id for run in app.runs.records) == prior
 
 
 @pytest.mark.parametrize("shortcut", ["ctrl+enter", "f5"])

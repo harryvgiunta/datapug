@@ -62,9 +62,7 @@ def snapshot_files(root):
     return files
 
 
-def test_repeated_sqlite_creation_preserves_projects_and_source_drafts(example_workspace):
-    if pagila_sqlite.checkout_replica() is None:
-        pytest.skip("Requires the existing Pagila SQLite checkout replica")
+def test_repeated_sqlite_creation_preserves_projects_and_source_drafts(example_workspace, pagila_starter):
     home, app = example_workspace
     session = app.session
     origin = session.source_key()

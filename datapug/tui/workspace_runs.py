@@ -12,7 +12,7 @@ from uuid import uuid4
 from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
-from datapug.dbt_profiles import route_fingerprint
+from datapug.dbt_profiles import DbtTarget, route_fingerprint
 from datapug.dbt_run import (
     DBT_STARTUP_MESSAGES,
     DbtNodeResult,
@@ -108,8 +108,13 @@ class WorkspaceRuns:
 
         self.ide.run_worker(load, name="Load run history", group="run-history", exclusive=True, exit_on_error=False)
 
+    def target_changed(self) -> None:
+        if self._scope == self._context():
+            self.ide.runs_panel.close_config()
+            self.ide.runs_panel.show_runs(self._records)
+
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
-              file_guard: Callable[[], bool] | None, expected: DbtRun | None) -> str | None:
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None) -> str | None:
         app = self.ide
         app.show_runs()
         if self.busy:
@@ -119,20 +124,24 @@ class WorkspaceRuns:
         if not scope[1]:
             return
         app.runs_panel.close_config()
-        source, target = app.session.source, app._destination_target
+        source, workspace_target = app.session.source, app._destination_target
+        destination_resolved = app._destination_resolved
+        target = once or workspace_target
         settings = app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path
         destination = f"{target.profile} / {target.name}" if target else ""
         record = RunRecord(uuid4().hex, *scope, label, destination, time())
         self._records.insert(0, record)
         self._active = record
+        app._sync_run_enabled()
         self._started = self._cancelling = False
         app.runs_panel.show_runs(self._records, select=record.id)
         receipt = app.dreams.capture()
 
         def current() -> bool:
             return (not app._closing and scope == self._context() and source is app.session.source
-                    and target == app._destination_target and
-                    settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
+                    and ((once is not None and not destination_resolved)
+                         or workspace_target == app._destination_target)
+                    and settings == (app.session.dbt_target_settings(scope[1]), app.session.dbt_runtime_path))
 
         def message(text: str) -> None:
             if record.add_message(text) and self._here(record):
@@ -178,7 +187,8 @@ class WorkspaceRuns:
                     raise DbtError("PROTECTED: dbt target blocked; nothing was executed.") from None
 
                 def rerun() -> None:
-                    app._launch_dbt(prepare, label=label, vars_override=vars_override, expected=plan, file_guard=file_guard)
+                    app._launch_dbt(prepare, label=label, vars_override=vars_override, expected=plan,
+                                    file_guard=file_guard, once=once)
 
                 # A cancelled invocation can be repeated, but never replay a serialized command.
                 actions = _Actions(plan, current, rerun, {})
@@ -187,7 +197,7 @@ class WorkspaceRuns:
                     del self._actions[next(iter(self._actions))]
                 if self._here(record):
                     app.runs_panel.show_runs(self._records)
-                result = await plan.execute(message, node_progress=node_update)
+                result = await app.session.with_dbt_password(plan).execute(message, node_progress=node_update)
                 record.invocation_id = result.invocation_id
                 if plan.target is not None and result.invocation_route is not None:
                     record.route_digest = route_fingerprint(plan.target, result.invocation_route)
@@ -207,11 +217,12 @@ class WorkspaceRuns:
                 if not result.nodes or result.exit_code:
                     message(result.message)
                 if current():
-                    actions.evidence.update((n.unique_id, n) for n in result.nodes
-                                            if n.evidence is not None and n.unique_id in record.nodes)
                     actions.nodes.update((n.unique_id, n) for n in result.nodes if n.unique_id in record.nodes)
                     actions.error_detail = result.error_detail
-                    app.dreams.dbt(receipt, plan, result)
+                    if target == app._destination_target:
+                        actions.evidence.update((n.unique_id, n) for n in result.nodes
+                                                if n.evidence is not None and n.unique_id in record.nodes)
+                        app.dreams.dbt(receipt, plan, result)
                     app.dbt_authoring.invalidate()
             except asyncio.CancelledError:
                 record.status = "cancelled"
@@ -240,6 +251,8 @@ class WorkspaceRuns:
                 else:
                     self._unsaved.pop(record.id, None)
                 self._active = self._task = None
+                if not app._closing:
+                    app._sync_run_enabled()
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
@@ -276,6 +289,7 @@ class WorkspaceRuns:
         record = RunRecord(uuid4().hex, *scope, label, str(spec.cwd.name), time(), kind="command")
         self._records.insert(0, record)
         self._active = record
+        app._sync_run_enabled()
         self._started = self._cancelling = False
         app.runs_panel.show_runs(self._records, select=record.id)
 
@@ -339,6 +353,8 @@ class WorkspaceRuns:
                 record.finished = max(record.started, time())
                 self._started = False
                 self._active = self._task = None
+                if not app._closing:
+                    app._sync_run_enabled()
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)

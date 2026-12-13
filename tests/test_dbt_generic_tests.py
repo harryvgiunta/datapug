@@ -10,8 +10,10 @@ from datapug.tui.session import Session
 from datapug.tui.yaml_sheet import YamlSheet
 from datapug.yaml_form import YamlFormError
 from datapug.yaml_test_cells import display_test, edit_test
+from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select
+from tests.test_lineage_workspace import _card_label
 from tests.test_native_tui import async_test
 
 _CEO = """{% test exclude_ceo_not_null(model, column_name) %}
@@ -221,3 +223,137 @@ async def test_column_dialog_requires_arguments_and_repreviews_before_writing(tm
         assert model['columns'][1]['data_tests'] == [{'vendor.not_null_except': {
             'arguments': {'exclude_column': 'employee_id', 'exclude_value': 1001}}}]
         assert not app.session.history and not (root / 'target').exists()
+
+
+async def _employee_columns(app, pilot, root):
+    await open_home(app, pilot, root)
+    app.open_dbt_file(str(root), 'models/employees.sql')
+    await pilot.press('alt+l')
+    await feedback_ready(app, pilot)
+    await pilot.press('c')
+    return app.lineage.canvas
+
+
+async def _click_visible_option(pilot, menu, label):
+    for row in range(menu.scrollable_content_region.height):
+        line = menu.render_line(row).text
+        if label in line:
+            assert await pilot.click(menu, offset=(menu.gutter.left + line.index(label), menu.gutter.top + row))
+            return
+    pytest.fail(f'{label} is not visible in the menu')
+
+
+@pytest.mark.parametrize('choice', ['unique', 'valid_19'])
+@async_test
+async def test_lineage_column_menu_saves_only_on_hovered_column(tmp_path, parquet_source, choice):
+    root = _employees(tmp_path)
+    rules = [f'valid_{i:02}' for i in range(20)]
+    put(root, 'tests/generic/checks.sql', '\n'.join(_CEO.replace('exclude_ceo_not_null', name) for name in rules))
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state'))
+    async with app.run_test(size=(95, 31)) as pilot:
+        canvas = await _employee_columns(app, pilot, root)
+        key, view = canvas.focused_key, canvas.view
+        width = canvas.graph_layout.boxes[key].width
+        assert _card_label(canvas, key, 'Add Test') is None
+        assert await pilot.click(view, offset=_card_label(canvas, key, 'manager_id'))
+        assert canvas.trace is not None and canvas.selected_column == 'manager_id'
+
+        x, y = _card_label(canvas, key, 'manager_email')
+        assert '⋮' not in view.render_line(y).text
+        assert await pilot.hover(view, offset=(x, y))
+        more = view.render_line(y).text.index('⋮', x)
+        assert await pilot.click(view, offset=(more, y))
+        menu = app.screen.query_one('#lineage-column-actions', OptionList)
+        await _click_visible_option(pilot, menu, 'Add Test…')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        names = {word.removesuffix('…') for option in menu.options for word in str(option.prompt).split()}
+        assert {'not_null', 'unique', 'accepted_values', 'relationships', 'exclude_ceo_not_null',
+                'not_null_except', 'vendor.not_null_except', *rules} <= names
+        assert not {'has_rows', 'vendor.has_rows'} & names
+        assert menu.has_focus and app.screen.region.contains_region(menu.region) and menu.max_scroll_y > 0
+        assert canvas.graph_layout.boxes[key].width == width
+        if choice == rules[-1]:
+            await pilot.press('end')
+            assert menu.scroll_y > 0
+        await _click_visible_option(pilot, menu, choice)
+        await feedback_ready(app, pilot)
+        assert view.has_focus and app.lineage.visible
+        assert yaml.safe_load((root / _PATH).read_text())['models'][0]['columns'] == [
+            {'name': 'manager_id', 'tests': ['not_null']}, {'name': 'manager_email', 'data_tests': [choice]}]
+        assert not app.runs.records and not app.session.history and not (root / 'target').exists()
+
+
+async def _keyboard_test_menu(app, pilot):
+    await pilot.press('a', 'enter')
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    return app.screen.query_one('#lineage-column-actions', OptionList)
+
+
+@async_test
+async def test_lineage_column_menu_refuses_yaml_changed_after_open(tmp_path, parquet_source):
+    root = _employees(tmp_path)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state'))
+    async with app.run_test(size=(132, 44)) as pilot:
+        await _employee_columns(app, pilot, root)
+        menu = await _keyboard_test_menu(app, pilot)
+        external = _SCHEMA + '    description: Added in another editor\n'
+        schema = put(root, _PATH, external)
+        await _click_visible_option(pilot, menu, 'unique')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert schema.read_text() == external
+        assert not app.runs.records and not app.session.history
+
+
+@async_test
+async def test_lineage_accepted_values_previews_and_saves_quoted_csv(tmp_path, parquet_source):
+    root = _employees(tmp_path)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state'))
+    async with app.run_test(size=(132, 44)) as pilot:
+        await _employee_columns(app, pilot, root)
+        await pilot.press('down')
+        menu = await _keyboard_test_menu(app, pilot)
+        await _click_visible_option(pilot, menu, 'accepted_values')
+        arg = app.screen.query_one('#dbt-coltest-arg', Input)
+        apply = app.screen.query_one('#dbt-coltest-apply', Button)
+        arg.value = 'pending, "this, value'
+        await pilot.press('enter')
+        assert apply.disabled
+        arg.value = 'pending, "this, value", "say ""hi""", 1, true'
+        await pilot.press('enter')
+        assert not apply.disabled, app.screen.query_one('#dbt-message', Static).content
+        assert (root / _PATH).read_text() == _SCHEMA
+        await pilot.click(apply)
+        column = yaml.safe_load((root / _PATH).read_text())['models'][0]['columns'][1]
+        assert column['data_tests'] == [{'accepted_values': {
+            'values': ['pending', 'this, value', 'say "hi"', '1', 'true']}}]
+
+
+@pytest.mark.parametrize('kind', ['accepted_values', 'vendor.not_null_except'])
+@async_test
+async def test_lineage_keyboard_column_menu_prefills_required_details(tmp_path, parquet_source, kind):
+    root = _employees(tmp_path)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'state'))
+    async with app.run_test(size=(132, 44)) as pilot:
+        canvas = await _employee_columns(app, pilot, root)
+        await pilot.press('down')
+        _, row = _card_label(canvas, canvas.focused_key, 'manager_email')
+        assert '⋮' in canvas.view.render_line(row).text
+        menu = await _keyboard_test_menu(app, pilot)
+        await pilot.press('escape')
+        assert menu.has_focus and 'Add Test…' in str(menu.highlighted_option.prompt)
+        await pilot.press('escape')
+        assert canvas.view.has_focus and canvas.selected_column == 'manager_email'
+        menu = await _keyboard_test_menu(app, pilot)
+        index = next(i for i, option in enumerate(menu.options) if kind in str(option.prompt))
+        await pilot.press('home', *(['down'] * index), 'enter')
+        await app.workers.wait_for_complete()
+        assert app.screen.query_one('#dbt-coltest-column', Input).value == 'manager_email'
+        assert app.screen.query_one('#dbt-coltest-type', Select).value == kind
+        assert app.screen.query_one('#dbt-coltest-arg', Input).has_focus
+        assert app.screen.query_one('#dbt-coltest-apply', Button).disabled
+        await pilot.press('escape')
+        assert canvas.view.has_focus and (root / _PATH).read_text() == _SCHEMA
+        assert not app.runs.records and not app.session.history

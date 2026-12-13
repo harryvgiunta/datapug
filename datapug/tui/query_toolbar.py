@@ -1,4 +1,4 @@
-"""Compact workspace controls; a mode change is never a command invocation."""
+"""Compact workspace controls and anchored command menus."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -7,29 +7,56 @@ from psycopg.pq import TransactionStatus
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import HorizontalScroll
+from textual.containers import Horizontal, HorizontalScroll
 from textual.content import Content
 from textual.screen import ModalScreen
-from textual.widgets import Button, OptionList, Select, Static
-from textual.widgets._select import SelectCurrent, SelectOverlay
+from textual.widgets import Button, OptionList, Static
+from textual.widgets._select import SelectOverlay
 from textual.widgets.option_list import Option
 
 from datapug.dbt_run import MODEL_RUN_SCOPES, DbtModelCommand
+from datapug.keybindings import key_label
+
+from .query_activity import QueryRunButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
 
 
+DBT_TARGET_BINDING = Binding("alt+e", "dbt_target", "Switch dbt target", show=False, id="app_dbt_target")
 _PG_TRANSACTION = {
     TransactionStatus.IDLE: "TX idle", TransactionStatus.INTRANS: "TX open",
     TransactionStatus.INERROR: "TX FAILED", TransactionStatus.ACTIVE: "TX active",
     TransactionStatus.UNKNOWN: "TX unknown",
 }
-_DBT_ACTION = {"dbt-compile": "Compile", "dbt-run": "Run model", "dbt-preview": "Preview model",
-               "dbt-preview-cte": "Preview CTE", "dbt-query": "Preview SQL", "dbt-selection": "Run selection",
-               "dbt-build": "Build model", "dbt-test": "Test model", "dbt-compile-project": "Compile project",
-               "dbt-build-test": "Build & test", "dbt-test-file": "Test file",
-               "dbt-debug": "Debug connection"}
+MODEL_COMMANDS: dict[DbtModelCommand, str] = {
+    **MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model",
+}
+MODEL_MODES: dict[str, DbtModelCommand] = {f"dbt-{command}": command for command in MODEL_COMMANDS}
+PROJECT_MODES = ("dbt-seed", "dbt-snapshot", "dbt-source-freshness", "dbt-run-operation",
+                 "dbt-compile-project", "dbt-debug")
+
+# Full menu names and, only where needed, a distinct compact button face.
+RUN_LABELS = {
+    "sql": "Run SQL", "explain": "Explain", "dbt-compile": "Compile dbt model",
+    "dbt-preview": "Preview model", "dbt-preview-cte": "Preview CTE", "dbt-query": "Preview SQLite SQL",
+    "dbt-selection": "Run dbt selection…", "dbt-build-test": "Build & test", "dbt-test-file": "Test file",
+    **{mode: MODEL_COMMANDS[command] for mode, command in MODEL_MODES.items()},
+    "dbt-run": "Run dbt model (this model only)",
+    "dbt-run-full-refresh": "Run model (--full-refresh)…",
+    "dbt-build-full-refresh": "Build model (--full-refresh)…",
+    "dbt-seed": "dbt seed", "dbt-snapshot": "dbt snapshot", "dbt-source-freshness": "dbt source freshness",
+    "dbt-run-operation": "dbt run-operation…", "dbt-compile-project": "Compile dbt project",
+    "dbt-debug": "Debug dbt connection",
+}
+_SHORT_LABELS = {
+    "dbt-compile": "Compile model", "dbt-run": "Run model", "dbt-build": "Build model",
+    "dbt-run-with-deps": "Run + ancestors", "dbt-run-with-descendants": "Run + descendants",
+    "dbt-run-with-both": "Run + both", "dbt-selection": "Run selection…", "dbt-query": "Preview SQL",
+    "dbt-run-full-refresh": "Run full refresh…", "dbt-build-full-refresh": "Build full refresh…",
+    "dbt-source-freshness": "Source freshness", "dbt-run-operation": "Run operation…",
+    "dbt-compile-project": "Compile project", "dbt-debug": "Debug connection",
+}
 
 
 def execution_destinations(app: DataPugApp) -> None:
@@ -38,12 +65,11 @@ def execution_destinations(app: DataPugApp) -> None:
     source = session.source
     native = app.query_one("#native-destination", Static)
     native.display = not app._sqlite_project
-    mode = app.query_one(RunMode).selection
+    split = app.query_one(RunSplitButton)
+    mode = split.selection
     project_only = app._workspace_key.startswith("dbt:")
-    connect = mode == "sql" and app._project_link_available
-    run = app.query_one("#run-query", Button)
-    run.label = ("Connect to run" if connect else _DBT_ACTION[mode]
-                 if mode in {"dbt-build-test", "dbt-test-file"} and not run.disabled else "Run")
+    label = split.label(mode, app._project_link_available) if mode else "Run"
+    split.main.label = _SHORT_LABELS.get(mode, label)
 
     connection = source.con
     if project_only or connection is None or getattr(connection, "closed", False):
@@ -78,18 +104,20 @@ def execution_destinations(app: DataPugApp) -> None:
     if dbt.display:
         target = app._destination_target
         blocked = target is not None and target.protection_key in session.workspace["protected_dbt_outputs"]
-        command = _DBT_ACTION.get(mode) if target and mode is not None else None
+        command = str(split.main.label) if target and mode.startswith("dbt-") else None
         destination = (target.destination if target else "Not resolved" if app._destination_resolved
                        else "Checking profile…")
         content = Content.assemble(
             ("PROTECTED BLOCKED · " if blocked else "", "bold $text-warning"),
-            "dbt target · ", "SQLite · " if target and target.adapter == "sqlite" else "",
+            "dbt target ▾ · ", "SQLite · " if target and target.adapter == "sqlite" else "",
             (f"{command} · " if command else "", "bold"), (destination, "$text"),
         )
+        shortcut = key_label(session.keybindings.get("app_dbt_target", DBT_TARGET_BINDING.key))
+        tooltip = Content(f"{content.plain}\nClick or press {shortcut} to switch dbt target")
         for strip in (dbt, app.query_one("#compact-dbt-target", Static)):
             strip.update(content)
             strip.set_class(blocked, "guarded-destination")
-            strip.tooltip = content
+            strip.tooltip = tooltip
 
 
 class WorkspaceSelectOverlay(SelectOverlay):
@@ -100,78 +128,40 @@ class WorkspaceSelectOverlay(SelectOverlay):
             super().suppress_click()
 
 
-class DbtModelRun(Select[str]):
-    """One-shot model commands, distinct from the persistent Run mode."""
+class RunSplitButton(Horizontal):
+    """An explicit choice sticks on this page; otherwise follow the editor's default."""
 
-    COMMANDS: dict[DbtModelCommand, str] = {
-        **MODEL_RUN_SCOPES,
-        "build": "Build model and tests",
-        "test": "Test model",
-    }
+    BINDINGS = [Binding("down,alt+down", "app.run_choices", "Run choices", show=False)]
 
-    def __init__(self) -> None:
-        super().__init__(
-            [
-                *((label, command) for command, label in self.COMMANDS.items()),
-                ("Run model (--full-refresh)…", "run-full-refresh"),
-                ("Build model (--full-refresh)…", "build-full-refresh"),
-                ("dbt seed", "seed"),
-                ("dbt snapshot", "snapshot"),
-                ("dbt source freshness", "source-freshness"),
-                ("dbt run-operation…", "run-operation"),
-                ("Custom selection…", "selection"),
-            ],
-            prompt="Run Model",
-            compact=True,
-            id="dbt-model-run",
-            tooltip="Run a model scope, full refresh, seed, snapshot, source freshness, run-operation, or custom selection",
-        )
+    def __init__(self, tooltip: str) -> None:
+        self.main = QueryRunButton("Run", id="run-query", compact=True)
+        self.arrow = Button("▾", id="run-arrow", name="Run choices", compact=True, tooltip=tooltip)
+        self.arrow.active_effect_duration = 0
+        super().__init__(self.main, self.arrow, id="run-split")
+        self.modes: tuple[str, ...] = ()
+        self.context: tuple | None = None
+        self.choice = ""
 
-    def compose(self) -> ComposeResult:
-        yield SelectCurrent(self.prompt)
-        yield WorkspaceSelectOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
+    @property
+    def selection(self) -> str:
+        return (self.choice or self.modes[0]) if self.modes else ""
 
+    def label(self, mode: str, connect: bool) -> str:
+        if mode == "sql":
+            if connect:
+                return "Connect to run"
+            if len(self.modes) == 1:
+                return "Run"
+        return RUN_LABELS[mode]
 
-class _ModeCurrent(SelectCurrent):
-    # Keep the resting label legible beside the explorer; the menu uses full names.
-    def update(self, label) -> None:
-        short = {"Run SQL": "SQL", "Explain": "Explain", "dbt Compile": "Compile", "Run dbt model": "Model",
-                 "Preview Model": "Preview", "Preview CTE": "CTE", "Preview SQLite SQL": "SQLite",
-                 "Build & test": "Build", "Test file": "Test",
-                 "Run dbt selection…": "Select…", "Build dbt model": "Build", "Test dbt model": "Test",
-                 "Compile dbt project": "Project", "Debug dbt connection": "Debug"}
-        super().update(short.get(label, label) if isinstance(label, str) else label)
-
-
-class RunMode(Select[str]):
-    LABELS = {"sql": "Run SQL", "explain": "Explain", "dbt-compile": "dbt Compile", "dbt-run": "Run dbt model",
-              "dbt-preview": "Preview Model", "dbt-preview-cte": "Preview CTE",
-              "dbt-query": "Preview SQLite SQL", "dbt-selection": "Run dbt selection…",
-              "dbt-build-test": "Build & test", "dbt-test-file": "Test file",
-              "dbt-build": "Build dbt model", "dbt-test": "Test dbt model",
-              "dbt-compile-project": "Compile dbt project", "dbt-debug": "Debug dbt connection"}
-
-    def __init__(self) -> None:
-        self.modes = ("sql",)
-        self.context: tuple[str, str] | None = None
-        super().__init__([("Run SQL", "sql")], value="sql", allow_blank=False, compact=True,
-                         id="run-mode", tooltip="Choose what Run does")
-
-    def compose(self) -> ComposeResult:
-        yield _ModeCurrent(self.prompt)
-        yield WorkspaceSelectOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
-
-    def sync(self, modes: tuple[str, ...], context: tuple[str, str]) -> None:
-        if modes == self.modes and context == self.context:
-            return
-        previous = self.selection if context == self.context and self.selection != self.modes[0] else None
+    def sync(self, modes: tuple[str, ...], context: tuple, *, resolving: bool) -> None:
+        # A SQLite run re-reads the same profile. Suspend dispatch while it is
+        # unresolved, but don't mistake that transient gap for a page switch.
+        if context != self.context or (not resolving and self.choice not in modes):
+            self.choice = ""
         self.context = context
-        self.expanded = False
-        with self.prevent(Select.Changed):
-            if modes != self.modes:
-                self.modes = modes
-                self.set_options([(self.LABELS[key], key) for key in modes])
-            self.value = previous if previous in modes else modes[0]
+        self.modes = modes
+        self.arrow.display = len(modes) > 1
 
 
 class QueryToolbar(HorizontalScroll):
@@ -189,21 +179,16 @@ class QueryToolbar(HorizontalScroll):
         width: 3; min-width: 0; height: 1; padding: 0; line-pad: initial;
     }
     QueryToolbar #page-doc-ai { width: 8; margin-right: 1; }
-    QueryToolbar #run-query { width: auto; min-width: 0; height: 1; padding: 0 1; text-style: bold; }
-    QueryToolbar #run-query.-default { background: $primary 18%; color: $text-accent; }
-    QueryToolbar #run-mode { width: 9; height: 1; margin: 0 1; }
-    QueryToolbar #dbt-model-run { width: 12; height: 1; margin-right: 1; }
-    QueryToolbar Select SelectCurrent .arrow { padding: 0; }
-    QueryToolbar Select SelectOverlay { width: 28; constrain: inside inside; }
-    QueryToolbar.narrow #run-query { padding: 0; margin-right: 1; }
-    QueryToolbar.narrow #run-mode { margin: 0 1 0 0; }
+    QueryToolbar #run-split { width: auto; height: 1; margin-right: 1; }
+    QueryToolbar #run-split Button { width: auto; min-width: 0; height: 1; padding: 0 1; text-style: bold; line-pad: initial; }
+    QueryToolbar #run-split Button.-default { background: $primary 18%; color: $text-accent; }
+    QueryToolbar #run-split Button:focus { text-style: bold underline; }
+    QueryToolbar #run-split #run-arrow { width: 3; padding: 0; }
+    QueryToolbar.narrow #run-split #run-query { padding: 0; }
     QueryToolbar.stacked { layout: vertical; height: auto; }
     QueryToolbar.stacked #run-tools, QueryToolbar.stacked #query-tools { width: 100%; }
-    QueryToolbar.tiny #run-tools {
-        layout: grid; grid-size: 3; grid-columns: 3 1fr 1fr; grid-rows: 1; height: auto;
-    }
-    QueryToolbar.tiny #dbt-model-run { column-span: 3; }
-    QueryToolbar.tiny #run-query, QueryToolbar.tiny Select { max-width: 100%; margin: 0; }
+    QueryToolbar.tiny #run-split { width: 1fr; margin: 0; }
+    QueryToolbar.tiny #run-split #run-query { width: 1fr; max-width: 19; }
     QueryToolbar.split-tools #query-tools { layout: vertical; height: auto; }
     QueryToolbar.stack-document-tools #document-tools { layout: vertical; height: auto; }
     """
@@ -211,9 +196,9 @@ class QueryToolbar(HorizontalScroll):
     def on_resize(self, event: events.Resize) -> None:
         width = event.size.width
         # Size to the actual editor column, including when either side pane moves.
-        self.set_class(width < 84, "stacked")
-        self.set_class(width < 42, "tiny")
-        self.set_class(width < 88, "narrow")
+        self.set_class(width < 70, "stacked")
+        self.set_class(width < 26, "tiny")
+        self.set_class(width < 72, "narrow")
         self.set_class(width < 41, "split-tools")  # View/Diff toggles and three action buttons.
         self.set_class(width < 31, "stack-document-tools")  # Stack View above Diff on ultra-narrow columns.
 
@@ -228,14 +213,18 @@ class QueryActions(ModalScreen[str | None]):
     }
     """
 
-    def __init__(self, options: list[Option], anchor: Button) -> None:
+    LIST_ID = "query-action-list"
+    MENU_TITLE = "Actions"
+
+    def __init__(self, options: list[Option], anchor: Button, *, selected: str = "") -> None:
         super().__init__()
         self._choices = options
         self._anchor = anchor
+        self._selected = selected
 
     def compose(self) -> ComposeResult:
-        listing = OptionList(*self._choices, id="query-action-list", markup=False)
-        listing.border_title = "Actions"
+        listing = OptionList(*self._choices, id=self.LIST_ID, markup=False)
+        listing.border_title = self.MENU_TITLE
         yield listing
 
     def on_resize(self) -> None:
@@ -256,17 +245,29 @@ class QueryActions(ModalScreen[str | None]):
                               anchor.bottom if opens_down else above - height)
 
     def on_click(self, event: events.Click) -> None:
-        if event.widget is self:
-            self.dismiss(None)
+        # A screen-relative click can still select an option. Only the backdrop cancels.
+        if event.screen_offset not in self.query_one(OptionList).region:
+            self.action_cancel()
 
     def on_mount(self) -> None:
         self._place_menu()
-        self.query_one(OptionList).focus()
+        menu = self.query_one(OptionList)
+        if self._selected and not menu.get_option(self._selected).disabled:
+            menu.highlighted = menu.get_option_index(self._selected)
+            self.call_after_refresh(menu.scroll_to_highlight)
+        menu.focus()
 
-    @on(OptionList.OptionSelected, "#query-action-list")
+    @on(OptionList.OptionSelected)
     def _choose(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(event.option_id)
+        if self.app.screen is self:
+            self.dismiss(event.option_id)
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        if self.app.screen is self:
+            self.dismiss(None)
+
+
+class RunActions(QueryActions):
+    LIST_ID = "run-action-list"
+    MENU_TITLE = "Run"

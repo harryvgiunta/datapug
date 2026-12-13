@@ -13,7 +13,7 @@ uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
 datapug .
 ```
 
-No project yet? Run `datapug --setup` and choose **Choose example project → sqlite (no docker required)**. The [Pagila example](docs/examples.md#sqlite-dbt-example) needs no Docker or database credentials. To open DataPug without a project, run `datapug` without the dot.
+No project yet? [Use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. Or run `datapug --setup` and choose **Choose example project → sqlite (no docker required)** to [download a local copy](docs/examples.md#sqlite-dbt-example). No database credentials needed. To open DataPug without a project, run `datapug` without the dot.
 
 DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
 

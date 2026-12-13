@@ -58,7 +58,7 @@ The benchmark reports time to the visible suggestion or diagnostic, plus wrong s
 
 - **Default suite:** 20 GitHub Actions workers split pytest cases by node ID. To reproduce worker 7 locally, set `DATAPUG_TEST_SHARD=7/20` and run `uv run --locked pytest -q`. Leave it unset to run normally. CI reports the ten slowest timings per worker; account concurrency limits may queue workers.
 - **PostgreSQL:** CI builds the pinned 18.7 server and checks `server_version_num = 180007` before running PostgreSQL tests. **Windows** also checks case-insensitive paths, junctions, and workspace locking.
-- **SQLite example:** Windows CI opens a generated Pagila project with fresh workspace settings and runs the editor against the pinned SQLite dbt adapter. To run the same test locally after using the adapter once, set `DATAPUG_TEST_SQLITE_DBT=1` and run `uv run --locked pytest -q tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file`.
+- **SQLite example:** Pagila integration tests fetch the [pinned project ZIP](https://github.com/harryvgiunta/pagila-analytics/releases/download/v1.0.1/pagila-analytics.zip) once per test session. To work offline set `DATAPUG_TEST_PAGILA_ARCHIVE` to that ZIP on disk. After using the SQLite adapter once, set `DATAPUG_TEST_SQLITE_DBT=1` and run `uv run --locked pytest -q tests/test_pagila_sqlite_project.py tests/test_pagila_sqlite_menu.py` to exercise the full build and editor.
 - **AI transport types:** To run the same type check as CI:
 
   ```sh

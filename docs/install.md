@@ -73,7 +73,7 @@ A new workspace is blank and disconnected. Press **Ctrl+O**, choose a source, an
 
 **Test** and **Cancel** save nothing. **Add** selects the workspace. Leave **Remember** off to keep credentials only for this session; turn it on to use your OS keyring.
 
-On later launches, DataPug reconnects only the selected saved source. It doesn't run the saved SQL. Missing credentials leave the source disconnected; **F8** or **Cancel connection** stops a pending connection without running queued SQL.
+On later launches, DataPug reconnects only the selected saved source. It doesn't run the saved SQL. Missing credentials leave the source disconnected; **F8** or **Cancel connection** stops a pending connection without running queued SQL. A [PostgreSQL connection from a dbt profile](dbt-projects.md#open-an-existing-project) stays disconnected until you review the profile and choose **Connect PostgreSQL**.
 
 ## Headless Linux or a locked keyring
 

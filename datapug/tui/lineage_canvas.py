@@ -335,6 +335,7 @@ class DagView(ScrollView, can_focus=True):
         Binding('enter', 'open(False)', 'Open', id='lineage_open'),
         Binding('shift+enter', 'open(True)', 'Open split', id='lineage_open_split'),
         Binding('shift+f10,m', 'menu', 'Actions', id='lineage_menu'),
+        Binding('a', 'column_menu', 'Column actions', show=False, id='lineage_column_menu'),
     ]
 
     def __init__(self, canvas: LineageCanvas) -> None:
@@ -355,6 +356,10 @@ class DagView(ScrollView, can_focus=True):
         self._drag_node = ''
         self._dragged = False
         self._click_node = ''
+        # Screen coordinates survive camera changes. None denotes keyboard navigation.
+        self._column_hover: tuple[int, int] | None = None
+        self._column_marker: tuple[int, int] | None = None
+        self._pressed_column: tuple[str, str] | None = None
         self._pressed_apply: LineageCanvas.ApplyRequested | None = None
         self._footer_hits: dict[str, list[tuple[int, int, str]]] = {}
         self.rendered_nodes: tuple[str, ...] = ()
@@ -505,6 +510,7 @@ class DagView(ScrollView, can_focus=True):
         if not canvas.graph or not layout or canvas.focused_key not in layout.boxes:
             return
         key = canvas.focused_key
+        self._column_hover = None
         if horizontal:
             choices = [target if horizontal > 0 else source for source, target in layout.edges
                        if (source if horizontal > 0 else target) == key]
@@ -542,6 +548,7 @@ class DagView(ScrollView, can_focus=True):
         self.canvas.toggle_branch(direction)
 
     def action_columns(self) -> None:
+        self._column_hover = None
         self.canvas.toggle_columns()
 
     def action_trace(self) -> None:
@@ -573,6 +580,35 @@ class DagView(ScrollView, can_focus=True):
     def action_menu(self, anchor: tuple[int, int] | None = None) -> None:
         if self.canvas.graph and self.canvas.focused_key:
             self.canvas.post_message(LineageCanvas.ActionRequested(self.canvas.focused_key, 'menu', anchor))
+
+    def _column_actions_enabled(self, key: str) -> bool:
+        graph = self.canvas.graph
+        if not graph or key not in self.canvas.effective_expanded or self.zoom < 0.8:
+            return False
+        node = graph.node(key)
+        return node.kind == 'model' and bool(node.path) and node.package in ('', graph.index.package)
+
+    def _column_menu_cell(self, key: str, column: str) -> tuple[int, int] | None:
+        graph, layout = self.canvas.graph, self.canvas.graph_layout
+        if not column or not graph or not layout or key not in layout.boxes or not self._column_actions_enabled(key):
+            return None
+        box = layout.boxes[key]
+        left, _, width, _ = self._screen_box(box)
+        for index, field in enumerate(graph.node(key).columns):
+            if field.name == column:
+                cell = left + width - 2, self._port_row(box, index + 1.5)
+                # Another card or a later column at fractional zoom may own this cell.
+                if self._hit_detail(*cell) == (key, column, 'column-menu'):
+                    return cell
+                break
+        return None
+
+    def action_column_menu(self) -> None:
+        key, column = self.canvas.focused_key, self.canvas.selected_column
+        if cell := self._column_menu_cell(key, column):
+            self._column_hover = None
+            anchor = self.content_region.x + cell[0], self.content_region.y + cell[1]
+            self.canvas.post_message(LineageCanvas.ActionRequested(key, 'menu', anchor, column=column))
 
     def action_toggle_select(self) -> None:
         if self.canvas.graph and self.canvas.focused_key:
@@ -622,7 +658,8 @@ class DagView(ScrollView, can_focus=True):
                     for position in reversed(range(len(columns))):
                         row = self._port_row(box, position + 1.5)
                         if row == y:
-                            return key, columns[position].name, ''
+                            button = x == left + width - 2 and self._column_actions_enabled(key)
+                            return key, columns[position].name, 'column-menu' if button else ''
                 return key, '', ''
         return '', '', ''
 
@@ -641,6 +678,7 @@ class DagView(ScrollView, can_focus=True):
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button == 1:
             self._pressed_apply = None
+            self._pressed_column = None
             self.focus()
             if event.ctrl:
                 self._drag = None
@@ -648,7 +686,9 @@ class DagView(ScrollView, can_focus=True):
                 self._dragged = False
                 event.stop()
                 return
-            key, _, action = self._hit_detail(event.x, event.y)
+            key, column, action = self._hit_detail(event.x, event.y)
+            if action == 'column-menu':
+                self._pressed_column = key, column
             if action:
                 if action == 'apply' and self.canvas.graph:
                     target = self.canvas.file_review(key, self.canvas.graph.node(key).path)
@@ -666,11 +706,17 @@ class DagView(ScrollView, can_focus=True):
             self.capture_mouse()
             event.stop()
 
+    def on_leave(self) -> None:
+        self._column_hover = (-1, -1)
+        self._column_marker = None
+        self.refresh()
+
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if self._drag is not None:
             dx, dy = event.screen_x - self._drag[0], event.screen_y - self._drag[1]
             if dx or dy:
                 if not self._dragged and self._drag_node:
+                    self._column_hover = (-1, -1)
                     self.canvas.focus_node(self._drag_node, center=False)
                 self._dragged = True
                 if self._drag_node:
@@ -681,8 +727,16 @@ class DagView(ScrollView, can_focus=True):
             event.stop()
             return
         key, column, action = self._hit_detail(event.x, event.y)
+        self._column_hover = event.screen_x, event.screen_y
+        marker = self._column_menu_cell(key, column)
+        if self._column_marker != marker:
+            self._column_marker = marker
+            self.refresh()
         if key and self.canvas.graph:
             node = self.canvas.graph.node(key)
+            if action == 'column-menu':
+                self.tooltip = Content(f'{node.display_name}.{column} · Column actions')
+                return
             if action in ('upstream', 'downstream'):
                 verb = 'Collapse' if self.canvas.branch_open(key, action) else 'Explore'
                 self.tooltip = Content(f'{verb} direct {action} dependencies of {node.display_name}')
@@ -773,6 +827,7 @@ class DagView(ScrollView, can_focus=True):
 
     def on_click(self, event: events.Click) -> None:
         pressed, self._pressed_apply = self._pressed_apply, None
+        pressed_column, self._pressed_column = self._pressed_column, None
         if self._dragged:
             self._dragged = False
             self._click_node = ''
@@ -780,6 +835,14 @@ class DagView(ScrollView, can_focus=True):
             return
         key, column, action = self._hit_detail(event.x, event.y)
         plain_click = event.button == 1 and not (event.ctrl or event.shift or event.meta)
+        if plain_click and (pressed_column or action == 'column-menu'):
+            self._click_node = ''
+            if action == 'column-menu' and pressed_column == (key, column):
+                self.canvas.post_message(LineageCanvas.ActionRequested(
+                    key, 'menu', (event.screen_x, event.screen_y), column=column,
+                ))
+            event.stop()
+            return
         show = plain_click and event.chain == 2
         # The first column click can expand/recenter the graph before the second.
         if show and self._click_node in self.canvas.visible_keys:
@@ -835,12 +898,28 @@ class DagView(ScrollView, can_focus=True):
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,
                      self.canvas._layout_revision, id(self.canvas.impact_report), self.canvas._badges_revision,
                      frozenset(self.canvas.multi_selected), id(self.canvas.execution_scope),
-                     self.canvas.influence_mode)
+                     self.canvas.influence_mode, self.has_focus)
         if self._frame_key != frame_key:
             self._frame = self._draw_frame()
             self._frame_key = frame_key
-        return (self._frame[y] if 0 <= y < len(self._frame)
-                else Strip.blank(size.width, self.get_component_rich_style('dag-card')))
+            if self._column_hover is None:
+                self._column_marker = (self._column_menu_cell(self.canvas.focused_key, self.canvas.selected_column)
+                                       if self.has_focus else None)
+            else:
+                x, row = self._column_hover
+                region = self.content_region
+                self._column_marker = (self._column_menu_cell(*self._hit(x - region.x, row - region.y))
+                                       if region.contains(x, row) else None)
+        if not 0 <= y < len(self._frame):
+            return Strip.blank(size.width, self.get_component_rich_style('dag-card'))
+        strip = self._frame[y]
+        # Overlay just the spare inner padding cell; pointer motion never reroutes the graph.
+        if self._column_marker and self._column_marker[1] == y:
+            x = self._column_marker[0]
+            if 0 <= x < size.width:
+                button = Strip([Segment('⋮', self.get_component_rich_style('dag-focus'))], 1)
+                return Strip.join((strip.crop(0, x), button, strip.crop(x + 1)))
+        return strip
 
     def _draw_frame(self) -> list[Strip]:
         width, height = self.scrollable_content_region.size
@@ -1376,9 +1455,11 @@ class LineageCanvas(Vertical):
             self.files, self.key, self.entry = files, key, entry
 
     class ActionRequested(Message):
-        def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None) -> None:
+        def __init__(self, key: str, action: str, anchor: tuple[int, int] | None = None,
+                     *, column: str = '') -> None:
             super().__init__()
             self.key, self.action, self.anchor = key, action, anchor
+            self.column = column
 
     def __init__(self, *, id: str = 'lineage-canvas') -> None:
         super().__init__(id=id)

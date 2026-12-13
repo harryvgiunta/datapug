@@ -9,7 +9,10 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import unified_diff
 from pathlib import Path
@@ -17,7 +20,7 @@ from threading import Timer
 from time import monotonic, time
 
 from datapug.dbt import DbtError, _linked, _relative, _safe_root
-from datapug.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT
+from datapug.dbt_files import DbtFiles, _CONTROL_FILES, _EDITABLE, _EXCLUDED, _FILE_LIMIT, _is_secret_file
 from datapug.dbt_run import _WindowsJob
 from datapug.line_patch import changed_ranges
 
@@ -29,6 +32,19 @@ class GitChange:
     original: str = ""
     submodule: bool = False
     index_oid: str = ""
+    index_mode: str = ""
+
+    @property
+    def conflict(self) -> bool:
+        return self.xy in {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+
+    @property
+    def staged(self) -> bool:
+        return self.xy != "??" and self.xy[0] != " " and not self.conflict
+
+    @property
+    def unstaged(self) -> bool:
+        return self.xy[1] != " " or self.conflict
 
 
 @dataclass(frozen=True)
@@ -46,6 +62,27 @@ class GitStatus:
     ahead: int | None = None
     behind: int | None = None
     fetch_freshness: float | None = None
+
+    def project_path(self, path: str) -> str:
+        full = self.root / path
+        home = self.home or self.root
+        return full.relative_to(home).as_posix() if full.is_relative_to(home) else ""
+
+    def project_file(self, change: GitChange) -> bool:
+        """Path-only eligibility; Add also checks filesystem boundaries."""
+        if change.submodule or change.conflict or change.index_mode == "120000":
+            return False
+        for name in (change.path, change.original) if change.original else (change.path,):
+            try:
+                rel = _relative(self.project_path(name))
+            except DbtError:
+                return False
+            if (_is_secret_file(rel, companion=True) or rel.name.casefold() == ".user.yml"
+                    or any(part.casefold() in {".git", ".dbt", ".ssh", ".aws", ".gnupg", "target", "logs",
+                                              "dbt_packages", "dbt_modules", "node_modules", ".venv", "__pycache__"}
+                           for part in rel.parts[:-1])):
+                return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -491,7 +528,8 @@ def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
                 changes.append(GitChange(fields[1].decode("ascii").replace(".", " "), os.fsdecode(fields[splits]),
                                          os.fsdecode(next(records)) if row.startswith(b"2 ") else "",
                                          fields[2].startswith(b"S"),
-                                         fields[7].decode("ascii") if row[:1] != b"u" else ""))
+                                         fields[7].decode("ascii") if row[:1] != b"u" else "",
+                                         fields[4].decode("ascii") if row[:1] != b"u" else ""))
             elif row and not row.startswith(b"# "):
                 raise ValueError
             if len(changes) > 5000:
@@ -919,6 +957,8 @@ def git_pull_ff_only(home: str | Path, status: GitStatus) -> GitOpResult:
         raise DbtError("Cannot pull while HEAD is detached. Switch to a branch first.")
     if not current.upstream:
         raise DbtError(f"Branch {current.ref!r} has no upstream tracking branch configured.")
+    if current.upstream != status.upstream:
+        raise DbtError("The upstream branch changed. Refresh before pulling.")
     code, out = user_git.run(root, "pull", "--ff-only", "--no-recurse-submodules")
     if code:
         low_out = out.lower()
@@ -955,54 +995,104 @@ def git_pull_ff_only(home: str | Path, status: GitStatus) -> GitOpResult:
                        output=out)
 
 
-def git_stage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
-    """Stage one repository-relative path (supports add, modify, and delete)."""
-    _, user_git, _, root = _user_git(home, status)
-    clean = _relative(path).as_posix()
-    code, out = user_git.run(root, "add", "-A", "--", clean)
+def project_stage_paths(status: GitStatus, drafts: tuple[str, ...] = ()) -> list[str]:
+    """Exact non-private project files, never directory pathspecs or other projects."""
+    directory = status.home or status.root
+    project = DbtFiles(directory) if os.path.lexists(directory / "dbt_project.yml") else None
+    if project is not None and project.config_error:
+        raise DbtError("Fix dbt_project.yml before adding all files; project exclusions are unknown.")
+    excluded = set(drafts)
+    paths = []
+    for change in status.changes:
+        if not change.unstaged or not status.project_file(change):
+            continue
+        relative = status.project_path(change.path)
+        if relative in excluded:
+            continue
+        file = directory / relative
+        if project is not None and not project._visible(file):
+            continue
+        if any(_linked(part) for part in (file, *file.parents)) or file.is_dir():
+            continue
+        if file.is_file() or change.xy[1] == "D":
+            paths.append(change.path)
+    return paths
+
+
+@contextmanager
+def git_pathspec_file(paths: list[str]) -> Iterator[str]:
+    """A single literal Git operation even for lists longer than the OS command line."""
+    with tempfile.NamedTemporaryFile(delete_on_close=False) as handle:
+        for path in paths:
+            handle.write(os.fsencode(path) + b"\0")
+        handle.close()
+        yield f"--pathspec-from-file={handle.name}"
+
+
+def _change_index(home: str | Path, status: GitStatus, path: str | None, *, stage: bool,
+                  drafts: tuple[str, ...] = (), project_only: bool = False) -> GitOpResult:
+    git, user_git, directory, root = _user_git(home, status)
+    current = _snapshot(git, directory, root)
+    if (current.ref, current.head) != (status.ref, status.head):
+        raise DbtError("The branch changed. Refresh before changing the staged files.")
+    if path is not None:
+        selected = next((c for c in status.changes if c.path == path), None)
+        if not selected or selected not in current.changes:
+            raise DbtError("The selected file changed. Refresh and select it again.")
+        if selected.conflict or not (selected.unstaged if stage else selected.staged):
+            raise DbtError("No eligible changes for this file. Resolve any conflicts first.")
+        if project_only and not status.project_file(selected):
+            raise DbtError("This file is outside the project or protected.")
+        paths = [_relative(path).as_posix()]
+        if stage and ((root / paths[0]).is_dir() or _linked(root / paths[0])):
+            raise DbtError("Select a regular file, not a directory, link or submodule.")
+        if not stage and selected.xy[0] == "R" and selected.original:
+            paths.append(_relative(selected.original).as_posix())
+    else:
+        if current.changes != status.changes:
+            raise DbtError("The file list changed. Refresh and review it again.")
+        if any(change.conflict for change in status.changes):
+            raise DbtError("Resolve merge conflicts before changing all staged files.")
+        if stage:
+            paths = project_stage_paths(current, drafts)
+        else:
+            paths = []
+            for change in current.changes:
+                if change.staged and (not project_only or current.project_file(change)):
+                    paths.append(change.path)
+                    if change.xy[0] == "R" and change.original:
+                        paths.append(change.original)
+    if not paths:
+        return GitOpResult(False, "No eligible files. Unsaved, protected and outside-project files are skipped.")
+    args = ("add", "-A") if stage else (
+        ("rm", "--cached") if current.head == "(initial)" else ("restore", "--staged")
+    )
+    if len(paths) == 1:
+        code, out = user_git.run(root, *args, "--", paths[0])
+    else:
+        with git_pathspec_file(paths) as spec:
+            code, out = user_git.run(root, *args, spec, "--pathspec-file-nul")
     if code:
         detail = out.splitlines()[0] if out else "Could not update the Git index."
-        return GitOpResult(False, f"Failed to stage {clean}: {detail}", output=out)
-    return GitOpResult(True, f"Staged {clean}.", output=out)
+        return GitOpResult(False, f"Git could not {'stage' if stage else 'unstage'} files: {detail}", output=out)
+    label = path or ("project changes" if stage or project_only else "all changes")
+    return GitOpResult(True, f"{'Staged' if stage else 'Unstaged'} {label}.", output=out)
 
 
-def git_stage_all(home: str | Path, status: GitStatus) -> GitOpResult:
-    """Stage all working-tree additions, modifications, and deletions in the repository."""
-    _, user_git, _, root = _user_git(home, status)
-    code, out = user_git.run(root, "add", "-A")
-    if code:
-        detail = out.splitlines()[0] if out else "Could not stage repository changes."
-        return GitOpResult(False, f"Failed to stage all changes: {detail}", output=out)
-    return GitOpResult(True, "Staged all changes.", output=out)
+def git_stage_path(home: str | Path, status: GitStatus, path: str, *, project_only: bool = False) -> GitOpResult:
+    return _change_index(home, status, path, stage=True, project_only=project_only)
+
+
+def git_stage_all(home: str | Path, status: GitStatus, *, drafts: tuple[str, ...] = ()) -> GitOpResult:
+    return _change_index(home, status, None, stage=True, drafts=drafts, project_only=True)
 
 
 def git_unstage_path(home: str | Path, status: GitStatus, path: str) -> GitOpResult:
-    """Unstage one repository-relative path without discarding working-tree edits."""
-    git, user_git, _, root = _user_git(home, status)
-    clean = _relative(path).as_posix()
-    has_head = git.run(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
-    if has_head:
-        code, out = user_git.run(root, "restore", "--staged", "--", clean)
-    else:
-        code, out = user_git.run(root, "rm", "--cached", "--", clean)
-    if code:
-        detail = out.splitlines()[0] if out else "Could not update the Git index."
-        return GitOpResult(False, f"Failed to unstage {clean}: {detail}", output=out)
-    return GitOpResult(True, f"Unstaged {clean}.", output=out)
+    return _change_index(home, status, path, stage=False)
 
 
-def git_unstage_all(home: str | Path, status: GitStatus) -> GitOpResult:
-    """Unstage all staged changes without modifying working-tree files."""
-    git, user_git, _, root = _user_git(home, status)
-    has_head = git.run(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
-    if has_head:
-        code, out = user_git.run(root, "restore", "--staged", "--", ".")
-    else:
-        code, out = user_git.run(root, "rm", "-r", "--cached", "--", ".")
-    if code:
-        detail = out.splitlines()[0] if out else "Could not unstage repository changes."
-        return GitOpResult(False, f"Failed to unstage all changes: {detail}", output=out)
-    return GitOpResult(True, "Unstaged all changes.", output=out)
+def git_unstage_all(home: str | Path, status: GitStatus, *, project_only: bool = False) -> GitOpResult:
+    return _change_index(home, status, None, stage=False, project_only=project_only)
 
 
 def git_discard_path(home: str | Path, status: GitStatus, path: str, *, xy: str = "") -> GitOpResult:
@@ -1086,8 +1176,13 @@ def git_commit(home: str | Path, status: GitStatus, message: str) -> GitOpResult
     current = _snapshot(git, directory, root)
     if (current.ref, current.head) != (status.ref, status.head):
         raise DbtError("Git branch or HEAD changed. Refresh before committing.")
-    if not any(item.xy != "??" and item.xy[0] != " " for item in current.changes):
+    if any(item.conflict for item in current.changes):
+        raise DbtError("Resolve merge conflicts before committing.")
+    staged = tuple(item for item in current.changes if item.staged)
+    if not staged:
         raise DbtError("Stage at least one file before committing.")
+    if staged != tuple(item for item in status.changes if item.staged):
+        raise DbtError("Staged files changed. Review the updated selection before committing.")
     code, out = user_git.run(root, "commit", "-m", text)
     if code:
         detail = out.splitlines()[0] if out else "Check Git hooks, author identity, or signing setup."
@@ -1105,6 +1200,8 @@ def git_push(home: str | Path, status: GitStatus, *, remote: str = "", set_upstr
         raise DbtError("Git branch or HEAD changed. Refresh before pushing.")
     if not current.ref:
         raise DbtError("Cannot push a detached HEAD. Switch to or create a branch first.")
+    if (current.upstream, current.remote, current.remotes) != (status.upstream, status.remote, status.remotes):
+        raise DbtError("The push destination changed. Refresh and review the remote again.")
     publish = set_upstream or not current.upstream
     if publish:
         target_remote = remote.strip() or current.remote or (current.remotes[0] if current.remotes else "")

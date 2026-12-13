@@ -1,4 +1,4 @@
-"""Plan and publish empty dbt projects and the optional Pagila examples."""
+"""Plan empty dbt projects and publish scaffolds without overwriting local files."""
 from __future__ import annotations
 
 import ntpath
@@ -15,7 +15,6 @@ import yaml
 
 from datapug.dbt import DbtError, _linked, _relative
 from datapug.dbt_profiles import postgres_profile_output
-from datapug.pagila_sqlite import PAGILA_SQLITE_SHA256, PAGILA_SQLITE_SIZE, SQLITE_UV_ARGS
 
 
 TARGETS = {
@@ -23,8 +22,6 @@ TARGETS = {
     "duckdb": "DuckDB · local Parquet",
     "d1": "Cloudflare D1 · SQLite SQL",
 }
-PAGILA_PROJECT = "pagila_analytics"
-_PAGILA_DB = "pagila.sqlite3"
 _IGNORED = "/target/\n/logs/\n/dbt_packages/\nprofiles.yml\nprofiles.yaml\n"
 
 _FileID = tuple[int, int]
@@ -111,9 +108,6 @@ def _yaml_text(data: dict) -> str:
 def _profile(target: str, project: str) -> str:
     if target == "postgres":
         output = postgres_profile_output(project)
-    elif target == "sqlite":
-        output = {"type": "sqlite", "database": "pagila", "schema": "main", "threads": 1,
-                  "schemas_and_paths": {"main": _PAGILA_DB}, "schema_directory": "."}
     else:
         output = {"type": "duckdb", "path": ":memory:", "schema": "main", "threads": 1}
     return _yaml_text({project: {"target": "dev", "outputs": {"dev": output}}})
@@ -163,8 +157,8 @@ Use `dbt build` in one invocation: in-memory models do not persist across invoca
 
 From the project directory, replace `<profiles-directory>` with the private
 profiles directory. Set **Path to dbt Profiles** in **Workspace Settings** to
-that directory if it is not discovered automatically. Leave **Workspace Default
-Target Override** blank to use the profile default. Review the models and choose
+that directory if it is not discovered automatically. Leave **Workspace dbt
+target** blank to follow the dbt default. Review the models and choose
 a development target where creating or replacing the named model relations is
 safe. `debug` checks the connection; `parse` checks project structure; `build`
 creates models and runs tests.
@@ -179,66 +173,13 @@ Project setup writes local files. It does not run dbt or execute SQL.
 """
 
 
-def _sqlite_readme() -> str:
-    tool = " ".join(("uv", *SQLITE_UV_ARGS))
-    return f"""# {PAGILA_PROJECT}
-
-This is the SQLite edition of the PostgreSQL Pagila example. `stg_film` reads
-`main.film`; `pagila_analytics_row_count` counts its rows. Two SQL tests check
-that the count is valid and that `film_id` is unique and non-null.
-
-`{_PAGILA_DB}` is your writable copy. The credential-free `profiles.yml` uses
-that file for both input tables and output views. No Docker, PostgreSQL server
-or cloud account is needed. Setup does not execute SQL or install the adapter.
-
-In DataPug, close this file with **Alt+W** and run
-`select count(*) as films from main.film` with **Ctrl+Enter**. The result is 1000
-before any models have been built. On first use, `uv` may download the SQLite
-adapter and its Python runtime.
-
-To build the project, choose **Run** from this README. The build selection is
-already filled in. Choose **Preview nodes**, then **Run selection** to create
-both views and run both tests. Or open `tests/valid_row_count.sql` and press **F5**
-to build its upstream models and run that test immediately. Follow it in **Runs**.
-Use **Test file** to check the already-built models without rebuilding them.
-To inspect the test query itself, press **Shift+Enter** in its SQL editor.
-Results shows the failing rows (none when the count is valid); no models are built.
-
-For the same build from a terminal, start **in this project directory**:
-dbt-sqlite resolves relative database paths from the working directory.
-
-```sh
-{tool} debug --profiles-dir .
-{tool} parse --profiles-dir .
-{tool} build --profiles-dir . --target-path target/dev
-```
-
-The profile defaults to `dev`. In DataPug, use this directory as the **Path to
-dbt Profiles**; leave the target override blank. Build changes only this local
-database and writes artifacts under `target/dev`.
-
-## Sample data license
-
-The database is adapted from [Pagila v3.1.0](https://github.com/devrimgunduz/pagila/tree/fef9675714cfba1756df4719b5e36075a7ddf90e).
-The full [upstream license and copyright notice](PAGILA-LICENSE.txt) accompanies this copy.
-"""
-
-
-def _project_files(project: str, target: str, *, example: bool = False) -> list[tuple[str, str]]:
+def _project_files(project: str, target: str) -> list[tuple[str, str]]:
     config = {"name": project, "version": "1.0.0", "config-version": 2, "profile": project,
               "model-paths": ["models"], "test-paths": ["tests"], "clean-targets": ["target", "dbt_packages"]}
-    if example:
-        config["models"] = {project: {"+materialized": "view"}}
-    ignored = _IGNORED
-    if target == "sqlite":
-        ignored += f"/{_PAGILA_DB}*\n/.user.yml\n"
-    files = [("dbt_project.yml", _yaml_text(config)), (".gitignore", ignored)]
-    if target == "sqlite":
-        files.extend([("profiles.yml", _profile(target, project)), ("README.md", _sqlite_readme())])
-    else:
-        if target != "d1":
-            files.append(("profiles.yml.example", _profile(target, project)))
-        files.append(("README.md", _verification(target, project)))
+    files = [("dbt_project.yml", _yaml_text(config)), (".gitignore", _IGNORED)]
+    if target != "d1":
+        files.append(("profiles.yml.example", _profile(target, project)))
+    files.append(("README.md", _verification(target, project)))
     return files
 
 
@@ -248,49 +189,6 @@ def plan_scaffold(folder: str, project: str, target: str) -> DbtScaffold:
         raise DbtError("Choose a supported native target.")
     name = setup_name(project, "Project name")
     return DbtScaffold(setup_directory(folder), tuple(_project_files(name, target)), directories=("models", "tests"))
-
-
-def plan_pagila_postgres(folder: str) -> DbtScaffold:
-    return _plan_pagila(folder, "postgres")
-
-
-def plan_pagila_sqlite(folder: str) -> DbtScaffold:
-    return _plan_pagila(folder, "sqlite")
-
-
-def _plan_pagila(folder: str, target: str) -> DbtScaffold:
-    model, summary = "stg_film", f"{PAGILA_PROJECT}_row_count"
-    schema = "main" if target == "sqlite" else "public"
-    table = {"name": "records", "identifier": "film"}
-    sources = {"version": 2, "sources": [{"name": "raw_input", "schema": schema,
-                "quoting": {"schema": True, "identifier": True}, "tables": [table]}]}
-    properties = {"version": 2, "models": [
-        {"name": model, "description": "Starter staging model over the selected input."},
-        {"name": summary, "description": "One row with the number of staged input rows.",
-         "columns": [{"name": "row_count", "description": "Number of rows in the staging model."}]},
-    ]}
-    files = [
-        *_project_files(PAGILA_PROJECT, target, example=True),
-        ("models/sources.yml", _yaml_text(sources)),
-        (f"models/{model}.sql", "select *\nfrom {{ source('raw_input', 'records') }}\n"),
-        (f"models/{summary}.sql", f"select count(*) as row_count\nfrom {{{{ ref('{model}') }}}}\n"),
-        ("models/properties.yml", _yaml_text(properties)),
-        ("tests/valid_row_count.sql", (
-            f"select count(*) as failing_count\nfrom {{{{ ref('{summary}') }}}}\n"
-            "having count(*) <> 1 or count(row_count) <> 1 or min(row_count) < 0\n"
-        )),
-        ("tests/valid_input_key.sql", (
-            'select staged."film_id" as failing_key\n'
-            f"from {{{{ ref('{model}') }}}} as staged\n"
-            'group by staged."film_id"\nhaving staged."film_id" is null or count(*) > 1\n'
-        )),
-    ]
-    if target == "sqlite":
-        license_text = Path(__file__).with_name("PAGILA-LICENSE.txt").read_text(encoding="utf-8")
-        files.append(("PAGILA-LICENSE.txt", license_text))
-        database = ScaffoldBinary(_PAGILA_DB, PAGILA_SQLITE_SIZE, PAGILA_SQLITE_SHA256)
-        return DbtScaffold(setup_directory(folder), tuple(files), (database,))
-    return DbtScaffold(setup_directory(folder), tuple(files))
 
 
 def _stage_binary(item: Path, source: Path | bytes, spec: ScaffoldBinary) -> None:

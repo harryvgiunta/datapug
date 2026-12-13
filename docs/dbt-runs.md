@@ -23,7 +23,7 @@ Switching is undoable. Compiled SQL is read-only; switching back restores the or
 
 ## Compile and preview a model
 
-1. [Open a saved SQL model](dbt-files.md#open-or-create-a-model). In the Run dropdown choose **dbt Compile** and press **Run**, or use `\dbt-compile`. Confirm **Compile**. The read-only compiled SQL opens next to the editable model; it doesn't replace your Jinja.
+1. [Open a saved SQL model](dbt-files.md#open-or-create-a-model). In the Run dropdown choose **dbt Compile**, or use `\dbt-compile`. Confirm **Compile**. The read-only compiled SQL opens next to the editable model; it doesn't replace your Jinja.
 2. Use **Alt+F12** to jump between matching authored and compiled text, or enter `\dbt-compiled-counterpart` in the authored editor. Pausing to choose a command does not write that command into the model. Generated expressions without a reliable match have no destination. DataPug verifies that the artifact belongs to that invocation, target, and saved model. Navigation is unavailable while the draft differs from its compiled source. Recompile after saving edits or changing the project configuration, profile, or artifacts.
 3. For rows, choose **Preview Model** or **Preview CTE** beside the compiled SQL, or use the same commands in the Run menu. In the dbt source, place the caret inside a top-level CTE or highlight its declaration, including the comma if convenient. With several declarations highlighted, the last one is previewed. If a compile is needed, confirm it; the preview uses that compile's variables and returns rows from the chosen CTE. The model does not need a final `SELECT`. **Close** returns focus to the source.
 
@@ -42,7 +42,7 @@ Project compilation can evaluate macros on the target, but it doesn't run or bui
 
 ## Run a model with dbt
 
-1. Choose a model scope, **Build model and tests**, or **Test model** from **Run Model**. The open model starts immediately. If no model is open, choose one in the right sidebar to start it. Selecting a mode from the separate **Run** dropdown only changes what the next Run will do.
+1. Click the arrow beside **Run** or press **Alt+R** to choose a model scope, **Build model and tests**, or **Test model**. Choosing an action starts it immediately and makes it the main button’s next action on this page. If no model is open, choose one in the right sidebar to start it.
 2. On a saved SQLite singular test, **Build & test** builds its upstream models and runs that test. **Test file** runs only the test against the existing models. Both use the displayed dbt target, not the native connection. Either can execute project hooks or store failures.
 3. **Runs** opens automatically. Each node has one row that updates as it runs, passes, fails, or skips. Switching to **Conversations** or closing the sidebar leaves dbt running. **Cancel** stops the active run; changes already committed to the warehouse may remain.
 
@@ -71,8 +71,10 @@ Completed, failed, and cancelled runs keep their classified output across restar
 
 ## Run a selection
 
+To use a different output for just this selection, press **Alt+E**, highlight the output, then choose **Use once in Run selection…**. The selection form shows that destination. Your workspace target and native SQL connection don't change.
+
 1. On a fresh checkout with package dependencies, choose **dbt → Files → Actions → Install dbt Packages (deps)**. Review the package directory before dbt downloads or replaces dependencies. This doesn't require a database profile.
-2. Choose **Run Model → Custom selection…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
+2. Choose **Run → Run dbt selection…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
 3. For state selection or deferral, supply a separate state directory containing `manifest.json`. Deferral uses that same manifest. A selector such as `source_status:fresher+` also needs the previous state's `sources.json` and current freshness results for the reviewed target; preview does not produce them.
 4. Choose **Preview nodes** to have the selected dbt runtime list the selection without building it. Review the target and nodes, then choose **Run selection** to execute, or **Copy CLI** to copy the command. The copy omits `--vars` values; supply them privately to reproduce an overridden run.
 

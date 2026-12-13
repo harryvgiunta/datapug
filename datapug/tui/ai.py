@@ -689,11 +689,11 @@ class AIChats:
                 panel.review.sync()
         if conversations:
             self.refresh_conversations()
-            refresh_badges = getattr(self.app, "refresh_model_badges", None)
-            if callable(refresh_badges):
-                refresh_badges()
 
     def refresh_conversations(self) -> None:
+        refresh_badges = getattr(self.app, "refresh_model_badges", None)
+        if callable(refresh_badges):
+            refresh_badges()
         for screen in self.app.screen_stack:
             for pane in screen.query(ConversationTabs):
                 if pane.is_mounted:
@@ -2947,25 +2947,28 @@ class AIPanel(Vertical):
         self._draft_target = current
         self._draw_chat()
 
-    def select_chat(self, chat_id: str) -> None:
+    def select_chat(self, chat_id: str, *, reveal: bool = True) -> None:
         chat = self.manager.chats.get(chat_id)
         if chat is None or chat.source_key != self.session.source_key():
             return
-        if not self._set_visible(True, persist=True):
+        if reveal and not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        self._show_chat(chat, self._target_for(chat))
+        self._show_chat(chat, self._target_for(chat), reveal=reveal)
 
-    def _show_chat(self, chat: AIChat, target: AITarget) -> None:
+    def _show_chat(self, chat: AIChat, target: AITarget, *, reveal: bool = True) -> None:
         if self.chat_id != chat.id:
             self.chat_id = chat.id
             self._set_input(chat.input)
         self._draft_target = target
         self._target_key = target.key
-        chat.visible = True
-        chat.unread = False
+        if reveal:
+            chat.visible = True
+            chat.unread = False
         self.manager.select(chat)
         self._draw_chat()
+        if not reveal:
+            return
         if self.reveal is not None:
             self.reveal()
         self.query_one("#ai-input", TextArea).focus()
@@ -3658,12 +3661,12 @@ class AIPanel(Vertical):
     def action_clear(self) -> None:
         self.new_chat(self._editor_target())
 
-    def new_chat(self, target: AITarget) -> None:
+    def new_chat(self, target: AITarget, *, draft: str = "") -> None:
         if self.manager.closing or not self._set_visible(True, persist=True):
             return
         self._flush_chat()
         # Fix C04: new empty chats remain placeholders until typed/sent.
-        self._show_chat(self.manager.create(target, visible=True, placeholder=True), target)
+        self._show_chat(self.manager.create(target, visible=True, draft=draft, placeholder=not draft), target)
 
     def start_new_prompt(self, prompt: str) -> None:
         """Open a fresh AI chat for the current target and submit the user's prompt."""

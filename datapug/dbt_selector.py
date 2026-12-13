@@ -284,7 +284,7 @@ def generate_dbt_build_plan(
 
     # 4. Deleted models -> NEVER select deleted model; select surviving downstream dependents!
     if deleted_models:
-        if state.mode.value == "BRANCH_COMPARE" and state.comparison is not None:
+        if report.mode.value == "BRANCH_COMPARE" and state.comparison is not None:
             target_commit = state.comparison.target_commit
             read_target = lambda p: state.shadow.show_ref_file(target_commit, p)
         else:

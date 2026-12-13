@@ -33,8 +33,23 @@ def film_source():
         admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(name))
         try:
             with psycopg.connect(dsn, dbname=database, autocommit=True) as db:
-                db.execute("CREATE TABLE public.rental (rental_id integer PRIMARY KEY)")
-                db.execute("CREATE TABLE public.film (film_id integer PRIMARY KEY)")
+                db.execute("CREATE TABLE public.film (film_id integer PRIMARY KEY, title text, release_year integer, "
+                           "rating text, length integer, rental_duration integer, rental_rate numeric(4,2))")
+                db.execute("CREATE TABLE public.inventory (inventory_id integer PRIMARY KEY, film_id integer, "
+                           "store_id integer)")
+                db.execute("CREATE TABLE public.rental (rental_id integer PRIMARY KEY, inventory_id integer, "
+                           "customer_id integer, staff_id integer, rental_date timestamptz, return_date timestamptz)")
+                db.execute("CREATE TABLE public.staff (staff_id integer PRIMARY KEY, first_name text, "
+                           "last_name text, store_id integer)")
+                db.execute("CREATE TABLE public.payment (payment_id integer PRIMARY KEY, rental_id integer, "
+                           "customer_id integer, payment_date timestamptz, amount numeric(5,2))")
+                db.execute("CREATE TABLE public.customer (customer_id integer PRIMARY KEY, store_id integer, "
+                           "address_id integer, first_name text, last_name text, create_date date)")
+                db.execute("CREATE TABLE public.store (store_id integer PRIMARY KEY, manager_staff_id integer, "
+                           "address_id integer)")
+                db.execute("CREATE TABLE public.address (address_id integer PRIMARY KEY, district text, city_id integer)")
+                db.execute("CREATE TABLE public.city (city_id integer PRIMARY KEY, city text, country_id integer)")
+                db.execute("CREATE TABLE public.country (country_id integer PRIMARY KEY, country text)")
             params = psycopg.conninfo.conninfo_to_dict(dsn)
             source = add_postgres_source("pagila", host=admin.info.host, port=admin.info.port, database=database,
                                          user=admin.info.user, password=params.get("password", os.getenv("PGPASSWORD", "")),
@@ -62,12 +77,13 @@ async def click(screen, pilot, field):
         while button.has_class("-active"):
             await pilot.pause(.03)
     assert await pilot.click(button)
+    await screen.ide.workers.wait_for_complete()
     await pilot.pause()
 
 
 @pytest.mark.postgres
 @async_test
-async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path, film_source, monkeypatch):
+async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path, film_source, monkeypatch, pagila_starter):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     session = Session({film_source.id: film_source})
@@ -114,7 +130,7 @@ async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path
 
 @pytest.mark.postgres
 @async_test
-async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_source, monkeypatch):
+async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_source, monkeypatch, pagila_starter):
     session = Session({film_source.id: film_source})
     previous_project = str(tmp_path / "previous project")
     session.workspace["source_workspaces"][session.source_key()].update(dbt_project_dir=previous_project, dbt_enabled=False)
@@ -131,6 +147,12 @@ async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_sou
         await click(screen, pilot, "create")
         assert app.screen is screen and "film_id" in str(message.content)
         film_source.con.execute("ALTER TABLE public.film RENAME COLUMN old_id TO film_id")
+        film_source.con.execute("ALTER TABLE public.payment RENAME COLUMN amount TO old_amount")
+        refresh_source_schema(film_source)
+        await click(screen, pilot, "create")
+        assert app.screen is screen and "public.payment" in str(message.content) and "amount" in str(message.content)
+        assert not project.exists()
+        film_source.con.execute("ALTER TABLE public.payment RENAME COLUMN old_amount TO amount")
         refresh_source_schema(film_source)
         with monkeypatch.context() as changed:
             changed.setitem(session.sources, film_source.id, replace(film_source))
@@ -152,7 +174,7 @@ async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_sou
 @pytest.mark.postgres
 @pytest.mark.parametrize("enable_dbt", [False, True])
 @async_test
-async def test_load_docker_example_from_guide(tmp_path, film_source, enable_dbt):
+async def test_load_docker_example_from_guide(tmp_path, film_source, enable_dbt, pagila_starter):
     session = Session()
     app = DataPugApp(session, start_setup=True)
     project = tmp_path / "example-project"

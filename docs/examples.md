@@ -4,7 +4,19 @@
 
 To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite example. Use the PostgreSQL instructions only if you want a local server.
 
+**Sample data:** Thanks to [Devrim Gündüz and the Pagila contributors](https://github.com/devrimgunduz/pagila) for the DVD rental schema and data, [Robert Treat](https://github.com/xzilla/pagila) for his work on the PostgreSQL port, and Mike Hillyer of the MySQL AB documentation team for the original [Sakila database](https://dev.mysql.com/doc/sakila/en/sakila-introduction.html).
+
 ## SQLite dbt example
+
+The [Pagila Analytics repository](https://github.com/harryvgiunta/pagila-analytics) is a standalone dbt project, not part of the DataPug install. [Use the template](https://github.com/harryvgiunta/pagila-analytics/generate) for your own GitHub remote, or open a clone directly:
+
+```sh
+git clone https://github.com/harryvgiunta/pagila-analytics.git
+cd pagila-analytics
+datapug .
+```
+
+In a clone, open `README.md` under **dbt → Files** and run the first build to populate the local warehouse. The tracked `data/public.db` stays unchanged. To start without Git or browse the raw tables before building, use the example menu instead:
 
 1. Open the source menu and choose **Load example project → sqlite (no docker required)**. You can also use **Choose example project** in `datapug --setup`.
 2. Choose **Create**. Each load suggests a new directory (`pagila_analytics_sqlite`, then `_2`, `_3`, and so on), or you can pick another empty or new directory. Existing projects, data, drafts and AI settings are kept. Optional AI setup appears only when no provider is configured.
@@ -12,19 +24,26 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 **To build the example:** With `uv` on `PATH`, click **Run** from the project README. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
 
-**To run a model:** Open **Run Model** above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
+**To run a model:** Open the **Run** dropdown above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
 
 **To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
-A successful build creates two views, `stg_film` and `pagila_analytics_row_count`, and passes two SQL tests. The count is 1,000 films. The generated project README gives the equivalent terminal commands.
+A successful build creates 15 models and runs 64 tests. The film count is 1,000. The project README includes terminal commands and a [staff and rentals exercise](#build-staff-and-rentals-with-ai-and-git).
 
-**AI Apply is not a build:** Applying a new model saves its project files. Use **Run Model** to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
+**AI Apply is not a build:** Applying a new model saves its project files. Choose a model run from the **Run** dropdown to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
 
 **To remove an example:** Select it in the source menu, choose **Remove project from list**, and confirm. Its files, database and saved drafts stay intact so you can reopen it. Delete that example's directory yourself when you no longer want its files. Other example copies are independent.
 
 **To query the example:** Press **Alt+W** to leave the README. Enter `select count(*) as films from main.film` and press **Ctrl+Enter**. The SQLite dbt target returns `1000` even before a build. After building, you can also query `pagila_analytics_row_count`. No PostgreSQL connection is involved.
 
-The checkout includes the [SQLite database](../examples/pagila-sqlite/pagila.sqlite3); an installed copy downloads that pinned file only on **Create** and verifies its size and checksum. The dbt example does not add a general SQLite-file connection to DataPug. See the [data source and conversion notes](../examples/pagila-sqlite/PROVENANCE.txt).
+Both example wizards download the [pinned project release](https://github.com/harryvgiunta/pagila-analytics/releases/tag/v1.0.1) only on **Create** and verify its size and SHA-256. The SQLite wizard copies the input into a private `pagila.sqlite3` and points sources at `main`. The PostgreSQL wizard uses `public` and leaves out the SQLite file and local profile. See [data provenance](https://github.com/harryvgiunta/pagila-analytics/blob/dev/data/PROVENANCE.txt).
+
+<a name="build-the-missing-rentals-fact-table"></a>
+## Build staff and rentals with AI and Git
+
+Both variants build before the exercise. The [project walkthrough](https://github.com/harryvgiunta/pagila-analytics#your-turn-who-handled-each-checkout-and-how-much-did-it-earn) covers branching, drafting the two missing models, testing and committing. A clone already has Git history. When creating a copy through the menu you can choose **Set up local Git** and **Open the AI exercise draft**. Neither is required.
+
+Follow [EXERCISE.md](https://github.com/harryvgiunta/pagila-analytics/blob/dev/EXERCISE.md) manually or paste it into [Ask AI](ai.md#ask-about-a-page-dbt-project-or-local-function). Review the changes, run a full build and [commit](dbt-files.md#sync-commit-and-review-changes-with-git) on your own feature branch.
 
 ## Start the local PostgreSQL service
 

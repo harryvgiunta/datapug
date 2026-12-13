@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 from zlib import crc32
 
 import pytest
@@ -63,6 +64,22 @@ def credential_backend(monkeypatch):
     backend = MemoryKeyring()
     monkeypatch.setattr(credentials, "_secure_backend", lambda: backend)
     return backend
+
+
+@pytest.fixture(scope="session")
+def pagila_release():
+    """Fetch once for integration tests, or use the same release ZIP offline."""
+    from datapug.pagila_project import download_release
+
+    path = os.environ.get("DATAPUG_TEST_PAGILA_ARCHIVE")
+    return Path(path).read_bytes() if path else download_release()
+
+
+@pytest.fixture
+def pagila_starter(pagila_release, monkeypatch):
+    from datapug import pagila_project
+
+    monkeypatch.setattr(pagila_project, "download_release", lambda: pagila_release)
 
 
 @pytest.fixture

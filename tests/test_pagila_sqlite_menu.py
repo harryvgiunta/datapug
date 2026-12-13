@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sqlite3
+import subprocess
 from contextlib import closing, contextmanager
 from hashlib import file_digest
 
 import httpx
 import pytest
-from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, Tree
+from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, TextArea, Tree
 
 from datapug import pagila_sqlite
 from datapug.ai import client
-from datapug.dbt_setup import plan_pagila_sqlite, write_scaffold
+from datapug.dbt_git import git_status
+from datapug.dbt_setup import setup_directory
+from datapug.pagila_project import load_pagila
 from datapug.storage import SettingsStore
 from datapug.tui import dbt_setup
 from datapug.tui.app import DataPugApp
@@ -66,9 +70,70 @@ async def completed_run(app, pilot, count):
     return app.runs.records[0]
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Requires local Git")
+@pytest.mark.parametrize("with_provider", [False, True])
+def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_path, monkeypatch, with_provider,
+                                                                        pagila_starter):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = tmp_path / "Pagila exercise"
+    session = Session(data_dir=tmp_path / "state")
+    if with_provider:
+        session.save_ai_provider("Existing provider", client.AIConfig("https://example.invalid/v1", "offline"),
+                                 remember=False)
+    app = DataPugApp(session, start_setup=True)
+
+    async def scenario():
+        async with app.run_test(size=(132, 48)) as pilot:
+            screen = await open_example(app, pilot)
+            assert await pilot.click("#dbt-setup-git")
+            assert await pilot.click("#dbt-setup-exercise")
+            await create_with_keyboard(app, screen, pilot, root)
+            if not with_provider:
+                assert await pilot.click("#ai-setup-skip")
+                await pilot.pause()
+            assert not (root / ".git").exists()
+            # A real initial commit must not capture local state or build output.
+            (root / ".env").write_text("LOCAL_ONLY=1\n", encoding="utf-8")
+            (root / "target").mkdir()
+            (root / "target/manifest.json").write_text("{}", encoding="utf-8")
+            assert await pilot.click("#init-git-confirm")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.git_badge.wait_for_refresh()
+            baseline = git_status(root)
+            assert baseline and baseline.head and baseline.branch == "main" and not baseline.changes
+            assert not baseline.remotes
+            tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=root,
+                                              text=True).splitlines()
+            assert {"README.md", "models/stg_staff.sql", "models/stg_rental.sql"} <= set(tracked)
+            assert {"pagila.sqlite3", "profiles.yml", ".env", "target/manifest.json"}.isdisjoint(tracked)
+
+            await pilot.press("alt+g")
+            await app.workers.wait_for_complete()
+            app.screen.query_one("#git-branch-name", Input).value = "feature/staff-rentals"
+            assert await pilot.click("#git-create-branch")
+            await app.workers.wait_for_complete()
+            await pilot.press("escape")
+            branch = git_status(root)
+            assert branch and branch.branch == "feature/staff-rentals" and branch.head == baseline.head
+            assert not branch.changes and not app.runs.records and not app.session.history
+            chat = app.ai_panel.chat
+            assert chat and chat.model_folder == "models/marts" and chat.input
+            composer = app.ai_panel.query_one("#ai-input", TextArea)
+            assert composer.is_on_screen and composer.text == chat.input
+            composer.focus()
+            await pilot.press("end", "!")
+            assert "!" in composer.text
+            assert not (root / "models/marts/dim_staff.sql").exists()
+            assert not (root / "models/marts/fct_rentals.sql").exists()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("provider_action", ["skip", "custom", "yolo"])
 def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend,
-                                                           provider_action):
+                                                           provider_action, pagila_starter):
     state = tmp_path / "state"
     root = tmp_path / "Pagila SQLite"
     monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path / "unrelated external profiles"))
@@ -116,6 +181,7 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
             await pilot.press("enter")
             assert app.screen is app.screen_stack[0] and app.editor.has_focus
             assert app._dbt_file and app._dbt_file["path"] == "README.md"
+            assert not (root / ".git").exists()
             assert "no native connection" in str(app.query_one("#source-version", Static).content)
             await app.workers.wait_for_complete()
             assert session.dialect == app.editor.dialect == "sqlite"
@@ -153,7 +219,7 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
         assert not con.execute("select 1 from sqlite_schema where name='stg_film'").fetchone()
 
 
-def test_close_pagila_readme_and_open_selection(tmp_path):
+def test_close_pagila_readme_and_open_selection(tmp_path, pagila_starter):
     root = tmp_path / "pagila_analytics"
     session = Session(data_dir=tmp_path / "state")
     app = DataPugApp(session, start_setup=True)
@@ -195,12 +261,11 @@ def test_close_pagila_readme_and_open_selection(tmp_path):
 
 
 @pytest.mark.skipif(os.getenv("DATAPUG_TEST_SQLITE_DBT") != "1", reason="Requires the cached pinned SQLite uv tool")
-def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
+def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch, pagila_starter):
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.delenv("DBT_PROFILES_DIR", raising=False)
     home = tmp_path / "SQLite Pagila with spaces"
-    plan = plan_pagila_sqlite(str(home))
-    write_scaffold(plan, binary_sources={plan.binaries[0].name: pagila_sqlite.checkout_replica()})
+    load_pagila(setup_directory(home), "sqlite").write()
     state = tmp_path / "empty state"
     session = Session(dbt_root=home, data_dir=state)  # Like datapug . outside the setup wizard.
     app = DataPugApp(session)
@@ -259,7 +324,7 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
             app.open_dbt_file(str(home), path)
             await pilot.pause()
             assert not app.runs.records and not (home / "target").exists()
-            assert app.query_one("#run-mode", Select).value == "dbt-build-test"
+            assert str(app.query_one("#run-query", Button).label) == "Build & test"
             assert await pilot.click("#run-query")
             passed = await completed_run(app, pilot, 1)
             assert (passed.status, passed.exit_code) == ("success", 0), passed.messages
@@ -271,9 +336,8 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
             query_page = app._document_identity
             app.open_dbt_file(str(home), path)
             app.editor.load_text(failing_sql)
-            await choose_run_mode(app, pilot, "dbt-test-file")
             assert [r.id for r in app.runs.records] == [passed.id]
-            assert await pilot.click("#run-query")
+            await choose_run_mode(app, pilot, "dbt-test-file")
             failed = await completed_run(app, pilot, 2)
             assert (failed.status, failed.exit_code) == ("failed", 1), failed.messages
             assert {uid: node.status for uid, node in failed.nodes.items()} == {test_id: "fail"}
@@ -304,7 +368,7 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.getenv("DATAPUG_TEST_SQLITE_DBT") != "1", reason="Requires the cached pinned SQLite uv tool")
-def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
+def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch, pagila_starter):
     monkeypatch.setenv("UV_OFFLINE", "1")
     root = tmp_path / "Pagila SQLite"
     app = DataPugApp(Session(data_dir=tmp_path / "state"), start_setup=True)
@@ -317,11 +381,7 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             await pilot.press("enter")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            scope = app.query_one("#dbt-model-run", Select)
-            await pilot.click(scope)
-            assert scope.expanded
-            scope.query_one(OptionList).highlighted = next(i for i, (_, key) in enumerate(scope._options) if key == "run-with-deps")
-            await pilot.press("enter")
+            await choose_run_mode(app, pilot, "dbt-run-with-deps")
             assert app.screen is app.screen_stack[0] and not app.runs.records and not (root / "target").exists()
             models = app.runs_panel.query_one("#dbt-run-models", OptionList)
             assert models.is_on_screen
@@ -339,6 +399,8 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             app.editor.load_text(authored)
             app.editor.move_cursor((0, 14))
             await choose_run_mode(app, pilot, "dbt-compile")
+            assert isinstance(app.screen, DbtRunScreen)
+            await pilot.press("escape")
             app.editor.focus()
             await pilot.press("ctrl+enter")
             async with asyncio.timeout(30):
@@ -346,7 +408,7 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
                     await pilot.pause(.05)
             assert app.query_one("#results-table", ResultsTable).raw_rows == ((1001,),)
             assert app.query_one("#results-table", ResultsTable).is_on_screen
-            assert app.query_one("#run-mode", Select).value == "dbt-compile"
+            assert str(app.query_one("#run-query", Button).label) == "Compile model"
             assert [run.id for run in app.runs.records] == [record.id]
             with closing(sqlite3.connect((root / "pagila.sqlite3").as_uri() + "?mode=ro", uri=True)) as con:
                 assert con.execute("select row_count from pagila_analytics_row_count").fetchall() == [(1000,)]
@@ -377,7 +439,6 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
     session = Session(data_dir=tmp_path / "state")
     origin = session.source
     app = DataPugApp(session, start_setup=True)
-    monkeypatch.setattr(dbt_setup, "checkout_replica", lambda: None)
     requests = []
 
     def truncated(request):
@@ -396,12 +457,13 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
             guide = app.screen
             screen = await open_example(app, pilot)
             screen.query_one("#dbt-setup-directory", Input).value = str(root)
-            assert "GitHub" in str(screen.query_one("#dbt-setup-create-info", Static).content)
+            assert any("GitHub" in str(item.content) for item in screen.query(Static))
             await pilot.press("escape")
             assert not requests and not root.exists() and app.screen is guide
             screen = await open_example(app, pilot)
             await create_with_keyboard(app, screen, pilot, root)
-            assert len(requests) == 1 and requests[0].host == "api.github.com"
+            assert len(requests) == 1 and requests[0].host == "github.com"
+            assert requests[0].path.startswith("/harryvgiunta/pagila-analytics/releases/download/")
             assert "Incomplete" in str(screen.query_one("#dbt-setup-message", Static).content)
             assert not root.exists() and session.source is origin and not session.dbt_enabled
             assert not session.history and not session.source_connected()

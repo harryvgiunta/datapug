@@ -1,4 +1,4 @@
-"""Discover dbt target names without rendering profiles or retaining credentials."""
+"""Discover dbt targets and read selected PostgreSQL outputs without rendering Jinja or retaining credentials."""
 from __future__ import annotations
 
 import ntpath
@@ -10,18 +10,28 @@ from pathlib import Path
 from typing import Mapping
 
 from datapug.dbt import DbtError, _literal, _yaml
+from datapug.source_keys import POSTGRES_FIELDS
 
 _PROFILE_LIMIT = 1024 * 1024
 _TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 # Only keys that cannot silently alter PostgreSQL database/schema/role identity.
 # Keys such as `role` and `search_path` remain excluded because they change effective
 # session privileges or schema resolution relative to the native connection.
-_ROUTE_KEYS = {
-    "type", "host", "port", "user", "pass", "password", "dbname", "database", "schema",
-    "threads", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslcrl",
+_NATIVE_KEYS = {*POSTGRES_FIELDS, "type", "dbname", "pass", "password", "threads"}
+_ROUTE_KEYS = _NATIVE_KEYS | {
+    "sslcert", "sslkey", "sslrootcert", "sslcrl",
     "connect_timeout", "retries", "keepalives", "keepalives_idle", "keepalives_interval",
     "keepalives_count", "application_name",
 }
+_ROUTE_OVERRIDES = ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE")
+# Unlike a comparison with a live session, a new connection must not silently
+# discard transport settings or inherit a different TLS policy from libpq.
+_NATIVE_OVERRIDES = _ROUTE_OVERRIDES + (
+    "PGSERVICEFILE", "PGTARGETSESSIONATTRS", "PGLOADBALANCEHOSTS", "PGREQUIREPEER",
+    "PGREQUIRESSL", "PGSSLCERT", "PGSSLKEY", "PGSSLROOTCERT", "PGSSLCRL", "PGSSLCRLDIR",
+    "PGSSLCERTMODE", "PGSSLNEGOTIATION", "PGGSSENCMODE", "PGCHANNELBINDING",
+)
+_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 _INT_TUNING_KEYS = frozenset({
     "port", "threads", "connect_timeout", "retries",
     "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count",
@@ -29,18 +39,21 @@ _INT_TUNING_KEYS = frozenset({
 _ENV_VAR_EXPR = re.compile(
     r"^\{\{\s*env_var\(\s*"
     r"(?P<q1>['\"])(?P<name>[A-Za-z_][A-Za-z0-9_]{0,127})(?P=q1)"
-    r"(?:\s*,\s*(?:(?P<q2>['\"])(?P<default_str>[^'\"{}\r\n]{0,256})(?P=q2)|(?P<default_int>[0-9]{1,6})))?"
+    r"(?:\s*,\s*(?:(?P<q2>['\"])(?P<default_str>[^'\"{}\\\r\n]{0,256})(?P=q2)|(?P<default_int>0|[1-9][0-9]{0,5})))?"
     r"\s*\)\s*(?P<int_filter>\|\s*int\s*)?\}\}$"
 )
-_SECRET_VAR_MARKERS = ("DBT_ENV_SECRET_", "PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY")
+_SECRET_VAR_MARKERS = ("PASS", "PWD", "SECRET", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY", "CREDENTIAL")
+_PASSWORD_ENV_REF = re.compile(r"\benv_var\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_]{0,127})['\"]")
 
 
 def _parse_env_var(value: str, *, allow_int_filter: bool = False) -> tuple[str, str | None] | None:
     """Strictly parse a standalone {{ env_var('NAME'[, 'default']) [| int] }} without Jinja eval."""
-    match = _ENV_VAR_EXPR.fullmatch(value.strip())
+    # Outside whitespace and backslash escapes in a default can change the
+    # rendered string. Do not guess what Jinja would have produced.
+    match = _ENV_VAR_EXPR.fullmatch(value)
     if match is None:
         return None
-    if match.group("int_filter") and not allow_int_filter:
+    if not allow_int_filter and (match.group("int_filter") or match.group("default_int")):
         return None
     name = match.group("name")
     default = match.group("default_str")
@@ -51,7 +64,27 @@ def _parse_env_var(value: str, *, allow_int_filter: bool = False) -> tuple[str, 
 
 def _is_secret_env_name(name: str) -> bool:
     upper = name.upper()
-    return upper.startswith("DBT_ENV_SECRET_") or any(tok in upper for tok in _SECRET_VAR_MARKERS)
+    return any(tok in upper for tok in _SECRET_VAR_MARKERS)
+
+
+def _password_variables(out: dict) -> set[str]:
+    # An otherwise innocuously named variable used as a password isn't public.
+    # Include references in expressions we refuse to evaluate for manual auth.
+    return {match[1].upper() for key in ("password", "pass") if isinstance(value := out.get(key), str)
+            for match in _PASSWORD_ENV_REF.finditer(value)}
+
+
+def _public_text(out: dict, key: str, value: object) -> str:
+    """Keep YAML aliases of password scalars and credential-bearing DSNs out of public metadata."""
+    if not _literal(value) or not value.isprintable() or "{" in value or "}" in value or "DBT_ENV_SECRET_" in value:
+        return ""
+    if value is out.get("password") or value is out.get("pass") or "://" in value:
+        return ""
+    if key in ("host", "dbname", "database") and "=" in value:
+        return ""
+    if key == "host" and ("," in value or "@" in value and not value.startswith("@")):
+        return ""
+    return value
 
 
 def _env_lookup(env: Mapping[str, str], name: str) -> tuple[str | None, bool]:
@@ -60,9 +93,10 @@ def _env_lookup(env: Mapping[str, str], name: str) -> tuple[str | None, bool]:
         return env[name], True
     if os.name == "nt":
         folded = name.upper()
-        for key, value in env.items():
+        # Iterating items() would fetch every secret from a lazy Mapping.
+        for key in env:
             if key.upper() == folded:
-                return value, True
+                return env[key], True
     return None, False
 
 
@@ -122,6 +156,12 @@ class DbtTarget:
     database: str
     profile_revision: bytes = field(repr=False)
     schema: str = ""
+    password_env: str = field(default="", repr=False)
+
+    @property
+    def missing_password_env(self) -> str:
+        # An explicitly empty password can be intentional (e.g. local peer auth).
+        return self.password_env if self.password_env and self.password_env not in os.environ else ""
 
     @property
     def destination(self) -> str:
@@ -159,38 +199,95 @@ class PostgresRouteDiagnosis:
     native_mismatch: str = ""
 
 
-def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[PostgresRoute | None, str, tuple[str, ...]]:
-    """Resolve literal or strictly bounded non-secret env_var fields. Never render Jinja or read passwords."""
+def _postgres_output(target: DbtTarget) -> tuple[dict, tuple[int, ...]]:
+    """Parse the very bytes checked against the selection, never a second read."""
     if target.adapter != "postgres":
-        return None, f"Adapter {target.adapter or 'unknown'!r} is not PostgreSQL.", ()
-    blocked_pg = [key for key in ("PGHOSTADDR", "PGOPTIONS", "PGSERVICE") if _env_lookup(env, key)[0]]
-    if blocked_pg:
-        return None, f"Environment override {', '.join(blocked_pg)} prevents strict destination verification.", ()
+        raise DbtError("The selected dbt adapter is not PostgreSQL.")
     path = target.profiles_dir / "profiles.yml"
     try:
         stamp = _profile_stamp(path)
         data = _profile_bytes(path)
         if sha256(data).digest() != target.profile_revision or _profile_stamp(path) != stamp:
-            return None, "profiles.yml changed on disk since target resolution.", ()
+            raise DbtError("profiles.yml changed on disk since target resolution.")
         out = _yaml(data.decode("utf-8-sig"), path)[target.profile]["outputs"][target.name]
-        if not isinstance(out, dict) or out.get("type") != "postgres":
-            return None, "Target output is not a valid PostgreSQL mapping.", ()
-        unsupported_keys = sorted(out.keys() - _ROUTE_KEYS)
-        if unsupported_keys:
-            return (
-                None,
-                f"Profile key(s) {', '.join(unsupported_keys)} are not eligible for native read verification.",
-                (),
-            )
-        if "database" in out and "dbname" in out:
-            return None, "Profile output specifies both 'database' and 'dbname'.", ()
-        if "password" in out and "pass" in out:
-            return None, "Profile output specifies both 'password' and 'pass'.", ()
+    except DbtError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        raise DbtError("Could not inspect profiles.yml for the selected target.") from None
+    if not isinstance(out, dict) or out.get("type") != "postgres":
+        raise DbtError("Target output is not a valid PostgreSQL mapping.")
+    if "database" in out and "dbname" in out:
+        raise DbtError("Profile output specifies both 'database' and 'dbname'.")
+    if "password" in out and "pass" in out:
+        raise DbtError("Profile output specifies both 'password' and 'pass'.")
+    return out, stamp
 
-        # Validate every field shape up front without ever evaluating arbitrary Jinja or reading passwords.
+
+def postgres_password_hint(target: DbtTarget) -> str:
+    """Describe the selected auth source without looking up any environment values."""
+    out, _ = _postgres_output(target)
+    raw = out.get("password", out.get("pass"))
+    if raw is None or raw == "":
+        return "missing password"
+    if _literal(raw):
+        return "literal password"
+    if isinstance(raw, str) and (parsed := _parse_env_var(raw)) is not None:
+        return f"env var {parsed[0]}" + (" (literal fallback)" if parsed[1] else "")
+    return "unsupported password expression (enter manually)"
+
+
+def postgres_password(target: DbtTarget, env: Mapping[str, str]) -> str:
+    """Resolve auth only for an explicit, trusted connect action. Never cache the result."""
+    out, _ = _postgres_output(target)
+    raw = out.get("password", out.get("pass"))
+    if raw is None or raw == "":
+        raise DbtError("Missing PostgreSQL password. Enter it manually.")
+    if _literal(raw):
+        return raw
+    parsed = _parse_env_var(raw) if isinstance(raw, str) else None
+    if parsed is None:
+        raise DbtError("Unsupported PostgreSQL password expression. Enter the password manually.")
+    name, default = parsed
+    try:
+        value, found = _env_lookup(env, name)
+    except (OSError, RuntimeError, ValueError, TypeError, LookupError):
+        raise DbtError("Cannot read the PostgreSQL password environment variable.") from None
+    if not found:
+        value = default
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise DbtError(f"Password environment variable {name} is missing, empty or invalid. Enter the password manually.")
+    return value
+
+
+def _resolve_postgres_route(
+    target: DbtTarget, env: Mapping[str, str], *, native: bool = False,
+) -> tuple[PostgresRoute | None, str, tuple[str, ...]]:
+    """Native connect can prompt for auth, but cannot ignore dbt-only connection options."""
+    try:
+        out, stamp = _postgres_output(target)
+    except DbtError as exc:
+        return None, str(exc), ()
+    try:
+        unsupported = out.keys() - (_NATIVE_KEYS if native else _ROUTE_KEYS)
+        if unsupported:
+            # Arbitrary YAML keys, like values, may contain credentials or Jinja.
+            known = unsupported & (_ROUTE_KEYS | {"role", "search_path", "options"})
+            label = ", ".join(sorted(known)) if known else "unknown option"
+            return None, f"Unsupported PostgreSQL profile key(s): {label}.", ()
+        private_vars = _password_variables(out)
+        for key in _NATIVE_OVERRIDES if native else _ROUTE_OVERRIDES:
+            if key in private_vars or _env_lookup(env, key)[0]:
+                return None, f"Environment override {key} prevents strict destination verification.", ()
+        if native:
+            for key, variable, default in (("sslmode", "PGSSLMODE", "prefer"), ("port", "PGPORT", "5432")):
+                if key not in out and (variable in private_vars or _env_lookup(env, variable)[0] not in (None, "", default)):
+                    return None, f"Set {key} explicitly in profiles.yml rather than relying on {variable}.", ()
+
+        # Validate every field shape before reading any profile-specified variable.
+        expressions: dict[str, tuple[str, str | None]] = {}
         for key, value in out.items():
             if key in ("password", "pass"):
-                if value == "":
+                if native or value == "":
                     continue
                 if type(value) is not str:
                     return None, f"Unsupported {key!r} value type in profiles.yml.", ()
@@ -204,26 +301,21 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
                 if parsed is None:
                     return None, f"Unsupported Jinja expression in {key!r} (only standalone env_var() is verified).", ()
                 var_name, _ = parsed
-                if _is_secret_env_name(var_name):
-                    return None, f"Secret environment variable {var_name!r} is refused in routing field {key!r}.", ()
+                if _is_secret_env_name(var_name) or var_name.upper() in private_vars:
+                    return None, f"Secret environment variable refused in routing field {key!r}.", ()
+                expressions[key] = parsed
 
         missing_vars: list[str] = []
         empty_vars: list[str] = []
 
         def resolve(key: str, default: str = "") -> str:
-            raw = out.get(key, out.get("database") if key == "dbname" else default)
+            raw = out.get(key, default)
             if key == "port" and type(raw) is int:
                 return str(raw)
-            if isinstance(raw, str) and not _literal(raw):
-                parsed = _parse_env_var(raw, allow_int_filter=(key == "port"))
-                if parsed is None:
-                    return ""
-                var_name, expr_default = parsed
-                if _is_secret_env_name(var_name):
-                    return ""
+            if key in expressions:
+                var_name, expr_default = expressions[key]
                 env_val, found = _env_lookup(env, var_name)
                 if found:
-                    assert env_val is not None
                     if env_val == "":
                         if var_name not in empty_vars:
                             empty_vars.append(var_name)
@@ -235,12 +327,11 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
                     if var_name not in missing_vars:
                         missing_vars.append(var_name)
                     return ""
-            return raw if (isinstance(raw, str) and _literal(raw) and raw.isprintable()
-                           and "{" not in raw and "}" not in raw and "DBT_ENV_SECRET_" not in raw) else ""
+            return _public_text(out, key, raw)
 
         host = resolve("host")
         user = resolve("user")
-        db = resolve("dbname")
+        db = resolve("database" if "database" in out else "dbname")
         port = resolve("port", "5432")
         schema = resolve("schema") if "schema" in out else ""
         sslmode = resolve("sslmode") if "sslmode" in out else ""
@@ -263,14 +354,28 @@ def _resolve_postgres_route(target: DbtTarget, env: Mapping[str, str]) -> tuple[
             missing_fields = [name for name, val in (("host", host), ("user", user), ("dbname", db), ("schema", schema)) if not val]
             return None, f"Missing required PostgreSQL routing field(s): {', '.join(missing_fields)}.", ()
         if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
-            return None, f"Invalid PostgreSQL port value {port!r}.", ()
-        if "," in host or "=" in db or "://" in db:
-            return None, "Multi-host or URI-style PostgreSQL routing fields are not supported for verification.", ()
-        if "sslmode" in out and not sslmode:
-            return None, "sslmode could not be resolved.", ()
+            return None, "Invalid PostgreSQL port; use 1 to 65535.", ()
+        if "sslmode" in out and sslmode not in _SSL_MODES:
+            return None, "Invalid or unresolved PostgreSQL sslmode.", ()
+        if native:
+            # The native driver trims these fields. Never display or key one
+            # identity and then silently connect to its trimmed counterpart.
+            if any(v != v.strip() for v in (host, db, user, schema)):
+                return None, "PostgreSQL routing fields must not have surrounding whitespace.", ()
+            if schema.lower().startswith("pg_") or schema.lower() == "information_schema":
+                return None, "Select a PostgreSQL user schema.", ()
         return PostgresRoute(host, port, db, user, schema, sslmode, stamp), "", ()
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, RuntimeError, ValueError, TypeError, LookupError):
         return None, "Could not inspect profiles.yml for route verification.", ()
+
+
+def postgres_connection(target: DbtTarget, env: Mapping[str, str]) -> dict[str, str]:
+    """Public native workspace identity only. Re-read before connecting after review."""
+    route, reason, _ = _resolve_postgres_route(target, env, native=True)
+    if route is None:
+        raise DbtError(reason)
+    return {"host": route.host, "port": route.port, "database": route.database, "user": route.user,
+            "schema": route.schema, "sslmode": route.sslmode or "prefer"}
 
 
 def postgres_route(target: DbtTarget, env: Mapping[str, str]) -> PostgresRoute | None:
@@ -340,6 +445,7 @@ class _Output:
     port: str
     database: str
     schema: str
+    password_env: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -350,16 +456,30 @@ class DbtProfile:
     outputs: Mapping[str, _Output]
     revision: bytes = field(repr=False)
 
+    def _selection(self, override: str) -> tuple[str, str]:
+        if override:
+            return override, "Workspace override"
+        for variable in ("DBT_ENGINE_TARGET", "DBT_TARGET"):
+            if name := os.environ.get(variable):
+                return name, variable
+        return self.default, "profiles.yml"
+
+    def target_origin(self, override: str) -> str:
+        """The source of the effective target, not the potentially sensitive value."""
+        return self._selection(override)[1]
+
     def select(self, override: str) -> DbtTarget:
-        name = override or self.default
+        name, origin = self._selection(override)
         if not name:
-            raise DbtError("The profile default target is not a literal name. Set a Workspace Default Target Override.")
+            raise DbtError("Cannot resolve the default target in profiles.yml. Choose a dbt target explicitly.")
         if name not in self.outputs:
-            raise DbtError(f"Target {name!r} is not a valid output of profile {self.name!r}.")
+            label = origin if origin.startswith("DBT_") else repr(name)
+            raise DbtError(f"Target {label} is not a valid output of profile {self.name!r}.")
         if not _TARGET_NAME.fullmatch(name) or name.endswith(".") or ntpath.isreserved(name):
             raise DbtError(f"Target {name!r} cannot be used as a local artifact directory name.")
         output = self.outputs[name]
-        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision, output.schema)
+        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision,
+                         output.schema, output.password_env)
 
     def suggest(self, source: Mapping) -> str:
         matches = [name for name, output in self.outputs.items()
@@ -374,9 +494,12 @@ class DbtTargetSettings:
     profiles_path: str = ""
     override: str = ""
 
+    def _configured_path(self) -> str:
+        return self.profiles_path or os.environ.get("DBT_ENGINE_PROFILES_DIR") or os.environ.get("DBT_PROFILES_DIR", "")
+
     def profiles_directory(self, root: Path) -> Path:
         try:
-            configured = self.profiles_path or os.environ.get("DBT_PROFILES_DIR")
+            configured = self._configured_path()
             if configured:
                 path = root / Path(configured).expanduser()
                 if os.path.normcase(path.name) == "profiles.yml":
@@ -384,7 +507,7 @@ class DbtTargetSettings:
             else:
                 path = root if (root / "profiles.yml").exists() else Path.home() / ".dbt"
             return path.resolve()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             raise DbtError("Cannot locate profiles.yml. Check the Path to dbt Profiles setting.") from None
 
     def profile(self, root: Path, config: dict) -> DbtProfile | None:
@@ -397,7 +520,7 @@ class DbtTargetSettings:
         try:
             directory = self.profiles_directory(root)
             path = directory / "profiles.yml"
-            if not path.exists() and not (required or os.environ.get("DBT_PROFILES_DIR")):
+            if not path.exists() and not (required or self._configured_path()):
                 return None
             content = _profile_bytes(path)
         except (OSError, RuntimeError):
@@ -423,13 +546,35 @@ class DbtTargetSettings:
             database = value.get("dbname", value.get("database"))
             port = value.get("port", 5432)
             schema = value.get("schema")
+            password_env = ""
+            if adapter == "postgres":
+                password = value.get("password", value.get("pass"))
+                parsed = _parse_env_var(password) if isinstance(password, str) else None
+                # Keep only the required variable name, never a literal password or fallback.
+                password_env = parsed[0] if parsed and parsed[1] is None else ""
+                host = _public_text(value, "host", host)
+                database = _public_text(value, "dbname", database)
+                schema = _public_text(value, "schema", schema)
+                if isinstance(port, str):
+                    port = _public_text(value, "port", port)
             outputs[key] = _Output(adapter if _literal(adapter) else "", host if _literal(host) else "",
                                    str(port) if type(port) is int or isinstance(port, str) and port.isdecimal() else "",
                                    database if _literal(database) and database.isprintable() else "",
-                                   schema if _literal(schema) and schema.isprintable() else "")
+                                   schema if _literal(schema) and schema.isprintable() else "", password_env)
         if not outputs:
             raise DbtError(f"Profile {name!r} has no valid outputs in profiles.yml.")
         default = profile.get("target", "default")
+        if isinstance(default, str) and (parsed := _parse_env_var(default)) is not None:
+            variable, fallback = parsed
+            default = ""
+            if not _is_secret_env_name(variable) and not any(
+                variable.upper() in _password_variables(entry)
+                for entry in entries.values() if isinstance(entry, dict)
+            ):
+                candidate = os.environ.get(variable, fallback)
+                # Never retain or display arbitrary environment text as a target.
+                if candidate and candidate in outputs and _TARGET_NAME.fullmatch(candidate):
+                    default = candidate
         return DbtProfile(name, directory, default if _literal(default) and default.isprintable() else "", outputs,
                           sha256(content).digest())
 

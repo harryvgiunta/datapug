@@ -20,6 +20,7 @@ from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
+from datapug.dbt_generic_tests import discover_generic_tests
 from datapug.dbt_index import DbtResource
 from datapug.dbt_lineage import (
     ColumnTrace, GraphSelectionScope, GraphSelectionSpec, LineageGraph,
@@ -36,6 +37,7 @@ from datapug.shadow_git import FileDiff
 from datapug.sql import quote_identifier, relation_parts
 from datapug.yaml_review import EntryKey
 from .ai import ComposerArea
+from .dbt import ColumnTestChoice, column_test_names
 from .diff_view import LineageDiffPopup
 from .editing import DraftTextArea
 from .lineage_canvas import LineageCanvas
@@ -236,8 +238,11 @@ class LineageActions(ModalScreen[str | None]):
     """
 
     def __init__(self, graph: LineageGraph, key: str, *, items: tuple[GraphActionItem, ...],
-                 anchor: tuple[int, int] | None = None) -> None:
+                 anchor: tuple[int, int] | None = None, column: str = '') -> None:
         super().__init__(classes='anchored' if anchor is not None else None)
+        self._graph = graph
+        self._column = column
+        self.column_tests: dict[str, ColumnTestChoice] = {}
         self._node = graph.node(key)
         self._items = items
         self._groups = {item.id: item for item in items if item.children}
@@ -246,10 +251,33 @@ class LineageActions(ModalScreen[str | None]):
         self._root_height = 0
 
     def compose(self) -> ComposeResult:
-        yield OptionList(id='lineage-node-actions', markup=False)
+        yield OptionList(id='lineage-column-actions' if self._column else 'lineage-node-actions', markup=False)
 
     def on_mount(self) -> None:
         self._show_page(None)
+        if self._column and self._items[0].enabled:
+            self.run_worker(self._load_column_tests())
+
+    async def _load_column_tests(self) -> None:
+        ide = cast('DataPugApp', self.app)
+        home = ide._dbt_home
+        if ide.lineage.graph is not self._graph or not ide.lineage.current or graph_project_error(ide, home):
+            self.dismiss(None)
+            return
+        tests = await asyncio.to_thread(discover_generic_tests, home, ide._dbt_project_drafts(home))
+        if not self.is_mounted or ide.screen is not self:
+            return
+        if ide.lineage.graph is not self._graph or not ide.lineage.current or home != ide._dbt_home:
+            self.dismiss(None)
+            return
+        self.column_tests = {f'test:{name}': ColumnTestChoice(name, tests, self._graph.index)
+                             for name in column_test_names(tests)}
+        children = tuple(GraphActionItem(key, f'{choice.name}…' if choice.needs_input else f'Add {choice.name}')
+                         for key, choice in self.column_tests.items())
+        group = replace(self._items[0], children=children)
+        self._groups[group.id] = group
+        if self._group is not None:
+            self._show_page(group)
 
     def _show_page(self, group: GraphActionItem | None) -> None:
         menu = self.query_one(OptionList)
@@ -263,10 +291,16 @@ class LineageActions(ModalScreen[str | None]):
             choices.append(Option(label, id=item.id, disabled=not item.enabled))
         menu.set_options(choices)
         name = self._node.display_name
+        if self._column:
+            name += f'.{self._column}'
         menu.border_title = Content(f'{group.label} · {name}' if group else name)
-        menu.border_subtitle = Content('Esc / ← Back' if group else layer_badge(self._node.layer))
+        if self._column:
+            subtitle = 'Add writes YAML · … details' if group else 'Esc Close'
+        else:
+            subtitle = 'Esc / ← Back' if group else layer_badge(self._node.layer)
+        menu.border_subtitle = Content(subtitle)
         self._place_menu()
-        if previous is not None:
+        if previous is not None and group is None:
             menu.highlighted = menu.get_option_index(previous.id)
         else:
             menu.action_first()
@@ -282,11 +316,11 @@ class LineageActions(ModalScreen[str | None]):
         menu = self.query_one(OptionList)
         ax, ay = self._anchor
         size = self.app.size
-        width = min(44, size.width)
+        width = min(32 if self._column and not self._group else 44, size.width)
         gutter = menu.styles.gutter
         wanted = menu.get_content_height(size, size, max(1, width - gutter.width)) + gutter.height
         min_top = 6 if size.height >= 24 else 0
-        height = min(wanted, 24, size.height - min_top)
+        height = min(wanted, 14 if self._column else 24, size.height - min_top)
         # Keep the submenu at its parent's origin even when opening above the card.
         if self._group is None:
             self._root_height = height
@@ -318,7 +352,7 @@ class LineageActions(ModalScreen[str | None]):
 
     def action_open_group(self) -> None:
         option = self.query_one(OptionList).highlighted_option
-        if option and option.id in self._groups:
+        if option and not option.disabled and option.id in self._groups:
             self._show_page(self._groups[option.id])
 
     def action_cancel(self) -> None:
@@ -566,7 +600,7 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
             runtime = self.ide.session.dbt_runtime_path
             scope, run = await resolve_execution_scope_via_dbt_ls(
                 self.home, settings, spec, self.graph,
-                verb=verb, runtime_path=runtime,
+                verb=verb, runtime_path=runtime, bind_login=self.ide.session.with_dbt_password,
                 changed_keys=self.changed_keys, failed_keys=self.failed_keys,
             )
             if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
@@ -712,7 +746,7 @@ class LineageWorkspace:
 
     def context(self) -> tuple | None:
         ide = self.ide
-        if not ide.session.dbt_enabled or ide.function_mode:
+        if not ide.session.dbt_enabled or ide.function_mode or ide._workspace_key != ide.session.source_key():
             return None
         home = ide._dbt_home
         return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home),
@@ -727,7 +761,8 @@ class LineageWorkspace:
     @property
     def current(self) -> bool:
         authoring = self.ide.dbt_authoring
-        if self.graph is None or self._context != self.context() or self.graph is not authoring._feedback.graph:
+        if (self.graph is None or self._context is None or self._context != self.context()
+                or self.graph is not authoring._feedback.graph):
             return False
         published, current = authoring._published, authoring._site()
         # A focus-only neighborhood request does not invalidate cached navigation.
@@ -775,9 +810,8 @@ class LineageWorkspace:
         self.graph = None
         self.trace = None
         self.selected = None
-        self.root = self.requested_focus = ''
-        self.is_open = self.visible = self.split = self.graph_edit = False
-        self.graph_edit_key = self.graph_show_key = ''
+        self.root = ''
+        self.deactivate(close=True)
         self.impact_report = None
         self.canvas.set_impact_report(None)
         self.canvas.clear()
@@ -901,7 +935,7 @@ class LineageWorkspace:
 
     def open_graph(self, key: str = '') -> None:
         ide = self.ide
-        if not ide.session.dbt_enabled or ide.function_mode or ide._modal_open() or not ide._finish_yaml_edit():
+        if ide._closing or ide._modal_open() or self.context() is None or not ide._finish_yaml_edit():
             return
         self.sync()
         if key:
@@ -920,23 +954,33 @@ class LineageWorkspace:
         ide._sync_layout()
         if self.graph:
             self._display_graph(self.graph, key or self.canvas.focused_key or self.root)
-        ide.call_after_refresh(self.canvas.focus_view)
+        ide.call_after_refresh(self._focus_graph, self._context)
         ide.dbt_authoring.request()
         ide.diff_controller.request_lineage_impact(immediate=True)
 
+    def _focus_graph(self, context: tuple | None) -> None:
+        # Check the current tab, not is_on_screen (the previous frame during a layout pass).
+        ide = self.ide
+        if (self.visible and not self.editor_visible and not ide._closing and not ide._modal_open()
+                and context == self._context == self.context() and not self.code_popup.display
+                and not self.diff_popup.display):
+            ide.screen.set_focus(self.canvas.view)
+
+    def deactivate(self, *, close: bool = False) -> None:
+        """Leave the graph for a document. The next frame sync removes its overlays."""
+        self.visible = self.split = self.graph_edit = False
+        self.graph_edit_key = self.graph_show_key = ''
+        if close:
+            self.is_open = False
+            self.requested_focus = ''
+
     def show_sql(self) -> None:
         if self.visible:
-            self.visible = self.split = self.graph_edit = False
-            self.graph_edit_key = self.graph_show_key = ''
-            self.code_popup.close_popup()
-            self.diff_popup.close_popup()
+            self.deactivate()
             self.ide._sync_layout()
 
     def close(self) -> None:
-        self.is_open = self.visible = self.split = self.graph_edit = False
-        self.requested_focus = self.graph_edit_key = self.graph_show_key = ''
-        self.code_popup.close_popup()
-        self.diff_popup.close_popup()
+        self.deactivate(close=True)
         self.ide._sync_layout()
         self.ide._focus_editor()
 
@@ -1286,22 +1330,18 @@ class LineageWorkspace:
         node = graph.node(key)
         if not node.path:
             if self.visible and node.relation and (dataset := self._match_catalog_dataset(node.relation, graph.index.dialect)):
-                self.show_sql()
                 if self.ide.reveal_catalog_relation(dataset):
+                    self.show_sql()
                     self.ide._set_status(f'Opened catalog table {dataset}')
                     return
             self.ide._set_status('No authored file for this catalog or package resource.')
             return
-        home, workspace = self.ide._dbt_home, self.ide._workspace_key
-        self.show_sql()
-        self.ide.open_dbt_file(home, node.path, row=node.row)
-        link = self.ide._dbt_file
-        if split and link and (link['project_dir'], link['path'], self.ide._workspace_key) == (home, node.path, workspace):
+        if not self.ide.open_dbt_file(self.ide._dbt_home, node.path, row=node.row):
+            return
+        if split:
             self.is_open = self.visible = self.split = True
-            self.graph_edit = False
             self.ide._sync_layout()
             self.canvas.set_graph(graph, focus=key)
-            self.ide.editor.focus()
 
     def edit_node(self, key: str) -> None:
         """Spawn the full query editor floating inside the Lineage graph."""
@@ -1313,14 +1353,11 @@ class LineageWorkspace:
         if not node.path:
             self.ide._set_status('No authored file to edit for this catalog or package resource.')
             return
-        home, workspace = self.ide._dbt_home, self.ide._workspace_key
+        if not self.ide.open_dbt_file(self.ide._dbt_home, node.path, row=node.row, keep_lineage=True, focus_editor=False):
+            return
         self.code_popup.close_popup()
         self.diff_popup.close_popup()
         self.graph_show_key = ''
-        self.ide.open_dbt_file(home, node.path, row=node.row, keep_lineage=True, focus_editor=False)
-        link = self.ide._dbt_file
-        if not link or (link['project_dir'], link['path'], self.ide._workspace_key) != (home, node.path, workspace):
-            return
         self.is_open = self.visible = self.graph_edit = True
         self.split = False
         self.graph_edit_key = key
@@ -1330,7 +1367,7 @@ class LineageWorkspace:
         heading.tooltip = Content(title)
         self.ide._sync_layout()
         self._place_floating(self.ide.query_one('#editor-window'), reset=True)
-        self.ide.focus_raw_editor()
+        self.ide.focus_raw_editor(keep_lineage=True)
         self.ide.diff_controller.sync_editor()
         self.ide.diff_controller.schedule_draft_refresh(immediate=True)
         self.ide._set_status(f'Editing {node.path} in Lineage')
@@ -1436,7 +1473,7 @@ class LineageWorkspace:
             prompt = f'[Context: {node.full_name}]\n{prompt}'
         self.ide.ai_panel.start_new_prompt(prompt)
 
-    def menu(self, key: str, *, anchor: tuple[int, int] | None = None) -> None:
+    def menu(self, key: str, *, anchor: tuple[int, int] | None = None, column: str = '') -> None:
         if not self.current or self.ide._modal_open():
             return
         graph, context = self.graph, self._context
@@ -1444,18 +1481,30 @@ class LineageWorkspace:
         target = build_graph_action_target(self.ide, self, key)
         if target is None:
             return
-        items = available_graph_actions(self.ide, graph, target)
+        if column:
+            if (not self.visible or not self.project_action_allowed() or target.node.kind != 'model'
+                    or not target.node.path or key not in self.canvas.effective_expanded
+                    or not any(c.name == column for c in target.node.columns)):
+                return
+            target = replace(target, column=column)
+            busy = self.ide.session.busy or ('dbt run in progress' if self.ide.runs.busy else '')
+            loading = GraphActionItem('loading', 'Loading tests…', 'please wait')
+            items = (GraphActionItem('add-column-test', 'Add Test…', busy, children=(loading,)),)
+        else:
+            items = available_graph_actions(self.ide, graph, target)
+        menu = LineageActions(graph, key, anchor=anchor, items=items, column=column)
 
         def selected(action: str | None) -> None:
             if action is None and self.visible and self._context == context:
                 self.canvas.focus_view()
             elif action and self.graph is graph and self._context == context and self.current:
-                dispatch_graph_action(self.ide, self, target, action)
+                if column:
+                    if self.visible and (choice := menu.column_tests.get(action)) is not None:
+                        dispatch_graph_action(self.ide, self, target, 'add-column-test', choice=choice)
+                else:
+                    dispatch_graph_action(self.ide, self, target, action)
 
-        self.ide.push_screen(
-            LineageActions(graph, key, anchor=anchor, items=items),
-            selected,
-        )
+        self.ide.push_screen(menu, selected)
 
     def reference(self, key: str) -> str:
         assert self.graph is not None
@@ -1651,7 +1700,6 @@ class LineageWorkspace:
         except (DbtError, OSError) as exc:
             ide._set_status(str(exc) if isinstance(exc, DbtError) else 'Cannot read this project relation mapping.')
             return
-        self.show_sql()
         ide._flush_workspace()
         ide._load_document(sql)
 

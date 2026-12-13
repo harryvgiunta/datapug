@@ -43,7 +43,6 @@ from .dbt import DbtDialog, DbtDiffScreen
 
 
 _KINDS = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed", "C": "copied", "T": "type changed"}
-_CONFLICTS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 
 def _display(path: str) -> str:
@@ -58,7 +57,7 @@ def _change_label(change: GitChange) -> str:
         path = f"{_display(change.original)} → {path}"
     if xy == "??":
         state = "Untracked"
-    elif xy in _CONFLICTS:
+    elif change.conflict:
         state = f"Conflict ({xy})"
     else:
         state = " · ".join(f"{side}: {_KINDS.get(code, code)}" for side, code in zip(("Staged", "Working tree"), xy)
@@ -228,7 +227,8 @@ class GitStatusScreen(DbtDialog):
             yield changes
             with Horizontal(id="git-stage-row"):
                 yield Button("Stage", id="git-stage", compact=True)
-                yield Button("Stage All", id="git-stage-all", compact=True)
+                yield Button("Stage All", id="git-stage-all", compact=True,
+                             tooltip="Add saved project changes only; skip private and outside-project files")
                 yield Button("Unstage", id="git-unstage", compact=True)
                 yield Button("Unstage All", id="git-unstage-all", compact=True)
                 yield Button("Discard…", id="git-discard", variant="warning", compact=True)
@@ -315,13 +315,15 @@ class GitStatusScreen(DbtDialog):
         status = self.status
         busy = self._busy
         unavailable = busy or status is None
-        staged_count = sum(1 for c in (status.changes if status else ()) if c.xy != "??" and c.xy[0] != " ")
-        unstaged_count = sum(1 for c in (status.changes if status else ()) if c.xy == "??" or c.xy[1] != " ")
+        changes = status.changes if status else ()
+        staged_count = sum(c.staged for c in changes)
+        conflicts = any(c.conflict for c in changes)
+        can_stage_all = status and not conflicts and any(c.unstaged and status.project_file(c) for c in changes)
         selected = self._selected_change()
         can_discard = bool(
             selected is not None
             and selected.xy != "??"
-            and selected.xy not in _CONFLICTS
+            and not selected.conflict
             and len(selected.xy) == 2
             and selected.xy[1] != " "
         )
@@ -335,13 +337,13 @@ class GitStatusScreen(DbtDialog):
             ("#git-fetch", unavailable or not has_remote),
             ("#git-pull", unavailable or not has_upstream or not (status and status.ref)),
             ("#git-push", unavailable or not has_remote or not (status and status.ref)),
-            ("#git-stage", unavailable or not (status and status.changes)),
-            ("#git-stage-all", unavailable or not unstaged_count),
-            ("#git-unstage", unavailable or not staged_count),
-            ("#git-unstage-all", unavailable or not staged_count),
+            ("#git-stage", unavailable or not selected or not selected.unstaged or selected.conflict),
+            ("#git-stage-all", unavailable or not can_stage_all),
+            ("#git-unstage", unavailable or not selected or not selected.staged),
+            ("#git-unstage-all", unavailable or not staged_count or conflicts),
             ("#git-discard", unavailable or not can_discard),
             ("#git-staged-diff", unavailable or not staged_count),
-            ("#git-commit", unavailable or not staged_count),
+            ("#git-commit", unavailable or not staged_count or conflicts),
             ("#git-pr-create", unavailable or not self._host_kind or not (status and status.ref)),
             ("#git-pr-checks", unavailable or not self._host_kind or not (status and status.ref)),
             ("#git-terminal", busy or self._open_terminal is None),
@@ -387,8 +389,8 @@ class GitStatusScreen(DbtDialog):
             self.query_one("#git-meta", Static).update("")
         else:
             n = len(status.changes)
-            staged = sum(1 for c in status.changes if c.xy != "??" and c.xy[0] != " ")
-            conflicts = sum(1 for c in status.changes if c.xy in _CONFLICTS)
+            staged = sum(c.staged for c in status.changes)
+            conflicts = sum(c.conflict for c in status.changes)
             if conflicts:
                 state = f"Conflicts · {conflicts} unmerged path{'s' if conflicts != 1 else ''}"
                 if not self._suggested_terminal_cmd:
@@ -499,7 +501,7 @@ class GitStatusScreen(DbtDialog):
             self._remote_urls = remote_urls
             self._host_kind = host_kind
             self._show_status(status)
-            if not notice and status is not None and any(c.xy in _CONFLICTS for c in status.changes):
+            if not notice and status is not None and any(c.conflict for c in status.changes):
                 notice = "Merge conflicts detected. Click Terminal… (`git status`) to resolve and complete the merge."
             self._message(notice)
             self._publish(status, error)
@@ -562,7 +564,7 @@ class GitStatusScreen(DbtDialog):
             if self._active():
                 await self._reload(result.message, trigger_reconcile=result.ok)
 
-        self._start("Staging all changes…", do_stage_all)
+        self._start("Staging saved project changes…", do_stage_all)
 
     @on(Button.Pressed, "#git-unstage")
     def action_unstage_selected(self) -> None:
@@ -837,6 +839,9 @@ class GitStatusButton(Button):
         self._target: tuple[str, str] | None = None
         self._snapshot: tuple[GitStatus | None, str] = (None, "")
         self._reading = self._pending = False
+        self.operation_busy = False
+        self.status_ready = False
+        self._refreshed = asyncio.Event()
 
     def on_mount(self) -> None:
         self.set_interval(15, self.request_status)
@@ -849,13 +854,23 @@ class GitStatusButton(Button):
             self._publish(None, "", project_switch=True)
             self.request_status()
 
+    def snapshot_for(self, home: str, workspace: str) -> tuple[GitStatus | None, str]:
+        return self._snapshot if self._target == (home, workspace) else (None, "")
+
     def request_status(self) -> None:
         if self._target is None or not self.is_mounted:
             return
         self._pending = True
+        self._refreshed.clear()
         if not self._reading:
             self._reading = True
             self.run_worker(self._read_status())
+
+    async def refresh_after_operation(self, target: tuple[str, str]) -> None:
+        """Keep actions disabled until the shared status reader has caught up."""
+        if self.is_mounted and target == self._target:
+            self.request_status()
+            await self._refreshed.wait()
 
     async def _read_status(self) -> None:
         try:
@@ -874,15 +889,18 @@ class GitStatusButton(Button):
                     self._publish(status, error)
         finally:
             self._reading = False
+            self._refreshed.set()
 
     def _publish(self, status: GitStatus | None, error: str, *, project_switch: bool = False) -> None:
-        previous, _ = self._snapshot
+        previous, previous_error = self._snapshot
+        first_read = not self.status_ready and not project_switch
+        self.status_ready = not project_switch
         if ((previous.root, previous.worktree_id, previous.head) if previous else None) != (
             (status.root, status.worktree_id, status.head) if status else None
         ):
             self.post_message(self.HeadChanged(initial=(previous is None or project_switch)))
         self._snapshot = status, error
-        if status != previous:
+        if first_read or status != previous or error != previous_error:
             self.post_message(self.SnapshotChanged())
         self.display = status is not None or bool(error)
         dirty = bool(status and status.changes)
@@ -907,6 +925,9 @@ class GitStatusButton(Button):
         open_terminal: Callable[[Path, str], None] | None = None,
         unsaved_drafts: Callable[[], tuple[str, ...]] | None = None,
     ) -> None:
+        if self.operation_busy:
+            self.notify("Wait for the current Git operation to finish.", title="Git")
+            return
         target = self._target
         status, error = self._snapshot
         if target is None:
