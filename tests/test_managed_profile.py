@@ -3,20 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import stat
+from dataclasses import replace
 
 import pytest
 import yaml
-from textual.widgets import Input, Select, Static
+from textual.widgets import Button, Input, Select, Static
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_profiles import DbtTargetSettings, postgres_connection, postgres_password_hint
+from datapug.dbt_run import prepare_dbt_run
 from datapug.engine import DataSource
 from datapug.managed_profile import ManagedProfile, PostgresConnection
 from datapug.source_keys import profile_key
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DBTScreen
+from datapug.tui.dbt import DBTScreen, DbtRunScreen
 from datapug.tui.session import Session
 
 
@@ -230,6 +233,110 @@ def test_project_home_review_cancel_and_save_uses_public_fields_only(tmp_path, c
             assert not (home.root / "profiles.yml").exists()
 
     asyncio.run(scenario())
+
+
+def test_debug_uses_only_approved_paired_login_for_missing_variable(tmp_path, monkeypatch):
+    home = project(tmp_path, profile="yoolo")
+    (home.root / "dbt_project.yml").write_text(
+        "name: yoolo\nversion: 1.0.0\nconfig-version: 2\nprofile: yoolo\nmodel-paths: [models]\n"
+        "test-paths: [tests]\nclean-targets: [target, dbt_packages]\nmodels:\n  yoolo:\n    marts:\n      +materialized: table\n"
+    )
+    (home.root / "models/report.sql").write_text("select 1 as id\n")
+    variable, secret = "DBT_ENV_SECRET_PG_DEV_PASSWORD", "paired-only-%+$-private"
+    monkeypatch.delenv(variable, raising=False)
+    for key in tuple(os.environ):
+        if key.startswith("PG"):
+            monkeypatch.delenv(key)
+
+    async def scenario(port):
+        connection = native(host="127.0.0.1", port=str(port), user="datapug", database="yolo_auto", sslmode="disable")
+        key = profile_key(connection)
+        source = DataSource(key, "Dev", "", "disconnected", "postgres", connection_key=key, workspace_key=key)
+        session = Session({key: source}, data_dir=tmp_path / "state")
+        app = DataPugApp(session)
+        async with app.run_test(size=(130, 46)) as pilot:
+            await pilot.pause()
+            session.remember_postgres({**connection, "password": secret})
+            assert app.set_dbt_enabled(True)
+            form = DBTScreen(app)
+            app.push_screen(form)
+            await pilot.pause()
+            form.query_one("#dbt-project-dir", Input).value = str(home.root)
+            assert await pilot.click("#dbt-manage-profile")
+            await pilot.pause()
+            assert await pilot.click("#dbt-managed-debug")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert isinstance(app.screen, DbtRunScreen)
+            assert variable in str(app.screen.query_one("#dbt-message", Static).content)
+            assert not app.screen.query("#dbt-run-vars")
+            await pilot.press("ctrl+shift+enter", "escape")
+            assert app.screen is form
+            assert variable in str(form.query_one("#dbt-profile-targets", Static).content)
+            await pilot.press("escape")
+            settings = session.dbt_target_settings(str(home.root))
+            run = prepare_dbt_run(str(home.root), "", "", settings, "debug")
+            assert run.target and run.target.schema == "dbt_dev"
+            assert variable not in session.with_dbt_password(run)._env()
+            assert not run.log_dir.exists()
+            # Without a native grant, Core's generic "None is not of type string"
+            # must identify the missing variable, not ask the user to edit the project.
+            missing = await run.execute()
+            assert missing.exit_code != 0 and variable in missing.message, missing.message
+            await app.workers.wait_for_complete()
+            app.action_dbt_debug()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            screen = app.screen
+            assert isinstance(screen, DbtRunScreen)
+            receipt = str(screen.query_one("#dbt-run-target", Static).content)
+            assert receipt.count("yoolo / dev") == 1 and str(run.target.profiles_dir / "profiles.yml") in receipt
+            assert variable in str(screen.query_one("#dbt-message", Static).content)
+            assert await pilot.click("#dbt-run-start")
+            async with asyncio.timeout(40):
+                while str(screen.query_one("#dbt-run-dismiss", Button).label) != "Close":
+                    await pilot.pause()
+            # Real Core must get past profile validation to the closed loopback port.
+            message = str(screen.query_one("#dbt-message", Static).content)
+            assert "database" in message and "profiles.yml" not in message and "node(s)" not in message, message
+            assert not screen.query_one("#dbt-run-fix-all").display and not screen.query_one("#dbt-investigate").display
+            assert secret not in repr(screen._selection) and secret not in receipt + message
+            await pilot.press("escape")
+            plan = prepare_dbt_run(str(home.root), "", "", settings, "build", select="report")
+            approved = session.with_dbt_password(plan)
+            assert approved._env()[variable] == secret and variable not in os.environ
+            assert await approved.list_nodes() == (("model.yoolo.report",), 1)
+            assert secret not in repr(approved) + approved.selection_command() + session.storage_path.read_text()
+            assert secret not in (run.target.profiles_dir / "profiles.yml").read_text()
+            assert secret not in (run.log_dir / "dbt.log").read_text(encoding="utf-8")
+            monkeypatch.setenv(variable, "shell-wins")
+            assert approved._env()[variable] == "shell-wins"
+            monkeypatch.delenv(variable)
+            changed = replace(run, runtime=replace(run.runtime, argv=("another-dbt",)))
+            assert variable not in session.with_dbt_password(changed)._env()
+            with monkeypatch.context() as patch:
+                patch.setenv("PGHOSTADDR", "127.0.0.2")
+                with pytest.raises(DbtError, match="changed"):
+                    approved._env()
+            with monkeypatch.context() as patch:
+                patch.setitem(session.postgres_profiles[0], "credentials_missing", True)
+                with pytest.raises(DbtError, match="changed"):
+                    approved._env()
+            session.workspace["protected_dbt_outputs"][run.target.protection_key] = True
+            with pytest.raises(DbtError, match="PROTECTED"):
+                approved._env()
+            del session.workspace["protected_dbt_outputs"][run.target.protection_key]
+            path = run.target.profiles_dir / "profiles.yml"
+            original = path.read_bytes()
+            path.write_bytes(original + b"# edited\n")
+            with pytest.raises(DbtError, match="changed"):
+                approved._env()
+            assert not session.can_share_dbt_password(prepare_dbt_run(str(home.root), "", "", settings, "debug"))
+
+    # Reserve a local port without listening. Never test against a user's database.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        asyncio.run(scenario(reserved.getsockname()[1]))
 
 
 def test_saved_home_restores_shared_fields_but_never_inherits_target(tmp_path, parquet_source, monkeypatch):

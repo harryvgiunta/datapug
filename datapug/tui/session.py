@@ -8,6 +8,7 @@ transport lives in `datapug.ai`, while database networking stays in the engine.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections import OrderedDict
@@ -38,7 +39,9 @@ from datapug.cte_selection import rendered_cte_query
 from datapug.dbt import DbtError, DbtProject, has_query_jinja
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_preferences import DbtPreferences
-from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
+from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, postgres_connection
+from datapug.dbt_run import DbtRun, DbtRuntime
+from datapug.managed_profile import ManagedProfile, PostgresConnection
 
 from datapug.engine import (
     DataSource, EngineError, add_d1_source, add_parquet_source, add_postgres_source,
@@ -510,6 +513,7 @@ class Session:
         self.workspace = deepcopy(self._workspace.document)
         # Canonicalize legacy paths lazily, never on startup or on every editor event.
         self._dbt_roots: dict[str, str] = {p["home"]: p["home"] for p in self.workspace["dbt_projects"].values()}
+        self._dbt_password_grants: dict[str, tuple[str, Path, str, DbtTarget, DbtRuntime]] = {}
         empty = _empty_selection(self.workspace["source_workspaces"].get(self.workspace["source"], {}))
         if not empty:
             if self.workspace["document"] is None:
@@ -776,6 +780,65 @@ class Session:
         if target and target.protection_key in self.workspace["protected_dbt_outputs"]:
             raise DbtError(f"PROTECTED dbt target {target.name!r}: command blocked. "
                            "Project macros and hooks cannot be guaranteed read-only. Choose an unprotected target.")
+
+    def _paired_dbt_login(self, run: DbtRun) -> dict | None:
+        """Only a private, unchanged output paired with this exact native login is eligible."""
+        target, key = run.target, self.source_key()
+        if (not self.dbt_enabled or not target or not target.missing_password_env
+                or self.dbt_link(str(run.root), target.protection_key) != key):
+            return None
+        saved = next((p for p in self.postgres_profiles if profile_key(p) == key), None)
+        if saved is None or saved.get("credentials_missing"):
+            return None
+        try:
+            profile = ManagedProfile.review(DbtFiles(run.root), self.storage_path)
+            if (profile.path.parent != target.profiles_dir or profile.name != target.profile
+                    or profile.revision != target.profile_revision or profile.project_revision != run.project_revision):
+                return None
+            # The build schema may differ. Server, database, login and TLS must not.
+            route = postgres_connection(target, os.environ)
+            expected = PostgresConnection.from_template({"kind": "postgres-live", **route})
+            if expected != PostgresConnection.from_template({"kind": "postgres-live", **saved}):
+                return None
+            if (self.source.kind == "postgres-live" and
+                    expected != PostgresConnection.from_template({"kind": "postgres-live", **self.source.postgres})):
+                return None
+        except (DbtError, OSError):
+            return None
+        return saved
+
+    def dbt_password_granted(self, root: Path, revision: str, target: DbtTarget, runtime: DbtRuntime) -> bool:
+        return self._dbt_password_grants.get(target.protection_key) == (self.source_key(), root, revision, target, runtime)
+
+    def can_share_dbt_password(self, run: DbtRun) -> bool:
+        return run.verb == "debug" and self._paired_dbt_login(run) is not None
+
+    def approve_dbt_password(self, run: DbtRun) -> None:
+        """Remember consent, not a password. Never inherit consent from the workspace pairing alone."""
+        self.check_dbt_dispatch(run.target)
+        if not run.target or not self.can_share_dbt_password(run):
+            raise DbtError("The paired PostgreSQL login or profile changed. Reopen dbt debug.")
+        self._dbt_password_grants[run.target.protection_key] = (
+            self.source_key(), run.root, run.project_revision, run.target, run.runtime,
+        )
+
+    def _dbt_password(self, run: DbtRun) -> str:
+        self.check_dbt_dispatch(run.target)
+        if (run.target and self.dbt_password_granted(run.root, run.project_revision, run.target, run.runtime)
+                and (saved := self._paired_dbt_login(run)) is not None):
+            return saved["password"]
+        raise DbtError("The paired PostgreSQL login or profile changed. Reopen dbt debug.")
+
+    def with_dbt_password(self, run: DbtRun) -> DbtRun:
+        """Bind only an approved interactive dbt command, never a shell, task, or chat request."""
+        target = run.target
+        if target and target.missing_password_env and not run.dispatch_guard:
+            if self.dbt_password_granted(run.root, run.project_revision, target, run.runtime):
+                return replace(run, password_provider=self._dbt_password)
+            if run.verb != "debug" and self.dbt_link(str(run.root), target.protection_key) == self.source_key():
+                raise DbtError(f"{target.password_env} is not set. Run dbt debug to review the connection password "
+                               "or set the variable before starting DataPug.")
+        return run
 
     def project_postgres_choices(self) -> dict[str, tuple[str, str]]:
         choices = {}

@@ -283,6 +283,7 @@ class DbtRun:
     macro_name: str = ""
     macro_args: str = field(default="", repr=False)
     selector_revision: str | None = field(default=None, repr=False)
+    password_provider: Callable[[DbtRun], str] | None = field(default=None, repr=False, compare=False)
 
     def with_review_inputs(self) -> DbtRun:
         """Bind a selection to the saved project, including additions and selector definitions."""
@@ -437,6 +438,8 @@ class DbtRun:
                      directory / "Library" / "usr" / "bin", directory) if os.name == "nt" else (directory / "bin",))
             path = env.get("PATH", os.defpath)
             env["PATH"] = os.pathsep.join((*map(str, bins), path))
+        if self.password_provider and self.target and (name := self.target.missing_password_env):
+            env[name] = self.password_provider(self)
         return env
 
     async def execute(self, progress: Callable[[str], None] | None = None, *,
@@ -472,6 +475,10 @@ class DbtRun:
             code = await _execute(self, self.args, events)
             message = (events.failure() if code else "dbt debug passed; the target connection works."
                        if events.debug_passed and not events.conflict else "dbt returned no verified connection check.")
+            if (code and not events.conflict and _SETUP_PROFILE in events.issues and not self.password_provider
+                    and self.target and (name := self.target.missing_password_env)):
+                message = (f"PostgreSQL password variable {name} is not set. Set it before starting DataPug "
+                           "or run dbt debug from the paired PostgreSQL workspace to use its saved login.")
             return DbtRunResult(code, message=message)
 
         if self._needs_graph:
@@ -1433,8 +1440,7 @@ def _check_execution_project(run: DbtRun) -> None:
         if project.config_revision != run.project_revision or _deps_directory(project) != run.artifact_dir:
             raise DbtError("Package installation settings changed. Reopen dbt deps to review the destination.")
         _check_output_files(run.log_dir / "dbt.log")
-    if (run.verb in {*_LIST_TYPES, "show", "compile", "parse"} or run.model_scope != "run"
-            or run.singular_test or run.project_inputs):
+    else:
         _check_state_inputs(run)
         if project.config_revision != run.project_revision:
             raise DbtError("dbt_project.yml changed before launch. Reopen dbt Run and review its target.")
@@ -1455,7 +1461,7 @@ async def _execute(run: DbtRun, args: tuple[str, ...], events: _Events) -> int:
     if run.dispatch_guard:
         run.dispatch_guard()
     await asyncio.to_thread(_check_execution_project, run)
-    env = run._env()
+    env = await asyncio.to_thread(run._env) if run.password_provider else run._env()
     if run.target is not None and events.verb in {"run", "build", "test", "compile"}:
         events.route = await asyncio.to_thread(postgres_route, run.target, env)
     if run.dispatch_guard:

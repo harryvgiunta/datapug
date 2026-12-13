@@ -156,6 +156,12 @@ class DbtTarget:
     database: str
     profile_revision: bytes = field(repr=False)
     schema: str = ""
+    password_env: str = field(default="", repr=False)
+
+    @property
+    def missing_password_env(self) -> str:
+        # An explicitly empty password can be intentional (e.g. local peer auth).
+        return self.password_env if self.password_env and self.password_env not in os.environ else ""
 
     @property
     def destination(self) -> str:
@@ -439,6 +445,7 @@ class _Output:
     port: str
     database: str
     schema: str
+    password_env: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -471,7 +478,8 @@ class DbtProfile:
         if not _TARGET_NAME.fullmatch(name) or name.endswith(".") or ntpath.isreserved(name):
             raise DbtError(f"Target {name!r} cannot be used as a local artifact directory name.")
         output = self.outputs[name]
-        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision, output.schema)
+        return DbtTarget(self.name, self.directory, name, output.adapter, output.database, self.revision,
+                         output.schema, output.password_env)
 
     def suggest(self, source: Mapping) -> str:
         matches = [name for name, output in self.outputs.items()
@@ -538,7 +546,12 @@ class DbtTargetSettings:
             database = value.get("dbname", value.get("database"))
             port = value.get("port", 5432)
             schema = value.get("schema")
+            password_env = ""
             if adapter == "postgres":
+                password = value.get("password", value.get("pass"))
+                parsed = _parse_env_var(password) if isinstance(password, str) else None
+                # Keep only the required variable name, never a literal password or fallback.
+                password_env = parsed[0] if parsed and parsed[1] is None else ""
                 host = _public_text(value, "host", host)
                 database = _public_text(value, "dbname", database)
                 schema = _public_text(value, "schema", schema)
@@ -547,7 +560,7 @@ class DbtTargetSettings:
             outputs[key] = _Output(adapter if _literal(adapter) else "", host if _literal(host) else "",
                                    str(port) if type(port) is int or isinstance(port, str) and port.isdecimal() else "",
                                    database if _literal(database) and database.isprintable() else "",
-                                   schema if _literal(schema) and schema.isprintable() else "")
+                                   schema if _literal(schema) and schema.isprintable() else "", password_env)
         if not outputs:
             raise DbtError(f"Profile {name!r} has no valid outputs in profiles.yml.")
         default = profile.get("target", "default")

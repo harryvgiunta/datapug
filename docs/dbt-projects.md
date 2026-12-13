@@ -40,7 +40,9 @@ Set credentials and routing variables **before starting DataPug**, or use your p
 
 ### Create a profile from PostgreSQL
 
-Choose **Settings → Workspace Settings → Create dbt profile / add output…** (or open **Project Home** and click **Create profile / add output from this PostgreSQL connection…**) on a PostgreSQL workspace. Review the target, build schema, threads and **name** of the password environment variable. Set that variable privately before starting DataPug. The OS keyring password is never exported. The build schema can differ from your native SQL schema.
+Choose **Settings → Workspace Settings → Create dbt profile / add output…** (or open **Project Home** and click **Create profile / add output from this PostgreSQL connection…**) on a PostgreSQL workspace. Review the target, build schema, threads and password variable **name**, then choose **Save & debug…**. The build schema can differ from your native SQL schema. **Save only** skips the connection check.
+
+If the variable isn't set, **Use connection password & run** lets dbt use the paired PostgreSQL login for this session. For an existing DataPug profile, run `\dbt-debug` in the paired SQL workspace. Only approve if you trust the project and runtime: dbt receives the password in its own process environment. Approval is for that workspace, project, runtime and unchanged target only. It doesn't change your shell, write the password to YAML, or apply to terminal commands or AI requests. To use a different password or run standalone dbt, set the variable privately before launch. An existing environment variable takes precedence.
 
 DataPug creates a standard `profiles.yml` under its private data directory, outside the project. It shows the exact path before saving. For standalone dbt, use `--profiles-dir` with the containing directory. Adding another output keeps the first default. DataPug won't replace existing targets, modify a hand-edited profile or rewrite `~/.dbt/profiles.yml`.
 

@@ -197,7 +197,7 @@ class WorkspaceRuns:
                     del self._actions[next(iter(self._actions))]
                 if self._here(record):
                     app.runs_panel.show_runs(self._records)
-                result = await plan.execute(message, node_progress=node_update)
+                result = await app.session.with_dbt_password(plan).execute(message, node_progress=node_update)
                 record.invocation_id = result.invocation_id
                 if plan.target is not None and result.invocation_route is not None:
                     record.route_digest = route_fingerprint(plan.target, result.invocation_route)

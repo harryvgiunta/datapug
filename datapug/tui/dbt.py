@@ -56,7 +56,7 @@ from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route
 from datapug.dbt_references import DbtReferences
 from datapug.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from datapug.dbt_run import (
-    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult,
+    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime,
     IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
 )
 from datapug.dbt_source_edits import validate_source_path
@@ -219,6 +219,10 @@ class DbtRunChoice(Vertical):
 class DbtRunScreen(DbtDialog):
     """Run dbt on saved files, or inspect results from a previous run."""
 
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> DataPugApp: ...
+
     BINDINGS = [
         Binding("f8", "cancel", "Cancel dbt", show=False),
         Binding("ctrl+enter", "query_shortcut", show=False, priority=True),
@@ -246,8 +250,10 @@ class DbtRunScreen(DbtDialog):
                  can_rerun: bool = True, compile_reason: str = "", run_label: str = "",
                  vars_override: str = "", stale_reason: str = "", model_guard: Callable[[], bool] | None = None,
                  investigate: Callable[[DbtRun, DbtNodeResult], None] | None = None,
-                 can_fix: bool = False) -> None:
+                 can_fix: bool = False, debug: bool = False) -> None:
         super().__init__()
+        self._debug = debug
+        self._offer_login = False
         if prepare is None and completed is None:
             raise ValueError("DbtRunScreen needs a command or a completed result.")
         self._prepare = prepare
@@ -272,10 +278,10 @@ class DbtRunScreen(DbtDialog):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dbt-dialog"):
-            yield Static("dbt command · saved project files")
+            yield Static("Check dbt connection" if self._debug else "dbt command · saved project files")
             yield Static("", id="dbt-run-target", markup=False)
             yield Static(f"Native SQL connection (separate from dbt): {self._sql_source}", markup=False)
-            if self._run_label:
+            if self._run_label and not self._debug:
                 with Vertical(classes="dbt-run-vars", id="dbt-run-inputs"):
                     yield Static("Variable overrides (--vars) · YAML mapping, e.g. {lookback_days: 7}. "
                                  "Leave blank to use project defaults. Do not enter secrets.", markup=False)
@@ -283,8 +289,8 @@ class DbtRunScreen(DbtDialog):
             yield Static("" if self._run_label else "Checking the project and workspace target…",
                          id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons", id="dbt-run-actions"):
-                if self._run_label:
-                    yield Button(self._run_label, id="dbt-run-start", variant="primary", compact=True,
+                if self._run_label or self._debug:
+                    yield Button(self._run_label or "Run dbt debug", id="dbt-run-start", variant="primary", compact=True,
                                  disabled=self._model_guard is not None, tooltip="Confirm dbt command · Ctrl+Shift+Enter")
                 yield Button("Cancel", id="dbt-run-dismiss", variant="primary", compact=True)
                 if self._approval is not None:
@@ -328,6 +334,9 @@ class DbtRunScreen(DbtDialog):
             self._reviewed = await asyncio.to_thread(self._prepare, self._vars_override)
         except (DbtError, OSError) as exc:
             self._message(str(exc) if isinstance(exc, DbtError) else "Cannot access the dbt project or profile.")
+            if self._debug:
+                self.query_one("#dbt-run-start").display = False
+                self.query_one("#dbt-run-dismiss", Button).label = "Close"
             return
         self._show_command(self._reviewed)
         if self._reviewed.singular_test:
@@ -335,12 +344,29 @@ class DbtRunScreen(DbtDialog):
                        if self._reviewed.verb == "build" else
                        "Runs only this saved test against existing models. No models are built.")
             self._message(f"{effects} Project hooks can write to the target; the test can store failures.")
-        elif self._reviewed.verb == "debug":
-            self._message("Checks your dbt profile, runtime, and target connection without building models.")
+        elif self._debug:
+            run, session = self._reviewed, self.app.session
+            text = "Checks your dbt profile, runtime, and target connection without building models."
+            if run.target and (name := run.target.missing_password_env):
+                if session.dbt_password_granted(run.root, run.project_revision, run.target, run.runtime):
+                    text += "\nUsing the paired PostgreSQL password for this session."
+                elif await asyncio.to_thread(session.can_share_dbt_password, run):
+                    self._offer_login = True
+                    start = self.query_one("#dbt-run-start", Button)
+                    start.label = "Use connection password & run"
+                    start.tooltip = "Allow this project and dbt runtime to use the paired login this session"
+                    text += (f"\n{name} is not set. Use the paired PostgreSQL password for this target this session? "
+                             "Only allow this if you trust this project and runtime. DataPug passes it to dbt commands "
+                             "without writing it to profiles.yml or changing your shell.")
+                else:
+                    text += f"\nPassword variable {name} is not set. Set it before starting DataPug."
+            self._message(text)
         else:
             self._message("This runs the model's tests on the dbt target; tests can store failures." if self._reviewed.verb == "test"
                           else "This writes model materializations and can execute project hooks on the dbt target.")
         self.query_one("#dbt-run-start", Button).disabled = False
+        if self._debug and not self._run_label and not self._offer_login:
+            self.action_submit_run()
 
     def _start(self) -> None:
         if self._prepare is not None:
@@ -353,38 +379,44 @@ class DbtRunScreen(DbtDialog):
         return
 
     @on(Button.Pressed, "#dbt-run-start")
-    def action_submit_run(self) -> None:
+    def action_submit_run(self, event: Button.Pressed | None = None) -> None:
         if self._approval is not None:
             if self._prepared is not None:
                 self._approve_compile()
             return
-        if not self._run_label or self._execution is not None or self._selection is not None:
+        if not (self._run_label or self._debug) or self._execution is not None or self._selection is not None:
+            return
+        if self._debug and self.query_one("#dbt-run-start", Button).disabled:
+            return
+        if self._offer_login and event is None:
+            # The generic Run shortcut is not consent to share a credential.
+            self.query_one("#dbt-run-start", Button).focus()
             return
         if self._model_guard is not None and (self._reviewed is None or not self._model_guard()):
             self._message("The file or dbt workspace is not ready. Reopen dbt Run to review its target.")
             return
-        editor = self.query_one("#dbt-run-vars", DraftTextArea)
-        try:
-            self._vars_override = validate_run_vars(editor.text)
-        except DbtError as exc:
-            self._message(str(exc))
-            editor.focus()
-            return
-        self.query_one("#dbt-run-inputs").display = False
+        if not self._debug:
+            editor = self.query_one("#dbt-run-vars", DraftTextArea)
+            try:
+                self._vars_override = validate_run_vars(editor.text)
+            except DbtError as exc:
+                self._message(str(exc))
+                editor.focus()
+                return
+            self.query_one("#dbt-run-inputs").display = False
         self.query_one("#dbt-run-start", Button).display = False
         self.query_one("#dbt-run-dismiss", Button).focus()
         self._start()
 
     def _show_command(self, run: DbtRun) -> None:
-        target = (f"{run.target.profile} / {run.target.name}" if run.target
-                  else "Not resolved from project profiles")
+        target = run.target.destination if run.target else "Not resolved from project profiles"
         selection = f"\nSelection: {run.selector}" if run.selector else ""
         if run.singular_test:
             selection += f"\nSaved test: {run.model_path}"
         if run.verb == "run" and run.model_path:
             selection += f"\nScope: {MODEL_RUN_SCOPES[run.model_scope]}"
-        if run.target:
-            target += f" · {run.target.destination}"
+        if run.verb == "debug" and (directory := run.target.profiles_dir if run.target else run.profiles_dir):
+            target += f"\nProfiles file: {directory / 'profiles.yml'}"
         variables = "\nPer-run variable overrides applied" if run.vars_override else ""
         artifacts = f"\nArtifacts: {run.artifact_dir}" if run.verb == "compile" else ""
         logs = "Temporary for this preview" if run.verb == "show" else str(run.log_dir / "dbt.log")
@@ -420,8 +452,10 @@ class DbtRunScreen(DbtDialog):
                 approve.display = True
                 await self._approval.wait()
                 approve.display = False
+            if self._offer_login:
+                await asyncio.to_thread(self.app.session.approve_dbt_password, run)
             self._message(self._RUNNING)
-            return self._outcome(run, await run.execute(self._progress))
+            return self._outcome(run, await self.app.session.with_dbt_password(run).execute(self._progress))
         except DbtError as exc:
             return DbtRunSelection(self._prepared, None, f"{self._FAILED} · {exc}")
         except OSError:
@@ -451,7 +485,7 @@ class DbtRunScreen(DbtDialog):
         summary = selection.message
         if result is not None:
             counts = Counter(node.status for node in result.nodes)
-            suffix = f" · {len(result.nodes)} node(s)"
+            suffix = "" if selection.run and selection.run.verb == "debug" else f" · {len(result.nodes)} node(s)"
             if counts:
                 suffix += " (" + ", ".join(f"{status}: {count}" for status, count in sorted(counts.items())) + ")"
             exit_summary = f"Exit {result.exit_code}{suffix}"
@@ -611,18 +645,27 @@ class _ManagedProfileScreen(DbtDialog):
             yield Input("dbt_dev", compact=True, id="dbt-managed-schema")
             yield Static("Threads (1–64)")
             yield Input("1", compact=True, id="dbt-managed-threads")
-            yield Static("Password environment variable NAME only. Set it to the database password in your shell "
-                         "or secret manager before starting DataPug or dbt. No keyring password is exported.")
+            yield Static("Password variable name (never enter the password here)")
             yield Input(compact=True, id="dbt-managed-env", placeholder="DBT_ENV_SECRET_…")
+            yield Static("", id="dbt-managed-auth", markup=False)
             yield Static("", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
-                yield Button("Add Output & Save" if profile.targets else "Create Profile & Save",
-                             id="dbt-managed-save", compact=True, variant="primary")
+                yield Button("Save & debug…", id="dbt-managed-debug", compact=True, variant="primary")
+                yield Button("Save only", id="dbt-managed-save", compact=True)
                 yield Button("Cancel", id="dbt-close", compact=True)
 
     def on_mount(self) -> None:
         self.watch(self.query_one("#dbt-managed-target", Input), "value", self._suggest_env)
-        self.query_one("#dbt-managed-save", Button).active_effect_duration = 0
+        self.watch(self.query_one("#dbt-managed-env", Input), "value", self._auth_hint)
+        for button in self.query(Button):
+            button.active_effect_duration = 0
+
+    def _auth_hint(self, name: str) -> None:
+        self.query_one("#dbt-managed-auth", Static).update(
+            "Set in this process. dbt will use the environment variable." if name and name in os.environ else
+            "Not set. Choose Save & debug to review using this connection’s login for this session, "
+            "or set the variable before starting DataPug. Standalone dbt needs the variable."
+        )
 
     def _suggest_env(self, previous: str, target: str) -> None:
         def variable(name: str) -> str:
@@ -633,8 +676,8 @@ class _ManagedProfileScreen(DbtDialog):
         if not field.value or field.value == variable(previous):
             field.value = variable(target)
 
-    @on(Button.Pressed, "#dbt-managed-save")
-    def _confirm(self) -> None:
+    @on(Button.Pressed, "#dbt-managed-save, #dbt-managed-debug")
+    def _confirm(self, event: Button.Pressed) -> None:
         try:
             if (self.owner._project().root != self.profile.root or self.owner._connection() != self.connection):
                 raise DbtError("Project or native connection changed. Reopen the profile review.")
@@ -650,7 +693,7 @@ class _ManagedProfileScreen(DbtDialog):
         except OSError:
             self._message("Cannot publish the private profile. Check permissions and reopen the review.")
         else:
-            self.dismiss(settings)
+            self.dismiss((settings, event.button.id == "dbt-managed-debug"))
 
 
 class DBTScreen(DbtDialog):
@@ -788,11 +831,12 @@ class DBTScreen(DbtDialog):
             return
         self.app.push_screen(_ManagedProfileScreen(self, profile, connection), self._profile_created)
 
-    def _profile_created(self, settings: DbtTargetSettings | None) -> None:
-        if settings is not None:
+    def _profile_created(self, choice: tuple[DbtTargetSettings, bool] | None) -> None:
+        if choice is not None:
+            settings, debug = choice
             self.query_one("#dbt-profiles-path", Input).value = settings.profiles_path
             self.query_one("#dbt-target-override", Input).value = settings.override
-            self._save_project(managed=True)
+            self._save_project(managed=True, debug=debug)
 
     def _selection(self) -> DbtTargetSettings:
         return DbtTargetSettings(self.query_one("#dbt-profiles-path", Input).value.strip(),
@@ -801,7 +845,7 @@ class DBTScreen(DbtDialog):
     def _runtime_path(self) -> str:
         return self.query_one("#dbt-runtime-path", Input).value.strip()
 
-    def _check_runtime(self, project: DbtFiles, target=None) -> None:
+    def _check_runtime(self, project: DbtFiles, target=None) -> DbtRuntime | None:
         status = self.query_one("#dbt-runtime-status", Static)
         override = self._runtime_path()
         try:
@@ -812,6 +856,7 @@ class DBTScreen(DbtDialog):
             status.update("Cannot inspect the dbt runtime. Check file permissions.")
         else:
             status.update(f"{'Selected' if override else 'Auto-discovered'} runtime: {runtime.label}")
+            return runtime
 
     @on(Button.Pressed, "#dbt-list-targets")
     def _check_setup(self) -> None:
@@ -857,7 +902,16 @@ class DBTScreen(DbtDialog):
         try:
             target = profile.select(settings.override)
             resolved = f"dbt target: {target.destination}\nProfiles file: {target.profiles_dir / 'profiles.yml'}"
-            self._check_runtime(project, target)
+            runtime = self._check_runtime(project, target)
+            if name := target.missing_password_env:
+                if runtime and session.dbt_password_granted(project.root, project.config_revision, target, runtime):
+                    resolved += "\nPassword: paired PostgreSQL login for this session."
+                else:
+                    resolved += f"\nPassword variable {name} is not set. "
+                    if session.dbt_link(str(project.root), target.protection_key) == self.source:
+                        resolved += "Run dbt debug to review the paired login."
+                    else:
+                        resolved += "Set it before starting DataPug."
             if target.adapter == "postgres":
                 diag = diagnose_postgres_route(target, os.environ, source=session.source)
                 if diag.route is not None and diag.matches_native is True:
@@ -912,8 +966,9 @@ class DBTScreen(DbtDialog):
             can_rerun=False,
             run_label="Run dbt debug",
             model_guard=guard,
+            debug=True,
         )
-        self.app.push_screen(screen)
+        self.app.push_screen(screen, lambda _: self._check_setup())
 
     @on(Button.Pressed, "#dbt-open")
     @on(Input.Submitted, "#dbt-project-dir")
@@ -924,7 +979,7 @@ class DBTScreen(DbtDialog):
     def _open_project(self) -> None:
         self._save_project(managed=False)
 
-    def _save_project(self, *, managed: bool) -> None:
+    def _save_project(self, *, managed: bool, debug: bool = False) -> None:
         try:
             project = self._project()
             settings = self._selection()
@@ -942,7 +997,10 @@ class DBTScreen(DbtDialog):
             reason = str(exc) if isinstance(exc, DbtError) else "Cannot access the project or profile. Check permissions."
             self._message(("Profile output created, but settings not saved. " if managed else "") + reason)
         else:
-            self.dismiss(str(project.root))
+            if debug:
+                self._run_debug()
+            else:
+                self.dismiss(str(project.root))
 
 
 class DbtNewModelScreen(DbtDialog):
@@ -1740,7 +1798,7 @@ class DbtRunOptionsForm(Vertical):
             if not self.app.runs_panel.configuring(self):
                 return
             self.guard(run)
-            nodes, total = await run.list_nodes()
+            nodes, total = await self.app.session.with_dbt_password(run).list_nodes()
             if not self.app.runs_panel.configuring(self):
                 return
             self.guard(run)

@@ -4774,7 +4774,7 @@ class DataPugApp(App):
 
     def _show_dbt_run(self, prepare: Callable[[str], DbtRun], *,
                       accept: Callable[[DbtRun, DbtRunResult], None] | None = None, compile_reason: str = "",
-                      run_label: str = "", vars_override: str = "") -> None:
+                      run_label: str = "", vars_override: str = "", debug: bool = False) -> None:
         """Explicit compile/preview/setup flow. Materializing commands belong to Runs."""
         home, workspace = self.session.dbt_project_dir, self._workspace_key
         settings = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
@@ -4845,7 +4845,8 @@ class DataPugApp(App):
         self.palette.close()
         screen = DbtRunScreen(checked, sql_source=self.session.native_destination(),
                               auto_close=accept is not None, can_rerun=False, compile_reason=compile_reason,
-                              run_label=run_label, vars_override=vars_override, can_fix=True)
+                              run_label=run_label, vars_override=vars_override, can_fix=not debug,
+                              debug=debug, model_guard=current if debug else None)
         self.push_screen(screen, closed)
 
     def _launch_dbt(self, prepare: Callable[[str], DbtRun], *, label: str,
@@ -5237,7 +5238,7 @@ class DataPugApp(App):
     def action_dbt_debug(self) -> None:
         if self._dbt_action_allowed("dbt debug") and (home := self.session.dbt_project_dir):
             settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
-            self._show_dbt_run(lambda _: prepare_dbt_run(home, "", "", settings, "debug", runtime_path=runtime))
+            self._show_dbt_run(lambda _: prepare_dbt_run(home, "", "", settings, "debug", runtime_path=runtime), debug=True)
 
     def action_dbt_selection(self, *, once: DbtTarget | None = None) -> None:
         if not self._dbt_action_allowed("Run dbt selection") or not (home := self.session.dbt_project_dir):
@@ -5602,7 +5603,7 @@ class DataPugApp(App):
                     raise DbtError("The displayed dbt destination changed; nothing was executed. Review the target and retry.")
                 self.session.check_dbt_dispatch(run.target)
                 progress("Running on the dbt target; no models are run or built")
-                result = await run.execute(progress)
+                result = await self.session.with_dbt_password(run).execute(progress)
                 return DbtRunSelection(run, result, result.message or f"dbt show · exit {result.exit_code}")
             except DbtError as exc:
                 return DbtRunSelection(run, None, f"SQL query could not run · {exc}")

@@ -566,7 +566,7 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
             runtime = self.ide.session.dbt_runtime_path
             scope, run = await resolve_execution_scope_via_dbt_ls(
                 self.home, settings, spec, self.graph,
-                verb=verb, runtime_path=runtime,
+                verb=verb, runtime_path=runtime, bind_login=self.ide.session.with_dbt_password,
                 changed_keys=self.changed_keys, failed_keys=self.failed_keys,
             )
             if self.ide.lineage.context() != self._lineage_context or self.ide.lineage.graph is not self.graph:
