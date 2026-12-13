@@ -25,6 +25,7 @@ from datapug.dbt_index import DbtIndex, DbtResource, template_calls, template_de
 from datapug.dbt_lineage import LineageGraph
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.diff_state import DiffMode, DiffStateManager
+from datapug.line_patch import LinePatch
 from datapug.shadow_git import FileDiff, ShadowGit
 from datapug.sql import SchemaContext, lex_sql
 from datapug.yaml_review import EntryKey, changed_entries
@@ -178,6 +179,15 @@ class NodeImpact:
             NodeDiffStatus.DOWNSTREAM_IMPACTED: "[!]",
             NodeDiffStatus.UNCHANGED: "",
         }[self.status]
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSelection:
+    """Sidebar inputs, independent of the active editor/lineage comparison."""
+
+    mode: DiffMode
+    files: Mapping[str, FileDiff]
+    proposals: Mapping[str, LinePatch] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -888,11 +898,12 @@ def analyze_lineage_diff(
     base_manifest: Mapping[str, Any] | None = None,
     target: DbtTarget | None = None,
     target_settings: DbtTargetSettings | None = None,
+    review: ReviewSelection | None = None,
 ) -> LineageImpactReport:
-    """Build a complete lineage impact report for the active diff mode."""
+    """Analyze the active overlay or an explicit worklist without switching modes."""
     shadow: ShadowGit = state.shadow
-    mode = state.mode
-    file_diffs = state.all_diffs()
+    mode = review.mode if review else state.mode
+    file_diffs = review.files if review else state.all_diffs()
     base_ref, target_ref = state.baseline_label()
 
     if mode == DiffMode.BRANCH_COMPARE and state.comparison is not None:
@@ -907,19 +918,32 @@ def analyze_lineage_diff(
             return shadow.show_ref_file(target_commit, path)
     elif mode == DiffMode.AI_REVIEW:
         base_commit = shadow.ai_base_commit()
-        label = "refs/ide/ai-base → working tree"
+        if review:
+            base_ref, target_ref = "before AI", "pending AI edits"
+            label = "AI Edits"
+        else:
+            label = "refs/ide/ai-base → working tree"
 
         def read_base(path: str) -> str | None:
+            if review and (patch := review.proposals.get(path)) is not None:
+                return patch.before
             return shadow.show_ref_file(base_commit, path) if base_commit else None
 
         def read_target(path: str) -> str | None:
+            if review and (patch := review.proposals.get(path)) is not None:
+                return patch.after
             if drafts and path in drafts:
                 return drafts[path]
             fp = state.workspace / path
             return fp.read_text(encoding='utf-8-sig', errors='replace', newline='') if fp.is_file() else None
     else:
-        head = state.effective_base_commit()
-        label = state.working_baseline_label()
+        if review:
+            head = shadow.base_commit()
+            base_ref, target_ref = "HEAD", "working tree"
+            label = "Git · HEAD → working tree"
+        else:
+            head = state.effective_base_commit()
+            label = state.working_baseline_label()
 
         def read_base(path: str) -> str | None:
             return shadow.show_ref_file(head, path) if head else None

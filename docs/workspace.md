@@ -25,6 +25,12 @@ Results starts open below the editor, including at 80×24. Closing output keeps 
 
 Drag a vertical divider to resize Explorer or the shared **Conversations** and **Runs** sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for Conversations and Runs. Click the icon to reopen the same tab.
 
+In a dbt project, both sidebar tabs have two review lists. Click a count to expand it, then click a file or press **Enter** to open it. Click the count again to collapse the list.
+
+- **AI Edits** includes proposals from open conversations and files already written by AI that still need review. Opening a proposal returns to its conversation. Review the changes before applying; for written changes, accept, revert or ask for a follow-up.
+- **Git** lists staged, unstaged and untracked files, plus unsaved project drafts. **Diff** shows the selected file’s saved changes. A dash means Git status is unavailable, not that the branch is clean. Accepting an AI edit does not commit it, so the file can stay on the Git list.
+- **dbt selector · all** starts with just the changed dbt resources in that list. You can add dependencies or downstream models and copy the command. Apply proposals and save drafts before running the build. Opening a selector never applies an edit or starts a run.
+
 Drag the **Output** heading or the line beside it up to grow results, down to shrink them. You can also press **Up/Down** on the divider or **Alt+Up/Down** in results. Hold **Shift** to move five rows. When results are maximized, drag down or press **Alt+Down** to bring the editor back if both panes fit.
 
 Backslash commands are editor actions, not SQL clauses. You can use one mid-query: only the command is removed. Text inside SQL strings and comments is left alone.

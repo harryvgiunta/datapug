@@ -202,10 +202,13 @@ class WorkspaceLayout:
     def show_editor(self) -> None:
         if self.compact:
             from .app import AssistantSlot
-            self._drawer = self._output = False
             slot = self.app.query_one("#assistant-slot", AssistantSlot)
-            if slot.view == "runs":
+            # Selecting a document in the drawer is not Escape: don't restore
+            # a sidebar over the destination or retain the old focus target.
+            if slot.view == "runs" or (self._drawer and (self.app.ai_panel.display or self.app.session.pane_visibility["ai"])):
                 slot.select_view(None)
+            self._drawer_focus = None
+            self._drawer = self._output = False
             self.apply()
 
     def toggle_surface(self) -> None:

@@ -689,11 +689,11 @@ class AIChats:
                 panel.review.sync()
         if conversations:
             self.refresh_conversations()
-            refresh_badges = getattr(self.app, "refresh_model_badges", None)
-            if callable(refresh_badges):
-                refresh_badges()
 
     def refresh_conversations(self) -> None:
+        refresh_badges = getattr(self.app, "refresh_model_badges", None)
+        if callable(refresh_badges):
+            refresh_badges()
         for screen in self.app.screen_stack:
             for pane in screen.query(ConversationTabs):
                 if pane.is_mounted:

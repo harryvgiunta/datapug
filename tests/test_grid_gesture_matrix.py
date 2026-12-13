@@ -207,7 +207,6 @@ async def test_native_plan_output_scroll_keys_and_plan_only_controls(postgres_so
     async with app.run_test(size=(120, 34)) as pilot:
         app.editor.load_text(sql)
         await choose_run_mode(app, pilot, 'explain')
-        await pilot.click('#run-query')
         await app.workers.wait_for_complete()
         await pilot.pause()
         tree = app.query_one(PlanTree)
@@ -249,7 +248,7 @@ async def test_native_actions_outside_click_and_busy_run_cannot_replay_draft(d1_
         sql = 'SELECT query_gate(73)'
         app.editor.load_text(sql)
         run_button = app.query_one('#run-query', Button)
-        assert not app.query_one('#run-mode').is_on_screen and not app.query_one('#dbt-model-run').is_on_screen
+        assert not app.query_one('#run-arrow').is_on_screen
         await pilot.press('f10')
         menu = app.screen.query_one('#query-action-list', OptionList)
         menu.highlighted = menu.get_option_index('query-new')

@@ -77,7 +77,7 @@ from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_rename import DbtRenamePlan
-from datapug.dbt_run import (MODEL_RUN_SCOPES, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
+from datapug.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                              prepare_dbt_query_preview, prepare_dbt_run)
 from datapug.dbt_source_edits import plan_source_table, validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
@@ -121,13 +121,15 @@ from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .pending_edits import ApplyFileButton, FileReviewBar, PendingEdits
+from .change_review import ChangeReview
 from .palette import CommandPalette, CompletionTextArea, EditorPane
 from .problems import ProblemsDock
 from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .workspace_runs import WorkspaceRuns
 from .query_editor import QueryTextArea
-from .query_toolbar import DbtModelRun, QueryActions, QueryToolbar, RunMode, WorkspaceSelectOverlay, execution_destinations
+from .query_toolbar import (MODEL_COMMANDS, MODEL_MODES, PROJECT_MODES, RUN_LABELS, QueryActions, QueryToolbar,
+                            RunActions, RunSplitButton, WorkspaceSelectOverlay, execution_destinations)
 from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .runs import RunsPanel
@@ -491,7 +493,8 @@ class DataPugApp(App):
         Binding("ctrl+enter", "run_or_chat", "Run SQL / send chat", priority=True, id="editor_run_or_chat"),
         Binding("f5", "run_default", "Run", priority=True, show=False, id="editor_run_default"),
         Binding("shift+enter", "preview_test_query", "Preview test query", priority=True, show=False, id="editor_preview_test_query"),
-        Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action (dbt runner)", priority=True, id="editor_run_selected"),
+        Binding("ctrl+shift+enter", "run_selected", "Run selected toolbar action", priority=True, id="editor_run_selected"),
+        Binding("alt+r", "run_choices", "Run choices", priority=True, show=False, id="editor_run_choices"),
         Binding("shift+f5", "run(True)", "Read-only page", priority=True, id="editor_run_readonly"),
         Binding("ctrl+shift+f5", "run(False)", "Run native SQL", priority=True, id="editor_run_native"),
         Binding("f8", "cancel_operation", "Cancel query or connection", priority=True, show=False, id="editor_cancel_operation"),
@@ -561,6 +564,7 @@ class DataPugApp(App):
         self.workspace_layout = WorkspaceLayout(self)
         self.dreams = DreamInbox(self)
         self.git_badge = GitStatusButton(binding_tooltip(self.BINDINGS, "git_status"))
+        self.change_review = ChangeReview(self)
         self.inline_git: InlineGit | None = None
         self._compiled_dbt: _CompiledDbt | None = None
         self.runs = WorkspaceRuns(self)
@@ -737,9 +741,8 @@ class DataPugApp(App):
                                 with Horizontal(id="run-tools"):
                                     yield Button("+", id="toolbar-new-query", name="New Query Page", compact=True,
                                                  tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
-                                    yield QueryRunButton("Run", id="run-query", compact=True)
-                                    yield RunMode()
-                                    yield DbtModelRun()
+                                    yield RunSplitButton(binding_tooltip(self.BINDINGS, "run_choices",
+                                                                         description="Choose and run immediately"))
                                 with Horizontal(id="query-tools"):
                                     with Horizontal(id="document-tools"):
                                         yield Button("AI Doc", id="page-doc-ai", name="Document with AI", compact=True,
@@ -846,6 +849,7 @@ class DataPugApp(App):
                     yield Button(Content("[x]"), id="assistant-close", classes="pane-close",
                                  compact=True, tooltip="Hide sidebar · " + binding_tooltip(self.BINDINGS, "runs")
                                  + " · " + binding_tooltip(self.BINDINGS, "conversations"))
+                yield self.change_review
                 yield ConversationTabs(id="conversation-tabs")
                 yield AIPanel(
                     self.session, self._ai_target, self._apply_ai_document,
@@ -1140,6 +1144,7 @@ class DataPugApp(App):
 
     def _load_source_workspace(self, page: dict | None = None) -> None:
         """Restore this source's last page and function draft without executing."""
+        leaving_graph = self.lineage.visible and self.query_one("#editor-slot").has_focus_within
         self.query_one(FindBar).close(restore_focus=False)
         if self._workspace_key != self.session.source_key():
             self._remove_plan_tab()
@@ -1179,6 +1184,8 @@ class DataPugApp(App):
         self._set_sql(sql)
         self._sync_data_tabs()
         self._sync_layout()
+        if leaving_graph and not self.lineage.visible and not self._modal_open():
+            self._focus_editor()
         self.ai_panel.target_changed()
         self._capture_workspace()
         self.save_workspace(function_draft=draft,
@@ -1392,28 +1399,29 @@ class DataPugApp(App):
             self._set_status("Query page removed from this session, but deletion was not saved. " + self._autosave_error)
 
     def open_page(self, page_id: str) -> None:
+        if not page_id or self._closing or self._workspace_key != self.session.source_key():
+            return
         # Native SQL captures its input before dispatch. Browsing existing pages on
         # that connection doesn't release its lane or retarget the submitted SQL.
         browsing = self._workspace_query is not None and self._query_runner.running
         if not browsing and self._navigation_busy("Open query page"):
             return
-        self.lineage.show_sql()
         if page_id == self._document_identity:
             if self.function_mode:
                 self.action_workspace()
+            else:
+                self._focus_editor(full=True)
             return
-        if not self._finish_yaml_edit():
-            return
-        self._flush_workspace()
         page = next((item for item in self.session.workspace["pages"]
                      if item["id"] == page_id and item["source"] == self._workspace_key), None)
-        if page is None:
+        if page is None or not self._finish_yaml_edit():
             return
+        self._flush_workspace()
         self._restore_page(page)
         if self.function_mode:
             self.action_workspace()
-        self.workspace_layout.show_editor()
-        self.editor.focus()
+        else:
+            self._focus_editor()
         self._flush_workspace()
         if not self._autosave_error and not browsing:
             if self._dbt_file and not self.session.dbt_enabled:
@@ -1446,8 +1454,7 @@ class DataPugApp(App):
         """Swap the stable draft and its offline target without running or connecting."""
         self._cancel_repo_format_timer()
         if not keep_lineage:
-            self.lineage.visible = self.lineage.split = self.lineage.graph_edit = False
-            self.lineage.graph_edit_key = self.lineage.graph_show_key = ""
+            self.lineage.deactivate()  # _load_page_text synchronizes the frame with the new target.
         self.query_one(FindBar).close(restore_focus=False)
         for palette in self.query(CommandPalette):
             palette.close()
@@ -1561,8 +1568,10 @@ class DataPugApp(App):
     def active_sql_editor(self) -> QueryTextArea:
         return self.function_editor.query_one("#fn-body", QueryTextArea) if self.function_mode else self.editor
 
-    def _focus_editor(self) -> None:
-        if self.lineage.visible and not self.lineage.editor_visible:
+    def _focus_editor(self, *, full: bool = False) -> None:
+        # Explicit document navigation also leaves split and floating editors.
+        # Returning focus within a graph editor (e.g. after Find) must not.
+        if self.lineage.visible and (full or not self.lineage.editor_visible):
             self.lineage.show_sql()
         self.workspace_layout.show_editor()
         if not self.function_mode and not self._document_identity:
@@ -1609,10 +1618,11 @@ class DataPugApp(App):
             return
         if not self._finish_yaml_edit():
             return
-        home = self._dbt_home
+        home, workspace, source = self._dbt_home, self._workspace_key, self.session.source
 
         def done(result) -> None:
-            if not isinstance(result, tuple) or not result:
+            if (not isinstance(result, tuple) or not result or self.session.source is not source
+                    or workspace != self._workspace_key or home != self._dbt_home):
                 return
             if result[0] == "open" and len(result) == 3:
                 _, path, row = result
@@ -2291,7 +2301,7 @@ class DataPugApp(App):
     @on(TextArea.SelectionChanged, "#editor")
     def _document_caret_changed(self) -> None:
         if self._workspace_ready and not self._closing and self._sqlite_project:
-            picker = self.query_one(RunMode)
+            picker = self.query_one(RunSplitButton)
             if ("dbt-build-test" in picker.modes and
                     (picker.modes[0] == "dbt-build-test") != self.editor.selection.is_empty):
                 self._sync_query_toolbar()
@@ -2436,6 +2446,7 @@ class DataPugApp(App):
         badges = collect_workspace_badges(self)
         sig = badges.signature()
         self.model_badges = badges
+        self.change_review.sync(badges)
         self._sync_schema_baseline_button()
         baseline_label = self.diff_controller.baseline_button_label() if badges.enabled else ""
         changed = (sig, baseline_label) != self._badge_sig
@@ -2872,6 +2883,10 @@ class DataPugApp(App):
         if action == "preview_test_query":
             return (self._workspace_ready and not self.function_mode and not self._modal_open()
                     and self.focused is self.editor and bool(self._opened_singular_test()))
+        if action == "run_choices":
+            return (self._workspace_ready and not self._modal_open() and not self._lineage_owns_input()
+                    and (self.editor.has_focus or self.query_one(QueryToolbar).has_focus_within)
+                    and not self.query_one(RunSplitButton).arrow.disabled)
         if action == "run_selected":
             return (self._workspace_ready and not self._modal_open() and not self.function_mode
                     and not self.query_one(AssistantSlot).has_focus_within)
@@ -2980,17 +2995,58 @@ class DataPugApp(App):
         else:
             self.action_run()
 
+    def _run_context(self) -> tuple:
+        home = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+        return (self._workspace_key, self._document_identity, home,
+                self.session.dbt_target_settings(home) if home else None)
+
+    def _run_enabled(self, mode: str) -> bool:
+        return (bool(mode) and not self._query_runner.running and self._dbt_query_task is None
+                and not (self.runs.busy and mode.startswith("dbt-")))
+
+    def _sync_run_enabled(self) -> None:
+        split = self.query_one(RunSplitButton)
+        split.main.disabled = not self._run_enabled(split.selection)
+        split.arrow.disabled = not split.arrow.display or not any(map(self._run_enabled, split.modes))
+
+    @on(Button.Pressed, "#run-arrow")
+    def action_run_choices(self) -> None:
+        split = self.query_one(RunSplitButton)
+        if self._modal_open() or self._lineage_owns_input() or split.arrow.disabled or self.refuse_busy("Run"):
+            return
+        origin = split.context
+        source, target = self.session.source, self._destination_target
+        options = [Option(split.label(mode, self._project_link_available), id=mode, disabled=not self._run_enabled(mode))
+                   for mode in split.modes]
+
+        def choose(mode: str | None) -> None:
+            if (mode is None or split.context != origin or self.session.source is not source
+                    or self._destination_target != target):
+                return
+            self._dispatch_run(mode, remember=True)
+
+        self.palette.close()
+        self.push_screen(RunActions(options, split.main, selected=split.selection), choose)
+
     @on(Button.Pressed, "#run-query")
     def action_run_selected(self) -> None:
-        if (self._modal_open() or self.function_mode or self._lineage_owns_input()
-                or self._query_runner.running or self._dbt_query_task is not None):
+        self._dispatch_run(self.query_one(RunSplitButton).selection)
+
+    def _dispatch_run(self, mode: str, *, remember: bool = False) -> None:
+        if self._modal_open() or self._closing or self.function_mode or self._lineage_owns_input():
             return
-        picker = self.query_one(RunMode)
-        mode = picker.selection
-        # Revalidate the selection before dispatch; never substitute another command.
-        if mode not in self._query_modes() or picker.context != (self._workspace_key, self._document_identity):
+        split = self.query_one(RunSplitButton)
+        # Never substitute the new default for a stale menu selection.
+        if split.context != self._run_context() or mode not in self._query_modes() or not self._run_enabled(mode):
             self._sync_query_toolbar()
             return
+        # Short-lived reservations (e.g. AI lookups) don't drive toolbar refreshes.
+        if self.refuse_busy("Run"):
+            return
+        if remember:
+            split.choice = mode
+            self._sync_run_enabled()
+            self._sync_run_hint()
         self.editor.focus(scroll_visible=False)
         if mode == "sql":
             self.action_run()
@@ -3012,12 +3068,20 @@ class DataPugApp(App):
                                              home, path, revision, "")
         elif mode == "dbt-compile":
             self.action_dbt_compile()
-        elif mode == "dbt-run":
-            self._choose_dbt_run()
-        elif mode == "dbt-build":
-            self._run_dbt_model("build")
-        elif mode == "dbt-test":
-            self._run_dbt_model("test")
+        elif mode in MODEL_MODES:
+            self._run_dbt_model(MODEL_MODES[mode])
+        elif mode == "dbt-run-full-refresh":
+            self.action_dbt_full_refresh("run")
+        elif mode == "dbt-build-full-refresh":
+            self.action_dbt_full_refresh("build")
+        elif mode == "dbt-seed":
+            self.action_dbt_seed()
+        elif mode == "dbt-snapshot":
+            self.action_dbt_snapshot()
+        elif mode == "dbt-source-freshness":
+            self.action_dbt_source_freshness()
+        elif mode == "dbt-run-operation":
+            self.action_dbt_run_operation()
         elif mode == "dbt-compile-project":
             self.action_dbt_compile_project()
         elif mode == "dbt-debug":
@@ -3228,7 +3292,8 @@ class DataPugApp(App):
                         refreshed, reconnect=namespace is None)
 
     def action_go_to_run_error(self) -> None:
-        if not self.function_mode:
+        if not self.function_mode and self.editor.has_run_highlight:
+            self._focus_editor(full=True)
             self.editor.reveal_run_error(move_caret=True)
 
     def _clear_run_error(self) -> None:
@@ -3866,6 +3931,10 @@ class DataPugApp(App):
                 and (not self._dbt_file or self.session.dbt_enabled))
 
     def _sync_dbt_availability(self) -> None:
+        # Disabling dbt or changing the project can revoke the graph without a page load.
+        leaving_graph = self.lineage.visible and self.query_one("#editor-slot").has_focus_within
+        if self.lineage.is_open:
+            self._sync_document_frame()
         tabs = self.query_one(ExplorerTabs)
         if self.session.dbt_enabled:
             tabs.show_tab("tab-dbt")
@@ -3881,6 +3950,8 @@ class DataPugApp(App):
         if self._workspace_ready and not self._workspace_key.startswith("dbt:"):
             self._refresh_tree()
         self._sync_dbt_controls()
+        if leaving_graph and not self.lineage.visible and not self._modal_open():
+            self._focus_editor()
         self._review_check_pending = bool(self._dbt_home)
         if self._review_check_pending and self._startup_connection_started:
             self.call_after_refresh(self._check_workspace_review)
@@ -3983,19 +4054,19 @@ class DataPugApp(App):
     def _show_destinations(self) -> None:
         self._sync_run_hint()
 
-    @on(Select.Changed, "#run-mode")
     def _sync_run_hint(self) -> None:
-        mode = self.query_one(RunMode).selection or ""
-        run = self.query_one("#run-query", Button)
+        split = self.query_one(RunSplitButton)
+        mode = split.selection
+        run = split.main
         target = self._destination_target
         blocked = mode.startswith("dbt-") and target and target.protection_key in self.session.workspace["protected_dbt_outputs"]
         protected = mode == "sql" and self.session.native_protected()
-        run.variant = "warning" if protected or blocked else "default"
+        run.variant = split.arrow.variant = "warning" if protected or blocked else "default"
         if self._workspace_key.startswith("dbt:") and not target and not self._project_link_available:
             run.tooltip = "Check the project's dbt profile and target" if self._destination_resolved else "Checking the dbt target…"
         elif mode.startswith("dbt-"):
-            run.tooltip = (Content(f"{RunMode.LABELS[mode]} · dbt profile: {target.destination}") if target
-                           else "No dbt target resolved")
+            destination = f"dbt profile: {target.destination}" if target else "No dbt target resolved"
+            run.tooltip = Content(f"{RUN_LABELS[mode]} · {destination}")
         elif mode == "explain":
             run.tooltip = Content(f"Estimate PostgreSQL plan (no ANALYZE) · {self.session.native_destination()}")
         elif self._project_link_available:
@@ -4024,41 +4095,32 @@ class DataPugApp(App):
         model = link and link["project_dir"] == home and self.is_dbt_model(link["path"])
         sql = self.editor.file_format == "sql"
         if self._sqlite_project and self._opened_singular_test():
-            actions = ("dbt-build-test", "dbt-test-file", "dbt-query") if self.editor.selection.is_empty else (
-                "dbt-query", "dbt-build-test", "dbt-test-file")
-            return (*actions, "dbt-selection", "dbt-compile-project", "dbt-debug")
-        if not model:
-            if self._sqlite_project and sql and self.editor.text and not self.editor.text.isspace():
-                modes.append("dbt-query")
+            modes.extend(("dbt-build-test", "dbt-test-file", "dbt-query") if self.editor.selection.is_empty else (
+                "dbt-query", "dbt-build-test", "dbt-test-file"))
             modes.append("dbt-selection")
-        if not model or sql:
-            modes.extend(("dbt-preview", "dbt-compile") if self._sqlite_project else ("dbt-compile", "dbt-preview"))
-        modes.extend(("dbt-run", "dbt-build", "dbt-test"))
-        if model:
-            if sql:
+        else:
+            if not model:
+                if self._sqlite_project and sql and self.editor.text and not self.editor.text.isspace():
+                    modes.append("dbt-query")
+                modes.append("dbt-selection")
+            if not model or sql:
+                modes.extend(("dbt-preview", "dbt-compile") if self._sqlite_project else ("dbt-compile", "dbt-preview"))
+            if model and sql:
                 modes.append("dbt-preview-cte")
+        # Scopes can also open a model picker from a test, README or scratch page.
+        modes.extend(MODEL_MODES)
+        modes.extend(("dbt-run-full-refresh", "dbt-build-full-refresh"))
+        if model:
             modes.append("dbt-selection")
-        modes.extend(("dbt-compile-project", "dbt-debug"))
+        modes.extend(PROJECT_MODES)
         return tuple(modes)
 
     def _sync_query_toolbar(self) -> None:
-        picker = self.query_one(RunMode)
+        split = self.query_one(RunSplitButton)
         modes = self._query_modes()
-        context = (self._workspace_key, self._document_identity)
-        model_run = self.query_one(DbtModelRun)
-        if picker.context != context or not self.session.dbt_enabled:
-            model_run.expanded = False
-            with model_run.prevent(Select.Changed):
-                model_run.clear()
-        model_run.display = not self.function_mode and self.session.dbt_enabled and bool(self.session.dbt_project_dir)
-        model_run.disabled = not modes or bool(self.session.busy) or self._query_runner.running
-        if modes or picker.context != context:
-            picker.sync(modes or ("sql",), context)
-        picker.display = not self.function_mode and bool(modes) and modes != ("sql",)
-        picker.disabled = not modes or self._query_runner.running or self._dbt_query_task is not None
-        run = self.query_one("#run-query", Button)
-        run.display = not self.function_mode
-        run.disabled = picker.disabled
+        resolving = not modes and not self._destination_resolved and not self.function_mode
+        split.sync(modes, self._run_context(), resolving=resolving)
+        self._sync_run_enabled()
         self._sync_run_hint()
         doc_button = self.query_one("#page-doc-ai", Button)
         doc_button.display = (not self.function_mode and bool(self._document_identity)
@@ -4521,13 +4583,16 @@ class DataPugApp(App):
             self._replace_dbt_draft(self.editor, after)
         return True
 
-    def focus_raw_editor(self) -> None:
+    def focus_raw_editor(self, *, keep_lineage: bool = False) -> None:
         if self._yaml_form_page is not None:
             if not self._finish_yaml_edit():
                 return
             self._yaml_form_page = None
             self._sync_yaml_view()
-        self.editor.focus()
+        if keep_lineage:
+            self.editor.focus()
+        else:
+            self._focus_editor(full=True)
 
     def _dbt_conversion_target(self) -> dict[str, str]:
         source = self.session.source
@@ -4785,12 +4850,11 @@ class DataPugApp(App):
         if not home or not target_path or not target_path.lower().endswith(".sql"):
             self._set_status("Select a SQL model in the active dbt project to compile and preview its draft.")
             return
-        if self.lineage.visible:
-            self.lineage.show_sql()
         if not self._dbt_file or (self._dbt_file["project_dir"], self._dbt_file["path"]) != (home, target_path):
-            self.open_dbt_file(home, target_path)
-        if not self._dbt_file or (self._dbt_file["project_dir"], self._dbt_file["path"]) != (home, target_path):
-            return
+            if not self.open_dbt_file(home, target_path):
+                return
+        elif self.lineage.visible:
+            self._focus_editor(full=True)
         self._preview_dbt_model(False)
 
     def _fix_run_node(self, run_id: str, node_id: str) -> None:
@@ -4928,40 +4992,12 @@ class DataPugApp(App):
             self.show_runs()
             self.runs_panel.configure(DbtRunChoice(choice_title, choices, selected))
 
-    @on(Select.Changed, "#dbt-model-run")
-    def _model_run_selected(self, event: Select.Changed) -> None:
-        picker = self.query_one(DbtModelRun)
-        command = picker.selection
-        if command is None or event.value != command or picker.disabled or not picker.display:
-            return
-        with picker.prevent(Select.Changed):
-            picker.clear()
-        if command == "selection":
-            self.action_dbt_selection()
-        elif command == "run-full-refresh":
-            self.action_dbt_full_refresh("run")
-        elif command == "build-full-refresh":
-            self.action_dbt_full_refresh("build")
-        elif command == "seed":
-            self.action_dbt_seed()
-        elif command == "snapshot":
-            self.action_dbt_snapshot()
-        elif command == "source-freshness":
-            self.action_dbt_source_freshness()
-        elif command == "run-operation":
-            self.action_dbt_run_operation()
-        elif command in DbtModelRun.COMMANDS:
-            self._run_dbt_model(command)
-
-    def _choose_dbt_run(self) -> None:
-        self._run_dbt_model("run")
-
     def _run_dbt_model(self, command: DbtModelCommand, vars_override: str = "", *, full_refresh: bool = False) -> None:
         def launch() -> None:
             if model := self._dbt_model_input():
                 home, path, revision, _ = model
                 self._run_saved_dbt_file(command, home, path, revision, vars_override, full_refresh=full_refresh)
-        self._with_dbt_model(launch, choice_title=f"Select a model · {DbtModelRun.COMMANDS[command]}")
+        self._with_dbt_model(launch, choice_title=f"Select a model · {MODEL_COMMANDS[command]}")
 
     def action_dbt_full_refresh(self, command: DbtModelCommand = "run") -> None:
         """Prompt for explicit review before running a model or build with --full-refresh."""
@@ -5689,7 +5725,8 @@ class DataPugApp(App):
 
     @on(Button.Pressed, '#lineage-tab-open')
     def _open_lineage_tab(self) -> None:
-        self.lineage.open_graph()
+        if self.lineage.is_open:
+            self.lineage.open_graph()
 
     def action_lineage_graph(self) -> None:
         if self.lineage.visible:
@@ -5737,17 +5774,20 @@ class DataPugApp(App):
     @on(LineageCanvas.Focused)
     def _lineage_focused(self, event: LineageCanvas.Focused) -> None:
         event.stop()
-        self.lineage.focus_node(event.key)
+        if self.lineage.visible:
+            self.lineage.focus_node(event.key)
 
     @on(LineageCanvas.OpenNode)
     def _lineage_open_node(self, event: LineageCanvas.OpenNode) -> None:
         event.stop()
-        self.lineage.open_node(event.key, split=event.split)
+        if self.lineage.visible:
+            self.lineage.open_node(event.key, split=event.split)
 
     @on(LineageCanvas.TraceChanged)
     def _lineage_trace_changed(self, event: LineageCanvas.TraceChanged) -> None:
         event.stop()
-        self.lineage.select_column(event.key, event.column)
+        if self.lineage.visible:
+            self.lineage.select_column(event.key, event.column)
 
     @on(LineageCanvas.ApplyRequested)
     def _lineage_apply(self, event: LineageCanvas.ApplyRequested) -> None:
@@ -5757,6 +5797,8 @@ class DataPugApp(App):
     @on(LineageCanvas.ActionRequested)
     def _lineage_action(self, event: LineageCanvas.ActionRequested) -> None:
         event.stop()
+        if not self.lineage.visible:
+            return
         if event.action == 'menu':
             self.lineage.menu(event.key, anchor=event.anchor)
         elif event.action == 'close':
@@ -5916,7 +5958,7 @@ class DataPugApp(App):
                 changes.append(label + " " + ", ".join(names))
         status = " · ".join((*changes, "nothing executed"))
         if any(draft.new_model for draft in drafts):
-            status += " · Use Run Model to build the database relation."
+            status += " · Choose Run dbt model from the Run arrow to build the database relation."
         if stored:
             self._set_status(status)
         else:
@@ -5945,11 +5987,7 @@ class DataPugApp(App):
                 {**page, "pinned": False} if page["source"] == self._workspace_key and page.get("pinned") else page
                 for page in pages
             ]
-        if self.lineage.is_open:
-            self.lineage.is_open = self.lineage.visible = self.lineage.split = self.lineage.graph_edit = False
-            self.lineage.requested_focus = self.lineage.graph_edit_key = self.lineage.graph_show_key = ""
-            self.lineage.code_popup.close_popup()
-            self.lineage.diff_popup.close_popup()
+        self.lineage.deactivate(close=True)
         self._open_pages = []
         self._restore_page(None)
         self._capture_workspace()
@@ -5985,9 +6023,11 @@ class DataPugApp(App):
 
     def open_dbt_file(self, home: str, path: str, *, row: int | None = None,
                       draft: DbtDraft | None = None, autosave: bool = False,
-                      keep_lineage: bool = False, focus_editor: bool = True) -> None:
-        if not self.session.dbt_enabled or self._navigation_busy("Open dbt file") or not self._finish_yaml_edit():
-            return
+                      keep_lineage: bool = False, focus_editor: bool = True) -> bool:
+        """Activate a file, even if its page is already loaded behind Lineage."""
+        if (self._closing or not self.session.dbt_enabled or self._workspace_key != self.session.source_key()
+                or self._navigation_busy("Open dbt file") or not self._finish_yaml_edit()):
+            return False
         self.ai_panel._flush_chat()
         self._flush_workspace()
         page = self._dbt_page(home, path)
@@ -6001,29 +6041,26 @@ class DataPugApp(App):
                             if draft is None else draft.before)
             except (DbtError, OSError) as exc:
                 self._set_status(str(exc))
-                return
+                return False
             page = self._dbt_file_page(home, path, contents, text=draft.text if draft else None)
         elif draft is not None:
             self._set_status(f"A draft for {path} already exists in Pages")
-            return
+            return False
         if self.function_mode:
             self.action_workspace()
         if self._document_identity != page["id"]:
-            self._cancel_repo_format_timer()
             self._restore_page(page, keep_lineage=keep_lineage)
         if draft is not None and autosave:
             self._dbt_autosave_text = draft.before.text
         if row is not None:
             self.editor.move_cursor((min(row, self.editor.document.line_count - 1), 0))
-        if not keep_lineage:
-            self.workspace_layout.show_editor()
-            self.focus_raw_editor()
-        elif focus_editor:
-            self.focus_raw_editor()
+        if not keep_lineage or focus_editor:
+            self.focus_raw_editor(keep_lineage=keep_lineage)
         self._flush_workspace()
         self._refresh_repo_formatting(file_path=path)
         if not self._autosave_error and not autosave:
             self._set_status(f"dbt · {path}")
+        return True
 
     def _linked_dbt_pages(self, home: str, *, all_sources: bool = False):
         for page in self.session.workspace["pages"]:
@@ -6221,8 +6258,6 @@ class DataPugApp(App):
         target_path = path or (self._dbt_file["path"] if self._dbt_file else "")
         if not home:
             return
-        if self.lineage.visible:
-            self.lineage.show_sql()
         try:
             opened = False
             model = None

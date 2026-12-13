@@ -190,10 +190,9 @@ async def test_preview_cte_returns_only_chosen_cte_rows(sqlite_project, monkeypa
         message = str(app.screen.query_one("#dbt-message", Static).content)
         assert "Exit 0" in message and "the target connection works" in message, message
         assert await pilot.click(close)
-        await choose_run_mode(app, pilot, "dbt-preview-cte")
         app.editor.selection = Selection((1, 0), (1, len(chosen)))
         app.editor.focus()
-        await pilot.press("ctrl+shift+enter")
+        await choose_run_mode(app, pilot, "dbt-preview-cte")
         assert await pilot.click("#dbt-run-start")
         grid = app.query_one("#results-table", ResultsTable)
         async with asyncio.timeout(45):

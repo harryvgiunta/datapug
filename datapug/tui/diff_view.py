@@ -35,6 +35,7 @@ from datapug.lineage_diff import (
     LineageImpactReport,
     NodeDiffStatus,
     NodeImpact,
+    ReviewSelection,
     _load_manifest_json,
     analyze_lineage_diff,
 )
@@ -342,19 +343,24 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
     DEFAULT_CSS = """
     BranchCompareScreen { align: center middle; background: $background 60%; }
     #compare-card {
-        width: 82; max-width: 96%; height: auto; padding: 1 2;
+        width: 82; max-width: 96%; height: auto; max-height: 96%; padding: 1;
         border: round $accent; background: $surface;
     }
-    #compare-title { text-style: bold; height: 1; margin-bottom: 1; }
-    #compare-notice { color: $text-muted; height: auto; margin-bottom: 1; }
-    #compare-card .compare-label { height: 1; margin-top: 1; color: $text-muted; }
+    #compare-title { text-style: bold; height: auto; margin-bottom: 1; }
+    #compare-notice, #compare-help { color: $text-muted; height: auto; }
+    #compare-card .compare-label { height: auto; margin-top: 1; color: $text-muted; }
     #compare-card .compare-row { height: 3; }
-    #compare-card .compare-row Input { width: 1fr; height: 3; }
-    #compare-card .compare-row Select { width: 26; height: 3; margin-left: 1; }
-    #compare-mode-row { height: auto; margin-top: 1; }
-    #compare-error { height: auto; color: $text-error; margin-top: 1; }
-    #compare-buttons { height: auto; align-horizontal: right; margin-top: 1; }
-    #compare-buttons Button { margin-left: 1; }
+    #compare-card .compare-row Input { width: 3fr; }
+    #compare-card .compare-row Select { width: 2fr; max-width: 26; margin-left: 1; }
+    #compare-three-dot { width: 100%; margin-top: 1; }
+    #compare-error { dock: bottom; display: none; height: auto; color: $text-error; background: $surface; }
+    #compare-buttons { dock: bottom; height: 2; padding-top: 1; align-horizontal: right; background: $surface; }
+    #compare-buttons Button { width: auto; min-width: 0; padding: 0 1; margin-left: 1; }
+    BranchCompareScreen.narrow #compare-buttons {
+        layout: grid; grid-size: 2; grid-rows: 1; grid-gutter: 0 1; height: 4;
+    }
+    BranchCompareScreen.narrow #compare-buttons Button { width: 1fr; margin: 0; padding: 0; }
+    BranchCompareScreen.narrow #compare-cancel { column-span: 2; }
     """
 
     def __init__(
@@ -376,12 +382,11 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
         self._active_baseline = active_baseline
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="compare-card"):
+        with VerticalScroll(id="compare-card"):
             yield Static("Diff Baseline & Branch / PR Compare", id="compare-title", markup=False)
             notice = (
-                f"Active working-tree baseline: {self._active_baseline}. "
-                "Use 'Set Baseline' for live editable diffs (e.g. main vs your feature branch), "
-                "or 'Compare' for a read-only branch/tree review (never runs git checkout/stash)."
+                f"Current baseline: {self._active_baseline}. Set Baseline compares your editable files to Base. "
+                "Compare shows Base and Target read-only, without checking out either ref."
             )
             if self._dirty_count:
                 notice += f" Your {self._dirty_count} uncommitted local edit(s) stay untouched."
@@ -396,7 +401,7 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
                         prompt="Pick base…",
                         id="compare-pick-base",
                     )
-            yield Static("Target ref for read-only Compare (e.g. HEAD or feature branch)", classes="compare-label", markup=False)
+            yield Static("Target ref for Compare (e.g. HEAD or feature branch)", classes="compare-label", markup=False)
             with Horizontal(classes="compare-row"):
                 yield Input(value=self._target, placeholder="HEAD", id="compare-target")
                 if self._refs:
@@ -406,21 +411,21 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
                         prompt="Pick target…",
                         id="compare-pick",
                     )
-            with Horizontal(id="compare-mode-row"):
-                yield Checkbox(
-                    "3-dot merge-base (base...target · GitHub PR style; uncheck for 2-dot direct tree diff)",
-                    value=self._three_dot,
-                    id="compare-three-dot",
-                )
+            yield Checkbox("Use merge base (3-dot)", value=self._three_dot, id="compare-three-dot", compact=True)
+            yield Static("Compare from the common ancestor, as in a pull request. Uncheck for a direct 2-dot diff.",
+                         id="compare-help", markup=False)
             yield Static("", id="compare-error", markup=False)
             with Horizontal(id="compare-buttons"):
-                yield Button("Clear Diff", id="compare-clear")
-                yield Button("Local (HEAD)", id="compare-local")
-                yield Button("Set Baseline", id="compare-set-baseline", variant="success",
+                yield Button("Clear Diff", id="compare-clear", compact=True)
+                yield Button("Local (HEAD)", id="compare-local", compact=True)
+                yield Button("Set Baseline", id="compare-set-baseline", variant="success", compact=True,
                              tooltip="Diff editable working tree against Base ref (e.g. main vs current branch)")
-                yield Button("Compare", id="compare-submit", variant="primary",
+                yield Button("Compare", id="compare-submit", variant="primary", compact=True,
                              tooltip="Read-only branch/tree review between Base and Target refs")
-                yield Button("Cancel", id="compare-cancel")
+                yield Button("Cancel", id="compare-cancel", compact=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 74, "narrow")
 
     def on_mount(self) -> None:
         self.query_one("#compare-base", Input).focus()
@@ -435,12 +440,18 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
         if isinstance(event.value, str) and event.value:
             self.query_one("#compare-target", Input).value = event.value
 
+    def _missing_ref(self, message: str, field: str) -> None:
+        error = self.query_one("#compare-error", Static)
+        error.update(message)
+        error.display = True
+        self.query_one(field, Input).focus()
+
     def _submit(self) -> None:
         base = self.query_one("#compare-base", Input).value.strip()
         target = self.query_one("#compare-target", Input).value.strip()
         three_dot = bool(self.query_one("#compare-three-dot", Checkbox).value)
         if not base or not target:
-            self.query_one("#compare-error", Static).update("Enter both a base ref and a target ref.")
+            self._missing_ref("Enter both a base ref and a target ref.", "#compare-target" if base else "#compare-base")
             return
         self.dismiss((base, target, three_dot))
 
@@ -448,7 +459,7 @@ class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, st
         base = self.query_one("#compare-base", Input).value.strip()
         three_dot = bool(self.query_one("#compare-three-dot", Checkbox).value)
         if not base:
-            self.query_one("#compare-error", Static).update("Enter a base ref (e.g. main or HEAD).")
+            self._missing_ref("Enter a base ref (e.g. main or HEAD).", "#compare-base")
             return
         self.dismiss(("baseline", base, "", three_dot))
 
@@ -488,21 +499,22 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         width: 90; max-width: 95%; height: auto; max-height: 90%; padding: 1 2;
         border: round $primary; background: $surface;
     }
-    #selector-title { text-style: bold; height: 1; }
-    #selector-subtitle { color: $text-muted; height: 1; margin-bottom: 1; }
+    #selector-title { text-style: bold; height: auto; }
+    #selector-subtitle { color: $text-muted; height: auto; margin-bottom: 1; }
     #selector-scopes { height: auto; margin-bottom: 1; }
-    #selector-scopes Button { margin-right: 1; }
+    #selector-card Button { min-width: 0; width: auto; margin-right: 1; padding: 0 1; }
+    DbtBuildSelectorScreen.narrow #selector-scopes { layout: vertical; }
     #selector-state-row { height: auto; margin-bottom: 1; }
     #selector-state-path { width: 1fr; height: 3; margin-left: 1; }
     #selector-command {
-        height: auto; max-height: 6; padding: 1;
+        height: auto; padding: 1;
         background: $background; border: round $primary 50%;
         text-style: bold; color: $text-success;
     }
     #selector-details { height: auto; max-height: 14; margin-top: 1; }
-    #selector-status { height: 1; color: $text-muted; margin-top: 1; }
-    #selector-buttons { height: auto; align-horizontal: right; margin-top: 1; }
-    #selector-buttons Button { margin-left: 1; }
+    #selector-status { height: auto; color: $text-muted; margin-top: 1; }
+    #selector-buttons { dock: bottom; height: 2; padding-top: 1; align-horizontal: right; background: $surface; }
+    DbtBuildSelectorScreen.narrow #selector-buttons { layout: vertical; height: 4; }
     """
 
     def __init__(
@@ -513,6 +525,8 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         index: DbtIndex | None = None,
         default_state_path: str = "",
         can_run: bool = True,
+        scope: SelectorScope = SelectorScope.DOWNSTREAM,
+        preview_reason: str = "",
         target: DbtTarget | None = None,
         target_settings: DbtTargetSettings | None = None,
     ) -> None:
@@ -522,10 +536,11 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         self._index = index
         self._target = target
         self._target_settings = target_settings
-        self._scope = SelectorScope.DOWNSTREAM
+        self._scope = scope
+        self._preview_reason = preview_reason
         self._defer = False
         self._state_path = default_state_path
-        self._can_run = can_run
+        self._can_run = can_run and not preview_reason
         proj_file = state.workspace / "dbt_project.yml"
         proj_text = proj_file.read_text(encoding="utf-8", errors="replace") if proj_file.is_file() else None
         self._manifest = (
@@ -543,13 +558,13 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         )
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="selector-card"):
+        with VerticalScroll(id="selector-card"):
             yield Static("Diff-Driven dbt Build Selector", id="selector-title", markup=False)
             yield Static(f"{self._report.label} · {self._report.summary_text()}", id="selector-subtitle", markup=False)
             with Horizontal(id="selector-scopes"):
                 yield Button("Changed only", id="scope-changed", compact=True)
-                yield Button("Changed + Downstream (+)", id="scope-downstream", variant="primary", compact=True)
-                yield Button("Upstream + Changed + Downstream (+m+)", id="scope-both", compact=True)
+                yield Button("+ Downstream (m+)", id="scope-downstream", compact=True)
+                yield Button("Upstream + downstream (+m+)", id="scope-both", compact=True)
             with Horizontal(id="selector-state-row"):
                 yield Checkbox("--defer --state", value=self._defer, id="selector-defer")
                 yield Input(value=self._state_path, placeholder="Baseline manifest state dir (optional)", id="selector-state-path")
@@ -558,9 +573,12 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
                 yield Static("", id="selector-notes", markup=False)
             yield Static("", id="selector-status", markup=False)
             with Horizontal(id="selector-buttons"):
-                yield Button("Copy Command", id="selector-copy")
-                yield Button("Run dbt Build", id="selector-run", variant="success", disabled=not self._can_run)
-                yield Button("Close", id="selector-close")
+                yield Button("Copy Command", id="selector-copy", compact=True)
+                yield Button("Run dbt Build", id="selector-run", compact=True, variant="success", disabled=not self._can_run)
+                yield Button("Close", id="selector-close", compact=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 80, "narrow")
 
     def on_mount(self) -> None:
         self._refresh_plan()
@@ -587,7 +605,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         self.query_one("#selector-command", Static).update(
             self.plan.command if not self.plan.empty else "No dbt resources affected by this diff."
         )
-        notes: list[str] = []
+        notes = [self._preview_reason] if self._preview_reason else []
         if self.plan.selectors:
             notes.append(f"Selectors ({len(self.plan.selectors)}): " + " ".join(self.plan.selectors))
         if self.plan.excluded_deleted:
@@ -600,6 +618,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
             notes.append("No changed dbt models, sources, seeds, snapshots, or tests detected.")
         self.query_one("#selector-notes", Static).update("\n".join(notes))
         self.query_one("#selector-run", Button).disabled = (not self._can_run) or self.plan.empty
+        self.query_one("#selector-copy", Button).disabled = self.plan.empty
 
     @on(Button.Pressed, "#scope-changed")
     def _set_changed(self) -> None:
@@ -2090,8 +2109,7 @@ class DiffController:
             chosen,
         )
 
-    def open_dbt_build_selector(self) -> None:
-        # Both the graph toolbar and the floating comparison can launch a build.
+    def open_dbt_build_selector(self, *, review: ReviewSelection | None = None) -> None:
         lineage = self.ide.lineage
         if lineage.visible and not lineage.project_action_allowed():
             return
@@ -2105,18 +2123,26 @@ class DiffController:
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         target_settings = self.ide.session.dbt_target_settings(home)
         try:
-            mgr.refresh(drafts=drafts)
-            report = self.impact_report or analyze_lineage_diff(
+            if review is None:
+                mgr.refresh(drafts=drafts)
+            report = analyze_lineage_diff(
                 mgr,
                 index=index,
                 graph=graph,
                 drafts=drafts,
                 dialect=self.ide.session.dialect,
                 target_settings=target_settings,
+                review=review,
             )
-        except (ShadowGitError, DbtError) as exc:
+        except (ShadowGitError, DbtError, OSError) as exc:
             self.ide._set_status(str(exc))
             return
+
+        preview_reason = ""
+        if review and review.proposals:
+            preview_reason = "Preview only. Apply pending proposals before running dbt on these files."
+        elif review and drafts.keys() & review.files.keys():
+            preview_reason = "Preview only. Save pending drafts before running dbt on these files."
 
         def run_selected(plan: DbtBuildPlan | None) -> None:
             if plan is None or plan.empty:
@@ -2146,6 +2172,8 @@ class DiffController:
                 report,
                 index=index,
                 can_run=self.ide.session.dbt_enabled,
+                scope=SelectorScope.CHANGED_ONLY if review else SelectorScope.DOWNSTREAM,
+                preview_reason=preview_reason,
                 target_settings=target_settings,
             ),
             run_selected,

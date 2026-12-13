@@ -259,7 +259,7 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
             app.open_dbt_file(str(home), path)
             await pilot.pause()
             assert not app.runs.records and not (home / "target").exists()
-            assert app.query_one("#run-mode", Select).value == "dbt-build-test"
+            assert str(app.query_one("#run-query", Button).label) == "Build & test"
             assert await pilot.click("#run-query")
             passed = await completed_run(app, pilot, 1)
             assert (passed.status, passed.exit_code) == ("success", 0), passed.messages
@@ -271,9 +271,8 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
             query_page = app._document_identity
             app.open_dbt_file(str(home), path)
             app.editor.load_text(failing_sql)
-            await choose_run_mode(app, pilot, "dbt-test-file")
             assert [r.id for r in app.runs.records] == [passed.id]
-            assert await pilot.click("#run-query")
+            await choose_run_mode(app, pilot, "dbt-test-file")
             failed = await completed_run(app, pilot, 2)
             assert (failed.status, failed.exit_code) == ("failed", 1), failed.messages
             assert {uid: node.status for uid, node in failed.nodes.items()} == {test_id: "fail"}
@@ -317,11 +316,7 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             await pilot.press("enter")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            scope = app.query_one("#dbt-model-run", Select)
-            await pilot.click(scope)
-            assert scope.expanded
-            scope.query_one(OptionList).highlighted = next(i for i, (_, key) in enumerate(scope._options) if key == "run-with-deps")
-            await pilot.press("enter")
+            await choose_run_mode(app, pilot, "dbt-run-with-deps")
             assert app.screen is app.screen_stack[0] and not app.runs.records and not (root / "target").exists()
             models = app.runs_panel.query_one("#dbt-run-models", OptionList)
             assert models.is_on_screen
@@ -339,6 +334,8 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
             app.editor.load_text(authored)
             app.editor.move_cursor((0, 14))
             await choose_run_mode(app, pilot, "dbt-compile")
+            assert isinstance(app.screen, DbtRunScreen)
+            await pilot.press("escape")
             app.editor.focus()
             await pilot.press("ctrl+enter")
             async with asyncio.timeout(30):
@@ -346,7 +343,7 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
                     await pilot.pause(.05)
             assert app.query_one("#results-table", ResultsTable).raw_rows == ((1001,),)
             assert app.query_one("#results-table", ResultsTable).is_on_screen
-            assert app.query_one("#run-mode", Select).value == "dbt-compile"
+            assert str(app.query_one("#run-query", Button).label) == "Compile model"
             assert [run.id for run in app.runs.records] == [record.id]
             with closing(sqlite3.connect((root / "pagila.sqlite3").as_uri() + "?mode=ro", uri=True)) as con:
                 assert con.execute("select row_count from pagila_analytics_row_count").fetchall() == [(1000,)]

@@ -2875,8 +2875,16 @@ class DbtExplorer(Vertical):
 
     @on(Tree.NodeSelected, "#dbt-tree")
     def _select(self, event: Tree.NodeSelected) -> None:
-        if (not self.ide.session.dbt_enabled or self.home is None or self.home != self.ide.session.dbt_project_dir
-                or self.workspace != self.ide.session.source_key()):
+        if (self.ide._closing or self.ide._modal_open() or not self.ide.session.dbt_enabled
+                or not self.home or self.home != self.ide.session.dbt_project_dir
+                or self.workspace != self.ide._workspace_key or self.workspace != self.ide.session.source_key()):
+            return
+        # NodeSelected can outlive a tree reset. Its relative path must never be
+        # interpreted against a different source's or project's new root.
+        root = event.node
+        while root.parent is not None:
+            root = root.parent
+        if root is not event.control.root:
             return
         if isinstance(event.node.data, ArtifactFolder):
             self.ide.action_new_dbt_file(folder=event.node.data)

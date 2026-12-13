@@ -36,7 +36,7 @@ def page_title(page: dict) -> str:
 class CurrentPageTab(Horizontal):
     def on_click(self, event: events.Click) -> None:
         if event.button == 1:
-            cast("DataPugApp", self.app)._focus_editor()
+            cast("DataPugApp", self.app)._focus_editor(full=True)
 
 
 class _CompactPageTab(Horizontal):

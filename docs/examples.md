@@ -12,13 +12,13 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 **To build the example:** With `uv` on `PATH`, click **Run** from the project README. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
 
-**To run a model:** Open **Run Model** above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
+**To run a model:** Open the **Run** dropdown above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
 
 **To run an open test:** Open `tests/valid_row_count.sql` and press **F5**. **Build & test** starts immediately, building its upstream models and running just that test. Choose **Test file** to test existing models without rebuilding them. Click **Runs** to revisit the result; **Ctrl+click** a test row to open its file.
 
 A successful build creates eight views (seven staging models and `pagila_analytics_row_count`), three fact tables and three dimension tables. The count is 1,000 films. The generated README includes terminal commands, a query joining all three dimensions and a [rental modeling exercise](#build-the-missing-rentals-fact-table).
 
-**AI Apply is not a build:** Applying a new model saves its project files. Use **Run Model** to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
+**AI Apply is not a build:** Applying a new model saves its project files. Choose a model run from the **Run** dropdown to create its table or view in SQLite. The schema reloads after the dbt run; use **Refresh schema** after changes made outside DataPug. Schema reads are metadata-only and do not create a native SQLite connection.
 
 **To remove an example:** Select it in the source menu, choose **Remove project from list**, and confirm. Its files, database and saved drafts stay intact so you can reopen it. Delete that example's directory yourself when you no longer want its files. Other example copies are independent.
 

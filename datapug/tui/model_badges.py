@@ -250,6 +250,16 @@ class ModelBadges:
 EMPTY_BADGES = ModelBadges()
 
 
+@dataclass(frozen=True, slots=True)
+class ProposedEdit:
+    """A remaining file proposal and its owning conversation, not a graph impact."""
+
+    path: str
+    chat_id: str
+    patch: LinePatch | None = None
+    page: bool = False
+
+
 @dataclass(frozen=True)
 class WorkspaceModelBadges:
     """Immutable snapshot of all model/file/dataset badges for the active dbt workspace."""
@@ -264,6 +274,7 @@ class WorkspaceModelBadges:
     failed_resources_any_pkg: dict[tuple[str, str, str], str] = field(default_factory=dict)
     failed_model_names: dict[str, str] = field(default_factory=dict)
     ai_paths: frozenset[str] = frozenset()
+    proposals: tuple[ProposedEdit, ...] = field(default=(), repr=False)
     ai_node_keys: frozenset[str] = frozenset()
     git_path_status: dict[str, str] = field(default_factory=dict)
     git_node_status: dict[str, str] = field(default_factory=dict)
@@ -700,6 +711,7 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
     # 2. Pending AI review edits: pre-Apply chat proposals + post-Apply shadow-git AI_REVIEW locks.
     ai_paths: set[str] = set()
     ai_node_keys: set[str] = set()
+    proposals: list[ProposedEdit] = []
 
     def mark_yaml_entries(path: str, entries: frozenset[EntryKey]) -> None:
         # for_path includes models documented in this YAML as well as YAML-native nodes.
@@ -708,8 +720,9 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
                 res.key for res in index.for_path(path) if (res.kind, res.source, res.name) in entries
             )
 
-    def mark_patch(path: str, patch: LinePatch) -> None:
+    def mark_patch(path: str, patch: LinePatch, chat_id: str, *, page: bool = False) -> None:
         if patch.hunks:
+            proposals.append(ProposedEdit(path, chat_id, patch, page))
             rel = _norm_path(path)
             ai_paths.add(rel)
             if index is not None and rel.lower().endswith(_YAML_SUFFIXES):
@@ -737,18 +750,20 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         if proposal.dbt_drafts:
             for path, patch in chat.file_patches().items():
                 if path:
-                    mark_patch(path, patch)
+                    mark_patch(path, patch, chat.id)
         if proposal.dbt_move is not None:
             for moved_path in (proposal.dbt_move.source, proposal.dbt_move.destination):
                 if moved_path:
                     ai_paths.add(_norm_path(moved_path))
-        if chat.target is not None and chat.target.dbt_file and (proposal.queries or proposal.dbt_document is not None):
+                    proposals.append(ProposedEdit(moved_path, chat.id))
+        if chat.target is not None and chat.target.dbt_file:
             link_home, link_path, _ = chat.target.dbt_file
             if _resolved_str(link_home) == resolved_home and link_path:
                 if proposal.queries:
                     ai_paths.add(_norm_path(link_path))
+                    proposals.append(ProposedEdit(link_path, chat.id, page=True))
                 elif (page_patch := chat.file_patches().get(None)) is not None:
-                    mark_patch(link_path, page_patch)
+                    mark_patch(link_path, page_patch, chat.id, page=True)
 
     mgr = ide.diff_controller.cached_manager(home)
     report = ide.diff_controller.impact_report
@@ -801,8 +816,7 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
             or (mgr.mode == DiffMode.GIT_DIFF and mgr._refresh_gen == 0 and mgr.base_ref == "HEAD")
         )
         if allow_git_badge_fallback:
-            badge = ide.git_badge
-            status = badge._snapshot[0] if badge._target == (home, workspace_key) else None
+            status, _ = ide.git_badge.snapshot_for(home, workspace_key)
             if status is not None and status.changes:
                 project_root = Path(home)
                 for change in status.changes:
@@ -891,6 +905,7 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         failed_resources_any_pkg=failed_resources_any_pkg,
         failed_model_names=failed_model_names,
         ai_paths=frozenset(ai_paths),
+        proposals=tuple(proposals),
         ai_node_keys=frozenset(ai_node_keys),
         git_path_status=git_path_status,
         git_node_status=git_node_status,

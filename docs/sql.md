@@ -8,7 +8,7 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 1. Click the database name and choose the source. It sets the dialect: PostgreSQL, SQLite for [Cloudflare D1](#cloudflare-d1), or DuckDB for a local Parquet file.
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
-3. Choose **Run SQL** in the dropdown, then press **Run**. Choosing a mode does not run it. **Ctrl+Enter** or **Run** in the command palette (`\run`) executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode.
+3. Open the arrow next to **Run** and choose **Run SQL**. Choosing an action starts it immediately; clicking the main button repeats it. **Ctrl+Enter** or **Run** in the command palette (`\run`) executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode.
 
 While a query runs, look for the orbit on **Run** and the submitting page tab. The ripple beside **Output** means the displayed rows are still the previous result. The footer shows elapsed time, including time spent waiting for cancellation. With motion disabled, the running state and clock are still visible.
 

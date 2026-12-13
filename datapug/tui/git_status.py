@@ -849,6 +849,9 @@ class GitStatusButton(Button):
             self._publish(None, "", project_switch=True)
             self.request_status()
 
+    def snapshot_for(self, home: str, workspace: str) -> tuple[GitStatus | None, str]:
+        return self._snapshot if self._target == (home, workspace) else (None, "")
+
     def request_status(self) -> None:
         if self._target is None or not self.is_mounted:
             return
@@ -876,13 +879,13 @@ class GitStatusButton(Button):
             self._reading = False
 
     def _publish(self, status: GitStatus | None, error: str, *, project_switch: bool = False) -> None:
-        previous, _ = self._snapshot
+        previous, previous_error = self._snapshot
         if ((previous.root, previous.worktree_id, previous.head) if previous else None) != (
             (status.root, status.worktree_id, status.head) if status else None
         ):
             self.post_message(self.HeadChanged(initial=(previous is None or project_switch)))
         self._snapshot = status, error
-        if status != previous:
+        if status != previous or error != previous_error:
             self.post_message(self.SnapshotChanged())
         self.display = status is not None or bool(error)
         dirty = bool(status and status.changes)

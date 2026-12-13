@@ -3,7 +3,7 @@ import pytest
 import yaml
 
 from datapug.yaml_form import YamlFormDocument, YamlFormError
-from datapug.yaml_test_cells import TEST_NAMES, display_test, edit_test, table_details
+from datapug.yaml_test_cells import TEST_NAMES, append_test_row, display_test, edit_test, table_details
 
 
 def _test(source: str):
@@ -126,6 +126,41 @@ def test_no_silent_scalar_type_changes_or_config_deletion():
     for cell in ("", "config.limit=abc", 'config.limit="1"'):
         with pytest.raises(YamlFormError, match="Fields"):
             edit_test("Unique", cell, original)
+
+
+def test_sheet_row_resolves_full_resource_names_and_preserves_versions_and_source_scope():
+    source = ('# keep\r\nmodels: [{name: orders, versions: [{v: 1}, {v: 2, columns: [{name: id, tests: [unique]}]}]}]\r\n'
+              'sources: [{name: raw, tables: [{name: orders, description: "keep"}]}]\r\n')
+    text, path = append_test_row(YamlFormDocument(source), 'orders v2', 'id', 'not_null', '', tests={})
+    assert text == source.replace('[unique]', '[unique, not_null]')
+    assert path == ('models', 0, 'versions', 1, 'columns', 0, 'tests', 1)
+    after, path = append_test_row(YamlFormDocument(text), 'raw.orders', 'off', 'pkg.manual', '', tests={})
+    assert path == ('sources', 0, 'tables', 0, 'columns', 0, 'data_tests', 0)
+    expected = yaml.safe_load(text)
+    expected['sources'][0]['tables'][0]['columns'] = [{'name': 'off', 'data_tests': ['pkg.manual']}]
+    assert yaml.safe_load(after) == expected
+
+
+@pytest.mark.parametrize(('rows', 'column'), [
+    ('[{name: orders}, {name: orders}]', 'id'),
+    ('[{name: orders, columns: [{name: id}, {name: id}]}]', 'id'),
+    ('[{name: different}]', 'id'),
+    ('[{name: orders}]', ''),
+    ('[{name: orders, columns: [{name: id, tests: [unique]}]}]', 'id'),
+    ('[{name: orders, columns: [{name: id, tests: broken}]}]', 'id'),
+    ('[{name: orders, columns: [{name: id, tests: [], data_tests: []}]}]', 'id'),
+])
+def test_sheet_row_rejects_ambiguous_missing_or_duplicate_target(rows, column):
+    with pytest.raises(YamlFormError):
+        append_test_row(YamlFormDocument('models: ' + rows), 'orders', column, 'Unique', '', tests={})
+
+
+def test_partial_suggestion_is_free_text_only_with_explicit_submit():
+    doc = YamlFormDocument('models: [{name: orders}]')
+    with pytest.raises(YamlFormError):
+        append_test_row(doc, 'orders', 'sku', 'not_n', '', tests={}, explicit=False)
+    text, _ = append_test_row(doc, 'orders', 'sku', 'not_n', '', tests={})
+    assert yaml.safe_load(text)['models'][0]['columns'] == [{'name': 'sku', 'data_tests': ['not_n']}]
 
 
 def test_source_table_details_are_literal_even_for_yaml_looking_text():

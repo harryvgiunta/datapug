@@ -1,6 +1,8 @@
 """An editor positioned over the active spreadsheet cell, never a second form."""
 from __future__ import annotations
 
+from itertools import islice
+
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -13,7 +15,8 @@ from textual.widgets import Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
 from datapug.dbt_generic_tests import GenericTest
-from datapug.yaml_test_cells import raw_test_name, test_choices
+from datapug.yaml_form import YamlFormDocument
+from datapug.yaml_test_cells import named_items, raw_test_name, sheet_resources, test_choices
 
 from .editing import DraftTextArea
 from .yaml_sheet import YamlSheet
@@ -21,6 +24,7 @@ from .yaml_sheet import YamlSheet
 _KINDS = [('Text', 'text'), ('Whole number', 'integer'), ('Decimal', 'number'),
           ('True / false', 'boolean'), ('Blank', 'null'), ('Group', 'mapping'), ('Items', 'list')]
 _NO_VALUE = {'null', 'mapping', 'list'}
+_ROW_PARTS = ('model', 'column', 'key', 'value')
 
 
 class YamlFields(Vertical):
@@ -72,8 +76,13 @@ class YamlFields(Vertical):
         self.tests: dict[str, GenericTest] = {}
         self._column = False
         self._test_names: tuple[str, ...] = ()
+        self._row_doc: YamlFormDocument | None = None
+        self._target_names: tuple[str, ...] = ()
+        self._default_model = ''
 
     def compose(self) -> ComposeResult:
+        self._model = Input(id='yaml-model', placeholder='Model in this file', compact=True, select_on_focus=False)
+        self._column_name = Input(id='yaml-column', placeholder='Optional column', compact=True, select_on_focus=False)
         self._name_input = Input(id='yaml-key', compact=True, select_on_focus=False)
         self._scalar = DraftTextArea(tab_behavior='focus', compact=True, id='yaml-value')
         self._details = DraftTextArea(placeholder='Physical name or identifier=…; description=…',
@@ -82,6 +91,8 @@ class YamlFields(Vertical):
         self._options = OptionList(id='yaml-choices', compact=True, markup=False)
         self._arguments = Static(id='yaml-arguments', markup=False)
         self._error = Static(id='yaml-error', markup=False)
+        yield self._model
+        yield self._column_name
         yield self._name_input
         yield self._scalar
         yield self._details
@@ -134,7 +145,7 @@ class YamlFields(Vertical):
             self._setup_tests()
             if self._part == 'key':
                 self._filter_tests(refresh=True)
-            else:
+            elif self._part == 'value':
                 self._show_arguments()
             self._place()
 
@@ -161,6 +172,33 @@ class YamlFields(Vertical):
                                      if previous and previous.id is not None and previous.id in self._choices else None)
         self._options.display = bool(self._choices) and not self._error.display
 
+    def _setup_targets(self, entry: Input) -> None:
+        doc = self._row_doc
+        assert doc is not None
+        resources = sheet_resources(doc)
+        if entry is self._model:
+            names = (label for _, label in resources)
+        else:
+            names = (column for path, label in resources if label == self._model.value
+                     for _, column in named_items(doc, (*path, 'columns')))
+        self._target_names = tuple(dict.fromkeys(name for name in names if name and name.isprintable()))
+        entry.suggester = SuggestFromList(self._target_names, case_sensitive=False)
+
+    def _filter_targets(self, *, all_names: bool = False) -> None:
+        target = self._model if self._part == 'model' else self._column_name
+        query = '' if all_names else target.value.casefold()
+        self._choices = tuple(islice((name for name in self._target_names if query in name.casefold()), 100))
+        self._options.set_options(Option(Text(name), id=name) for name in self._choices)
+        self._options.highlighted = None
+        self._options.display = bool(self._choices) and not self._error.display
+
+    @property
+    def row_values(self) -> tuple[str, str, str, str]:
+        return self._model.value, self._column_name.value, self._name_input.value, self._scalar.text
+
+    def focus_column(self, column: int, seed: str | None = None) -> None:
+        self.focus_part(_ROW_PARTS[column], seed=seed)
+
     def _show_arguments(self) -> None:
         test = self.tests.get(raw_test_name(self._name_input.value))
         hint = test.hint if test else ''
@@ -169,13 +207,20 @@ class YamlFields(Vertical):
 
     def begin(self, *, key: str | None, kind: str, value: str, part: str,
               has_children: bool, adding: bool, resource: str | None = None,
-              seed: str | None = None, column: bool = False) -> None:
+              seed: str | None = None, column: bool = False, row_doc: YamlFormDocument | None = None) -> None:
         self._initial = (key, kind, '' if kind in _NO_VALUE else value)
+        self._row_doc = row_doc
+        if row_doc is not None:
+            part = _ROW_PARTS[self.sheet.cursor_column]
+            models = tuple(islice(sheet_resources(row_doc), 2)) if part != 'model' else ()
+            self._default_model = models[0][1] if len(models) == 1 else ''
+            self._model.value = self._default_model
+            self._column_name.value = ''
         self._adding = adding
         self._resource = resource
         self._table = adding and resource == 'Table'
         self._column = column
-        if resource == 'Test':
+        if resource == 'Test' and row_doc is None:
             self._setup_tests()
         else:
             self._name_input.suggester = None
@@ -203,6 +248,13 @@ class YamlFields(Vertical):
             else:
                 part = 'kind'
         self._part = part
+        self._model.display = part == 'model'
+        self._column_name.display = part == 'column'
+        if self._row_doc is not None:
+            self._error.display = False
+            self._column = bool(self._column_name.value)
+            if part == 'key':
+                self._setup_tests()
         self._options.display = False
         self._arguments.display = False
         self._name_input.display = part == 'key'
@@ -210,7 +262,9 @@ class YamlFields(Vertical):
         self._details.display = part == 'details'
         self._kind_input.display = part == 'kind'
         column = self.sheet.cursor_column
-        if test:
+        if self._row_doc is not None:
+            column = _ROW_PARTS.index(part)
+        elif test:
             column = 2 if part == 'key' else 3
         elif not self.sheet.tests:
             column = 1 if part == 'key' else 2
@@ -228,7 +282,18 @@ class YamlFields(Vertical):
             self._options.highlighted = None
             self._options.display = seed is None
         self._place()
-        if part == 'kind':
+        if part in {'model', 'column'}:
+            entry = self._model if part == 'model' else self._column_name
+            self._setup_targets(entry)
+            self.screen.set_focus(entry, scroll_visible=False)
+            if seed is None:
+                entry.select_all()
+            else:
+                entry.value = seed
+                entry.cursor_position = len(seed)
+            self._filter_targets(all_names=seed is None)
+            self._place()
+        elif part == 'kind':
             self._kind_input.focus()
             self._kind_input.expanded = True
         elif part == 'key':
@@ -271,12 +336,18 @@ class YamlFields(Vertical):
 
     @property
     def dirty(self) -> bool:
+        if self._row_doc is not None:
+            return self.row_values != (self._default_model, '', '', '')
         return self._initial is not None and (self.values() != self._initial or bool(self.table_details))
 
     def close(self) -> None:
         self.display = False
         if self._initial is not None:
             self._initial = None
+            self._row_doc = None
+            self._target_names = ()
+            self._model.suggester = self._column_name.suggester = None
+            self._model.value = self._column_name.value = ''
             self._kind_input.expanded = False
             self._name_input.value = ''
             self._name_input.suggester = None
@@ -300,9 +371,18 @@ class YamlFields(Vertical):
             if event.value not in _NO_VALUE:
                 self.focus_part('value')
 
+    @on(Input.Changed, '#yaml-model')
+    @on(Input.Changed, '#yaml-column')
+    def _typing_target(self, event: Input.Changed) -> None:
+        if self._row_doc is not None and event.input.display:
+            self._error.display = False
+            self._filter_targets()
+            self._place()
+
     @on(Input.Changed, '#yaml-key')
     def _typing_name(self) -> None:
         if self._initial and self._part == 'key':
+            self._error.display = False
             if self._resource == 'Test':
                 self._filter_tests()
             elif self._name_input.value != self._initial[0]:
@@ -314,6 +394,10 @@ class YamlFields(Vertical):
         event.text_area.styles.height = min(4, event.text_area.document.line_count)
         if self._initial and self._part == 'value' and self._scalar.text != self._initial[2]:
             self._options.display = False
+            if self._row_doc is not None and self._error.display:
+                self._error.display = False
+                self._show_arguments()
+                self._place()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if self._kind_input.expanded:
@@ -323,11 +407,18 @@ class YamlFields(Vertical):
         if action == 'choice':
             return self._options.display
         if action == 'choices':
-            return (self._resource == 'Test' and self._part == 'key') or bool(self._choices) or not self._kind_input.disabled
+            return (self._resource == 'Test' and self._part != 'value') or bool(self._choices) or not self._kind_input.disabled
         return super().check_action(action, parameters)
 
     def action_choices(self) -> None:
-        if self._resource == 'Test' and self._part == 'key':
+        if self._part in {'model', 'column'}:
+            if self._options.display:
+                self._options.display = False
+            else:
+                self._error.display = False
+                self._filter_targets(all_names=True)
+            self._place()
+        elif self._resource == 'Test' and self._part == 'key':
             if self._options.display:
                 self._options.display = False
             else:
@@ -362,6 +453,11 @@ class YamlFields(Vertical):
     def _choose(self, index: int) -> None:
         choice = self._choices[index]
         self._options.display = False
+        if self._part in {'model', 'column'}:
+            entry = self._model if self._part == 'model' else self._column_name
+            entry.value = choice
+            self.action_move_field(1)
+            return
         if self._part == 'key':
             self._name_input.value = choice
             if self._needs_details():
@@ -374,7 +470,9 @@ class YamlFields(Vertical):
     def action_move_field(self, step: int) -> None:
         if self._initial is None:
             return
-        if self._part == 'key' and step > 0:
+        if self._row_doc is not None and 0 <= (column := _ROW_PARTS.index(self._part) + step) < 4:
+            self.focus_column(column)
+        elif self._part == 'key' and step > 0:
             self.focus_part('value')
         elif self._table and self._part == 'value' and step > 0:
             self.focus_part('details')
@@ -388,6 +486,8 @@ class YamlFields(Vertical):
     def action_submit_text(self) -> None:
         if self._options.display and self._options.highlighted is not None:
             self._choose(self._options.highlighted)
+        elif self._part in {'model', 'column'}:
+            self.action_move_field(1)
         elif self._part == 'key' and self._resource == 'Test' and not self._scalar.text and self._needs_details():
             self.focus_part('value')
         elif self._part == 'key' and self._adding and self._resource != 'Test':

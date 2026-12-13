@@ -214,14 +214,13 @@ def test_applied_customer_model_appears_only_after_explicit_build(tmp_path, monk
         async with app.run_test(size=(120, 40)) as pilot:
             await app.workers.wait_for_complete()
             status = app._publish_dbt_edits(DbtFiles(home), [DbtDraft(relative, DbtFile("", ""), sql, new_model=True)])
-            assert "Use Run Model" in status and (home / relative).read_text("utf-8") == sql
+            assert "Run dbt model" in status and (home / relative).read_text("utf-8") == sql
             assert relation not in tree_relations(app) and not app.runs.records
             with closing(sqlite3.connect(home / "shop.sqlite3")) as con:
                 assert not con.execute("select name from sqlite_schema where name='new_customers'").fetchone()
             app.open_dbt_file(str(home), relative)
             await app.workers.wait_for_complete()
             await choose_run_mode(app, pilot, "dbt-run")
-            assert await pilot.click("#run-query")
             await app.workers.wait_for_complete()
             assert app.runs.records and app.runs.records[0].status == "success", [r.messages for r in app.runs.records]
             await settle_catalog(app, pilot)

@@ -125,6 +125,7 @@ class WorkspaceRuns:
         record = RunRecord(uuid4().hex, *scope, label, destination, time())
         self._records.insert(0, record)
         self._active = record
+        app._sync_run_enabled()
         self._started = self._cancelling = False
         app.runs_panel.show_runs(self._records, select=record.id)
         receipt = app.dreams.capture()
@@ -240,6 +241,8 @@ class WorkspaceRuns:
                 else:
                     self._unsaved.pop(record.id, None)
                 self._active = self._task = None
+                if not app._closing:
+                    app._sync_run_enabled()
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
@@ -276,6 +279,7 @@ class WorkspaceRuns:
         record = RunRecord(uuid4().hex, *scope, label, str(spec.cwd.name), time(), kind="command")
         self._records.insert(0, record)
         self._active = record
+        app._sync_run_enabled()
         self._started = self._cancelling = False
         app.runs_panel.show_runs(self._records, select=record.id)
 
@@ -339,6 +343,8 @@ class WorkspaceRuns:
                 record.finished = max(record.started, time())
                 self._started = False
                 self._active = self._task = None
+                if not app._closing:
+                    app._sync_run_enabled()
                 if self._here(record):
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)

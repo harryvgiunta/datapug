@@ -92,8 +92,10 @@ async def test_real_estimates_pin_compare_and_refuse_write_without_executing(pos
             await app.workers.wait_for_complete()
             await pilot.pause()
 
+        app.editor.load_text('SELECT 42')
         await choose_run_mode(app, pilot, 'explain')
-        await explain('SELECT 42')
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         tabs = app.query_one('#result-tabs', TabbedContent)
         assert tabs.active == 'tab-plan'
         tree = tabs.get_pane('tab-plan').query_one(PlanTree)

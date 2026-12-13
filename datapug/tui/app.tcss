@@ -302,7 +302,6 @@ Tabs Tab:disabled {
     padding: 0 1;
 }
 
-#query-toolbar Select > SelectCurrent { height: 1; border: none !important; padding: 0; }
 /* The picker lives on the last row. Keep its open menu above the trigger. */
 #query-targets SelectOverlay { constrain: none inflect; margin-bottom: 1; }
 
@@ -1444,9 +1443,9 @@ App.-theme-datapug-dark {
     }
     #query-toolbar, #query-toolbar Button { background: $surface; }
     #output-controls Button { background: $panel; }
-    #query-toolbar #run-query { color: $primary; background: $workbench-selection; text-style: bold; }
-    #query-toolbar #run-query.-warning { color: $warning; background: $warning 15%; }
-    #query-toolbar #run-query:focus { text-style: bold underline; }
+    #query-toolbar #run-split Button { color: $primary; background: $workbench-selection; text-style: bold; }
+    #query-toolbar #run-split Button.-warning { color: $warning; background: $warning 15%; }
+    #query-toolbar #run-split Button:focus { text-style: bold underline; }
 
     Tabs { height: 2; background: $panel; }
     Tabs Tab, Tabs Tab:hover, Tabs Tab:disabled, Tabs Tab.-active, Tabs:focus Tab.-active {

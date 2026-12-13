@@ -712,7 +712,7 @@ class LineageWorkspace:
 
     def context(self) -> tuple | None:
         ide = self.ide
-        if not ide.session.dbt_enabled or ide.function_mode:
+        if not ide.session.dbt_enabled or ide.function_mode or ide._workspace_key != ide.session.source_key():
             return None
         home = ide._dbt_home
         return (ide._workspace_key, id(ide.session.source), home, ide.session.dbt_target_settings(home),
@@ -727,7 +727,8 @@ class LineageWorkspace:
     @property
     def current(self) -> bool:
         authoring = self.ide.dbt_authoring
-        if self.graph is None or self._context != self.context() or self.graph is not authoring._feedback.graph:
+        if (self.graph is None or self._context is None or self._context != self.context()
+                or self.graph is not authoring._feedback.graph):
             return False
         published, current = authoring._published, authoring._site()
         # A focus-only neighborhood request does not invalidate cached navigation.
@@ -775,9 +776,8 @@ class LineageWorkspace:
         self.graph = None
         self.trace = None
         self.selected = None
-        self.root = self.requested_focus = ''
-        self.is_open = self.visible = self.split = self.graph_edit = False
-        self.graph_edit_key = self.graph_show_key = ''
+        self.root = ''
+        self.deactivate(close=True)
         self.impact_report = None
         self.canvas.set_impact_report(None)
         self.canvas.clear()
@@ -901,7 +901,7 @@ class LineageWorkspace:
 
     def open_graph(self, key: str = '') -> None:
         ide = self.ide
-        if not ide.session.dbt_enabled or ide.function_mode or ide._modal_open() or not ide._finish_yaml_edit():
+        if ide._closing or ide._modal_open() or self.context() is None or not ide._finish_yaml_edit():
             return
         self.sync()
         if key:
@@ -920,23 +920,33 @@ class LineageWorkspace:
         ide._sync_layout()
         if self.graph:
             self._display_graph(self.graph, key or self.canvas.focused_key or self.root)
-        ide.call_after_refresh(self.canvas.focus_view)
+        ide.call_after_refresh(self._focus_graph, self._context)
         ide.dbt_authoring.request()
         ide.diff_controller.request_lineage_impact(immediate=True)
 
+    def _focus_graph(self, context: tuple | None) -> None:
+        # Check the current tab, not is_on_screen (the previous frame during a layout pass).
+        ide = self.ide
+        if (self.visible and not self.editor_visible and not ide._closing and not ide._modal_open()
+                and context == self._context == self.context() and not self.code_popup.display
+                and not self.diff_popup.display):
+            ide.screen.set_focus(self.canvas.view)
+
+    def deactivate(self, *, close: bool = False) -> None:
+        """Leave the graph for a document. The next frame sync removes its overlays."""
+        self.visible = self.split = self.graph_edit = False
+        self.graph_edit_key = self.graph_show_key = ''
+        if close:
+            self.is_open = False
+            self.requested_focus = ''
+
     def show_sql(self) -> None:
         if self.visible:
-            self.visible = self.split = self.graph_edit = False
-            self.graph_edit_key = self.graph_show_key = ''
-            self.code_popup.close_popup()
-            self.diff_popup.close_popup()
+            self.deactivate()
             self.ide._sync_layout()
 
     def close(self) -> None:
-        self.is_open = self.visible = self.split = self.graph_edit = False
-        self.requested_focus = self.graph_edit_key = self.graph_show_key = ''
-        self.code_popup.close_popup()
-        self.diff_popup.close_popup()
+        self.deactivate(close=True)
         self.ide._sync_layout()
         self.ide._focus_editor()
 
@@ -1286,22 +1296,18 @@ class LineageWorkspace:
         node = graph.node(key)
         if not node.path:
             if self.visible and node.relation and (dataset := self._match_catalog_dataset(node.relation, graph.index.dialect)):
-                self.show_sql()
                 if self.ide.reveal_catalog_relation(dataset):
+                    self.show_sql()
                     self.ide._set_status(f'Opened catalog table {dataset}')
                     return
             self.ide._set_status('No authored file for this catalog or package resource.')
             return
-        home, workspace = self.ide._dbt_home, self.ide._workspace_key
-        self.show_sql()
-        self.ide.open_dbt_file(home, node.path, row=node.row)
-        link = self.ide._dbt_file
-        if split and link and (link['project_dir'], link['path'], self.ide._workspace_key) == (home, node.path, workspace):
+        if not self.ide.open_dbt_file(self.ide._dbt_home, node.path, row=node.row):
+            return
+        if split:
             self.is_open = self.visible = self.split = True
-            self.graph_edit = False
             self.ide._sync_layout()
             self.canvas.set_graph(graph, focus=key)
-            self.ide.editor.focus()
 
     def edit_node(self, key: str) -> None:
         """Spawn the full query editor floating inside the Lineage graph."""
@@ -1313,14 +1319,11 @@ class LineageWorkspace:
         if not node.path:
             self.ide._set_status('No authored file to edit for this catalog or package resource.')
             return
-        home, workspace = self.ide._dbt_home, self.ide._workspace_key
+        if not self.ide.open_dbt_file(self.ide._dbt_home, node.path, row=node.row, keep_lineage=True, focus_editor=False):
+            return
         self.code_popup.close_popup()
         self.diff_popup.close_popup()
         self.graph_show_key = ''
-        self.ide.open_dbt_file(home, node.path, row=node.row, keep_lineage=True, focus_editor=False)
-        link = self.ide._dbt_file
-        if not link or (link['project_dir'], link['path'], self.ide._workspace_key) != (home, node.path, workspace):
-            return
         self.is_open = self.visible = self.graph_edit = True
         self.split = False
         self.graph_edit_key = key
@@ -1330,7 +1333,7 @@ class LineageWorkspace:
         heading.tooltip = Content(title)
         self.ide._sync_layout()
         self._place_floating(self.ide.query_one('#editor-window'), reset=True)
-        self.ide.focus_raw_editor()
+        self.ide.focus_raw_editor(keep_lineage=True)
         self.ide.diff_controller.sync_editor()
         self.ide.diff_controller.schedule_draft_refresh(immediate=True)
         self.ide._set_status(f'Editing {node.path} in Lineage')
@@ -1651,7 +1654,6 @@ class LineageWorkspace:
         except (DbtError, OSError) as exc:
             ide._set_status(str(exc) if isinstance(exc, DbtError) else 'Cannot read this project relation mapping.')
             return
-        self.show_sql()
         ide._flush_workspace()
         ide._load_document(sql)
 

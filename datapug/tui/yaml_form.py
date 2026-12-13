@@ -10,12 +10,13 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
-from textual.widgets import Button, DataTable, Static
+from textual.timer import Timer
+from textual.widgets import Button, DataTable, Input, Static, TextArea
 from textual.worker import Worker
 
 from datapug.dbt_generic_tests import GenericTest
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath
-from datapug.yaml_test_cells import display_test, edit_test, table_details
+from datapug.yaml_test_cells import append_test_row, display_test, edit_test, table_details, test_collection
 from .yaml_fields import YamlFields
 from .yaml_sheet import YamlSheet
 
@@ -49,10 +50,11 @@ class _FieldEdit:
     path: YamlPath
     operation: str
     promote: YamlPath | None = None
+    row: int | None = None
 
     @property
     def resource(self) -> str | None:
-        if self.operation in {"add_test", "edit_test"}:
+        if self.operation in {"add_test", "edit_test", "new_row"}:
             return "Test"
         if self.operation == "rename":
             return _resource(self.path[:-2])
@@ -69,6 +71,8 @@ class _FieldEdit:
 
 class YamlForm(Vertical):
     """Browse, edit, and confirm removals without leaving the workspace screen."""
+
+    _ROW_IDLE = 2.5
 
     class PickModel(Message):
         """Open a model's tests from a settings-only sheet."""
@@ -110,6 +114,7 @@ class YamlForm(Vertical):
         self._document: YamlFormDocument | None = None
         self._filename = ""
         self._pending: _FieldEdit | None = None
+        self._row_timer: Timer | None = None
         self.sheet = YamlSheet()
         self.fields = YamlFields(self.sheet)
 
@@ -205,6 +210,11 @@ class YamlForm(Vertical):
             self._sync_tools()
 
     def _close_fields(self) -> None:
+        if self._row_timer is not None:
+            self._row_timer.stop()
+            self._row_timer = None
+        if self._pending is not None and self._pending.row is not None:
+            self.sheet.preview_row(self._pending.row, ('', '', '', ''))
         self._pending = None
         self.fields.close()
         self.query_one('#yaml-removal').display = False
@@ -221,9 +231,7 @@ class YamlForm(Vertical):
             if owner != path:
                 collection = path[:len(owner) + 1]
             else:
-                keys = doc.children(owner)
-                key = "tests" if (*owner, "tests") in keys and (*owner, "data_tests") not in keys else "data_tests"
-                collection = (*owner, key)
+                collection = test_collection(doc, owner)
             return _FieldEdit(doc, collection, "add_test"), _FieldEdit(doc, (*model, "columns"), "append_named")
         kind = doc.kind(path)
         parent = path if kind in {'mapping', 'list'} else path[:-1]
@@ -271,6 +279,8 @@ class YamlForm(Vertical):
         hints.extend(['Del remove', 'Ctrl+Z undo'])
         if self.fields.display:
             hints = ['Enter save', 'Tab next', 'Esc cancel', 'Ctrl+Space choices']
+        if self.sheet.new_row:
+            hints = ['New test', 'Tab next', 'Ctrl+Space choices', 'Enter or pause to save', 'Esc cancel']
         self.query_one('#yaml-hint', Static).update(' · '.join(hints))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
@@ -342,31 +352,42 @@ class YamlForm(Vertical):
             return
         if '\t' not in text and '\n' not in text:
             self.action_edit_cell(text)
-            if self._pending:
+            if self._pending and self._pending.row is not None:
+                self.fields.action_submit_text()
+            elif self._pending:
                 self._submit()
             return
         start, column = self.sheet.cursor_coordinate
         rows = text.splitlines()
-        if (column != 2 or start + len(rows) > self.sheet.row_count or len(rows) > 100
+        new_rows = self.sheet.new_row
+        if (column != (0 if new_rows else 2) or start + len(rows) > self.sheet.row_count or len(rows) > 100
                 or len(rows) * len(self.text) > 2_000_000):
-            self.notify('Paste a small block starting in Value or Test, within the existing rows.', severity='warning')
+            self.notify('Paste at Value or Test, or start a new test row at Model.', severity='warning')
             return
         # Address the original rows, and publish once. A bad final cell must not
         # commit the preceding rows, introduce a partial test, or create undo steps.
         working = self._document
         row = start
         try:
+            if new_rows:
+                self._require_test_signatures()
             for row, line in enumerate(rows, start):
+                if new_rows:
+                    parts = line.split('\t')
+                    if len(parts) not in (3, 4):
+                        raise YamlFormError('Paste Model, Column, Test and optional Details.')
+                    after, _ = append_test_row(working, parts[0], parts[1], parts[2], parts[3] if len(parts) == 4 else '',
+                                               tests=self.fields.tests)
+                    working = YamlFormDocument(after)
+                    continue
                 path, owner = self.sheet.row_paths(row)
                 if self.sheet.tests:
                     name, sep, detail = line.partition('\t')
                     if '\t' in detail:
                         raise YamlFormError('Paste Test and optional Details only.')
                     if path == owner:
-                        keys = working.children(owner)
-                        group = 'tests' if (*owner, 'tests') in keys and (*owner, 'data_tests') not in keys else 'data_tests'
                         pair = edit_test(name, detail, tests=self.fields.tests, column=_column(owner))
-                        after, _ = working.put_test((*owner, group), *pair)
+                        after, _ = working.put_test(test_collection(working, owner), *pair)
                     else:
                         original = working.test_values(path)
                         if not original or not isinstance(path[-1], int):
@@ -389,6 +410,12 @@ class YamlForm(Vertical):
         self._show_document(working, keep_location=True)
 
     def action_edit_cell(self, seed: str | None = None) -> None:
+        if self.sheet.new_row and self._document is not None:
+            if self._pending and self._pending.row == self.sheet.cursor_row:
+                self.fields.focus_column(self.sheet.cursor_column, seed)
+            elif self.finish_edit() and self.sheet.new_row:
+                self._start(_FieldEdit(self._document, (), 'new_row', row=self.sheet.cursor_row), 'key', seed)
+            return
         field = self.sheet.current_field
         if field is None or self._document is None:
             return
@@ -424,7 +451,11 @@ class YamlForm(Vertical):
                 self._start(_FieldEdit(self._document, path, op), part, seed)
 
     def action_add_field(self) -> None:
-        self._start_add(child=False)
+        if self.sheet.new_row:
+            self.sheet.move_cursor(column=0)
+            self.action_edit_cell()
+        else:
+            self._start_add(child=False)
 
     def action_add_child(self) -> None:
         self._start_add(child=True)
@@ -439,7 +470,7 @@ class YamlForm(Vertical):
     def _start(self, edit: _FieldEdit, part: str, seed: str | None = None) -> None:
         doc, path = edit.document, edit.path
         resource = edit.resource
-        adding = edit.operation in {"add", "append_named", "add_test"}
+        adding = edit.operation in {"add", "append_named", "add_test", "new_row"}
         kind, value = "text", ""
         if adding:
             key = "" if edit.adds_key or resource == "Test" else None
@@ -452,11 +483,11 @@ class YamlForm(Vertical):
             key = path[-1] if edit.operation == "edit" and path and isinstance(path[-1], str) else None
             kind, value = doc.kind(path), doc.value(path)
         self._pending = edit
-        if resource == 'Test' and part == 'key' and seed is None:
+        if resource == 'Test' and part == 'key' and (seed is None or edit.row is not None):
             self._refresh_tests()
         self.fields.begin(key=key, kind=kind, value=value, part=part, seed=seed,
                           has_children=not adding and bool(doc.children(path)), adding=adding, resource=resource,
-                          column=_column(self.sheet.current_field or ()))
+                          column=_column(self.sheet.current_field or ()), row_doc=doc if edit.row is not None else None)
         self._sync_tools()
 
     def action_remove_field(self) -> None:
@@ -485,13 +516,51 @@ class YamlForm(Vertical):
         pending = self._pending
         if pending is None:
             return
+        if pending.row is not None and not self.dirty and event and event.move:
+            self.action_keep_field()
+            self.sheet.action_step(event.move)
+            return
         if self.finish_edit(explicit=True) and self._pending is None:
             self.sheet.focus()
-            if event and event.move:
+            if pending.row is not None and event and event.move > 0:
+                self.sheet.move_cursor(row=self.sheet.first_blank, column=0, animate=False)
+            elif event and event.move:
                 self.sheet.action_step(event.move)
             elif pending.operation in {'edit', 'edit_test', 'rename'}:
                 self.sheet.move_cursor(row=min(self.sheet.row_count - 1, self.sheet.cursor_row + 1))
             self._sync_tools()
+
+    def _require_test_signatures(self) -> None:
+        # A still-loading project rule must not be treated as a no-argument custom test.
+        if self._test_worker and not self._test_worker.is_finished:
+            raise YamlFormError('Still loading project tests. Try again in a moment.')
+
+    @on(Input.Changed)
+    @on(TextArea.Changed)
+    def _row_changed(self) -> None:
+        pending = self._pending
+        if pending is None or pending.row is None:
+            return
+        if self._row_timer is not None:
+            self._row_timer.stop()
+        snapshot = self.fields.row_values
+        self.sheet.preview_row(pending.row, snapshot)
+        if not snapshot[0] or not snapshot[2].strip():
+            return
+
+        def save() -> None:
+            # A queued timer must not publish a later keystroke, row or page.
+            if (self._row_timer is not timer or self._pending is not pending or not self.is_on_screen
+                    or self.screen is not self.app.screen or not self.fields.has_focus_within
+                    or self.fields.row_values != snapshot):
+                return
+            if self._test_worker and not self._test_worker.is_finished:
+                self._row_changed()
+                return
+            if self.finish_edit(idle=True):
+                self.sheet.focus()
+
+        self._row_timer = timer = self.set_timer(self._ROW_IDLE, save)
 
     def on_descendant_blur(self, event: events.DescendantBlur) -> None:
         if self._pending is not None:
@@ -504,12 +573,18 @@ class YamlForm(Vertical):
             return
         if pending.operation == 'append_named' and pending.resource == 'Table':
             return
+        if pending.row is not None:
+            if not self.sheet.has_focus:
+                return
+            if pending.row == self.sheet.cursor_row:
+                self.fields.focus_column(self.sheet.cursor_column)
+                return
         if self.sheet.has_focus:
             self.finish_edit(next_selection=self.sheet.current_path)
         elif not self.has_focus_within:
             self.finish_edit()
 
-    def finish_edit(self, *, explicit: bool = False, next_selection: YamlPath | None = None) -> bool:
+    def finish_edit(self, *, explicit: bool = False, next_selection: YamlPath | None = None, idle: bool = False) -> bool:
         """Settle navigation; a table draft or a deletion requires explicit approval."""
         pending = self._pending
         if pending is None:
@@ -530,6 +605,9 @@ class YamlForm(Vertical):
                 raise YamlFormError("The draft changed. Cancel and select the field again.")
             if op == "remove":
                 after, selected = basis.change(op, path), path[:-1]
+            elif pending.row is not None:
+                self._require_test_signatures()
+                after, selected = append_test_row(basis, *fields.row_values, tests=fields.tests, explicit=explicit)
             else:
                 key, kind, value = fields.values()
                 # Promotion and append run on private snapshots. Only their combined
@@ -564,19 +642,25 @@ class YamlForm(Vertical):
             if not self._apply_edit(basis.text, after):
                 raise YamlFormError("The workspace draft changed. Cancel and select the field again.")
         except YamlFormError as exc:
+            if idle:
+                return False
             if op == "remove":
                 self.query_one('#yaml-removal', Static).update(str(exc))
             else:
-                fields.show_error(str(exc))
                 if not fields.has_focus_within:
-                    fields.focus_part("key" if pending.resource == "Test" else "value")
+                    if pending.row is not None:
+                        self.sheet.move_cursor(row=pending.row, animate=False)
+                        fields.focus_column(self.sheet.cursor_column)
+                    else:
+                        fields.focus_part("key" if pending.resource == "Test" else "value")
+                fields.show_error(str(exc))
             return False
         if not table_entry or self._document is not basis:
             self._close_fields()
         if self._document is basis and candidate is not basis:
             self._document = candidate
             target = selected if next_selection is None else next_selection
-            column = 2 if op in {"append_named", "add_test"} else self.sheet.cursor_column
+            column = 2 if op in {"append_named", "add_test", "new_row"} else self.sheet.cursor_column
             self.sheet.show_document(candidate, self._filename, target, tests=self.sheet.tests, column=column)
             self._sync_tools()
             if table_entry:

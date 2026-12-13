@@ -1,12 +1,13 @@
 """Use the same mounted controls as mouse and keyboard users."""
 import pytest
-from textual.widgets import Button, OptionList, Select, Tooltip
+from textual.widgets import Button, OptionList, Tooltip
 
 from datapug.tui.app import DataPugApp
+from datapug.tui.dbt import DbtFullRefreshConfirmScreen, DbtRunScreen
 from datapug.tui.destinations import ProjectConnectionScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
-from tests.test_execution_destinations import sqlite_project as sqlite_project
+from tests.test_execution_destinations import dispatches as dispatches, settle, sqlite_project as sqlite_project
 from tests.test_native_tui import async_test
 from tests.toolbar_support import choose_action, choose_run_mode
 
@@ -17,7 +18,7 @@ def assert_toolbar_above_editor(app):
     assert (toolbar.x, toolbar.right) == (editor.x, editor.right)
     assert toolbar.bottom <= editor.y
     controls = [app.query_one("#" + key) for key in
-                ("toolbar-new-query", "run-query", "run-mode", "dbt-model-run", "page-doc-ai", "dbt-view-controls",
+                ("toolbar-new-query", "run-query", "run-arrow", "page-doc-ai", "dbt-view-controls",
                  "git-diff-controls", "open-find", "format-query", "query-actions")]
     visible = [control for control in controls if control.display]
     positions = [(control.region.y, control.region.x) for control in visible]
@@ -77,7 +78,7 @@ async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, p
 
 
 @async_test
-async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path):
+async def test_run_choices_leave_native_shortcuts_and_new_page_default_intact(tmp_path):
     home = project(tmp_path)
     path = "models/orders.sql"
     put(home, path, "select 12 as count\n")
@@ -94,15 +95,17 @@ async def test_toolbar_modes_do_not_execute_or_replace_native_shortcuts(tmp_path
         assert app.editor.region.bottom <= target.region.y < app.query_one("#output-slot").region.y
         assert str(app.query_one("#run-query", Button).label) == "Connect to run"
 
-        await choose_run_mode(app, pilot, "dbt-compile")
-        await choose_run_mode(app, pilot, "dbt-run")
+        await choose_run_mode(app, pilot, "dbt-selection")
+        assert app.runs_panel.query_one("#dbt-run-options").is_on_screen
+        await pilot.press("escape", "escape")
+        assert str(app.query_one("#run-query", Button).label) == "Run selection…"
         assert app.screen is workspace_screen and not app.session.history and not (home / "target").exists()
         app.editor.focus()
         await pilot.press("ctrl+enter")
         assert isinstance(app.screen, ProjectConnectionScreen)  # Always native Run, never materialize.
         await pilot.press("escape")
         assert await pilot.click("#toolbar-new-query")
-        assert app.query_one("#run-mode", Select).value == "sql"
+        assert str(app.query_one("#run-query", Button).label) == "Connect to run"
         assert app.screen is workspace_screen and not app.session.history and not (home / "target").exists()
 
 
@@ -120,8 +123,8 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         sidebar = app.query_one("#show-sidebar", Button)
         assert not show.is_on_screen
         assert await pilot.click(tabs.get_tab("tab-schema"))
-        mode = app.query_one("#run-mode", Select)
-        assert mode.value == "dbt-query" and mode.is_on_screen
+        arrow = app.query_one("#run-arrow", Button)
+        assert str(app.query_one("#run-query", Button).label) == "Preview SQL" and arrow.is_on_screen
         schema = app.query_one("#schema-tree")
         wide = assert_toolbar_above_editor(app)
         assert schema.is_on_screen and schema.region.right <= wide.x
@@ -158,20 +161,20 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.pause()
         narrow = assert_toolbar_above_editor(app)
         assert tabs.active == "tab-dbt" and app.query_one("#explorer-slot").region.right <= narrow.x
-        scope = app.query_one("#dbt-model-run", Select)
-        assert scope.is_on_screen and mode.is_on_screen
-        scope.focus()
+        assert arrow.is_on_screen
+        arrow.focus()
         await pilot.press("enter")
-        assert scope.expanded
-        menu = scope.query_one(OptionList)
+        menu = app.screen.query_one("#run-action-list", OptionList)
         assert app.screen.get_widget_at(*menu.content_region.center)[0] is menu
         await pilot.press("escape")
-        await pilot.click(mode)
-        assert mode.expanded
-        menu = mode.query_one(OptionList)
-        index = next(i for i, (_, value) in enumerate(mode._options) if value == "dbt-compile")
+        assert await pilot.click(arrow)
+        menu = app.screen.query_one("#run-action-list", OptionList)
+        index = menu.get_option_index("dbt-compile")
         await pilot.click(offset=(menu.content_region.x + 1, menu.content_region.y + index))
-        assert mode.value == "dbt-compile" and not mode.expanded
+        await pilot.pause()
+        assert isinstance(app.screen, DbtRunScreen)
+        await pilot.press("escape")
+        assert str(app.query_one("#run-query", Button).label) == "Compile model"
         assert not app.session.history and not (sqlite_project / "target").exists()
 
         assert await pilot.click("#explorer-close")
@@ -195,7 +198,7 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         assert tabs.active == "tab-dbt" and not app.session.pane_visibility["schema"]
         assert app.query_one("#explorer-slot").is_on_screen
         assert not show.is_on_screen
-        assert not any(control.is_on_screen for control in (app.query_one("#run-query"), mode, scope))
+        assert not any(control.is_on_screen for control in (app.query_one("#run-query"), arrow))
         await pilot.press("escape")
         assert_toolbar_above_editor(app)
         assert show.is_on_screen
@@ -210,6 +213,102 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.press("escape")
         assert not app.runs_panel.is_on_screen and not app.runs.records
         assert_toolbar_above_editor(app)
+
+
+@async_test
+async def test_native_run_choice_executes_once_and_survives_dbt_toggle(tmp_path, parquet_source):
+    home = project(tmp_path)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(128, 42)) as pilot:
+        run = app.query_one("#run-query", Button)
+        arrow = app.query_one("#run-arrow", Button)
+        assert not arrow.is_on_screen
+        assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+        app.editor.load_text("select 42 as answer")
+        await settle(app, pilot)
+        assert await pilot.click(arrow)
+        menu = app.screen.query_one("#run-action-list", OptionList)
+        assert [opt.id for opt in menu.options if not opt.id.startswith("dbt-")] == ["sql"]
+        assert menu.highlighted == menu.get_option_index("sql") and not app.session.history
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app._main_outcome.rows == [[42]] and len(app.session.history) == 1
+        await choose_run_mode(app, pilot, "dbt-selection")
+        assert app.runs_panel.query_one("#dbt-run-options").is_on_screen
+        await pilot.press("escape", "escape")
+        assert app.set_dbt_enabled(False)
+        await settle(app, pilot)
+        assert not arrow.is_on_screen and not run.disabled
+        app.editor.load_text("select 43 as answer")
+        assert await pilot.click(run)
+        await settle(app, pilot)
+        assert app._main_outcome.rows == [[43]] and len(app.session.history) == 2
+        assert not app.runs.records
+
+
+@async_test
+async def test_run_arrow_launches_once_repeats_scope_and_resets_on_page_change(sqlite_project, dispatches):
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(132, 44)) as pilot:
+        app.open_dbt_file(str(sqlite_project), "models/orders.sql")
+        await settle(app, pilot)
+        run, arrow = (app.query_one(key, Button) for key in ("#run-query", "#run-arrow"))
+        assert run.region.right == arrow.region.x and run.region.y == arrow.region.y
+        assert str(run.label) == "Preview model"
+        assert await pilot.click(arrow)
+        menu = app.screen.query_one("#run-action-list", OptionList)
+        ids = [option.id for option in menu.options]
+        assert len(ids) == len(set(ids))
+        assert set(ids) == {
+            "dbt-compile", "dbt-preview", "dbt-preview-cte", "dbt-selection", "dbt-run", "dbt-build", "dbt-test",
+            "dbt-run-with-deps", "dbt-run-with-descendants", "dbt-run-with-both", "dbt-run-full-refresh",
+            "dbt-build-full-refresh", "dbt-seed", "dbt-snapshot", "dbt-source-freshness", "dbt-run-operation",
+            "dbt-compile-project", "dbt-debug",
+        }
+        assert not dispatches and not app.runs.records
+        assert await pilot.click(menu, offset=(2, 1 + menu.get_option_index("dbt-run-with-deps")))
+        await settle(app, pilot)
+        assert [plan.model_scope for plan in dispatches] == ["run-with-deps"]
+        assert str(run.label) == "Run + ancestors" and "ancestors" in str(run.tooltip)
+        assert await pilot.click(run)
+        await settle(app, pilot)
+        assert [plan.model_scope for plan in dispatches] == ["run-with-deps"] * 2
+        app.editor.focus()
+        await pilot.press("alt+r")
+        menu = app.screen.query_one("#run-action-list", OptionList)
+        assert menu.highlighted == menu.get_option_index("dbt-run-with-deps")
+        await pilot.press("enter")  # Reselecting the same command is an invocation too.
+        await settle(app, pilot)
+        assert [plan.model_scope for plan in dispatches] == ["run-with-deps"] * 3
+        run.focus()
+        await pilot.press("down", "end", "escape")
+        assert str(run.label) == "Run + ancestors" and len(dispatches) == 3
+        assert await pilot.click("#toolbar-new-query")
+        assert str(run.label) == "Run selection…"
+        app.editor.load_text("select 1")
+        await pilot.pause()
+        assert str(run.label) == "Preview SQL" and len(dispatches) == 3
+        assert await pilot.click(arrow)
+        menu = app.screen.query_one("#run-action-list", OptionList)
+        assert "dbt-preview-cte" not in {option.id for option in menu.options}
+        await pilot.click(offset=(0, 0))
+        assert app.screen is app.screen_stack[0] and len(dispatches) == 3
+
+
+@pytest.mark.parametrize("command", ["run", "build"])
+@async_test
+async def test_run_full_refresh_requires_review_on_selection_and_repeat(sqlite_project, dispatches, command):
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(120, 42)) as pilot:
+        app.open_dbt_file(str(sqlite_project), "models/orders.sql")
+        await settle(app, pilot)
+        await choose_run_mode(app, pilot, f"dbt-{command}-full-refresh")
+        assert isinstance(app.screen, DbtFullRefreshConfirmScreen)
+        await pilot.press("escape")
+        assert await pilot.click("#run-query")
+        assert isinstance(app.screen, DbtFullRefreshConfirmScreen)
+        await pilot.press("escape")
+        assert not dispatches and not app.runs.records
 
 
 @async_test
