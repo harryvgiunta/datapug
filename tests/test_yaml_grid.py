@@ -1,4 +1,6 @@
 """End-to-end spreadsheet operations on real linked drafts."""
+import asyncio
+
 import yaml
 from textual import events
 from textual.widgets import Input, OptionList, TextArea
@@ -10,6 +12,13 @@ from datapug.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select
 from tests.test_native_tui import async_test
+
+
+async def _wait_for_save(pilot, file, before):
+    # Row completion and workspace autosave run on separate idle timers.
+    async with asyncio.timeout(5):
+        while file.read_text() == before:
+            await pilot.pause(.02)
 
 
 @async_test
@@ -112,7 +121,7 @@ async def test_blank_rows_suggest_targets_and_commit_one_complete_test(tmp_path,
         assert details.has_focus and app.query_one('#yaml-error').display
         assert file.read_text() == app.editor.text == before
         await pilot.press(*'void', 'enter')
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.2)
+        await _wait_for_save(pilot, file, before)
         assert sheet.has_focus and not form.dirty
         assert sheet.test_path == ('models', 1, 'columns', 0, 'tests', 1)
         expected = yaml.safe_load(before)
@@ -147,7 +156,7 @@ async def test_new_column_and_free_text_wait_for_idle_then_save_together(tmp_pat
         await pilot.pause(form._ROW_IDLE + app._WORKSPACE_SAVE_INTERVAL + 0.1)
         assert app.editor.text == file.read_text() == before and details.has_focus
         details.load_text('arguments.limit=17; config.severity=warn')
-        await pilot.pause(form._ROW_IDLE + app._WORKSPACE_SAVE_INTERVAL + 0.3)
+        await _wait_for_save(pilot, file, before)
         assert form.sheet.has_focus and not form.dirty
         assert file.read_text() == app.editor.text
         model, = yaml.safe_load(file.read_text())['models']
@@ -190,7 +199,7 @@ async def test_unfinished_row_guards_navigation_and_cancel_revokes_idle_save(tmp
         assert first.read_text() == second.read_text() == app.editor.text == before
         await pilot.press('down', 'down', *'has_rows', 'alt+y')
         assert app.editor.has_focus and yaml.safe_load(app.editor.text)['models'][0]['data_tests'] == ['has_rows']
-        await pilot.pause(app._WORKSPACE_SAVE_INTERVAL + 0.2)
+        await _wait_for_save(pilot, second, before)
         assert second.read_text() == app.editor.text and first.read_text() == before
 
 

@@ -289,7 +289,7 @@ async def test_picker_rechecks_displayed_profile_and_busy_state(checkout, pg_log
 
 
 def test_terminal_guard_uses_same_target_as_both_generations_of_core(checkout, monkeypatch):
-    import datapug.command_runner as command_runner
+    from datapug import command_runner, dbt_profiles
 
     monkeypatch.setenv("DBT_ENGINE_TARGET", "staging")
     monkeypatch.setenv("DBT_ENGINE_PROFILES_DIR", str(checkout / "other"))
@@ -323,8 +323,10 @@ def test_terminal_guard_uses_same_target_as_both_generations_of_core(checkout, m
         apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={"DBT_TARGET": ""}), ctx_dev,
                                   guard=session.check_dbt_dispatch)
 
-    # Case-insensitive env keys on Windows must not leave duplicate keys in overrides.
-    monkeypatch.setattr(command_runner.os, "name", "nt")
+    # Exercise Windows env merging and lookup without switching pathlib to Windows paths on POSIX.
+    windows_os = SimpleNamespace(name="nt", environ=os.environ, path=os.path, sep=os.sep, altsep=os.altsep)
+    monkeypatch.setattr(command_runner, "os", windows_os)
+    monkeypatch.setattr(dbt_profiles, "os", windows_os)
     routed_win = apply_dbt_runtime_to_spec(CommandSpec(spec.argv, checkout, env_overrides={"dbt_target": "dev"}), ctx_dev,
                                            guard=session.check_dbt_dispatch)
     assert routed_win.env_overrides is not None
