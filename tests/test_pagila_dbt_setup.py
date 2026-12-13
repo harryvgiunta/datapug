@@ -77,12 +77,13 @@ async def click(screen, pilot, field):
         while button.has_class("-active"):
             await pilot.pause(.03)
     assert await pilot.click(button)
+    await screen.ide.workers.wait_for_complete()
     await pilot.pause()
 
 
 @pytest.mark.postgres
 @async_test
-async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path, film_source, monkeypatch):
+async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path, film_source, monkeypatch, pagila_starter):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     session = Session({film_source.id: film_source})
@@ -129,7 +130,7 @@ async def test_pagila_create_cancel_directory_correction_and_retry_link(tmp_path
 
 @pytest.mark.postgres
 @async_test
-async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_source, monkeypatch):
+async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_source, monkeypatch, pagila_starter):
     session = Session({film_source.id: film_source})
     previous_project = str(tmp_path / "previous project")
     session.workspace["source_workspaces"][session.source_key()].update(dbt_project_dir=previous_project, dbt_enabled=False)
@@ -173,7 +174,7 @@ async def test_pagila_refuses_missing_key_and_replaced_source(tmp_path, film_sou
 @pytest.mark.postgres
 @pytest.mark.parametrize("enable_dbt", [False, True])
 @async_test
-async def test_load_docker_example_from_guide(tmp_path, film_source, enable_dbt):
+async def test_load_docker_example_from_guide(tmp_path, film_source, enable_dbt, pagila_starter):
     session = Session()
     app = DataPugApp(session, start_setup=True)
     project = tmp_path / "example-project"

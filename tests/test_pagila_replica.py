@@ -1,14 +1,23 @@
 """Offline regression checks for user-facing queries on the pinned Pagila snapshot."""
 from contextlib import closing
-from pathlib import Path
 import sqlite3
 
 
-DATABASE = Path(__file__).resolve().parents[1] / "examples" / "pagila-sqlite" / "pagila.sqlite3"
+import pytest
+
+from datapug.dbt_setup import setup_directory
+from datapug.pagila_project import load_pagila
 
 
-def test_payment_totals_match_the_seven_month_snapshot():
-    with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True)) as db:
+@pytest.fixture
+def database(tmp_path, pagila_starter):
+    project = load_pagila(setup_directory(tmp_path / "example"), "sqlite")
+    project.write()
+    return project.plan.directory.path / project.plan.binaries[0].name
+
+
+def test_payment_totals_match_the_seven_month_snapshot(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("SELECT count(*), count(DISTINCT payment_id), "
                           "sum(CAST(round(amount * 100) AS INTEGER)) FROM payment").fetchone() == (
                               16049, 16049, 6741651)
@@ -17,8 +26,8 @@ def test_payment_totals_match_the_seven_month_snapshot():
         ]
 
 
-def test_actor_info_groups_titles_under_their_own_category():
-    with closing(sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True)) as db:
+def test_actor_info_groups_titles_under_their_own_category(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         display, = db.execute("SELECT film_info FROM actor_info WHERE actor_id = 1").fetchone()
         titles = db.execute("""SELECT c.name, f.title FROM film_actor fa JOIN film f USING (film_id)
                                JOIN film_category fc USING (film_id) JOIN category c USING (category_id)

@@ -4,7 +4,6 @@ import os
 import sqlite3
 from contextlib import closing
 from hashlib import sha256
-from pathlib import Path
 
 import pytest
 import yaml
@@ -12,21 +11,17 @@ import yaml
 from datapug.dbt import DbtError
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run import prepare_dbt_run
-from datapug.dbt_setup import (
-    DbtScaffold, ScaffoldBinary, plan_pagila_postgres, plan_pagila_sqlite,
-    setup_directory, write_scaffold,
-)
+from datapug.dbt_setup import DbtScaffold, ScaffoldBinary, setup_directory, write_scaffold
+from datapug.pagila_project import load_pagila
 from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
 
 
-REPLICA = Path(__file__).resolve().parents[1] / "examples/pagila-sqlite/pagila.sqlite3"
-
-
-def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp_path, monkeypatch):
+def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp_path, monkeypatch, pagila_starter):
     root = tmp_path / "SQLite Pagila with spaces"
-    plan = plan_pagila_sqlite(str(root))
-    postgres = dict(plan_pagila_postgres(str(tmp_path / "postgres")).files)
-    files = dict(plan.files)
+    starter = load_pagila(setup_directory(root), "sqlite")
+    postgres = dict(load_pagila(setup_directory(tmp_path / "postgres"), "postgres").plan.files)
+    files = dict(starter.plan.files)
+
     def shared(project):
         return {name: text for name, text in project.items() if name == "dbt_project.yml" or
                 (name.startswith(("models/", "tests/")) and name != "models/sources.yml")}
@@ -35,30 +30,43 @@ def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp
     source, = yaml.safe_load(files["models/sources.yml"])["sources"]
     postgres_source, = yaml.safe_load(postgres["models/sources.yml"])["sources"]
     assert source["schema"] == "main" and postgres_source == {**source, "schema": "public"}
-    database, = plan.binaries
+    database, = starter.plan.binaries
     assert not root.exists()
 
-    write_scaffold(plan, binary_sources={database.name: REPLICA})
-    assert (root / "PAGILA-LICENSE.txt").read_bytes() == REPLICA.with_name("LICENSE.txt").read_bytes()
+    starter.write()
+    assert (root / "data/LICENSE.txt").is_file()
     monkeypatch.delenv("DBT_PROFILES_DIR", raising=False)
     target = DbtTargetSettings().resolve(root, yaml.safe_load(files["dbt_project.yml"]))
     assert target and (target.name, target.adapter, target.schema, target.profiles_dir) == ("dev", "sqlite", "main", root)
     output = yaml.safe_load((root / "profiles.yml").read_bytes())[target.profile]["outputs"][target.name]
     copy = root / output["schemas_and_paths"]["main"]
-    assert copy.name == database.name and not copy.samefile(REPLICA)
+    assert copy.name == database.name
     with closing(sqlite3.connect(copy.as_uri() + "?mode=rw", uri=True)) as db:
         assert db.execute("select count(*) from film").fetchone() == (1000,)
         db.execute("create table project_only (id integer)")
-    with closing(sqlite3.connect(REPLICA.as_uri() + "?mode=ro", uri=True)) as db:
+    second = tmp_path / "another copy"
+    load_pagila(setup_directory(second), "sqlite").write()
+    with closing(sqlite3.connect((second / database.name).as_uri() + "?mode=ro", uri=True)) as db:
         assert not db.execute("select 1 from sqlite_schema where name = 'project_only'").fetchone()
 
 
+def test_modified_release_rejected_before_publishing_any_files(tmp_path, monkeypatch, pagila_release):
+    from datapug import pagila_project
+
+    root = tmp_path / "new"
+    corrupted = bytearray(pagila_release)
+    corrupted[-1] ^= 1
+    monkeypatch.setattr(pagila_project, "download_release", lambda: corrupted)
+    with pytest.raises(DbtError, match="SHA-256"):
+        load_pagila(setup_directory(root), "sqlite")
+    assert not root.exists()
+
+
 @pytest.mark.skipif(os.getenv("DATAPUG_TEST_SQLITE_DBT") != "1", reason="Requires the cached pinned SQLite uv tool")
-def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch):
+def test_sqlite_pagila_preview_and_reviewed_build(tmp_path, monkeypatch, pagila_starter):
     monkeypatch.setenv("UV_OFFLINE", "1")
     root = tmp_path / "SQLite Pagila with spaces"
-    scaffold = plan_pagila_sqlite(str(root))
-    write_scaffold(scaffold, binary_sources={scaffold.binaries[0].name: REPLICA})
+    load_pagila(setup_directory(root), "sqlite").write()
 
     def plan(command, **options):
         return prepare_dbt_run(str(root), "", "", DbtTargetSettings(str(root)), command,

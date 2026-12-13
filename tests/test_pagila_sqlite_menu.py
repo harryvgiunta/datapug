@@ -16,7 +16,8 @@ from textual.widgets import Button, Input, OptionList, Select, Static, TabbedCon
 from datapug import pagila_sqlite
 from datapug.ai import client
 from datapug.dbt_git import git_status
-from datapug.dbt_setup import plan_pagila_sqlite, write_scaffold
+from datapug.dbt_setup import setup_directory
+from datapug.pagila_project import load_pagila
 from datapug.storage import SettingsStore
 from datapug.tui import dbt_setup
 from datapug.tui.app import DataPugApp
@@ -71,7 +72,8 @@ async def completed_run(app, pilot, count):
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="Requires local Git")
 @pytest.mark.parametrize("with_provider", [False, True])
-def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_path, monkeypatch, with_provider):
+def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_path, monkeypatch, with_provider,
+                                                                        pagila_starter):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     root = tmp_path / "Pagila exercise"
@@ -131,7 +133,7 @@ def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_pat
 
 @pytest.mark.parametrize("provider_action", ["skip", "custom", "yolo"])
 def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_source, monkeypatch, credential_backend,
-                                                           provider_action):
+                                                           provider_action, pagila_starter):
     state = tmp_path / "state"
     root = tmp_path / "Pagila SQLite"
     monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path / "unrelated external profiles"))
@@ -217,7 +219,7 @@ def test_keyboard_create_from_connected_workspace_and_restore(tmp_path, parquet_
         assert not con.execute("select 1 from sqlite_schema where name='stg_film'").fetchone()
 
 
-def test_close_pagila_readme_and_open_selection(tmp_path):
+def test_close_pagila_readme_and_open_selection(tmp_path, pagila_starter):
     root = tmp_path / "pagila_analytics"
     session = Session(data_dir=tmp_path / "state")
     app = DataPugApp(session, start_setup=True)
@@ -259,12 +261,11 @@ def test_close_pagila_readme_and_open_selection(tmp_path):
 
 
 @pytest.mark.skipif(os.getenv("DATAPUG_TEST_SQLITE_DBT") != "1", reason="Requires the cached pinned SQLite uv tool")
-def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
+def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch, pagila_starter):
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.delenv("DBT_PROFILES_DIR", raising=False)
     home = tmp_path / "SQLite Pagila with spaces"
-    plan = plan_pagila_sqlite(str(home))
-    write_scaffold(plan, binary_sources={plan.binaries[0].name: pagila_sqlite.checkout_replica()})
+    load_pagila(setup_directory(home), "sqlite").write()
     state = tmp_path / "empty state"
     session = Session(dbt_root=home, data_dir=state)  # Like datapug . outside the setup wizard.
     app = DataPugApp(session)
@@ -367,7 +368,7 @@ def test_opened_sqlite_project_runs_query_and_test_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.getenv("DATAPUG_TEST_SQLITE_DBT") != "1", reason="Requires the cached pinned SQLite uv tool")
-def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch):
+def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch, pagila_starter):
     monkeypatch.setenv("UV_OFFLINE", "1")
     root = tmp_path / "Pagila SQLite"
     app = DataPugApp(Session(data_dir=tmp_path / "state"), start_setup=True)
@@ -438,7 +439,6 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
     session = Session(data_dir=tmp_path / "state")
     origin = session.source
     app = DataPugApp(session, start_setup=True)
-    monkeypatch.setattr(dbt_setup, "checkout_replica", lambda: None)
     requests = []
 
     def truncated(request):
@@ -457,12 +457,13 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
             guide = app.screen
             screen = await open_example(app, pilot)
             screen.query_one("#dbt-setup-directory", Input).value = str(root)
-            assert "GitHub" in str(screen.query_one("#dbt-setup-create-info", Static).content)
+            assert any("GitHub" in str(item.content) for item in screen.query(Static))
             await pilot.press("escape")
             assert not requests and not root.exists() and app.screen is guide
             screen = await open_example(app, pilot)
             await create_with_keyboard(app, screen, pilot, root)
-            assert len(requests) == 1 and requests[0].host == "api.github.com"
+            assert len(requests) == 1 and requests[0].host == "github.com"
+            assert requests[0].path.startswith("/harryvgiunta/pagila-analytics/releases/download/")
             assert "Incomplete" in str(screen.query_one("#dbt-setup-message", Static).content)
             assert not root.exists() and session.source is origin and not session.dbt_enabled
             assert not session.history and not session.source_connected()
