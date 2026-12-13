@@ -40,7 +40,7 @@ Set credentials and routing variables **before starting DataPug**, or use your p
 
 ### Create a profile from PostgreSQL
 
-In **Project Home** on a PostgreSQL workspace, choose **Create profile / add output from this PostgreSQL connection…**. Review the target, build schema, threads and **name** of the password environment variable. Set that variable privately before starting DataPug. The OS keyring password is never exported. The build schema can differ from your native SQL schema.
+Choose **Settings → Workspace Settings → Create dbt profile / add output…** (or open **Project Home** and click **Create profile / add output from this PostgreSQL connection…**) on a PostgreSQL workspace. Review the target, build schema, threads and **name** of the password environment variable. Set that variable privately before starting DataPug. The OS keyring password is never exported. The build schema can differ from your native SQL schema.
 
 DataPug creates a standard `profiles.yml` under its private data directory, outside the project. It shows the exact path before saving. For standalone dbt, use `--profiles-dir` with the containing directory. Adding another output keeps the first default. DataPug won't replace existing targets, modify a hand-edited profile or rewrite `~/.dbt/profiles.yml`.
 

@@ -278,3 +278,67 @@ def test_saved_home_restores_shared_fields_but_never_inherits_target(tmp_path, p
             assert session.dbt_project_dir == str(other.root) and session.dbt_sources_path == "models/other.yml"
 
     asyncio.run(scenario())
+
+
+def test_settings_workspace_opens_profile_maker_for_postgres_only(tmp_path, parquet_source):
+    from textual.widgets import OptionList
+    from datapug.tui.dbt import _ManagedProfileScreen
+    from datapug.tui.settings import SettingsScreen
+
+    home = project(tmp_path)
+    connection = native()
+    key = profile_key(connection)
+    pg_source = DataSource(key, "Team", "", "disconnected", "postgres", connection_key=key, workspace_key=key)
+    session = Session({key: pg_source, parquet_source.id: parquet_source}, data_dir=tmp_path / "storage")
+    app = DataPugApp(session)
+
+    async def scenario():
+        async with app.run_test(size=(130, 46)) as pilot:
+            await pilot.pause()
+            session.remember_postgres({**connection, "password": "secret"})
+            # Disabled dbt hides the profile maker row in Settings.
+            settings = SettingsScreen(app, menu="workspace")
+            app.push_screen(settings)
+            await pilot.pause()
+            assert all(row.action != "dbt-manage-profile" for row in settings.rows)
+            await pilot.press("escape", "escape")
+
+            # Enabled dbt + configured Project Home on PostgreSQL launches _ManagedProfileScreen directly from Settings.
+            assert app.set_dbt_enabled(True)
+            assert app.set_dbt_project_dir(str(home.root))
+            settings = SettingsScreen(app, menu="workspace")
+            app.push_screen(settings)
+            await pilot.pause()
+            idx = next(i for i, row in enumerate(settings.rows) if row.action == "dbt-manage-profile")
+            menu = settings.query_one("#settings-menu", OptionList)
+            menu.highlighted = idx
+            menu.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.pause()
+            assert isinstance(app.screen, _ManagedProfileScreen)
+            app.screen.query_one("#dbt-managed-target", Input).value = "dev"
+            app.screen.query_one("#dbt-managed-schema", Input).value = "dbt_dev"
+            app.screen.query_one("#dbt-managed-env", Input).value = "DBT_ENV_SECRET_DEV"
+            assert await pilot.click("#dbt-managed-save")
+            await pilot.pause()
+            assert app.screen is settings
+            assert session.dbt_target_settings(str(home.root)).override == "dev"
+            await pilot.press("escape", "escape")
+
+            # Non-PostgreSQL workspace shows the row with guidance and refuses without opening a modal.
+            assert app.select_source(parquet_source.id)
+            assert app.set_dbt_enabled(True)
+            settings = SettingsScreen(app, menu="workspace")
+            app.push_screen(settings)
+            await pilot.pause()
+            idx = next(i for i, row in enumerate(settings.rows) if row.action == "dbt-manage-profile")
+            assert "PostgreSQL" in settings.rows[idx].detail
+            menu = settings.query_one("#settings-menu", OptionList)
+            menu.highlighted = idx
+            menu.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.screen is settings
+
+    asyncio.run(scenario())

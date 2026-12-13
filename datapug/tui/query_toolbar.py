@@ -32,7 +32,7 @@ _PG_TRANSACTION = {
 MODEL_COMMANDS: dict[DbtModelCommand, str] = {
     **MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model",
 }
-MODEL_MODES = {f"dbt-{command}": command for command in MODEL_COMMANDS}
+MODEL_MODES: dict[str, DbtModelCommand] = {f"dbt-{command}": command for command in MODEL_COMMANDS}
 PROJECT_MODES = ("dbt-seed", "dbt-snapshot", "dbt-source-freshness", "dbt-run-operation",
                  "dbt-compile-project", "dbt-debug")
 

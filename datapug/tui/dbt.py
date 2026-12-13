@@ -665,11 +665,13 @@ class DBTScreen(DbtDialog):
     DBTScreen #dbt-route-status { color: $text-muted; margin-bottom: 0; display: none; }
     """
 
-    def __init__(self, ide: DataPugApp, *, focus_field: str = "dbt-project-dir", **kwargs) -> None:
+    def __init__(self, ide: DataPugApp, *, focus_field: str = "dbt-project-dir",
+                 open_profile_maker: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.ide = ide
         self.source = ide.session.source_key()
         self.focus_field = focus_field
+        self.open_profile_maker = open_profile_maker
         self.homes = {os.path.normcase(home): home for home in ide.session.dbt_project_homes()} if ide.session.dbt_enabled else {}
 
     def compose(self) -> ComposeResult:
@@ -720,6 +722,11 @@ class DBTScreen(DbtDialog):
         if self.ide.session.dbt_enabled and self.ide.session.dbt_project_dir:
             self._check_setup()
         self.query_one(f"#{self.focus_field}", Input).focus()
+        if self.open_profile_maker and self.ide.session.dbt_enabled:
+            if self.ide.session.dbt_project_dir:
+                self.call_after_refresh(self._review_profile)
+            else:
+                self._message("Choose a Project Home first, then click Create profile / add output…")
 
     @on(Select.Changed, "#dbt-saved-project")
     def _reuse_home(self, event: Select.Changed) -> None:
@@ -763,6 +770,8 @@ class DBTScreen(DbtDialog):
 
     @on(Button.Pressed, "#dbt-manage-profile")
     def _review_profile(self) -> None:
+        if not self.is_mounted:
+            return
         try:
             project = self._project()
             connection = self._connection()

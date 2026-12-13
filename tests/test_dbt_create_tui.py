@@ -119,6 +119,7 @@ async def test_stale_create_dialog_cannot_write(tmp_path, monkeypatch, change):
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("action", "new-file"))
+        await pilot.pause()
         form = app.screen
         form.query_one("#dbt-create-path", Input).value = "models/stale.sql"
         state = session.workspace["source_workspaces"][session.source_key()]

@@ -85,7 +85,7 @@ RULES = {
     'datapug/tui/app.py': ('native_tui', 'workspace_gesture_matrix'),
     'datapug/tui/session.py': ('native_session', 'd1_session', 'shared_dbt_projects'),
     'datapug/storage.py': ('native_storage', 'd1_storage', 'shared_dbt_projects'),
-    'datapug/tui/settings.py': ('provider_settings_tui', 'workspace_action_boundaries'),
+    'datapug/tui/settings.py': ('provider_settings_tui', 'workspace_action_boundaries', 'managed_profile'),
     'datapug/*parquet*': ('native_engine', 'native_session'),
     'datapug/*keybindings*': ('editor_gesture_matrix',),
     'tests/d1_support.py': ('d1_engine', 'd1_tui'),
